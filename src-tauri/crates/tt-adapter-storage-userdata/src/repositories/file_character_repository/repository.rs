@@ -63,7 +63,7 @@ impl FileCharacterRepository {
     pub(crate) async fn publish_character_write(&self, file_name: String, character: Character) {
         {
             let mut cache = self.memory_cache.lock().await;
-            cache.set(file_name, character);
+            cache.publish_write(file_name, character);
         }
         self.clear_shallow_index_cache().await;
     }
@@ -196,15 +196,24 @@ impl CharacterRepository for FileCharacterRepository {
     }
 
     async fn find_shared_by_name(&self, name: &str) -> Result<Arc<Character>, DomainError> {
-        let cached = {
+        self.find_shared_with_cached_json(name)
+            .await
+            .map(|(character, _)| character)
+    }
+
+    async fn find_shared_with_cached_json(
+        &self,
+        name: &str,
+    ) -> Result<(Arc<Character>, Option<Arc<String>>), DomainError> {
+        let (cached, read_version) = {
             let cache = self.memory_cache.lock().await;
-            cache.get_shared(name)
+            (cache.get_shared_with_json(name), cache.version_for(name))
         };
 
-        if let Some(character) = cached
+        if let Some((character, json)) = cached
             && !character.shallow
         {
-            return Ok(character);
+            return Ok((character, json));
         }
 
         let file_path = self.get_character_path(name);
@@ -217,10 +226,28 @@ impl CharacterRepository for FileCharacterRepository {
 
         let character = Arc::new(self.read_character_from_file(&file_path).await?);
 
-        let mut cache = self.memory_cache.lock().await;
-        cache.set_shared(name.to_string(), Arc::clone(&character));
+        #[cfg(test)]
+        {
+            let hook = self.after_cold_read_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(name).await;
+            }
+        }
 
-        Ok(character)
+        let mut cache = self.memory_cache.lock().await;
+        cache.set_shared_if_version(name.to_string(), Arc::clone(&character), read_version);
+
+        Ok((character, None))
+    }
+
+    async fn cache_serialized_json(
+        &self,
+        name: &str,
+        character: &Arc<Character>,
+        serialized_json: Arc<String>,
+    ) -> bool {
+        let mut cache = self.memory_cache.lock().await;
+        cache.attach_serialized_json(name, character, serialized_json)
     }
 
     async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError> {
@@ -304,6 +331,10 @@ impl CharacterRepository for FileCharacterRepository {
             )));
         }
 
+        let read_version = {
+            let cache = self.memory_cache.lock().await;
+            cache.version_for(name)
+        };
         let replaced_avatar = avatar_path.is_some();
         let image_data = if let Some(avatar_path) = avatar_path {
             let file_data = fs::read(avatar_path).await.map_err(|e| {
@@ -324,7 +355,11 @@ impl CharacterRepository for FileCharacterRepository {
         if !replaced_avatar && new_image_data == image_data {
             let character = self.with_file_facts(character, &file_path).await?;
             let mut cache = self.memory_cache.lock().await;
-            cache.set(name.to_string(), character.clone());
+            cache.set_shared_if_version(
+                name.to_string(),
+                Arc::new(character.clone()),
+                read_version,
+            );
             return Ok(character);
         }
 
@@ -407,7 +442,7 @@ impl CharacterRepository for FileCharacterRepository {
         let character = self.with_file_facts(character, &new_path).await?;
         {
             let mut cache = self.memory_cache.lock().await;
-            cache.set(target_file_stem.clone(), character.clone());
+            cache.publish_write(target_file_stem.clone(), character.clone());
             if remove_old_cache_entry {
                 cache.remove(old_name);
             }

@@ -347,9 +347,9 @@ impl FileCharacterRepository {
         file_name: &str,
         shallow: bool,
     ) -> Result<Character, DomainError> {
-        let cached = {
+        let (cached, read_version) = {
             let cache = self.memory_cache.lock().await;
-            cache.get(file_name)
+            (cache.get(file_name), cache.version_for(file_name))
         };
 
         if let Some(character) = cached {
@@ -379,7 +379,11 @@ impl FileCharacterRepository {
 
         {
             let mut cache = self.memory_cache.lock().await;
-            cache.set(file_name.to_string(), result.clone());
+            cache.set_shared_if_version(
+                file_name.to_string(),
+                std::sync::Arc::new(result.clone()),
+                read_version,
+            );
         }
 
         Ok(result)

@@ -17,6 +17,11 @@ use tt_ports::avatar_images::AvatarImageProcessor;
 use self::cache::{CharacterShallowIndexCache, MemoryCache};
 use tt_adapter_storage_core::{FileChatRepository, chat_directory_identity::SharedChatAliasStore};
 
+#[cfg(test)]
+type ColdReadHook = Arc<
+    dyn Fn(&str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 /// File-based character repository implementation.
 pub struct FileCharacterRepository {
     characters_dir: PathBuf,
@@ -28,6 +33,8 @@ pub struct FileCharacterRepository {
     shallow_index_cache: Arc<Mutex<Option<Arc<CharacterShallowIndexCache>>>>,
     chat_aliases: SharedChatAliasStore,
     chat_repository: Arc<FileChatRepository>,
+    #[cfg(test)]
+    after_cold_read_hook: Arc<std::sync::Mutex<Option<ColdReadHook>>>,
 }
 
 impl FileCharacterRepository {
@@ -56,7 +63,33 @@ impl FileCharacterRepository {
             shallow_index_cache,
             chat_aliases,
             chat_repository,
+            #[cfg(test)]
+            after_cold_read_hook: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    pub fn with_max_cache_bytes(mut self, max_bytes: usize) -> Self {
+        self.memory_cache = Arc::new(Mutex::new(MemoryCache::with_max_bytes(
+            100,
+            max_bytes,
+            Duration::from_secs(30 * 60),
+        )));
+        self
+    }
+
+    pub async fn cached_memory_bytes(&self) -> usize {
+        self.memory_cache.lock().await.total_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_cold_read_hook(&self, hook: Option<ColdReadHook>) {
+        *self.after_cold_read_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn cache_stats_for_test(&self) -> (usize, usize) {
+        let cache = self.memory_cache.lock().await;
+        (cache.entry_count(), cache.total_bytes())
     }
 }
 

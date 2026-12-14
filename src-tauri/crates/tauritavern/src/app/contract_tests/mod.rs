@@ -264,6 +264,19 @@ async fn character_service(root: &Path) -> CharacterService {
 async fn character_service_with_world_repository(
     root: &Path,
 ) -> (CharacterService, Arc<FileWorldInfoRepository>) {
+    let (service, world_repository, _) =
+        character_service_with_repositories(root, None).await;
+    (service, world_repository)
+}
+
+async fn character_service_with_repositories(
+    root: &Path,
+    max_cache_bytes: Option<usize>,
+) -> (
+    CharacterService,
+    Arc<FileWorldInfoRepository>,
+    Arc<FileCharacterRepository>,
+) {
     let default_user = root.join("default-user");
     let characters = default_user.join("characters");
     let chats = default_user.join("chats");
@@ -284,14 +297,20 @@ async fn character_service_with_world_repository(
         default_user.join("backups"),
         aliases.clone(),
     ));
-    let character_repository = Arc::new(FileCharacterRepository::with_chat_repository(
+    let mut file_character_repository = FileCharacterRepository::with_chat_repository(
         default_user.join("characters"),
         default_user.join("chats"),
         default_avatar,
         Arc::new(tt_adapter_media::MediaAvatarImageProcessor),
         aliases,
         file_chat_repository.clone(),
-    ));
+    );
+    if let Some(max_bytes) = max_cache_bytes {
+        file_character_repository = file_character_repository.with_max_cache_bytes(max_bytes);
+    }
+    let file_character_repository = Arc::new(file_character_repository);
+    let character_repository: Arc<dyn tt_ports::repositories::character_repository::CharacterRepository> =
+        file_character_repository.clone();
     let chat_repository: Arc<dyn ChatRepository> = file_chat_repository.clone();
     let group_chat_repository: Arc<dyn GroupChatRepository> = file_chat_repository;
     let chat_history_coordinator = Arc::new(ChatHistoryCoordinator::new(
@@ -322,6 +341,7 @@ async fn character_service_with_world_repository(
             chat_history_coordinator,
         ),
         world_repository,
+        file_character_repository,
     )
 }
 
@@ -1154,4 +1174,54 @@ impl AgentModelGateway for MockAgentModelGateway {
             .push(session_id.to_string());
         self.closed_notify.notify_waiters();
     }
+}
+
+#[tokio::test]
+async fn character_service_serialized_json_cache_evicts_with_repository_byte_budget() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    // Budget fits ~1 card + serialized JSON (~11 KiB), not all 5 cards.
+    let max_bytes = 16 * 1024;
+    let (service, _, repo) =
+        character_service_with_repositories(temp.path(), Some(max_bytes)).await;
+
+    for idx in 0..5 {
+        let name = format!("BudgetCard{idx}");
+        let card_json = json!({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "name": name,
+            "description": "z".repeat(1600),
+            "data": { "name": name, "description": "z".repeat(1600) }
+        })
+        .to_string();
+        service
+            .create_character(CreateCharacterDto {
+                card_json,
+                file_name: Some(format!("BudgetCard{idx}")),
+                primary_lorebook: None,
+            })
+            .await
+            .expect("create character card");
+    }
+
+    let first_json = service
+        .get_character_json("BudgetCard0")
+        .await
+        .expect("serialize BudgetCard0");
+    let weak_first = Arc::downgrade(&first_json);
+    drop(first_json);
+
+    // Subsequent reads through CharacterService must evict BudgetCard0 and release its serialized JSON.
+    for idx in 1..5 {
+        let _ = service
+            .get_character_json(&format!("BudgetCard{idx}"))
+            .await
+            .expect("serialize subsequent card");
+    }
+
+    assert!(repo.cached_memory_bytes().await <= max_bytes);
+    assert!(
+        weak_first.upgrade().is_none(),
+        "CharacterService must not retain evicted serialized JSON beyond repository byte budget"
+    );
 }

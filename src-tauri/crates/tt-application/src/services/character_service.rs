@@ -18,9 +18,8 @@ use crate::services::chat_history_coordinator::ChatHistoryCoordinator;
 use chrono::{SecondsFormat, Utc};
 use serde::de::IgnoredAny;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
@@ -33,13 +32,6 @@ use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
 use self::lorebook_codec::world_info_to_character_book;
 
-const SERIALIZED_CHARACTER_CACHE_CAPACITY: usize = 64;
-
-struct CachedCharacterJson {
-    character: Arc<Character>,
-    json: Arc<String>,
-}
-
 /// Service for character management
 pub struct CharacterService {
     repository: Arc<dyn CharacterRepository>,
@@ -47,7 +39,6 @@ pub struct CharacterService {
     world_info_repository: Arc<dyn WorldInfoRepository>,
     agent_workspace_lifecycle_service: Arc<AgentWorkspaceLifecycleService>,
     chat_history_coordinator: Arc<ChatHistoryCoordinator>,
-    serialized_get_cache: StdMutex<HashMap<String, CachedCharacterJson>>,
 }
 
 impl CharacterService {
@@ -65,7 +56,6 @@ impl CharacterService {
             world_info_repository,
             agent_workspace_lifecycle_service,
             chat_history_coordinator,
-            serialized_get_cache: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -86,33 +76,23 @@ impl CharacterService {
         Ok(CharacterDto::from(character))
     }
 
-    /// Get a pre-serialized `CharacterDto` JSON string for IPC, caching by `Arc<Character>` identity.
+    /// Get a pre-serialized `CharacterDto` JSON string for IPC, sharing lifecycle and byte budget
+    /// with the repository's unified character cache.
     pub async fn get_character_json(&self, name: &str) -> Result<Arc<String>, ApplicationError> {
         tracing::debug!("Getting character (cached json): {}", name);
-        let shared = self.repository.find_shared_by_name(name).await?;
-        if let Ok(cache) = self.serialized_get_cache.lock()
-            && let Some(entry) = cache.get(name)
-            && Arc::ptr_eq(&entry.character, &shared)
-        {
-            return Ok(Arc::clone(&entry.json));
+        let (shared, cached_json) = self.repository.find_shared_with_cached_json(name).await?;
+        if let Some(json) = cached_json {
+            return Ok(json);
         }
 
         let json = Arc::new(CharacterDto::serialize_from_ref(&shared).map_err(|error| {
             ApplicationError::InternalError(format!("Failed to serialize character: {error}"))
         })?);
 
-        if let Ok(mut cache) = self.serialized_get_cache.lock() {
-            if cache.len() >= SERIALIZED_CHARACTER_CACHE_CAPACITY && !cache.contains_key(name) {
-                cache.clear();
-            }
-            cache.insert(
-                name.to_string(),
-                CachedCharacterJson {
-                    character: shared,
-                    json: Arc::clone(&json),
-                },
-            );
-        }
+        let _ = self
+            .repository
+            .cache_serialized_json(name, &shared, Arc::clone(&json))
+            .await;
 
         Ok(json)
     }

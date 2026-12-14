@@ -22,6 +22,29 @@ pub trait CharacterRepository: Send + Sync {
         self.find_by_name(name).await.map(Arc::new)
     }
 
+    /// Find a shared reference to a character along with any repository-managed cached
+    /// serialized JSON payload tied to the exact same `Arc<Character>` lifecycle and byte budget.
+    async fn find_shared_with_cached_json(
+        &self,
+        name: &str,
+    ) -> Result<(Arc<Character>, Option<Arc<String>>), DomainError> {
+        self.find_shared_by_name(name)
+            .await
+            .map(|character| (character, None))
+    }
+
+    /// Attach a serialized JSON payload to an existing cached `Arc<Character>` entry so its
+    /// bytes are accounted under the repository's unified memory budget and evicted together.
+    /// Returns `true` if cached, or `false` if the character is no longer resident or exceeds budget.
+    async fn cache_serialized_json(
+        &self,
+        _name: &str,
+        _character: &Arc<Character>,
+        _serialized_json: Arc<String>,
+    ) -> bool {
+        false
+    }
+
     /// Find all characters in the repository
     async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError>;
 

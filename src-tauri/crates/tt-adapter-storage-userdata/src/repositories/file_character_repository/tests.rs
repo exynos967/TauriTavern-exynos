@@ -1512,3 +1512,121 @@ async fn writes_reject_an_unreadable_card_before_changing_files() {
     assert!(!temp.path().join("characters").join("Bob.png").exists());
     assert!(chat_dir.exists());
 }
+
+#[tokio::test]
+async fn cold_read_does_not_overwrite_concurrent_write_in_cache() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let repository = Arc::new(repository_for_root(temp.path()).await);
+
+    let v1_json = json!({
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "name": "Alice",
+        "description": "version-one",
+        "data": { "name": "Alice", "description": "version-one" }
+    })
+    .to_string();
+    let v2_json = json!({
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "name": "Alice",
+        "description": "version-two",
+        "data": { "name": "Alice", "description": "version-two" }
+    })
+    .to_string();
+
+    let v1_png = write_character_data_to_png(&build_minimal_png(), &v1_json).unwrap();
+    fs::write(temp.path().join("characters").join("Alice.png"), &v1_png)
+        .await
+        .unwrap();
+
+    let read_paused = Arc::new(tokio::sync::Notify::new());
+    let write_finished = Arc::new(tokio::sync::Notify::new());
+    let hook_paused = Arc::clone(&read_paused);
+    let hook_resume = Arc::clone(&write_finished);
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    repository.set_after_cold_read_hook(Some(Arc::new(move |name: &str| {
+        let hook_paused = Arc::clone(&hook_paused);
+        let hook_resume = Arc::clone(&hook_resume);
+        let should_pause = name == "Alice"
+            && !fired.swap(true, std::sync::atomic::Ordering::AcqRel);
+        Box::pin(async move {
+            if should_pause {
+                hook_paused.notify_one();
+                hook_resume.notified().await;
+            }
+        })
+    })));
+
+    let reader_repo = Arc::clone(&repository);
+    let reader = tokio::spawn(async move { reader_repo.find_shared_by_name("Alice").await });
+
+    read_paused.notified().await;
+    repository
+        .write_character_card_json("Alice", &v2_json, None, None)
+        .await
+        .expect("concurrent write publishes v2");
+    write_finished.notify_one();
+
+    let stale_result = reader.await.unwrap().expect("cold read finishes");
+    assert_eq!(stale_result.description, "version-one");
+
+    repository.set_after_cold_read_hook(None);
+    let cached_after = repository
+        .find_shared_by_name("Alice")
+        .await
+        .expect("subsequent hit reads latest version");
+    assert_eq!(cached_after.description, "version-two");
+}
+
+#[tokio::test]
+async fn serialized_json_cache_eviction_respects_repository_byte_budget() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    // Budget fits roughly one character + its serialized JSON (~7.5 KiB), forcing eviction on subsequent cards.
+    let max_bytes = 10 * 1024;
+    let repository = repository_for_root(temp.path())
+        .await
+        .with_max_cache_bytes(max_bytes);
+
+    for idx in 0..4 {
+        let name = format!("Card{idx}");
+        let card = json!({
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "name": name,
+            "description": "x".repeat(1200),
+            "data": { "name": name, "description": "x".repeat(1200) }
+        })
+        .to_string();
+        let png = write_character_data_to_png(&build_minimal_png(), &card).unwrap();
+        fs::write(
+            temp.path().join("characters").join(format!("Card{idx}.png")),
+            &png,
+        )
+        .await
+        .unwrap();
+    }
+
+    let (c0, json0_before) = repository.find_shared_with_cached_json("Card0").await.unwrap();
+    assert!(json0_before.is_none());
+    let json0 = Arc::new("j".repeat(1800));
+    assert!(repository.cache_serialized_json("Card0", &c0, Arc::clone(&json0)).await);
+    let weak_c0 = Arc::downgrade(&c0);
+    let weak_j0 = Arc::downgrade(&json0);
+    drop(c0);
+    drop(json0);
+
+    for idx in 1..4 {
+        let name = format!("Card{idx}");
+        let (c, _) = repository.find_shared_with_cached_json(&name).await.unwrap();
+        let _ = repository
+            .cache_serialized_json(&name, &c, Arc::new("k".repeat(1800)))
+            .await;
+    }
+
+    let (entries, total_bytes) = repository.cache_stats_for_test().await;
+    assert!(total_bytes <= max_bytes);
+    assert!(entries < 4);
+    assert!(weak_c0.upgrade().is_none());
+    assert!(weak_j0.upgrade().is_none());
+}
