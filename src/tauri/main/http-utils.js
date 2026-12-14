@@ -1,7 +1,14 @@
 import { createAbortError } from './kernel/abort-error.js';
 
-const RESPONSE_KIND = Symbol('tt.responseKind');
+const ABORT_BINDER = Symbol('tt.abortBinder');
 const STREAM_BOUND_SIGNAL = Symbol('tt.streamBoundSignal');
+const BODY_READ_METHODS = ['arrayBuffer', 'blob', 'bytes', 'formData', 'json', 'text'];
+const textEncoder = new TextEncoder();
+
+/** @param {AbortSignal | null | undefined} signal */
+function abortErrorForSignal(signal) {
+    return signal?.reason !== undefined ? signal.reason : createAbortError();
+}
 
 function getTypeTag(value) {
     return Object.prototype.toString.call(value);
@@ -176,15 +183,156 @@ export function parseMaybeJson(value) {
     }
 }
 
-export function jsonResponse(data, status = 200, statusText) {
-    const response = new Response(JSON.stringify(data), responseInit(status, 'application/json', statusText));
-    response[RESPONSE_KIND] = 'materialized';
+/**
+ * Builds a lazy UTF-8 Response whose stream, clones, and convenience readers all honor a later
+ * `attachAbortSignalToResponse(response, signal)` call without allocating a TransformStream.
+ *
+ * @param {() => string} getText
+ * @param {ResponseInit} init
+ * @param {{ ownedValue?: { get: () => unknown; take: () => unknown; clear: () => void } }} [options]
+ * @returns {Response}
+ */
+function createAbortablePayloadResponse(getText, init, options = {}) {
+    /** @type {ReadableStreamDefaultController<Uint8Array> | null} */
+    let streamController = null;
+    /** @type {AbortSignal | null} */
+    let boundSignal = null;
+    /** @type {(() => void) | null} */
+    let abortListener = null;
+    let settled = false;
+    let cloned = false;
+
+    const cleanupAbortListener = () => {
+        if (boundSignal && abortListener) {
+            boundSignal.removeEventListener('abort', abortListener);
+            abortListener = null;
+        }
+    };
+
+    const errorStreamWithAbort = () => {
+        if (settled || !boundSignal) {
+            return;
+        }
+        settled = true;
+        cleanupAbortListener();
+        options.ownedValue?.clear();
+        try {
+            streamController?.error(abortErrorForSignal(boundSignal));
+        } catch {
+            // Stream was already closed or errored.
+        }
+    };
+
+    const body = new ReadableStream({
+        start(controller) {
+            streamController = controller;
+        },
+        pull(controller) {
+            if (boundSignal?.aborted) {
+                errorStreamWithAbort();
+                return;
+            }
+            settled = true;
+            cleanupAbortListener();
+            controller.enqueue(textEncoder.encode(getText()));
+            controller.close();
+        },
+        cancel() {
+            settled = true;
+            cleanupAbortListener();
+            options.ownedValue?.clear();
+        },
+    }, { highWaterMark: 0 });
+
+    const response = new Response(body, init);
+
+    /** @param {Response} target @param {boolean} allowOwnedJson */
+    const installResponseMethods = (target, allowOwnedJson) => {
+        const nativeClone = Response.prototype.clone;
+        target.clone = () => {
+            cloned = true;
+            const copy = nativeClone.call(target);
+            installResponseMethods(copy, false);
+            if (boundSignal) {
+                copy[STREAM_BOUND_SIGNAL] = boundSignal;
+            }
+            return copy;
+        };
+
+        for (const method of BODY_READ_METHODS) {
+            const nativeRead = Response.prototype[method];
+            if (typeof nativeRead !== 'function') {
+                continue;
+            }
+            Object.defineProperty(target, method, {
+                configurable: true,
+                value: async () => {
+                    if (target.bodyUsed || target.body?.locked) {
+                        return nativeRead.call(target);
+                    }
+                    if (boundSignal?.aborted) {
+                        errorStreamWithAbort();
+                        throw abortErrorForSignal(boundSignal);
+                    }
+                    if (method === 'json' && allowOwnedJson && !cloned && options.ownedValue) {
+                        const result = options.ownedValue.take();
+                        settled = true;
+                        cleanupAbortListener();
+                        await target.body?.cancel();
+                        if (boundSignal?.aborted) {
+                            throw abortErrorForSignal(boundSignal);
+                        }
+                        return result;
+                    }
+                    try {
+                        const value = await nativeRead.call(target);
+                        if (boundSignal?.aborted) {
+                            throw abortErrorForSignal(boundSignal);
+                        }
+                        return value;
+                    } catch (error) {
+                        if (boundSignal?.aborted) {
+                            throw abortErrorForSignal(boundSignal);
+                        }
+                        throw error;
+                    }
+                },
+            });
+        }
+    };
+
+    installResponseMethods(response, Boolean(options.ownedValue));
+
+    response[ABORT_BINDER] = (/** @type {AbortSignal} */ signal) => {
+        if (boundSignal === signal) {
+            return response;
+        }
+        boundSignal = signal;
+        response[STREAM_BOUND_SIGNAL] = signal;
+        if (signal.aborted) {
+            errorStreamWithAbort();
+        } else if (!settled) {
+            abortListener = () => errorStreamWithAbort();
+            signal.addEventListener('abort', abortListener, { once: true });
+        }
+        return response;
+    };
+
     return response;
 }
 
+export function jsonResponse(data, status = 200, statusText) {
+    const serialized = JSON.stringify(data);
+    return createAbortablePayloadResponse(
+        () => serialized,
+        responseInit(status, 'application/json', statusText),
+    );
+}
+
 /**
- * Attaches an AbortSignal to an already-materialized or owned-JSON Response
- * without allocating a TransformStream or forcing JSON re-serialization.
+ * Attaches an AbortSignal to a Response so body streams, clones, and convenience readers
+ * consistently reject on abort without allocating a TransformStream for materialized or
+ * owned-JSON responses.
  *
  * @param {Response} response
  * @param {AbortSignal | null | undefined} signal
@@ -195,32 +343,14 @@ export function attachAbortSignalToResponse(response, signal) {
         return response;
     }
 
-    // Already wrapped by streamResponse with the same signal: avoid double TransformStream nesting.
+    // Already bound to the same signal: avoid double TransformStream nesting.
     if (response[STREAM_BOUND_SIGNAL] === signal) {
         return response;
     }
 
-    const kind = response[RESPONSE_KIND];
-    if (kind === 'materialized' || kind === 'owned-json') {
-        for (const method of ['arrayBuffer', 'blob', 'bytes', 'formData', 'json', 'text']) {
-            const read = response[method];
-            if (typeof read !== 'function') continue;
-            Object.defineProperty(response, method, {
-                configurable: true,
-                value: async () => {
-                    if (signal.aborted) {
-                        throw createAbortError();
-                    }
-                    const value = await read.call(response);
-                    if (signal.aborted) {
-                        throw createAbortError();
-                    }
-                    return value;
-                },
-            });
-        }
-        response[STREAM_BOUND_SIGNAL] = signal;
-        return response;
+    const bindAbort = response[ABORT_BINDER];
+    if (typeof bindAbort === 'function') {
+        return bindAbort(signal);
     }
 
     return streamResponse(response.body, response, signal);
@@ -241,7 +371,7 @@ export function streamResponse(stream, init, signal) {
     if (signal) {
         response[STREAM_BOUND_SIGNAL] = signal;
     }
-    for (const method of ['arrayBuffer', 'blob', 'bytes', 'formData', 'json', 'text']) {
+    for (const method of BODY_READ_METHODS) {
         const read = method === 'blob' ? blobFromChunks : response[method];
         if (typeof read !== 'function') continue;
         Object.defineProperty(response, method, {
@@ -272,33 +402,23 @@ async function blobFromChunks() {
  */
 export function ownedJsonResponse(data, status = 200, statusText) {
     let value = data;
-    let cloned = false;
-    const body = new ReadableStream({
-        pull(controller) {
-            controller.enqueue(new TextEncoder().encode(JSON.stringify(value)));
-            controller.close();
+    return createAbortablePayloadResponse(
+        () => JSON.stringify(value),
+        responseInit(status, 'application/json', statusText),
+        {
+            ownedValue: {
+                get: () => value,
+                take: () => {
+                    const result = value;
+                    value = undefined;
+                    return result;
+                },
+                clear: () => {
+                    value = undefined;
+                },
+            },
         },
-    }, { highWaterMark: 0 });
-    const response = new Response(body, responseInit(status, 'application/json', statusText));
-    // Clones share the body bytes, so a cloned response parses like any other.
-    response.clone = () => {
-        cloned = true;
-        return Response.prototype.clone.call(response);
-    };
-    response.json = async () => {
-        if (cloned) {
-            return Response.prototype.json.call(response);
-        }
-        if (response.bodyUsed) {
-            throw new TypeError('Body has already been consumed.');
-        }
-        await response.body.cancel();
-        const result = value;
-        value = undefined;
-        return result;
-    };
-    response[RESPONSE_KIND] = 'owned-json';
-    return response;
+    );
 }
 
 export function safeResponseStatusText(value) {
@@ -307,9 +427,11 @@ export function safeResponseStatusText(value) {
 }
 
 export function textResponse(text, status = 200, statusText) {
-    const response = new Response(String(text), responseInit(status, 'text/plain; charset=utf-8', statusText));
-    response[RESPONSE_KIND] = 'materialized';
-    return response;
+    const serialized = String(text);
+    return createAbortablePayloadResponse(
+        () => serialized,
+        responseInit(status, 'text/plain; charset=utf-8', statusText),
+    );
 }
 
 function responseInit(status, contentType, statusText) {
