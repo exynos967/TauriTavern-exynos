@@ -43,8 +43,21 @@ export function isChatInputFocused() {
     return document.activeElement === getChatInput();
 }
 
+function isVisibleTextControl(element) {
+    if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) {
+        return false;
+    }
+    if (element.hidden || element.type === 'hidden' || !element.isConnected) {
+        return false;
+    }
+    if (element.closest('[hidden], .closedDrawer, .displayNone')) {
+        return false;
+    }
+    return $(element).is(':visible');
+}
+
 export function shouldFocusChatInput(intent) {
-    if (intent === ChatInputFocusIntent.NAVIGATION && $(document.activeElement).is('input:visible, textarea:visible')) {
+    if (intent === ChatInputFocusIntent.NAVIGATION && isVisibleTextControl(document.activeElement)) {
         return false;
     }
     if (!isMobileHost()) {

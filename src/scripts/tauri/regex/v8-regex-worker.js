@@ -2,6 +2,37 @@
 
 import { planReplace } from './gated-replace.js';
 
+const MAX_REGEX_CACHE_ENTRIES = 256;
+/** @type {Map<string, RegExp>} */
+const compiledRegexCache = new Map();
+
+/**
+ * Returns a cached RegExp with `lastIndex` reset so repeated regex evaluations
+ * across chat messages avoid recompiling identical patterns.
+ * @param {string} pattern
+ * @param {string} flags
+ * @returns {RegExp}
+ */
+function getCompiledRegex(pattern, flags) {
+    const key = `${flags}\0${pattern}`;
+    let regex = compiledRegexCache.get(key);
+    if (regex) {
+        compiledRegexCache.delete(key);
+        compiledRegexCache.set(key, regex);
+        regex.lastIndex = 0;
+        return regex;
+    }
+    regex = new RegExp(pattern, flags);
+    if (compiledRegexCache.size >= MAX_REGEX_CACHE_ENTRIES) {
+        const oldestKey = compiledRegexCache.keys().next().value;
+        if (oldestKey !== undefined) {
+            compiledRegexCache.delete(oldestKey);
+        }
+    }
+    compiledRegexCache.set(key, regex);
+    return regex;
+}
+
 /**
  * Applies scripts whose replacement needs no main-thread macro substitution.
  * @param {{ text: string, scripts: any[] }[]} tasks
@@ -13,7 +44,8 @@ export function applyV8RegexTasks(tasks, onScriptStart) {
         let text = task.text;
 
         for (const script of task.scripts) {
-            const replace = planReplace(text, new RegExp(script.pattern, script.flags));
+            const regex = getCompiledRegex(script.pattern, script.flags);
+            const replace = planReplace(text, regex);
             if (replace === null) {
                 continue;
             }

@@ -1,5 +1,8 @@
+const SPAN_TOKEN_RE = /¨C(\d+)C/g;
+const MAX_NESTING_DEPTH = 64;
+
 /**
- * Patches showdown to unrestrictedly unhash HTML spans.
+ * Patches showdown to unrestrictedly unhash HTML spans in O(N) time with memoization.
  * @param {import('showdown')} showdown The showdown object to patch
  */
 export function addShowdownPatch(showdown) {
@@ -7,21 +10,51 @@ export function addShowdownPatch(showdown) {
         'use strict';
         text = globals.converter._dispatch('unhashHTMLSpans.before', text, options, globals);
 
-        for (var i = 0; i < globals.gHtmlSpans.length; ++i) {
-            var repText = globals.gHtmlSpans[i],
-                // limiter to prevent infinite loop (assume 10 as limit for recurse)
-                limit = 0;
+        const spans = globals.gHtmlSpans;
+        if (spans.length > 0 && text.includes('¨C')) {
+            /** @type {Array<string | undefined>} */
+            const resolved = new Array(spans.length);
+            /** @type {Uint8Array} */
+            const visiting = new Uint8Array(spans.length);
 
-            while (/¨C(\d+)C/.test(repText)) {
-                var num = RegExp.$1;
-                repText = repText.replace('¨C' + num + 'C', globals.gHtmlSpans[num]);
-                if (limit === 10000) {
-                    console.error('maximum nesting of 10000 spans reached!!!');
-                    break;
+            const resolveSpan = (index, depth) => {
+                if (resolved[index] !== undefined) {
+                    return resolved[index];
                 }
-                ++limit;
-            }
-            text = text.replace('¨C' + i + 'C', repText);
+                const raw = spans[index];
+                if (typeof raw !== 'string') {
+                    return undefined;
+                }
+                if (!raw.includes('¨C')) {
+                    resolved[index] = raw;
+                    return raw;
+                }
+                if (depth >= MAX_NESTING_DEPTH || visiting[index]) {
+                    console.error('maximum nesting of spans reached!!!');
+                    return raw;
+                }
+                visiting[index] = 1;
+                const expanded = raw.replace(SPAN_TOKEN_RE, (match, numStr) => {
+                    const nestedIndex = Number(numStr);
+                    if (nestedIndex < 0 || nestedIndex >= spans.length) {
+                        return match;
+                    }
+                    const nested = resolveSpan(nestedIndex, depth + 1);
+                    return nested === undefined ? match : nested;
+                });
+                visiting[index] = 0;
+                resolved[index] = expanded;
+                return expanded;
+            };
+
+            text = text.replace(SPAN_TOKEN_RE, (match, numStr) => {
+                const index = Number(numStr);
+                if (index < 0 || index >= spans.length) {
+                    return match;
+                }
+                const repText = resolveSpan(index, 0);
+                return repText === undefined ? match : repText;
+            });
         }
 
         text = globals.converter._dispatch('unhashHTMLSpans.after', text, options, globals);

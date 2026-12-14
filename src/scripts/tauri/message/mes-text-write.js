@@ -5,6 +5,7 @@ import {
     prepareMesTextHtmlPreservingEmbeddedRuntimes,
 } from '../../../tauri/main/adapters/embedded-runtime/message-render-transaction.js';
 import { syncElementAttributes } from './mes-text-content.js';
+import { dedupeMessageStylesInContent } from './style-dedup.js';
 import { isEmbeddedRuntimeTakeoverDisabled } from '../../../tauri/main/services/embedded-runtime/embedded-runtime-profile-state.js';
 import { getInstalledChatSurfaceController } from '../../../tauri/main/services/chat-surface/runtime.js';
 import { isChatVirtualizationEnabled } from '../../../tauri/main/services/chat-surface/chat-virtualization-state.js';
@@ -104,10 +105,6 @@ export function writeStreamingMesText(messageElement, content, blocks, { fadeIn 
  * @param {{ frontendSourceHandoffEvent?: string | null }} [options]
  */
 export function prepareMesTextHtmlWithRuntimePolicy(messageElement, html, { frontendSourceHandoffEvent = null } = {}) {
-    if (!isChatVirtualizationEnabled() && !isEmbeddedRuntimeTakeoverDisabled()) {
-        return prepareMesTextHtmlPreservingEmbeddedRuntimes(messageElement, html, { frontendSourceHandoffEvent });
-    }
-
     if (!(messageElement instanceof HTMLElement)) {
         throw new Error('replaceMesTextHtmlWithRuntimePolicy: messageElement must be an HTMLElement');
     }
@@ -115,6 +112,17 @@ export function prepareMesTextHtmlWithRuntimePolicy(messageElement, html, { fron
     const mesText = messageElement.querySelector('.mes_text');
     if (!(mesText instanceof HTMLElement)) {
         throw new Error('replaceMesTextHtmlWithRuntimePolicy: .mes_text not found');
+    }
+
+    if (!isChatVirtualizationEnabled() && !isEmbeddedRuntimeTakeoverDisabled()) {
+        const inner = prepareMesTextHtmlPreservingEmbeddedRuntimes(messageElement, html, { frontendSourceHandoffEvent });
+        return Object.freeze({
+            content: inner.content,
+            commit() {
+                dedupeMessageStylesInContent(mesText, inner.content);
+                return inner.commit();
+            },
+        });
     }
 
     const content = /** @type {HTMLElement} */ (mesText.cloneNode(false));
@@ -127,6 +135,7 @@ export function prepareMesTextHtmlWithRuntimePolicy(messageElement, html, { fron
                 throw new Error('Chat message content transaction was already committed');
             }
             committed = true;
+            dedupeMessageStylesInContent(mesText, content);
             syncElementAttributes(mesText, content);
             mesText.replaceChildren(...content.childNodes);
             return mesText;

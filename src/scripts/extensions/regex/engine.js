@@ -372,18 +372,15 @@ function isRegexScriptActiveForParams(script, { placement, isMarkdown, isPrompt,
     }
 
     if (isEdit && !script.runOnEdit) {
-        console.debug(`getRegexedString: Skipping script ${script.scriptName} because it does not run on edit`);
         return false;
     }
 
     if (typeof depth === 'number') {
         if (!isNaN(script.minDepth) && script.minDepth !== null && script.minDepth >= -1 && depth < script.minDepth) {
-            console.debug(`getRegexedString: Skipping script ${script.scriptName} because depth ${depth} is less than minDepth ${script.minDepth}`);
             return false;
         }
 
         if (!isNaN(script.maxDepth) && script.maxDepth !== null && script.maxDepth >= 0 && depth > script.maxDepth) {
-            console.debug(`getRegexedString: Skipping script ${script.scriptName} because depth ${depth} is greater than maxDepth ${script.maxDepth}`);
             return false;
         }
     }

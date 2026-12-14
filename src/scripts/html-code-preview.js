@@ -114,22 +114,35 @@ function createHeightReporter(previewId) {
         'body?body.clientHeight:0',
         ');',
         '}',
+        'let pendingFrame=0;',
+        'let lastHeight=-1;',
         'function postHeight(){',
-        'try{ parent.postMessage({ type: MESSAGE_TYPE, previewId: PREVIEW_ID, height: getHeight() }, "*"); }catch{}',
+        'pendingFrame=0;',
+        'const h=getHeight();',
+        'if(h===lastHeight)return;',
+        'lastHeight=h;',
+        'try{ parent.postMessage({ type: MESSAGE_TYPE, previewId: PREVIEW_ID, height: h }, "*"); }catch{}',
         '}',
-        'const schedule=()=>requestAnimationFrame(postHeight);',
+        'const schedule=()=>{if(!pendingFrame)pendingFrame=requestAnimationFrame(postHeight);};',
+        'let ro=null;',
         'if(typeof ResizeObserver==="function"){',
-        'const ro=new ResizeObserver(schedule);',
+        'ro=new ResizeObserver(schedule);',
         'if(document.documentElement) ro.observe(document.documentElement);',
         'if(document.body) ro.observe(document.body);',
         '}',
+        'let mo=null;',
         'if(typeof MutationObserver==="function"){',
-        'const mo=new MutationObserver(schedule);',
+        'mo=new MutationObserver(schedule);',
         'mo.observe(document.documentElement||document,{subtree:true,childList:true,attributes:true,characterData:true});',
         '}',
-        'window.addEventListener("load",postHeight);',
-        'window.addEventListener("resize",postHeight);',
-        'postHeight();',
+        'window.addEventListener("load",schedule);',
+        'window.addEventListener("resize",schedule);',
+        'window.addEventListener("pagehide",()=>{',
+        'if(pendingFrame){cancelAnimationFrame(pendingFrame);pendingFrame=0;}',
+        'if(ro){ro.disconnect();ro=null;}',
+        'if(mo){mo.disconnect();mo=null;}',
+        '});',
+        'schedule();',
         '})();',
         '</script>',
     ].join('');
@@ -184,10 +197,13 @@ function bindPreviewMessageListener() {
         }
 
         const nextHeight = Math.max(PREVIEW_HEIGHT_FALLBACK, Math.ceil(height));
-        iframe.style.height = `${nextHeight}px`;
+        const nextHeightPx = `${nextHeight}px`;
+        if (iframe.style.height !== nextHeightPx) {
+            iframe.style.height = nextHeightPx;
+        }
         const frameWrap = iframe.parentElement;
-        if (frameWrap instanceof HTMLElement) {
-            frameWrap.style.height = `${nextHeight}px`;
+        if (frameWrap instanceof HTMLElement && frameWrap.style.height !== nextHeightPx) {
+            frameWrap.style.height = nextHeightPx;
         }
     });
 }

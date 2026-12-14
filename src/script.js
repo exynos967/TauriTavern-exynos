@@ -64,6 +64,7 @@ import {
 import { getActiveIosPolicyCapabilities } from './scripts/tauritavern/ios-policy.js';
 import { applyIosPolicyUiProjection } from './scripts/tauritavern/ios-policy-ui.js';
 import { onDocumentInput } from './scripts/tauri/document-input-dispatch.js';
+import { resetMessageStyleRegistry } from './scripts/tauri/message/style-dedup.js';
 import {
     createLegacyMcpGenerationContext,
     createUnavailableLegacyMcpGenerationContext,
@@ -2630,6 +2631,59 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
     return finishMessageFormatting(input, text);
 }
 
+/** @type {RegExp | null} */
+let ENCODE_TAGS_GT_RE = null;
+const CODE_AMP_RE = /<code(.*)>[\s\S]*?<\/code>/g;
+let cachedCharNamePrefixKey = '';
+/** @type {RegExp | null} */
+let cachedCharNamePrefixRe = null;
+/** @type {{ message: any; messageId: number; text: string; name: string; isSystem: boolean; isUser: boolean; html: string } | null} */
+let lastFinalFormattedMessage = null;
+
+/** @type {DOMPurify.Config} */
+const DEFAULT_MESSAGE_SANITIZE_CONFIG = Object.freeze({
+    RETURN_DOM: false,
+    RETURN_DOM_FRAGMENT: false,
+    RETURN_TRUSTED_TYPE: false,
+    MESSAGE_SANITIZE: true,
+    ADD_TAGS: ['custom-style'],
+});
+
+function hasOwnKeys(object) {
+    if (!object || typeof object !== 'object') {
+        return false;
+    }
+    for (const _ in object) {
+        if (Object.prototype.hasOwnProperty.call(object, _)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function getCharacterNamePrefixRegex(chName) {
+    if (chName !== cachedCharNamePrefixKey || !cachedCharNamePrefixRe) {
+        cachedCharNamePrefixKey = chName;
+        cachedCharNamePrefixRe = new RegExp(`(^|\n)${escapeRegex(chName)}:`, 'g');
+    }
+    return cachedCharNamePrefixRe;
+}
+
+/**
+ * Toggles element display without triggering jQuery's `getComputedStyle` layout flush.
+ * @param {Element | null | undefined} element
+ * @param {boolean} visible
+ */
+function setElementDisplayVisible(element, visible) {
+    if (!(element instanceof HTMLElement)) {
+        return;
+    }
+    const nextDisplay = visible ? '' : 'none';
+    if (element.style.display !== nextDisplay) {
+        element.style.display = nextDisplay;
+    }
+}
+
 function finishMessageFormatting(input, mes = input?.text) {
     if (!input) return '';
     const { ch_name, isSystem, isUser } = input.context;
@@ -2642,9 +2696,13 @@ function finishMessageFormatting(input, mes = input?.text) {
     }
 
     if (!isSystem && power_user.encode_tags) {
-        mes = canUseNegativeLookbehind()
-            ? mes.replaceAll('<', '&lt;').replace(new RegExp('(?<!^|\\n\\s*)>', 'g'), '&gt;')
-            : mes.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+        if (canUseNegativeLookbehind()) {
+            ENCODE_TAGS_GT_RE ??= new RegExp('(?<!^|\\n\\s*)>', 'g');
+            ENCODE_TAGS_GT_RE.lastIndex = 0;
+            mes = mes.replaceAll('<', '&lt;').replace(ENCODE_TAGS_GT_RE, '&gt;');
+        } else {
+            mes = mes.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+        }
     }
 
     // Make sure reasoning strings are always shown, even if they include "<" or ">"
@@ -2702,34 +2760,30 @@ function finishMessageFormatting(input, mes = input?.text) {
         mes = mes.replaceAll('\\begin{align*}', '$$');
         mes = mes.replaceAll('\\end{align*}', '$$');
         mes = converter.makeHtml(mes);
-
-        mes = mes.replace(/<code(.*)>[\s\S]*?<\/code>/g, function (match) {
-            // Firefox creates extra newlines from <br>s in code blocks, so we replace them before converting newlines to <br>s.
-            return match.replace(/\n/gm, '\u0000');
-        });
-        mes = mes.replace(/\u0000/g, '\n'); // Restore converted newlines
+        if (mes.includes('\u0000')) {
+            mes = mes.replaceAll('\u0000', '\n');
+        }
         mes = mes.trim();
 
-        mes = mes.replace(/<code(.*)>[\s\S]*?<\/code>/g, function (match) {
-            return match.replace(/&amp;/g, '&');
-        });
+        if (mes.includes('<code')) {
+            CODE_AMP_RE.lastIndex = 0;
+            mes = mes.replace(CODE_AMP_RE, function (match) {
+                return match.replace(/&amp;/g, '&');
+            });
+        }
 
         mes = MessageFormatter.runStage(MessageFormatter.stage.AFTER_MARKDOWN, mes, input.context);
     }
 
     if (!power_user.allow_name2_display && ch_name && !isUser && !isSystem) {
-        mes = mes.replace(new RegExp(`(^|\n)${escapeRegex(ch_name)}:`, 'g'), '$1');
+        const nameRegex = getCharacterNamePrefixRegex(ch_name);
+        nameRegex.lastIndex = 0;
+        mes = mes.replace(nameRegex, '$1');
     }
 
-    /** @type {DOMPurify.Config} */
-    const config = {
-        RETURN_DOM: false,
-        RETURN_DOM_FRAGMENT: false,
-        RETURN_TRUSTED_TYPE: false,
-        MESSAGE_SANITIZE: true,
-        ADD_TAGS: ['custom-style'],
-        ...sanitizerOverrides,
-    };
+    const config = hasOwnKeys(sanitizerOverrides)
+        ? { ...DEFAULT_MESSAGE_SANITIZE_CONFIG, ...sanitizerOverrides }
+        : DEFAULT_MESSAGE_SANITIZE_CONFIG;
     mes = encodeStyleTags(mes);
     mes = DOMPurify.sanitize(mes, config);
     mes = decodeStyleTags(mes, { prefix: '.mes_text ' });
@@ -3395,7 +3449,10 @@ export function addCopyToCodeBlocks(messageElement) {
  */
 function updateMessageItemizedPromptButton(message, { messageId = chat.indexOf(message), messageElement = chatElement.find(`.mes[mesid="${messageId}"]`) }) {
     if (!message.is_user && hasItemizedPromptForMessage(messageId)) {
-        messageElement.find('.mes_prompt').show();
+        const promptButton = messageElement[0]?.querySelector('.mes_prompt');
+        if (promptButton instanceof HTMLElement) {
+            promptButton.style.display = '';
+        }
     }
 }
 
@@ -3438,8 +3495,25 @@ function getMessageFormattingArgs(message, messageId) {
 
 /** @param {ChatMessage} message @param {{ messageId?: number }} options */
 function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
-    return getToolMessageHTML(message, messageId)
-        ?? messageFormatting(...getMessageFormattingArgs(message, messageId));
+    const toolHtml = getToolMessageHTML(message, messageId);
+    if (toolHtml !== null) {
+        return toolHtml;
+    }
+    const args = getMessageFormattingArgs(message, messageId);
+    const cached = lastFinalFormattedMessage;
+    if (
+        cached
+        && cached.message === message
+        && cached.messageId === messageId
+        && cached.text === args[0]
+        && cached.name === args[1]
+        && Boolean(cached.isSystem) === Boolean(args[2])
+        && Boolean(cached.isUser) === Boolean(args[3])
+    ) {
+        lastFinalFormattedMessage = null;
+        return cached.html;
+    }
+    return messageFormatting(...args);
 }
 
 /**
@@ -4405,15 +4479,25 @@ export function isStreamingEnabled() {
         || (main_api == 'textgenerationwebui' && textgen_settings.streaming));
 }
 
+let isStopButtonVisible = false;
+
 function showStopButton() {
-    $('#mes_stop').css({ 'display': 'flex' });
+    isStopButtonVisible = true;
+    const stopButton = document.getElementById('mes_stop');
+    if (stopButton) {
+        stopButton.style.display = 'flex';
+    }
 }
 
 function hideStopButton() {
+    const stopButton = document.getElementById('mes_stop');
     // prevent NOOP, because hideStopButton() gets called multiple times
-    if ($('#mes_stop').css('display') !== 'none') {
-        const restoreFocus = document.activeElement === document.getElementById('mes_stop');
-        $('#mes_stop').css({ 'display': 'none' });
+    if (isStopButtonVisible || (stopButton && stopButton.style.display && stopButton.style.display !== 'none')) {
+        isStopButtonVisible = false;
+        const restoreFocus = document.activeElement === stopButton;
+        if (stopButton) {
+            stopButton.style.display = 'none';
+        }
         if (restoreFocus) focusChatInput(ChatInputFocusIntent.RESTORATION);
         eventSource.emit(event_types.GENERATION_ENDED, chat.length);
     }
@@ -4591,8 +4675,19 @@ class StreamingProcessor {
 
             if (this.messageDom instanceof HTMLElement && this.messageTextDom instanceof HTMLElement) {
                 if (isFinal) {
-                    const { name, is_system, is_user } = chat[messageId];
-                    replaceTransientMesTextHtmlWithRuntimePolicy(this.messageDom, messageFormatting(processedText, name, is_system, is_user, messageId));
+                    const msg = chat[messageId];
+                    const { name, is_system, is_user } = msg;
+                    const formattedHtml = messageFormatting(processedText, name, is_system, is_user, messageId);
+                    lastFinalFormattedMessage = {
+                        message: msg,
+                        messageId,
+                        text: processedText,
+                        name,
+                        isSystem: is_system,
+                        isUser: is_user,
+                        html: formattedHtml,
+                    };
+                    replaceTransientMesTextHtmlWithRuntimePolicy(this.messageDom, formattedHtml);
                 } else {
                     this.writeMesText(messageId, processedText);
                 }
@@ -10334,7 +10429,7 @@ export function selectRightMenuWithAnimation(selectedMenuId) {
         'rm_api_block': 'grid',
         'rm_characters_block': 'flex',
     };
-    $('#result_info').toggle(selectedMenuId === 'rm_ch_create_block');
+    setElementDisplayVisible(document.getElementById('result_info'), selectedMenuId === 'rm_ch_create_block');
     document.querySelectorAll('#right-nav-panel .right_menu').forEach((menu) => {
         $(menu).css('display', 'none');
 
@@ -10468,12 +10563,12 @@ export function select_selected_character(chid, { switchMenu = true } = {}) {
     $('#rm_button_back').css('display', 'none');
     //$("#character_import_button").css("display", "none");
     $('#create_button').attr('value', 'Save');              // what is the use case for this?
-    $('#dupe_button').show();
+    setElementDisplayVisible(document.getElementById('dupe_button'), true);
     $('#create_button_label').css('display', 'none');
-    $('#char_connections_button').show();
+    setElementDisplayVisible(document.getElementById('char_connections_button'), true);
 
     // Hide the chat scenario button if we're peeking the group member defs
-    $('#set_chat_character_settings').toggle(!selected_group);
+    setElementDisplayVisible(document.getElementById('set_chat_character_settings'), !selected_group);
 
     // Don't update the navbar name if we're peeking the group member defs
     if (!selected_group) {
@@ -10523,12 +10618,14 @@ export function select_selected_character(chid, { switchMenu = true } = {}) {
     $('#renameCharButton').css('display', '');
 
     $('#form_create').attr('actiontype', 'editcharacter');
-    $('.form_create_bottom_buttons_block .chat_lorebook_button').show();
+    document.querySelectorAll('.form_create_bottom_buttons_block .chat_lorebook_button').forEach((el) => {
+        setElementDisplayVisible(el, true);
+    });
 
     const externalMediaState = isExternalMediaAllowed();
-    $('#character_open_media_overrides').toggle(!selected_group);
-    $('#character_media_allowed_icon').toggle(externalMediaState);
-    $('#character_media_forbidden_icon').toggle(!externalMediaState);
+    setElementDisplayVisible(document.getElementById('character_open_media_overrides'), !selected_group);
+    setElementDisplayVisible(document.getElementById('character_media_allowed_icon'), externalMediaState);
+    setElementDisplayVisible(document.getElementById('character_media_forbidden_icon'), !externalMediaState);
 
     // Update some stuff about the char management dropdown
     $('#character_source').attr('disabled', !getCharacterSource(chid) ? '' : null);
@@ -11004,7 +11101,7 @@ function refreshSwipeButtonElements(messageElements, updateCounters, fade) {
 
             //If there's only one swipe, the left arrow should not be shown.
             div.classList.toggle('swipes_visible', hasSwipes || pristineGreeting);
-            swipePickerButton.toggle(canOpenSwipePicker);
+            setElementDisplayVisible(swipePickerButton[0], canOpenSwipePicker);
 
             //updateSwipeCounter does not need to be awaited, It can run a bit later.
             if (updateCounters) updateSwipeCounter(messageId, { message, messageElement: $(div) });
@@ -11013,7 +11110,7 @@ function refreshSwipeButtonElements(messageElements, updateCounters, fade) {
 
             //Hide all messages that are not swipeable.
             div.classList.remove('swipes_visible', 'last_swipe');
-            $(div).find('.mes_swipe_picker').toggle(canOpenSwipePickerForMessage(messageId));
+            setElementDisplayVisible(div.querySelector('.mes_swipe_picker'), canOpenSwipePickerForMessage(messageId));
         }
     });
 }
@@ -11287,6 +11384,8 @@ function reconcileMountedChatSurface(options = {}) {
 export function resetChatSurfaceView({ includeAuxiliary = false } = {}) {
     stylePinProjectionState = null;
     swipeableMessageId = null;
+    lastFinalFormattedMessage = null;
+    resetMessageStyleRegistry();
     return chatSurface.resetEpoch({ includeAuxiliary });
 }
 
