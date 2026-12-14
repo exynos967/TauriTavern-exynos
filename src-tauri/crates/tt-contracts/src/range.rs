@@ -16,6 +16,22 @@ impl ByteRange {
     pub const fn byte_len(&self) -> u64 {
         self.end - self.start + 1
     }
+
+    pub const fn clamp_len(self, max_len: u64) -> Self {
+        if max_len == 0 || self.byte_len() <= max_len {
+            return self;
+        }
+        Self {
+            start: self.start,
+            end: self.start.saturating_add(max_len - 1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedByteRange {
+    pub range: ByteRange,
+    pub is_open_ended: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +44,13 @@ pub fn parse_single_range_header(
     value: &str,
     total_size: u64,
 ) -> Result<ByteRange, RangeHeaderError> {
+    parse_single_range_header_detail(value, total_size).map(|parsed| parsed.range)
+}
+
+pub fn parse_single_range_header_detail(
+    value: &str,
+    total_size: u64,
+) -> Result<ParsedByteRange, RangeHeaderError> {
     let value = value.trim();
     let Some(value) = value.strip_prefix("bytes=") else {
         return Err(RangeHeaderError::Invalid);
@@ -55,7 +78,10 @@ pub fn parse_single_range_header(
 
         let start = total_size.saturating_sub(suffix_len);
 
-        return Ok(ByteRange { start, end: last });
+        return Ok(ParsedByteRange {
+            range: ByteRange { start, end: last },
+            is_open_ended: false,
+        });
     }
 
     let start: u64 = start_raw.parse().map_err(|_| RangeHeaderError::Invalid)?;
@@ -63,7 +89,8 @@ pub fn parse_single_range_header(
         return Err(RangeHeaderError::Unsatisfiable);
     }
 
-    let end = if end_raw.is_empty() {
+    let is_open_ended = end_raw.is_empty();
+    let end = if is_open_ended {
         last
     } else {
         let parsed_end: u64 = end_raw.parse().map_err(|_| RangeHeaderError::Invalid)?;
@@ -74,7 +101,10 @@ pub fn parse_single_range_header(
         return Err(RangeHeaderError::Unsatisfiable);
     }
 
-    Ok(ByteRange { start, end })
+    Ok(ParsedByteRange {
+        range: ByteRange { start, end },
+        is_open_ended,
+    })
 }
 
 #[cfg(test)]

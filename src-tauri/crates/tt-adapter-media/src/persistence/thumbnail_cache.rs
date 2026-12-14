@@ -1,10 +1,11 @@
 use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::SystemTime;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
@@ -16,7 +17,27 @@ const ANIMATED_EXTENSIONS: &[&str] = &[".apng", ".mp4", ".webm", ".avi", ".mkv",
 const THUMBNAIL_CACHE_SCHEMA: &[u8] = b"thumbnail-jpeg-v3\0";
 const JPEG_SOI_APP0_PREFIX: [u8; 4] = [0xff, 0xd8, 0xff, 0xe0];
 const JPEG_COM_MARKER: [u8; 2] = [0xff, 0xfe];
-static THUMBNAIL_COMMIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Per-thumbnail-path singleflight map so concurrent cold misses decode once without serializing reads or unrelated keys.
+static THUMBNAIL_GENERATION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+    OnceLock::new();
+
+fn acquire_thumbnail_generation_lock(thumbnail_path: &Path) -> Result<Arc<Mutex<()>>, DomainError> {
+    let table = THUMBNAIL_GENERATION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table.lock().map_err(|_| {
+        DomainError::InternalError("Thumbnail singleflight lock table is poisoned".to_string())
+    })?;
+    if let Some(existing) = guard.get(thumbnail_path).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+    // Opportunistically prune dead weak entries so the table stays bounded to active generations.
+    if guard.len() >= 64 {
+        guard.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    guard.insert(thumbnail_path.to_path_buf(), Arc::downgrade(&lock));
+    Ok(lock)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThumbnailResizeMode {
@@ -64,7 +85,7 @@ fn jpeg_comment_length(cache_identity: &[u8]) -> Result<u16, DomainError> {
     })
 }
 
-fn embed_cache_identity(jpeg: &mut Vec<u8>, cache_identity: &[u8]) -> Result<(), DomainError> {
+fn jpeg_com_insert_offset(jpeg: &[u8]) -> Result<usize, DomainError> {
     let Some(header) = jpeg.get(..6) else {
         return Err(DomainError::InternalError(
             "JPEG encoder returned a truncated thumbnail".to_string(),
@@ -86,13 +107,7 @@ fn embed_cache_identity(jpeg: &mut Vec<u8>, cache_identity: &[u8]) -> Result<(),
         ));
     }
 
-    let comment_length = jpeg_comment_length(cache_identity)?;
-    let mut comment = Vec::with_capacity(cache_identity.len() + 4);
-    comment.extend_from_slice(&JPEG_COM_MARKER);
-    comment.extend_from_slice(&comment_length.to_be_bytes());
-    comment.extend_from_slice(cache_identity);
-    jpeg.splice(insert_at..insert_at, comment);
-    Ok(())
+    Ok(insert_at)
 }
 
 fn extension_lowercase(path: &Path) -> String {
@@ -335,13 +350,16 @@ fn open_fresh_thumbnail_sync(
     thumbnail_path: &Path,
     cache_identity: &[u8],
 ) -> Result<Option<File>, DomainError> {
-    let _cache = THUMBNAIL_COMMIT_LOCK.lock().map_err(|_| {
-        DomainError::InternalError("Thumbnail cache commit lock is poisoned".to_string())
-    })?;
     open_fresh_thumbnail_unlocked(thumbnail_path, cache_identity)
 }
 
-fn write_temp_file(target_path: &Path, bytes: &[u8]) -> Result<PathBuf, DomainError> {
+fn write_temp_jpeg_with_identity(
+    target_path: &Path,
+    encoded_jpeg: &[u8],
+    cache_identity: &[u8],
+) -> Result<PathBuf, DomainError> {
+    let insert_at = jpeg_com_insert_offset(encoded_jpeg)?;
+    let comment_length = jpeg_comment_length(cache_identity)?;
     let temp_path = unique_temp_path(target_path);
     let mut temp_file = std::fs::OpenOptions::new()
         .write(true)
@@ -354,13 +372,22 @@ fn write_temp_file(target_path: &Path, bytes: &[u8]) -> Result<PathBuf, DomainEr
                 error
             ))
         })?;
-    temp_file.write_all(bytes).map_err(|error| {
-        DomainError::InternalError(format!(
+    let write_result = (|| -> std::io::Result<()> {
+        temp_file.write_all(&encoded_jpeg[..insert_at])?;
+        temp_file.write_all(&JPEG_COM_MARKER)?;
+        temp_file.write_all(&comment_length.to_be_bytes())?;
+        temp_file.write_all(cache_identity)?;
+        temp_file.write_all(&encoded_jpeg[insert_at..])
+    })();
+    if let Err(error) = write_result {
+        drop(temp_file);
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(DomainError::InternalError(format!(
             "Failed to write temporary thumbnail file '{}': {}",
             temp_path.display(),
             error
-        ))
-    })?;
+        )));
+    }
     Ok(temp_path)
 }
 
@@ -411,6 +438,16 @@ fn generate_thumbnail_sync(
     config: ThumbnailConfig,
     cache_identity: &[u8],
 ) -> Result<(), DomainError> {
+    let key_lock = acquire_thumbnail_generation_lock(thumbnail_path)?;
+    let _singleflight = key_lock.lock().map_err(|_| {
+        DomainError::InternalError("Thumbnail singleflight lock is poisoned".to_string())
+    })?;
+
+    if open_fresh_thumbnail_unlocked(thumbnail_path, cache_identity)?.is_some() {
+        ensure_source_unchanged(original_file, original_path, source_snapshot)?;
+        return Ok(());
+    }
+
     ensure_source_unchanged(original_file, original_path, source_snapshot)?;
     original_file.rewind().map_err(|error| {
         DomainError::InternalError(format!(
@@ -419,7 +456,8 @@ fn generate_thumbnail_sync(
             error
         ))
     })?;
-    let mut source_bytes = Vec::new();
+    let expected_len = usize::try_from(source_snapshot.content_length).unwrap_or(0);
+    let mut source_bytes = Vec::with_capacity(expected_len);
     (&mut *original_file)
         .take(source_snapshot.content_length.saturating_add(1))
         .read_to_end(&mut source_bytes)
@@ -445,6 +483,7 @@ fn generate_thumbnail_sync(
             error
         ))
     })?;
+    drop(source_bytes);
 
     let thumbnail_image = fit_thumbnail(source_image, config);
 
@@ -458,7 +497,7 @@ fn generate_thumbnail_sync(
             error
         ))
     })?;
-    embed_cache_identity(&mut encoded, cache_identity)?;
+    drop(thumbnail_image);
 
     if let Some(parent) = thumbnail_path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
@@ -470,17 +509,19 @@ fn generate_thumbnail_sync(
         })?;
     }
 
-    let thumbnail_temp_path = write_temp_file(thumbnail_path, &encoded)?;
+    let thumbnail_temp_path =
+        write_temp_jpeg_with_identity(thumbnail_path, &encoded, cache_identity)?;
+    drop(encoded);
 
-    let _commit = THUMBNAIL_COMMIT_LOCK.lock().map_err(|_| {
-        DomainError::InternalError("Thumbnail cache commit lock is poisoned".to_string())
-    })?;
     if open_fresh_thumbnail_unlocked(thumbnail_path, cache_identity)?.is_some() {
         let _ = std::fs::remove_file(thumbnail_temp_path);
         return Ok(());
     }
 
-    replace_file_blocking(&thumbnail_temp_path, thumbnail_path)?;
+    if let Err(error) = replace_file_blocking(&thumbnail_temp_path, thumbnail_path) {
+        let _ = std::fs::remove_file(&thumbnail_temp_path);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -768,5 +809,54 @@ mod tests {
         assert!(is_animated_webp_header(&header));
         header[20] = 0;
         assert!(!is_animated_webp_header(&header));
+    }
+
+    #[test]
+    fn concurrent_cold_thumbnail_requests_singleflight_and_produce_valid_cache() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let original_path = temp.path().join("source.png");
+        let thumbnail_path = temp.path().join("thumb.jpg");
+        ImageBuffer::from_pixel(32, 32, Rgb([20u8, 120, 220]))
+            .save(&original_path)
+            .expect("write source image");
+        let snapshot = source_snapshot(&original_path);
+        let config = ThumbnailConfig {
+            width: 16,
+            height: 16,
+            quality: 85,
+            resize_mode: ThumbnailResizeMode::Cover,
+        };
+        let identity = Arc::new(thumbnail_cache_identity(b"singleflight-v1", config));
+        let workers = 6;
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for _ in 0..workers {
+            let original_path = original_path.clone();
+            let thumbnail_path = thumbnail_path.clone();
+            let identity = Arc::clone(&identity);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let original = File::open(&original_path).expect("open source");
+                let opened = open_thumbnail_or_original_sync(
+                    original,
+                    &original_path,
+                    snapshot,
+                    &thumbnail_path,
+                    config,
+                    &identity,
+                    true,
+                )
+                .expect("materialize thumbnail");
+                matches!(opened, OpenThumbnailSource::CachedJpeg(_))
+            }));
+        }
+
+        for handle in handles {
+            assert!(handle.join().expect("thread join"));
+        }
+        let bytes = std::fs::read(&thumbnail_path).expect("read cached thumbnail");
+        image::load_from_memory(&bytes).expect("decode cached jpeg");
     }
 }

@@ -55,6 +55,7 @@ pub struct HostResourceDeliveryCapabilities {
     supports_not_modified: bool,
     streams_bodies: bool,
     max_third_party_asset_bytes: Option<u64>,
+    max_buffered_open_media_range_bytes: Option<u64>,
 }
 
 impl HostResourceDeliveryCapabilities {
@@ -63,6 +64,7 @@ impl HostResourceDeliveryCapabilities {
             supports_not_modified,
             streams_bodies: false,
             max_third_party_asset_bytes: None,
+            max_buffered_open_media_range_bytes: None,
         }
     }
 
@@ -76,8 +78,17 @@ impl HostResourceDeliveryCapabilities {
         self
     }
 
+    pub const fn with_max_buffered_open_media_range_bytes(mut self, bytes: u64) -> Self {
+        self.max_buffered_open_media_range_bytes = Some(bytes);
+        self
+    }
+
     pub const fn streams_bodies(self) -> bool {
         self.streams_bodies
+    }
+
+    pub(super) const fn max_buffered_open_media_range_bytes(self) -> Option<u64> {
+        self.max_buffered_open_media_range_bytes
     }
 
     const fn supports_not_modified(self) -> bool {

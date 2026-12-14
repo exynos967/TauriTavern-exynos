@@ -1,4 +1,4 @@
-use super::range::{RangeHeaderError, parse_single_range_header};
+use super::range::{RangeHeaderError, parse_single_range_header_detail};
 use super::response::{self, RepresentationMetadata, RetrievalDecision};
 use super::{HostResourceDeliveryCapabilities, HostResourceResponse};
 use crate::client_asset_paths::{
@@ -81,7 +81,7 @@ pub(super) fn serve_user_data_asset(
             }
         };
 
-        let range = match parse_single_range_header(header_value, total_size) {
+        let parsed_range = match parse_single_range_header_detail(header_value, total_size) {
             Ok(value) => value,
             Err(RangeHeaderError::Invalid) => {
                 return response::range_not_satisfiable("Invalid Range header", total_size);
@@ -89,6 +89,16 @@ pub(super) fn serve_user_data_asset(
             Err(RangeHeaderError::Unsatisfiable) => {
                 return response::range_not_satisfiable("Range not satisfiable", total_size);
             }
+        };
+
+        let range = if parsed_range.is_open_ended
+            && !delivery.streams_bodies()
+            && is_streamable_media_type(&opened.metadata.content_type)
+            && let Some(max_bytes) = delivery.max_buffered_open_media_range_bytes()
+        {
+            parsed_range.range.clamp_len(max_bytes)
+        } else {
+            parsed_range.range
         };
 
         return match response::body(opened, Some(range), delivery) {
@@ -131,6 +141,17 @@ fn full_response(
         }
         Err(error) => response::with_accept_ranges(store_error_response(error)),
     }
+}
+
+fn is_streamable_media_type(content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim();
+    media_type.get(..6).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("video/") || prefix.eq_ignore_ascii_case("audio/")
+    })
 }
 
 fn store_error_response(error: HostResourceStoreError) -> HostResourceResponse {
@@ -249,5 +270,24 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(store.opens.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn clamps_open_ended_media_range_for_buffered_delivery() {
+        let mut request = test_support::request(Method::GET, "/backgrounds/a.mp4");
+        request
+            .headers_mut()
+            .insert(RANGE, "bytes=0-".parse().expect("range"));
+
+        let response = serve_user_data_asset(
+            &store(),
+            &request,
+            HostResourceDeliveryCapabilities::new(true).with_max_buffered_open_media_range_bytes(2),
+        );
+
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(test_support::body_bytes(&response), b"ab");
+        assert_eq!(response.headers()[CONTENT_RANGE], "bytes 0-1/4");
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "2");
     }
 }

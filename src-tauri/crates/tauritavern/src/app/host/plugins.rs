@@ -57,24 +57,33 @@ pub(super) fn install<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<
     // Dev-only static-resource protocol for extension assets served outside the
     // production custom protocol path. It depends on HostResourceService being
     // managed by setup before the frontend can issue requests.
-    let builder = builder.register_asynchronous_uri_scheme_protocol(
-        "tt-ext",
-        move |ctx, request, responder| {
-            let app_handle = ctx.app_handle().clone();
-            let _task = tauri::async_runtime::spawn(async move {
-                let response = tauri::async_runtime::spawn_blocking(move || {
-                    handle_dev_protocol_request(&app_handle, request)
-                })
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::error!("Development resource task failed: {error}");
-                    dev_protocol_task_error_response()
-                });
+    let builder = {
+        let concurrency = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            std::thread::available_parallelism()
+                .map(|count| count.get().clamp(4, 16))
+                .unwrap_or(8),
+        ));
+        builder.register_asynchronous_uri_scheme_protocol(
+            "tt-ext",
+            move |ctx, request, responder| {
+                let app_handle = ctx.app_handle().clone();
+                let concurrency = std::sync::Arc::clone(&concurrency);
+                let _task = tauri::async_runtime::spawn(async move {
+                    let _permit = concurrency.acquire_owned().await.ok();
+                    let response = tauri::async_runtime::spawn_blocking(move || {
+                        handle_dev_protocol_request(&app_handle, request)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::error!("Development resource task failed: {error}");
+                        dev_protocol_task_error_response()
+                    });
 
-                responder.respond(response);
-            });
-        },
-    );
+                    responder.respond(response);
+                });
+            },
+        )
+    };
 
     builder
 }

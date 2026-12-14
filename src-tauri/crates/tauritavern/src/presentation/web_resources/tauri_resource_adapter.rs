@@ -23,6 +23,8 @@ const WRY_DELIVERY: HostResourceDeliveryCapabilities = resource_delivery(false);
 #[cfg(any(dev, debug_assertions))]
 const DEV_IPC_DELIVERY: HostResourceDeliveryCapabilities = resource_delivery(true);
 
+const BUFFERED_OPEN_MEDIA_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+
 const fn resource_delivery(over_ipc: bool) -> HostResourceDeliveryCapabilities {
     let delivery = match HOST_IDENTITY.platform {
         HostPlatform::Android if over_ipc => HostResourceDeliveryCapabilities::new(false),
@@ -34,6 +36,11 @@ const fn resource_delivery(over_ipc: bool) -> HostResourceDeliveryCapabilities {
         | HostPlatform::Linux
         | HostPlatform::Ios
         | HostPlatform::Ohos => HostResourceDeliveryCapabilities::new(true),
+    };
+    let delivery = if delivery.streams_bodies() {
+        delivery
+    } else {
+        delivery.with_max_buffered_open_media_range_bytes(BUFFERED_OPEN_MEDIA_RANGE_BYTES)
     };
     match HOST_IDENTITY.kind {
         HostKind::Mobile if !delivery.streams_bodies() => {
