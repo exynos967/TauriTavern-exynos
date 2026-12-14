@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -189,9 +190,15 @@ impl FileCharacterRepository {
 #[async_trait]
 impl CharacterRepository for FileCharacterRepository {
     async fn find_by_name(&self, name: &str) -> Result<Character, DomainError> {
+        self.find_shared_by_name(name)
+            .await
+            .map(|character| (*character).clone())
+    }
+
+    async fn find_shared_by_name(&self, name: &str) -> Result<Arc<Character>, DomainError> {
         let cached = {
             let cache = self.memory_cache.lock().await;
-            cache.get(name)
+            cache.get_shared(name)
         };
 
         if let Some(character) = cached
@@ -208,10 +215,10 @@ impl CharacterRepository for FileCharacterRepository {
             )));
         }
 
-        let character = self.read_character_from_file(&file_path).await?;
+        let character = Arc::new(self.read_character_from_file(&file_path).await?);
 
         let mut cache = self.memory_cache.lock().await;
-        cache.set(name.to_string(), character.clone());
+        cache.set_shared(name.to_string(), Arc::clone(&character));
 
         Ok(character)
     }

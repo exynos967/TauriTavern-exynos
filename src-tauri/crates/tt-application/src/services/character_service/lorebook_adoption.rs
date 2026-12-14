@@ -124,9 +124,12 @@ impl CharacterService {
         character: &Character,
         previous: &str,
     ) -> Result<LorebookAdoptionPlan, ApplicationError> {
-        let Some(embedded) = character.data.character_book.as_ref() else {
+        let Some(embedded_raw) = character.data.character_book.as_ref() else {
             return Ok(LorebookAdoptionPlan::None);
         };
+        let embedded: Value = serde_json::from_str(embedded_raw.get()).map_err(|error| {
+            ApplicationError::ValidationError(format!("Embedded lorebook JSON is invalid: {error}"))
+        })?;
         let incoming_name = embedded
             .get("name")
             .and_then(Value::as_str)
@@ -139,7 +142,7 @@ impl CharacterService {
                 "Embedded lorebook name is invalid".to_string(),
             ));
         }
-        let world_info = character_book_to_world_info(embedded)?;
+        let world_info = character_book_to_world_info(&embedded)?;
         let current = self.world_info_repository.get_world_info(previous).await?;
         let can_update = Self::is_lorebook_update_target(previous, &incoming_name)?;
         let differs = current

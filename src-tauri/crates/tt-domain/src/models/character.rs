@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value, json};
 
 use crate::models::filename::sanitize_filename;
@@ -55,6 +56,8 @@ pub struct Character {
     #[serde(skip)]
     pub json_data: Option<String>,
     #[serde(skip)]
+    pub has_raw_spec: bool,
+    #[serde(skip)]
     pub shallow: bool,
 }
 
@@ -79,7 +82,7 @@ pub struct CharacterData {
 
     pub extensions: CharacterExtensions,
 
-    pub character_book: Option<serde_json::Value>,
+    pub character_book: Option<Box<RawValue>>,
 }
 
 /// Open SillyTavern/third-party extension object.
@@ -231,7 +234,7 @@ impl CharacterData {
             extensions: CharacterExtensions::from_card_value(field("extensions")),
             character_book: field("character_book")
                 .filter(|value| !value.is_null())
-                .cloned(),
+                .and_then(|value| to_raw_value(value).ok()),
         }
     }
 }
@@ -271,6 +274,7 @@ impl Character {
             talkativeness: projected_number(field("talkativeness")).unwrap_or(0.0),
             fav: projected_bool(field("fav")),
             data: CharacterData::from_card_value(field("data"), field("alternate_greetings")),
+            has_raw_spec: object.contains_key("spec"),
             ..Default::default()
         })
     }
@@ -371,6 +375,7 @@ impl Character {
 
         self.data.character_book = None;
         self.json_data = None;
+        self.has_raw_spec = false;
         self.shallow = true;
 
         self
@@ -396,7 +401,10 @@ mod tests {
         character.data.post_history_instructions = "jailbreak".to_string();
         character.data.alternate_greetings = vec!["hi".to_string()];
         character.data.group_only_greetings = vec!["group-hi".to_string()];
-        character.data.character_book = Some(serde_json::json!({ "entries": { "1": {} } }));
+        character.data.character_book = Some(
+            serde_json::value::RawValue::from_string(r#"{"entries":{"1":{}}}"#.to_string())
+                .expect("valid raw json"),
+        );
         character.data.extensions.insert(
             "regex_scripts".to_string(),
             serde_json::json!([{ "replaceString": "x".repeat(1024) }]),

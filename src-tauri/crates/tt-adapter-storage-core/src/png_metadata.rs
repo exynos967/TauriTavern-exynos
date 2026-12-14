@@ -80,7 +80,14 @@ pub fn read_next_png_chunk<'a>(
 }
 
 fn decode_latin1(bytes: &[u8]) -> String {
-    bytes.iter().copied().map(char::from).collect()
+    if bytes.is_ascii() {
+        return String::from_utf8(bytes.to_vec()).expect("ASCII bytes are valid UTF-8");
+    }
+    let mut output = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        output.push(char::from(byte));
+    }
+    output
 }
 
 fn split_keyword<'a>(
@@ -273,14 +280,27 @@ pub fn read_preferred_text_chunk(
         ) {
             let alloc_size = usize::try_from(size)
                 .map_err(|_| DomainError::InvalidData("PNG chunk too large".into()))?;
-            let mut data = vec![0; alloc_size];
-            reader.read_exact(&mut data).map_err(io_error)?;
-            if let Some(keyword) = text_chunk_keyword(chunk_type, &data)?
+            // PNG keywords are at most 79 bytes followed by NUL; inspect only the prefix
+            // so unrelated large text chunks can be skipped without reading or allocating them.
+            let prefix_len = alloc_size.min(80);
+            let mut prefix = [0u8; 80];
+            reader
+                .read_exact(&mut prefix[..prefix_len])
+                .map_err(io_error)?;
+            let keyword = text_chunk_keyword(chunk_type, &prefix[..prefix_len])?;
+            if let Some(keyword) = keyword
                 && let Some(index) = keywords
                     .iter()
                     .position(|key| keyword.eq_ignore_ascii_case(key.as_bytes()))
                 && index < priority
             {
+                let mut data = vec![0; alloc_size];
+                data[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
+                if alloc_size > prefix_len {
+                    reader
+                        .read_exact(&mut data[prefix_len..])
+                        .map_err(io_error)?;
+                }
                 selected = parse_text_chunk(chunk_type, &data)?;
                 if index == 0 {
                     return Ok(selected);
@@ -348,5 +368,19 @@ mod tests {
         let err = read_preferred_text_chunk(Cursor::new(png), &["ccv3", "chara"])
             .expect_err("overflowing chunk length must fail");
         assert!(matches!(err, DomainError::InvalidData(_)), "{err:?}");
+    }
+
+    #[test]
+    fn read_preferred_text_chunk_skips_unrelated_large_text_chunks() {
+        let mut png = PNG_SIGNATURE.to_vec();
+        write_text_chunk(&mut png, "parameters", &"x".repeat(128 * 1024));
+        write_text_chunk(&mut png, "ccv3", "expected-payload");
+        write_chunk(&mut png, CHUNK_TYPE_IEND, &[]);
+
+        let found = read_preferred_text_chunk(Cursor::new(png), &["ccv3", "chara"])
+            .expect("read preferred chunk")
+            .expect("ccv3 chunk");
+        assert_eq!(found.keyword, "ccv3");
+        assert_eq!(found.text, "expected-payload");
     }
 }

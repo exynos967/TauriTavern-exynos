@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::avatar_images::ImageCrop;
 pub use tt_contracts::character::{
@@ -15,6 +16,11 @@ use tt_domain::models::character::Character;
 pub trait CharacterRepository: Send + Sync {
     /// Find a character by its file name (without extension)
     async fn find_by_name(&self, name: &str) -> Result<Character, DomainError>;
+
+    /// Find a shared reference to a character by its file name, avoiding full clones on cache hit.
+    async fn find_shared_by_name(&self, name: &str) -> Result<Arc<Character>, DomainError> {
+        self.find_by_name(name).await.map(Arc::new)
+    }
 
     /// Find all characters in the repository
     async fn find_all(&self, shallow: bool) -> Result<Vec<Character>, DomainError>;

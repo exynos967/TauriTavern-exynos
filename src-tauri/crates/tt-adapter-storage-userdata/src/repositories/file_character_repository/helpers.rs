@@ -1,4 +1,6 @@
-use serde_json::Value;
+use serde_json::value::RawValue;
+use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -228,18 +230,81 @@ impl FileCharacterRepository {
     }
 
     pub(crate) fn decode_character(json_data: String) -> Result<Character, DomainError> {
-        let raw_value: Value = serde_json::from_str(&json_data).map_err(|e| {
-            DomainError::InvalidData(format!("Failed to parse character data: {}", e))
-        })?;
+        let (raw_value, raw_character_book) = Self::parse_card_keeping_raw_book(&json_data)?;
         let mut character = Character::from_card_value(&raw_value).ok_or_else(|| {
             DomainError::InvalidData("Character payload must be a JSON object".to_string())
         })?;
+        if let Some(book) = raw_character_book {
+            character.data.character_book = Some(book);
+        }
         Self::sync_canonical_data_fields(&mut character, &raw_value);
         Self::normalize_imported_character(&mut character)?;
         character.data_size = Self::calculate_character_data_size(&raw_value, &character);
         character.json_data = Some(json_data);
 
         Ok(character)
+    }
+
+    /// Parses the character card into a JSON object while keeping `data.character_book`
+    /// as an opaque `RawValue` so large embedded lorebooks are not expanded into `Value` trees.
+    fn parse_card_keeping_raw_book(
+        json_data: &str,
+    ) -> Result<(Value, Option<Box<RawValue>>), DomainError> {
+        let top_fields: HashMap<String, &RawValue> =
+            serde_json::from_str(json_data).map_err(|e| {
+                DomainError::InvalidData(format!("Failed to parse character data: {}", e))
+            })?;
+
+        let mut root_map = Map::with_capacity(top_fields.len());
+        let mut raw_book: Option<Box<RawValue>> = None;
+
+        for (key, raw) in top_fields {
+            if key == "data" && raw.get().starts_with('{') {
+                let data_fields: HashMap<String, &RawValue> = serde_json::from_str(raw.get())
+                    .map_err(|e| {
+                        DomainError::InvalidData(format!("Failed to parse character data: {}", e))
+                    })?;
+                let mut data_map = Map::with_capacity(data_fields.len());
+                for (data_key, data_raw) in data_fields {
+                    if data_key == "character_book" {
+                        let text = data_raw.get();
+                        if text == "null" {
+                            data_map.insert(data_key, Value::Null);
+                        } else if text.starts_with('{') {
+                            raw_book = Some(data_raw.to_owned());
+                            // Empty object preserves exact `js_string_len` ("[object Object]" == 15)
+                            // without parsing potentially hundreds of KiB of lorebook entries.
+                            data_map.insert(data_key, Value::Object(Map::new()));
+                        } else {
+                            let parsed: Value = serde_json::from_str(text).map_err(|e| {
+                                DomainError::InvalidData(format!(
+                                    "Failed to parse character data: {}",
+                                    e
+                                ))
+                            })?;
+                            raw_book = Some(data_raw.to_owned());
+                            data_map.insert(data_key, parsed);
+                        }
+                    } else {
+                        let parsed: Value = serde_json::from_str(data_raw.get()).map_err(|e| {
+                            DomainError::InvalidData(format!(
+                                "Failed to parse character data: {}",
+                                e
+                            ))
+                        })?;
+                        data_map.insert(data_key, parsed);
+                    }
+                }
+                root_map.insert(key, Value::Object(data_map));
+            } else {
+                let parsed: Value = serde_json::from_str(raw.get()).map_err(|e| {
+                    DomainError::InvalidData(format!("Failed to parse character data: {}", e))
+                })?;
+                root_map.insert(key, parsed);
+            }
+        }
+
+        Ok((Value::Object(root_map), raw_book))
     }
 
     pub(crate) async fn with_file_facts(

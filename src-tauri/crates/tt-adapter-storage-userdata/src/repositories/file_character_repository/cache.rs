@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -33,7 +34,7 @@ pub(crate) struct CharacterShallowIndexCache {
 
 /// Memory cache for character data.
 pub(crate) struct MemoryCache {
-    characters: HashMap<String, (Character, Instant)>,
+    characters: HashMap<String, (Arc<Character>, Instant)>,
     capacity: usize,
     ttl: Duration,
 }
@@ -47,17 +48,21 @@ impl MemoryCache {
         }
     }
 
-    pub(crate) fn get(&self, name: &str) -> Option<Character> {
+    pub(crate) fn get_shared(&self, name: &str) -> Option<Arc<Character>> {
         if let Some((character, timestamp)) = self.characters.get(name)
             && timestamp.elapsed() < self.ttl
         {
-            return Some(character.clone());
+            return Some(Arc::clone(character));
         }
 
         None
     }
 
-    pub(crate) fn set(&mut self, name: String, character: Character) {
+    pub(crate) fn get(&self, name: &str) -> Option<Character> {
+        self.get_shared(name).map(|character| (*character).clone())
+    }
+
+    pub(crate) fn set_shared(&mut self, name: String, character: Arc<Character>) {
         if self.characters.len() >= self.capacity
             && !self.characters.contains_key(&name)
             && let Some((oldest_key, _)) = self
@@ -70,6 +75,10 @@ impl MemoryCache {
         }
 
         self.characters.insert(name, (character, Instant::now()));
+    }
+
+    pub(crate) fn set(&mut self, name: String, character: Character) {
+        self.set_shared(name, Arc::new(character));
     }
 
     pub(crate) fn remove(&mut self, name: &str) {
@@ -101,14 +110,14 @@ mod tests {
         cache.characters.insert(
             "old".to_string(),
             (
-                character("old"),
+                Arc::new(character("old")),
                 now.checked_sub(Duration::from_secs(10))
                     .expect("old timestamp should be representable"),
             ),
         );
         cache
             .characters
-            .insert("new".to_string(), (character("new"), now));
+            .insert("new".to_string(), (Arc::new(character("new")), now));
 
         cache.set("third".to_string(), character("third"));
 

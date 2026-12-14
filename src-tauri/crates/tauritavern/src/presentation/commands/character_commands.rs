@@ -39,18 +39,21 @@ pub async fn get_all_characters(
 pub async fn get_character(
     name: String,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<CharacterDto, CommandError> {
+) -> Result<tauri::ipc::Response, CommandError> {
     log_command(format!("get_character {}", name));
 
-    app_state
+    let json = app_state
         .services
         .character_service
-        .get_character(&name)
+        .get_character_json(&name)
         .await
         .map_err(map_command_error(format!(
             "Failed to get character {}",
             name
-        )))
+        )))?;
+    Ok(tauri::ipc::Response::new(
+        tauri::ipc::InvokeResponseBody::Json(json.as_ref().clone()),
+    ))
 }
 
 #[tauri::command]
