@@ -1,11 +1,14 @@
-use std::io::SeekFrom;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use tokio::fs::{self, File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::fs::{self, OpenOptions};
+use tokio::io::AsyncWriteExt;
 
+use tt_adapter_storage_core::reverse_jsonl::ReverseJsonlReader;
 use tt_domain::errors::DomainError;
 use tt_domain::models::agent::AgentModelRole;
 use tt_domain::models::agent::profile::{AgentProfileDefinition, deserialize_profile_definition};
@@ -14,12 +17,58 @@ use tt_domain::models::agent::session::{
 };
 use tt_ports::repositories::agent_run_repository::AgentRunRepository;
 use tt_ports::repositories::agent_session_repository::{
-    AgentSessionMessageReadQuery, AgentSessionRepository,
+    AgentSessionMessageReadQuery, AgentSessionPage, AgentSessionRepository,
 };
 
 use super::FileAgentRepository;
 use super::run_prune_store::remove_index_file_if_exists;
 use super::workspace_fs::SESSION_WORKSPACE_DIRECTORIES;
+
+const SESSION_HISTORY_INDEX_CAPACITY: usize = 32;
+const SPARSE_ANCHOR_STRIDE: u64 = 16;
+
+#[derive(Clone, Debug)]
+pub(super) struct SessionHistoryIndex {
+    file_len: u64,
+    modified_nanos: u128,
+    last_seq: u64,
+    /// Sorted by ascending `seq`: `(seq, file_end_offset_after_newline)`.
+    anchors: Vec<(u64, u64)>,
+}
+
+impl SessionHistoryIndex {
+    fn record_anchor(&mut self, seq: u64, end_offset: u64) {
+        if seq == 0 || (seq % SPARSE_ANCHOR_STRIDE != 0 && seq != self.last_seq) {
+            return;
+        }
+        match self.anchors.binary_search_by_key(&seq, |(s, _)| *s) {
+            Ok(pos) => self.anchors[pos] = (seq, end_offset),
+            Err(pos) => self.anchors.insert(pos, (seq, end_offset)),
+        }
+    }
+
+    /// Finds the closest anchor with `anchor_seq >= target_seq`, returning `(anchor_seq, end_offset)`.
+    fn anchor_for_before_seq(&self, before_seq: u64) -> Option<(u64, u64)> {
+        let target = before_seq.saturating_sub(1);
+        let pos = self.anchors.partition_point(|(seq, _)| *seq < target);
+        self.anchors.get(pos).copied()
+    }
+}
+
+fn history_file_stamp(path: &Path) -> std::io::Result<Option<(u64, u128)>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            let modified_nanos = metadata
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            Ok(Some((metadata.len(), modified_nanos)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
 
 #[async_trait]
 impl AgentSessionRepository for FileAgentRepository {
@@ -180,6 +229,9 @@ impl AgentSessionRepository for FileAgentRepository {
                 sequences.remove(run_id);
             }
         }
+        if let Ok(mut index) = self.session_history_index.lock() {
+            index.remove(session_id);
+        }
         match fs::remove_dir_all(&directory).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -244,6 +296,28 @@ impl AgentSessionRepository for FileAgentRepository {
                 error,
             ));
         }
+        if let Ok(Some((file_len, modified_nanos))) = history_file_stamp(&path)
+            && let Ok(mut cache) = self.session_history_index.lock()
+        {
+            if let Some(existing) = cache.get_mut(session_id) {
+                existing.file_len = file_len;
+                existing.modified_nanos = modified_nanos;
+                existing.last_seq = entry.seq;
+                existing.record_anchor(entry.seq, file_len);
+            } else {
+                if cache.len() >= SESSION_HISTORY_INDEX_CAPACITY {
+                    cache.clear();
+                }
+                let mut created = SessionHistoryIndex {
+                    file_len,
+                    modified_nanos,
+                    last_seq: entry.seq,
+                    anchors: Vec::new(),
+                };
+                created.record_anchor(entry.seq, file_len);
+                cache.insert(session_id.to_owned(), created);
+            }
+        }
         if entry.message.role == AgentModelRole::User && entry.origin.is_none() {
             session.record_user_message(&entry.message, entry.created_at);
             self.records
@@ -266,22 +340,41 @@ impl AgentSessionRepository for FileAgentRepository {
             .await;
         let _guard = lock.read().await;
         self.load_session(session_id).await?;
-        self.read_session_message_page(session_id, query).await
+        let (messages, _) = self.read_session_message_page(session_id, query).await?;
+        Ok(messages)
     }
 
     async fn session_last_seq(&self, session_id: &str) -> Result<u64, DomainError> {
         let lock = self
             .workspace_lock(&format!("session-history:{session_id}"))
             .await;
-        let _guard = lock.write().await;
+        let _guard = lock.read().await;
         self.load_session(session_id).await?;
         self.last_session_seq_locked(session_id).await
+    }
+
+    async fn read_session_page(
+        &self,
+        session_id: &str,
+        query: AgentSessionMessageReadQuery,
+    ) -> Result<AgentSessionPage, DomainError> {
+        let lock = self
+            .workspace_lock(&format!("session-history:{session_id}"))
+            .await;
+        let _guard = lock.read().await;
+        let session = self.load_session(session_id).await?;
+        let (messages, last_seq) = self.read_session_message_page(session_id, query).await?;
+        Ok(AgentSessionPage {
+            session,
+            messages,
+            last_seq,
+        })
     }
 }
 
 impl FileAgentRepository {
     async fn last_session_seq_locked(&self, session_id: &str) -> Result<u64, DomainError> {
-        let page = self
+        let (_, last_seq) = self
             .read_session_message_page(
                 session_id,
                 AgentSessionMessageReadQuery {
@@ -290,140 +383,171 @@ impl FileAgentRepository {
                 },
             )
             .await?;
-        Ok(page.last().map_or(0, |entry| entry.seq))
+        Ok(last_seq)
     }
 
     async fn read_session_message_page(
         &self,
         session_id: &str,
         query: AgentSessionMessageReadQuery,
-    ) -> Result<Vec<AgentSessionMessage>, DomainError> {
+    ) -> Result<(Vec<AgentSessionMessage>, u64), DomainError> {
         if query.limit == 0 {
             return Err(DomainError::InvalidData(
                 "Session history limit must be positive".into(),
             ));
         }
         let path = self.session_dir(session_id)?.join("history.jsonl");
-        let read_error = |error| DomainError::file_io("read session history", session_id, error);
-        let Some(mut history) = HistoryFromEnd::open(&path).await.map_err(read_error)? else {
-            return Ok(Vec::new());
-        };
-        if history.pending.last().is_some_and(|byte| *byte != b'\n') {
-            return Err(DomainError::InvalidData(format!(
-                "Incomplete session history record: {}",
-                path.display()
-            )));
+        let session_id_owned = session_id.to_owned();
+        let index_cache = Arc::clone(&self.session_history_index);
+        tokio::task::spawn_blocking(move || {
+            read_session_message_page_blocking(&path, &session_id_owned, query, &index_cache)
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Session history read task failed: {error}"))
+        })?
+    }
+}
+
+fn read_session_message_page_blocking(
+    path: &Path,
+    session_id: &str,
+    query: AgentSessionMessageReadQuery,
+    index_cache: &StdMutex<HashMap<String, SessionHistoryIndex>>,
+) -> Result<(Vec<AgentSessionMessage>, u64), DomainError> {
+    let read_error = |error| DomainError::file_io("read session history", session_id, error);
+    let Some((file_len, modified_nanos)) = history_file_stamp(path).map_err(read_error)? else {
+        if let Ok(mut cache) = index_cache.lock() {
+            cache.remove(session_id);
         }
-        let out_of_sequence = |expected: u64, found: &dyn std::fmt::Display| {
+        return Ok((Vec::new(), 0));
+    };
+    if file_len == 0 {
+        return Ok((Vec::new(), 0));
+    }
+
+    let cached_snapshot = index_cache.lock().ok().and_then(|cache| {
+        cache
+            .get(session_id)
+            .filter(|idx| idx.file_len == file_len && idx.modified_nanos == modified_nanos)
+            .cloned()
+    });
+
+    let (mut history, mut next_seq, mut known_last_seq) = if let Some(before) = query.before_seq
+        && let Some(cached) = cached_snapshot.as_ref()
+        && let Some((anchor_seq, anchor_offset)) = cached.anchor_for_before_seq(before)
+        && anchor_offset <= file_len
+    {
+        let Some(reader) = ReverseJsonlReader::open_at(path, anchor_offset).map_err(read_error)?
+        else {
+            return Ok((Vec::new(), 0));
+        };
+        (reader, Some(anchor_seq), Some(cached.last_seq))
+    } else {
+        let Some(reader) = ReverseJsonlReader::open(path).map_err(read_error)? else {
+            return Ok((Vec::new(), 0));
+        };
+        (reader, None, None)
+    };
+
+    if !history.ends_with_newline() {
+        return Err(DomainError::InvalidData(format!(
+            "Incomplete session history record: {}",
+            path.display()
+        )));
+    }
+    let out_of_sequence = |expected: u64, found: &dyn std::fmt::Display| {
+        DomainError::InvalidData(format!(
+            "Invalid session history sequence in {}: expected {expected}, found {found}",
+            path.display()
+        ))
+    };
+
+    let mut page = Vec::with_capacity(query.limit.min(256));
+    let mut observed_anchors: Vec<(u64, u64)> = Vec::new();
+    let mut record_anchor = |seq: u64, end_offset: u64, last_seq: u64| {
+        if seq > 0 && (seq % SPARSE_ANCHOR_STRIDE == 0 || seq == last_seq) {
+            observed_anchors.push((seq, end_offset));
+        }
+    };
+
+    while page.len() < query.limit {
+        // Records after the requested window are only counted: line n holds seq n.
+        if let Some(seq) = next_seq
+            && seq > 0
+            && query.before_seq.is_some_and(|before| seq >= before)
+        {
+            let Some(end_offset) = history.skip_previous().map_err(read_error)? else {
+                return Err(out_of_sequence(seq, &"the start of the file"));
+            };
+            if let Some(last) = known_last_seq {
+                record_anchor(seq, end_offset, last);
+            }
+            next_seq = Some(seq - 1);
+            continue;
+        }
+
+        let record = history.previous_line().map_err(read_error)?;
+        let Some((end_offset, record)) = record else {
+            if let Some(seq @ 1..) = next_seq {
+                return Err(out_of_sequence(seq, &"the start of the file"));
+            }
+            break;
+        };
+        if next_seq == Some(0) {
+            return Err(out_of_sequence(0, &"a record before seq 1"));
+        }
+
+        let entry: AgentSessionMessage = serde_json::from_slice(record).map_err(|error| {
             DomainError::InvalidData(format!(
-                "Invalid session history sequence in {}: expected {expected}, found {found}",
+                "Invalid session history in {}: {error}",
                 path.display()
             ))
-        };
-        let mut page = Vec::new();
-        // The seq of the next record back, known once the last record is read.
-        let mut next_seq = None;
-        while page.len() < query.limit {
-            let record = history.previous().await.map_err(read_error)?;
-            let Some(record) = record else {
-                if let Some(seq @ 1..) = next_seq {
-                    return Err(out_of_sequence(seq, &"the start of the file"));
-                }
-                break;
-            };
-            if next_seq == Some(0) {
-                return Err(out_of_sequence(0, &"a record before seq 1"));
-            }
-            // Records after the page are only counted: line n holds seq n.
-            if let Some(seq) = next_seq
-                && query.before_seq.is_some_and(|before| seq >= before)
+        })?;
+        if entry.seq == 0 || next_seq.is_some_and(|seq| seq != entry.seq) {
+            return Err(out_of_sequence(next_seq.unwrap_or(1), &entry.seq));
+        }
+        let last_seq = *known_last_seq.get_or_insert(entry.seq);
+        record_anchor(entry.seq, end_offset, last_seq);
+        next_seq = Some(entry.seq - 1);
+        if query.before_seq.is_none_or(|before| entry.seq < before) {
+            page.push(entry);
+        }
+    }
+
+    page.reverse();
+    let last_seq = known_last_seq.unwrap_or(0);
+    if last_seq > 0
+        && let Ok(mut cache) = index_cache.lock()
+    {
+        let entry = match cache.get_mut(session_id) {
+            Some(existing)
+                if existing.file_len == file_len && existing.modified_nanos == modified_nanos =>
             {
-                next_seq = Some(seq - 1);
-                continue;
+                existing
             }
-            let entry: AgentSessionMessage = serde_json::from_slice(&record).map_err(|error| {
-                DomainError::InvalidData(format!(
-                    "Invalid session history in {}: {error}",
-                    path.display()
-                ))
-            })?;
-            if entry.seq == 0 || next_seq.is_some_and(|seq| seq != entry.seq) {
-                return Err(out_of_sequence(next_seq.unwrap_or(1), &entry.seq));
+            _ => {
+                if cache.len() >= SESSION_HISTORY_INDEX_CAPACITY && !cache.contains_key(session_id)
+                {
+                    cache.clear();
+                }
+                cache.insert(
+                    session_id.to_owned(),
+                    SessionHistoryIndex {
+                        file_len,
+                        modified_nanos,
+                        last_seq,
+                        anchors: Vec::new(),
+                    },
+                );
+                cache.get_mut(session_id).expect("just inserted")
             }
-            next_seq = Some(entry.seq - 1);
-            if query.before_seq.is_none_or(|before| entry.seq < before) {
-                page.push(entry);
-            }
-        }
-        page.reverse();
-        Ok(page)
-    }
-}
-
-/// Reads a JSONL file back from its end, one `\n`-terminated record at a time.
-struct HistoryFromEnd {
-    file: File,
-    /// File offset of `pending`.
-    offset: u64,
-    /// Bytes not yet returned, ending with the newline of the next record back.
-    pending: Vec<u8>,
-}
-
-impl HistoryFromEnd {
-    const BLOCK: u64 = 64 * 1024;
-
-    async fn open(path: &Path) -> std::io::Result<Option<Self>> {
-        let file = match File::open(path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
         };
-        let offset = file.metadata().await?.len();
-        let mut history = Self {
-            file,
-            offset,
-            pending: Vec::new(),
-        };
-        if offset > 0 {
-            history.read_block().await?;
-        }
-        Ok(Some(history))
-    }
-
-    /// Prepends the block before `pending`; returns its length. A block is at least as long as `pending`, so the
-    /// bytes copied for a long record stay linear in its length.
-    async fn read_block(&mut self) -> std::io::Result<usize> {
-        let start = self
-            .offset
-            .saturating_sub(Self::BLOCK.max(self.pending.len() as u64));
-        let read = (self.offset - start) as usize;
-        let mut block = vec![0; read + self.pending.len()];
-        block[read..].copy_from_slice(&self.pending);
-        self.file.seek(SeekFrom::Start(start)).await?;
-        self.file.read_exact(&mut block[..read]).await?;
-        self.pending = block;
-        self.offset = start;
-        Ok(read)
-    }
-
-    /// The record before those already returned, without its newline.
-    async fn previous(&mut self) -> std::io::Result<Option<Vec<u8>>> {
-        // The newline before the record's own ends the record before it.
-        let Some(mut unsearched) = self.pending.len().checked_sub(1) else {
-            return Ok(None);
-        };
-        loop {
-            if let Some(index) = memchr::memrchr(b'\n', &self.pending[..unsearched]) {
-                let mut record = self.pending.split_off(index + 1);
-                record.pop();
-                return Ok(Some(record));
-            }
-            if self.offset == 0 {
-                let mut record = std::mem::take(&mut self.pending);
-                record.pop();
-                return Ok(Some(record));
-            }
-            unsearched = self.read_block().await?;
+        entry.last_seq = last_seq;
+        for (seq, end_offset) in observed_anchors {
+            entry.record_anchor(seq, end_offset);
         }
     }
+
+    Ok((page, last_seq))
 }

@@ -33,7 +33,12 @@ impl FileWorldInfoRepository {
         let staging_dir = worlds_dir.with_file_name(".staging").join("world-info");
         Self {
             worlds_dir,
-            commit_sessions: CommitSessions::new(staging_dir, page, max_frame_bytes),
+            commit_sessions: CommitSessions::with_memory_buffer(
+                staging_dir,
+                page,
+                max_frame_bytes,
+                usize::try_from(max_frame_bytes).unwrap_or(4 * 1024 * 1024),
+            ),
         }
     }
 
@@ -186,13 +191,11 @@ impl WorldInfoRepository for FileWorldInfoRepository {
     async fn finish_commit(&self, session_id: &str, expected_size: u64) -> Result<(), DomainError> {
         self.commit_sessions
             .finish(session_id, expected_size, |session| async move {
-                let source = session.stage.path().to_owned();
                 let publish_path = session.stage.publish_path();
-                drop(session);
+                let stage = session.stage;
                 let worlds = self.worlds_dir.clone();
                 tokio::task::spawn_blocking(move || {
-                    let bytes = std::fs::read(&source)
-                        .map_err(|error| commit::io_error(&source, "read", error))?;
+                    let bytes = stage.take_bytes_blocking()?;
                     let (name, document) = document::replacement(&bytes)?;
                     let target = worlds.join(world_file_name(&name)?);
                     commit::publish(&publish_path, &target, document)

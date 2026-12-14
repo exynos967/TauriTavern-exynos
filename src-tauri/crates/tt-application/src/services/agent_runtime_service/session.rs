@@ -129,14 +129,14 @@ impl AgentRuntimeService {
                 "agent.session_page_limit_invalid: limit must be between 1 and 200".into(),
             ));
         }
-        let session = self
+        let tt_ports::repositories::agent_session_repository::AgentSessionPage {
+            session,
+            mut messages,
+            last_seq,
+        } = self
             .session_repository
-            .load_session(&dto.session_id)
-            .await?;
-        let mut messages = self
-            .session_repository
-            .read_session_messages(
-                &session.id,
+            .read_session_page(
+                &dto.session_id,
                 AgentSessionMessageReadQuery {
                     before_seq: dto.before_seq,
                     limit: limit + 1,
@@ -149,10 +149,6 @@ impl AgentRuntimeService {
         } else {
             None
         };
-        let last_seq = self
-            .session_repository
-            .session_last_seq(&session.id)
-            .await?;
         let active_id = self
             .active_runs
             .read()

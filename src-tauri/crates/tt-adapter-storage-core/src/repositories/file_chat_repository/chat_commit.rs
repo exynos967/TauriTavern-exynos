@@ -1,9 +1,10 @@
-use crate::chat_jsonl::{parse_header_integrity, read_header_record_async};
+use crate::chat_jsonl::{parse_header_integrity, read_header_record, read_header_record_async};
 use crate::commit_stage::{CommitSession, CommitStage};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::file_system::persist_file;
+use crate::file_system::persist_file_blocking;
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use tokio::fs;
@@ -49,11 +50,54 @@ fn new_content_hasher() -> Option<Sha256> {
     None
 }
 
+const MAX_HEADER_CAPTURE_BYTES: usize = 64 * 1024;
+
+/// Captures up to `MAX_HEADER_CAPTURE_BYTES` from the start of a commit stream so header integrity
+/// can be parsed via the single canonical `chat_jsonl::read_header_record` without reopening `.partial`.
+#[derive(Default)]
+struct HeaderCapture {
+    prefix: Vec<u8>,
+    truncated: bool,
+}
+
+impl HeaderCapture {
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.truncated || bytes.is_empty() {
+            return;
+        }
+        let remaining = MAX_HEADER_CAPTURE_BYTES.saturating_sub(self.prefix.len());
+        if remaining == 0 {
+            self.truncated = true;
+            return;
+        }
+        if bytes.len() <= remaining {
+            self.prefix.extend_from_slice(bytes);
+        } else {
+            self.prefix.extend_from_slice(&bytes[..remaining]);
+            self.truncated = true;
+        }
+    }
+
+    fn read_header(&self) -> Result<Option<Vec<u8>>, DomainError> {
+        let mut cursor = Cursor::new(self.prefix.as_slice());
+        let Some((header, offset)) = read_header_record(&mut cursor)? else {
+            // If truncated before seeing any non-empty record, fall back to reading the file.
+            return Ok(None);
+        };
+        if self.truncated && offset as usize == self.prefix.len() && !self.prefix.ends_with(b"\n") {
+            // The header line itself may have been cut at MAX_HEADER_CAPTURE_BYTES.
+            return Ok(None);
+        }
+        Ok(Some(header))
+    }
+}
+
 pub(super) struct CommitMetadata {
     target: ChatCommitTarget,
     target_path: PathBuf,
     operation: ChatCommitOperation,
     content_hasher: Option<(u64, Sha256)>,
+    header_capture: HeaderCapture,
 }
 
 impl FileChatRepository {
@@ -103,14 +147,21 @@ impl FileChatRepository {
         force: bool,
         cold_source: Option<ColdSwipeCommitSource>,
         content_hasher: Option<(u64, Sha256)>,
+        header_capture: HeaderCapture,
     ) -> Result<(), DomainError> {
-        let CommitStage {
-            path,
-            file,
-            accepted_offset,
-        } = stage;
+        let path = stage.path().to_path_buf();
+        let accepted_offset = stage.accepted_offset;
+        let file = stage.into_std_file().ok_or_else(|| {
+            DomainError::InternalError("Chat commit stage must be file-backed".into())
+        })?;
         // Only the header is interpreted here; body validation belongs to readers.
-        let incoming_integrity = {
+        let incoming_integrity = if let Some(header) = header_capture.read_header()? {
+            parse_header_integrity(&header)?
+        } else if !header_capture.truncated {
+            return Err(DomainError::InvalidData(
+                "Chat payload must contain a header".into(),
+            ));
+        } else {
             let mut reader = tokio::io::BufReader::new(
                 super::windowed_payload_io::open_existing_payload_file(&path).await?,
             );
@@ -129,19 +180,30 @@ impl FileChatRepository {
                 .source
                 .restore_payload(cold.id, &path, publish_path, content_hasher.is_some())
                 .await?;
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .open(publish_path)
-                .await
-                .map_err(|error| {
-                    DomainError::InternalError(format!(
-                        "Failed to open chat publication stage {}: {error}",
-                        publish_path.display()
-                    ))
-                })?;
-            (file, publish_path, restored.size, restored.sha256)
+            let publish_path_owned = publish_path.to_path_buf();
+            let file = tokio::task::spawn_blocking(move || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&publish_path_owned)
+                    .map_err(|error| {
+                        DomainError::InternalError(format!(
+                            "Failed to open chat publication stage {}: {error}",
+                            publish_path_owned.display()
+                        ))
+                    })
+            })
+            .await
+            .map_err(|error| {
+                DomainError::InternalError(format!("Chat publication open task failed: {error}"))
+            })??;
+            (
+                file,
+                publish_path.to_path_buf(),
+                restored.size,
+                restored.sha256,
+            )
         } else {
-            (file, path.as_path(), accepted_offset, None)
+            (file, path, accepted_offset, None)
         };
         let content_signature = content_hasher.map(|(epoch, hasher)| {
             let sha256 = if expands_cold_swipes {
@@ -163,7 +225,14 @@ impl FileChatRepository {
             let existing_integrity = self.read_chat_integrity_if_exists(target_path).await?;
             verify_integrity_match(existing_integrity.as_deref(), incoming_integrity.as_deref())?;
         }
-        persist_file(file, completed_path, target_path).await?;
+        let target_owned = target_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            persist_file_blocking(file, &completed_path, &target_owned)
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("File publish task failed: {error}"))
+        })??;
         if let Some((epoch, signature)) = content_signature {
             self.record_current_content_signature(target_path, epoch, signature)
                 .await;
@@ -232,6 +301,7 @@ impl ChatCommitRepository for FileChatRepository {
                 target_path,
                 operation,
                 content_hasher,
+                header_capture: HeaderCapture::default(),
             })
             .await
     }
@@ -244,6 +314,9 @@ impl ChatCommitRepository for FileChatRepository {
     ) -> Result<u64, DomainError> {
         self.chat_commit_sessions
             .append(session_id, offset, bytes, |metadata| {
+                if matches!(metadata.operation, ChatCommitOperation::Payload { .. }) {
+                    metadata.header_capture.feed(bytes);
+                }
                 if matches!(
                     metadata.operation,
                     ChatCommitOperation::Payload {
@@ -271,6 +344,7 @@ impl ChatCommitRepository for FileChatRepository {
                     target_path,
                     operation,
                     content_hasher,
+                    header_capture,
                 } = metadata;
                 let stage_path = stage.path.clone();
                 let publish_path = stage.publish_path();
@@ -283,16 +357,17 @@ impl ChatCommitRepository for FileChatRepository {
                             force,
                             cold_source,
                             content_hasher,
+                            header_capture,
                         )
                         .await?
                     }
                     ChatCommitOperation::Metadata => {
-                        drop(stage.file);
+                        drop(stage);
                         self.commit_metadata_stage(&target_path, &stage_path, &publish_path, None)
                             .await?
                     }
                     ChatCommitOperation::MetadataExtension { namespace } => {
-                        drop(stage.file);
+                        drop(stage);
                         self.commit_metadata_stage(
                             &target_path,
                             &stage_path,

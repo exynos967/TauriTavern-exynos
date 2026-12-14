@@ -47,7 +47,10 @@ pub fn repair_prompt_manager_settings(settings: &mut JsonDocument) -> UserSettin
 }
 
 fn repair_prompt_lists(settings: &mut JsonDocument, report: &mut UserSettingsRepairReport) {
-    if let Some(mut prompts) = list(settings, PROMPTS) {
+    if let Some(raw) = raw_field(settings, PROMPTS)
+        && raw.get().contains("null")
+        && let Ok(mut prompts) = serde_json::from_str::<Vec<Box<RawValue>>>(raw.get())
+    {
         let removed = remove_nulls(&mut prompts);
         if removed > 0 {
             report.null_prompts += removed;
@@ -55,7 +58,13 @@ fn repair_prompt_lists(settings: &mut JsonDocument, report: &mut UserSettingsRep
         }
     }
 
-    let Some(mut prompt_order) = list(settings, PROMPT_ORDER) else {
+    let Some(raw) = raw_field(settings, PROMPT_ORDER) else {
+        return;
+    };
+    if !raw.get().contains("null") {
+        return;
+    }
+    let Ok(mut prompt_order) = serde_json::from_str::<Vec<Box<RawValue>>>(raw.get()) else {
         return;
     };
     let removed_lists = remove_nulls(&mut prompt_order);
@@ -69,6 +78,9 @@ fn repair_prompt_lists(settings: &mut JsonDocument, report: &mut UserSettingsRep
 
 /// Returns how many null references left the entry's `order` list.
 fn repair_order(entry: &mut Box<RawValue>) -> usize {
+    if !entry.get().contains("null") {
+        return 0;
+    }
     let Ok(mut fields) = JsonDocument::parse(entry.get().as_bytes()) else {
         return 0;
     };
@@ -81,6 +93,10 @@ fn repair_order(entry: &mut Box<RawValue>) -> usize {
         *entry = to_raw_value(&fields).expect("a document serializes");
     }
     removed
+}
+
+fn raw_field(settings: &JsonDocument, field: &str) -> Option<Box<RawValue>> {
+    settings.get(&[field]).ok().flatten()
 }
 
 fn list(settings: &JsonDocument, field: &str) -> Option<Vec<Box<RawValue>>> {

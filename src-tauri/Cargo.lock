@@ -9290,6 +9290,7 @@ dependencies = [
  "icu_collator",
  "icu_locale_core",
  "indexmap 2.14.2",
+ "memchr",
  "percent-encoding",
  "serde",
  "serde_json",

@@ -14,6 +14,14 @@ pub struct AgentSessionMessageReadQuery {
     pub limit: usize,
 }
 
+/// Combined result of loading a session, one history page, and its latest sequence number.
+#[derive(Debug, Clone)]
+pub struct AgentSessionPage {
+    pub session: AgentSession,
+    pub messages: Vec<AgentSessionMessage>,
+    pub last_seq: u64,
+}
+
 #[async_trait]
 pub trait AgentSessionRepository: Send + Sync {
     async fn load_session_profile(&self) -> Result<Option<AgentProfileDefinition>, DomainError>;
@@ -50,4 +58,20 @@ pub trait AgentSessionRepository: Send + Sync {
     ) -> Result<Vec<AgentSessionMessage>, DomainError>;
 
     async fn session_last_seq(&self, session_id: &str) -> Result<u64, DomainError>;
+
+    /// Loads session metadata, one page of messages, and `last_seq` in a single read lock.
+    async fn read_session_page(
+        &self,
+        session_id: &str,
+        query: AgentSessionMessageReadQuery,
+    ) -> Result<AgentSessionPage, DomainError> {
+        let session = self.load_session(session_id).await?;
+        let messages = self.read_session_messages(session_id, query).await?;
+        let last_seq = self.session_last_seq(session_id).await?;
+        Ok(AgentSessionPage {
+            session,
+            messages,
+            last_seq,
+        })
+    }
 }

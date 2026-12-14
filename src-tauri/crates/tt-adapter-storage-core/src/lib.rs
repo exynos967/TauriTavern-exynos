@@ -7,6 +7,7 @@ pub mod file_system;
 pub mod png_metadata;
 pub mod preset_file_naming;
 pub mod repositories;
+pub mod reverse_jsonl;
 pub mod sillytavern_sorting;
 
 pub use file_system::DataDirectory;

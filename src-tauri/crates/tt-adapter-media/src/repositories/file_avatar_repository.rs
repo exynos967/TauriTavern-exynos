@@ -76,19 +76,32 @@ impl AvatarRepository for FileAvatarRepository {
         let directory = self.avatars_dir.clone();
         let avatar = avatar.to_owned();
         let persona = persona.clone();
-        tokio::task::spawn_blocking(move || persona_cards::save(&directory, &avatar, &persona))
-            .await
-            .map_err(|error| DomainError::InternalError(error.to_string()))?
+        let cache = Arc::clone(&self.persona_cache);
+        tokio::task::spawn_blocking(move || {
+            let mut cache = cache.lock().map_err(|error| {
+                DomainError::InternalError(format!("Persona cache lock poisoned: {error}"))
+            })?;
+            cache.save_if_changed(&directory, &avatar, &persona)
+        })
+        .await
+        .map_err(|error| DomainError::InternalError(error.to_string()))?
     }
 
     async fn import_personas(&self, personas: &Personas) -> Result<(), DomainError> {
         let directory = self.avatars_dir.clone();
         let personas = personas.clone();
+        let cache = Arc::clone(&self.persona_cache);
         tokio::task::spawn_blocking(move || {
-            for (id, persona) in personas {
-                persona_cards::import_persona(&directory, &id, &persona)?;
+            let result = (|| {
+                for (id, persona) in personas {
+                    persona_cards::import_persona(&directory, &id, &persona)?;
+                }
+                Ok(())
+            })();
+            if let Ok(mut guard) = cache.lock() {
+                guard.clear();
             }
-            Ok(())
+            result
         })
         .await
         .map_err(|error| DomainError::InternalError(error.to_string()))?
@@ -96,36 +109,40 @@ impl AvatarRepository for FileAvatarRepository {
 
     async fn get_avatars(&self) -> Result<Vec<Avatar>, DomainError> {
         tracing::debug!("Getting all avatars");
-
-        let mut avatars = Vec::new();
-
-        // Read the avatars directory
-        let entries = fs::read_dir(&self.avatars_dir).map_err(|e| {
-            tracing::error!("Failed to read avatars directory: {}", e);
-            DomainError::InternalError(format!("Failed to read avatars directory: {}", e))
-        })?;
-
-        // Process each entry
-        for entry in entries {
-            let entry = entry.map_err(|e| {
-                tracing::error!("Failed to read directory entry: {}", e);
-                DomainError::InternalError(format!("Failed to read directory entry: {}", e))
+        let avatars_dir = self.avatars_dir.clone();
+        let avatars = tokio::task::spawn_blocking(move || {
+            let mut avatars = Vec::new();
+            let entries = fs::read_dir(&avatars_dir).map_err(|e| {
+                tracing::error!("Failed to read avatars directory: {}", e);
+                DomainError::InternalError(format!("Failed to read avatars directory: {}", e))
             })?;
-
-            let path = entry.path();
-            if path.is_file()
-                && Self::is_supported_avatar_file(&path)
-                && let Some(name) = path.file_name()
-            {
-                let name_str = name.to_string_lossy().to_string();
-                avatars.push(Avatar {
-                    name: name_str,
-                    path: path.clone(),
-                });
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    tracing::error!("Failed to read directory entry: {}", e);
+                    DomainError::InternalError(format!("Failed to read directory entry: {}", e))
+                })?;
+                let path = entry.path();
+                let is_file = match entry.file_type() {
+                    Ok(ft) if ft.is_file() => true,
+                    Ok(ft) if ft.is_symlink() => path.is_file(),
+                    Ok(_) => false,
+                    Err(_) => path.is_file(),
+                };
+                if is_file
+                    && Self::is_supported_avatar_file(&path)
+                    && let Some(name) = path.file_name()
+                {
+                    avatars.push(Avatar {
+                        name: name.to_string_lossy().to_string(),
+                        path,
+                    });
+                }
             }
-        }
-
-        avatars.sort_by(|left, right| left.name.cmp(&right.name));
+            avatars.sort_by(|left, right| left.name.cmp(&right.name));
+            Ok::<Vec<Avatar>, DomainError>(avatars)
+        })
+        .await
+        .map_err(|error| DomainError::InternalError(error.to_string()))??;
 
         tracing::debug!("Found {} avatars", avatars.len());
         Ok(avatars)
@@ -151,6 +168,10 @@ impl AvatarRepository for FileAvatarRepository {
             tracing::error!("Failed to delete avatar: {}", e);
             DomainError::InternalError(format!("Failed to delete avatar: {}", e))
         })?;
+
+        if let Ok(mut guard) = self.persona_cache.lock() {
+            guard.invalidate(&sanitized_name);
+        }
 
         tracing::info!("Avatar deleted: {}", avatar_name);
         Ok(())

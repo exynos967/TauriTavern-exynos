@@ -17,11 +17,12 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Weak;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use tokio::sync::{Mutex, RwLock};
 
 use records::Records;
+use session_store::SessionHistoryIndex;
 
 pub struct FileAgentRepository {
     pub(super) root: PathBuf,
@@ -30,6 +31,7 @@ pub struct FileAgentRepository {
     pub(super) event_sequences: Mutex<HashMap<String, u64>>,
     pub(super) persist_lock: Mutex<()>,
     pub(super) workspace_locks: Mutex<HashMap<String, Weak<RwLock<()>>>>,
+    session_history_index: Arc<StdMutex<HashMap<String, SessionHistoryIndex>>>,
     records: Records,
 }
 
@@ -40,6 +42,7 @@ impl FileAgentRepository {
             event_sequences: Mutex::new(HashMap::new()),
             persist_lock: Mutex::new(()),
             workspace_locks: Mutex::new(HashMap::new()),
+            session_history_index: Arc::new(StdMutex::new(HashMap::new())),
             records: Records::default(),
         }
     }

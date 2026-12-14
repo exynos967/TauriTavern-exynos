@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use tokio::fs::{self, File};
+use tokio::fs::File;
 
 use tt_domain::errors::DomainError;
 use tt_ports::repositories::chat_repository::ChatPayloadCursor;
@@ -37,14 +37,6 @@ pub(super) async fn open_existing_payload_file(path: &Path) -> Result<File, Doma
     File::open(path)
         .await
         .map_err(|error| map_open_existing_error(path, error))
-}
-
-pub(super) async fn read_existing_payload_metadata(
-    path: &Path,
-) -> Result<std::fs::Metadata, DomainError> {
-    fs::metadata(path)
-        .await
-        .map_err(|error| map_existing_metadata_error(path, error))
 }
 
 pub(super) fn file_signature_from_metadata(

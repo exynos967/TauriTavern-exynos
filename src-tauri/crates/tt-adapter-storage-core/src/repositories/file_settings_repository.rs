@@ -36,6 +36,12 @@ struct CachedNativeSettings {
     settings: TauriTavernSettings,
 }
 
+#[derive(Clone)]
+struct CachedStoredSections {
+    stamps: sections::SectionFileStamps,
+    stored: sections::StoredSections,
+}
+
 pub struct FileSettingsRepository {
     base_directory: PathBuf,
     commit_sessions: CommitSessions<Option<UserSettingsRevision>>,
@@ -43,6 +49,7 @@ pub struct FileSettingsRepository {
     default_sections: Arc<sections::DefaultSections>,
     initial_settings: TauriTavernSettings,
     native_settings_cache: Arc<StdMutex<Option<CachedNativeSettings>>>,
+    stored_sections_cache: Arc<StdMutex<Option<CachedStoredSections>>>,
 }
 
 const SILLYTAVERN_SETTINGS_AGGREGATE_DIRECTORIES: &[&str] = &[
@@ -122,15 +129,17 @@ impl FileSettingsRepository {
         max_frame_bytes: u64,
     ) -> Self {
         Self {
-            commit_sessions: CommitSessions::new(
+            commit_sessions: CommitSessions::with_memory_buffer(
                 settings_dir.join(".staging").join("settings"),
                 page,
                 max_frame_bytes,
+                usize::try_from(max_frame_bytes).unwrap_or(4 * 1024 * 1024),
             ),
             base_directory: settings_dir,
             default_sections,
             initial_settings,
             native_settings_cache: Arc::new(StdMutex::new(None)),
+            stored_sections_cache: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -447,9 +456,12 @@ impl SettingsRepository for FileSettingsRepository {
 
     async fn save_user_settings(&self, settings: JsonDocument) -> Result<Personas, DomainError> {
         let root = self.base_directory.clone();
+        let sections_cache = Arc::clone(&self.stored_sections_cache);
         tokio::task::spawn_blocking(move || {
-            let stored = sections::StoredSections::read(&root)?;
-            sections::replace_user(&root, settings, stored).map(|replaced| replaced.personas)
+            let (stored, _) = commit::load_or_read_stored_sections(&root, &sections_cache)?;
+            let (replaced, updated) = sections::replace_user(&root, settings, stored)?;
+            commit::update_stored_sections_cache(&root, &sections_cache, updated);
+            Ok(replaced.personas)
         })
         .await
         .map_err(|error| DomainError::InternalError(error.to_string()))?
@@ -467,8 +479,13 @@ impl SettingsRepository for FileSettingsRepository {
         let root = self.base_directory.clone();
         let defaults = Arc::clone(&self.default_sections);
         let disabled_extensions = disabled_extensions.to_vec();
+        let sections_cache = Arc::clone(&self.stored_sections_cache);
         tokio::task::spawn_blocking(move || {
-            sections::reset_user(&root, &defaults, &disabled_extensions)
+            let result = sections::reset_user(&root, &defaults, &disabled_extensions);
+            if let Ok(mut guard) = sections_cache.lock() {
+                *guard = None;
+            }
+            result
         })
         .await
         .map_err(|error| DomainError::InternalError(error.to_string()))?
@@ -500,10 +517,11 @@ impl SettingsRepository for FileSettingsRepository {
         self.commit_sessions
             .finish(session_id, expected_size, |session| async move {
                 let root = self.base_directory.clone();
-                let path = session.stage.path.clone();
-                drop(session.stage);
+                let sections_cache = Arc::clone(&self.stored_sections_cache);
+                let stage = session.stage;
+                let expected = session.metadata;
                 tokio::task::spawn_blocking(move || {
-                    commit::publish(&root, &path, session.metadata.as_ref())
+                    commit::publish(&root, stage, expected.as_ref(), &sections_cache)
                 })
                 .await
                 .map_err(|error| DomainError::InternalError(error.to_string()))?

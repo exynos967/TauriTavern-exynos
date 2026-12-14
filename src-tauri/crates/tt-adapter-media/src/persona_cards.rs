@@ -58,6 +58,82 @@ impl PersonaCache {
         self.entries.retain(|id, _| personas.contains_key(id));
         Ok(personas)
     }
+
+    /// Saves `persona` only when the on-disk avatar metadata or cached persona differs, avoiding
+    /// reading unchanged PNG files on every settings commit.
+    pub(crate) fn save_if_changed(
+        &mut self,
+        directory: &Path,
+        id: &str,
+        persona: &Persona,
+    ) -> Result<(), DomainError> {
+        let path = avatar_path(directory, id)?;
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.entries.remove(id);
+                return Err(DomainError::NotFound(format!(
+                    "Persona {id} no longer exists"
+                )));
+            }
+            Err(error) => return Err(io_error(error)),
+        };
+        let size = metadata.len();
+        let modified = metadata.modified().map_err(io_error)?;
+        if let Some(cached) = self.entries.get(id)
+            && cached.size == size
+            && cached.modified == modified
+            && &cached.persona == persona
+        {
+            return Ok(());
+        }
+
+        let image = match fs::read(&path) {
+            Ok(image) => image,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.entries.remove(id);
+                return Err(DomainError::NotFound(format!(
+                    "Persona {id} no longer exists"
+                )));
+            }
+            Err(error) => return Err(io_error(error)),
+        };
+        if from_image(&image).is_ok_and(|stored| stored.as_ref() == Some(persona)) {
+            self.entries.insert(
+                id.to_owned(),
+                CachedPersona {
+                    size,
+                    modified,
+                    persona: persona.clone(),
+                },
+            );
+            return Ok(());
+        }
+        publish(&path, &with_persona(&image, persona)?)?;
+        if let Ok(updated) = fs::metadata(&path)
+            && let Ok(updated_modified) = updated.modified()
+        {
+            self.entries.insert(
+                id.to_owned(),
+                CachedPersona {
+                    size: updated.len(),
+                    modified: updated_modified,
+                    persona: persona.clone(),
+                },
+            );
+        } else {
+            self.entries.remove(id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn invalidate(&mut self, id: &str) {
+        self.entries.remove(id);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 pub(crate) fn avatar_path(directory: &Path, id: &str) -> Result<std::path::PathBuf, DomainError> {
@@ -121,23 +197,6 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
         let _ = fs::remove_file(&temporary);
     }
     result
-}
-
-pub(crate) fn save(directory: &Path, id: &str, persona: &Persona) -> Result<(), DomainError> {
-    let path = avatar_path(directory, id)?;
-    let image = match fs::read(&path) {
-        Ok(image) => image,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(DomainError::NotFound(format!(
-                "Persona {id} no longer exists"
-            )));
-        }
-        Err(error) => return Err(io_error(error)),
-    };
-    if from_image(&image).is_ok_and(|stored| stored.as_ref() == Some(persona)) {
-        return Ok(());
-    }
-    publish(&path, &with_persona(&image, persona)?)
 }
 
 /// Explicit imports may create cards or recover an unusable avatar; ordinary edits never do.

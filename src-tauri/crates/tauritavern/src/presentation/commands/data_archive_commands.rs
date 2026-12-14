@@ -80,14 +80,16 @@ pub async fn import_data_archive_from_picker(
 }
 
 #[tauri::command]
-pub fn start_export_data_archive(
+pub async fn start_export_data_archive(
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<String, CommandError> {
     log_command("start_export_data_archive");
-    app_state
-        .services
-        .data_archive_service
-        .start_export()
+    let service = app_state.services.data_archive_service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.start_export())
+        .await
+        .map_err(|error| {
+            CommandError::InternalServerError(format!("Export startup task failed: {error}"))
+        })?
         .map_err(map_command_error("Failed to start data archive export"))
 }
 

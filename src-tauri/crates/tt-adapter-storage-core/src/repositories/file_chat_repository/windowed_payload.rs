@@ -1,7 +1,7 @@
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::str;
-
-use tokio::io::{AsyncReadExt, AsyncSeekExt, BufReader, SeekFrom};
 
 use tt_domain::errors::DomainError;
 use tt_ports::repositories::chat_repository::{
@@ -11,10 +11,11 @@ use tt_ports::repositories::chat_repository::{
 use super::FileChatRepository;
 use super::windowed_payload_io::*;
 use crate::chat_jsonl::{
-    is_whitespace, parse_header_integrity, read_header_record_async, trim_whitespace,
+    is_whitespace, parse_header_integrity, read_header_record, trim_whitespace,
 };
 
-async fn read_tail_lines_with_offsets(
+fn read_tail_lines_with_offsets_blocking(
+    file: &mut File,
     path: &Path,
     start_bound: u64,
     end_position: u64,
@@ -23,8 +24,6 @@ async fn read_tail_lines_with_offsets(
     if max_lines == 0 || end_position <= start_bound {
         return Ok(Vec::new());
     }
-
-    let mut file = open_existing_payload_file(path).await?;
 
     let mut pos = end_position;
     let mut blocks: Vec<Vec<u8>> = Vec::new();
@@ -37,7 +36,7 @@ async fn read_tail_lines_with_offsets(
         let read_size = (available.min(WINDOW_READ_CHUNK_BYTES as u64)) as usize;
 
         pos -= read_size as u64;
-        file.seek(SeekFrom::Start(pos)).await.map_err(|error| {
+        file.seek(SeekFrom::Start(pos)).map_err(|error| {
             DomainError::InternalError(format!(
                 "Failed to seek chat payload file {:?}: {}",
                 path, error
@@ -45,7 +44,7 @@ async fn read_tail_lines_with_offsets(
         })?;
 
         let mut buf = vec![0u8; read_size];
-        file.read_exact(&mut buf).await.map_err(|error| {
+        file.read_exact(&mut buf).map_err(|error| {
             DomainError::InternalError(format!(
                 "Failed to read chat payload file {:?}: {}",
                 path, error
@@ -73,11 +72,7 @@ async fn read_tail_lines_with_offsets(
 
     let mut raw_lines: Vec<(u64, &[u8])> = Vec::new();
     let mut line_start: usize = 0;
-    for (index, &byte) in data.iter().enumerate() {
-        if byte != b'\n' {
-            continue;
-        }
-
+    for index in memchr::memchr_iter(b'\n', &data) {
         let slice = &data[line_start..index];
         let offset = blocks_start + line_start as u64;
         raw_lines.push((offset, slice));
@@ -92,7 +87,6 @@ async fn read_tail_lines_with_offsets(
 
     if blocks_start > start_bound && !raw_lines.is_empty() {
         file.seek(SeekFrom::Start(blocks_start.saturating_sub(1)))
-            .await
             .map_err(|error| {
                 DomainError::InternalError(format!(
                     "Failed to seek chat payload file {:?}: {}",
@@ -101,7 +95,7 @@ async fn read_tail_lines_with_offsets(
             })?;
 
         let mut byte = [0u8; 1];
-        file.read_exact(&mut byte).await.map_err(|error| {
+        file.read_exact(&mut byte).map_err(|error| {
             DomainError::InternalError(format!(
                 "Failed to read chat payload file {:?}: {}",
                 path, error
@@ -188,38 +182,52 @@ async fn read_payload_tail_lines(
     path: &Path,
     max_lines: usize,
 ) -> Result<ChatPayloadTail, DomainError> {
-    let metadata = read_existing_payload_metadata(path).await?;
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = File::open(&path).map_err(|error| map_open_existing_error(&path, error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| map_existing_metadata_error(&path, error))?;
 
-    let mut reader = BufReader::new(open_existing_payload_file(path).await?);
-    let Some((header, header_end_offset)) = read_header_record_async(&mut reader).await? else {
-        return Ok(ChatPayloadTail {
-            header: String::new(),
-            lines: Vec::new(),
-            cursor: cursor_from_metadata(metadata.len(), &metadata)?,
-            has_more_before: false,
-        });
-    };
-    parse_header_integrity(&header)?;
-    let header = String::from_utf8(header).expect("validated header UTF-8");
-    let end_position = metadata.len();
+        let mut reader = BufReader::new(file);
+        let Some((header, header_end_offset)) = read_header_record(&mut reader)? else {
+            return Ok(ChatPayloadTail {
+                header: String::new(),
+                lines: Vec::new(),
+                cursor: cursor_from_metadata(metadata.len(), &metadata)?,
+                has_more_before: false,
+            });
+        };
+        parse_header_integrity(&header)?;
+        let header = String::from_utf8(header).expect("validated header UTF-8");
+        let end_position = metadata.len();
 
-    let lines_with_offsets =
-        read_tail_lines_with_offsets(path, header_end_offset, end_position, max_lines).await?;
+        let mut file = reader.into_inner();
+        let lines_with_offsets = read_tail_lines_with_offsets_blocking(
+            &mut file,
+            &path,
+            header_end_offset,
+            end_position,
+            max_lines,
+        )?;
 
-    let cursor_offset = lines_with_offsets
-        .first()
-        .map(|(offset, _)| *offset)
-        .unwrap_or(header_end_offset);
+        let cursor_offset = lines_with_offsets
+            .first()
+            .map(|(offset, _)| *offset)
+            .unwrap_or(header_end_offset);
 
-    Ok(ChatPayloadTail {
-        header,
-        lines: lines_with_offsets
-            .into_iter()
-            .map(|(_, line)| line)
-            .collect(),
-        cursor: cursor_from_metadata(cursor_offset, &metadata)?,
-        has_more_before: cursor_offset > header_end_offset,
+        Ok(ChatPayloadTail {
+            header,
+            lines: lines_with_offsets
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect(),
+            cursor: cursor_from_metadata(cursor_offset, &metadata)?,
+            has_more_before: cursor_offset > header_end_offset,
+        })
     })
+    .await
+    .map_err(|error| DomainError::InternalError(format!("Chat tail read task failed: {error}")))?
 }
 
 async fn read_payload_before_lines(
@@ -227,47 +235,63 @@ async fn read_payload_before_lines(
     cursor: ChatPayloadCursor,
     max_lines: usize,
 ) -> Result<ChatPayloadChunk, DomainError> {
-    let metadata = read_existing_payload_metadata(path).await?;
-    verify_cursor_signature(path, cursor, &metadata)?;
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = File::open(&path).map_err(|error| map_open_existing_error(&path, error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| map_existing_metadata_error(&path, error))?;
+        verify_cursor_signature(&path, cursor, &metadata)?;
 
-    let mut reader = BufReader::new(open_existing_payload_file(path).await?);
-    let header_end_offset = match read_header_record_async(&mut reader).await? {
-        Some((header, offset)) => {
-            parse_header_integrity(&header)?;
-            offset
+        let mut reader = BufReader::new(file);
+        let header_end_offset = match read_header_record(&mut reader)? {
+            Some((header, offset)) => {
+                parse_header_integrity(&header)?;
+                offset
+            }
+            None => metadata.len(),
+        };
+
+        if cursor.offset > metadata.len() {
+            return Err(DomainError::InvalidData(format!(
+                "Cursor offset is out of bounds for {:?}",
+                path
+            )));
         }
-        None => metadata.len(),
-    };
 
-    if cursor.offset > metadata.len() {
-        return Err(DomainError::InvalidData(format!(
-            "Cursor offset is out of bounds for {:?}",
-            path
-        )));
-    }
+        let end_position = cursor.offset;
+        if end_position < header_end_offset {
+            return Err(DomainError::InvalidData(format!(
+                "Cursor offset is before chat payload body for {:?}",
+                path
+            )));
+        }
 
-    let end_position = cursor.offset;
-    if end_position < header_end_offset {
-        return Err(DomainError::InvalidData(format!(
-            "Cursor offset is before chat payload body for {:?}",
-            path
-        )));
-    }
+        let mut file = reader.into_inner();
+        let lines_with_offsets = read_tail_lines_with_offsets_blocking(
+            &mut file,
+            &path,
+            header_end_offset,
+            end_position,
+            max_lines,
+        )?;
 
-    let lines_with_offsets =
-        read_tail_lines_with_offsets(path, header_end_offset, end_position, max_lines).await?;
+        let new_offset = lines_with_offsets
+            .first()
+            .map(|(offset, _)| *offset)
+            .unwrap_or(header_end_offset);
 
-    let new_offset = lines_with_offsets
-        .first()
-        .map(|(offset, _)| *offset)
-        .unwrap_or(header_end_offset);
-
-    Ok(ChatPayloadChunk {
-        lines: lines_with_offsets
-            .into_iter()
-            .map(|(_, line)| line)
-            .collect(),
-        cursor: cursor_from_metadata(new_offset, &metadata)?,
-        has_more_before: new_offset > header_end_offset,
+        Ok(ChatPayloadChunk {
+            lines: lines_with_offsets
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect(),
+            cursor: cursor_from_metadata(new_offset, &metadata)?,
+            has_more_before: new_offset > header_end_offset,
+        })
     })
+    .await
+    .map_err(|error| {
+        DomainError::InternalError(format!("Chat before-cursor read task failed: {error}"))
+    })?
 }

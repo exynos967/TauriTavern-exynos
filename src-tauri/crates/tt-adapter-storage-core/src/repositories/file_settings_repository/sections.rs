@@ -109,9 +109,20 @@ fn optional_file_stamp(path: &Path) -> Result<Option<NativeFileStamp>, DomainErr
 }
 
 /// The section texts as stored, in [`SECTION_FILES`] order, with their digests.
+#[derive(Clone)]
 pub(super) struct StoredSections {
     texts: [Vec<u8>; 5],
     digests: [[u8; 32]; 5],
+}
+
+pub(super) type SectionFileStamps = [Option<NativeFileStamp>; 5];
+
+pub(super) fn read_section_stamps(root: &Path) -> Result<SectionFileStamps, DomainError> {
+    let mut stamps: SectionFileStamps = [None; 5];
+    for (stamp, name) in stamps.iter_mut().zip(SECTION_FILES) {
+        *stamp = optional_file_stamp(&root.join(name))?;
+    }
+    Ok(stamps)
 }
 
 impl StoredSections {
@@ -191,7 +202,7 @@ pub(super) fn replace_user(
     root: &Path,
     mut settings: JsonDocument,
     mut stored: StoredSections,
-) -> Result<SettingsCommitResult, DomainError> {
+) -> Result<(SettingsCommitResult, StoredSections), DomainError> {
     let personas = take_personas(&mut settings)?.unwrap_or_default();
     repair(&mut settings);
     let sections = UserSettingsSections::split(settings)
@@ -205,10 +216,8 @@ pub(super) fn replace_user(
             stored.texts[index] = text;
         }
     }
-    Ok(SettingsCommitResult {
-        revision: stored.revision(),
-        personas,
-    })
+    let revision = stored.revision();
+    Ok((SettingsCommitResult { revision, personas }, stored))
 }
 
 /// Rejects a core settings file that a load could not split, without changing it.
