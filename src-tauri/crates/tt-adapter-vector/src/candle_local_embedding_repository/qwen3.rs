@@ -524,12 +524,12 @@ mod tests {
             let mut next_hidden = Vec::with_capacity(seq_len);
             for pos in 0..seq_len {
                 let mut concat = Vec::with_capacity(q_heads * head_dim);
-                for h in 0..q_heads {
+                for (h, q_head) in qs[pos].iter().enumerate() {
                     let kvh = h / kv_group;
                     let mut logits = Vec::with_capacity(pos + 1);
                     let mut max_logit = f64::NEG_INFINITY;
-                    for s in 0..=pos {
-                        let dot: f64 = qs[pos][h].iter().zip(&ks[s][kvh]).map(|(a, b)| a * b).sum();
+                    for k_pos in ks.iter().take(pos + 1) {
+                        let dot: f64 = q_head.iter().zip(&k_pos[kvh]).map(|(a, b)| a * b).sum();
                         let scaled = dot * scale;
                         max_logit = max_logit.max(scaled);
                         logits.push(scaled);
