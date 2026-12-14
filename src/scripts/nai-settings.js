@@ -1,6 +1,7 @@
 import { restoreNumericInput, showNumericAdjustments } from './dom-handlers.js';
 import { initSortableList } from './sortable-list.js';
 import { t } from './i18n.js';
+import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { toUserFacingErrorText } from './util/user-facing-error.js';
 import {
     abortStatusCheck,
@@ -802,7 +803,7 @@ export async function getStatusNovel() {
 
 export function initNovelAISettings() {
     sliders.forEach(slider => {
-        $(document).on('input', slider.sliderId, function () {
+        onDocumentInput(slider.sliderId, function () {
             const value = $(this).val();
             const formattedValue = slider.format(value);
             nai_settings[slider.name] = this.type === 'range' ? Number(value) : value;

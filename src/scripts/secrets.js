@@ -2,6 +2,7 @@ import { DOMPurify, moment, sha256 } from '../lib.js';
 import { event_types, eventSource, getRequestHeaders } from '../script.js';
 import { exchangeOpenRouterCode, openExternalUrl } from '../tauri-bridge.js';
 import { t } from './i18n.js';
+import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { chat_completion_sources } from './openai.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
@@ -1088,7 +1089,7 @@ export async function initSecrets() {
         }
         await openKeyManagerDialog(key);
     });
-    $(document).on('input', Object.values(INPUT_MAP).join(','), async function () {
+    onDocumentInput(Object.values(INPUT_MAP).join(','), async function () {
         const id = $(this).attr('id');
         const value = $(this).val();
 

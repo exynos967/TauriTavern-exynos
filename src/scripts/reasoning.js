@@ -15,6 +15,7 @@ import { commonEnumProviders, enumIcons } from './slash-commands/SlashCommandCom
 import { enumTypes, SlashCommandEnumValue } from './slash-commands/SlashCommandEnumValue.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { createBlockContent } from './tauri/message/block-content.js';
+import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { textgen_types, textgenerationwebui_settings } from './textgen-settings.js';
 import { applyStreamFadeIn } from './util/stream-fadein.js';
 import { copyText, escapeRegex, isFalseBoolean, isTrueBoolean, setDatasetProperty, stringToRange, trimSpaces } from './utils.js';
@@ -1452,7 +1453,7 @@ function setReasoningEventHandlers() {
         toastr.info(t`Copied!`, '', { timeOut: 2000 });
     });
 
-    $(document).on('input', '.reasoning_edit_textarea', function () {
+    onDocumentInput('.reasoning_edit_textarea', function () {
         if (!power_user.auto_save_msg_edits) {
             return;
         }

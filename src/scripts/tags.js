@@ -1,4 +1,5 @@
 import { keepFocus, setAriaRelation } from './dom-handlers.js';
+import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { DOMPurify } from '../lib.js';
 
 import {
@@ -2723,7 +2724,7 @@ export function initTags() {
     $(document).on('click', '#rm_button_create', onCharacterCreateClick);
     $(document).on('click', '#rm_button_group_chats', onGroupCreateClick);
     $(document).on('click', '.tag_remove', onTagRemoveClick);
-    $(document).on('input', '.tag_input', onTagInput);
+    onDocumentInput('.tag_input', onTagInput);
     $(document).on('click', '.tags_view', function (event) {
         // 1. Prevent the label from toggling the checkbox
         event.preventDefault();
@@ -2732,7 +2733,7 @@ export function initTags() {
     });
     $(document).on('click', '.tag_delete', onTagDeleteClick);
     $(document).on('click', '.tag_as_folder', onTagAsFolderClick);
-    $(document).on('input', '.tag_view_name', onTagRenameInput);
+    onDocumentInput('.tag_view_name', onTagRenameInput);
     $(document).on('click', '.tag_view_create', onTagCreateClick);
     $(document).on('click', '.tag_view_backup', onTagsBackupClick);
     $(document).on('click', '.tag_view_restore', onBackupRestoreClick);

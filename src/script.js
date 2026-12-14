@@ -63,6 +63,7 @@ import {
 } from './scripts/chat-input-focus.js';
 import { getActiveIosPolicyCapabilities } from './scripts/tauritavern/ios-policy.js';
 import { applyIosPolicyUiProjection } from './scripts/tauritavern/ios-policy-ui.js';
+import { onDocumentInput } from './scripts/tauri/document-input-dispatch.js';
 import {
     createLegacyMcpGenerationContext,
     createUnavailableLegacyMcpGenerationContext,
@@ -13637,7 +13638,7 @@ jQuery(async function () {
     ];
 
     sliders.forEach(slider => {
-        $(document).on('input', slider.sliderId, function () {
+        onDocumentInput(slider.sliderId, function () {
             const value = $(this).val();
             const formattedValue = slider.format(value);
             slider.setValue(value);
@@ -13699,7 +13700,7 @@ jQuery(async function () {
         }
     });
 
-    $(document).on('input', '#curEditTextarea', function () {
+    onDocumentInput('#curEditTextarea', function () {
         if (power_user.auto_save_msg_edits === true) {
             messageEditAuto($(this));
         }

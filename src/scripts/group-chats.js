@@ -1,4 +1,5 @@
 import { initPagination } from './pagination.js';
+import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { keepFocus, setAriaRelation } from './dom-handlers.js';
 import { ChatInputFocusIntent, focusChatInput } from './chat-input-focus.js';
 import { Fuse } from '../lib.js';
@@ -2525,7 +2526,7 @@ function setGroupMemberListPopoutOpen(open) {
 
 jQuery(() => {
     if (!CSS.supports('field-sizing', 'content')) {
-        $(document).on('input', '#rm_group_chats_block .autoSetHeight', function () {
+        onDocumentInput('#rm_group_chats_block .autoSetHeight', function () {
             resetScrollHeight($(this));
         });
     }
@@ -2535,7 +2536,7 @@ jQuery(() => {
         await openGroupById(groupId);
     });
     $('#rm_group_filter').on('input', filterGroupMembers);
-    $(document).on('input', '.rm_group_members_filter', filterGroupMemberList);
+    onDocumentInput('.rm_group_members_filter', filterGroupMemberList);
     $('#rm_group_submit').on('click', createGroup);
     $('#rm_group_scenario').on('click', setCharacterSettingsOverrides);
     $('#rm_group_automode').on('input', function () {

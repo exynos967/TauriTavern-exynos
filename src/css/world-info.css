@@ -257,6 +257,9 @@
 /* Titles fit their text instead of scrolling, and show at most three lines unless edited. */
 .world_entry textarea[name="comment"] {
     overflow: hidden;
+    field-sizing: content;
+    width: 100%;
+    min-height: 1lh;
 }
 
 .world_entry textarea[name="comment"]:not(:focus) {

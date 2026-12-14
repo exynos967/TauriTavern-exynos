@@ -4,6 +4,7 @@
 * https://github.com/CncAnon1/TavernAITurbo
 */
 import { Fuse, DOMPurify } from '../lib.js';
+import { onDocumentInput } from './tauri/document-input-dispatch.js';
 
 import {
     abortStatusCheck,
@@ -9605,7 +9606,7 @@ export function initOpenAI() {
     });
 
     if (!CSS.supports('field-sizing', 'content')) {
-        $(document).on('input', '#openai_settings .autoSetHeight', function () {
+        onDocumentInput('#openai_settings .autoSetHeight', function () {
             resetScrollHeight($(this));
         });
     }

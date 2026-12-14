@@ -1,6 +1,7 @@
 // Move chat functions here from script.js (eventually)
 
 import { getEditorName } from './dom-handlers.js';
+import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { Popper, css, DOMPurify } from '../lib.js';
 import {
     addCopyToCodeBlocks,
@@ -2311,7 +2312,7 @@ export function initChatUtilities() {
     });
 
     $(document).on('click', '.open_media_overrides', openExternalMediaOverridesDialog);
-    $(document).on('input', '#forbid_media_override_allowed', function () {
+    onDocumentInput('#forbid_media_override_allowed', function () {
         const entityId = getCurrentEntityId();
         if (!entityId) return;
         power_user.external_media_allowed_overrides.push(entityId);
@@ -2319,7 +2320,7 @@ export function initChatUtilities() {
         saveSettingsDebounced();
         reloadCurrentChat();
     });
-    $(document).on('input', '#forbid_media_override_forbidden', function () {
+    onDocumentInput('#forbid_media_override_forbidden', function () {
         const entityId = getCurrentEntityId();
         if (!entityId) return;
         power_user.external_media_forbidden_overrides.push(entityId);
@@ -2327,7 +2328,7 @@ export function initChatUtilities() {
         saveSettingsDebounced();
         reloadCurrentChat();
     });
-    $(document).on('input', '#forbid_media_override_global', function () {
+    onDocumentInput('#forbid_media_override_global', function () {
         const entityId = getCurrentEntityId();
         if (!entityId) return;
         power_user.external_media_allowed_overrides = power_user.external_media_allowed_overrides.filter((v) => v !== entityId);

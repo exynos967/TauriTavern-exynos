@@ -81,13 +81,37 @@ const WI_ENTRY_HEADER_TEMPLATE = $('#entry_edit_template .world_entry');
 const WI_ENTRY_EDIT_TEMPLATE = $('#entry_edit_template .world_entry_edit');
 // The editor keeps the same list even when Panel Runtime detaches it from document.
 const worldEntriesList = $('#world_popup_entries_list');
+const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+/** @type {Set<HTMLTextAreaElement>} */
+const pendingFitTitles = new Set();
+let fitTitlesFrame = 0;
+
+function flushFitTitles() {
+    fitTitlesFrame = 0;
+    const titles = Array.from(pendingFitTitles).filter((title) => title && title.isConnected);
+    pendingFitTitles.clear();
+    if (titles.length === 0) return;
+    for (const title of titles) {
+        if (title.style.height) title.style.height = '';
+    }
+    const wrapped = titles.filter(title => title.scrollHeight > title.clientHeight * 1.5);
+    if (wrapped.length > 0) {
+        resetScrollHeight(wrapped);
+    }
+}
+
 /**
  * Titles stay one row tall and grow only when their text wraps.
  * @param {HTMLTextAreaElement[]} titles
  */
 function fitTitles(titles) {
-    for (const title of titles) title.style.height = '';
-    resetScrollHeight(titles.filter(title => title.scrollHeight > title.clientHeight * 1.5));
+    if (SUPPORTS_FIELD_SIZING) return;
+    for (const title of titles) {
+        if (title) pendingFitTitles.add(title);
+    }
+    if (pendingFitTitles.size > 0 && !fitTitlesFrame) {
+        fitTitlesFrame = requestAnimationFrame(flushFitTitles);
+    }
 }
 // Entries near the visible part of the editor are awake, the rest dormant. Titles are fitted on an entry's first wake.
 const fittedEntries = new WeakSet();
@@ -96,12 +120,12 @@ const entryWaker = new IntersectionObserver(observations => {
     for (const { target, isIntersecting } of observations) {
         // A focused entry stays awake so it keeps the focus.
         target.classList.toggle('dormant', !isIntersecting && !target.contains(document.activeElement));
-        if (isIntersecting && !fittedEntries.has(target)) {
+        if (!SUPPORTS_FIELD_SIZING && isIntersecting && !fittedEntries.has(target)) {
             fittedEntries.add(target);
             titles.push(target.querySelector('textarea[name="comment"]'));
         }
     }
-    fitTitles(titles);
+    if (titles.length > 0) fitTitles(titles);
 }, { root: document.getElementById('WorldInfo'), rootMargin: '50% 0px' });
 // A press outside the fields places no selection, which WebKit would search the whole list for. It still leaves the
 // field being edited, so fields that save on change commit.

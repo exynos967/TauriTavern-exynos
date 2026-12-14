@@ -1,4 +1,5 @@
 import { t } from './i18n.js';
+import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { escapeHtml, throttle, uuidv4 } from './utils.js';
 
 const COUNTERS = '.range-block-counter input[type="number"][data-for], input.neo-range-input[type="number"][data-for]';
@@ -181,7 +182,7 @@ export function initDomHandlers() {
 
     document.querySelectorAll(COUNTERS).forEach(syncCounter);
     $(document).on('focusin', COUNTERS, function () { syncCounter(this); });
-    $(document).on('input', COUNTERS, function () {
+    onDocumentInput(COUNTERS, function () {
         if (!validationMessages.has(this)) return;
         if (isValid(this)) clearValidation(this);
         else showValidation(this);
@@ -193,7 +194,7 @@ export function initDomHandlers() {
         event.preventDefault();
         commitCounter(this);
     });
-    $(document).on('input', 'input[type="range"]', function () {
+    onDocumentInput('input[type="range"]', function () {
         for (const input of countersFor(this)) {
             syncConstraints(input, this);
             // API handlers may update the counter after this delegated handler.

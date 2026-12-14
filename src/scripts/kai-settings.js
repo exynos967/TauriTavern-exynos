@@ -17,6 +17,7 @@ import {
     event_types,
 } from '../script.js';
 import { t } from './i18n.js';
+import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { autoSelectInstructPreset } from './instruct-mode.js';
 
 import {
@@ -455,7 +456,7 @@ export async function getStatusKobold() {
 
 export function initKoboldSettings() {
     sliders.forEach(slider => {
-        $(document).on('input', slider.sliderId, function () {
+        onDocumentInput(slider.sliderId, function () {
             const value = $(this).val();
             const formattedValue = slider.format(value);
             slider.setValue(value);
