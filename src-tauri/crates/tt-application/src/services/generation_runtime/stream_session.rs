@@ -23,21 +23,42 @@ pub(super) enum StreamAppendOutcome {
     SessionClosed,
 }
 
-#[derive(Default)]
 pub(super) struct StreamSessionRegistry {
     active: RwLock<HashMap<String, Arc<StreamSession>>>,
+    finished_retention: Duration,
+    max_retained_streams: usize,
+}
+
+impl Default for StreamSessionRegistry {
+    fn default() -> Self {
+        Self::with_limits(FINISHED_STREAM_RETENTION, MAX_RETAINED_STREAMS)
+    }
 }
 
 impl StreamSessionRegistry {
+    pub(super) fn with_limits(finished_retention: Duration, max_retained_streams: usize) -> Self {
+        Self {
+            active: RwLock::new(HashMap::new()),
+            finished_retention,
+            max_retained_streams,
+        }
+    }
+
     pub(super) async fn register(
         &self,
         stream_id: &str,
     ) -> Result<watch::Receiver<bool>, ApplicationError> {
-        self.reap_stale_finished_streams().await;
         let mut active = self.active.write().await;
+        self.reap_reapable_streams_locked(&mut active).await;
         if active.contains_key(stream_id) {
             return Err(ApplicationError::Conflict(format!(
                 "Generation stream already exists: {stream_id}"
+            )));
+        }
+        if active.len() >= self.max_retained_streams {
+            return Err(ApplicationError::Conflict(format!(
+                "Generation stream capacity exceeded ({}); acknowledge or close existing streams first",
+                self.max_retained_streams
             )));
         }
 
@@ -46,37 +67,34 @@ impl StreamSessionRegistry {
         Ok(cancel)
     }
 
-    async fn reap_stale_finished_streams(&self) {
-        let candidates: Vec<(String, Arc<StreamSession>)> = {
-            let active = self.active.read().await;
-            if active.is_empty() {
-                return;
-            }
-            active
-                .iter()
-                .map(|(id, session)| (id.clone(), Arc::clone(session)))
-                .collect()
-        };
-        let mut finished = Vec::new();
+    async fn reap_reapable_streams_locked(&self, active: &mut HashMap<String, Arc<StreamSession>>) {
+        if active.is_empty() {
+            return;
+        }
+        let mut acknowledged_finished = Vec::new();
         let mut expired_ids = Vec::new();
-        for (id, session) in candidates {
-            let ended_at = session.state.lock().await.ended_at;
-            if let Some(ended_at) = ended_at {
-                if ended_at.elapsed() >= FINISHED_STREAM_RETENTION {
-                    expired_ids.push(id);
+        for (id, session) in active.iter() {
+            let state = session.state.lock().await;
+            if !state.is_reapable() {
+                continue;
+            }
+            if let Some(ended_at) = state.ended_at {
+                if ended_at.elapsed() >= self.finished_retention {
+                    expired_ids.push(id.clone());
                 } else {
-                    finished.push((id, ended_at));
+                    acknowledged_finished.push((id.clone(), ended_at));
                 }
             }
         }
-        let mut active = self.active.write().await;
         for id in expired_ids {
             active.remove(&id);
         }
-        if active.len() >= MAX_RETAINED_STREAMS && !finished.is_empty() {
-            finished.sort_by_key(|(_, ended_at)| *ended_at);
-            let excess = active.len().saturating_sub(MAX_RETAINED_STREAMS - 1);
-            for (id, _) in finished.into_iter().take(excess) {
+        if active.len() >= self.max_retained_streams && !acknowledged_finished.is_empty() {
+            acknowledged_finished.sort_by_key(|(_, ended_at)| *ended_at);
+            let excess = active
+                .len()
+                .saturating_sub(self.max_retained_streams.saturating_sub(1));
+            for (id, _) in acknowledged_finished.into_iter().take(excess) {
                 active.remove(&id);
             }
         }
@@ -320,6 +338,16 @@ struct StreamSessionState {
     ended_at: Option<Instant>,
 }
 
+impl StreamSessionState {
+    /// Only terminal sessions whose buffered chunks and terminal event have all been acknowledged
+    /// by the consumer may be reaped automatically.
+    fn is_reapable(&self) -> bool {
+        self.status != GenerationStreamStatusDto::Running
+            && self.events.is_empty()
+            && self.acknowledged_seq >= self.next_seq.saturating_sub(1)
+    }
+}
+
 impl Default for StreamSessionState {
     fn default() -> Self {
         Self {
@@ -408,5 +436,96 @@ mod tests {
         session.close().await;
 
         assert!(*cancel.borrow());
+    }
+
+    #[tokio::test]
+    async fn registry_preserves_unacknowledged_terminal_stream_across_retention_and_new_registrations()
+    {
+        let registry = StreamSessionRegistry::with_limits(Duration::ZERO, 64);
+        let _cancel_a = registry.register("stream-a").await.unwrap();
+        registry
+            .append("stream-a", "hello".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            registry
+                .append("stream-a", PROVIDER_DONE_SENTINEL.to_string())
+                .await
+                .unwrap(),
+            StreamAppendOutcome::ProviderDone
+        );
+
+        // Registering another stream after retention elapsed must not evict stream-a while events remain unacknowledged.
+        let _cancel_b = registry.register("stream-b").await.unwrap();
+
+        let first = registry.read("stream-a", 0).await.unwrap();
+        assert!(matches!(
+            first.events.as_slice(),
+            [
+                GenerationStreamEventDto::Chunk { seq: 1, data: c1 },
+                GenerationStreamEventDto::Chunk { seq: 2, data: c2 },
+                GenerationStreamEventDto::Done { seq: 3 },
+            ] if c1 == "hello" && c2 == PROVIDER_DONE_SENTINEL
+        ));
+        assert_eq!(first.status, GenerationStreamStatusDto::Done);
+
+        // Delivering without acknowledging still protects replay across further registrations.
+        let _cancel_c = registry.register("stream-c").await.unwrap();
+        let replay = registry.read("stream-a", 0).await.unwrap();
+        assert_eq!(replay, first);
+
+        // Once the consumer acknowledges through the terminal sequence, subsequent registration may reap stream-a.
+        let acked = registry.read("stream-a", 3).await.unwrap();
+        assert!(acked.events.is_empty());
+        assert_eq!(acked.status, GenerationStreamStatusDto::Done);
+
+        let _cancel_d = registry.register("stream-d").await.unwrap();
+        assert!(matches!(
+            registry.read("stream-a", 3).await,
+            Err(ApplicationError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn registry_enforces_capacity_at_admission_without_evicting_unacknowledged_streams() {
+        let registry = StreamSessionRegistry::with_limits(Duration::from_secs(300), 2);
+        let _cancel_a = registry.register("stream-a").await.unwrap();
+        let _cancel_b = registry.register("stream-b").await.unwrap();
+
+        registry
+            .append("stream-a", "chunk-a".to_string())
+            .await
+            .unwrap();
+        registry.finish("stream-a").await;
+        registry
+            .append("stream-b", "chunk-b".to_string())
+            .await
+            .unwrap();
+        registry.finish("stream-b").await;
+
+        // Both streams finished but remain unacknowledged: admitting stream-c must fail instead of evicting A or B.
+        assert!(matches!(
+            registry.register("stream-c").await,
+            Err(ApplicationError::Conflict(_))
+        ));
+
+        // Both unacknowledged streams still replay all chunks and terminal events intact.
+        let read_a = registry.read("stream-a", 0).await.unwrap();
+        assert_eq!(read_a.events.len(), 2);
+        assert_eq!(read_a.status, GenerationStreamStatusDto::Done);
+        let read_b = registry.read("stream-b", 0).await.unwrap();
+        assert_eq!(read_b.events.len(), 2);
+        assert_eq!(read_b.status, GenerationStreamStatusDto::Done);
+
+        // Acknowledging stream-a frees a slot for stream-c while preserving unacknowledged stream-b.
+        let ack_a = registry.read("stream-a", 2).await.unwrap();
+        assert!(ack_a.events.is_empty());
+        let _cancel_c = registry.register("stream-c").await.unwrap();
+        assert!(matches!(
+            registry.read("stream-a", 2).await,
+            Err(ApplicationError::NotFound(_))
+        ));
+        let replay_b = registry.read("stream-b", 0).await.unwrap();
+        assert_eq!(replay_b, read_b);
     }
 }
