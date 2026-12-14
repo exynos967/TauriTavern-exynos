@@ -264,8 +264,7 @@ async fn character_service(root: &Path) -> CharacterService {
 async fn character_service_with_world_repository(
     root: &Path,
 ) -> (CharacterService, Arc<FileWorldInfoRepository>) {
-    let (service, world_repository, _) =
-        character_service_with_repositories(root, None).await;
+    let (service, world_repository, _) = character_service_with_repositories(root, None).await;
     (service, world_repository)
 }
 
@@ -309,8 +308,9 @@ async fn character_service_with_repositories(
         file_character_repository = file_character_repository.with_max_cache_bytes(max_bytes);
     }
     let file_character_repository = Arc::new(file_character_repository);
-    let character_repository: Arc<dyn tt_ports::repositories::character_repository::CharacterRepository> =
-        file_character_repository.clone();
+    let character_repository: Arc<
+        dyn tt_ports::repositories::character_repository::CharacterRepository,
+    > = file_character_repository.clone();
     let chat_repository: Arc<dyn ChatRepository> = file_chat_repository.clone();
     let group_chat_repository: Arc<dyn GroupChatRepository> = file_chat_repository;
     let chat_history_coordinator = Arc::new(ChatHistoryCoordinator::new(

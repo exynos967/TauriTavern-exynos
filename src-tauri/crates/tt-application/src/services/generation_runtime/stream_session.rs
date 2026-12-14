@@ -440,7 +440,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_preserves_unacknowledged_terminal_stream_across_retention_and_new_registrations()
-    {
+     {
         let registry = StreamSessionRegistry::with_limits(Duration::ZERO, 64);
         let _cancel_a = registry.register("stream-a").await.unwrap();
         registry

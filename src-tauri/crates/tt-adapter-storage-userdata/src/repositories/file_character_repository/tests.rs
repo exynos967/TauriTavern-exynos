@@ -1548,8 +1548,8 @@ async fn cold_read_does_not_overwrite_concurrent_write_in_cache() {
     repository.set_after_cold_read_hook(Some(Arc::new(move |name: &str| {
         let hook_paused = Arc::clone(&hook_paused);
         let hook_resume = Arc::clone(&hook_resume);
-        let should_pause = name == "Alice"
-            && !fired.swap(true, std::sync::atomic::Ordering::AcqRel);
+        let should_pause =
+            name == "Alice" && !fired.swap(true, std::sync::atomic::Ordering::AcqRel);
         Box::pin(async move {
             if should_pause {
                 hook_paused.notify_one();
@@ -1600,17 +1600,26 @@ async fn serialized_json_cache_eviction_respects_repository_byte_budget() {
         .to_string();
         let png = write_character_data_to_png(&build_minimal_png(), &card).unwrap();
         fs::write(
-            temp.path().join("characters").join(format!("Card{idx}.png")),
+            temp.path()
+                .join("characters")
+                .join(format!("Card{idx}.png")),
             &png,
         )
         .await
         .unwrap();
     }
 
-    let (c0, json0_before) = repository.find_shared_with_cached_json("Card0").await.unwrap();
+    let (c0, json0_before) = repository
+        .find_shared_with_cached_json("Card0")
+        .await
+        .unwrap();
     assert!(json0_before.is_none());
     let json0 = Arc::new("j".repeat(1800));
-    assert!(repository.cache_serialized_json("Card0", &c0, Arc::clone(&json0)).await);
+    assert!(
+        repository
+            .cache_serialized_json("Card0", &c0, Arc::clone(&json0))
+            .await
+    );
     let weak_c0 = Arc::downgrade(&c0);
     let weak_j0 = Arc::downgrade(&json0);
     drop(c0);
@@ -1618,7 +1627,10 @@ async fn serialized_json_cache_eviction_respects_repository_byte_budget() {
 
     for idx in 1..4 {
         let name = format!("Card{idx}");
-        let (c, _) = repository.find_shared_with_cached_json(&name).await.unwrap();
+        let (c, _) = repository
+            .find_shared_with_cached_json(&name)
+            .await
+            .unwrap();
         let _ = repository
             .cache_serialized_json(&name, &c, Arc::new("k".repeat(1800)))
             .await;

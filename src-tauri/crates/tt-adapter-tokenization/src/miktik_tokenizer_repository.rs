@@ -294,7 +294,9 @@ impl MiktikTokenizerRepository {
             .filter_map(|(&id, state)| match state {
                 TokenizerState::Ready {
                     last_used_epoch_ms, ..
-                } if now_ms.saturating_sub(last_used_epoch_ms.load(Ordering::Relaxed)) >= ttl_ms => {
+                } if now_ms.saturating_sub(last_used_epoch_ms.load(Ordering::Relaxed))
+                    >= ttl_ms =>
+                {
                     Some(id)
                 }
                 _ => None,

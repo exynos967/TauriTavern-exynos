@@ -961,8 +961,14 @@ mod tests {
                 .unwrap()
         });
 
-        assert!(matches!(h_a.join().unwrap(), OpenThumbnailSource::CachedJpeg(_)));
-        assert!(matches!(h_b.join().unwrap(), OpenThumbnailSource::CachedJpeg(_)));
+        assert!(matches!(
+            h_a.join().unwrap(),
+            OpenThumbnailSource::CachedJpeg(_)
+        ));
+        assert!(matches!(
+            h_b.join().unwrap(),
+            OpenThumbnailSource::CachedJpeg(_)
+        ));
         *THUMBNAIL_DECODE_HOOK
             .get_or_init(|| Mutex::new(None))
             .lock()

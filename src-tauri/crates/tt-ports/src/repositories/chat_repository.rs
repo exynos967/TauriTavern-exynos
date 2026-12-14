@@ -7,10 +7,10 @@ use tt_domain::errors::DomainError;
 use tt_domain::models::chat::{Chat, ChatMessage};
 
 pub use super::chat_types::{
-    CharacterChatIdentity, ChatBackupCatalogEntry, ChatMessageReadItem,
-    ChatMessageRole, ChatMessageSearchFilters, ChatMessageSearchHit, ChatMessageSearchQuery,
-    ChatMessagesReadResult, ChatPayloadChunk, ChatPayloadCursor, ChatPayloadTail, ChatSearchResult,
-    FindLastMessageQuery, LocatedChatMessage, PinnedCharacterChat, PinnedGroupChat,
+    CharacterChatIdentity, ChatBackupCatalogEntry, ChatMessageReadItem, ChatMessageRole,
+    ChatMessageSearchFilters, ChatMessageSearchHit, ChatMessageSearchQuery, ChatMessagesReadResult,
+    ChatPayloadChunk, ChatPayloadCursor, ChatPayloadTail, ChatSearchResult, FindLastMessageQuery,
+    LocatedChatMessage, PinnedCharacterChat, PinnedGroupChat,
 };
 
 /// Repository interface for chat management

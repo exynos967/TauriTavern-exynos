@@ -13,10 +13,9 @@ use crate::file_system::move_file_no_replace_with_fallback;
 use tt_domain::errors::DomainError;
 use tt_domain::models::chat::{Chat, ChatMessage};
 use tt_ports::repositories::chat_repository::{
-    CharacterChatIdentity, ChatBackupCatalogEntry, ChatMessageSearchHit,
-    ChatMessageSearchQuery, ChatMessagesReadResult, ChatPayloadChunk, ChatPayloadCursor,
-    ChatPayloadTail, ChatRepository, ChatSearchResult, FindLastMessageQuery, LocatedChatMessage,
-    PinnedCharacterChat,
+    CharacterChatIdentity, ChatBackupCatalogEntry, ChatMessageSearchHit, ChatMessageSearchQuery,
+    ChatMessagesReadResult, ChatPayloadChunk, ChatPayloadCursor, ChatPayloadTail, ChatRepository,
+    ChatSearchResult, FindLastMessageQuery, LocatedChatMessage, PinnedCharacterChat,
 };
 
 use super::FileChatRepository;

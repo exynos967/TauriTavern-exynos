@@ -94,7 +94,8 @@ impl MemoryCache {
             self.key_versions.clear();
             return;
         }
-        self.key_versions.insert(name.to_string(), self.next_version);
+        self.key_versions
+            .insert(name.to_string(), self.next_version);
     }
 
     pub(crate) fn get_shared_with_json(
@@ -137,7 +138,12 @@ impl MemoryCache {
         self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
     }
 
-    fn evict_lru_excluding(&mut self, protected_key: Option<&str>, target_free_bytes: usize, max_entries: usize) {
+    fn evict_lru_excluding(
+        &mut self,
+        protected_key: Option<&str>,
+        target_free_bytes: usize,
+        max_entries: usize,
+    ) {
         while self.characters.len() > max_entries
             || self.total_bytes.saturating_add(target_free_bytes) > self.max_bytes
         {
@@ -214,7 +220,9 @@ impl MemoryCache {
         let Some(existing) = self.characters.get(name) else {
             return false;
         };
-        if existing.inserted_at.elapsed() >= self.ttl || !Arc::ptr_eq(&existing.character, character) {
+        if existing.inserted_at.elapsed() >= self.ttl
+            || !Arc::ptr_eq(&existing.character, character)
+        {
             return false;
         }
         if existing.serialized_json.is_some() {

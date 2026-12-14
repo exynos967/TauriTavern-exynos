@@ -309,7 +309,9 @@ mod tests {
 
         // Seed the resident model and hold a blocking-inference read guard while the outer request future is cancelled.
         let blocking_started = Arc::new(tokio::sync::Notify::new());
-        let release_blocking = Arc::new(std::sync::Mutex::new(None::<tokio::sync::oneshot::Sender<()>>));
+        let release_blocking = Arc::new(std::sync::Mutex::new(
+            None::<tokio::sync::oneshot::Sender<()>>,
+        ));
         let (tx, rx) = tokio::sync::oneshot::channel();
         *release_blocking.lock().unwrap() = Some(tx);
 
