@@ -36,12 +36,6 @@ struct CachedNativeSettings {
     settings: TauriTavernSettings,
 }
 
-#[derive(Clone)]
-struct CachedStoredSections {
-    stamps: sections::SectionFileStamps,
-    stored: sections::StoredSections,
-}
-
 pub struct FileSettingsRepository {
     base_directory: PathBuf,
     commit_sessions: CommitSessions<Option<UserSettingsRevision>>,
@@ -49,7 +43,6 @@ pub struct FileSettingsRepository {
     default_sections: Arc<sections::DefaultSections>,
     initial_settings: TauriTavernSettings,
     native_settings_cache: Arc<StdMutex<Option<CachedNativeSettings>>>,
-    stored_sections_cache: Arc<StdMutex<Option<CachedStoredSections>>>,
 }
 
 const SILLYTAVERN_SETTINGS_AGGREGATE_DIRECTORIES: &[&str] = &[
@@ -139,7 +132,6 @@ impl FileSettingsRepository {
             default_sections,
             initial_settings,
             native_settings_cache: Arc::new(StdMutex::new(None)),
-            stored_sections_cache: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -456,12 +448,9 @@ impl SettingsRepository for FileSettingsRepository {
 
     async fn save_user_settings(&self, settings: JsonDocument) -> Result<Personas, DomainError> {
         let root = self.base_directory.clone();
-        let sections_cache = Arc::clone(&self.stored_sections_cache);
         tokio::task::spawn_blocking(move || {
-            let (stored, _) = commit::load_or_read_stored_sections(&root, &sections_cache)?;
-            let (replaced, updated) = sections::replace_user(&root, settings, stored)?;
-            commit::update_stored_sections_cache(&root, &sections_cache, updated);
-            Ok(replaced.personas)
+            let stored = sections::StoredSections::read(&root)?;
+            Ok(sections::replace_user(&root, settings, stored)?.personas)
         })
         .await
         .map_err(|error| DomainError::InternalError(error.to_string()))?
@@ -479,13 +468,8 @@ impl SettingsRepository for FileSettingsRepository {
         let root = self.base_directory.clone();
         let defaults = Arc::clone(&self.default_sections);
         let disabled_extensions = disabled_extensions.to_vec();
-        let sections_cache = Arc::clone(&self.stored_sections_cache);
         tokio::task::spawn_blocking(move || {
-            let result = sections::reset_user(&root, &defaults, &disabled_extensions);
-            if let Ok(mut guard) = sections_cache.lock() {
-                *guard = None;
-            }
-            result
+            sections::reset_user(&root, &defaults, &disabled_extensions)
         })
         .await
         .map_err(|error| DomainError::InternalError(error.to_string()))?
@@ -517,11 +501,10 @@ impl SettingsRepository for FileSettingsRepository {
         self.commit_sessions
             .finish(session_id, expected_size, |session| async move {
                 let root = self.base_directory.clone();
-                let sections_cache = Arc::clone(&self.stored_sections_cache);
                 let stage = session.stage;
                 let expected = session.metadata;
                 tokio::task::spawn_blocking(move || {
-                    commit::publish(&root, stage, expected.as_ref(), &sections_cache)
+                    commit::publish(&root, stage, expected.as_ref())
                 })
                 .await
                 .map_err(|error| DomainError::InternalError(error.to_string()))?
@@ -1260,5 +1243,75 @@ mod tests {
         assert_eq!(repository.get_snapshots().await.unwrap().len(), 50);
         assert!(!oldest.exists());
         assert!(chat_backup.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_rejects_same_length_same_mtime_external_edit_with_conflict() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let repository = new_repository(temp.path());
+
+        let initial_bytes = br#"{"firstRun":false,"theme":"aaaa"}"#;
+        let begin = repository.begin_commit(None).await.unwrap();
+        repository
+            .append_commit(&begin.session_id, 0, initial_bytes)
+            .await
+            .unwrap();
+        let initial_commit = repository
+            .finish_commit(&begin.session_id, initial_bytes.len() as u64)
+            .await
+            .unwrap();
+
+        let core_path = temp.path().join("settings.json");
+        let original_text = fs::read_to_string(&core_path).unwrap();
+        let original_mtime = fs::metadata(&core_path).unwrap().modified().unwrap();
+        assert!(original_text.contains("\"aaaa\""));
+
+        // External tool replaces section with equal length and restores identical mtime.
+        let external_text = original_text.replacen("\"aaaa\"", "\"bbbb\"", 1);
+        assert_eq!(external_text.len(), original_text.len());
+        fs::write(&core_path, &external_text).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&core_path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(original_mtime))
+            .unwrap();
+
+        // Attempting to commit a different value with stale revision must fail with Conflict (409).
+        let overwrite_bytes = br#"{"firstRun":false,"theme":"cccc"}"#;
+        let begin_overwrite = repository
+            .begin_commit(Some(initial_commit.revision.clone()))
+            .await
+            .unwrap();
+        repository
+            .append_commit(&begin_overwrite.session_id, 0, overwrite_bytes)
+            .await
+            .unwrap();
+        let overwrite_result = repository
+            .finish_commit(&begin_overwrite.session_id, overwrite_bytes.len() as u64)
+            .await;
+        assert!(matches!(
+            overwrite_result,
+            Err(tt_domain::errors::DomainError::Conflict(_))
+        ));
+        assert_eq!(fs::read_to_string(&core_path).unwrap(), external_text);
+
+        // Even re-submitting the pre-edit value with stale revision must reject instead of no-op succeeding.
+        let noop_begin = repository
+            .begin_commit(Some(initial_commit.revision))
+            .await
+            .unwrap();
+        repository
+            .append_commit(&noop_begin.session_id, 0, initial_bytes)
+            .await
+            .unwrap();
+        let noop_result = repository
+            .finish_commit(&noop_begin.session_id, initial_bytes.len() as u64)
+            .await;
+        assert!(matches!(
+            noop_result,
+            Err(tt_domain::errors::DomainError::Conflict(_))
+        ));
+        assert_eq!(fs::read_to_string(&core_path).unwrap(), external_text);
     }
 }
