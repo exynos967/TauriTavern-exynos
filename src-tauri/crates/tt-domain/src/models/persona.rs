@@ -22,6 +22,22 @@ pub struct Persona {
 
 pub type Personas = BTreeMap<String, Persona>;
 
+/// Reports whether settings contain either legacy Persona table without mutating the document.
+pub fn has_legacy_personas(settings: &JsonDocument) -> Result<bool, DomainError> {
+    let has_names = settings
+        .get::<serde::de::IgnoredAny>(&[POWER_USER, NAMES])
+        .map_err(|error| invalid_settings(POWER_USER, error))?
+        .is_some();
+    if has_names {
+        return Ok(true);
+    }
+    let has_descriptions = settings
+        .get::<serde::de::IgnoredAny>(&[POWER_USER, DESCRIPTIONS])
+        .map_err(|error| invalid_settings(POWER_USER, error))?
+        .is_some();
+    Ok(has_descriptions)
+}
+
 /// `None` when the settings hold neither Persona table.
 pub fn take_personas(settings: &mut JsonDocument) -> Result<Option<Personas>, DomainError> {
     let Some(power_user) = settings

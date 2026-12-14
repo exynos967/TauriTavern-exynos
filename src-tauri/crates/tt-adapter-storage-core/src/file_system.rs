@@ -70,67 +70,68 @@ impl DataDirectory {
     pub async fn initialize(&self) -> Result<(), DomainError> {
         tracing::debug!("Initializing data directory at: {:?}", self.root);
 
-        // Create main directories
-        self.create_directory(&self.root).await?;
-        self.create_directory(&self.default_user).await?;
-        self.create_directory(&self.tauritavern).await?;
-        self.create_directory(&self.extension_sources).await?;
-        self.create_directory(&self.local_extension_sources).await?;
-        self.create_directory(&self.global_extension_sources)
-            .await?;
-        self.create_directory(&self.global_extensions).await?;
-
-        // Create default user subdirectories
-        let default_user_dirs = [
-            "characters",
-            "chats",
-            "User Avatars",
-            "backgrounds",
-            "thumbnails",
-            "thumbnails/bg",
-            "thumbnails/avatar",
-            "thumbnails/persona",
-            "worlds",
-            "user",
-            "user/images",
-            "groups",
-            "group chats",
-            "backups",
-            "NovelAI Settings",
-            "KoboldAI Settings",
-            "OpenAI Settings",
-            "TextGen Settings",
-            "themes",
-            "movingUI",
-            "extensions",
-            "instruct",
-            "context",
-            "QuickReplies",
-            "assets",
-            "user/workflows",
-            "user/files",
-            "vectors",
-            "sysprompt",
-            "reasoning",
+        let paths = vec![
+            self.root.clone(),
+            self.default_user.clone(),
+            self.tauritavern.clone(),
+            self.extension_sources.clone(),
+            self.local_extension_sources.clone(),
+            self.global_extension_sources.clone(),
+            self.global_extensions.clone(),
         ];
+        let default_user = self.default_user.clone();
 
-        for dir in default_user_dirs.iter() {
-            self.create_directory(&self.default_user.join(dir)).await?;
-        }
+        tokio::task::spawn_blocking(move || {
+            for path in paths {
+                create_directory_blocking(&path)?;
+            }
+
+            // Create default user subdirectories
+            const DEFAULT_USER_DIRS: &[&str] = &[
+                "characters",
+                "chats",
+                "User Avatars",
+                "backgrounds",
+                "thumbnails",
+                "thumbnails/bg",
+                "thumbnails/avatar",
+                "thumbnails/persona",
+                "worlds",
+                "user",
+                "user/images",
+                "groups",
+                "group chats",
+                "backups",
+                "NovelAI Settings",
+                "KoboldAI Settings",
+                "OpenAI Settings",
+                "TextGen Settings",
+                "themes",
+                "movingUI",
+                "extensions",
+                "instruct",
+                "context",
+                "QuickReplies",
+                "assets",
+                "user/workflows",
+                "user/files",
+                "vectors",
+                "sysprompt",
+                "reasoning",
+            ];
+
+            for dir in DEFAULT_USER_DIRS {
+                create_directory_blocking(&default_user.join(dir))?;
+            }
+
+            Ok::<(), DomainError>(())
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Directory initialization task failed: {error}"))
+        })??;
 
         tracing::debug!("Data directory initialized successfully");
-        Ok(())
-    }
-
-    /// Create a directory if it doesn't exist
-    async fn create_directory(&self, path: &Path) -> Result<(), DomainError> {
-        if !path.exists() {
-            tracing::info!("Creating directory: {:?}", path);
-            create_dir_all(path).await.map_err(|e| {
-                tracing::error!("Failed to create directory {:?}: {}", path, e);
-                DomainError::InternalError(format!("Failed to create directory: {}", e))
-            })?;
-        }
         Ok(())
     }
 
@@ -535,12 +536,24 @@ pub fn persist_file_blocking(
     replace_file_blocking(temp_path, target_path)
 }
 
+/// Stream JSON into a staging file and publish by atomic replacement without forcing a disk sync.
+pub fn write_json_file_blocking<T: Serialize + ?Sized>(
+    path: &Path,
+    data: &T,
+) -> Result<(), DomainError> {
+    persist_written_blocking(path, false, |writer| {
+        serde_json::to_writer_pretty(writer, data).map_err(|error| {
+            DomainError::InvalidData(format!("Failed to serialize {}: {error}", path.display()))
+        })
+    })
+}
+
 /// Stream JSON into a staging file, sync it, then publish by atomic replacement.
 pub fn persist_json_file_blocking<T: Serialize + ?Sized>(
     path: &Path,
     data: &T,
 ) -> Result<(), DomainError> {
-    persist_written_blocking(path, |writer| {
+    persist_written_blocking(path, true, |writer| {
         serde_json::to_writer_pretty(writer, data).map_err(|error| {
             DomainError::InvalidData(format!("Failed to serialize {}: {error}", path.display()))
         })
@@ -549,7 +562,7 @@ pub fn persist_json_file_blocking<T: Serialize + ?Sized>(
 
 /// Write bytes into a staging file, sync it, then publish by atomic replacement.
 pub fn persist_bytes_file_blocking(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
-    persist_written_blocking(path, |writer| {
+    persist_written_blocking(path, true, |writer| {
         io::Write::write_all(writer, bytes).map_err(|error| {
             DomainError::InternalError(format!("Failed to write {}: {error}", path.display()))
         })
@@ -558,6 +571,7 @@ pub fn persist_bytes_file_blocking(path: &Path, bytes: &[u8]) -> Result<(), Doma
 
 fn persist_written_blocking(
     path: &Path,
+    sync_to_disk: bool,
     write: impl FnOnce(&mut io::BufWriter<std::fs::File>) -> Result<(), DomainError>,
 ) -> Result<(), DomainError> {
     if let Some(parent) = path.parent() {
@@ -579,12 +593,28 @@ fn persist_written_blocking(
         let file = writer.into_inner().map_err(|error| {
             DomainError::InternalError(format!("Failed to finish {}: {error}", temp_path.display()))
         })?;
-        persist_file_blocking(file, &temp_path, path)
+        if sync_to_disk {
+            persist_file_blocking(file, &temp_path, path)
+        } else {
+            drop(file);
+            replace_file_blocking(&temp_path, path)
+        }
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp_path);
     }
     result
+}
+
+fn create_directory_blocking(path: &Path) -> Result<(), DomainError> {
+    if !path.exists() {
+        tracing::info!("Creating directory: {:?}", path);
+        std::fs::create_dir_all(path).map_err(|e| {
+            tracing::error!("Failed to create directory {:?}: {}", path, e);
+            DomainError::InternalError(format!("Failed to create directory: {}", e))
+        })?;
+    }
+    Ok(())
 }
 
 /// Write JSON with atomic replacement, without forcing a disk sync.
@@ -681,10 +711,50 @@ pub fn scan_parallelism() -> usize {
     *PARALLELISM
 }
 
+/// Blocking variant that lists regular files with `extension` in `dir`.
+pub fn list_files_with_extension_blocking(
+    dir: &Path,
+    extension: &str,
+) -> Result<Vec<PathBuf>, DomainError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            tracing::error!("Failed to read directory {:?}: {}", dir, error);
+            return Err(DomainError::InternalError(format!(
+                "Failed to read directory: {}",
+                error
+            )));
+        }
+    };
+
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            tracing::error!("Failed to read directory entry: {}", error);
+            DomainError::InternalError(format!("Failed to read directory entry: {}", error))
+        })?;
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext == extension) {
+            continue;
+        }
+        let is_file = match entry.file_type() {
+            Ok(file_type) if file_type.is_file() => true,
+            Ok(file_type) if file_type.is_symlink() => path.is_file(),
+            Ok(_) => false,
+            Err(_) => path.is_file(),
+        };
+        if is_file {
+            files.push(path);
+        }
+    }
+
+    Ok(files)
+}
+
 /// List files in a directory with a specific extension
 ///
-/// This is an async function that lists all files in a directory with a specific extension.
-/// It uses tokio's async file I/O operations for better performance and non-blocking behavior.
+/// Batches directory enumeration in a single blocking task to avoid per-entry async scheduling.
 pub async fn list_files_with_extension(
     dir: &Path,
     extension: &str,
@@ -695,31 +765,13 @@ pub async fn list_files_with_extension(
         dir
     );
 
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut entries = tokio_fs::read_dir(dir).await.map_err(|e| {
-        tracing::error!("Failed to read directory {:?}: {}", dir, e);
-        DomainError::InternalError(format!("Failed to read directory: {}", e))
-    })?;
-
-    let mut files = Vec::new();
-
-    // Process each entry in the directory
-    while let Some(entry) = entries.next_entry().await.map_err(|e| {
-        tracing::error!("Failed to read directory entry: {}", e);
-        DomainError::InternalError(format!("Failed to read directory entry: {}", e))
-    })? {
-        let path = entry.path();
-
-        // Check if it's a file with the specified extension
-        if path.is_file() && path.extension().is_some_and(|ext| ext == extension) {
-            files.push(path);
-        }
-    }
-
-    Ok(files)
+    let dir = dir.to_path_buf();
+    let extension = extension.to_owned();
+    tokio::task::spawn_blocking(move || list_files_with_extension_blocking(&dir, &extension))
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Directory listing task failed: {error}"))
+        })?
 }
 
 /// Delete a file

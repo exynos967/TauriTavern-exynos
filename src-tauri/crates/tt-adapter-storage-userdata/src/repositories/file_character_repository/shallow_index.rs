@@ -9,9 +9,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::png_card_metadata::read_character_data_from_png_file;
-use tt_adapter_storage_core::file_system::{
-    list_files_with_extension, replace_file, scan_parallelism, unique_temp_path,
-};
+use tt_adapter_storage_core::file_system::{replace_file, scan_parallelism, unique_temp_path};
 use tt_domain::errors::DomainError;
 use tt_domain::models::character::Character;
 
@@ -75,18 +73,20 @@ impl FileCharacterRepository {
 
         let cached = self.shallow_index_cache.lock().await.clone();
         if scan_complete
-            && let Some(cache) = &cached
+            && let Some(cache) = cached.as_deref()
             && cache.signature == signature
         {
             return Ok(Self::shallow_index_characters(cache));
         }
 
         let persistent_candidate = if scan_complete {
-            self.load_persistent_shallow_index_candidate().await
+            self.load_persistent_shallow_index_candidate()
+                .await
+                .map(Arc::new)
         } else {
             None
         };
-        if let Some(cache) = &persistent_candidate
+        if let Some(cache) = persistent_candidate.as_deref()
             && cache.signature == signature
         {
             let characters = Self::shallow_index_characters(cache);
@@ -96,8 +96,8 @@ impl FileCharacterRepository {
         }
 
         let previous_by_avatar = cached
-            .as_ref()
-            .or(persistent_candidate.as_ref())
+            .as_deref()
+            .or(persistent_candidate.as_deref())
             .map(Self::shallow_index_by_avatar)
             .unwrap_or_default();
         let (mut indexed_characters, build_complete) = self
@@ -110,10 +110,10 @@ impl FileCharacterRepository {
             .collect();
 
         if scan_complete && build_complete {
-            let cache = CharacterShallowIndexCache {
+            let cache = Arc::new(CharacterShallowIndexCache {
                 signature,
                 characters: std::mem::take(&mut indexed_characters),
-            };
+            });
             if let Err(error) = self.save_persistent_shallow_index(&cache).await {
                 tracing::warn!("Failed to persist character shallow index: {}", error);
             }
@@ -286,58 +286,48 @@ impl FileCharacterRepository {
     async fn scan_shallow_index_entries(
         &self,
     ) -> Result<(Vec<CharacterShallowIndexScanEntry>, bool), DomainError> {
-        let character_files = list_files_with_extension(&self.characters_dir, "png").await?;
+        let characters_dir = self.characters_dir.clone();
+        let (scanned_files, complete) = tokio::task::spawn_blocking(move || {
+            scan_character_png_metadata_blocking(&characters_dir)
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Shallow character directory scan failed: {error}"))
+        })??;
+
+        let character_names: Vec<String> = scanned_files
+            .iter()
+            .map(|entry| entry.file_stem.clone())
+            .collect();
         let mut chat_stats_by_name = self
-            .calculate_shallow_index_chat_stats(&character_files)
+            .calculate_shallow_index_chat_stats(character_names)
             .await;
-        let mut results: Vec<Option<CharacterShallowIndexScanEntry>> =
-            (0..character_files.len()).map(|_| None).collect();
-        let mut complete = true;
-        let semaphore = Arc::new(Semaphore::new(scan_parallelism()));
-        let mut jobs = JoinSet::new();
 
-        for (index, path) in character_files.into_iter().enumerate() {
-            let permit = semaphore.clone().acquire_owned().await.map_err(|_| {
-                DomainError::InternalError(
-                    "Shallow character index scanner gate closed".to_string(),
-                )
-            })?;
-            let file_stem = Self::file_stem_from_path(&path);
-            let chat_stats = chat_stats_by_name.remove(&file_stem).unwrap_or_else(|| {
-                Err(DomainError::InternalError(format!(
-                    "Missing chat stats for character '{}'",
-                    file_stem
-                )))
-            });
-
-            jobs.spawn(async move {
-                let _permit = permit;
-                let result = Self::scan_shallow_index_entry(chat_stats, path).await;
-                (index, result)
+        let mut entries = Vec::with_capacity(scanned_files.len());
+        for file in scanned_files {
+            let chat_stats = chat_stats_by_name
+                .remove(&file.file_stem)
+                .unwrap_or_else(|| {
+                    Err(DomainError::InternalError(format!(
+                        "Missing chat stats for character '{}'",
+                        file.file_stem
+                    )))
+                });
+            let (chat_size, date_last_chat) =
+                Self::chat_stats_or_default(&file.file_stem, chat_stats);
+            entries.push(CharacterShallowIndexScanEntry {
+                path: file.path,
+                file_stem: file.file_stem,
+                signature: CharacterShallowIndexEntrySignature {
+                    avatar: file.avatar,
+                    file_size: file.file_size,
+                    modified_millis: file.modified_millis,
+                    created_millis: file.created_millis,
+                    chat_size,
+                    date_last_chat,
+                },
             });
         }
-
-        while let Some(joined) = jobs.join_next().await {
-            let (index, result) = joined.map_err(|error| {
-                DomainError::InternalError(format!(
-                    "Shallow character index scanner failed: {}",
-                    error
-                ))
-            })?;
-
-            match result {
-                Ok(entry) => results[index] = Some(entry),
-                Err(error) => {
-                    complete = false;
-                    tracing::error!(
-                        target: tt_contracts::observability::USER_VISIBLE_ERROR,
-                        "Failed to inspect character for shallow index: {}",
-                        error
-                    );
-                }
-            }
-        }
-        let mut entries: Vec<_> = results.into_iter().flatten().collect();
         entries.sort_by(|left, right| left.signature.avatar.cmp(&right.signature.avatar));
 
         Ok((entries, complete))
@@ -345,13 +335,8 @@ impl FileCharacterRepository {
 
     async fn calculate_shallow_index_chat_stats(
         &self,
-        character_files: &[PathBuf],
+        character_names: Vec<String>,
     ) -> HashMap<String, Result<(u64, i64), DomainError>> {
-        let character_names: Vec<String> = character_files
-            .iter()
-            .map(|path| Self::file_stem_from_path(path))
-            .collect();
-
         match self
             .chat_repository
             .calculate_character_chat_stats_batch(character_names.clone())
@@ -370,47 +355,6 @@ impl FileCharacterRepository {
                     .collect()
             }
         }
-    }
-
-    async fn scan_shallow_index_entry(
-        chat_stats: Result<(u64, i64), DomainError>,
-        path: PathBuf,
-    ) -> Result<CharacterShallowIndexScanEntry, DomainError> {
-        let metadata = fs::metadata(&path).await.map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to read character metadata '{}': {}",
-                path.display(),
-                error
-            ))
-        })?;
-        let file_stem = Self::file_stem_from_path(&path);
-        let avatar = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("")
-            .to_string();
-        let (chat_size, date_last_chat) = Self::chat_stats_or_default(&file_stem, chat_stats);
-        let modified_millis = file_modified_millis(&metadata);
-
-        Ok(CharacterShallowIndexScanEntry {
-            path,
-            file_stem,
-            signature: CharacterShallowIndexEntrySignature {
-                avatar,
-                file_size: metadata.len(),
-                modified_millis,
-                created_millis: file_ctime_millis(&metadata).unwrap_or(modified_millis),
-                chat_size,
-                date_last_chat,
-            },
-        })
-    }
-
-    fn file_stem_from_path(path: &Path) -> String {
-        path.file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or("")
-            .to_string()
     }
 
     async fn build_shallow_index_characters(
@@ -488,4 +432,87 @@ impl FileCharacterRepository {
 
         Ok(character.into_shallow())
     }
+}
+
+struct ScannedCharacterPng {
+    path: PathBuf,
+    file_stem: String,
+    avatar: String,
+    file_size: u64,
+    modified_millis: i64,
+    created_millis: i64,
+}
+
+fn scan_character_png_metadata_blocking(
+    dir: &Path,
+) -> Result<(Vec<ScannedCharacterPng>, bool), DomainError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), true)),
+        Err(error) => {
+            return Err(DomainError::InternalError(format!(
+                "Failed to read characters directory '{}': {}",
+                dir.display(),
+                error
+            )));
+        }
+    };
+
+    let mut files = Vec::new();
+    let mut complete = true;
+
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to read characters directory entry: {}",
+                error
+            ))
+        })?;
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext == "png") {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) if metadata.file_type().is_symlink() => std::fs::metadata(&path),
+            other => other,
+        };
+        let metadata = match metadata {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                complete = false;
+                tracing::error!(
+                    target: tt_contracts::observability::USER_VISIBLE_ERROR,
+                    "Failed to inspect character for shallow index: Failed to read character metadata '{}': {}",
+                    path.display(),
+                    error
+                );
+                continue;
+            }
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let file_stem = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_string();
+        let avatar = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_string();
+        let modified_millis = file_modified_millis(&metadata);
+        files.push(ScannedCharacterPng {
+            path,
+            file_stem,
+            avatar,
+            file_size: metadata.len(),
+            modified_millis,
+            created_millis: file_ctime_millis(&metadata).unwrap_or(modified_millis),
+        });
+    }
+
+    Ok((files, complete))
 }

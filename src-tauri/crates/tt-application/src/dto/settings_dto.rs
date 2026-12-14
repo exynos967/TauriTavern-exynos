@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tt_domain::json_document::JsonDocument;
+use serde_json::value::RawValue;
 use tt_domain::models::settings::{
     AgentRunRetentionSettings, AgentSettings, AppUpdateSettings, ChatBackupSettings,
     ClaudeModelSettings, DevLoggingSettings, DynamicThemeSettings, ModelSettings, PromptCacheTtl,
@@ -199,15 +199,15 @@ pub struct SillyTavernSettingsResponseDto {
     pub openai_setting_names: Vec<String>,
     pub textgenerationwebui_presets: Vec<String>,
     pub textgenerationwebui_preset_names: Vec<String>,
-    pub themes: Vec<JsonDocument>,
+    pub themes: Vec<Box<RawValue>>,
     #[serde(rename = "movingUIPresets")]
-    pub moving_ui_presets: Vec<JsonDocument>,
+    pub moving_ui_presets: Vec<Box<RawValue>>,
     #[serde(rename = "quickReplyPresets")]
-    pub quick_reply_presets: Vec<JsonDocument>,
-    pub instruct: Vec<JsonDocument>,
-    pub context: Vec<JsonDocument>,
-    pub sysprompt: Vec<JsonDocument>,
-    pub reasoning: Vec<JsonDocument>,
+    pub quick_reply_presets: Vec<Box<RawValue>>,
+    pub instruct: Vec<Box<RawValue>>,
+    pub context: Vec<Box<RawValue>>,
+    pub sysprompt: Vec<Box<RawValue>>,
+    pub reasoning: Vec<Box<RawValue>>,
     pub enable_extensions: bool,
     pub enable_extensions_auto_update: bool,
     pub enable_accounts: bool,

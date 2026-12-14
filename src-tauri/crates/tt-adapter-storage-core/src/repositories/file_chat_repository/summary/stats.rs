@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::fs;
@@ -7,12 +7,64 @@ use tokio::task::JoinSet;
 use tt_domain::errors::DomainError;
 
 use crate::chat_directory_identity::{self, SharedChatAliasStore};
-use crate::file_system::{list_files_with_extension, scan_parallelism};
+use crate::file_system::scan_parallelism;
 
 use super::super::FileChatRepository;
 use super::index::ChatStatsCacheEntry;
 use super::projection;
-use super::{ChatFileDescriptor, SummaryCache, directory_date};
+use super::{ChatFileDescriptor, FileSignature, SummaryCache, directory_date};
+
+fn scan_jsonl_signatures_blocking(
+    dir: &Path,
+) -> Result<Vec<(PathBuf, FileSignature)>, DomainError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(DomainError::InternalError(format!(
+                "Failed to read chat directory {:?}: {error}",
+                dir
+            )));
+        }
+    };
+
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            DomainError::InternalError(format!("Failed to read chat directory entry: {error}"))
+        })?;
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext == "jsonl") {
+            continue;
+        }
+        if path.file_name().and_then(|value| value.to_str()).is_none() {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) if metadata.file_type().is_symlink() => std::fs::metadata(&path),
+            other => other,
+        };
+        let metadata = match metadata {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(DomainError::InternalError(format!(
+                    "Failed to read chat metadata {:?}: {error}",
+                    path
+                )));
+            }
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        files.push((
+            path,
+            FileChatRepository::file_signature_from_metadata(&metadata),
+        ));
+    }
+
+    Ok(files)
+}
 
 impl FileChatRepository {
     pub async fn calculate_character_chat_stats(
@@ -86,30 +138,55 @@ impl FileChatRepository {
             character_name,
         )
         .await?;
-        let files = list_files_with_extension(&chats_dir.join(dir_key), "jsonl").await?;
+        let chat_dir = chats_dir.join(dir_key);
+        let files = tokio::task::spawn_blocking(move || scan_jsonl_signatures_blocking(&chat_dir))
+            .await
+            .map_err(|error| {
+                DomainError::InternalError(format!("Chat stats directory scan failed: {error}"))
+            })??;
+
+        if files.is_empty() {
+            return Ok((0, 0));
+        }
+
         let mut total_size = 0;
         let mut latest_date = 0;
+        let mut misses = Vec::new();
 
-        for path in files {
-            let Some(file_name) = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .map(ToString::to_string)
-            else {
-                continue;
+        {
+            let mut cache = summary_cache.lock().await;
+            cache.ensure_loaded().await;
+            for (path, signature) in files {
+                if let Some(entry) = cache.get_stats(&path, signature) {
+                    total_size += entry.signature.size;
+                    latest_date = latest_date.max(entry.date);
+                } else {
+                    misses.push((path, signature));
+                }
+            }
+        }
+
+        if misses.is_empty() {
+            return Ok((total_size, latest_date));
+        }
+
+        let mut resolved = Vec::with_capacity(misses.len());
+        for (path, signature) in misses {
+            let send_date = projection::read_last_raw_date(&path).await?;
+            let entry = ChatStatsCacheEntry {
+                signature,
+                date: directory_date(send_date.as_ref(), signature.modified_millis),
             };
-            let entry = Self::get_chat_stats_entry(
-                summary_cache,
-                &ChatFileDescriptor {
-                    character_name: character_name.to_string(),
-                    file_name,
-                    path,
-                },
-            )
-            .await?;
             total_size += entry.signature.size;
             latest_date = latest_date.max(entry.date);
+            resolved.push((path, entry));
         }
+
+        let mut cache = summary_cache.lock().await;
+        for (path, entry) in resolved {
+            cache.set_stats(&path, entry);
+        }
+
         Ok((total_size, latest_date))
     }
 

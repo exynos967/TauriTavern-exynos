@@ -36,7 +36,8 @@ use tt_adapter_storage_userdata::{FileSkillRepository, FileSpriteRepository};
 use tt_adapter_tokenization::MiktikTokenizerRepository;
 use tt_adapter_vector::{CandleLocalEmbeddingRepository, RedbVectorRepository};
 use tt_domain::errors::DomainError;
-use tt_domain::models::settings::ChatBackupSettings;
+use tt_domain::models::persona::has_legacy_personas;
+use tt_domain::models::settings::{ChatBackupSettings, TauriTavernSettings};
 use tt_ports::repositories::agent_invocation_repository::AgentInvocationRepository;
 use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
 use tt_ports::repositories::agent_profile_storage_health_repository::AgentProfileStorageHealthRepository;
@@ -141,25 +142,25 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) local_embedding_repository: Arc<dyn LocalEmbeddingRepository>,
 }
 
-pub(in crate::app::composition) async fn settings_repository(
+pub(in crate::app::composition) fn settings_repository(
     environment: &HostEnvironment,
     data_directory: &DataDirectory,
-) -> Result<Arc<FileSettingsRepository>, DomainError> {
+    initial_loaded_settings: Option<&TauriTavernSettings>,
+) -> Arc<FileSettingsRepository> {
     let bundled_resources = environment.bundled_resources.clone();
-    let default_user_settings = tokio::task::spawn_blocking(move || {
-        read_resource_document(bundled_resources.as_ref(), "default/content/settings.json")
-    })
-    .await
-    .map_err(|error| {
-        DomainError::InternalError(format!("Default user settings load task failed: {error}"))
-    })??;
-    Ok(Arc::new(FileSettingsRepository::new(
+    let repository = FileSettingsRepository::with_default_loader(
         data_directory.settings().to_path_buf(),
-        default_user_settings,
+        Arc::new(move || {
+            read_resource_document(bundled_resources.as_ref(), "default/content/settings.json")
+        }),
         initial_tauritavern_settings(),
         environment.page_generation.clone(),
         crate::platform::ipc::COMMIT_FRAME_BYTES,
-    )))
+    );
+    if let Some(settings) = initial_loaded_settings {
+        repository.seed_tauritavern_settings_cache(settings.clone());
+    }
+    Arc::new(repository)
 }
 
 /// Brings the user data to the current formats; whatever reads it runs this first.
@@ -170,7 +171,10 @@ pub(in crate::app::composition) async fn prepare_user_data(
     settings_repository.cleanup_orphaned_commit_staging().await;
     settings_repository.migrate_legacy_snapshots().await;
     // Materialize settings sections before background sync can scan the data directory.
-    settings_repository.load_user_settings().await?;
+    let stored = settings_repository.load_user_settings().await?;
+    if !has_legacy_personas(&stored.settings)? {
+        return Ok(());
+    }
     let user_root = data_directory.default_user().to_path_buf();
     tokio::task::spawn_blocking(move || {
         tt_adapter_media::persona_cards::migrate_personas(&user_root, &user_root)
@@ -203,8 +207,9 @@ pub(super) async fn build(
     environment: &HostEnvironment,
     app_root: &Path,
     data_directory: &DataDirectory,
-    chat_backup_settings: ChatBackupSettings,
+    tauritavern_settings: &TauriTavernSettings,
 ) -> Result<AppRepositories, DomainError> {
+    let chat_backup_settings: ChatBackupSettings = tauritavern_settings.chat_backups;
     let http_client_pool = environment.http_client_pool.clone();
     let page_generation = environment.page_generation.clone();
     let data_root = data_directory.root().to_path_buf();
@@ -244,7 +249,8 @@ pub(super) async fn build(
 
     let avatar_repository: Arc<dyn AvatarRepository> = avatar_repository(data_directory);
 
-    let settings_repository = settings_repository(environment, data_directory).await?;
+    let settings_repository =
+        settings_repository(environment, data_directory, Some(tauritavern_settings));
     prepare_user_data(&settings_repository, data_directory).await?;
 
     let prompt_cache_repository: Arc<dyn PromptCacheRepository> = Arc::new(

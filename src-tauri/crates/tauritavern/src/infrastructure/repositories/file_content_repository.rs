@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
@@ -157,15 +158,17 @@ impl FileContentRepository {
         }
     }
 
-    async fn read_content_log(path: &Path) -> Result<Vec<String>, DomainError> {
+    async fn read_content_log(path: &Path) -> Result<(Vec<String>, bool), DomainError> {
         match fs::read_to_string(path).await {
-            Ok(text) => Ok(text
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Ok(text) => Ok((
+                text.lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect(),
+                true,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), false)),
             Err(error) => {
                 tracing::error!("Failed to read content log {:?}: {}", path, error);
                 Err(DomainError::InternalError(format!(
@@ -213,10 +216,12 @@ impl FileContentRepository {
         }
 
         let log_path = self.content_log_path(scope, user_dir);
-        let mut content_log = Self::read_content_log(&log_path).await?;
+        let (mut content_log, log_existed) = Self::read_content_log(&log_path).await?;
+        let mut seen: HashSet<String> = content_log.iter().cloned().collect();
+        let mut changed = false;
 
         for item in scoped_items {
-            if content_log.iter().any(|entry| entry == &item.filename) {
+            if seen.contains(&item.filename) {
                 tracing::debug!("Skipping content item {}, already in log", item.filename);
                 continue;
             }
@@ -246,10 +251,16 @@ impl FileContentRepository {
                 copy_resource_to_file(self.resources.as_ref(), &resource_path, &dest_path).await?;
             }
 
+            seen.insert(item.filename.clone());
             content_log.push(item.filename.clone());
+            changed = true;
         }
 
-        Self::write_content_log(&log_path, &content_log).await
+        if changed || !log_existed {
+            Self::write_content_log(&log_path, &content_log).await
+        } else {
+            Ok(())
+        }
     }
 
     async fn content_log_contains_any(
@@ -267,10 +278,12 @@ impl FileContentRepository {
             return Ok(false);
         }
 
-        let content_log = Self::read_content_log(&self.content_log_path(scope, user_dir)).await?;
+        let (content_log, _) =
+            Self::read_content_log(&self.content_log_path(scope, user_dir)).await?;
+        let seen: HashSet<&str> = content_log.iter().map(String::as_str).collect();
         Ok(scoped_items
             .iter()
-            .any(|item| content_log.iter().any(|entry| entry == &item.filename)))
+            .any(|item| seen.contains(item.filename.as_str())))
     }
 }
 

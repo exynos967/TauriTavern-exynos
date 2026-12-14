@@ -1040,31 +1040,43 @@ mod tests {
             unreachable!()
         }
 
-        async fn get_themes(&self) -> Result<Vec<JsonDocument>, DomainError> {
+        async fn get_themes(&self) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
             Ok(Vec::new())
         }
 
-        async fn get_moving_ui_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+        async fn get_moving_ui_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
             Ok(Vec::new())
         }
 
-        async fn get_quick_reply_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+        async fn get_quick_reply_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
             Ok(Vec::new())
         }
 
-        async fn get_instruct_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+        async fn get_instruct_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
             Ok(Vec::new())
         }
 
-        async fn get_context_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+        async fn get_context_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
             Ok(Vec::new())
         }
 
-        async fn get_sysprompt_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+        async fn get_sysprompt_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
             Ok(Vec::new())
         }
 
-        async fn get_reasoning_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+        async fn get_reasoning_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
             Ok(Vec::new())
         }
 

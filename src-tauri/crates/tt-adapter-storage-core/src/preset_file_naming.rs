@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, Visitor};
 use tokio::fs;
 
-use crate::file_system::list_files_with_extension;
+use crate::file_system::list_files_with_extension_blocking;
 use crate::sillytavern_sorting::sort_paths_by_file_name_sillytavern_name;
 use tt_domain::errors::DomainError;
-use tt_domain::json_document::JsonDocument;
 use tt_domain::models::filename::sanitize_filename;
 
 #[derive(Debug, Clone)]
@@ -127,14 +128,23 @@ pub(crate) fn legacy_preset_file_stem(logical_name: &str) -> String {
 }
 
 pub async fn load_named_preset_files(dir: &Path) -> Result<Vec<NamedPresetFile>, DomainError> {
-    let mut files = list_files_with_extension(dir, "json").await?;
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || load_named_preset_files_blocking(&dir))
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Preset loading task failed: {error}"))
+        })?
+}
+
+fn load_named_preset_files_blocking(dir: &Path) -> Result<Vec<NamedPresetFile>, DomainError> {
+    let mut files = list_files_with_extension_blocking(dir, "json")?;
     sort_paths_by_file_name_sillytavern_name(&mut files)?;
 
     let mut entries: Vec<NamedPresetFile> = Vec::new();
     let mut indices = HashMap::<String, usize>::new();
 
     for path in files {
-        let entry = match read_named_preset_file(&path).await {
+        let entry = match read_named_preset_file_blocking(&path) {
             Ok(entry) => entry,
             Err(error) => {
                 report_skipped_preset(error);
@@ -161,28 +171,100 @@ pub async fn load_named_preset_files(dir: &Path) -> Result<Vec<NamedPresetFile>,
     Ok(entries)
 }
 
-async fn read_named_preset_file(path: &Path) -> Result<NamedPresetFile, DomainError> {
+#[derive(Default)]
+struct OptionalStringField(Option<String>);
+
+impl<'de> Deserialize<'de> for OptionalStringField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OptionalStringVisitor;
+
+        impl<'de> Visitor<'de> for OptionalStringVisitor {
+            type Value = OptionalStringField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(OptionalStringField(Some(value.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(OptionalStringField(Some(value)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptionalStringField(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptionalStringField(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptionalStringField(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionalStringField(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalStringField(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalStringField(None))
+            }
+
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                d.deserialize_any(self)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptionalStringField(None))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptionalStringField(None))
+            }
+        }
+
+        deserializer.deserialize_any(OptionalStringVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct PresetNameOnly {
+    #[serde(default)]
+    name: OptionalStringField,
+}
+
+fn read_named_preset_file_blocking(path: &Path) -> Result<NamedPresetFile, DomainError> {
     let file_stem = path
         .file_stem()
         .and_then(OsStr::to_str)
         .expect("sorting rejects file names that are not UTF-8");
-    let raw_content = fs::read_to_string(path).await.map_err(|error| {
+    let raw_content = std::fs::read_to_string(path).map_err(|error| {
         DomainError::InternalError(format!(
             "Failed to read preset file '{}': {}",
             path.display(),
             error
         ))
     })?;
-    let name = JsonDocument::parse(raw_content.as_bytes())
-        .and_then(|preset| preset.get::<Value>(&["name"]))
-        .map_err(|error| {
-            DomainError::InvalidData(format!(
-                "Invalid preset JSON in '{}': {}",
-                path.display(),
-                error
-            ))
-        })?;
-    let name = preset_name(file_stem, name.as_ref());
+    let header: PresetNameOnly = serde_json::from_str(&raw_content).map_err(|error| {
+        DomainError::InvalidData(format!(
+            "Invalid preset JSON in '{}': {}",
+            path.display(),
+            error
+        ))
+    })?;
+    let name = preset_name(file_stem, header.name.0.as_deref());
     let is_canonical = canonical_preset_file_stem(&name)? == file_stem;
 
     Ok(NamedPresetFile {
@@ -201,9 +283,8 @@ fn report_skipped_preset(reason: impl std::fmt::Display) {
     );
 }
 
-fn preset_name(file_stem: &str, name: Option<&Value>) -> String {
-    name.and_then(Value::as_str)
-        .map(str::trim)
+fn preset_name(file_stem: &str, name: Option<&str>) -> String {
+    name.map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or(file_stem)
         .to_string()

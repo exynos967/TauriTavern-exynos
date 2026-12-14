@@ -1,11 +1,15 @@
 use async_trait::async_trait;
+use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, Visitor};
+use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::UNIX_EPOCH;
-use tokio::fs;
 
 use crate::commit_stage::{CommitSessions, PageGeneration};
-use crate::file_system::list_files_with_extension;
+use crate::file_system::list_files_with_extension_blocking;
 use crate::preset_file_naming::load_named_preset_files;
 use crate::sillytavern_sorting::{
     sort_paths_by_file_name_js_default, sort_strings_sillytavern_name,
@@ -26,12 +30,19 @@ mod fields;
 mod sections;
 mod snapshots;
 
+#[derive(Clone)]
+struct CachedNativeSettings {
+    stamp: sections::NativeSettingsStamp,
+    settings: TauriTavernSettings,
+}
+
 pub struct FileSettingsRepository {
     base_directory: PathBuf,
     commit_sessions: CommitSessions<Option<UserSettingsRevision>>,
     /// Bundled `default/content/settings.json`, written section by section where no usable file exists.
     default_sections: Arc<sections::DefaultSections>,
     initial_settings: TauriTavernSettings,
+    native_settings_cache: Arc<StdMutex<Option<CachedNativeSettings>>>,
 }
 
 const SILLYTAVERN_SETTINGS_AGGREGATE_DIRECTORIES: &[&str] = &[
@@ -77,6 +88,39 @@ impl FileSettingsRepository {
         page: Arc<PageGeneration>,
         max_frame_bytes: u64,
     ) -> Self {
+        Self::from_default_sections(
+            settings_dir,
+            Arc::new(sections::DefaultSections::new(default_user_settings)),
+            initial_settings,
+            page,
+            max_frame_bytes,
+        )
+    }
+
+    /// Creates a repository that loads bundled defaults only if a section file is missing or reset.
+    pub fn with_default_loader(
+        settings_dir: PathBuf,
+        default_loader: Arc<dyn Fn() -> Result<JsonDocument, DomainError> + Send + Sync>,
+        initial_settings: TauriTavernSettings,
+        page: Arc<PageGeneration>,
+        max_frame_bytes: u64,
+    ) -> Self {
+        Self::from_default_sections(
+            settings_dir,
+            Arc::new(sections::DefaultSections::lazy(default_loader)),
+            initial_settings,
+            page,
+            max_frame_bytes,
+        )
+    }
+
+    fn from_default_sections(
+        settings_dir: PathBuf,
+        default_sections: Arc<sections::DefaultSections>,
+        initial_settings: TauriTavernSettings,
+        page: Arc<PageGeneration>,
+        max_frame_bytes: u64,
+    ) -> Self {
         Self {
             commit_sessions: CommitSessions::new(
                 settings_dir.join(".staging").join("settings"),
@@ -84,37 +128,32 @@ impl FileSettingsRepository {
                 max_frame_bytes,
             ),
             base_directory: settings_dir,
-            default_sections: Arc::new(sections::DefaultSections::new(default_user_settings)),
+            default_sections,
             initial_settings,
+            native_settings_cache: Arc::new(StdMutex::new(None)),
         }
     }
 
-    async fn read_json_files_from_directory(
-        &self,
-        dir: &Path,
-    ) -> Result<Vec<JsonDocument>, DomainError> {
-        let mut result = Vec::new();
-        let mut paths = list_files_with_extension(dir, "json").await?;
-        sort_paths_by_file_name_js_default(&mut paths)?;
-
-        for path in paths {
-            match read_document(&path).await {
-                Ok(document) => result.push(document),
-                Err(e) => {
-                    tracing::warn!("Failed to read settings file {}: {}", path.display(), e);
-                }
-            }
+    /// Seeds the native settings cache from a startup snapshot after recording on-disk file stamps.
+    pub fn seed_tauritavern_settings_cache(&self, settings: TauriTavernSettings) {
+        if let Ok(stamp) = sections::read_native_stamp(&self.base_directory)
+            && stamp.core.is_some()
+            && let Ok(mut guard) = self.native_settings_cache.lock()
+        {
+            *guard = Some(CachedNativeSettings { stamp, settings });
         }
-
-        Ok(result)
     }
 
     async fn read_presets_from_directory(
         &self,
         dir_name: &str,
-    ) -> Result<Vec<JsonDocument>, DomainError> {
+    ) -> Result<Vec<Box<RawValue>>, DomainError> {
         let dir = self.base_directory.join(dir_name);
-        self.read_json_files_from_directory(&dir).await
+        tokio::task::spawn_blocking(move || read_json_objects_from_directory_blocking(&dir))
+            .await
+            .map_err(|error| {
+                DomainError::InternalError(format!("Settings preset read task failed: {error}"))
+            })?
     }
 
     async fn read_ai_settings(
@@ -137,12 +176,12 @@ impl FileSettingsRepository {
 
     fn settings_signature_entry(
         label: String,
-        metadata: std::fs::Metadata,
+        metadata: &std::fs::Metadata,
     ) -> Result<SettingsAggregateSignatureEntry, DomainError> {
         Ok(SettingsAggregateSignatureEntry {
             label,
             size: metadata.len(),
-            modified_nanos: Self::metadata_modified_nanos(&metadata)?,
+            modified_nanos: Self::metadata_modified_nanos(metadata)?,
         })
     }
 
@@ -157,12 +196,12 @@ impl FileSettingsRepository {
             .as_nanos())
     }
 
-    async fn push_file_signature(
+    fn push_file_signature_blocking(
         entries: &mut Vec<SettingsAggregateSignatureEntry>,
         label: String,
         path: &Path,
     ) -> Result<(), DomainError> {
-        match fs::metadata(path).await {
+        match std::fs::metadata(path) {
             Ok(metadata) => {
                 if !metadata.is_file() {
                     return Err(DomainError::InvalidData(format!(
@@ -170,7 +209,7 @@ impl FileSettingsRepository {
                         path.display()
                     )));
                 }
-                entries.push(Self::settings_signature_entry(label, metadata)?);
+                entries.push(Self::settings_signature_entry(label, &metadata)?);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -185,26 +224,65 @@ impl FileSettingsRepository {
         Ok(())
     }
 
-    async fn push_directory_signature(
-        &self,
+    fn push_directory_signature_blocking(
+        base_directory: &Path,
         entries: &mut Vec<SettingsAggregateSignatureEntry>,
         dir_name: &str,
     ) -> Result<(), DomainError> {
-        let dir = self.base_directory.join(dir_name);
-        let mut paths = list_files_with_extension(&dir, "json").await?;
-        paths.sort();
+        let dir = base_directory.join(dir_name);
+        let dir_entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(DomainError::InternalError(format!(
+                    "Failed to read settings directory '{}': {}",
+                    dir.display(),
+                    error
+                )));
+            }
+        };
 
-        for path in paths {
-            let file_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| {
-                    DomainError::InvalidData(format!(
-                        "Settings aggregate file name is not valid UTF-8: {}",
-                        path.display()
-                    ))
-                })?;
-            Self::push_file_signature(entries, format!("{dir_name}/{file_name}"), &path).await?;
+        for dir_entry in dir_entries {
+            let dir_entry = dir_entry.map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to read settings directory entry in '{}': {}",
+                    dir.display(),
+                    error
+                ))
+            })?;
+            let path = dir_entry.path();
+            if !path.extension().is_some_and(|ext| ext == "json") {
+                continue;
+            }
+            let metadata = match dir_entry.metadata() {
+                Ok(metadata) if metadata.file_type().is_symlink() => std::fs::metadata(&path),
+                other => other,
+            };
+            let metadata = match metadata {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(DomainError::InternalError(format!(
+                        "Failed to read settings aggregate source metadata '{}': {}",
+                        path.display(),
+                        error
+                    )));
+                }
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let file_name = dir_entry.file_name();
+            let file_name = file_name.to_str().ok_or_else(|| {
+                DomainError::InvalidData(format!(
+                    "Settings aggregate file name is not valid UTF-8: {}",
+                    path.display()
+                ))
+            })?;
+            entries.push(Self::settings_signature_entry(
+                format!("{dir_name}/{file_name}"),
+                &metadata,
+            )?);
         }
 
         Ok(())
@@ -213,26 +291,79 @@ impl FileSettingsRepository {
     fn settings_signature_from_entries(
         entries: &[SettingsAggregateSignatureEntry],
     ) -> SettingsAggregateSignature {
-        let mut signature = String::new();
+        let mut hasher = Sha256::new();
 
         for entry in entries {
-            signature.push_str(&entry.label);
-            signature.push('\0');
-            signature.push_str(&entry.size.to_string());
-            signature.push('\0');
-            signature.push_str(&entry.modified_nanos.to_string());
-            signature.push('\n');
+            hasher.update(entry.label.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(entry.size.to_le_bytes());
+            hasher.update(entry.modified_nanos.to_le_bytes());
+        }
+
+        let digest = hasher.finalize();
+        let mut signature = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut signature, "{byte:02x}");
         }
 
         SettingsAggregateSignature::new(signature)
     }
 }
 
-async fn read_document(path: &Path) -> Result<JsonDocument, DomainError> {
-    let bytes = fs::read(path).await.map_err(|error| {
+struct JsonObjectValidator;
+
+impl<'de> Deserialize<'de> for JsonObjectValidator {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ObjectVisitor;
+
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = JsonObjectValidator;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(JsonObjectValidator)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
+fn read_json_objects_from_directory_blocking(
+    dir: &Path,
+) -> Result<Vec<Box<RawValue>>, DomainError> {
+    let mut paths = list_files_with_extension_blocking(dir, "json")?;
+    sort_paths_by_file_name_js_default(&mut paths)?;
+
+    let mut result = Vec::with_capacity(paths.len());
+    for path in paths {
+        match read_raw_json_object_blocking(&path) {
+            Ok(raw) => result.push(raw),
+            Err(error) => {
+                tracing::warn!("Failed to read settings file {}: {}", path.display(), error);
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+fn read_raw_json_object_blocking(path: &Path) -> Result<Box<RawValue>, DomainError> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
         DomainError::InternalError(format!("Failed to read {}: {error}", path.display()))
     })?;
-    JsonDocument::parse(&bytes).map_err(|error| {
+    serde_json::from_str::<JsonObjectValidator>(&text).map_err(|error| {
+        DomainError::InvalidData(format!("Invalid JSON in {}: {error}", path.display()))
+    })?;
+    RawValue::from_string(text).map_err(|error| {
         DomainError::InvalidData(format!("Invalid JSON in {}: {error}", path.display()))
     })
 }
@@ -245,17 +376,49 @@ impl SettingsRepository for FileSettingsRepository {
     ) -> Result<(), DomainError> {
         let root = self.base_directory.clone();
         let settings = settings.clone();
-        tokio::task::spawn_blocking(move || sections::save_native(&root, &settings))
-            .await
-            .map_err(|error| DomainError::InternalError(error.to_string()))?
+        let cache = Arc::clone(&self.native_settings_cache);
+        tokio::task::spawn_blocking(move || {
+            sections::save_native(&root, &settings)?;
+            if let Ok(mut guard) = cache.lock() {
+                *guard = sections::read_native_stamp(&root)
+                    .ok()
+                    .filter(|stamp| stamp.core.is_some())
+                    .map(|stamp| CachedNativeSettings { stamp, settings });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| DomainError::InternalError(error.to_string()))?
     }
 
     async fn load_tauritavern_settings(&self) -> Result<TauriTavernSettings, DomainError> {
         let root = self.base_directory.clone();
         let initial_settings = self.initial_settings.clone();
-        tokio::task::spawn_blocking(move || sections::load_native(&root, &initial_settings))
-            .await
-            .map_err(|error| DomainError::InternalError(error.to_string()))?
+        let cache = Arc::clone(&self.native_settings_cache);
+        tokio::task::spawn_blocking(move || {
+            let current_stamp = sections::read_native_stamp(&root)?;
+            if current_stamp.core.is_some()
+                && let Ok(guard) = cache.lock()
+                && let Some(cached) = guard.as_ref()
+                && cached.stamp == current_stamp
+            {
+                return Ok(cached.settings.clone());
+            }
+
+            let loaded = sections::load_native(&root, &initial_settings)?;
+            if let Ok(after_stamp) = sections::read_native_stamp(&root)
+                && after_stamp.core.is_some()
+                && let Ok(mut guard) = cache.lock()
+            {
+                *guard = Some(CachedNativeSettings {
+                    stamp: after_stamp,
+                    settings: loaded.clone(),
+                });
+            }
+            Ok(loaded)
+        })
+        .await
+        .map_err(|error| DomainError::InternalError(error.to_string()))?
     }
 
     async fn reset_tauritavern_settings(
@@ -267,9 +430,19 @@ impl SettingsRepository for FileSettingsRepository {
             chat_backups,
             ..self.initial_settings.clone()
         };
-        tokio::task::spawn_blocking(move || sections::reset_native(&root, &settings))
-            .await
-            .map_err(|error| DomainError::InternalError(error.to_string()))?
+        let cache = Arc::clone(&self.native_settings_cache);
+        tokio::task::spawn_blocking(move || {
+            sections::reset_native(&root, &settings)?;
+            if let Ok(mut guard) = cache.lock() {
+                *guard = sections::read_native_stamp(&root)
+                    .ok()
+                    .filter(|stamp| stamp.core.is_some())
+                    .map(|stamp| CachedNativeSettings { stamp, settings });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| DomainError::InternalError(error.to_string()))?
     }
 
     async fn save_user_settings(&self, settings: JsonDocument) -> Result<Personas, DomainError> {
@@ -367,79 +540,89 @@ impl SettingsRepository for FileSettingsRepository {
     async fn get_sillytavern_settings_signature(
         &self,
     ) -> Result<SettingsAggregateSignature, DomainError> {
-        let mut entries = Vec::new();
+        let base_directory = self.base_directory.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut entries = Vec::with_capacity(64);
 
-        for &name in USER_SETTINGS_FILES {
-            Self::push_file_signature(
-                &mut entries,
-                name.to_string(),
-                &self.base_directory.join(name),
-            )
-            .await?;
-        }
+            for &name in USER_SETTINGS_FILES {
+                Self::push_file_signature_blocking(
+                    &mut entries,
+                    name.to_string(),
+                    &base_directory.join(name),
+                )?;
+            }
 
-        for dir_name in SILLYTAVERN_SETTINGS_AGGREGATE_DIRECTORIES {
-            self.push_directory_signature(&mut entries, dir_name)
-                .await?;
-        }
+            for dir_name in SILLYTAVERN_SETTINGS_AGGREGATE_DIRECTORIES {
+                Self::push_directory_signature_blocking(&base_directory, &mut entries, dir_name)?;
+            }
 
-        let avatars_dir = self.base_directory.join("User Avatars");
-        match fs::read_dir(&avatars_dir).await {
-            Ok(mut avatars) => {
-                while let Some(avatar) = avatars
-                    .next_entry()
-                    .await
-                    .map_err(|error| DomainError::InternalError(error.to_string()))?
-                {
-                    if avatar
-                        .file_type()
-                        .await
-                        .map_err(|error| DomainError::InternalError(error.to_string()))?
-                        .is_file()
-                    {
-                        Self::push_file_signature(
-                            &mut entries,
-                            format!("User Avatars/{}", avatar.file_name().to_string_lossy()),
-                            &avatar.path(),
-                        )
-                        .await?;
+            let avatars_dir = base_directory.join("User Avatars");
+            match std::fs::read_dir(&avatars_dir) {
+                Ok(avatars) => {
+                    for avatar in avatars {
+                        let avatar = avatar
+                            .map_err(|error| DomainError::InternalError(error.to_string()))?;
+                        let path = avatar.path();
+                        let metadata = match avatar.metadata() {
+                            Ok(metadata) if metadata.file_type().is_symlink() => {
+                                std::fs::metadata(&path)
+                            }
+                            other => other,
+                        };
+                        let metadata = match metadata {
+                            Ok(metadata) => metadata,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(error) => {
+                                return Err(DomainError::InternalError(error.to_string()));
+                            }
+                        };
+                        if metadata.is_file() {
+                            entries.push(Self::settings_signature_entry(
+                                format!("User Avatars/{}", avatar.file_name().to_string_lossy()),
+                                &metadata,
+                            )?);
+                        }
                     }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(DomainError::InternalError(error.to_string())),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(DomainError::InternalError(error.to_string())),
-        }
 
-        entries.sort_by(|left, right| left.label.cmp(&right.label));
+            entries.sort_by(|left, right| left.label.cmp(&right.label));
 
-        Ok(Self::settings_signature_from_entries(&entries))
+            Ok(Self::settings_signature_from_entries(&entries))
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Settings signature task failed: {error}"))
+        })?
     }
 
-    async fn get_themes(&self) -> Result<Vec<JsonDocument>, DomainError> {
+    async fn get_themes(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
         self.read_presets_from_directory("themes").await
     }
 
-    async fn get_moving_ui_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+    async fn get_moving_ui_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
         self.read_presets_from_directory("movingUI").await
     }
 
-    async fn get_quick_reply_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+    async fn get_quick_reply_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
         self.read_presets_from_directory("QuickReplies").await
     }
 
-    async fn get_instruct_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+    async fn get_instruct_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
         self.read_presets_from_directory("instruct").await
     }
 
-    async fn get_context_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+    async fn get_context_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
         self.read_presets_from_directory("context").await
     }
 
-    async fn get_sysprompt_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+    async fn get_sysprompt_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
         self.read_presets_from_directory("sysprompt").await
     }
 
-    async fn get_reasoning_presets(&self) -> Result<Vec<JsonDocument>, DomainError> {
+    async fn get_reasoning_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
         self.read_presets_from_directory("reasoning").await
     }
 
@@ -461,24 +644,21 @@ impl SettingsRepository for FileSettingsRepository {
 
     async fn get_world_names(&self) -> Result<Vec<String>, DomainError> {
         let worlds_dir = self.base_directory.join("worlds");
+        tokio::task::spawn_blocking(move || {
+            let mut world_names = list_files_with_extension_blocking(&worlds_dir, "json")?
+                .into_iter()
+                .filter_map(|path| {
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .map(|name| name.to_string())
+                })
+                .collect::<Vec<_>>();
 
-        if !worlds_dir.exists() {
-            return Ok(Vec::new());
-        }
-
-        let mut world_names = list_files_with_extension(&worlds_dir, "json")
-            .await?
-            .into_iter()
-            .filter_map(|path| {
-                path.file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .map(|name| name.to_string())
-            })
-            .collect::<Vec<_>>();
-
-        sort_strings_sillytavern_name(&mut world_names);
-
-        Ok(world_names)
+            sort_strings_sillytavern_name(&mut world_names);
+            Ok(world_names)
+        })
+        .await
+        .map_err(|error| DomainError::InternalError(format!("World names task failed: {error}")))?
     }
 }
 
@@ -930,10 +1110,48 @@ mod tests {
         let themes = repository.get_themes().await.expect("load themes");
         let ids: Vec<String> = themes
             .iter()
-            .map(|theme| theme.get(&["id"]).unwrap().expect("theme id"))
+            .map(|theme| {
+                let value: Value = serde_json::from_str(theme.get()).expect("valid theme json");
+                value["id"].as_str().expect("theme id").to_string()
+            })
             .collect();
 
         assert_eq!(ids, vec!["symbol", "latin", "emoji"]);
+    }
+
+    #[tokio::test]
+    async fn lazy_default_loader_is_skipped_when_all_sections_exist() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let seed_repo = new_repository(temp.path());
+        seed_repo.load_user_settings().await.expect("seed sections");
+
+        let loader_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&loader_calls);
+        let lazy_repo = FileSettingsRepository::with_default_loader(
+            temp.path().to_path_buf(),
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::AcqRel);
+                Ok(default_user_settings())
+            }),
+            Default::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        lazy_repo
+            .load_user_settings()
+            .await
+            .expect("load existing sections");
+        assert_eq!(loader_calls.load(Ordering::Acquire), 0);
+
+        fs::remove_file(temp.path().join(APPEARANCE_FILE)).expect("remove appearance section");
+        lazy_repo
+            .load_user_settings()
+            .await
+            .expect("restore missing section from lazy defaults");
+        assert_eq!(loader_calls.load(Ordering::Acquire), 1);
     }
 
     #[tokio::test]

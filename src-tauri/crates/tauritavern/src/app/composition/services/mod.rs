@@ -67,13 +67,8 @@ pub(super) async fn build(
     startup_profile: &StartupProfile,
 ) -> Result<AppServices, DomainError> {
     let tauritavern_settings = &startup_profile.tauritavern_settings;
-    let repositories = repositories::build(
-        environment,
-        app_root,
-        data_directory,
-        tauritavern_settings.chat_backups,
-    )
-    .await?;
+    let repositories =
+        repositories::build(environment, app_root, data_directory, tauritavern_settings).await?;
     let ios_policy = startup_profile.ios_policy.clone();
 
     let http_client_pool = environment.http_client_pool.clone();

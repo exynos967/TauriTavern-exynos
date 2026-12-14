@@ -25,7 +25,7 @@ pub struct FileCharacterRepository {
     avatar_images: Arc<dyn AvatarImageProcessor>,
     shallow_index_path: PathBuf,
     memory_cache: Arc<Mutex<MemoryCache>>,
-    shallow_index_cache: Arc<Mutex<Option<CharacterShallowIndexCache>>>,
+    shallow_index_cache: Arc<Mutex<Option<Arc<CharacterShallowIndexCache>>>>,
     chat_aliases: SharedChatAliasStore,
     chat_repository: Arc<FileChatRepository>,
 }

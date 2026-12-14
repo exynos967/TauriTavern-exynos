@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use tt_domain::errors::DomainError;
 use tt_domain::models::safe_mode::LaunchRecord;
 
-use crate::file_system::persist_json_file_blocking;
+use crate::file_system::write_json_file_blocking;
 
 pub struct FileLaunchRecordRepository {
     path: PathBuf,
@@ -32,6 +32,6 @@ impl FileLaunchRecordRepository {
     }
 
     pub fn save(&self, record: &LaunchRecord) -> Result<(), DomainError> {
-        persist_json_file_blocking(&self.path, record)
+        write_json_file_blocking(&self.path, record)
     }
 }

@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -24,13 +26,85 @@ use tt_ports::repositories::settings_repository::{SettingsCommitResult, StoredUs
 const REVISION_ALGORITHM: &str = "tt-user-settings-sections-sha256-v2";
 const CORE: usize = SECTION_FILES.len() - 1;
 
-pub(super) struct DefaultSections([Vec<u8>; 5]);
+pub(super) type DefaultSettingsLoader =
+    Arc<dyn Fn() -> Result<JsonDocument, DomainError> + Send + Sync>;
+
+pub(super) struct DefaultSections {
+    loader: Option<DefaultSettingsLoader>,
+    sections: OnceLock<Result<[Vec<u8>; 5], String>>,
+}
 
 impl DefaultSections {
     pub(super) fn new(defaults: JsonDocument) -> Self {
         let sections = UserSettingsSections::split(defaults)
             .expect("bundled default settings split into sections");
-        Self(sections.into_files().map(|section| section.to_vec()))
+        let cell = OnceLock::new();
+        let _ = cell.set(Ok(sections.into_files().map(|section| section.to_vec())));
+        Self {
+            loader: None,
+            sections: cell,
+        }
+    }
+
+    pub(super) fn lazy(loader: DefaultSettingsLoader) -> Self {
+        Self {
+            loader: Some(loader),
+            sections: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn files(&self) -> Result<&[Vec<u8>; 5], DomainError> {
+        let result = self.sections.get_or_init(|| {
+            let loader = self
+                .loader
+                .as_ref()
+                .expect("lazy default sections carry a loader");
+            let document = loader().map_err(|error| error.to_string())?;
+            let sections = UserSettingsSections::split(document)
+                .map_err(|error| format!("bundled default settings split failed: {error}"))?;
+            Ok(sections.into_files().map(|section| section.to_vec()))
+        });
+        result
+            .as_ref()
+            .map_err(|message| DomainError::InternalError(message.clone()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct NativeFileStamp {
+    pub(super) len: u64,
+    pub(super) modified_nanos: u128,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct NativeSettingsStamp {
+    pub(super) core: Option<NativeFileStamp>,
+    pub(super) dynamic_theme: Option<NativeFileStamp>,
+}
+
+pub(super) fn read_native_stamp(root: &Path) -> Result<NativeSettingsStamp, DomainError> {
+    Ok(NativeSettingsStamp {
+        core: optional_file_stamp(&root.join(NATIVE_FILE))?,
+        dynamic_theme: optional_file_stamp(&root.join(DYNAMIC_THEME_FILE))?,
+    })
+}
+
+fn optional_file_stamp(path: &Path) -> Result<Option<NativeFileStamp>, DomainError> {
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            let modified_nanos = metadata
+                .modified()
+                .map_err(|error| read_error(path, error))?
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            Ok(Some(NativeFileStamp {
+                len: metadata.len(),
+                modified_nanos,
+            }))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(read_error(path, error)),
     }
 }
 
@@ -158,9 +232,9 @@ pub(super) fn reset_user(
     defaults: &DefaultSections,
     disabled_extensions: &[String],
 ) -> Result<(), DomainError> {
+    let default_files = defaults.files()?;
     let mut sections = UserSettingsSections::from_files(
-        defaults
-            .0
+        default_files
             .each_ref()
             .map(|text| JsonDocument::parse(text).expect("default sections are JSON objects")),
     );
@@ -206,24 +280,31 @@ fn read_section(
     defaults: &DefaultSections,
 ) -> Result<(Vec<u8>, JsonDocument), DomainError> {
     let path = root.join(SECTION_FILES[index]);
-    let default_text = &defaults.0[index];
     match fs::read(&path) {
         Ok(stored) => match JsonDocument::parse(&stored) {
             Ok(section) => return Ok((stored, section)),
-            Err(error) => replace_corrupt(
-                &path,
-                &format!("Invalid settings {}: {error}", path.display()),
-                default_text,
-            )?,
+            Err(error) => {
+                let default_text = &defaults.files()?[index];
+                replace_corrupt(
+                    &path,
+                    &format!("Invalid settings {}: {error}", path.display()),
+                    default_text,
+                )?;
+                let text = default_text.clone();
+                let section =
+                    JsonDocument::parse(&text).expect("default sections are JSON objects");
+                return Ok((text, section));
+            }
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            persist_bytes_file_blocking(&path, default_text)?
+            let default_text = &defaults.files()?[index];
+            persist_bytes_file_blocking(&path, default_text)?;
+            let text = default_text.clone();
+            let section = JsonDocument::parse(&text).expect("default sections are JSON objects");
+            return Ok((text, section));
         }
         Err(error) => return Err(read_error(&path, error)),
     }
-    let text = default_text.clone();
-    let section = JsonDocument::parse(&text).expect("default sections are JSON objects");
-    Ok((text, section))
 }
 
 pub(super) fn load_native(
