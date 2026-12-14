@@ -1,9 +1,50 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Get the directory name of the current module
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const srcRoot = path.resolve(__dirname, 'src');
+
+const REACT_RUNTIME_URL = '/dist/lib.react.bundle.js';
+const reactExternals = {
+  react: [REACT_RUNTIME_URL, 'React'],
+  'react-dom': [REACT_RUNTIME_URL, 'ReactDOM'],
+  'react-dom/client': [REACT_RUNTIME_URL, 'ReactDOMClient'],
+  'react/jsx-runtime': [REACT_RUNTIME_URL, 'JsxRuntime'],
+  'react/jsx-dev-runtime': [REACT_RUNTIME_URL, 'JsxDevRuntime'],
+  'react/compiler-runtime': [REACT_RUNTIME_URL, 'ReactCompilerRuntime'],
+};
+
+function externalizeHostJsModule({ context, request }, callback) {
+  if (
+    typeof request !== 'string'
+    || !request.endsWith('.js')
+    || (!request.startsWith('.') && !request.startsWith('/'))
+    || (typeof context === 'string' && context.includes(`${path.sep}node_modules${path.sep}`))
+  ) {
+    return callback();
+  }
+
+  const resolved = request.startsWith('/')
+    ? path.resolve(srcRoot, request.slice(1))
+    : path.resolve(context, request);
+  const rel = path.relative(srcRoot, resolved);
+  if (
+    !rel
+    || rel.startsWith('..')
+    || path.isAbsolute(rel)
+    || rel.split(path.sep).includes('dist')
+    || !fs.existsSync(resolved)
+  ) {
+    return callback();
+  }
+
+  return callback(null, `/${rel.replace(/\\/g, '/')}`);
+}
+
+const firstPartyUiExternals = [reactExternals, externalizeHostJsModule];
 
 const cacheBuildDependencies = [
   'rspack.config.js',
@@ -127,10 +168,18 @@ export function createRspackConfigs(mode = 'production') {
 
   const coreConfig = {
     ...createSharedConfig(mode, 'vendor-libs'),
+    resolve: {
+      ...sharedResolve,
+      alias: {
+        ...sharedResolve.alias,
+        'lodash-es': 'lodash',
+      },
+    },
     entry: {
       'lib.core': './src/lib-bundle-core.js',
       'lib.optional': './src/lib-bundle-optional.js',
       'lib.editor': './src/lib-bundle-editor.js',
+      'lib.react': './src/lib-bundle-react.js',
     },
     output: {
       filename: '[name].bundle.js',
@@ -146,6 +195,8 @@ export function createRspackConfigs(mode = 'production') {
   const agentSystemConfig = {
     ...createSharedConfig(mode, 'agent-system'),
     dependencies: ['vendor-libs'],
+    externalsType: 'module',
+    externals: firstPartyUiExternals,
     entry: {
       index: './src/scripts/extensions/agent-system/src/index.tsx',
     },
@@ -163,6 +214,9 @@ export function createRspackConfigs(mode = 'production') {
 
   const mcpManagerConfig = {
     ...createSharedConfig(mode, 'mcp-manager'),
+    dependencies: ['vendor-libs'],
+    externalsType: 'module',
+    externals: firstPartyUiExternals,
     entry: {
       index: './src/scripts/extensions/mcp-manager/src/index.tsx',
     },
@@ -180,6 +234,9 @@ export function createRspackConfigs(mode = 'production') {
 
   const inAppAgentConfig = {
     ...createSharedConfig(mode, 'in-app-agent'),
+    dependencies: ['vendor-libs'],
+    externalsType: 'module',
+    externals: firstPartyUiExternals,
     entry: {
       index: './src/scripts/extensions/in-app-agent/src/index.ts',
     },
@@ -204,6 +261,8 @@ export function createRspackConfigs(mode = 'production') {
   const tauriTavernSettingsConfig = {
     ...createSharedConfig(mode, 'tauritavern-settings'),
     dependencies: ['vendor-libs'],
+    externalsType: 'module',
+    externals: firstPartyUiExternals,
     entry: {
       settings: './src/scripts/tauri/setting/settings-app/SettingsApp.tsx',
       'dev-logs': './src/scripts/tauri/setting/dev-logs-app/DevLogsApp.tsx',

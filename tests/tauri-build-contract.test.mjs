@@ -28,6 +28,7 @@ test('pnpm Tauri wrapper builds clean frontend assets', async () => {
     await assert.rejects(access(staleBundle), (error) => error?.code === 'ENOENT');
     await access(path.join(distDir, 'lib.core.bundle.js'));
     await access(path.join(distDir, 'lib.optional.bundle.js'));
+    await access(path.join(distDir, 'lib.react.bundle.js'));
 });
 
 test('frontend build hook honors the explicit portable skip request', () => {

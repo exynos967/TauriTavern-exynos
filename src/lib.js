@@ -16,8 +16,6 @@ import libCoreBundle, {
     css,
     Bowser,
     DiffMatchPatch,
-    Readability,
-    isProbablyReaderable,
     SVGInject,
     showdown,
     moment,
@@ -25,11 +23,7 @@ import libCoreBundle, {
     Popper,
     droll,
     morphdom,
-    chalk,
-    yaml,
     chevrotain,
-    gzipSync,
-    gzip,
     sha256,
     Virtualizer,
     defaultRangeExtractor,
@@ -67,6 +61,16 @@ export async function getHljs() {
 
 export function getCodeMirrorEditor() {
     return import('./dist/lib.editor.bundle.js');
+}
+
+export async function getReadability() {
+    const { Readability, isProbablyReaderable } = await loadOptionalBundle();
+    return { Readability, isProbablyReaderable };
+}
+
+export async function getFflate() {
+    const { gzip, gzipSync } = await loadOptionalBundle();
+    return { gzip, gzipSync };
 }
 
 /**
@@ -183,8 +187,6 @@ export {
     css,
     Bowser,
     DiffMatchPatch,
-    Readability,
-    isProbablyReaderable,
     SVGInject,
     showdown,
     moment,
@@ -192,11 +194,7 @@ export {
     Popper,
     droll,
     morphdom,
-    chalk,
-    yaml,
     chevrotain,
-    gzipSync,
-    gzip,
     sha256,
     Virtualizer,
     defaultRangeExtractor,

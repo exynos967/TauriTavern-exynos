@@ -66,7 +66,7 @@ In-App Assistant 的 manifest 加载构建生成的 `dist/index.bundle.css`，�
 
 `src/scripts/tauri/setting/*.js` 与 `setting-panel/*.js` 是 WebView 直接加载的宿主适配层。它们拥有 Popup 生命周期、保存/关闭时序、原生事件接线和 bundle 动态导入，因此继续以浏览器 ESM 交付。`format-bytes.js` 同时服务宿主脚本与 TS bundle，并在实现中通过 `// @ts-check` 和 JSDoc 提供类型信息。
 
-Production 与 development 共用 `rspack.config.js` 的 `createRspackConfigs(mode)`。各 bundle 都是自包含 ES module，不依赖页面级 React 全局变量；React Compiler 只用于 Agent System。
+Production 与 development 共用 `rspack.config.js` 的 `createRspackConfigs(mode)`。所有第一方 UI bundle 均为 ES module，不依赖页面级 React 全局变量，而是通过 ESM external 共享 `vendor-libs` 构建的 `src/dist/lib.react.bundle.js` 单一 React 19 运行时，同时将指向磁盘真实宿主 `.js` 的 import 外部化为浏览器根路径 ESM URL，避免重复打包与有状态宿主模块双实例；React Compiler 用于 Agent System 与 In-App Assistant。
 
 ## 4. 功能内部结构
 

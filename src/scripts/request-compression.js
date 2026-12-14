@@ -1,4 +1,4 @@
-import { gzip } from '../lib.js';
+import { getFflate } from '../lib.js';
 
 /**
  * @type {RequestCompressionConfig}
@@ -29,7 +29,7 @@ export function setRequestCompressionConfig(config) {
  * @param {Uint8Array<ArrayBuffer>} input Uint8Array to compress
  * @returns {{ promise: Promise<Uint8Array<ArrayBuffer>>, terminate: () => void }} Gzip-compressed Uint8Array promise and a terminate function.
  */
-function gzipBuffer(input) {
+function gzipBuffer(gzip, input) {
     let terminate = () => {};
     const promise = new Promise((resolve, reject) => {
         try {
@@ -102,7 +102,8 @@ export async function compressRequest(request) {
         return plainRequest;
     }
 
-    const { promise, terminate } = gzipBuffer(encodedBody);
+    const { gzip } = await getFflate();
+    const { promise, terminate } = gzipBuffer(gzip, encodedBody);
 
     try {
         const compressedBody = await withTimeout(
