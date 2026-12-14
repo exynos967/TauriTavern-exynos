@@ -14,11 +14,12 @@ fn settings_service(root: &Path) -> SettingsService {
             4 * 1024 * 1024,
         )),
         Arc::new(HttpClientPool::new("TauriTavern contract tests")),
-        Arc::new(FileChatRepository::new(
+        Arc::new(FileChatRepository::with_chat_aliases(
             root.join("characters"),
             root.join("chats"),
             root.join("group chats"),
             root.join("backups"),
+            tt_adapter_storage_core::chat_directory_identity::new_shared_chat_alias_store_for_user_dir(root),
         )),
         Arc::new(GenerationRuntime::new(None, true)),
     )

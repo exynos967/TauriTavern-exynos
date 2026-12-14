@@ -71,6 +71,5 @@ pub mod user_endpoint_access_service;
 pub mod user_file_service;
 pub mod user_grants;
 pub mod user_media_service;
-pub mod user_service;
 pub mod vector_service;
 pub mod world_info_service;

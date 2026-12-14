@@ -45,16 +45,7 @@ pub struct RestoredChatPayload {
     pub sha256: Option<[u8; 32]>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ChatCommitTarget {
-    Character {
-        character_id: String,
-        file_name: String,
-    },
-    Group {
-        chat_id: String,
-    },
-}
+pub use tt_contracts::chat::ChatTarget as ChatCommitTarget;
 
 /// Target-addressed chat file reads and atomic payload or metadata commits.
 #[async_trait]

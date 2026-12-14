@@ -225,7 +225,10 @@ impl GroupChatRepository for FileChatRepository {
         namespace: &str,
         key: &str,
     ) -> Result<Box<RawValue>, DomainError> {
-        self.get_group_chat_store_json_value(chat_id, namespace, key)
+        let target = tt_contracts::chat::ChatTarget::Group {
+            chat_id: chat_id.to_string(),
+        };
+        self.get_chat_store_json_value(&target, namespace, key)
             .await
     }
 
@@ -236,7 +239,10 @@ impl GroupChatRepository for FileChatRepository {
         key: &str,
         value_json: &str,
     ) -> Result<(), DomainError> {
-        self.set_group_chat_store_json_value(chat_id, namespace, key, value_json)
+        let target = tt_contracts::chat::ChatTarget::Group {
+            chat_id: chat_id.to_string(),
+        };
+        self.set_chat_store_json_value(&target, namespace, key, value_json)
             .await
     }
 
@@ -247,7 +253,10 @@ impl GroupChatRepository for FileChatRepository {
         key: &str,
         value_json: &str,
     ) -> Result<(), DomainError> {
-        self.update_group_chat_store_json_value(chat_id, namespace, key, value_json)
+        let target = tt_contracts::chat::ChatTarget::Group {
+            chat_id: chat_id.to_string(),
+        };
+        self.update_chat_store_json_value(&target, namespace, key, value_json)
             .await
     }
 
@@ -258,7 +267,10 @@ impl GroupChatRepository for FileChatRepository {
         key: &str,
         new_key: &str,
     ) -> Result<(), DomainError> {
-        self.rename_group_chat_store_key_value(chat_id, namespace, key, new_key)
+        let target = tt_contracts::chat::ChatTarget::Group {
+            chat_id: chat_id.to_string(),
+        };
+        self.rename_chat_store_key_value(&target, namespace, key, new_key)
             .await
     }
 
@@ -268,7 +280,10 @@ impl GroupChatRepository for FileChatRepository {
         namespace: &str,
         key: &str,
     ) -> Result<(), DomainError> {
-        self.delete_group_chat_store_json_value(chat_id, namespace, key)
+        let target = tt_contracts::chat::ChatTarget::Group {
+            chat_id: chat_id.to_string(),
+        };
+        self.delete_chat_store_json_value(&target, namespace, key)
             .await
     }
 
@@ -277,7 +292,10 @@ impl GroupChatRepository for FileChatRepository {
         chat_id: &str,
         namespace: &str,
     ) -> Result<Vec<String>, DomainError> {
-        self.list_group_chat_store_keys_for_namespace(chat_id, namespace)
+        let target = tt_contracts::chat::ChatTarget::Group {
+            chat_id: chat_id.to_string(),
+        };
+        self.list_chat_store_keys_for_namespace(&target, namespace)
             .await
     }
 
@@ -304,8 +322,10 @@ impl GroupChatRepository for FileChatRepository {
         chat_id: &str,
         query: ChatMessageSearchQuery,
     ) -> Result<Vec<ChatMessageSearchHit>, DomainError> {
-        self.search_group_chat_messages_internal(chat_id, query)
-            .await
+        let target = tt_contracts::chat::ChatTarget::Group {
+            chat_id: chat_id.to_string(),
+        };
+        self.search_chat_messages_internal(&target, query).await
     }
 
     async fn clear_cache(&self) -> Result<(), DomainError> {

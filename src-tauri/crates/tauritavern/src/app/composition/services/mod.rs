@@ -52,7 +52,6 @@ use tt_application::services::translate_service::TranslateService;
 use tt_application::services::tts_service::TtsService;
 use tt_application::services::update_service::UpdateService;
 use tt_application::services::user_endpoint_access_service::UserEndpointAccessService;
-use tt_application::services::user_service::UserService;
 use tt_application::services::vector_service::VectorService;
 use tt_application::services::world_info_service::WorldInfoService;
 use tt_domain::errors::DomainError;
@@ -240,7 +239,6 @@ pub(super) async fn build(
     ));
     let chat_service = Arc::new(ChatService::new(
         repositories.chat_repository.clone(),
-        repositories.character_repository.clone(),
         agent_services.agent_workspace_lifecycle_service.clone(),
         chat_history_coordinator.clone(),
     ));
@@ -253,7 +251,6 @@ pub(super) async fn build(
         repositories.secret_repository.clone(),
         tauritavern_settings.allow_keys_exposure,
     ));
-    let user_service = Arc::new(UserService::new(repositories.user_repository.clone()));
     let settings_service = Arc::new(SettingsService::new(
         repositories.avatar_repository.clone(),
         repositories.settings_repository.clone(),
@@ -294,7 +291,6 @@ pub(super) async fn build(
         group_chat_service,
         chat_history_coordinator,
         chat_commit_service,
-        user_service,
         settings_service,
         secret_service,
         skill_service,

@@ -40,9 +40,7 @@ use self::backup_inventory::BackupHistoryState;
 use self::backup_summary::BackupSummaryCache;
 use self::cache::MemoryCache;
 use self::summary::SummaryCache;
-use crate::chat_directory_identity::{
-    SharedChatAliasStore, chat_alias_path_for_user_dir, new_shared_chat_alias_store,
-};
+use crate::chat_directory_identity::SharedChatAliasStore;
 
 fn classify_message_role(role: Option<&str>, is_user: bool, is_system: bool) -> ChatMessageRole {
     if role == Some("tool") {
@@ -94,31 +92,6 @@ pub struct FileChatRepository {
 
 impl FileChatRepository {
     const CHAT_BACKUP_PREFIX: &'static str = "chat_";
-
-    /// Create an isolated chat repository for tests and standalone tools.
-    ///
-    /// Runtime composition must use `with_chat_aliases_and_backup_settings`
-    /// and inject the resulting repository into the character repository.
-    #[allow(dead_code)]
-    pub fn new(
-        characters_dir: PathBuf,
-        chats_dir: PathBuf,
-        group_chats_dir: PathBuf,
-        backups_dir: PathBuf,
-    ) -> Self {
-        let chat_aliases_path = backups_dir
-            .parent()
-            .map(chat_alias_path_for_user_dir)
-            .unwrap_or_else(|| backups_dir.join("chat_aliases_v1.json"));
-        let chat_aliases = new_shared_chat_alias_store(chat_aliases_path);
-        Self::with_chat_aliases(
-            characters_dir,
-            chats_dir,
-            group_chats_dir,
-            backups_dir,
-            chat_aliases,
-        )
-    }
 
     /// Create a repository with a shared alias store for tests and standalone tools.
     ///

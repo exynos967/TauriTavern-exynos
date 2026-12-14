@@ -8,8 +8,8 @@ use crate::infrastructure::staging::validate_staged_path;
 use crate::presentation::commands::helpers::{log_command, map_command_error};
 use crate::presentation::errors::CommandError;
 use tt_application::dto::chat_dto::{
-    AddMessageDto, ChatDto, ChatSearchResultDto, CreateChatDto, ImportCharacterChatsDto,
-    ImportChatDto, PinnedCharacterChatDto, RenameChatDto, RestoreCharacterChatBackupDto,
+    ChatSearchResultDto, ImportCharacterChatsDto, PinnedCharacterChatDto, RenameChatDto,
+    RestoreCharacterChatBackupDto,
 };
 use tt_application::dto::chat_history_dto::ChatHistoryLocator;
 use tt_application::errors::ApplicationError;
@@ -59,20 +59,6 @@ fn add_payload_reader<R: Runtime>(webview: &Webview<R>, reader: Box<dyn ByteRead
 }
 
 #[tauri::command]
-pub async fn get_all_chats(
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<Vec<ChatDto>, CommandError> {
-    log_command("get_all_chats");
-
-    app_state
-        .services
-        .chat_service
-        .get_all_chats()
-        .await
-        .map_err(map_command_error("Failed to get all chats"))
-}
-
-#[tauri::command]
 pub async fn chat_history_generation_started(
     locator: ChatHistoryLocator,
     app_state: State<'_, Arc<AppState>>,
@@ -96,76 +82,6 @@ pub async fn chat_history_generation_finished(
         .generation_finished(locator)
         .await
         .map_err(Into::into)
-}
-
-#[tauri::command]
-pub async fn get_chat(
-    character_name: String,
-    file_name: String,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<ChatDto, CommandError> {
-    log_command(format!("get_chat {}/{}", character_name, file_name));
-
-    app_state
-        .services
-        .chat_service
-        .get_chat(&character_name, &file_name)
-        .await
-        .map_err(map_command_error(format!(
-            "Failed to get chat {}/{}",
-            character_name, file_name
-        )))
-}
-
-#[tauri::command]
-pub async fn get_character_chats(
-    character_name: String,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<Vec<ChatDto>, CommandError> {
-    log_command(format!("get_character_chats {}", character_name));
-
-    app_state
-        .services
-        .chat_service
-        .get_character_chats(&character_name)
-        .await
-        .map_err(map_command_error(format!(
-            "Failed to get chats for character {}",
-            character_name
-        )))
-}
-
-#[tauri::command]
-pub async fn create_chat(
-    dto: CreateChatDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<ChatDto, CommandError> {
-    log_command(format!("create_chat for character {}", dto.character_name));
-
-    app_state
-        .services
-        .chat_service
-        .create_chat(dto)
-        .await
-        .map_err(map_command_error("Failed to create chat"))
-}
-
-#[tauri::command]
-pub async fn add_message(
-    dto: AddMessageDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<ChatDto, CommandError> {
-    log_command(format!(
-        "add_message to chat {}/{}",
-        dto.character_name, dto.file_name
-    ));
-
-    app_state
-        .services
-        .chat_service
-        .add_message(dto)
-        .await
-        .map_err(map_command_error("Failed to add message to chat"))
 }
 
 #[tauri::command]
@@ -266,45 +182,6 @@ pub async fn list_recent_chat_summaries(
 }
 
 #[tauri::command]
-pub async fn import_chat(
-    app: AppHandle,
-    dto: ImportChatDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<ChatDto, CommandError> {
-    log_command(format!(
-        "import_chat for character {} from {}",
-        dto.character_name, dto.file_path
-    ));
-    validate_staged_path(&app, &dto.file_path).await?;
-
-    app_state
-        .services
-        .chat_service
-        .import_chat(dto)
-        .await
-        .map_err(map_command_error("Failed to import chat"))
-}
-
-#[tauri::command]
-pub async fn backup_chat(
-    character_name: String,
-    file_name: String,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command(format!("backup_chat {}/{}", character_name, file_name));
-
-    app_state
-        .services
-        .chat_service
-        .backup_chat(&character_name, &file_name)
-        .await
-        .map_err(map_command_error(format!(
-            "Failed to backup chat {}/{}",
-            character_name, file_name
-        )))
-}
-
-#[tauri::command]
 pub async fn list_chat_backups(
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<ChatSearchResultDto>, CommandError> {
@@ -386,37 +263,35 @@ pub async fn delete_chat_backup(
 }
 
 #[tauri::command]
-pub async fn clear_chat_cache(app_state: State<'_, Arc<AppState>>) -> Result<(), CommandError> {
-    log_command("clear_chat_cache");
-
-    app_state
-        .services
-        .chat_service
-        .clear_cache()
-        .await
-        .map_err(map_command_error("Failed to clear chat cache"))
-}
-
-#[tauri::command]
 pub async fn get_chat_payload_tail(
-    character_name: String,
-    file_name: String,
+    target: ChatHistoryLocator,
     max_lines: usize,
     allow_not_found: Option<bool>,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<ChatPayloadTail, CommandError> {
-    log_command(format!(
-        "get_chat_payload_tail {}/{}",
-        character_name, file_name
-    ));
+    log_command(format!("get_chat_payload_tail {target}"));
 
     let allow_not_found = allow_not_found.unwrap_or(false);
-    match app_state
-        .services
-        .chat_service
-        .get_chat_payload_tail_lines(&character_name, &file_name, max_lines)
-        .await
-    {
+    let result = match &target {
+        ChatHistoryLocator::Character {
+            character_id,
+            file_name,
+        } => {
+            app_state
+                .services
+                .chat_service
+                .get_chat_payload_tail_lines(character_id, file_name, max_lines)
+                .await
+        }
+        ChatHistoryLocator::Group { chat_id } => {
+            app_state
+                .services
+                .group_chat_service
+                .get_group_chat_payload_tail_lines(chat_id, max_lines)
+                .await
+        }
+    };
+    match result {
         Ok(result) => Ok(result),
         Err(ApplicationError::NotFound(_)) if allow_not_found => Ok(ChatPayloadTail {
             header: String::new(),
@@ -429,65 +304,82 @@ pub async fn get_chat_payload_tail(
             has_more_before: false,
         }),
         Err(error) => Err(map_command_error(format!(
-            "Failed to get chat payload tail {}/{}",
-            character_name, file_name
+            "Failed to get chat payload tail {target}"
         ))(error)),
     }
 }
 
 #[tauri::command]
 pub async fn get_chat_payload_before(
-    character_name: String,
-    file_name: String,
+    target: ChatHistoryLocator,
     cursor: ChatPayloadCursor,
     max_lines: usize,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<ChatPayloadChunk, CommandError> {
-    log_command(format!(
-        "get_chat_payload_before {}/{}",
-        character_name, file_name
-    ));
+    log_command(format!("get_chat_payload_before {target}"));
 
-    app_state
-        .services
-        .chat_service
-        .get_chat_payload_before_lines(&character_name, &file_name, cursor, max_lines)
-        .await
-        .map_err(map_command_error(format!(
-            "Failed to get chat payload before {}/{}",
-            character_name, file_name
-        )))
+    let result = match &target {
+        ChatHistoryLocator::Character {
+            character_id,
+            file_name,
+        } => {
+            app_state
+                .services
+                .chat_service
+                .get_chat_payload_before_lines(character_id, file_name, cursor, max_lines)
+                .await
+        }
+        ChatHistoryLocator::Group { chat_id } => {
+            app_state
+                .services
+                .group_chat_service
+                .get_group_chat_payload_before_lines(chat_id, cursor, max_lines)
+                .await
+        }
+    };
+    result.map_err(map_command_error(format!(
+        "Failed to get chat payload before {target}"
+    )))
 }
 
 #[tauri::command]
 pub async fn get_chat_payload_before_pages(
-    character_name: String,
-    file_name: String,
+    target: ChatHistoryLocator,
     cursor: ChatPayloadCursor,
     max_lines: usize,
     max_pages: usize,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<ChatPayloadChunk>, CommandError> {
-    log_command(format!(
-        "get_chat_payload_before_pages {}/{}",
-        character_name, file_name
-    ));
+    log_command(format!("get_chat_payload_before_pages {target}"));
 
-    app_state
-        .services
-        .chat_service
-        .get_chat_payload_before_pages_lines(
-            &character_name,
-            &file_name,
-            cursor,
-            max_lines,
-            max_pages,
-        )
-        .await
-        .map_err(map_command_error(format!(
-            "Failed to get chat payload before pages {}/{}",
-            character_name, file_name
-        )))
+    let result = match &target {
+        ChatHistoryLocator::Character {
+            character_id,
+            file_name,
+        } => {
+            app_state
+                .services
+                .chat_service
+                .get_chat_payload_before_pages_lines(
+                    character_id,
+                    file_name,
+                    cursor,
+                    max_lines,
+                    max_pages,
+                )
+                .await
+        }
+        ChatHistoryLocator::Group { chat_id } => {
+            app_state
+                .services
+                .group_chat_service
+                .get_group_chat_payload_before_pages_lines(chat_id, cursor, max_lines, max_pages)
+                .await
+        }
+    };
+    result.map_err(map_command_error(format!(
+        "Failed to get chat payload before pages {target}"
+    )))
 }
 
 #[tauri::command]

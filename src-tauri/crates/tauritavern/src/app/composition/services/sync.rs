@@ -18,7 +18,7 @@ use tt_domain::ios_policy::IosPolicyActivationReport;
 use tt_ports::lan_sync::{LanPeerRepository, LanServerControl, LanSyncSettingsRepository};
 use tt_ports::sync::DataChangeReconciler;
 
-use super::super::{HostEnvironment, adapters};
+use super::super::HostEnvironment;
 
 pub(super) struct SyncServices {
     pub(super) lan_sync_service: Arc<LanSyncService>,
@@ -106,12 +106,9 @@ pub(super) fn build(
             data_directory.default_user().to_path_buf(),
         )),
         lan_settings_store,
-        adapters::sync_automation_endpoint_catalog(
-            lan_sync_service.clone(),
-            tt_sync_service.clone(),
-            lan_sync_allowed,
-        ),
-        adapters::sync_automation_lan_server(lan_sync_service.clone(), lan_sync_allowed),
+        lan_sync_service.clone(),
+        tt_sync_service.clone(),
+        lan_sync_allowed,
         sync_job_coordinator,
     ));
 

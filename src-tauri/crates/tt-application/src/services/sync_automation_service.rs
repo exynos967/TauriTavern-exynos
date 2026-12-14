@@ -6,8 +6,10 @@ use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 use ttsync_contract::peer::DeviceId;
 
+use crate::services::lan_sync_service::LanSyncService;
 use crate::services::sync_job_coordinator::SyncJobCoordinator;
 use crate::services::sync_policy::{validate_scheduled_sync_rule, validate_sync_automation_config};
+use crate::services::tt_sync_service::TtSyncService;
 use tt_contracts::sync::{
     ResolvedSyncPolicy, SyncEndpointRef, SyncIntent, SyncJobReportResult, SyncJobRequest,
     SyncOperationOptions, SyncOrigin,
@@ -21,16 +23,119 @@ use tt_domain::models::lan_sync::LanServerSettings;
 #[cfg(test)]
 use tt_ports::sync_automation::{LoadedLanServerSettings, LoadedScheduledSyncRule};
 pub use tt_ports::sync_automation::{
-    SyncAutomationEndpointCatalog, SyncAutomationEventPublisher, SyncAutomationLanServerControl,
-    SyncAutomationLanSettingsRepository, SyncAutomationRuleRepository,
+    SyncAutomationEventPublisher, SyncAutomationLanSettingsRepository, SyncAutomationRuleRepository,
 };
+use ttsync_contract::sync::SyncMode;
+
+enum SyncAutomationPeers {
+    Live {
+        lan_sync_service: Arc<LanSyncService>,
+        tt_sync_service: Arc<TtSyncService>,
+        lan_sync_allowed: bool,
+    },
+    #[cfg(test)]
+    AllowAll,
+}
+
+impl SyncAutomationPeers {
+    fn validate_lan_allowed(&self) -> Result<(), DomainError> {
+        match self {
+            Self::Live {
+                lan_sync_allowed: false,
+                ..
+            } => Err(DomainError::InvalidData(
+                "LAN Sync is not allowed by the current platform policy".to_string(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    async fn start_lan_server(&self) -> Result<(), DomainError> {
+        self.validate_lan_allowed()?;
+        match self {
+            Self::Live {
+                lan_sync_service, ..
+            } => lan_sync_service.start_server().await.map(|_| ()),
+            #[cfg(test)]
+            Self::AllowAll => Ok(()),
+        }
+    }
+
+    async fn ensure_lan_server_running(&self) -> Result<(), DomainError> {
+        self.validate_lan_allowed()?;
+        match self {
+            Self::Live {
+                lan_sync_service, ..
+            } => {
+                if !lan_sync_service.get_status().await?.running {
+                    return Err(DomainError::InvalidData(
+                        "LAN Sync server is not running. Start the sync port before using LAN auto upload."
+                            .to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::AllowAll => Ok(()),
+        }
+    }
+
+    async fn validate_target(
+        &self,
+        target: &SyncAutomationTarget,
+        mode: SyncMode,
+    ) -> Result<(), DomainError> {
+        let (lan_sync_service, tt_sync_service) = match self {
+            Self::Live {
+                lan_sync_service,
+                tt_sync_service,
+                ..
+            } => (lan_sync_service, tt_sync_service),
+            #[cfg(test)]
+            Self::AllowAll => return Ok(()),
+        };
+        match target {
+            SyncAutomationTarget::Lan { device_id } => {
+                self.validate_lan_allowed()?;
+                let devices = lan_sync_service.list_paired_devices().await?;
+                devices
+                    .iter()
+                    .find(|device| device.device_id == *device_id)
+                    .ok_or_else(|| {
+                        DomainError::NotFound(format!("LAN Sync device not found: {device_id}"))
+                    })?;
+            }
+            SyncAutomationTarget::Tt { server_device_id } => {
+                let servers = tt_sync_service.list_servers().await?;
+                let server = servers
+                    .iter()
+                    .find(|server| server.server_device_id.as_str() == server_device_id.as_str())
+                    .ok_or_else(|| {
+                        DomainError::NotFound(format!(
+                            "TT-Sync server not found: {server_device_id}"
+                        ))
+                    })?;
+                if !server.permissions.write {
+                    return Err(DomainError::AuthenticationError(
+                        "TT-Sync server does not grant write permission".to_string(),
+                    ));
+                }
+                if mode == SyncMode::Mirror && !server.permissions.mirror_delete {
+                    return Err(DomainError::AuthenticationError(
+                        "TT-Sync server does not grant mirror_delete permission".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 pub struct SyncAutomationService {
     events: Arc<dyn SyncAutomationEventPublisher>,
     rule_repository: Arc<dyn SyncAutomationRuleRepository>,
     lan_settings_repository: Arc<dyn SyncAutomationLanSettingsRepository>,
-    endpoint_catalog: Arc<dyn SyncAutomationEndpointCatalog>,
-    lan_server: Arc<dyn SyncAutomationLanServerControl>,
+    peers: SyncAutomationPeers,
     coordinator: Arc<SyncJobCoordinator>,
     status: Mutex<SyncAutomationStatus>,
     notify: Notify,
@@ -41,16 +146,38 @@ impl SyncAutomationService {
         events: Arc<dyn SyncAutomationEventPublisher>,
         rule_repository: Arc<dyn SyncAutomationRuleRepository>,
         lan_settings_repository: Arc<dyn SyncAutomationLanSettingsRepository>,
-        endpoint_catalog: Arc<dyn SyncAutomationEndpointCatalog>,
-        lan_server: Arc<dyn SyncAutomationLanServerControl>,
+        lan_sync_service: Arc<LanSyncService>,
+        tt_sync_service: Arc<TtSyncService>,
+        lan_sync_allowed: bool,
         coordinator: Arc<SyncJobCoordinator>,
     ) -> Self {
         Self {
             events,
             rule_repository,
             lan_settings_repository,
-            endpoint_catalog,
-            lan_server,
+            peers: SyncAutomationPeers::Live {
+                lan_sync_service,
+                tt_sync_service,
+                lan_sync_allowed,
+            },
+            coordinator,
+            status: Mutex::new(SyncAutomationStatus::default()),
+            notify: Notify::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        events: Arc<dyn SyncAutomationEventPublisher>,
+        rule_repository: Arc<dyn SyncAutomationRuleRepository>,
+        lan_settings_repository: Arc<dyn SyncAutomationLanSettingsRepository>,
+        coordinator: Arc<SyncJobCoordinator>,
+    ) -> Self {
+        Self {
+            events,
+            rule_repository,
+            lan_settings_repository,
+            peers: SyncAutomationPeers::AllowAll,
             coordinator,
             status: Mutex::new(SyncAutomationStatus::default()),
             notify: Notify::new(),
@@ -74,7 +201,7 @@ impl SyncAutomationService {
         validate_sync_automation_config(&config)?;
 
         if config.lan_server_auto_start {
-            self.lan_server.validate_allowed()?;
+            self.peers.validate_lan_allowed()?;
         }
 
         let rule = config.clone().into_rule();
@@ -237,7 +364,7 @@ impl SyncAutomationService {
             return;
         }
 
-        if let Err(error) = self.lan_server.validate_allowed() {
+        if let Err(error) = self.peers.validate_lan_allowed() {
             self.record_error(error.to_string()).await;
             self.emit_toast(
                 SyncAutomationToastLevel::Warning,
@@ -247,7 +374,7 @@ impl SyncAutomationService {
             return;
         }
 
-        if let Err(error) = self.lan_server.start().await {
+        if let Err(error) = self.peers.start_lan_server().await {
             self.record_error(error.to_string()).await;
             self.emit_toast(
                 SyncAutomationToastLevel::Warning,
@@ -326,7 +453,7 @@ impl SyncAutomationService {
 
         let request = match target {
             SyncAutomationTarget::Lan { device_id } => {
-                self.lan_server.ensure_running().await?;
+                self.peers.ensure_lan_server_running().await?;
                 let device_id = parse_device_id(device_id)?;
                 SyncJobRequest {
                     endpoint: SyncEndpointRef::LanPeer { device_id },
@@ -367,9 +494,7 @@ impl SyncAutomationService {
         let Some(target) = &rule.target else {
             return Ok(());
         };
-        self.endpoint_catalog
-            .validate_target(target, rule.sync_mode)
-            .await
+        self.peers.validate_target(target, rule.sync_mode).await
     }
 
     async fn set_next_run(&self, next_run_at_ms: Option<u64>) {
@@ -637,36 +762,6 @@ mod tests {
         }
     }
 
-    struct AllowEndpointCatalog;
-
-    #[async_trait]
-    impl SyncAutomationEndpointCatalog for AllowEndpointCatalog {
-        async fn validate_target(
-            &self,
-            _target: &SyncAutomationTarget,
-            _mode: SyncMode,
-        ) -> Result<(), DomainError> {
-            Ok(())
-        }
-    }
-
-    struct ReadyLanServer;
-
-    #[async_trait]
-    impl SyncAutomationLanServerControl for ReadyLanServer {
-        fn validate_allowed(&self) -> Result<(), DomainError> {
-            Ok(())
-        }
-
-        async fn start(&self) -> Result<(), DomainError> {
-            Ok(())
-        }
-
-        async fn ensure_running(&self) -> Result<(), DomainError> {
-            Ok(())
-        }
-    }
-
     #[derive(Default)]
     struct OutcomeExecutor {
         jobs: Arc<StdMutex<Vec<SyncJob>>>,
@@ -700,12 +795,10 @@ mod tests {
         rule_repository: Arc<dyn SyncAutomationRuleRepository>,
         lan_settings_repository: Arc<dyn SyncAutomationLanSettingsRepository>,
     ) -> SyncAutomationService {
-        SyncAutomationService::new(
+        SyncAutomationService::new_for_test(
             Arc::new(RecordingEvents::default()),
             rule_repository,
             lan_settings_repository,
-            Arc::new(AllowEndpointCatalog),
-            Arc::new(ReadyLanServer),
             Arc::new(SyncJobCoordinator::new(
                 Arc::new(OutcomeExecutor::default()),
                 Arc::new(NoopReconciler),
@@ -799,12 +892,10 @@ mod tests {
     #[tokio::test]
     async fn scheduled_job_uses_current_global_overwrite_policy() {
         let jobs = Arc::new(StdMutex::new(Vec::new()));
-        let service = SyncAutomationService::new(
+        let service = SyncAutomationService::new_for_test(
             Arc::new(RecordingEvents::default()),
             Arc::new(NoopRuleRepository),
             Arc::new(NoopLanSettingsRepository(OverwritePolicy::PreferNewer)),
-            Arc::new(AllowEndpointCatalog),
-            Arc::new(ReadyLanServer),
             Arc::new(SyncJobCoordinator::new(
                 Arc::new(OutcomeExecutor { jobs: jobs.clone() }),
                 Arc::new(NoopReconciler),

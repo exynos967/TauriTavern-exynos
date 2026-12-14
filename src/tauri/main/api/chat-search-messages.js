@@ -15,24 +15,13 @@ export function createChatSearchMessages({ safeInvoke, normalized }) {
             throw new Error('limit must be greater than 0');
         }
 
-        const payload = {
-            query,
-            limit,
-            filters: options?.filters,
-        };
-
-        if (normalized.kind === 'character') {
-            return safeInvoke('search_character_chat_messages', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                query: payload,
-            });
-        }
-
-        return safeInvoke('search_group_chat_messages', {
-            chatId: normalized.chatId,
-            query: payload,
+        return safeInvoke('search_chat_messages', {
+            target: normalized,
+            query: {
+                query,
+                limit,
+                filters: options?.filters,
+            },
         });
     };
 }
-

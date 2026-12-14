@@ -682,7 +682,11 @@ impl ChatRepository for FileChatRepository {
         namespace: &str,
         key: &str,
     ) -> Result<Box<RawValue>, DomainError> {
-        self.get_character_chat_store_json_value(character_name, file_name, namespace, key)
+        let target = tt_contracts::chat::ChatTarget::Character {
+            character_id: character_name.to_string(),
+            file_name: file_name.to_string(),
+        };
+        self.get_chat_store_json_value(&target, namespace, key)
             .await
     }
 
@@ -694,14 +698,12 @@ impl ChatRepository for FileChatRepository {
         key: &str,
         value_json: &str,
     ) -> Result<(), DomainError> {
-        self.set_character_chat_store_json_value(
-            character_name,
-            file_name,
-            namespace,
-            key,
-            value_json,
-        )
-        .await
+        let target = tt_contracts::chat::ChatTarget::Character {
+            character_id: character_name.to_string(),
+            file_name: file_name.to_string(),
+        };
+        self.set_chat_store_json_value(&target, namespace, key, value_json)
+            .await
     }
 
     async fn update_character_chat_store_json(
@@ -712,14 +714,12 @@ impl ChatRepository for FileChatRepository {
         key: &str,
         value_json: &str,
     ) -> Result<(), DomainError> {
-        self.update_character_chat_store_json_value(
-            character_name,
-            file_name,
-            namespace,
-            key,
-            value_json,
-        )
-        .await
+        let target = tt_contracts::chat::ChatTarget::Character {
+            character_id: character_name.to_string(),
+            file_name: file_name.to_string(),
+        };
+        self.update_chat_store_json_value(&target, namespace, key, value_json)
+            .await
     }
 
     async fn rename_character_chat_store_key(
@@ -730,14 +730,12 @@ impl ChatRepository for FileChatRepository {
         key: &str,
         new_key: &str,
     ) -> Result<(), DomainError> {
-        self.rename_character_chat_store_key_value(
-            character_name,
-            file_name,
-            namespace,
-            key,
-            new_key,
-        )
-        .await
+        let target = tt_contracts::chat::ChatTarget::Character {
+            character_id: character_name.to_string(),
+            file_name: file_name.to_string(),
+        };
+        self.rename_chat_store_key_value(&target, namespace, key, new_key)
+            .await
     }
 
     async fn delete_character_chat_store_json(
@@ -747,7 +745,11 @@ impl ChatRepository for FileChatRepository {
         namespace: &str,
         key: &str,
     ) -> Result<(), DomainError> {
-        self.delete_character_chat_store_json_value(character_name, file_name, namespace, key)
+        let target = tt_contracts::chat::ChatTarget::Character {
+            character_id: character_name.to_string(),
+            file_name: file_name.to_string(),
+        };
+        self.delete_chat_store_json_value(&target, namespace, key)
             .await
     }
 
@@ -757,7 +759,11 @@ impl ChatRepository for FileChatRepository {
         file_name: &str,
         namespace: &str,
     ) -> Result<Vec<String>, DomainError> {
-        self.list_character_chat_store_keys_for_namespace(character_name, file_name, namespace)
+        let target = tt_contracts::chat::ChatTarget::Character {
+            character_id: character_name.to_string(),
+            file_name: file_name.to_string(),
+        };
+        self.list_chat_store_keys_for_namespace(&target, namespace)
             .await
     }
 
@@ -787,8 +793,11 @@ impl ChatRepository for FileChatRepository {
         file_name: &str,
         query: ChatMessageSearchQuery,
     ) -> Result<Vec<ChatMessageSearchHit>, DomainError> {
-        self.search_character_chat_messages_internal(character_name, file_name, query)
-            .await
+        let target = tt_contracts::chat::ChatTarget::Character {
+            character_id: character_name.to_string(),
+            file_name: file_name.to_string(),
+        };
+        self.search_chat_messages_internal(&target, query).await
     }
 
     async fn clear_cache(&self) -> Result<(), DomainError> {

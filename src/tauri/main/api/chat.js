@@ -27,30 +27,14 @@ function createChatHandle({ safeInvoke, ref }) {
     const searchMessages = createChatSearchMessages({ safeInvoke, normalized });
 
     async function summary(options = {}) {
-        const includeMetadata = Boolean(options?.includeMetadata);
-        if (normalized.kind === 'character') {
-            return safeInvoke('get_character_chat_summary', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                includeMetadata,
-            });
-        }
-
-        return safeInvoke('get_group_chat_summary', {
-            chatId: normalized.chatId,
-            includeMetadata,
+        return safeInvoke('get_chat_summary', {
+            target: normalized,
+            includeMetadata: Boolean(options?.includeMetadata),
         });
     }
 
     async function getMetadata() {
-        if (normalized.kind === 'character') {
-            return safeInvoke('get_character_chat_metadata', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-            });
-        }
-
-        return safeInvoke('get_group_chat_metadata', { chatId: normalized.chatId });
+        return safeInvoke('get_chat_metadata', { target: normalized });
     }
 
     async function setMetadataExtension(options) {
@@ -62,29 +46,6 @@ function createChatHandle({ safeInvoke, ref }) {
         return commitChatMetadataExtension({ target: normalized, namespace, value: options?.value });
     }
 
-    async function getStoreJson(options) {
-        const namespace = String(options?.namespace || '').trim();
-        const key = String(options?.key || '').trim();
-        if (!namespace || !key) {
-            throw new Error('namespace and key are required');
-        }
-
-        if (normalized.kind === 'character') {
-            return safeInvoke('get_character_chat_store_json', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                namespace,
-                key,
-            });
-        }
-
-        return safeInvoke('get_group_chat_store_json', {
-            chatId: normalized.chatId,
-            namespace,
-            key,
-        });
-    }
-
     // Text keeps the value's key order across IPC, which decodes objects into a sorted map.
     function storeValueJson(options) {
         const valueJson = JSON.stringify(options?.value);
@@ -94,57 +55,37 @@ function createChatHandle({ safeInvoke, ref }) {
         return valueJson;
     }
 
-    async function setStoreJson(options) {
+    function requireNamespaceAndKey(options) {
         const namespace = String(options?.namespace || '').trim();
         const key = String(options?.key || '').trim();
         if (!namespace || !key) {
             throw new Error('namespace and key are required');
         }
+        return { namespace, key };
+    }
 
-        const valueJson = storeValueJson(options);
+    async function getStoreJson(options) {
+        const { namespace, key } = requireNamespaceAndKey(options);
+        return safeInvoke('get_chat_store_json', { target: normalized, namespace, key });
+    }
 
-        if (normalized.kind === 'character') {
-            return safeInvoke('set_character_chat_store_json', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                namespace,
-                key,
-                valueJson,
-            });
-        }
-
-        return safeInvoke('set_group_chat_store_json', {
-            chatId: normalized.chatId,
+    async function setStoreJson(options) {
+        const { namespace, key } = requireNamespaceAndKey(options);
+        return safeInvoke('set_chat_store_json', {
+            target: normalized,
             namespace,
             key,
-            valueJson,
+            valueJson: storeValueJson(options),
         });
     }
 
     async function updateStoreJson(options) {
-        const namespace = String(options?.namespace || '').trim();
-        const key = String(options?.key || '').trim();
-        if (!namespace || !key) {
-            throw new Error('namespace and key are required');
-        }
-
-        const valueJson = storeValueJson(options);
-
-        if (normalized.kind === 'character') {
-            return safeInvoke('update_character_chat_store_json', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                namespace,
-                key,
-                valueJson,
-            });
-        }
-
-        return safeInvoke('update_group_chat_store_json', {
-            chatId: normalized.chatId,
+        const { namespace, key } = requireNamespaceAndKey(options);
+        return safeInvoke('update_chat_store_json', {
+            target: normalized,
             namespace,
             key,
-            valueJson,
+            valueJson: storeValueJson(options),
         });
     }
 
@@ -155,46 +96,12 @@ function createChatHandle({ safeInvoke, ref }) {
         if (!namespace || !key || !newKey) {
             throw new Error('namespace, key, and newKey are required');
         }
-
-        if (normalized.kind === 'character') {
-            return safeInvoke('rename_character_chat_store_key', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                namespace,
-                key,
-                newKey,
-            });
-        }
-
-        return safeInvoke('rename_group_chat_store_key', {
-            chatId: normalized.chatId,
-            namespace,
-            key,
-            newKey,
-        });
+        return safeInvoke('rename_chat_store_key', { target: normalized, namespace, key, newKey });
     }
 
     async function deleteStoreJson(options) {
-        const namespace = String(options?.namespace || '').trim();
-        const key = String(options?.key || '').trim();
-        if (!namespace || !key) {
-            throw new Error('namespace and key are required');
-        }
-
-        if (normalized.kind === 'character') {
-            return safeInvoke('delete_character_chat_store_json', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                namespace,
-                key,
-            });
-        }
-
-        return safeInvoke('delete_group_chat_store_json', {
-            chatId: normalized.chatId,
-            namespace,
-            key,
-        });
+        const { namespace, key } = requireNamespaceAndKey(options);
+        return safeInvoke('delete_chat_store_json', { target: normalized, namespace, key });
     }
 
     async function listStoreKeys(options) {
@@ -202,36 +109,11 @@ function createChatHandle({ safeInvoke, ref }) {
         if (!namespace) {
             throw new Error('namespace is required');
         }
-
-        if (normalized.kind === 'character') {
-            return safeInvoke('list_character_chat_store_keys', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                namespace,
-            });
-        }
-
-        return safeInvoke('list_group_chat_store_keys', {
-            chatId: normalized.chatId,
-            namespace,
-        });
+        return safeInvoke('list_chat_store_keys', { target: normalized, namespace });
     }
 
     async function findLastMessage(query) {
-        const payload = query ?? {};
-
-        if (normalized.kind === 'character') {
-            return safeInvoke('find_last_character_chat_message', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                query: payload,
-            });
-        }
-
-        return safeInvoke('find_last_group_chat_message', {
-            chatId: normalized.chatId,
-            query: payload,
-        });
+        return safeInvoke('find_last_chat_message', { target: normalized, query: query ?? {} });
     }
 
     async function stableId() {
@@ -258,19 +140,10 @@ function createChatHandle({ safeInvoke, ref }) {
         const summaryResult = await summary({ includeMetadata: false });
         const totalCount = mustNumber(summaryResult?.message_count, 'summary.message_count');
 
-        let tail;
-        if (normalized.kind === 'character') {
-            tail = await safeInvoke('get_chat_payload_tail', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                maxLines: limit,
-            });
-        } else {
-            tail = await safeInvoke('get_group_chat_payload_tail', {
-                id: normalized.chatId,
-                maxLines: limit,
-            });
-        }
+        const tail = await safeInvoke('get_chat_payload_tail', {
+            target: normalized,
+            maxLines: limit,
+        });
 
         const messages = parseJsonLines(mustArray(tail?.lines, 'tail.lines'));
         const startIndex = totalCount - messages.length;
@@ -304,21 +177,11 @@ function createChatHandle({ safeInvoke, ref }) {
             throw new Error('page.cursor is required');
         }
 
-        let chunk;
-        if (normalized.kind === 'character') {
-            chunk = await safeInvoke('get_chat_payload_before', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                cursor,
-                maxLines: limit,
-            });
-        } else {
-            chunk = await safeInvoke('get_group_chat_payload_before', {
-                id: normalized.chatId,
-                cursor,
-                maxLines: limit,
-            });
-        }
+        const chunk = await safeInvoke('get_chat_payload_before', {
+            target: normalized,
+            cursor,
+            maxLines: limit,
+        });
 
         const messages = parseJsonLines(mustArray(chunk?.lines, 'chunk.lines'));
         const startIndex = Number(page.startIndex) - messages.length;
@@ -355,23 +218,12 @@ function createChatHandle({ safeInvoke, ref }) {
             throw new Error('page.cursor is required');
         }
 
-        let chunks;
-        if (normalized.kind === 'character') {
-            chunks = await safeInvoke('get_chat_payload_before_pages', {
-                characterName: normalized.characterId,
-                fileName: normalized.fileName,
-                cursor,
-                maxLines: limit,
-                maxPages: pages,
-            });
-        } else {
-            chunks = await safeInvoke('get_group_chat_payload_before_pages', {
-                id: normalized.chatId,
-                cursor,
-                maxLines: limit,
-                maxPages: pages,
-            });
-        }
+        const chunks = await safeInvoke('get_chat_payload_before_pages', {
+            target: normalized,
+            cursor,
+            maxLines: limit,
+            maxPages: pages,
+        });
 
         const results = [];
         let nextStartIndex = Number(page.startIndex);

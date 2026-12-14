@@ -10,8 +10,6 @@ use tt_application::dto::chat_dto::{
     ChatSearchResultDto, DeleteGroupChatDto, ImportGroupChatDto, PinnedGroupChatDto,
     RenameGroupChatDto, RestoreGroupChatBackupDto,
 };
-use tt_application::errors::ApplicationError;
-use tt_ports::repositories::chat_types::{ChatPayloadChunk, ChatPayloadCursor, ChatPayloadTail};
 
 #[tauri::command]
 pub async fn list_group_chat_summaries(
@@ -70,81 +68,6 @@ pub async fn search_group_chats(
         .search_group_chats(&query, chat_ids.as_deref())
         .await
         .map_err(map_command_error("Failed to search group chats"))
-}
-
-#[tauri::command]
-pub async fn get_group_chat_payload_tail(
-    id: String,
-    max_lines: usize,
-    allow_not_found: Option<bool>,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<ChatPayloadTail, CommandError> {
-    log_command(format!("get_group_chat_payload_tail {}", id));
-
-    let allow_not_found = allow_not_found.unwrap_or(false);
-    match app_state
-        .services
-        .group_chat_service
-        .get_group_chat_payload_tail_lines(&id, max_lines)
-        .await
-    {
-        Ok(result) => Ok(result),
-        Err(ApplicationError::NotFound(_)) if allow_not_found => Ok(ChatPayloadTail {
-            header: String::new(),
-            lines: Vec::new(),
-            cursor: ChatPayloadCursor {
-                offset: 0,
-                size: 0,
-                modified_millis: 0,
-            },
-            has_more_before: false,
-        }),
-        Err(error) => Err(map_command_error(format!(
-            "Failed to get group chat payload tail {}",
-            id
-        ))(error)),
-    }
-}
-
-#[tauri::command]
-pub async fn get_group_chat_payload_before(
-    id: String,
-    cursor: ChatPayloadCursor,
-    max_lines: usize,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<ChatPayloadChunk, CommandError> {
-    log_command(format!("get_group_chat_payload_before {}", id));
-
-    app_state
-        .services
-        .group_chat_service
-        .get_group_chat_payload_before_lines(&id, cursor, max_lines)
-        .await
-        .map_err(map_command_error(format!(
-            "Failed to get group chat payload before {}",
-            id
-        )))
-}
-
-#[tauri::command]
-pub async fn get_group_chat_payload_before_pages(
-    id: String,
-    cursor: ChatPayloadCursor,
-    max_lines: usize,
-    max_pages: usize,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<Vec<ChatPayloadChunk>, CommandError> {
-    log_command(format!("get_group_chat_payload_before_pages {}", id));
-
-    app_state
-        .services
-        .group_chat_service
-        .get_group_chat_payload_before_pages_lines(&id, cursor, max_lines, max_pages)
-        .await
-        .map_err(map_command_error(format!(
-            "Failed to get group chat payload before pages {}",
-            id
-        )))
 }
 
 #[tauri::command]

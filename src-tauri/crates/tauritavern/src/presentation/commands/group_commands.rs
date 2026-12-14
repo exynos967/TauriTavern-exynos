@@ -84,29 +84,3 @@ pub async fn delete_group(
         .await
         .map_err(map_command_error("Failed to delete group"))
 }
-
-#[tauri::command]
-pub async fn get_group_chat_paths(
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<Vec<String>, CommandError> {
-    log_command("get_group_chat_paths");
-
-    app_state
-        .services
-        .group_service
-        .get_group_chat_paths()
-        .await
-        .map_err(map_command_error("Failed to get group chat paths"))
-}
-
-#[tauri::command]
-pub async fn clear_group_cache(app_state: State<'_, Arc<AppState>>) -> Result<(), CommandError> {
-    log_command("clear_group_cache");
-
-    app_state
-        .services
-        .group_service
-        .clear_cache()
-        .await
-        .map_err(map_command_error("Failed to clear group cache"))
-}

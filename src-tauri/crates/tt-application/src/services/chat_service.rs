@@ -6,10 +6,9 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::dto::chat_dto::{
-    AddMessageDto, ChatDto, ChatSearchResultDto, CreateChatDto, ImportCharacterChatsDto,
-    ImportChatDto, RenameChatDto, RestoreCharacterChatBackupDto,
+    ChatSearchResultDto, ImportCharacterChatsDto, RenameChatDto, RestoreCharacterChatBackupDto,
 };
-use crate::dto::chat_history_dto::{ChatHistoryLocator, CurrentCommitReason};
+use crate::dto::chat_history_dto::ChatHistoryLocator;
 use crate::errors::ApplicationError;
 use crate::services::agent_workspace_lifecycle_service::{
     AgentChatWorkspaceTarget, AgentWorkspaceLifecycleService,
@@ -19,14 +18,10 @@ use crate::services::chat_file_validation::{
 };
 use crate::services::chat_history_coordinator::ChatHistoryCoordinator;
 use tt_domain::errors::DomainError;
-use tt_domain::models::chat::{Chat, ChatMessage, MessageExtra};
 use tt_ports::repositories::agent_workspace_lifecycle_repository::{
     AgentPersistentStatePrune, AgentPersistentStatePruneRequest,
 };
-use tt_ports::repositories::character_repository::CharacterRepository;
-use tt_ports::repositories::chat_repository::{
-    ChatBackupCatalogEntry, ChatImportFormat, ChatRepository,
-};
+use tt_ports::repositories::chat_repository::{ChatBackupCatalogEntry, ChatRepository};
 use tt_ports::repositories::chat_types::{
     ChatMessageSearchHit, ChatMessageSearchQuery, ChatPayloadChunk, ChatPayloadCursor,
     ChatPayloadTail, FindLastMessageQuery, LocatedChatMessage, PinnedCharacterChat,
@@ -35,7 +30,6 @@ use tt_ports::repositories::chat_types::{
 /// Service for managing chats
 pub struct ChatService {
     chat_repository: Arc<dyn ChatRepository>,
-    character_repository: Arc<dyn CharacterRepository>,
     agent_workspace_lifecycle_service: Arc<AgentWorkspaceLifecycleService>,
     chat_history_coordinator: Arc<ChatHistoryCoordinator>,
 }
@@ -44,138 +38,14 @@ impl ChatService {
     /// Create a new ChatService
     pub fn new(
         chat_repository: Arc<dyn ChatRepository>,
-        character_repository: Arc<dyn CharacterRepository>,
         agent_workspace_lifecycle_service: Arc<AgentWorkspaceLifecycleService>,
         chat_history_coordinator: Arc<ChatHistoryCoordinator>,
     ) -> Self {
         Self {
             chat_repository,
-            character_repository,
             agent_workspace_lifecycle_service,
             chat_history_coordinator,
         }
-    }
-
-    /// Create a new chat
-    pub async fn create_chat(&self, dto: CreateChatDto) -> Result<ChatDto, ApplicationError> {
-        tracing::info!("Creating chat for character: {}", dto.character_name);
-
-        // Verify that the character exists
-        self.character_repository
-            .find_by_name(&dto.character_name)
-            .await?;
-
-        // Create a new chat
-        let mut chat = Chat::new(&dto.user_name, &dto.character_name);
-
-        // Add the first message if provided
-        if let Some(first_message) = dto.first_message {
-            let message = ChatMessage::character(&dto.character_name, &first_message);
-            chat.add_message(message);
-        }
-
-        // Save the chat
-        self.chat_repository.save(&chat).await?;
-        if let Some(file_name) = chat.file_name.as_deref() {
-            self.note_current_committed(
-                &chat.character_name,
-                file_name,
-                CurrentCommitReason::Maintenance,
-            )
-            .await;
-        }
-
-        Ok(ChatDto::from(chat))
-    }
-
-    /// Get a chat by character name and file name
-    pub async fn get_chat(
-        &self,
-        character_name: &str,
-        file_name: &str,
-    ) -> Result<ChatDto, ApplicationError> {
-        tracing::info!("Getting chat: {}/{}", character_name, file_name);
-
-        let chat = self
-            .chat_repository
-            .get_chat(character_name, file_name)
-            .await?;
-
-        Ok(ChatDto::from(chat))
-    }
-
-    /// Get all chats for a character
-    pub async fn get_character_chats(
-        &self,
-        character_name: &str,
-    ) -> Result<Vec<ChatDto>, ApplicationError> {
-        tracing::info!("Getting chats for character: {}", character_name);
-
-        // Verify that the character exists
-        self.character_repository
-            .find_by_name(character_name)
-            .await?;
-
-        let chats = self
-            .chat_repository
-            .get_character_chats(character_name)
-            .await?;
-
-        Ok(chats.into_iter().map(ChatDto::from).collect())
-    }
-
-    /// Get all chats
-    pub async fn get_all_chats(&self) -> Result<Vec<ChatDto>, ApplicationError> {
-        tracing::info!("Getting all chats");
-
-        let chats = self.chat_repository.get_all_chats().await?;
-
-        Ok(chats.into_iter().map(ChatDto::from).collect())
-    }
-
-    /// Add a message to a chat
-    pub async fn add_message(&self, dto: AddMessageDto) -> Result<ChatDto, ApplicationError> {
-        tracing::info!(
-            "Adding message to chat: {}/{}",
-            dto.character_name,
-            dto.file_name
-        );
-
-        // Create the message
-        let message = if dto.is_user {
-            // Get the chat to get the user name
-            let chat = self
-                .chat_repository
-                .get_chat(&dto.character_name, &dto.file_name)
-                .await?;
-            ChatMessage::user(&chat.user_name, &dto.content)
-        } else {
-            ChatMessage::character(&dto.character_name, &dto.content)
-        };
-
-        // Add extra data if provided
-        let message = if let Some(extra) = dto.extra {
-            ChatMessage {
-                extra: MessageExtra::from(extra),
-                ..message
-            }
-        } else {
-            message
-        };
-
-        // Add the message to the chat
-        let chat = self
-            .chat_repository
-            .add_message(&dto.character_name, &dto.file_name, message)
-            .await?;
-        self.note_current_committed(
-            &dto.character_name,
-            &dto.file_name,
-            CurrentCommitReason::Mutation,
-        )
-        .await;
-
-        Ok(ChatDto::from(chat))
     }
 
     /// Rename a chat
@@ -311,46 +181,6 @@ impl ChatService {
             .await?;
 
         Ok(results.into_iter().map(ChatSearchResultDto::from).collect())
-    }
-
-    /// Import a chat
-    pub async fn import_chat(&self, dto: ImportChatDto) -> Result<ChatDto, ApplicationError> {
-        tracing::info!(
-            "Importing chat for character {} from {}",
-            dto.character_name,
-            dto.file_path
-        );
-
-        // Verify that the character exists
-        self.character_repository
-            .find_by_name(&dto.character_name)
-            .await?;
-
-        // Convert the format string to enum
-        let format = ChatImportFormat::from(dto.format);
-
-        // Import the chat
-        let chat = self
-            .chat_repository
-            .import_chat(&dto.character_name, Path::new(&dto.file_path), format)
-            .await?;
-
-        Ok(ChatDto::from(chat))
-    }
-
-    /// Backup a chat
-    pub async fn backup_chat(
-        &self,
-        character_name: &str,
-        file_name: &str,
-    ) -> Result<(), ApplicationError> {
-        tracing::info!("Backing up chat: {}/{}", character_name, file_name);
-
-        self.chat_history_coordinator
-            .backup_character_explicit(character_name, file_name)
-            .await?;
-
-        Ok(())
     }
 
     /// List chat backups.
@@ -720,17 +550,6 @@ impl ChatService {
             )
             .await
             .map_err(Into::into)
-    }
-
-    async fn note_current_committed(
-        &self,
-        character_id: &str,
-        file_name: &str,
-        reason: CurrentCommitReason,
-    ) {
-        self.chat_history_coordinator
-            .note_current_committed(character_locator(character_id, file_name), reason)
-            .await;
     }
 }
 

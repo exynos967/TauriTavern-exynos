@@ -50,7 +50,6 @@ use tt_application::services::tt_sync_service::TtSyncService;
 use tt_application::services::tts_service::TtsService;
 use tt_application::services::update_service::UpdateService;
 use tt_application::services::user_endpoint_access_service::UserEndpointAccessService;
-use tt_application::services::user_service::UserService;
 use tt_application::services::vector_service::VectorService;
 use tt_application::services::world_info_service::WorldInfoService;
 use tt_domain::errors::DomainError;
@@ -86,7 +85,6 @@ pub(crate) struct AppServices {
     pub(crate) group_chat_service: Arc<GroupChatService>,
     pub(crate) chat_history_coordinator: Arc<ChatHistoryCoordinator>,
     pub(crate) chat_commit_service: Arc<ChatCommitService>,
-    pub(crate) user_service: Arc<UserService>,
     pub(crate) settings_service: Arc<SettingsService>,
     pub(crate) secret_service: Arc<SecretService>,
     pub(crate) skill_service: Arc<SkillService>,

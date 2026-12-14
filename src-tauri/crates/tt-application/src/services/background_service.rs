@@ -72,30 +72,6 @@ impl BackgroundService {
             .await
     }
 
-    /// Upload a new background image
-    pub async fn upload_background(
-        &self,
-        filename: &str,
-        data: &[u8],
-    ) -> Result<String, DomainError> {
-        tracing::debug!("BackgroundService: Uploading background: {}", filename);
-
-        // Validate filename and data
-        if filename.is_empty() {
-            return Err(DomainError::InvalidData(
-                "Background filename cannot be empty".to_string(),
-            ));
-        }
-
-        if data.is_empty() {
-            return Err(DomainError::InvalidData(
-                "Background data cannot be empty".to_string(),
-            ));
-        }
-
-        self.repository.upload_background(filename, data).await
-    }
-
     pub async fn upload_background_from_path(
         &self,
         filename: &str,

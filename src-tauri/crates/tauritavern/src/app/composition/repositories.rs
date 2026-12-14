@@ -25,7 +25,7 @@ use tt_adapter_storage_core::{
     DataDirectory, FileAssetRepository, FileChatRepository, FileExtensionStoreRepository,
     FileGrantRepository, FileGroupRepository, FileLlmConnectionRepository, FileMcpServerRepository,
     FilePromptCacheRepository, FileQuickReplyRepository, FileSecretRepository,
-    FileSettingsRepository, FileThemeRepository, FileUserRepository,
+    FileSettingsRepository, FileThemeRepository,
     chat_directory_identity::new_shared_chat_alias_store_for_user_dir,
 };
 use tt_adapter_storage_userdata::FileAgentProfileRepository;
@@ -78,7 +78,6 @@ use tt_ports::repositories::tokenizer_repository::TokenizerRepository;
 use tt_ports::repositories::translate_repository::TranslateRepository;
 use tt_ports::repositories::tts_repository::TtsRepository;
 use tt_ports::repositories::update_repository::UpdateRepository;
-use tt_ports::repositories::user_repository::UserRepository;
 use tt_ports::repositories::vector_repository::{
     LocalEmbeddingRepository, RemoteEmbeddingRepository, VectorRepository,
 };
@@ -94,7 +93,6 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) group_chat_repository: Arc<dyn GroupChatRepository>,
     pub(in crate::app::composition) chat_commit_repository: Arc<dyn ChatCommitRepository>,
     pub(in crate::app::composition) chat_backup_runtime: Arc<dyn ChatBackupRuntime>,
-    pub(in crate::app::composition) user_repository: Arc<dyn UserRepository>,
     pub(in crate::app::composition) settings_repository: Arc<dyn SettingsRepository>,
     pub(in crate::app::composition) prompt_cache_repository: Arc<dyn PromptCacheRepository>,
     pub(in crate::app::composition) secret_repository: Arc<dyn SecretRepository>,
@@ -242,10 +240,6 @@ pub(super) async fn build(
     let chat_commit_repository: Arc<dyn ChatCommitRepository> = file_chat_repository.clone();
     let chat_backup_runtime: Arc<dyn ChatBackupRuntime> = file_chat_repository.clone();
     let group_chat_repository: Arc<dyn GroupChatRepository> = file_chat_repository;
-
-    let user_repository: Arc<dyn UserRepository> = Arc::new(FileUserRepository::new(
-        data_directory.user_data().to_path_buf(),
-    ));
 
     let avatar_repository: Arc<dyn AvatarRepository> = avatar_repository(data_directory);
 
@@ -431,7 +425,6 @@ pub(super) async fn build(
         group_chat_repository,
         chat_commit_repository,
         chat_backup_runtime,
-        user_repository,
         settings_repository,
         prompt_cache_repository,
         secret_repository,

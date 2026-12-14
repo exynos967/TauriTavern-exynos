@@ -76,22 +76,6 @@ pub async fn rename_background(
 }
 
 #[tauri::command]
-pub async fn upload_background(
-    app_state: State<'_, Arc<AppState>>,
-    filename: String,
-    data: Vec<u8>,
-) -> Result<String, CommandError> {
-    log_command(format!("upload_background, filename: {}", filename));
-
-    app_state
-        .services
-        .background_service
-        .upload_background(&filename, &data)
-        .await
-        .map_err(map_command_error("Failed to upload background"))
-}
-
-#[tauri::command]
 pub async fn upload_background_from_path(
     app: AppHandle,
     app_state: State<'_, Arc<AppState>>,

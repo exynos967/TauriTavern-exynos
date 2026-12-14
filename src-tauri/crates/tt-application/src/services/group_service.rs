@@ -147,12 +147,6 @@ impl GroupService {
         Ok(())
     }
 
-    /// Get all group chat paths
-    pub async fn get_group_chat_paths(&self) -> Result<Vec<String>, DomainError> {
-        tracing::debug!("GroupService: Getting all group chat paths");
-        self.repository.get_group_chat_paths().await
-    }
-
     /// Clear the group cache
     pub async fn clear_cache(&self) -> Result<(), DomainError> {
         tracing::debug!("GroupService: Clearing group cache");

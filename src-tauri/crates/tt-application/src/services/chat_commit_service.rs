@@ -4,7 +4,7 @@ use tt_contracts::byte_commit::CommitBegin;
 use tt_domain::errors::DomainError;
 use tt_ports::byte_reader::ByteReader;
 use tt_ports::repositories::chat_commit_repository::{
-    ChatCommitOperation, ChatCommitRepository, ChatCommitTarget, ChatSwipeSource,
+    ChatCommitOperation, ChatCommitRepository, ChatSwipeSource,
 };
 
 use crate::dto::chat_history_dto::{ChatHistoryLocator, CurrentCommitReason};
@@ -42,10 +42,7 @@ impl ChatCommitService {
                 "namespace is required".into(),
             ));
         }
-        Ok(self
-            .repository
-            .begin(target_from_locator(locator), operation)
-            .await?)
+        Ok(self.repository.begin(locator, operation).await?)
     }
 
     pub async fn open_payload_jsonl(
@@ -55,9 +52,7 @@ impl ChatCommitService {
     ) -> Result<Option<Box<dyn ByteReader>>, ApplicationError> {
         validate_chat_history_locator(&locator)?;
         found(
-            self.repository
-                .open_payload_jsonl(target_from_locator(locator))
-                .await,
+            self.repository.open_payload_jsonl(locator).await,
             allow_not_found,
         )
     }
@@ -69,9 +64,7 @@ impl ChatCommitService {
     ) -> Result<Option<Box<dyn ByteReader>>, ApplicationError> {
         validate_chat_history_locator(&locator)?;
         found(
-            self.repository
-                .open_payload_json(target_from_locator(locator))
-                .await,
+            self.repository.open_payload_json(locator).await,
             allow_not_found,
         )
     }
@@ -83,9 +76,7 @@ impl ChatCommitService {
     ) -> Result<Option<Arc<dyn ChatSwipeSource>>, ApplicationError> {
         validate_chat_history_locator(&locator)?;
         found(
-            self.repository
-                .open_swipe_source(target_from_locator(locator))
-                .await,
+            self.repository.open_swipe_source(locator).await,
             allow_not_found,
         )
     }
@@ -107,7 +98,7 @@ impl ChatCommitService {
     ) -> Result<(), ApplicationError> {
         let target = self.repository.finish(session_id, expected_size).await?;
         self.chat_history_coordinator
-            .note_current_committed(target.into(), commit_reason)
+            .note_current_committed(target, commit_reason)
             .await;
         Ok(())
     }
@@ -125,33 +116,5 @@ fn found<T>(
         Ok(value) => Ok(Some(value)),
         Err(DomainError::NotFound(_)) if allow_not_found => Ok(None),
         Err(error) => Err(error.into()),
-    }
-}
-
-fn target_from_locator(locator: ChatHistoryLocator) -> ChatCommitTarget {
-    match locator {
-        ChatHistoryLocator::Character {
-            character_id,
-            file_name,
-        } => ChatCommitTarget::Character {
-            character_id,
-            file_name,
-        },
-        ChatHistoryLocator::Group { chat_id } => ChatCommitTarget::Group { chat_id },
-    }
-}
-
-impl From<ChatCommitTarget> for ChatHistoryLocator {
-    fn from(target: ChatCommitTarget) -> Self {
-        match target {
-            ChatCommitTarget::Character {
-                character_id,
-                file_name,
-            } => Self::Character {
-                character_id,
-                file_name,
-            },
-            ChatCommitTarget::Group { chat_id } => Self::Group { chat_id },
-        }
     }
 }

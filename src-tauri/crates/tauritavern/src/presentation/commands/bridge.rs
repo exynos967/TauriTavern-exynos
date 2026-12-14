@@ -1,47 +1,13 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tauri::{Emitter, Window};
 use tauri_plugin_notification::{NotificationExt, PermissionState};
 
-use crate::presentation::commands::helpers::{log_command, map_command_error};
+use crate::presentation::commands::helpers::log_command;
 use crate::presentation::errors::CommandError;
 #[cfg(any(dev, debug_assertions))]
 use crate::presentation::web_resources::tauri_resource_adapter::serve_dev_ipc_resource_from_app;
 
 const SILLYTAVERN_COMPAT_VERSION: &str = "1.19.1";
 use tt_domain::models::update::UpdateChannel;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum EventType {
-    CharacterCreated,
-    CharacterUpdated,
-    CharacterDeleted,
-    ChatCreated,
-    ChatUpdated,
-    ChatDeleted,
-    MessageAdded,
-    UserCreated,
-    UserUpdated,
-    UserDeleted,
-    SettingsUpdated,
-    Error,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventData {
-    pub event_type: EventType,
-    pub data: Value,
-}
-
-#[tauri::command]
-pub fn emit_event(window: Window, event_type: EventType, data: Value) -> Result<(), CommandError> {
-    log_command(format!("emit_event {:?}", event_type));
-
-    let event_data = EventData { event_type, data };
-    window
-        .emit("tauri-event", event_data)
-        .map_err(map_command_error("Failed to emit event"))
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionInfo {

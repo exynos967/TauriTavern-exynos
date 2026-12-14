@@ -289,10 +289,9 @@ fn resolve_scan_limit(
 }
 
 impl FileChatRepository {
-    pub(super) async fn search_character_chat_messages_internal(
+    pub(super) async fn search_chat_messages_internal(
         &self,
-        character_name: &str,
-        file_name: &str,
+        target: &tt_contracts::chat::ChatTarget,
         query: ChatMessageSearchQuery,
     ) -> Result<Vec<ChatMessageSearchHit>, DomainError> {
         let query_text = query.query.trim();
@@ -307,97 +306,18 @@ impl FileChatRepository {
             ));
         }
 
-        let summary = self
-            .get_character_chat_summary_internal(character_name, file_name, false)
-            .await?;
-        let total_count = summary.message_count;
-        if total_count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let tokens = build_query_tokens(query_text);
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-        let needs_lowercase = needs_ascii_lowercase(&tokens);
-
-        let filters = query.filters.as_ref();
-        let role_filter = filters.and_then(|value| value.role);
-        let (start_index, end_index) = resolve_effective_range(total_count, filters);
-        if start_index > end_index {
-            return Ok(Vec::new());
-        }
-
-        let mut remaining_scan = resolve_scan_limit(total_count, filters)?;
-        let plan = CandidateSearchPlan {
-            frozen_macros: query.frozen_macros,
-            min_index: start_index,
-            max_index: end_index,
-            role_filter,
-            tokens,
-            needs_lowercase,
-            limit: query.limit,
-        };
-
-        let mut heap: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
-
-        let page_size = SEARCH_PAGE_SIZE.min(remaining_scan);
-        let tail = self
-            .get_character_payload_tail_lines(character_name, file_name, page_size)
-            .await?;
-
-        let mut window_start_index = total_count.saturating_sub(tail.lines.len());
-
-        collect_candidates_from_lines(&tail.lines, window_start_index, &plan, &mut heap)?;
-
-        remaining_scan = remaining_scan.saturating_sub(tail.lines.len());
-
-        let mut cursor = tail.cursor;
-        let mut has_more_before = tail.has_more_before;
-
-        while remaining_scan > 0 && has_more_before {
-            let page_size = SEARCH_PAGE_SIZE.min(remaining_scan);
-            let chunk = self
-                .get_character_payload_before_lines(character_name, file_name, cursor, page_size)
-                .await?;
-
-            cursor = chunk.cursor;
-            has_more_before = chunk.has_more_before;
-            window_start_index = window_start_index.saturating_sub(chunk.lines.len());
-
-            let chunk_end_index = window_start_index
-                .saturating_add(chunk.lines.len())
-                .saturating_sub(1);
-            if chunk.lines.is_empty() || chunk_end_index < plan.min_index {
-                break;
+        let summary = match target {
+            tt_contracts::chat::ChatTarget::Character {
+                character_id,
+                file_name,
+            } => {
+                self.get_character_chat_summary_internal(character_id, file_name, false)
+                    .await?
             }
-
-            collect_candidates_from_lines(&chunk.lines, window_start_index, &plan, &mut heap)?;
-
-            remaining_scan = remaining_scan.saturating_sub(chunk.lines.len());
-        }
-
-        Ok(finalize_candidates(heap))
-    }
-
-    pub(super) async fn search_group_chat_messages_internal(
-        &self,
-        chat_id: &str,
-        query: ChatMessageSearchQuery,
-    ) -> Result<Vec<ChatMessageSearchHit>, DomainError> {
-        let query_text = query.query.trim();
-        if query_text.is_empty() {
-            return Err(DomainError::InvalidData(
-                "query must not be empty".to_string(),
-            ));
-        }
-        if query.limit == 0 {
-            return Err(DomainError::InvalidData(
-                "limit must be greater than 0".to_string(),
-            ));
-        }
-
-        let summary = self.get_group_chat_summary_internal(chat_id, false).await?;
+            tt_contracts::chat::ChatTarget::Group { chat_id } => {
+                self.get_group_chat_summary_internal(chat_id, false).await?
+            }
+        };
         let total_count = summary.message_count;
         if total_count == 0 {
             return Ok(Vec::new());
@@ -430,9 +350,19 @@ impl FileChatRepository {
         let mut heap: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
 
         let page_size = SEARCH_PAGE_SIZE.min(remaining_scan);
-        let tail = self
-            .get_group_payload_tail_lines(chat_id, page_size)
-            .await?;
+        let tail = match target {
+            tt_contracts::chat::ChatTarget::Character {
+                character_id,
+                file_name,
+            } => {
+                self.get_character_payload_tail_lines(character_id, file_name, page_size)
+                    .await?
+            }
+            tt_contracts::chat::ChatTarget::Group { chat_id } => {
+                self.get_group_payload_tail_lines(chat_id, page_size)
+                    .await?
+            }
+        };
 
         let mut window_start_index = total_count.saturating_sub(tail.lines.len());
 
@@ -445,9 +375,24 @@ impl FileChatRepository {
 
         while remaining_scan > 0 && has_more_before {
             let page_size = SEARCH_PAGE_SIZE.min(remaining_scan);
-            let chunk = self
-                .get_group_payload_before_lines(chat_id, cursor, page_size)
-                .await?;
+            let chunk = match target {
+                tt_contracts::chat::ChatTarget::Character {
+                    character_id,
+                    file_name,
+                } => {
+                    self.get_character_payload_before_lines(
+                        character_id,
+                        file_name,
+                        cursor,
+                        page_size,
+                    )
+                    .await?
+                }
+                tt_contracts::chat::ChatTarget::Group { chat_id } => {
+                    self.get_group_payload_before_lines(chat_id, cursor, page_size)
+                        .await?
+                }
+            };
 
             cursor = chunk.cursor;
             has_more_before = chunk.has_more_before;

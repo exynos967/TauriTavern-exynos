@@ -358,20 +358,6 @@ pub async fn get_character_chats_by_id(
         .map_err(map_command_error("Failed to get character chats"))
 }
 
-#[tauri::command]
-pub async fn clear_character_cache(
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("clear_character_cache");
-
-    app_state
-        .services
-        .character_service
-        .clear_cache()
-        .await
-        .map_err(map_command_error("Failed to clear character cache"))
-}
-
 fn character_skill_source_id(name: &str) -> String {
     SkillScope::Character {
         character_id: name.to_string(),

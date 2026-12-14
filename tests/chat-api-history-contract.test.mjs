@@ -50,7 +50,8 @@ test('windowInfo exposes full-history semantics without a summary invoke', async
 
 test('opening a chat preserves identity whitespace and literal avatar characters', async () => {
     const metadata = { integrity: 'exact-identity' };
-    await withChatApi({}, async (_command, args) => args.characterName === ' Alice#1' && args.fileName === ' Story'
+    await withChatApi({}, async (_command, args) => args.target?.kind === 'character'
+        && args.target.characterId === ' Alice#1' && args.target.fileName === ' Story'
         ? metadata : undefined, async api => {
         const chat = api.open({ kind: 'character', characterId: ' Alice#1', fileName: ' Story.jsonl' });
         assert.deepEqual(await chat.metadata.get(), metadata);

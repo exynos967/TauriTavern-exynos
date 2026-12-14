@@ -126,143 +126,108 @@ impl FileChatRepository {
             .join(Self::normalize_jsonl_file_stem(chat_id)?))
     }
 
-    async fn resolve_character_chat_store_dir(
+    async fn resolve_chat_store_dir(
         &self,
-        character_name: &str,
-        file_name: &str,
+        target: &tt_contracts::chat::ChatTarget,
         namespace: &str,
     ) -> Result<PathBuf, DomainError> {
         let namespace = validate_store_component(namespace, "namespace")?;
-        let chat_path = self
-            .resolve_character_chat_path(character_name, file_name)
-            .await?;
-        let integrity = self
-            .read_chat_integrity_from_path(&chat_path)
-            .await?
-            .ok_or_else(|| DomainError::InvalidData("Chat metadata integrity is missing".into()))?;
-        // The identity is used verbatim as a directory name; never sanitize it into another identity.
-        if sanitize_filename(&integrity) != integrity {
-            return Err(DomainError::InvalidData(
-                "Chat metadata integrity is not a valid store directory name".into(),
-            ));
+        match target {
+            tt_contracts::chat::ChatTarget::Character {
+                character_id,
+                file_name,
+            } => {
+                let chat_path = self
+                    .resolve_character_chat_path(character_id, file_name)
+                    .await?;
+                let integrity = self
+                    .read_chat_integrity_from_path(&chat_path)
+                    .await?
+                    .ok_or_else(|| {
+                        DomainError::InvalidData("Chat metadata integrity is missing".into())
+                    })?;
+                // The identity is used verbatim as a directory name; never sanitize it into another identity.
+                if sanitize_filename(&integrity) != integrity {
+                    return Err(DomainError::InvalidData(
+                        "Chat metadata integrity is not a valid store directory name".into(),
+                    ));
+                }
+                let character_dir = chat_path.parent().ok_or_else(|| {
+                    DomainError::InternalError(format!(
+                        "Chat payload path has no parent directory: {}",
+                        chat_path.display()
+                    ))
+                })?;
+                Ok(character_dir
+                    .join(".tauritavern")
+                    .join(integrity)
+                    .join(namespace))
+            }
+            tt_contracts::chat::ChatTarget::Group { chat_id } => {
+                Ok(self.group_chat_store_root(chat_id)?.join(namespace))
+            }
         }
-        let character_dir = chat_path.parent().ok_or_else(|| {
-            DomainError::InternalError(format!(
-                "Chat payload path has no parent directory: {}",
-                chat_path.display()
-            ))
-        })?;
-        Ok(character_dir
-            .join(".tauritavern")
-            .join(integrity)
-            .join(namespace))
     }
 
-    async fn resolve_group_chat_store_dir(
+    pub(super) async fn get_chat_store_json_value(
         &self,
-        chat_id: &str,
-        namespace: &str,
-    ) -> Result<PathBuf, DomainError> {
-        let namespace = validate_store_component(namespace, "namespace")?;
-        Ok(self.group_chat_store_root(chat_id)?.join(namespace))
-    }
-
-    pub(super) async fn get_character_chat_store_json_value(
-        &self,
-        character_name: &str,
-        file_name: &str,
+        target: &tt_contracts::chat::ChatTarget,
         namespace: &str,
         key: &str,
     ) -> Result<Box<RawValue>, DomainError> {
         let key = validate_store_component(key, "key")?;
-        let dir = self
-            .resolve_character_chat_store_dir(character_name, file_name, namespace)
-            .await?;
+        let dir = self.resolve_chat_store_dir(target, namespace).await?;
         read_store_json_entry(&dir, &key).await
     }
 
-    pub(super) async fn get_group_chat_store_json_value(
+    pub(super) async fn set_chat_store_json_value(
         &self,
-        chat_id: &str,
-        namespace: &str,
-        key: &str,
-    ) -> Result<Box<RawValue>, DomainError> {
-        let key = validate_store_component(key, "key")?;
-        let dir = self
-            .resolve_group_chat_store_dir(chat_id, namespace)
-            .await?;
-        read_store_json_entry(&dir, &key).await
-    }
-
-    pub(super) async fn set_character_chat_store_json_value(
-        &self,
-        character_name: &str,
-        file_name: &str,
+        target: &tt_contracts::chat::ChatTarget,
         namespace: &str,
         key: &str,
         value_json: &str,
     ) -> Result<(), DomainError> {
         let key = validate_store_component(key, "key")?;
-        let dir = self
-            .resolve_character_chat_store_dir(character_name, file_name, namespace)
-            .await?;
+        let dir = self.resolve_chat_store_dir(target, namespace).await?;
         set_store_json_entry(&dir, &key, value_json).await
     }
 
-    pub(super) async fn update_character_chat_store_json_value(
+    pub(super) async fn update_chat_store_json_value(
         &self,
-        character_name: &str,
-        file_name: &str,
+        target: &tt_contracts::chat::ChatTarget,
         namespace: &str,
         key: &str,
         value_json: &str,
     ) -> Result<(), DomainError> {
         let key = validate_store_component(key, "key")?;
-        let dir = self
-            .resolve_character_chat_store_dir(character_name, file_name, namespace)
-            .await?;
+        let dir = self.resolve_chat_store_dir(target, namespace).await?;
         update_store_json_entry(&dir, &key, value_json).await
     }
 
-    pub(super) async fn set_group_chat_store_json_value(
+    pub(super) async fn rename_chat_store_key_value(
         &self,
-        chat_id: &str,
+        target: &tt_contracts::chat::ChatTarget,
         namespace: &str,
         key: &str,
-        value_json: &str,
+        new_key: &str,
     ) -> Result<(), DomainError> {
         let key = validate_store_component(key, "key")?;
-        let dir = self
-            .resolve_group_chat_store_dir(chat_id, namespace)
-            .await?;
-        set_store_json_entry(&dir, &key, value_json).await
+        let new_key = validate_store_component(new_key, "newKey")?;
+        if key == new_key {
+            return Ok(());
+        }
+        let dir = self.resolve_chat_store_dir(target, namespace).await?;
+        rename_store_json_entry(&dir, &key, &new_key).await
     }
 
-    pub(super) async fn update_group_chat_store_json_value(
+    pub(super) async fn delete_chat_store_json_value(
         &self,
-        chat_id: &str,
-        namespace: &str,
-        key: &str,
-        value_json: &str,
-    ) -> Result<(), DomainError> {
-        let key = validate_store_component(key, "key")?;
-        let dir = self
-            .resolve_group_chat_store_dir(chat_id, namespace)
-            .await?;
-        update_store_json_entry(&dir, &key, value_json).await
-    }
-
-    pub(super) async fn delete_character_chat_store_json_value(
-        &self,
-        character_name: &str,
-        file_name: &str,
+        target: &tt_contracts::chat::ChatTarget,
         namespace: &str,
         key: &str,
     ) -> Result<(), DomainError> {
         let key = validate_store_component(key, "key")?;
-        let dir = self
-            .resolve_character_chat_store_dir(character_name, file_name, namespace)
-            .await?;
+        let dir = self.resolve_chat_store_dir(target, namespace).await?;
         let path = entry_path(&dir, &key);
         fs::remove_file(&path).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -276,96 +241,15 @@ impl FileChatRepository {
                 path.display(),
                 error
             ))
-        })?;
-        Ok(())
+        })
     }
 
-    pub(super) async fn rename_character_chat_store_key_value(
+    pub(super) async fn list_chat_store_keys_for_namespace(
         &self,
-        character_name: &str,
-        file_name: &str,
-        namespace: &str,
-        key: &str,
-        new_key: &str,
-    ) -> Result<(), DomainError> {
-        let key = validate_store_component(key, "key")?;
-        let new_key = validate_store_component(new_key, "newKey")?;
-        if key == new_key {
-            return Ok(());
-        }
-
-        let dir = self
-            .resolve_character_chat_store_dir(character_name, file_name, namespace)
-            .await?;
-        rename_store_json_entry(&dir, &key, &new_key).await
-    }
-
-    pub(super) async fn delete_group_chat_store_json_value(
-        &self,
-        chat_id: &str,
-        namespace: &str,
-        key: &str,
-    ) -> Result<(), DomainError> {
-        let key = validate_store_component(key, "key")?;
-        let dir = self
-            .resolve_group_chat_store_dir(chat_id, namespace)
-            .await?;
-        let path = entry_path(&dir, &key);
-        fs::remove_file(&path).await.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                return DomainError::NotFound(format!(
-                    "Chat store entry not found: {}",
-                    path.display()
-                ));
-            }
-            DomainError::InternalError(format!(
-                "Failed to delete chat store entry {}: {}",
-                path.display(),
-                error
-            ))
-        })?;
-        Ok(())
-    }
-
-    pub(super) async fn rename_group_chat_store_key_value(
-        &self,
-        chat_id: &str,
-        namespace: &str,
-        key: &str,
-        new_key: &str,
-    ) -> Result<(), DomainError> {
-        let key = validate_store_component(key, "key")?;
-        let new_key = validate_store_component(new_key, "newKey")?;
-        if key == new_key {
-            return Ok(());
-        }
-
-        let dir = self
-            .resolve_group_chat_store_dir(chat_id, namespace)
-            .await?;
-        rename_store_json_entry(&dir, &key, &new_key).await
-    }
-
-    pub(super) async fn list_character_chat_store_keys_for_namespace(
-        &self,
-        character_name: &str,
-        file_name: &str,
+        target: &tt_contracts::chat::ChatTarget,
         namespace: &str,
     ) -> Result<Vec<String>, DomainError> {
-        let dir = self
-            .resolve_character_chat_store_dir(character_name, file_name, namespace)
-            .await?;
-        list_store_keys(&dir).await
-    }
-
-    pub(super) async fn list_group_chat_store_keys_for_namespace(
-        &self,
-        chat_id: &str,
-        namespace: &str,
-    ) -> Result<Vec<String>, DomainError> {
-        let dir = self
-            .resolve_group_chat_store_dir(chat_id, namespace)
-            .await?;
+        let dir = self.resolve_chat_store_dir(target, namespace).await?;
         list_store_keys(&dir).await
     }
 }

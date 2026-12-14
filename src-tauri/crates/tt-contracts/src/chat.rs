@@ -1,6 +1,38 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
+
+/// Unified locator for character and group chat payloads across ports, application, and IPC.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum ChatTarget {
+    #[serde(rename = "character")]
+    Character {
+        #[serde(rename = "characterId")]
+        character_id: String,
+        #[serde(rename = "fileName")]
+        file_name: String,
+    },
+    #[serde(rename = "group")]
+    Group {
+        #[serde(rename = "chatId")]
+        chat_id: String,
+    },
+}
+
+impl fmt::Display for ChatTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Character {
+                character_id,
+                file_name,
+            } => write!(f, "{character_id}/{file_name}"),
+            Self::Group { chat_id } => write!(f, "group:{chat_id}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ChatImportFormat {

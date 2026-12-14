@@ -313,8 +313,8 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
         const withMetadata = Boolean(body?.metadata);
 
         try {
-            const summary = await context.safeInvoke('get_group_chat_summary', {
-                chat_id: normalizedId,
+            const summary = await context.safeInvoke('get_chat_summary', {
+                target: { kind: 'group', chatId: normalizedId },
                 include_metadata: withMetadata,
             });
 
