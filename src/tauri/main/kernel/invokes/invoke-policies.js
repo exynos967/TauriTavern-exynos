@@ -21,16 +21,7 @@ const PROVIDER_METADATA_TIMEOUT_MS = 35_000;
  *   timeoutMs?: number | undefined;
  * }} DedupePolicy
  *
- * @typedef {{
- *   kind: 'writeBehind';
- *   key?: ((args: any) => string) | undefined;
- *   delayMs?: number | undefined;
- *   merge?: ((previousArgs: any, nextArgs: any) => any) | undefined;
- *   maxConcurrent?: number | undefined;
- *   timeoutMs?: number | undefined;
- * }} WriteBehindPolicy
- *
- * @typedef {DedupePolicy | WriteBehindPolicy} InvokePolicy
+ * @typedef {DedupePolicy} InvokePolicy
  * @typedef {Partial<Record<TauriInvokeCommand, InvokePolicy>> & Record<string, InvokePolicy>} HostInvokePolicies
  */
 

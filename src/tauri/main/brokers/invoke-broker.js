@@ -142,100 +142,6 @@ function createDedupeState({ key, cacheTtlMs = 0, cacheLimit = 0, maxConcurrent 
     };
 }
 
-function createWriteBehindState({ key, delayMs = 0, merge, maxConcurrent = 0 } = {}, now) {
-    const limiter = maxConcurrent > 0 ? createConcurrencyLimiter(maxConcurrent) : null;
-    const keyFn = typeof key === 'function' ? key : () => '';
-    const mergeFn = typeof merge === 'function' ? merge : (_, next) => next;
-    const delay = Math.max(0, Math.floor(delayMs || 0));
-
-    const stateByKey = new Map();
-
-    const getKeyState = (k) => {
-        const existing = stateByKey.get(k);
-        if (existing) {
-            return existing;
-        }
-        const created = {
-            timer: null,
-            pendingArgs: null,
-            waiters: [],
-            tail: Promise.resolve(),
-        };
-        stateByKey.set(k, created);
-        return created;
-    };
-
-    const scheduleFlush = (key, flush) => {
-        const entry = getKeyState(key);
-        if (entry.timer) {
-            clearTimeout(entry.timer);
-        }
-        entry.timer = setTimeout(() => {
-            entry.timer = null;
-            flush(key);
-        }, delay);
-    };
-
-    const enqueue = (key, args, flush) => {
-        const entry = getKeyState(key);
-        entry.pendingArgs = entry.pendingArgs ? mergeFn(entry.pendingArgs, args) : args;
-
-        const promise = new Promise((resolve, reject) => {
-            entry.waiters.push({ resolve, reject });
-        });
-
-        scheduleFlush(key, flush);
-        return promise;
-    };
-
-    const flush = async (key, transport, command) => {
-        const entry = getKeyState(key);
-        if (entry.timer) {
-            clearTimeout(entry.timer);
-            entry.timer = null;
-        }
-        const args = entry.pendingArgs;
-        if (!args) {
-            return;
-        }
-
-        entry.pendingArgs = null;
-        const waiters = entry.waiters;
-        entry.waiters = [];
-
-        const run = async () => transport(command, args);
-        entry.tail = entry.tail.finally(async () => {
-            const task = limiter ? () => limiter.run(run) : run;
-            try {
-                const result = await task();
-                for (const waiter of waiters) {
-                    waiter.resolve(result);
-                }
-            } catch (error) {
-                for (const waiter of waiters) {
-                    waiter.reject(error);
-                }
-            }
-        });
-
-        await entry.tail;
-    };
-
-    const flushAll = async (transport, command) => {
-        const keys = [...stateByKey.keys()];
-        for (const key of keys) {
-            await flush(key, transport, command);
-        }
-    };
-
-    return {
-        keyFn,
-        enqueue,
-        flush,
-        flushAll,
-    };
-}
-
 /**
  * @typedef {(command: string, args?: any) => Promise<any>} InvokeTransport
  * @typedef {{
@@ -246,15 +152,7 @@ function createWriteBehindState({ key, delayMs = 0, merge, maxConcurrent = 0 } =
  *   maxConcurrent?: number | undefined;
  *   timeoutMs?: number | undefined;
  * }} DedupePolicy
- * @typedef {{
- *   kind: 'writeBehind';
- *   key?: ((args: any) => string) | undefined;
- *   delayMs?: number | undefined;
- *   merge?: ((previousArgs: any, nextArgs: any) => any) | undefined;
- *   maxConcurrent?: number | undefined;
- *   timeoutMs?: number | undefined;
- * }} WriteBehindPolicy
- * @typedef {DedupePolicy | WriteBehindPolicy} InvokePolicy
+ * @typedef {DedupePolicy} InvokePolicy
  */
 
 /**
@@ -306,14 +204,7 @@ export function createInvokeBroker({ transport, policies = {}, now = () => Date.
             return existing;
         }
 
-        let state;
-        if (policy?.kind === 'dedupe') {
-            state = createDedupeState(policy, now);
-        } else if (policy?.kind === 'writeBehind') {
-            state = createWriteBehindState(policy, now);
-        } else {
-            state = null;
-        }
+        const state = policy?.kind === 'dedupe' ? createDedupeState(policy, now) : null;
 
         stateByCommand.set(key, state);
         return state;
@@ -371,17 +262,6 @@ export function createInvokeBroker({ transport, policies = {}, now = () => Date.
             });
         }
 
-        if (policy.kind === 'writeBehind') {
-            const state = getState(normalizedCommand, policy);
-            const key = state.keyFn(args);
-            const promise = state.enqueue(key, args, (k) => state.flush(k, transportWithStats, normalizedCommand));
-            return withTimeout(promise, policy.timeoutMs, () => {
-                const error = new Error(`InvokeBroker timed out: ${normalizedCommand}`);
-                error.name = 'InvokeBrokerTimeoutError';
-                return error;
-            });
-        }
-
         return transportWithStats(normalizedCommand, args);
     };
 
@@ -406,27 +286,10 @@ export function createInvokeBroker({ transport, policies = {}, now = () => Date.
         state.invalidateAll();
     };
 
-    const flush = async (command) => {
-        const normalizedCommand = normalizeCommand(command);
-        const policy = getPolicy(normalizedCommand);
-        if (!policy || policy.kind !== 'writeBehind') {
-            return;
-        }
-
-        const state = getState(normalizedCommand, policy);
-        await state.flushAll(transportWithStats, normalizedCommand);
-    };
-
-    const flushAll = async () => {
-        const tasks = [];
-        for (const [command, policy] of policyByCommand.entries()) {
-            if (policy?.kind !== 'writeBehind') {
-                continue;
-            }
-            tasks.push(flush(command));
-        }
-        await Promise.all(tasks);
-    };
+    // Retained as no-op lifecycle hooks for the host Public Contract.
+    /** @param {string} [_command] */
+    const flush = async (_command) => {};
+    const flushAll = async () => {};
 
     const getStats = () => Object.fromEntries([...statsByCommand.entries()].map(([key, entry]) => [
         key,

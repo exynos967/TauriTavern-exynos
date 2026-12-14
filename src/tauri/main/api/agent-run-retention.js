@@ -28,9 +28,9 @@ export function createAgentRunRetentionApi({ safeInvoke }) {
         return normalizeRetentionSettings(settings?.agent?.retention);
     }
 
-    async function planRunPrune(input = {}) {
+    async function invokeRunPrune(command, actionName, input = {}) {
         if (!isPlainObject(input)) {
-            throw new Error('Agent planRunPrune input must be an object');
+            throw new Error(`Agent ${actionName} input must be an object`);
         }
 
         const retention = input.retention == null
@@ -38,25 +38,7 @@ export function createAgentRunRetentionApi({ safeInvoke }) {
             : normalizeRetentionSettings(input.retention);
         const detailLimit = normalizeRunPruneDetailLimit(input.detailLimit ?? input.detail_limit);
 
-        return safeInvoke('plan_agent_run_prune', {
-            dto: {
-                ...(retention ? { retention: toRunPruneRetention(retention) } : {}),
-                ...(detailLimit == null ? {} : { detailLimit }),
-            },
-        });
-    }
-
-    async function applyRunPrune(input = {}) {
-        if (!isPlainObject(input)) {
-            throw new Error('Agent applyRunPrune input must be an object');
-        }
-
-        const retention = input.retention == null
-            ? undefined
-            : normalizeRetentionSettings(input.retention);
-        const detailLimit = normalizeRunPruneDetailLimit(input.detailLimit ?? input.detail_limit);
-
-        return safeInvoke('apply_agent_run_prune', {
+        return safeInvoke(command, {
             dto: {
                 ...(retention ? { retention: toRunPruneRetention(retention) } : {}),
                 ...(detailLimit == null ? {} : { detailLimit }),
@@ -67,8 +49,8 @@ export function createAgentRunRetentionApi({ safeInvoke }) {
     return {
         readSettings: readRetentionSettings,
         updateSettings: updateRetentionSettings,
-        planPrune: planRunPrune,
-        applyPrune: applyRunPrune,
+        planPrune: (input = {}) => invokeRunPrune('plan_agent_run_prune', 'planRunPrune', input),
+        applyPrune: (input = {}) => invokeRunPrune('apply_agent_run_prune', 'applyRunPrune', input),
     };
 }
 

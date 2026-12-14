@@ -2,8 +2,18 @@
 
 import { t } from '../../i18n.js';
 import { extractErrorText } from '../../util/command-error-utils.js';
-import { POPUP_RESULT, POPUP_TYPE, Popup } from '../../popup.js';
 import { sanitizePortableAgentProfile } from '../../tauritavern/agent/agent-profile-portable.js';
+import {
+    appendConflictActionRow,
+    appendText,
+    createEmbeddedImportSection,
+    createEmbeddedImportShell,
+    fnv1aHex,
+    getToastr,
+    requireNonEmptyString,
+    showEmbeddedImportPopup,
+    stableStringify,
+} from '../agent-skills/embedded-import-shared.js';
 import { buildSkillImportReminderKey, hasSkillImportReminder, setSkillImportReminder } from '../agent-skills/reminders.js';
 
 const EMBEDDED_PROFILES_VERSION = 1;
@@ -18,19 +28,6 @@ function requirePlainObject(value) {
     }
 
     return /** @type {Record<string, any>} */ (value);
-}
-
-/**
- * @param {unknown} value
- * @param {string} label
- */
-function requireNonEmptyString(value, label) {
-    const resolved = String(value || '').trim();
-    if (!resolved) {
-        throw new Error(`${label} is required`);
-    }
-
-    return resolved;
 }
 
 /**
@@ -96,44 +93,6 @@ function getAgentProfileApi() {
 }
 
 /**
- * @param {unknown} value
- * @returns {string}
- */
-function stableStringify(value) {
-    if (value === null || typeof value !== 'object') {
-        const primitive = JSON.stringify(value);
-        return primitive === undefined ? 'undefined' : primitive;
-    }
-
-    if (Array.isArray(value)) {
-        return `[${value.map(stableStringify).join(',')}]`;
-    }
-
-    const object = /** @type {Record<string, unknown>} */ (value);
-    return `{${Object.keys(object).sort().map(key => `${JSON.stringify(key)}:${stableStringify(object[key])}`).join(',')}}`;
-}
-
-/**
- * @param {string} text
- */
-function fnv1aHex(text) {
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < text.length; i++) {
-        hash ^= text.charCodeAt(i);
-        hash = Math.imul(hash, 0x01000193);
-    }
-
-    return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-/**
- * @returns {any}
- */
-function getToastr() {
-    return /** @type {any} */ (toastr);
-}
-
-/**
  * @param {any} profile
  */
 function profileTitle(profile) {
@@ -172,32 +131,15 @@ function conflictLabel(kind) {
  * @param {string} sourceLabel
  */
 function buildPreviewPopupContent(previews, sourceLabel) {
-    const root = document.createElement('div');
-    root.classList.add('tauritavern-agent-profile-import');
-
-    const title = document.createElement('h3');
-    title.textContent = t`Import embedded Agent Profiles?`;
-    root.append(title);
-
-    const source = document.createElement('p');
-    source.textContent = t`Source: ${sourceLabel}`;
-    root.append(source);
-
-    const list = document.createElement('div');
-    list.style.display = 'flex';
-    list.style.flexDirection = 'column';
-    list.style.gap = '0.75rem';
-    root.append(list);
+    const { root, list } = createEmbeddedImportShell({
+        rootClass: 'tauritavern-agent-profile-import',
+        titleText: t`Import embedded Agent Profiles?`,
+        sourceLabel,
+    });
 
     for (const entry of previews) {
         const profile = entry.item.profile;
-        const section = document.createElement('section');
-        section.style.border = '1px solid var(--SmartThemeBorderColor)';
-        section.style.borderRadius = '6px';
-        section.style.padding = '0.75rem';
-        section.style.display = 'flex';
-        section.style.flexDirection = 'column';
-        section.style.gap = '0.45rem';
+        const section = createEmbeddedImportSection();
         list.append(section);
 
         const header = document.createElement('div');
@@ -206,71 +148,31 @@ function buildPreviewPopupContent(previews, sourceLabel) {
         header.style.gap = '0.75rem';
         section.append(header);
 
-        const name = document.createElement('strong');
-        name.textContent = profileTitle(profile);
+        const name = appendText(header, 'strong', profileTitle(profile));
         name.style.overflowWrap = 'anywhere';
-        header.append(name);
 
-        const conflict = document.createElement('span');
-        conflict.textContent = conflictLabel(entry.conflictKind);
+        const conflict = appendText(header, 'span', conflictLabel(entry.conflictKind));
         conflict.style.opacity = '0.8';
-        header.append(conflict);
 
-        const id = document.createElement('div');
-        id.textContent = String(profile.id);
+        const id = appendText(section, 'div', String(profile.id));
         id.style.fontSize = '0.9em';
         id.style.opacity = '0.8';
         id.style.overflowWrap = 'anywhere';
-        section.append(id);
 
         const description = String(profile.description || '').trim();
         if (description) {
-            const desc = document.createElement('div');
-            desc.textContent = description;
+            const desc = appendText(section, 'div', description);
             desc.style.overflowWrap = 'anywhere';
-            section.append(desc);
         }
 
-        const action = document.createElement('div');
-        action.style.display = 'flex';
-        action.style.justifyContent = 'flex-end';
-        action.style.alignItems = 'center';
-        action.style.gap = '0.5rem';
-        section.append(action);
-
-        if (entry.conflictKind === 'new') {
-            const label = document.createElement('label');
-            label.classList.add('checkbox_label');
-            const checkbox = document.createElement('input');
-            checkbox.type = 'checkbox';
-            checkbox.checked = true;
-            checkbox.dataset.profileImportIndex = String(entry.item.index);
-            label.append(checkbox);
-            const text = document.createElement('span');
-            text.textContent = t`Import`;
-            label.append(text);
-            action.append(label);
-        } else if (entry.conflictKind === 'different') {
-            const select = document.createElement('select');
-            select.classList.add('text_pole');
-            select.dataset.profileConflictIndex = String(entry.item.index);
-
-            const skip = document.createElement('option');
-            skip.value = 'skip';
-            skip.textContent = t`Skip`;
-            select.append(skip);
-
-            const replace = document.createElement('option');
-            replace.value = 'replace';
-            replace.textContent = t`Replace`;
-            select.append(replace);
-
-            action.append(select);
-        } else {
-            const text = document.createElement('span');
-            text.textContent = t`No action needed`;
-            action.append(text);
-        }
+        appendConflictActionRow({
+            parent: section,
+            conflictKind: entry.conflictKind,
+            itemIndex: entry.item.index,
+            importDataAttr: 'profileImportIndex',
+            conflictDataAttr: 'profileConflictIndex',
+            unchangedText: t`No action needed`,
+        });
     }
 
     return root;
@@ -314,24 +216,13 @@ function hasImportablePreviews(previews) {
  */
 async function showImportPopup(previews, sourceLabel) {
     const root = buildPreviewPopupContent(previews, sourceLabel);
-    const hasImportableProfile = hasImportablePreviews(previews);
-    const popup = new Popup(root, hasImportableProfile ? POPUP_TYPE.CONFIRM : POPUP_TYPE.TEXT, '', {
-        okButton: hasImportableProfile ? t`Import selected Profiles` : t`OK`,
-        cancelButton: hasImportableProfile ? t`Not now` : false,
-        wide: true,
-        allowVerticalScrolling: true,
-        leftAlign: true,
+    return showEmbeddedImportPopup({
+        root,
+        popupClass: 'tauritavern-agent-profile-import-popup',
+        hasImportable: hasImportablePreviews(previews),
+        confirmButtonText: t`Import selected Profiles`,
+        collectDecisions: () => collectImportDecisions(root, previews),
     });
-    popup.dlg.classList.add('tauritavern-agent-profile-import-popup');
-
-    const result = await popup.show();
-    if (result !== POPUP_RESULT.AFFIRMATIVE) {
-        return null;
-    }
-    if (!hasImportableProfile) {
-        return [];
-    }
-    return collectImportDecisions(root, previews);
 }
 
 /**

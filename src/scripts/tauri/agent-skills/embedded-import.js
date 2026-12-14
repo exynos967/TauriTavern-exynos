@@ -2,8 +2,18 @@
 
 import { t, translate } from '../../i18n.js';
 import { extractErrorText } from '../../util/command-error-utils.js';
-import { POPUP_RESULT, POPUP_TYPE, Popup } from '../../popup.js';
 import { characterStemFromAvatarFileName } from '../../../tauri/main/services/characters/character-identity.js';
+import {
+    appendConflictActionRow,
+    appendText,
+    createEmbeddedImportSection,
+    createEmbeddedImportShell,
+    fnv1aHex,
+    getToastr,
+    requireNonEmptyString,
+    showEmbeddedImportPopup,
+    stableStringify,
+} from './embedded-import-shared.js';
 import { buildSkillImportReminderKey, hasSkillImportReminder, setSkillImportReminder } from './reminders.js';
 
 const EMBEDDED_SKILLS_VERSION = 1;
@@ -20,19 +30,6 @@ function requirePlainObject(value) {
     }
 
     return /** @type {Record<string, any>} */ (value);
-}
-
-/**
- * @param {unknown} value
- * @param {string} label
- */
-function requireNonEmptyString(value, label) {
-    const resolved = String(value || '').trim();
-    if (!resolved) {
-        throw new Error(`${label} is required`);
-    }
-
-    return resolved;
 }
 
 /**
@@ -255,37 +252,6 @@ function getSkillApi() {
 }
 
 /**
- * @param {unknown} value
- * @returns {string}
- */
-function stableStringify(value) {
-    if (value === null || typeof value !== 'object') {
-        const primitive = JSON.stringify(value);
-        return primitive === undefined ? 'undefined' : primitive;
-    }
-
-    if (Array.isArray(value)) {
-        return `[${value.map(stableStringify).join(',')}]`;
-    }
-
-    const object = /** @type {Record<string, unknown>} */ (value);
-    return `{${Object.keys(object).sort().map(key => `${JSON.stringify(key)}:${stableStringify(object[key])}`).join(',')}}`;
-}
-
-/**
- * @param {string} text
- */
-function fnv1aHex(text) {
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < text.length; i++) {
-        hash ^= text.charCodeAt(i);
-        hash = Math.imul(hash, 0x01000193);
-    }
-
-    return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-/**
  * @param {number} bytes
  */
 function formatBytes(bytes) {
@@ -302,18 +268,6 @@ function formatBytes(bytes) {
     }
 
     return `${value.toFixed(value >= 10 || unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
-}
-
-/**
- * @param {HTMLElement} parent
- * @param {string} tagName
- * @param {string} text
- */
-function appendText(parent, tagName, text) {
-    const element = document.createElement(tagName);
-    element.textContent = text;
-    parent.append(element);
-    return element;
 }
 
 /**
@@ -339,30 +293,18 @@ function getConflictLabel(preview) {
  * @param {string} sourceLabel
  */
 function buildPreviewPopupContent(previews, sourceLabel) {
-    const root = document.createElement('div');
-    root.classList.add('tauritavern-agent-skill-import');
-
-    appendText(root, 'h3', t`Import embedded Agent Skills?`);
-    appendText(root, 'p', t`Source: ${sourceLabel}`);
-
-    const list = document.createElement('div');
-    list.style.display = 'flex';
-    list.style.flexDirection = 'column';
-    list.style.gap = '0.75rem';
-    root.append(list);
+    const { root, list } = createEmbeddedImportShell({
+        rootClass: 'tauritavern-agent-skill-import',
+        titleText: t`Import embedded Agent Skills?`,
+        sourceLabel,
+    });
 
     for (const entry of previews) {
         const preview = entry.preview;
         const skill = preview?.skill || {};
         const conflictKind = String(preview?.conflict?.kind || '');
 
-        const item = document.createElement('section');
-        item.style.border = '1px solid var(--SmartThemeBorderColor)';
-        item.style.borderRadius = '6px';
-        item.style.padding = '0.75rem';
-        item.style.display = 'flex';
-        item.style.flexDirection = 'column';
-        item.style.gap = '0.45rem';
+        const item = createEmbeddedImportSection();
         list.append(item);
 
         const header = document.createElement('div');
@@ -418,44 +360,14 @@ function buildPreviewPopupContent(previews, sourceLabel) {
         details.append(files);
         item.append(details);
 
-        const action = document.createElement('div');
-        action.style.display = 'flex';
-        action.style.justifyContent = 'flex-end';
-        action.style.alignItems = 'center';
-        action.style.gap = '0.5rem';
-        item.append(action);
-
-        if (conflictKind === 'new') {
-            const label = document.createElement('label');
-            label.classList.add('checkbox_label');
-            const checkbox = document.createElement('input');
-            checkbox.type = 'checkbox';
-            checkbox.checked = true;
-            checkbox.dataset.skillImportIndex = String(entry.item.index);
-            label.append(checkbox);
-            const text = document.createElement('span');
-            text.textContent = t`Import`;
-            label.append(text);
-            action.append(label);
-        } else if (conflictKind === 'different') {
-            const select = document.createElement('select');
-            select.classList.add('text_pole');
-            select.dataset.skillConflictIndex = String(entry.item.index);
-
-            const skip = document.createElement('option');
-            skip.value = 'skip';
-            skip.textContent = t`Skip`;
-            select.append(skip);
-
-            const replace = document.createElement('option');
-            replace.value = 'replace';
-            replace.textContent = t`Replace`;
-            select.append(replace);
-
-            action.append(select);
-        } else {
-            appendText(action, 'span', t`Link source`);
-        }
+        appendConflictActionRow({
+            parent: item,
+            conflictKind,
+            itemIndex: entry.item.index,
+            importDataAttr: 'skillImportIndex',
+            conflictDataAttr: 'skillConflictIndex',
+            unchangedText: t`Link source`,
+        });
     }
 
     return root;
@@ -499,27 +411,13 @@ function collectImportDecisions(root, previews) {
  */
 async function showImportPopup(previews, sourceLabel) {
     const root = buildPreviewPopupContent(previews, sourceLabel);
-    const hasImportableSkill = hasImportablePreviews(previews);
-
-    const popup = new Popup(root, hasImportableSkill ? POPUP_TYPE.CONFIRM : POPUP_TYPE.TEXT, '', {
-        okButton: hasImportableSkill ? t`Import or link selected Skills` : t`OK`,
-        cancelButton: hasImportableSkill ? t`Not now` : false,
-        wide: true,
-        allowVerticalScrolling: true,
-        leftAlign: true,
+    return showEmbeddedImportPopup({
+        root,
+        popupClass: 'tauritavern-agent-skill-import-popup',
+        hasImportable: hasImportablePreviews(previews),
+        confirmButtonText: t`Import or link selected Skills`,
+        collectDecisions: () => collectImportDecisions(root, previews),
     });
-    popup.dlg.classList.add('tauritavern-agent-skill-import-popup');
-
-    const result = await popup.show();
-    if (result !== POPUP_RESULT.AFFIRMATIVE) {
-        return null;
-    }
-
-    if (!hasImportableSkill) {
-        return [];
-    }
-
-    return collectImportDecisions(root, previews);
 }
 
 /**
@@ -530,13 +428,6 @@ function hasImportablePreviews(previews) {
         const kind = String(entry.preview?.conflict?.kind || '');
         return kind === 'new' || kind === 'different' || kind === 'same';
     });
-}
-
-/**
- * @returns {any}
- */
-function getToastr() {
-    return /** @type {any} */ (toastr);
 }
 
 /**
