@@ -7,7 +7,6 @@ use crate::app::{AppState, BackendReadiness};
 use crate::presentation::commands::helpers::{log_command, map_command_error};
 use crate::presentation::errors::CommandError;
 use tt_application::dto::bootstrap_dto::BootstrapMetadataDto;
-use tt_application::dto::group_dto::GroupDto;
 use tt_domain::models::text_completion_type::TextCompletionType;
 
 #[tauri::command]
@@ -33,7 +32,6 @@ pub async fn get_bootstrap_metadata(
             .group_service
             .get_all_groups()
             .await
-            .map(|groups| groups.into_iter().map(GroupDto::from).collect())
             .map_err(map_command_error(
                 "Failed to load bootstrap groups snapshot",
             ))

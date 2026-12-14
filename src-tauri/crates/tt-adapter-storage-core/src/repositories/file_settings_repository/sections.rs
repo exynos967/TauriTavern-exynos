@@ -291,7 +291,7 @@ fn read_section(
     let path = root.join(SECTION_FILES[index]);
     match fs::read(&path) {
         Ok(stored) => match JsonDocument::parse(&stored) {
-            Ok(section) => return Ok((stored, section)),
+            Ok(section) => Ok((stored, section)),
             Err(error) => {
                 let default_text = &defaults.files()?[index];
                 replace_corrupt(
@@ -302,7 +302,7 @@ fn read_section(
                 let text = default_text.clone();
                 let section =
                     JsonDocument::parse(&text).expect("default sections are JSON objects");
-                return Ok((text, section));
+                Ok((text, section))
             }
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -310,9 +310,9 @@ fn read_section(
             persist_bytes_file_blocking(&path, default_text)?;
             let text = default_text.clone();
             let section = JsonDocument::parse(&text).expect("default sections are JSON objects");
-            return Ok((text, section));
+            Ok((text, section))
         }
-        Err(error) => return Err(read_error(&path, error)),
+        Err(error) => Err(read_error(&path, error)),
     }
 }
 

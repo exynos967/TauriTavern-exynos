@@ -18,7 +18,6 @@ pub async fn get_all_groups(
         .group_service
         .get_all_groups()
         .await
-        .map(|groups| groups.into_iter().map(GroupDto::from).collect())
         .map_err(map_command_error("Failed to get all groups"))
 }
 
@@ -34,7 +33,6 @@ pub async fn get_group(
         .group_service
         .get_group(&id)
         .await
-        .map(|group| group.map(GroupDto::from))
         .map_err(map_command_error(format!("Failed to get group {}", id)))
 }
 
@@ -50,7 +48,6 @@ pub async fn create_group(
         .group_service
         .create_group(dto)
         .await
-        .map(GroupDto::from)
         .map_err(map_command_error("Failed to create group"))
 }
 
@@ -66,7 +63,6 @@ pub async fn update_group(
         .group_service
         .update_group(dto)
         .await
-        .map(GroupDto::from)
         .map_err(map_command_error("Failed to update group"))
 }
 

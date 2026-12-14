@@ -111,7 +111,15 @@ pub(crate) fn configure_blocking_http_client(
     use_shared_tls: bool,
 ) -> Result<reqwest::blocking::ClientBuilder, DomainError> {
     let builder = with_transport_rules!(builder, product_user_agent);
-    if use_shared_tls || cfg!(target_os = "android") {
+    #[cfg(target_os = "android")]
+    let attach_shared_tls = {
+        let _ = use_shared_tls;
+        true
+    };
+    #[cfg(not(target_os = "android"))]
+    let attach_shared_tls = use_shared_tls;
+
+    if attach_shared_tls {
         let tls = shared_tls_config(false)?;
         Ok(builder.use_preconfigured_tls(tls))
     } else {

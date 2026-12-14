@@ -139,6 +139,10 @@ impl FileChatRepository {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal stage publication keeps commit target, stage, integrity, and hash inputs explicit"
+    )]
     async fn commit_payload_stage(
         &self,
         target_path: &Path,

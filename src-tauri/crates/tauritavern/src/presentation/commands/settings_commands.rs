@@ -18,7 +18,6 @@ use tt_application::dto::settings_dto::{
 use tt_application::services::host_resource_service::HostResourceService;
 use tt_contracts::byte_commit::CommitBegin;
 use tt_contracts::chat::ChatBackupStorageStats;
-use tt_domain::models::settings::RequestProxySettings;
 
 #[tauri::command]
 pub async fn get_tauritavern_settings(
@@ -142,7 +141,7 @@ pub async fn set_request_proxy(
 ) -> Result<(), CommandError> {
     log_command("set_request_proxy");
 
-    let proxy = RequestProxySettings::from(settings);
+    let proxy = settings;
     if proxy.enabled {
         ensure_ios_policy_allows(
             &app_state.ios_policy,

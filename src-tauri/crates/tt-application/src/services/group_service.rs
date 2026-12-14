@@ -97,8 +97,7 @@ impl GroupService {
     pub async fn update_group(&self, dto: UpdateGroupDto) -> Result<Group, DomainError> {
         tracing::debug!("GroupService: Updating group {}", dto.id);
 
-        let group: Group = dto.into();
-        self.repository.update_group(&group).await
+        self.repository.update_group(&dto).await
     }
 
     /// Delete a group

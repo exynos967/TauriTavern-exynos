@@ -36,8 +36,7 @@ pub async fn list_recent_group_chat_summaries(
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<ChatSearchResultDto>, CommandError> {
     log_command("list_recent_group_chat_summaries");
-    let pinned = pinned.unwrap_or_default();
-    let pinned_refs = pinned.into_iter().map(Into::into).collect::<Vec<_>>();
+    let pinned_refs = pinned.unwrap_or_default();
 
     app_state
         .services

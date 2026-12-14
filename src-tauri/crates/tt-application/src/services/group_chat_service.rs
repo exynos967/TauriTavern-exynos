@@ -50,7 +50,7 @@ impl GroupChatService {
             .list_group_chat_summaries(chat_ids, include_metadata)
             .await?;
 
-        Ok(results.into_iter().map(ChatSearchResultDto::from).collect())
+        Ok(results)
     }
 
     /// List recent group chat summaries without full summary scan.
@@ -66,7 +66,7 @@ impl GroupChatService {
             .list_recent_group_chat_summaries(chat_ids, include_metadata, max_entries, pinned)
             .await?;
 
-        Ok(results.into_iter().map(ChatSearchResultDto::from).collect())
+        Ok(results)
     }
 
     /// Search group chats with optional chat ID filtering.
@@ -80,7 +80,7 @@ impl GroupChatService {
             .search_group_chats(query, chat_ids)
             .await?;
 
-        Ok(results.into_iter().map(ChatSearchResultDto::from).collect())
+        Ok(results)
     }
 
     pub async fn get_group_chat_summary(
@@ -88,11 +88,10 @@ impl GroupChatService {
         chat_id: &str,
         include_metadata: bool,
     ) -> Result<ChatSearchResultDto, ApplicationError> {
-        let summary = self
+        Ok(self
             .group_chat_repository
             .get_group_chat_summary(chat_id, include_metadata)
-            .await?;
-        Ok(ChatSearchResultDto::from(summary))
+            .await?)
     }
 
     pub async fn get_group_chat_metadata(

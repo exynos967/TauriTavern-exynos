@@ -146,7 +146,7 @@ impl ChatService {
             .search_chats(query, character_filter)
             .await?;
 
-        Ok(results.into_iter().map(ChatSearchResultDto::from).collect())
+        Ok(results)
     }
 
     /// List chat summaries without loading full chat payloads.
@@ -162,7 +162,7 @@ impl ChatService {
             .list_chat_summaries(character_filter, include_metadata)
             .await?;
 
-        Ok(results.into_iter().map(ChatSearchResultDto::from).collect())
+        Ok(results)
     }
 
     /// List recent character chat summaries without full summary scan.
@@ -180,15 +180,14 @@ impl ChatService {
             .list_recent_chat_summaries(character_filter, include_metadata, max_entries, pinned)
             .await?;
 
-        Ok(results.into_iter().map(ChatSearchResultDto::from).collect())
+        Ok(results)
     }
 
     /// List chat backups.
     pub async fn list_chat_backups(&self) -> Result<Vec<ChatSearchResultDto>, ApplicationError> {
         tracing::info!("Listing chat backups");
 
-        let results = self.chat_repository.list_chat_backups().await?;
-        Ok(results.into_iter().map(ChatSearchResultDto::from).collect())
+        Ok(self.chat_repository.list_chat_backups().await?)
     }
 
     /// List chat backup metadata without reading backup payloads.

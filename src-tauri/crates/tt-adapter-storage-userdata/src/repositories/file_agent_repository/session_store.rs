@@ -38,7 +38,7 @@ pub(super) struct SessionHistoryIndex {
 
 impl SessionHistoryIndex {
     fn record_anchor(&mut self, seq: u64, end_offset: u64) {
-        if seq == 0 || (seq % SPARSE_ANCHOR_STRIDE != 0 && seq != self.last_seq) {
+        if seq == 0 || (!seq.is_multiple_of(SPARSE_ANCHOR_STRIDE) && seq != self.last_seq) {
             return;
         }
         match self.anchors.binary_search_by_key(&seq, |(s, _)| *s) {
@@ -466,7 +466,7 @@ fn read_session_message_page_blocking(
     let mut page = Vec::with_capacity(query.limit.min(256));
     let mut observed_anchors: Vec<(u64, u64)> = Vec::new();
     let mut record_anchor = |seq: u64, end_offset: u64, last_seq: u64| {
-        if seq > 0 && (seq % SPARSE_ANCHOR_STRIDE == 0 || seq == last_seq) {
+        if seq > 0 && (seq.is_multiple_of(SPARSE_ANCHOR_STRIDE) || seq == last_seq) {
             observed_anchors.push((seq, end_offset));
         }
     };

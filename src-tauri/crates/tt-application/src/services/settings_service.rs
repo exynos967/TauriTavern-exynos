@@ -595,13 +595,7 @@ impl SettingsService {
     pub async fn get_snapshots(&self) -> Result<Vec<SettingsSnapshotDto>, ApplicationError> {
         tracing::info!("Getting settings snapshots");
 
-        let snapshots = self.settings_repository.get_snapshots().await?;
-        let snapshot_dtos = snapshots
-            .into_iter()
-            .map(SettingsSnapshotDto::from)
-            .collect();
-
-        Ok(snapshot_dtos)
+        Ok(self.settings_repository.get_snapshots().await?)
     }
 
     /// The snapshot's settings as indented JSON text.

@@ -29,6 +29,7 @@ const UNKNOWN_VALUE = 'UNKNOWN';
 let latestUpdateResult = null;
 let startupUpdateCheckPromise = null;
 let startupUpdatePopupShown = false;
+let currentUpdateChannel = null;
 let versionInfoCache = null;
 let versionInfoPromise = null;
 
@@ -258,7 +259,7 @@ function getReleaseLabel(result) {
 
 async function getEffectiveUpdateChannel() {
     const [settings, versionInfo] = await Promise.all([
-        getTauriTavernSettingsState(),
+        getTauriTavernSettings(),
         resolveVersionInfo(),
     ]);
     return settings?.updates?.channel || versionInfo.defaultUpdateChannel;
@@ -422,7 +423,7 @@ async function runStartupUpdateCheck() {
     }
 
     startupUpdateCheckPromise = (async () => {
-        const settings = await getTauriTavernSettingsState();
+        const settings = await getTauriTavernSettings();
         if (!settings.updates.popup_enabled) {
             return;
         }
@@ -533,17 +534,18 @@ async function onUpdateChannelChange(event) {
     }
 
     const nextChannel = input.value;
-    const previousChannel = tauriTavernSettingsCache?.updates?.channel
+    const previousChannel = currentUpdateChannel
         || versionInfoCache?.defaultUpdateChannel
         || 'stable';
     setChannelInputsDisabled(true);
 
     try {
-        tauriTavernSettingsCache = await updateTauriTavernSettings({
+        await updateTauriTavernSettings({
             updates: {
                 channel: nextChannel,
             },
         });
+        currentUpdateChannel = nextChannel;
         latestUpdateResult = null;
         hideUpdateResult();
         renderChannel(nextChannel);
@@ -579,7 +581,7 @@ async function onUpdatePopupEnabledChange(event) {
     input.disabled = true;
 
     try {
-        tauriTavernSettingsCache = await updateTauriTavernSettings({
+        await updateTauriTavernSettings({
             updates: {
                 popup_enabled: nextEnabled,
             },
@@ -670,11 +672,12 @@ jQuery(async () => {
 
     const [versionInfo, settings] = await Promise.all([
         resolveVersionInfo(),
-        getTauriTavernSettingsState(),
+        getTauriTavernSettings(),
     ]);
     renderVersionInfo(versionInfo);
     if (manualCheckAllowed) {
-        renderChannel(settings?.updates?.channel || versionInfo.defaultUpdateChannel);
+        currentUpdateChannel = settings?.updates?.channel || versionInfo.defaultUpdateChannel;
+        renderChannel(currentUpdateChannel);
         container.find('input[name="tauritavern_update_channel"]').on('change', onUpdateChannelChange);
     }
     if (startupCheckAllowed) {

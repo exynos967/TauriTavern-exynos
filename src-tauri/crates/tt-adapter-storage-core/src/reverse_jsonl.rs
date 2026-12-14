@@ -132,10 +132,10 @@ mod tests {
         let path = temp.path().join("history.jsonl");
         let long_payload = "a".repeat(90 * 1024);
         let lines = [
-            format!("{{\"seq\":1,\"body\":\"first\"}}"),
+            "{\"seq\":1,\"body\":\"first\"}".to_string(),
             format!("{{\"seq\":2,\"body\":\"{long_payload}\"}}"),
-            format!("{{\"seq\":3,\"body\":\"third\"}}"),
-            format!("{{\"seq\":4,\"body\":\"fourth\"}}"),
+            "{\"seq\":3,\"body\":\"third\"}".to_string(),
+            "{\"seq\":4,\"body\":\"fourth\"}".to_string(),
         ];
         let mut raw = String::new();
         let mut end_offsets = Vec::new();

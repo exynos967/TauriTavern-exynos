@@ -470,16 +470,14 @@ mod tests {
             let (hit_tx, hit_rx) = mpsc::channel();
             let handle = thread::spawn(move || {
                 let mut hit = false;
-                while let Ok((mut stream, _peer)) = listener.accept() {
-                    if stop_in_thread.load(std::sync::atomic::Ordering::SeqCst) {
-                        break;
-                    }
+                if let Ok((mut stream, _peer)) = listener.accept()
+                    && !stop_in_thread.load(std::sync::atomic::Ordering::SeqCst)
+                {
                     hit = true;
                     let _ = read_request_head(&stream);
                     let _ = stream.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
-                    break;
                 }
                 let _ = hit_tx.send(hit);
             });
