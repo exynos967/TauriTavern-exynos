@@ -388,6 +388,27 @@ async fn partial_import_failure_initializes_reconciles_and_reports_local_mutatio
     assert_eq!(status.error.as_deref(), Some("Internal error: boom"));
     assert_eq!(status.local_applied, Some(local_applied.into()));
     assert_eq!(status.reconcile_error, None);
+    let json = serde_json::to_value(&status).expect("serialize partial import failure status");
+    let obj = json.as_object().expect("status JSON object");
+    assert_eq!(obj.get("kind").and_then(|v| v.as_str()), Some("import"));
+    assert_eq!(obj.get("state").and_then(|v| v.as_str()), Some("failed"));
+    assert_eq!(obj.get("result"), Some(&serde_json::Value::Null));
+    assert_eq!(
+        obj.get("error").and_then(|v| v.as_str()),
+        Some("Internal error: boom")
+    );
+    assert_eq!(
+        obj.get("local_applied"),
+        Some(&serde_json::json!({
+            "files_written": local_applied.files_written,
+            "bytes_written": local_applied.bytes_written,
+            "target_changed": true
+        }))
+    );
+    assert!(
+        !obj.contains_key("reconcile_error"),
+        "absent reconcile_error must be omitted from status JSON"
+    );
     assert_eq!(
         *initializer
             .data_roots
@@ -479,6 +500,28 @@ async fn partial_import_failure_reports_reconcile_error() {
         status.reconcile_error.as_deref(),
         Some("failed to refresh runtime caches: Internal error: cache stale")
     );
+    let json = serde_json::to_value(&status).expect("serialize partial import reconcile failure");
+    let obj = json.as_object().expect("status JSON object");
+    assert_eq!(obj.get("kind").and_then(|v| v.as_str()), Some("import"));
+    assert_eq!(obj.get("state").and_then(|v| v.as_str()), Some("failed"));
+    assert_eq!(obj.get("result"), Some(&serde_json::Value::Null));
+    assert_eq!(
+        obj.get("error").and_then(|v| v.as_str()),
+        Some("Internal error: boom")
+    );
+    assert_eq!(
+        obj.get("local_applied"),
+        Some(&serde_json::json!({
+            "files_written": local_applied.files_written,
+            "bytes_written": local_applied.bytes_written,
+            "target_changed": true
+        }))
+    );
+    assert_eq!(
+        obj.get("reconcile_error").and_then(|v| v.as_str()),
+        Some("failed to refresh runtime caches: Internal error: cache stale")
+    );
+    assert!(obj.get("finished_at").is_some_and(|v| v.is_string()));
 }
 
 #[tokio::test]
@@ -529,6 +572,46 @@ async fn export_artifact_is_claimed_once_and_disposed_when_delivery_ends() {
         Arc::new(UnusedInitializer),
         TestReconciler::unused(),
     );
+    let completed_status = service.get_status("job-1").expect("completed status");
+    let completed_json =
+        serde_json::to_value(&completed_status).expect("serialize completed export status");
+    let completed_obj = completed_json.as_object().expect("status JSON object");
+    assert_eq!(
+        completed_obj.get("job_id").and_then(|v| v.as_str()),
+        Some("job-1")
+    );
+    assert_eq!(
+        completed_obj.get("kind").and_then(|v| v.as_str()),
+        Some("export")
+    );
+    assert_eq!(
+        completed_obj.get("state").and_then(|v| v.as_str()),
+        Some("completed")
+    );
+    assert_eq!(completed_obj.get("error"), Some(&serde_json::Value::Null));
+    assert_eq!(
+        completed_obj.get("result"),
+        Some(&serde_json::json!({
+            "source_users": [],
+            "target_user": null,
+            "file_name": "tauritavern-data.zip",
+            "archive_path": "/tmp/staged-export.zip",
+            "artifact_state": "available"
+        }))
+    );
+    assert!(!completed_obj.contains_key("local_applied"));
+    assert!(!completed_obj.contains_key("reconcile_error"));
+    assert!(
+        completed_obj
+            .get("started_at")
+            .is_some_and(|v| v.is_string())
+    );
+    assert!(
+        completed_obj
+            .get("finished_at")
+            .is_some_and(|v| v.is_string())
+    );
+
     let artifact = service
         .claim_export_artifact("job-1")
         .expect("claim artifact");
