@@ -5,25 +5,26 @@ import { getChatSurfaceParticipantRegistry } from '../../../tauri/main/services/
 
 /**
  * Deduplicates identical inline `<style>` elements across connected `.mes_text` nodes
- * strictly in DOM document order:
+ * strictly in DOM document order without altering DOM element structure:
  * - Never relocates styles to `<head>` (which would reorder equal-specificity cascades).
- * - Always keeps the LAST connected occurrence in DOM order as a live `<style>` element
- *   and parks earlier identical occurrences as in-place comment anchors so removing or
- *   unmounting the last host restores the previous host's `<style>` in its exact original
- *   DOM position.
- * - Never deduplicates styles with attributes or `@import` / `@layer` rules whose order
- *   cannot be proven cascade-equivalent.
+ * - Never removes `<style>` elements or replaces them with comments (which would mutate
+ *   `:last-child`, `:nth-child`, `:only-child`, or sibling selectors such as `.mes_text p:last-child`).
+ * - Always keeps the LAST connected occurrence in DOM order enabled (`disabled = false`)
+ *   and disables earlier identical occurrences in place (`disabled = true` / `sheet.disabled = true`)
+ *   so removing or unmounting the last host immediately re-enables the previous host's `<style>`
+ *   at its exact original DOM position.
+ * - Never deduplicates styles with attributes, pre-existing author `disabled = true`, or
+ *   `@import` / `@layer` rules whose order cannot be proven cascade-equivalent.
  * - Never retains detached `.mes_text` elements: ChatSurface mount/content leases and a
  *   lightweight container childList observer release unmounted/removed hosts immediately.
  */
 
 const NON_DEDUP_AT_RULE_RE = /@(?:import|layer)\b/i;
-const STYLE_ANCHOR_TEXT = 'tt-dedup-style';
 
 /**
  * @typedef {{
  *   mesText: HTMLElement;
- *   node: HTMLStyleElement | Comment;
+ *   node: HTMLStyleElement;
  *   parked: boolean;
  * }} StyleSlot
  */
@@ -45,6 +46,19 @@ const ownerState = new WeakMap();
 const containerWatchers = new WeakMap();
 /** @type {Set<Element>} */
 const activeWatchedContainers = new Set();
+/** @type {WeakSet<HTMLStyleElement>} */
+const parkedByDedup = new WeakSet();
+
+/**
+ * @param {HTMLStyleElement} styleEl
+ * @param {boolean} disabled
+ */
+function setStyleDisabled(styleEl, disabled) {
+    styleEl.disabled = disabled;
+    if (styleEl.sheet) {
+        styleEl.sheet.disabled = disabled;
+    }
+}
 
 /**
  * @param {Node} node
@@ -52,6 +66,9 @@ const activeWatchedContainers = new Set();
  */
 function getDeduplicableCssText(node) {
     if (!(node instanceof HTMLStyleElement) || node.attributes.length > 0) {
+        return null;
+    }
+    if ((node.disabled || node.sheet?.disabled) && !parkedByDedup.has(node)) {
         return null;
     }
     const cssText = node.textContent || '';
@@ -84,6 +101,8 @@ function getRootGroups(root, create) {
     if (!groups && create) {
         groups = new Map();
         groupsByRoot.set(root, groups);
+    }
+    if (groups && create) {
         activeRootMaps.add(groups);
     }
     return groups;
@@ -91,19 +110,13 @@ function getRootGroups(root, create) {
 
 /**
  * @param {StyleSlot} slot
- * @param {string} cssText
  */
-function restoreSlotStyle(slot, cssText) {
-    if (!slot.parked) {
+function restoreSlotStyle(slot) {
+    if (!slot.parked && !parkedByDedup.has(slot.node)) {
         return;
     }
-    if (slot.node.parentNode) {
-        const doc = slot.mesText.ownerDocument || document;
-        const style = doc.createElement('style');
-        style.textContent = cssText;
-        slot.node.parentNode.replaceChild(style, slot.node);
-        slot.node = style;
-    }
+    parkedByDedup.delete(slot.node);
+    setStyleDisabled(slot.node, false);
     slot.parked = false;
 }
 
@@ -111,15 +124,8 @@ function restoreSlotStyle(slot, cssText) {
  * @param {StyleSlot} slot
  */
 function parkSlotStyle(slot) {
-    if (slot.parked) {
-        return;
-    }
-    if (slot.node.parentNode) {
-        const doc = slot.mesText.ownerDocument || document;
-        const anchor = doc.createComment(STYLE_ANCHOR_TEXT);
-        slot.node.parentNode.replaceChild(anchor, slot.node);
-        slot.node = anchor;
-    }
+    parkedByDedup.add(slot.node);
+    setStyleDisabled(slot.node, true);
     slot.parked = true;
 }
 
@@ -163,11 +169,11 @@ function watchContainerForMesText(container, mesText) {
                     }
                 }
             }
-            for (const item of detached) {
-                releaseMessageStyles(item);
+            for (const removedMesText of detached) {
+                releaseMessageStyles(removedMesText);
             }
         });
-        observer.observe(container, { childList: true });
+        observer.observe(container, { childList: true, subtree: true });
         watcher = { observer, trackedMesTexts };
         containerWatchers.set(container, watcher);
         activeWatchedContainers.add(container);
@@ -196,8 +202,9 @@ function unwatchContainerForMesText(container, mesText) {
 }
 
 /**
- * Keeps only the last connected slot in real DOM order as a live `<style>`,
- * parking earlier connected slots in place and pruning detached hosts.
+ * Reconciles a single CSS text group: drops disconnected slots, sorts live slots
+ * strictly in DOM document order, disables earlier duplicates in place, and ensures
+ * ONLY the last connected occurrence is enabled.
  *
  * @param {Map<string, StyleSlot[]>} groups
  * @param {string} cssText
@@ -212,7 +219,7 @@ function reconcileStyleGroup(groups, cssText) {
     const liveSlots = [];
     for (const slot of slots) {
         if (!slot.mesText.isConnected || !slot.mesText.contains(slot.node)) {
-            restoreSlotStyle(slot, cssText);
+            restoreSlotStyle(slot);
             const state = ownerState.get(slot.mesText);
             if (state) {
                 state.keys.delete(cssText);
@@ -247,14 +254,14 @@ function reconcileStyleGroup(groups, cssText) {
     }
     const lastSlot = liveSlots[lastIndex];
     if (lastSlot) {
-        restoreSlotStyle(lastSlot, cssText);
+        restoreSlotStyle(lastSlot);
     }
     groups.set(cssText, liveSlots);
 }
 
 /**
- * Deduplicates identical inline `<style>` tags strictly within a single message content
- * container, always keeping the LAST occurrence so intra-message cascade order is preserved.
+ * Deduplicates identical inline `<style>` tags within a single message content container
+ * in place (disabling earlier duplicates without removing elements from the DOM).
  *
  * @param {HTMLElement} content
  */
@@ -270,16 +277,18 @@ export function dedupeStylesWithinContent(content) {
         if (!cssText) {
             continue;
         }
+        const styleEl = /** @type {HTMLStyleElement} */ (node);
         const previous = lastByCss.get(cssText);
         if (previous) {
-            previous.remove();
+            parkedByDedup.add(previous);
+            setStyleDisabled(previous, true);
         }
-        lastByCss.set(cssText, /** @type {HTMLStyleElement} */ (node));
+        lastByCss.set(cssText, styleEl);
     }
 }
 
 /**
- * Releases all deduplication state owned by `mesText`, restoring any parked styles
+ * Releases all deduplication state owned by `mesText`, re-enabling any parked styles
  * on `mesText` itself and promoting the new last connected host in each affected group.
  *
  * @param {HTMLElement} mesText
@@ -306,7 +315,7 @@ export function releaseMessageStyles(mesText) {
         const remaining = [];
         for (const slot of slots) {
             if (slot.mesText === mesText) {
-                restoreSlotStyle(slot, cssText);
+                restoreSlotStyle(slot);
             } else {
                 remaining.push(slot);
             }
@@ -335,8 +344,8 @@ export function syncConnectedMessageStyles(mesText) {
         return;
     }
 
-    // Restore any previously parked styles owned by this mesText before rescanning so
-    // an idempotent sync on an already-mounted message observes its full style set.
+    // Re-enable any styles previously disabled by dedup on this mesText before rescanning
+    // so an idempotent sync on an already-mounted message observes its full style set.
     const previousState = ownerState.get(mesText);
     const affectedKeys = new Set();
     if (previousState) {
@@ -349,7 +358,7 @@ export function syncConnectedMessageStyles(mesText) {
                 const remaining = [];
                 for (const slot of slots) {
                     if (slot.mesText === mesText) {
-                        restoreSlotStyle(slot, cssText);
+                        restoreSlotStyle(slot);
                     } else {
                         remaining.push(slot);
                     }
@@ -360,12 +369,13 @@ export function syncConnectedMessageStyles(mesText) {
                     prevGroups.set(cssText, remaining);
                 }
             }
+            if (prevGroups.size === 0) {
+                activeRootMaps.delete(prevGroups);
+            }
         }
         unwatchContainerForMesText(previousState.container, mesText);
         ownerState.delete(mesText);
     }
-
-    dedupeStylesWithinContent(mesText);
 
     const styleNodes = mesText.querySelectorAll('style');
     const root = mesText.getRootNode();
@@ -414,7 +424,7 @@ export function syncConnectedMessageStyles(mesText) {
 
 /**
  * Backward-compatible entrypoint called during content transaction commit.
- * Deduplicates intra-message duplicates before DOM write; cross-message DOM-order
+ * Disables intra-message duplicates in place before DOM write; cross-message DOM-order
  * deduplication runs once `mesText` is connected via `syncConnectedMessageStyles`.
  *
  * @param {HTMLElement} mesText
@@ -437,9 +447,9 @@ export function resetMessageStyleRegistry() {
     activeWatchedContainers.clear();
 
     for (const groups of activeRootMaps) {
-        for (const [cssText, slots] of groups) {
+        for (const slots of groups.values()) {
             for (const slot of slots) {
-                restoreSlotStyle(slot, cssText);
+                restoreSlotStyle(slot);
                 ownerState.delete(slot.mesText);
             }
         }
