@@ -240,9 +240,15 @@ function reconcileStyleGroup(groups, cssText) {
 
     const lastIndex = liveSlots.length - 1;
     for (let i = 0; i < lastIndex; i += 1) {
-        parkSlotStyle(liveSlots[i]);
+        const slot = liveSlots[i];
+        if (slot) {
+            parkSlotStyle(slot);
+        }
     }
-    restoreSlotStyle(liveSlots[lastIndex], cssText);
+    const lastSlot = liveSlots[lastIndex];
+    if (lastSlot) {
+        restoreSlotStyle(lastSlot, cssText);
+    }
     groups.set(cssText, liveSlots);
 }
 
