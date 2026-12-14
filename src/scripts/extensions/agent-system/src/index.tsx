@@ -8,7 +8,11 @@ import { mountEmbeddedAssetButtons } from './embedded-assets-buttons';
 import { mountAgentRunTimelinePanel } from './run-timeline-panel';
 import { mountSkillManagerSettingsPanel } from './skill-manager/settings-entry';
 import { openAgentSystemPanel } from './panel-popup';
-import { loadSettings, patchSettings, subscribeSettings } from './settings-store';
+import {
+    loadAgentSystemSettings as loadSettings,
+    patchAgentSystemSettings as patchSettings,
+    subscribeAgentSystemSettings as subscribeSettings,
+} from '../../../tauritavern/agent/agent-system-settings.js';
 import { startModelTargetLlmConnectionSync, syncSavedModelTargetLlmConnections } from './model-target-connection';
 import { subscribeAgentProfilesChanged } from '../../../tauritavern/agent/agent-profile-events.js';
 import { AgentSystemEntryApp } from './AgentSystemEntryApp';

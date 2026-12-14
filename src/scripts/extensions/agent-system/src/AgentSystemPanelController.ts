@@ -34,7 +34,7 @@ import {
     createAgentSystemPanelPersistence,
     type AgentSystemPanelPersistence,
 } from './AgentSystemPanelPersistence';
-import type { AgentSystemSettings } from './settings-store';
+import type { AgentSystemSettings } from './RunTimelineContract';
 
 export type AgentSystemPanelSession = {
     getSnapshot: () => AgentSystemPanelSnapshot;

@@ -1,3 +1,4 @@
+import { isPlainObject } from './plain-object';
 import {
     AGENT_DELEGATION_TOOLS,
     AGENT_HANDOFF_TOOLS,
@@ -92,10 +93,6 @@ function parseCsv(value: unknown): string[] {
 
 function joinCsv(values: unknown): string {
     return Array.isArray(values) ? values.join(', ') : '';
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 type ToolDescriptions = NonNullable<AgentProfile['tools']['toolDescriptions']>;

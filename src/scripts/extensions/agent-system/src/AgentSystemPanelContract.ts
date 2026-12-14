@@ -8,7 +8,7 @@ import { prettyJson } from './host-api';
 import type { AgentSystemMessageKey, AgentSystemTr } from './i18n';
 import { defaultProfile, profileForEdit, type AgentProfileDraft } from './profile-model';
 import type { AgentModelTarget } from './model-target-connection';
-import type { AgentSystemSettings } from './settings-store';
+import type { AgentSystemSettings } from './RunTimelineContract';
 
 export const PROFILE_EXPORT_CONTENT_TYPE = 'application/json';
 export const CHAT_COMPLETION_PRESET_API_ID = 'openai';

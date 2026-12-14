@@ -1,3 +1,4 @@
+import { createExternalStore } from './external-store';
 import { errorText } from './host-api';
 
 const RUN_HISTORY_PAGE_LIMIT = 50;
@@ -52,7 +53,7 @@ export type RunHistoryController = {
  * never overwrites a newer one (last request wins).
  */
 export function createRunHistoryController(deps: RunHistoryControllerDeps): RunHistoryController {
-    let snapshot: RunHistorySnapshot = {
+    const store = createExternalStore<RunHistorySnapshot>({
         runs: [],
         nextCursor: null,
         loading: false,
@@ -60,20 +61,9 @@ export function createRunHistoryController(deps: RunHistoryControllerDeps): RunH
         filter: 'all',
         error: '',
         resumingRunId: null,
-    };
-    const listeners = new Set<() => void>();
-    let disposed = false;
+    });
+    const { commit, getSnapshot } = store;
     let requestEpoch = 0;
-
-    function commit(patch: Partial<RunHistorySnapshot>): void {
-        if (disposed) {
-            return;
-        }
-        snapshot = { ...snapshot, ...patch };
-        for (const listener of listeners) {
-            listener();
-        }
-    }
 
     async function buildListInput(extra: { before?: TauriTavernAgentRunListCursor } = {}): Promise<RunHistoryListInput> {
         const input: RunHistoryListInput = {
@@ -81,7 +71,7 @@ export function createRunHistoryController(deps: RunHistoryControllerDeps): RunH
             limit: RUN_HISTORY_PAGE_LIMIT,
             ...extra,
         };
-        if (snapshot.filter === 'current') {
+        if (getSnapshot().filter === 'current') {
             const currentChat = await deps.currentChatRunFilter();
             input.chatRef = currentChat.chatRef;
             input.stableChatId = currentChat.stableChatId;
@@ -95,64 +85,60 @@ export function createRunHistoryController(deps: RunHistoryControllerDeps): RunH
         try {
             const input = await buildListInput();
             const result = await deps.listRuns(input);
-            if (disposed || epoch !== requestEpoch) {
+            if (store.isDisposed() || epoch !== requestEpoch) {
                 return;
             }
             commit({ runs: result.runs, nextCursor: result.nextCursor ?? null });
         } catch (error) {
-            if (disposed || epoch !== requestEpoch) {
+            if (store.isDisposed() || epoch !== requestEpoch) {
                 return;
             }
             commit({ error: errorText(error), runs: [], nextCursor: null });
         } finally {
-            if (!disposed && epoch === requestEpoch) {
+            if (!store.isDisposed() && epoch === requestEpoch) {
                 commit({ loading: false });
             }
         }
     }
 
     async function loadMore(): Promise<void> {
-        if (snapshot.loading || snapshot.loadingMore || !snapshot.nextCursor) {
+        const current = getSnapshot();
+        if (current.loading || current.loadingMore || !current.nextCursor) {
             return;
         }
         const epoch = requestEpoch;
-        const before = snapshot.nextCursor;
+        const before = current.nextCursor;
         commit({ loadingMore: true, error: '' });
         try {
             const input = await buildListInput({ before });
             const result = await deps.listRuns(input);
-            if (disposed || epoch !== requestEpoch) {
+            if (store.isDisposed() || epoch !== requestEpoch) {
                 return;
             }
             commit({
-                runs: [...snapshot.runs, ...result.runs],
+                runs: [...getSnapshot().runs, ...result.runs],
                 nextCursor: result.nextCursor ?? null,
             });
         } catch (error) {
-            if (disposed || epoch !== requestEpoch) {
+            if (store.isDisposed() || epoch !== requestEpoch) {
                 return;
             }
             commit({ error: errorText(error) });
         } finally {
-            if (!disposed && epoch === requestEpoch) {
+            if (!store.isDisposed() && epoch === requestEpoch) {
                 commit({ loadingMore: false });
             }
         }
     }
 
     return {
-        getSnapshot: () => snapshot,
-        subscribe(listener) {
-            listeners.add(listener);
-            return () => {
-                listeners.delete(listener);
-            };
-        },
+        getSnapshot,
+        subscribe: store.subscribe,
         refresh,
         loadMore,
         async setFilter(filter: string): Promise<void> {
             const next: RunHistoryFilter = filter === 'current' ? 'current' : 'all';
-            if (next === snapshot.filter) {
+            if (next === getSnapshot().filter) {
                 return;
             }
             commit({ filter: next });
@@ -162,7 +148,7 @@ export function createRunHistoryController(deps: RunHistoryControllerDeps): RunH
             deps.openRun(run);
         },
         async resumeRun(runId) {
-            if (snapshot.resumingRunId) return;
+            if (getSnapshot().resumingRunId) return;
             commit({ resumingRunId: runId, error: '' });
             try {
                 await deps.resumeRun(runId);
@@ -173,12 +159,6 @@ export function createRunHistoryController(deps: RunHistoryControllerDeps): RunH
                 commit({ resumingRunId: null });
             }
         },
-        dispose(): void {
-            if (disposed) {
-                return;
-            }
-            disposed = true;
-            listeners.clear();
-        },
+        dispose: store.dispose,
     };
 }

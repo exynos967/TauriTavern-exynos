@@ -148,9 +148,8 @@ export function parseJson(text: string): { ok: true; value: unknown } | { ok: fa
     }
 }
 
-export function plainObject(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
+import { isPlainObject as plainObject } from './plain-object';
+export { plainObject };
 
 function truncateText(text: string, limit: number): { text: string; truncated: boolean } {
     if (text.length <= limit) return { text, truncated: false };

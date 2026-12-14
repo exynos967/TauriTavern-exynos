@@ -5,7 +5,10 @@ import { deliverBlob } from '../../../../file-export.js';
 import { subscribeAgentProfilesChanged } from '../../../../tauritavern/agent/agent-profile-events.js';
 import { confirmAction, errorText, requireAgentApi, requireSillyTavernContext, requireSkillApi } from '../host-api';
 import { translateAgentSystem as tr, translateSkillInstallAction } from '../i18n';
-import { loadSettings, subscribeSettings } from '../settings-store';
+import {
+    loadAgentSystemSettings as loadSettings,
+    subscribeAgentSystemSettings as subscribeSettings,
+} from '../../../../tauritavern/agent/agent-system-settings.js';
 import { SkillManager } from './SkillManager';
 import type { SkillHostContext, SkillManagerDeps } from './SkillManagerContract';
 import { createSkillManagerController } from './SkillManagerController';

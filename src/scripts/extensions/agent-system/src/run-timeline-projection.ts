@@ -1,3 +1,4 @@
+import { isPlainObject as plainObject } from './plain-object';
 import { normalizeInvocationId } from './run-invocation-projector';
 import type {
     TimelineDelegationEdge,
@@ -83,6 +84,3 @@ function optionalString(value: unknown): string {
     return typeof value === 'string' ? value.trim() : '';
 }
 
-function plainObject(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}

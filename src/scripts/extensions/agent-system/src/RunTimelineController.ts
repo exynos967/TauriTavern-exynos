@@ -1,6 +1,6 @@
 import { errorText } from './host-api';
-import type { AgentSystemSettings } from './settings-store';
 import type {
+    AgentSystemSettings,
     RunTimelineController,
     RunTimelineOptions,
     RunTimelineSnapshot,

@@ -1,10 +1,14 @@
-import { loadSettings, patchSettings, subscribeSettings } from './settings-store';
+import {
+    loadAgentSystemSettings as loadSettings,
+    patchAgentSystemSettings as patchSettings,
+    subscribeAgentSystemSettings as subscribeSettings,
+} from '../../../tauritavern/agent/agent-system-settings.js';
 import { subscribeAgentRunState } from '../../../tauritavern/agent/agent-run-controller.js';
 import { reportAgentSystemError } from './host-api';
 import { AGENT_TOGGLE_ICON } from './agent-icon';
 import { translateAgentSystem as tr } from './i18n';
 import { openAgentSystemPanel } from './panel-popup';
-import type { AgentSystemSettings } from './settings-store';
+import type { AgentSystemSettings } from './RunTimelineContract';
 
 const BUTTON_ID = 'ttas_agent_send_toggle';
 const LONG_PRESS_MS = 550;

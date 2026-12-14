@@ -6,6 +6,7 @@ import {
     TT_SYNC_SERVERS_CHANGED_EVENT,
 } from './constants.js';
 import { formatBytes, formatTimestamp } from './formatters.js';
+import { ensureStylesheet } from '../panel-popup.js';
 import { resolveSyncJobEventAction, syncFailureRequiresReload } from './sync-job-events.js';
 
 const SYNC_STYLE_ID = 'tauritavern-sync-style';
@@ -14,18 +15,6 @@ let syncProgressPopup = null;
 let syncProgressApp = null;
 let syncProgressOpening = null;
 let syncProgressState = null;
-
-function ensureSyncStyle() {
-    if (document.getElementById(SYNC_STYLE_ID)) {
-        return;
-    }
-
-    const link = document.createElement('link');
-    link.id = SYNC_STYLE_ID;
-    link.rel = 'stylesheet';
-    link.href = new URL('./sync-app.css', import.meta.url).href;
-    document.head.appendChild(link);
-}
 
 export async function installSyncListeners(appReady) {
     await Promise.all([
@@ -215,7 +204,7 @@ async function ensureSyncProgressPopup() {
     }
 
     syncProgressOpening = (async () => {
-        ensureSyncStyle();
+        ensureStylesheet(SYNC_STYLE_ID, new URL('./sync-app.css', import.meta.url).href);
         const { Popup, POPUP_TYPE } = await import('../../../popup.js');
         const bundle = await import(new URL('../dist/sync.bundle.js', import.meta.url).href);
         const mount = document.createElement('div');

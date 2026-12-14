@@ -9,7 +9,7 @@ import {
 } from './settings-view-model.js';
 import { buildTauriTavernSettingsUpdate } from './settings-patch.js';
 import { applyTauriTavernSettingsUpdateEffects } from './settings-effects.js';
-import { callTauriTavernPanelPopup, createTauriTavernPanelPopup } from '../panel-popup.js';
+import { callTauriTavernPanelPopup, createTauriTavernPanelPopup, ensureStylesheet } from '../panel-popup.js';
 import { setOledBackgroundEnabled } from '../oled-background.js';
 import { buildThumbnailUrl } from '../../../../tauri/main/context/asset-path-helpers.js';
 
@@ -128,18 +128,6 @@ const HELP_TOPICS = {
         ],
     },
 };
-
-function ensureSettingsStyle() {
-    if (document.getElementById(SETTINGS_STYLE_ID)) {
-        return;
-    }
-
-    const link = document.createElement('link');
-    link.id = SETTINGS_STYLE_ID;
-    link.rel = 'stylesheet';
-    link.href = new URL('./settings-app.css', import.meta.url).href;
-    document.head.appendChild(link);
-}
 
 async function importSettingsBundle() {
     return import(new URL('../dist/settings.bundle.js', import.meta.url).href);
@@ -482,7 +470,7 @@ function createSettingsActions(backgroundOptions) {
 }
 
 export async function openTauriTavernSettingsPopup() {
-    ensureSettingsStyle();
+    ensureStylesheet(SETTINGS_STYLE_ID, new URL('./settings-app.css', import.meta.url).href);
 
     const [viewModel, bundle, backgroundModel] = await Promise.all([
         loadTauriTavernSettingsViewModel(),

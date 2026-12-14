@@ -1,5 +1,6 @@
 import { presentAgentRunFailure } from '../../../tauritavern/agent/agent-error-presenter.js';
 import type { AgentSystemMessageKey, AgentSystemMessageParams } from './i18n';
+import { isPlainObject as plainObject } from './plain-object';
 import { normalizeInvocationId } from './run-invocation-projector';
 import { displayToolName } from './run-tool-labels';
 import { textMetricsSummary } from './run-text-metrics';
@@ -397,6 +398,3 @@ function stringValue(value: unknown): string {
     return typeof value === 'string' ? value : '';
 }
 
-function plainObject(value: unknown): value is RunEventPayload {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}

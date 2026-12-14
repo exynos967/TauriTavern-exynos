@@ -1,4 +1,5 @@
 import type { AgentSystemMessageKey } from './i18n';
+import { isPlainObject as plainObject } from './plain-object';
 import {
     isRootInvocation,
     normalizeInvocationId,
@@ -276,6 +277,3 @@ function stringValue(value: unknown): string {
     return typeof value === 'string' ? value : '';
 }
 
-function plainObject(value: unknown): value is RunEventPayload {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}

@@ -8,22 +8,10 @@ import {
     scheduleWebStorageCleanup,
 } from '../../../tauri/main/services/web-storage/web-storage.js';
 import { formatBytes } from './format-bytes.js';
-import { callTauriTavernPanelPopup } from './panel-popup.js';
+import { ensureStylesheet, showMountedPanelPopup } from './panel-popup.js';
 import { runOrPopup, runTaskOrPopup } from './setting-panel/popup-utils.js';
 
 const WEB_STORAGE_STYLE_ID = 'tauritavern-web-storage-style';
-
-function ensureWebStorageStyle() {
-    if (document.getElementById(WEB_STORAGE_STYLE_ID)) {
-        return;
-    }
-
-    const link = document.createElement('link');
-    link.id = WEB_STORAGE_STYLE_ID;
-    link.rel = 'stylesheet';
-    link.href = new URL('./web-storage-app.css', import.meta.url).href;
-    document.head.appendChild(link);
-}
 
 /** @param {{ localStorageKeys: string[], databases: string[] }} selection */
 async function confirmCleanup(selection) {
@@ -51,39 +39,34 @@ async function confirmCleanup(selection) {
 }
 
 export async function openWebStorageManager() {
-    ensureWebStorageStyle();
+    ensureStylesheet(WEB_STORAGE_STYLE_ID, new URL('./web-storage-app.css', import.meta.url).href);
     const [bundle, databases] = await Promise.all([
         import(new URL('./dist/web-storage.bundle.js', import.meta.url).href),
         listIndexedDbNames(),
     ]);
     const usage = readLocalStorageUsage();
 
-    const mount = document.createElement('div');
-    const appHandle = bundle.mountTauriTavernWebStorageApp(mount, {
-        snapshot: {
-            localStorage: { ...usage, nearlyFull: isLocalStorageNearlyFull(usage) },
-            databases,
-        },
-        actions: {
-            cleanUp: confirmCleanup,
-            copyText: text => runTaskOrPopup(async () => {
-                await writeClipboardText(text);
-                toastr.info(translate('Copied!'), '', { timeOut: 2000 });
-            }),
-        },
-        tr: translate,
-    });
-
-    try {
-        await callTauriTavernPanelPopup(mount, POPUP_TYPE.TEXT, '', {
-            okButton: translate('Close'),
+    await showMountedPanelPopup({
+        popupOptions: {
             allowVerticalScrolling: true,
             wide: false,
             large: false,
-        });
-    } finally {
-        appHandle.unmount();
-    }
+        },
+        mountApp: (mount) => bundle.mountTauriTavernWebStorageApp(mount, {
+            snapshot: {
+                localStorage: { ...usage, nearlyFull: isLocalStorageNearlyFull(usage) },
+                databases,
+            },
+            actions: {
+                cleanUp: confirmCleanup,
+                copyText: text => runTaskOrPopup(async () => {
+                    await writeClipboardText(text);
+                    toastr.info(translate('Copied!'), '', { timeOut: 2000 });
+                }),
+            },
+            tr: translate,
+        }),
+    });
 }
 
 /** @param {import('../../../tauri/main/services/web-storage/web-storage.js').WebStorageCleanupReport} report */

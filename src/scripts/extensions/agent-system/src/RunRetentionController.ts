@@ -1,3 +1,4 @@
+import { createExternalStore } from './external-store';
 import { errorText } from './host-api';
 import { translateAgentSystem as tr } from './i18n';
 import type { Tr } from './AgentSystemPanelContract';
@@ -104,7 +105,7 @@ export function formatRetentionBytes(value: unknown): string {
 
 /** Mount-local owner of the run retention editor + prune plan/apply flow. */
 export function createRunRetentionController(deps: RunRetentionControllerDeps): RunRetentionController {
-    let snapshot: RunRetentionSnapshot = {
+    const store = createExternalStore<RunRetentionSnapshot>({
         loading: false,
         saving: false,
         planning: false,
@@ -117,19 +118,8 @@ export function createRunRetentionController(deps: RunRetentionControllerDeps): 
             keepFullRecentRuns: 20,
         },
         plan: null,
-    };
-    const listeners = new Set<() => void>();
-    let disposed = false;
-
-    function commit(patch: Partial<RunRetentionSnapshot>): void {
-        if (disposed) {
-            return;
-        }
-        snapshot = { ...snapshot, ...patch };
-        for (const listener of listeners) {
-            listener();
-        }
-    }
+    });
+    const { commit, getSnapshot } = store;
 
     function applyRetention(retention: TauriTavernAgentRunRetentionSettings): void {
         commit({ retention, draft: { ...retention }, plan: null });
@@ -140,7 +130,7 @@ export function createRunRetentionController(deps: RunRetentionControllerDeps): 
         try {
             applyRetention(await deps.getRetentionApi().readSettings());
         } catch (error) {
-            if (disposed) {
+            if (store.isDisposed()) {
                 return;
             }
             commit({ error: errorText(error) });
@@ -152,14 +142,14 @@ export function createRunRetentionController(deps: RunRetentionControllerDeps): 
     async function save(): Promise<void> {
         commit({ saving: true, error: '' });
         try {
-            const updated = await deps.getRetentionApi().updateSettings(retentionSettingsFromDraft(snapshot.draft));
-            if (disposed) {
+            const updated = await deps.getRetentionApi().updateSettings(retentionSettingsFromDraft(getSnapshot().draft));
+            if (store.isDisposed()) {
                 return;
             }
             applyRetention(updated);
             deps.notifySuccess(deps.tr('runRetentionSaved'));
         } catch (error) {
-            if (disposed) {
+            if (store.isDisposed()) {
                 return;
             }
             commit({ error: errorText(error) });
@@ -172,15 +162,15 @@ export function createRunRetentionController(deps: RunRetentionControllerDeps): 
         commit({ planning: true, error: '' });
         try {
             const plan = await deps.getRetentionApi().planPrune({
-                retention: retentionSettingsFromDraft(snapshot.draft),
+                retention: retentionSettingsFromDraft(getSnapshot().draft),
                 detailLimit: RUN_PRUNE_DETAIL_LIMIT,
             });
-            if (disposed) {
+            if (store.isDisposed()) {
                 return;
             }
             commit({ plan });
         } catch (error) {
-            if (disposed) {
+            if (store.isDisposed()) {
                 return;
             }
             commit({ error: errorText(error), plan: null });
@@ -190,6 +180,7 @@ export function createRunRetentionController(deps: RunRetentionControllerDeps): 
     }
 
     async function applyPrune(): Promise<TauriTavernAgentRunPruneApplyResult | null> {
+        const snapshot = getSnapshot();
         if (!retentionCanApplyPrune(snapshot)) {
             return null;
         }
@@ -206,22 +197,22 @@ export function createRunRetentionController(deps: RunRetentionControllerDeps): 
                 files: formatRetentionFiles(plan.totalCandidateFileCount, deps.tr),
             }));
         } catch (error) {
-            if (!disposed) {
+            if (!store.isDisposed()) {
                 commit({ error: errorText(error) });
             }
             return null;
         }
-        if (!confirmed || disposed) {
+        if (!confirmed || store.isDisposed()) {
             return null;
         }
 
         commit({ applying: true });
         try {
             const result = await deps.getRetentionApi().applyPrune({
-                retention: retentionSettingsFromDraft(snapshot.draft),
+                retention: retentionSettingsFromDraft(getSnapshot().draft),
                 detailLimit: RUN_PRUNE_DETAIL_LIMIT,
             });
-            if (disposed) {
+            if (store.isDisposed()) {
                 return null;
             }
             commit({ plan: result.afterPlan });
@@ -238,7 +229,7 @@ export function createRunRetentionController(deps: RunRetentionControllerDeps): 
             }
             return result;
         } catch (error) {
-            if (!disposed) {
+            if (!store.isDisposed()) {
                 commit({ error: errorText(error) });
             }
             return null;
@@ -248,33 +239,22 @@ export function createRunRetentionController(deps: RunRetentionControllerDeps): 
     }
 
     return {
-        getSnapshot: () => snapshot,
-        subscribe(listener) {
-            listeners.add(listener);
-            return () => {
-                listeners.delete(listener);
-            };
-        },
+        getSnapshot,
+        subscribe: store.subscribe,
         refresh,
         save,
         analyze,
         applyPrune,
         setAutoPruneEnabled(enabled: boolean): void {
-            commit({ draft: { ...snapshot.draft, autoPruneEnabled: enabled }, plan: null });
+            commit({ draft: { ...getSnapshot().draft, autoPruneEnabled: enabled }, plan: null });
         },
         setKeepRecentTerminalRuns(value: string): void {
-            commit({ draft: { ...snapshot.draft, keepRecentTerminalRuns: value }, plan: null });
+            commit({ draft: { ...getSnapshot().draft, keepRecentTerminalRuns: value }, plan: null });
         },
         setKeepFullRecentRuns(value: string): void {
-            commit({ draft: { ...snapshot.draft, keepFullRecentRuns: value }, plan: null });
+            commit({ draft: { ...getSnapshot().draft, keepFullRecentRuns: value }, plan: null });
         },
-        dispose(): void {
-            if (disposed) {
-                return;
-            }
-            disposed = true;
-            listeners.clear();
-        },
+        dispose: store.dispose,
     };
 }
 

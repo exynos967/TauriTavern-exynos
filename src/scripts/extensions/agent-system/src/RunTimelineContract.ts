@@ -1,6 +1,8 @@
-import type { AgentSystemSettings } from './settings-store';
+import type { loadAgentSystemSettings } from '../../../tauritavern/agent/agent-system-settings.js';
 import type { AgentSystemMessageKey, AgentSystemMessageParams, AgentSystemTr } from './i18n';
 import type { TimelineVirtualResult } from './run-timeline-virtual-list';
+
+export type AgentSystemSettings = Awaited<ReturnType<typeof loadAgentSystemSettings>>;
 
 export type TimelineRun = {
     runId: string;

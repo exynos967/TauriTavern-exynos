@@ -632,7 +632,8 @@ body:is([data-generating="true"], [data-swiping="true"]) .ttas-agent-send-toggle
 
 .ttas-run-event-scroll,
 .ttas-run-detail-scroll {
-    height: 100%;
+    flex: 1;
+    height: auto;
     min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;
@@ -644,11 +645,6 @@ body:is([data-generating="true"], [data-swiping="true"]) .ttas-agent-send-toggle
     .ttas-run-detail-scroll {
         touch-action: pan-y pinch-zoom;
     }
-}
-
-.ttas-run-detail-scroll {
-    flex: 1;
-    height: auto;
 }
 
 .ttas-run-view-events > .ttas-run-event-scroll {

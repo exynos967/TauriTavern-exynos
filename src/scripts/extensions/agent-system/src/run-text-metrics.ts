@@ -1,4 +1,5 @@
 import { translateAgentSystem as tr } from './i18n';
+import { isPlainObject as plainObject } from './plain-object';
 
 const SELECTED_METRIC_KEYS = Object.freeze({ chars: 'chars', words: 'words' });
 const TOTAL_METRIC_KEYS = Object.freeze({ chars: 'totalChars', words: 'totalWords' });
@@ -56,6 +57,3 @@ function readMetric(value: unknown, key: TextMetricKey): number | null {
     return metric;
 }
 
-function plainObject(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}

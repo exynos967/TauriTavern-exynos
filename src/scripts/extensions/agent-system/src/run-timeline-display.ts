@@ -1,4 +1,5 @@
 import type { AgentSystemMessageKey, AgentSystemTr } from './i18n';
+import { isPlainObject as plainObject } from './plain-object';
 import type { SubAgentTask, TimelineItem, TimelinePanelStatus } from './RunTimelineContract';
 import { isActiveTaskStatus } from './run-invocation-projector';
 
@@ -116,6 +117,3 @@ function stringValue(value: unknown): string {
     return typeof value === 'string' ? value : '';
 }
 
-function plainObject(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}

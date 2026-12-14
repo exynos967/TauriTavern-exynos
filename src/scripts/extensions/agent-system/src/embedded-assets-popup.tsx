@@ -1,7 +1,5 @@
-import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
-
 import { EmbeddedAssetsApp } from './EmbeddedAssetsApp';
+import { openReactDialog } from './dialog-host';
 import {
     buildSkillOptions,
     type EmbeddedAssetsActions,
@@ -63,56 +61,26 @@ export function openEmbeddedAssetsPanel(target: EmbeddedAssetTargetInput): void 
         activePanel.focus();
         return;
     }
-    if (typeof HTMLDialogElement === 'undefined') {
-        throw new Error(tr('agentAssetsElementUnsupported'));
-    }
 
-    const dialog = document.createElement('dialog');
-    if (typeof dialog.showModal !== 'function') {
-        throw new Error(tr('agentAssetsDialogUnsupported'));
-    }
-    dialog.className = 'ttas-dialog ttas-embed-dialog';
-
-    const mount = document.createElement('div');
-    mount.className = 'ttas-popup-mount ttas-embed-popup-mount';
-    dialog.appendChild(mount);
-    document.body.appendChild(dialog);
-
-    const root = createRoot(mount);
-    let disposed = false;
-    const cleanup = () => {
-        if (disposed) {
-            return;
-        }
-        disposed = true;
-        root.unmount();
-        dialog.remove();
-        if (activePanel === dialog) {
-            activePanel = null;
-        }
-    };
-    dialog.addEventListener('close', cleanup, { once: true });
-    dialog.addEventListener('cancel', (event) => {
-        event.preventDefault();
-        dialog.close();
-    });
-
-    root.render(
-        <StrictMode>
+    let dialog: HTMLDialogElement | null = null;
+    dialog = openReactDialog({
+        dialogClassName: 'ttas-dialog ttas-embed-dialog',
+        mountClassName: 'ttas-popup-mount ttas-embed-popup-mount',
+        elementUnsupportedMessage: tr('agentAssetsElementUnsupported'),
+        showModalUnsupportedMessage: tr('agentAssetsDialogUnsupported'),
+        render: (close) => (
             <EmbeddedAssetsApp
                 initialLoad={loadInitial(target)}
                 actions={createActions(target)}
                 tr={tr}
-                onRequestClose={() => dialog.close()}
+                onRequestClose={close}
             />
-        </StrictMode>,
-    );
+        ),
+        onDispose: () => {
+            if (activePanel === dialog) {
+                activePanel = null;
+            }
+        },
+    });
     activePanel = dialog;
-
-    try {
-        dialog.showModal();
-    } catch (error) {
-        cleanup();
-        throw error;
-    }
 }

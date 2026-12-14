@@ -11,7 +11,7 @@ import type { AgentSystemPanelControllerDeps } from './AgentSystemPanelContract'
 import { createRunHistoryController } from './RunHistoryController';
 import { createRunRetentionController } from './RunRetentionController';
 import { defaultProfile } from './profile-model';
-import type { AgentSystemSettings } from './settings-store';
+import type { AgentSystemSettings } from './RunTimelineContract';
 
 type ProfileListResult = Awaited<ReturnType<TauriTavernAgentProfilesApi['list']>>;
 

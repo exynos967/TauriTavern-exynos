@@ -1,4 +1,5 @@
 import type { SubAgentTask, TimelineDelegationEdge, TimelineProjection } from './RunTimelineContract';
+import { isPlainObject as plainObject } from './plain-object';
 
 const ROOT_INVOCATION_ID = 'inv_root';
 export const RETURN_TO_PARENT_CONTINUATION = 'return_to_parent';
@@ -94,10 +95,6 @@ function eventBelongsToCanonicalScope(payload: Record<string, unknown>, invocati
     }
     return (scopeInvocationId ? normalizeInvocationId(scopeInvocationId) === invocationId : false)
         || (relatedInvocationIds || []).some((value) => normalizeInvocationId(value) === invocationId);
-}
-
-function plainObject(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 function stringValue(value: unknown): string {

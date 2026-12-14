@@ -1,5 +1,6 @@
 import type { EmbeddedProfileItem, EmbeddedSkillItem } from './EmbeddedAssetsContract';
 import { translateAgentSystem as tr } from './i18n';
+import { requirePlainObject as plainObject } from './plain-object';
 import {
     sanitizePortableAgentProfile,
     sanitizePortableAgentProfilePackage,
@@ -111,13 +112,6 @@ function skillScope(value: unknown, label: string): TauriTavernSkillScope {
     if (kind === 'profile') return { kind, profileId: nonEmptyString(scope.profileId, `${label}.profileId`) };
     if (kind === 'character') return { kind, characterId: nonEmptyString(scope.characterId, `${label}.characterId`) };
     throw new Error(`Unsupported Skill scope kind: ${kind}`);
-}
-
-function plainObject(value: unknown, label: string): Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error(`${label} must be an object`);
-    }
-    return value as Record<string, unknown>;
 }
 
 function requireString(value: unknown, label: string): string {

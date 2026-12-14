@@ -1,11 +1,9 @@
-import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
-
 import { AgentSystemPanelApp } from './AgentSystemPanelApp';
 import { createAgentSystemPanelController } from './AgentSystemPanelController';
 import { CHAT_COMPLETION_PRESET_API_ID } from './AgentSystemPanelContract';
 import { createRunHistoryController, type RunHistoryListInput } from './RunHistoryController';
 import { createRunRetentionController } from './RunRetentionController';
+import { openReactDialog } from './dialog-host';
 import {
     confirmAction,
     errorText,
@@ -20,9 +18,13 @@ import {
     saveModelTargetAsLlmConnection,
     subscribeModelTargetChanges,
 } from './model-target-connection';
+import { isPlainObject } from './plain-object';
 import { openAgentRunTimelineDialog } from './run-timeline-panel';
-import { loadSettings, patchSettings } from './settings-store';
 import { deliverBlob } from '../../../file-export.js';
+import {
+    loadAgentSystemSettings as loadSettings,
+    patchAgentSystemSettings as patchSettings,
+} from '../../../tauritavern/agent/agent-system-settings.js';
 import { subscribeAgentProfilesChanged } from '../../../tauritavern/agent/agent-profile-events.js';
 import { subscribeLlmConnectionsChanged } from '../../../tauritavern/agent/llm-connection-events.js';
 import { resumeAgentRun } from '../../../tauritavern/agent/agent-run-retry.js';
@@ -52,7 +54,7 @@ function listPresetOptions(): string[] {
 async function currentChatRunFilter(): Promise<{ chatRef: TauriTavernChatRef; stableChatId: string }> {
     const chat = requireHostApi('chat');
     const chatRef = chat.current.ref();
-    if (!plainObject(chatRef)) {
+    if (!isPlainObject(chatRef)) {
         throw new Error('agent.run_history_current_chat_invalid: current chat ref must be an object');
     }
     const stableChatId = await chat.current.handle().stableId();
@@ -60,10 +62,6 @@ async function currentChatRunFilter(): Promise<{ chatRef: TauriTavernChatRef; st
         throw new Error('agent.run_history_current_chat_invalid: stableChatId must be a non-empty string');
     }
     return { chatRef, stableChatId };
-}
-
-function plainObject(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 function requireRetentionApi(): TauriTavernAgentRetentionApi {
@@ -83,19 +81,8 @@ export function openAgentSystemPanel(): void {
         activePanel.focus();
         return;
     }
-    if (typeof HTMLDialogElement === 'undefined') {
-        throw new Error(tr('agentSystemElementUnsupported'));
-    }
 
-    const dialog = document.createElement('dialog');
-    if (typeof dialog.showModal !== 'function') {
-        throw new Error(tr('agentSystemDialogUnsupported'));
-    }
-    dialog.className = 'ttas-dialog';
-    const mount = document.createElement('div');
-    mount.className = 'ttas-popup-mount';
-    dialog.appendChild(mount);
-    document.body.appendChild(dialog);
+    let closeDialog: () => void = () => {};
 
     const runHistory = createRunHistoryController({
         listRuns: (input: RunHistoryListInput) => {
@@ -104,7 +91,7 @@ export function openAgentSystemPanel(): void {
         },
         currentChatRunFilter,
         async resumeRun(runId) {
-            dialog.close();
+            closeDialog();
             try {
                 return await resumeAgentRun(runId);
             } catch (error) {
@@ -163,47 +150,34 @@ export function openAgentSystemPanel(): void {
         tr,
     });
 
-    const root = createRoot(mount);
-    let disposed = false;
-    const cleanup = () => {
-        if (disposed) {
-            return;
-        }
-        disposed = true;
-        controller.dispose();
-        runHistory.dispose();
-        runRetention.dispose();
-        root.unmount();
-        dialog.remove();
-        if (activePanel === dialog) {
-            activePanel = null;
-        }
-    };
-    dialog.addEventListener('close', cleanup, { once: true });
-    dialog.addEventListener('cancel', (event) => {
-        event.preventDefault();
-        dialog.close();
+    let dialog: HTMLDialogElement | null = null;
+    dialog = openReactDialog({
+        dialogClassName: 'ttas-dialog',
+        mountClassName: 'ttas-popup-mount',
+        elementUnsupportedMessage: tr('agentSystemElementUnsupported'),
+        showModalUnsupportedMessage: tr('agentSystemDialogUnsupported'),
+        render: (close) => {
+            closeDialog = close;
+            return (
+                <AgentSystemPanelApp
+                    controller={controller}
+                    runHistory={runHistory}
+                    runRetention={runRetention}
+                    tr={tr}
+                    onRequestClose={close}
+                />
+            );
+        },
+        onDispose: () => {
+            controller.dispose();
+            runHistory.dispose();
+            runRetention.dispose();
+            if (activePanel === dialog) {
+                activePanel = null;
+            }
+        },
     });
-
-    root.render(
-        <StrictMode>
-            <AgentSystemPanelApp
-                controller={controller}
-                runHistory={runHistory}
-                runRetention={runRetention}
-                tr={tr}
-                onRequestClose={() => dialog.close()}
-            />
-        </StrictMode>,
-    );
     activePanel = dialog;
-
-    try {
-        dialog.showModal();
-    } catch (error) {
-        cleanup();
-        throw error;
-    }
 
     // The composition root owns one initialization. The controller reports
     // failures; the asynchronous rethrow also feeds the dev-log capture.

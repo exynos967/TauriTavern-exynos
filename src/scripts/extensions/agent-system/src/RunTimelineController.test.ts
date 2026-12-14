@@ -1,9 +1,9 @@
 import { expect, rs, test } from '@rstest/core';
 
-import type { AgentSystemSettings } from './settings-store';
 import { createRunTimelineController } from './RunTimelineController';
 import type {
     ActiveTimelineOptions,
+    AgentSystemSettings,
     TimelineProjection,
     TimelineReadInput,
     TimelineReadResult,

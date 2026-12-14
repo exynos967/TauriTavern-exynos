@@ -3,10 +3,9 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, rs, test } from '@rstest/core';
 
-import type { AgentSystemSettings } from './settings-store';
 import { RunTimelineApp } from './RunTimelineApp';
 import { createRunTimelineController } from './RunTimelineController';
-import type { ActiveTimelineOptions, RunTimelineController } from './RunTimelineContract';
+import type { ActiveTimelineOptions, AgentSystemSettings, RunTimelineController } from './RunTimelineContract';
 import type { AgentSystemTr } from './i18n';
 
 const tr = (key: string): string => key;

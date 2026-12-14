@@ -126,6 +126,18 @@ export function createAgentSystemDraftEditor(context: AgentSystemDraftEditorCont
         return isBuiltinProfile(context.getSnapshot().draft);
     }
 
+    function editEditableDraft(mutate: (draft: AgentProfileDraft) => void): void {
+        if (!isBuiltin()) {
+            editDraft(mutate);
+        }
+    }
+
+    function editEditableDraftInvalidatingRuntimeState(mutate: (draft: AgentProfileDraft) => void): void {
+        if (!isBuiltin()) {
+            editDraftInvalidatingRuntimeState(mutate);
+        }
+    }
+
     function replaceDraft(draft: AgentProfileDraft, editingProfileId: string): void {
         context.resetLastLoadedProfileJson();
         context.seedMainAgentPresentation(draft);
@@ -147,74 +159,47 @@ export function createAgentSystemDraftEditor(context: AgentSystemDraftEditorCont
             });
         },
         setAgentSystemPrompt(value) {
-            if (isBuiltin()) {
-                return;
-            }
-            editDraftInvalidatingRuntimeState((draft) => {
+            editEditableDraftInvalidatingRuntimeState((draft) => {
                 draft.instructions.agentSystemPrompt = value;
             });
         },
         setPresetMode(mode) {
-            if (isBuiltin()) {
-                return;
-            }
-            editDraftInvalidatingRuntimeState((draft) => {
+            editEditableDraftInvalidatingRuntimeState((draft) => {
                 applyPresetMode(draft, mode, context.getSnapshot().presetOptions);
             });
         },
         setPresetName(name) {
-            if (isBuiltin()) {
-                return;
-            }
-            editDraftInvalidatingRuntimeState((draft) => {
+            editEditableDraftInvalidatingRuntimeState((draft) => {
                 applyPresetName(draft, name);
             });
         },
         setModelMode(mode) {
-            if (isBuiltin()) {
-                return;
-            }
-            editDraftInvalidatingRuntimeState((draft) => {
+            editEditableDraftInvalidatingRuntimeState((draft) => {
                 applyModelMode(draft, mode, context.getSnapshot().modelTargets);
             });
         },
         setModelTarget(targetId) {
-            if (isBuiltin()) {
-                return;
-            }
-            editDraftInvalidatingRuntimeState((draft) => {
+            editEditableDraftInvalidatingRuntimeState((draft) => {
                 applyModelTarget(draft, context.getSnapshot().modelTargets, targetId);
             });
         },
         setCanDelegate(enabled) {
-            if (isBuiltin()) {
-                return;
-            }
-            editDraft((draft) => {
+            editEditableDraft((draft) => {
                 applyCanDelegate(draft, enabled, context.catalogToolIds());
             });
         },
         setCanHandoff(enabled) {
-            if (isBuiltin()) {
-                return;
-            }
-            editDraft((draft) => {
+            editEditableDraft((draft) => {
                 applyCanHandoff(draft, enabled, context.catalogToolIds());
             });
         },
         setRunPresentation(presentation) {
-            if (isBuiltin()) {
-                return;
-            }
-            editDraft((draft) => {
+            editEditableDraft((draft) => {
                 applyRunPresentation(draft, presentation, context.presentationMemory, memoryKey(draft));
             });
         },
         setRunStream(enabled) {
-            if (isBuiltin()) {
-                return;
-            }
-            editDraft((draft) => {
+            editEditableDraft((draft) => {
                 draft.run.stream = enabled;
             });
         },

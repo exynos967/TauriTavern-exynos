@@ -8,7 +8,7 @@ import {
     createAgentSystemEntryController,
     type AgentSystemEntryControllerDeps,
 } from './AgentSystemEntryController';
-import type { AgentSystemSettings } from './settings-store';
+import type { AgentSystemSettings } from './RunTimelineContract';
 
 const tr = (key: string): string => key;
 

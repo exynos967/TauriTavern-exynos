@@ -1,6 +1,6 @@
 import { DEFAULT_AGENT_PROFILE_ID } from '../../../tauritavern/agent/agent-system-settings.js';
 import type { AgentSystemTr } from './i18n';
-import type { AgentSystemSettings } from './settings-store';
+import type { AgentSystemSettings } from './RunTimelineContract';
 
 export type AgentSystemEntrySnapshot = {
     loading: boolean;

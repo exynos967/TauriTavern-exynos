@@ -1,5 +1,6 @@
 import { prettyJson } from './host-api';
 import { findModelTargetForBinding, type AgentModelTarget } from './model-target-connection';
+import { isPlainObject } from './plain-object';
 import { AGENT_MODEL_REQUIRES_CONFIGURATION } from '../../../tauritavern/agent/agent-profile-portable.js';
 import { normalizeProfileForSave, type AgentProfileDraft } from './profile-model';
 import {
@@ -284,10 +285,6 @@ export function toolReferenceLabel(item: TauriTavernAgentToolCatalogItem | null 
 
 export function toolSource(item: TauriTavernAgentToolCatalogItem | null | undefined, tr: Tr): string {
     return item?.serverDisplayName || item?.source || tr('unavailableTool');
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function schemaType(schema: unknown, tr: Tr): string {

@@ -1,9 +1,8 @@
-import { POPUP_TYPE } from '../../popup.js';
 import { translate } from '../../i18n.js';
 import { trimFrontendLogEntriesInPlace } from '../../../tauri/main/services/dev-logging/frontend-log-retention.js';
 import { writeClipboardText } from '../../../tauri-bridge.js';
 import { runTaskOrPopup, showErrorPopup } from './setting-panel/popup-utils.js';
-import { createTauriTavernPanelPopup } from './panel-popup.js';
+import { ensureStylesheet, showMountedPanelPopup } from './panel-popup.js';
 
 const DEV_LOGS_STYLE_ID = 'tauritavern-dev-logs-style';
 const DEV_LOGS_POPUP_CLASS = 'tt-dev-logs-popup';
@@ -14,18 +13,6 @@ function getDevApi() {
         throw new Error('TauriTavern host dev API is unavailable');
     }
     return api;
-}
-
-function ensureDevLogsStyle() {
-    if (document.getElementById(DEV_LOGS_STYLE_ID)) {
-        return;
-    }
-
-    const link = document.createElement('link');
-    link.id = DEV_LOGS_STYLE_ID;
-    link.rel = 'stylesheet';
-    link.href = new URL('./dev-logs-app.css', import.meta.url).href;
-    document.head.appendChild(link);
 }
 
 async function importDevLogsBundle() {
@@ -42,26 +29,18 @@ function createActions() {
 }
 
 async function openDevLogsPopup(options) {
-    ensureDevLogsStyle();
+    ensureStylesheet(DEV_LOGS_STYLE_ID, new URL('./dev-logs-app.css', import.meta.url).href);
 
     const bundle = await importDevLogsBundle();
-    const mount = document.createElement('div');
-    const appHandle = bundle.mountTauriTavernDevLogsApp(mount, {
-        ...options,
-        actions: createActions(),
-        tr: translate,
+    await showMountedPanelPopup({
+        popupClassName: DEV_LOGS_POPUP_CLASS,
+        popupOptions: { allowVerticalScrolling: true },
+        mountApp: (mount) => bundle.mountTauriTavernDevLogsApp(mount, {
+            ...options,
+            actions: createActions(),
+            tr: translate,
+        }),
     });
-
-    try {
-        const popup = createTauriTavernPanelPopup(mount, POPUP_TYPE.TEXT, '', {
-            okButton: translate('Close'),
-            allowVerticalScrolling: true,
-        });
-        popup.dlg.classList.add(DEV_LOGS_POPUP_CLASS);
-        await popup.show();
-    } finally {
-        appHandle.unmount();
-    }
 }
 
 export async function openFrontendLogsPanel() {

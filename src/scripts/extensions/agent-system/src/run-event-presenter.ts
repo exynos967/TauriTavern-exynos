@@ -1,4 +1,5 @@
 import { buildEventDetailTargets } from './run-event-detail-targets';
+import { isPlainObject as plainObject } from './plain-object';
 import {
     HANDOFF_EVENT_META,
     modelTurnNarration,
@@ -299,6 +300,3 @@ function stringValue(value: unknown): string {
     return typeof value === 'string' ? value : '';
 }
 
-function plainObject(value: unknown): value is RunEventPayload {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}

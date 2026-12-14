@@ -1,15 +1,17 @@
 import { StrictMode } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import { createRoot } from 'react-dom/client';
 
 import { RunTimelineApp } from './RunTimelineApp';
 import { createRunTimelineController } from './RunTimelineController';
-import type {
-    RunTimelineController,
-    TimelineReadInput,
-} from './RunTimelineContract';
+import type { TimelineReadInput } from './RunTimelineContract';
+import { openReactDialog } from './dialog-host';
 import { errorText, readStreamingFps, requireAgentApi } from './host-api';
 import { translateAgentSystem as tr } from './i18n';
-import { loadSettings, patchSettings, subscribeSettings } from './settings-store';
+import {
+    loadAgentSystemSettings as loadSettings,
+    patchAgentSystemSettings as patchSettings,
+    subscribeAgentSystemSettings as subscribeSettings,
+} from '../../../tauritavern/agent/agent-system-settings.js';
 import {
     getActiveAgentRun,
     retryAgentRunPresentation,
@@ -34,55 +36,27 @@ function readEvents(input: TimelineReadInput) {
 export function openAgentRunTimelineDialog(run: TauriTavernAgentRunSummary): void {
     const runId = run.runId.trim();
     if (!runId) throw new Error('Agent run id is required.');
-    if (typeof HTMLDialogElement === 'undefined') throw new Error(tr('runHistoryDialogUnsupported'));
 
-    const dialog = document.createElement('dialog');
-    if (typeof dialog.showModal !== 'function') throw new Error(tr('runHistoryDialogUnsupported'));
-    dialog.className = 'ttas-dialog ttas-run-history-dialog';
-    const mount = document.createElement('div');
-    mount.className = 'ttas-run-history-dialog-mount';
-    dialog.append(mount);
-    document.body.append(dialog);
-
-    let root: Root | null = null;
-    let controller: RunTimelineController | null = null;
-    let disposed = false;
-    const cleanup = () => {
-        if (disposed) return;
-        disposed = true;
-        controller?.dispose();
-        root?.unmount();
-        dialog.remove();
-    };
-    const close = () => {
-        if (dialog.open) dialog.close();
-        else cleanup();
-    };
-    dialog.addEventListener('cancel', event => {
-        event.preventDefault();
-        close();
-    });
-    dialog.addEventListener('close', cleanup, { once: true });
-
-    controller = createRunTimelineController({
+    let closeDialog: () => void = () => {};
+    const controller = createRunTimelineController({
         mode: 'history',
         rootId: `ttas_agent_run_timeline_history_${++historyTimelineDialogCounter}`,
         run: { ...run, runId },
-        requestClose: close,
+        requestClose: () => closeDialog(),
         deps: { readEvents, reportError: reportTimelineError, tr },
     });
-    root = createRoot(mount);
-    root.render(
-        <StrictMode>
-            <RunTimelineApp controller={controller} tr={tr} />
-        </StrictMode>,
-    );
-    try {
-        dialog.showModal();
-    } catch (error) {
-        cleanup();
-        throw error;
-    }
+    openReactDialog({
+        dialogClassName: 'ttas-dialog ttas-run-history-dialog',
+        mountClassName: 'ttas-run-history-dialog-mount',
+        elementUnsupportedMessage: tr('runHistoryDialogUnsupported'),
+        render: (close) => {
+            closeDialog = close;
+            return <RunTimelineApp controller={controller} tr={tr} />;
+        },
+        onDispose: () => {
+            controller.dispose();
+        },
+    });
     void controller.init().catch(error => queueMicrotask(() => { throw error; }));
 }
 

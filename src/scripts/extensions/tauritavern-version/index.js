@@ -29,8 +29,6 @@ const UNKNOWN_VALUE = 'UNKNOWN';
 let latestUpdateResult = null;
 let startupUpdateCheckPromise = null;
 let startupUpdatePopupShown = false;
-let tauriTavernSettingsCache = null;
-let tauriTavernSettingsPromise = null;
 let versionInfoCache = null;
 let versionInfoPromise = null;
 
@@ -327,25 +325,6 @@ async function onCheckUpdateClick() {
     }
 }
 
-async function getTauriTavernSettingsState() {
-    if (tauriTavernSettingsCache) {
-        return tauriTavernSettingsCache;
-    }
-
-    if (!tauriTavernSettingsPromise) {
-        tauriTavernSettingsPromise = getTauriTavernSettings()
-            .then((settings) => {
-                tauriTavernSettingsCache = settings;
-                return settings;
-            })
-            .finally(() => {
-                tauriTavernSettingsPromise = null;
-            });
-    }
-
-    return tauriTavernSettingsPromise;
-}
-
 function getUpdateReleaseToken(result) {
     return String(result?.release_token || '').trim();
 }
@@ -356,7 +335,7 @@ async function hasSeenStartupUpdate(result) {
         return false;
     }
 
-    const settings = await getTauriTavernSettingsState();
+    const settings = await getTauriTavernSettings();
     return settings.updates.dismissed_release_token === token;
 }
 
@@ -366,7 +345,7 @@ async function rememberStartupUpdate(result) {
         return;
     }
 
-    tauriTavernSettingsCache = await updateTauriTavernSettings({
+    await updateTauriTavernSettings({
         updates: {
             dismissed_release_token: token,
         },

@@ -10,7 +10,7 @@ import {
     TT_SYNC_SERVERS_CHANGED_EVENT,
 } from './constants.js';
 import { runTaskOrPopup, showErrorPopup } from './popup-utils.js';
-import { callTauriTavernPanelPopup } from '../panel-popup.js';
+import { callTauriTavernPanelPopup, ensureStylesheet } from '../panel-popup.js';
 import { showSyncReportResult } from './sync-listeners.js';
 import { connectLanAddress, renameLocalDevice } from './sync-device-dialogs.js';
 import {
@@ -23,18 +23,6 @@ import {
 } from './sync-state.js';
 
 const SYNC_STYLE_ID = 'tauritavern-sync-style';
-
-function ensureSyncStyle() {
-    if (document.getElementById(SYNC_STYLE_ID)) {
-        return;
-    }
-
-    const link = document.createElement('link');
-    link.id = SYNC_STYLE_ID;
-    link.rel = 'stylesheet';
-    link.href = new URL('./sync-app.css', import.meta.url).href;
-    document.head.appendChild(link);
-}
 
 async function importSyncBundle() {
     return import(new URL('../dist/sync.bundle.js', import.meta.url).href);
@@ -497,7 +485,7 @@ function createSyncActions(client) {
 }
 
 export async function openSyncPopup() {
-    ensureSyncStyle();
+    ensureStylesheet(SYNC_STYLE_ID, new URL('./sync-app.css', import.meta.url).href);
 
     const bundle = await importSyncBundle();
     const client = createSyncClient();

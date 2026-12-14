@@ -1,6 +1,7 @@
 import { DEFAULT_PROFILE_ID } from './constants';
 import { clone, requireSillyTavernContext, requireSkillApi } from './host-api';
 import { translateAgentSystem as tr } from './i18n';
+import { requirePlainObject } from './plain-object';
 import { skillScopeLabel } from './skill-scope';
 import type {
     EmbeddedAssetsRead,
@@ -77,13 +78,6 @@ type CharacterTarget = {
 };
 
 type ResolvedTarget = PresetTarget | CharacterTarget;
-
-function requirePlainObject(value: unknown, label: string): Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error(`${label} must be an object`);
-    }
-    return value as Record<string, unknown>;
-}
 
 function requirePresetTarget(target: { apiId?: string; name?: string }): PresetTarget {
     const context = requireSillyTavernContext() as EmbeddedAssetsHostContext;
