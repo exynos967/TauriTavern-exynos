@@ -86,17 +86,18 @@ impl BackendLogStore {
         }
 
         let should_stream = self.stream_enabled.load(Ordering::Relaxed);
+        let streamed_entry = should_stream.then(|| entry.clone());
 
         {
             let mut entries = self.entries.lock().unwrap();
-            entries.push_back(entry.clone());
+            entries.push_back(entry);
             if entries.len() > BACKEND_LOG_BUFFER_LIMIT {
                 entries.pop_front();
             }
         }
 
-        if should_stream {
-            let _ = self.app_handle.emit(BACKEND_LOG_EVENT, entry);
+        if let Some(streamed_entry) = streamed_entry {
+            let _ = self.app_handle.emit(BACKEND_LOG_EVENT, streamed_entry);
         }
     }
 }

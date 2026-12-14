@@ -452,15 +452,16 @@ impl SettingsService {
             .settings_repository
             .get_sillytavern_settings_signature()
             .await?;
-        let mut cache = self.sillytavern_settings_cache.lock().await;
-        if let Some(entry) = cache.as_ref()
-            && entry.signature == signature
         {
-            tracing::debug!("Using cached SillyTavern settings aggregate");
-            return Ok(entry.response.clone());
+            let cache = self.sillytavern_settings_cache.lock().await;
+            if let Some(entry) = cache.as_ref()
+                && entry.signature == signature
+            {
+                tracing::debug!("Using cached SillyTavern settings aggregate");
+                return Ok(entry.response.clone());
+            }
         }
 
-        *cache = None;
         let response = self.build_sillytavern_settings_response().await?;
         let bytes = tokio::task::spawn_blocking(move || serde_json::to_vec(&response))
             .await
@@ -473,7 +474,7 @@ impl SettingsService {
         let response = SettingsJsonDto {
             bytes: bytes.into(),
         };
-        *cache = Some(SettingsAggregateCacheEntry {
+        *self.sillytavern_settings_cache.lock().await = Some(SettingsAggregateCacheEntry {
             signature,
             response: response.clone(),
         });

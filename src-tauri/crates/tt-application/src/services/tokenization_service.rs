@@ -197,15 +197,11 @@ fn decode_token_chunks(
     model: &str,
     ids: &[u32],
 ) -> Vec<String> {
-    ids.iter()
-        .map(|id| {
-            // A token may contain only part of a UTF-8 sequence. Chunks are
-            // display metadata, so decode them lossily without hiding a full decode error.
-            repository
-                .decode(model, &[*id])
-                .unwrap_or_else(|_| REPLACEMENT_CHARACTER.to_string())
-        })
-        .collect()
+    repository.decode_chunks(model, ids).unwrap_or_else(|_| {
+        ids.iter()
+            .map(|_| REPLACEMENT_CHARACTER.to_string())
+            .collect()
+    })
 }
 
 fn parse_inline_token_ids(text: &str) -> Option<Vec<u32>> {

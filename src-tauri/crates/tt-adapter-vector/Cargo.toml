@@ -14,7 +14,7 @@ redb = "4.1.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync", "time"] }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tracing = "0.1"
 tt-adapter-http = { path = "../tt-adapter-http" }

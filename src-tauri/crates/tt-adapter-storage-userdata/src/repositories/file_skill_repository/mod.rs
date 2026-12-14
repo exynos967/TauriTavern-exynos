@@ -50,7 +50,8 @@ pub struct FileSkillRepository {
     builtin_root: PathBuf,
     builtin_entries: OnceLock<Vec<SkillIndexEntry>>,
     mutation_lock: Mutex<()>,
-    discovered_archives: Mutex<HashMap<String, Arc<materialize::DiscoveredArchive>>>,
+    discovered_archives:
+        Mutex<HashMap<String, (Arc<materialize::DiscoveredArchive>, std::time::Instant)>>,
 }
 
 impl FileSkillRepository {

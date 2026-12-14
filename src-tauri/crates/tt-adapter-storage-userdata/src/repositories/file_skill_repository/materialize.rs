@@ -1,6 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_DISCOVERED_ARCHIVES: usize = 16;
+const DISCOVERED_ARCHIVE_TTL: Duration = Duration::from_secs(15 * 60);
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -96,7 +100,24 @@ impl FileSkillRepository {
                 .map_err(|error| {
                     DomainError::InternalError(format!("Skill discovery task failed: {error}"))
                 })??;
-                self.discovered_archives.lock().await.insert(path, archive);
+                {
+                    let mut archives = self.discovered_archives.lock().await;
+                    archives.retain(|_, (_, inserted_at)| {
+                        inserted_at.elapsed() < DISCOVERED_ARCHIVE_TTL
+                    });
+                    while archives.len() >= MAX_DISCOVERED_ARCHIVES && !archives.contains_key(&path)
+                    {
+                        let Some(oldest) = archives
+                            .iter()
+                            .min_by_key(|(_, (_, inserted_at))| *inserted_at)
+                            .map(|(k, _)| k.clone())
+                        else {
+                            break;
+                        };
+                        archives.remove(&oldest);
+                    }
+                    archives.insert(path, (archive, Instant::now()));
+                }
                 Ok(inputs)
             }
             // Inline, embedded and already-discovered inputs are single candidates.
@@ -181,7 +202,13 @@ impl FileSkillRepository {
                     source,
                 } => {
                     // Keep the shared extraction alive while materializing this candidate.
-                    let discovered = self.discovered_archives.lock().await.get(path).cloned();
+                    let discovered = {
+                        let mut archives = self.discovered_archives.lock().await;
+                        archives.retain(|_, (_, inserted_at)| {
+                            inserted_at.elapsed() < DISCOVERED_ARCHIVE_TTL
+                        });
+                        archives.get(path).map(|(archive, _)| Arc::clone(archive))
+                    };
                     let archive_root = discovered.as_ref().map_or_else(
                         || staging_dir.join("archive"),
                         |archive| archive.root.clone(),

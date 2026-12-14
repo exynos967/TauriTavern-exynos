@@ -1,5 +1,7 @@
 //! Render transparent wallpaper strips behind native system bars.
-use std::{io::Cursor, sync::Arc};
+use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::{
     DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, Rgba, RgbaImage,
@@ -16,6 +18,7 @@ use tt_ports::host_resource::{
 pub struct WindowBackdropRenderer {
     resources: Arc<dyn HostResourceAssetStore>,
     render_lock: Arc<tokio::sync::Mutex<()>>,
+    latest_ticket: Arc<AtomicU64>,
 }
 
 pub struct BackdropStrip {
@@ -42,6 +45,7 @@ impl WindowBackdropRenderer {
         Self {
             resources,
             render_lock: Arc::new(tokio::sync::Mutex::new(())),
+            latest_ticket: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -50,14 +54,36 @@ impl WindowBackdropRenderer {
         window: WindowSnapshot,
         wallpaper: WindowWallpaper,
     ) -> Result<Vec<BackdropStrip>, DomainError> {
-        // ponytail: queued requests still render; coalesce only if wallpaper/resize bursts
-        // measurably delay the latest result. State acceptance never waits on this lock.
         let guard = self.render_lock.clone().lock_owned().await;
         let resources = self.resources.clone();
         tokio::task::spawn_blocking(move || {
             // The blocking task owns the guard even if its async caller is dropped.
             let _guard = guard;
             render(resources.as_ref(), &window, &wallpaper)
+        })
+        .await
+        .map_err(|error| internal(format!("render task: {error}")))?
+    }
+
+    /// Renders the backdrop only if no newer request arrived while waiting for the decode lock.
+    pub async fn render_if_latest(
+        &self,
+        window: WindowSnapshot,
+        wallpaper: WindowWallpaper,
+    ) -> Result<Option<Vec<BackdropStrip>>, DomainError> {
+        let ticket = self.latest_ticket.fetch_add(1, Ordering::AcqRel) + 1;
+        let guard = self.render_lock.clone().lock_owned().await;
+        if self.latest_ticket.load(Ordering::Acquire) != ticket {
+            return Ok(None);
+        }
+        let resources = self.resources.clone();
+        let latest = Arc::clone(&self.latest_ticket);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if latest.load(Ordering::Acquire) != ticket {
+                return Ok(None);
+            }
+            render(resources.as_ref(), &window, &wallpaper).map(Some)
         })
         .await
         .map_err(|error| internal(format!("render task: {error}")))?

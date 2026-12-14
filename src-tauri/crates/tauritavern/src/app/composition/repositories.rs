@@ -402,16 +402,27 @@ pub(super) async fn build(
         Arc::new(GitHubUpdateRepository::new(http_client_pool.clone()));
 
     let vector_root = default_user_dir.join("vectors");
-    let vector_repository: Arc<dyn VectorRepository> = Arc::new(RedbVectorRepository::new(
-        vector_root.join("tauritavern-v1.redb"),
-    ));
+    #[cfg(desktop)]
+    const REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
+    #[cfg(mobile)]
+    const REDB_CACHE_BYTES: usize = 16 * 1024 * 1024;
+    let vector_repository: Arc<dyn VectorRepository> =
+        Arc::new(RedbVectorRepository::with_cache_size(
+            vector_root.join("tauritavern-v1.redb"),
+            REDB_CACHE_BYTES,
+        ));
     let remote_embedding_repository: Arc<dyn RemoteEmbeddingRepository> =
         Arc::new(HttpEmbeddingRepository::new(http_client_pool.clone()));
+    #[cfg(desktop)]
+    const LOCAL_EMBEDDING_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    #[cfg(mobile)]
+    const LOCAL_EMBEDDING_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
     let local_embedding_repository: Arc<dyn LocalEmbeddingRepository> =
-        Arc::new(CandleLocalEmbeddingRepository::new(
+        Arc::new(CandleLocalEmbeddingRepository::with_idle_unload(
             data_root.join("_cache").join("embedding-models"),
             http_client_pool,
             environment.local_model_download_events.clone(),
+            LOCAL_EMBEDDING_IDLE_TTL,
         ));
 
     Ok(AppRepositories {

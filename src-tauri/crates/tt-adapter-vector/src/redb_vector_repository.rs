@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,22 +16,30 @@ use tt_ports::repositories::vector_repository::{
 const METADATA: TableDefinition<&str, &[u8]> = TableDefinition::new("metadata_v1");
 const VECTORS: TableDefinition<&str, &[u8]> = TableDefinition::new("vectors_v1");
 const SCOPES: TableDefinition<&str, u32> = TableDefinition::new("scopes_v1");
+const DEFAULT_REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct RedbVectorRepository {
     database_path: PathBuf,
+    cache_size_bytes: usize,
     database: OnceCell<Arc<Database>>,
 }
 
 impl RedbVectorRepository {
     pub fn new(database_path: PathBuf) -> Self {
+        Self::with_cache_size(database_path, DEFAULT_REDB_CACHE_BYTES)
+    }
+
+    pub fn with_cache_size(database_path: PathBuf, cache_size_bytes: usize) -> Self {
         Self {
             database_path,
+            cache_size_bytes,
             database: OnceCell::new(),
         }
     }
 
     async fn database(&self) -> Result<Arc<Database>, DomainError> {
         let database_path = self.database_path.clone();
+        let cache_size_bytes = self.cache_size_bytes;
         self.database
             .get_or_try_init(|| async move {
                 tokio::task::spawn_blocking(move || {
@@ -40,7 +49,9 @@ impl RedbVectorRepository {
                         })?;
                     }
 
-                    let database = Database::create(&database_path)
+                    let database = Database::builder()
+                        .set_cache_size(cache_size_bytes)
+                        .create(&database_path)
                         .map_err(|error| storage_error("open vector database", error))?;
                     let transaction = database
                         .begin_write()
@@ -259,10 +270,15 @@ impl VectorRepository for RedbVectorRepository {
                 )));
             }
 
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+
             let vectors = transaction
                 .open_table(VECTORS)
                 .map_err(|error| storage_error("open vector values", error))?;
-            let mut scored = Vec::new();
+            let mut top_k: BinaryHeap<Reverse<ScoredKey>> =
+                BinaryHeap::with_capacity(limit.min(1024) + 1);
             let end = prefix_end(&prefix);
             for entry in vectors
                 .range(prefix.as_str()..end.as_str())
@@ -270,32 +286,32 @@ impl VectorRepository for RedbVectorRepository {
             {
                 let (key, value) =
                     entry.map_err(|error| storage_error("read vector value", error))?;
-                let stored = decode_embedding(value.value())?;
-                if stored.len() != embedding.len() {
-                    return Err(DomainError::InternalError(format!(
-                        "Vector index contains an invalid dimension for key {}",
-                        key.value()
-                    )));
+                let score = dot_product_encoded_embedding(value.value(), &embedding, key.value())?;
+                if top_k.len() < limit {
+                    top_k.push(Reverse(ScoredKey {
+                        score,
+                        key: key.value().to_string(),
+                    }));
+                } else if let Some(Reverse(lowest)) = top_k.peek()
+                    && score.total_cmp(&lowest.score) == Ordering::Greater
+                {
+                    top_k.pop();
+                    top_k.push(Reverse(ScoredKey {
+                        score,
+                        key: key.value().to_string(),
+                    }));
                 }
-                let score = stored
-                    .iter()
-                    .zip(&embedding)
-                    .map(|(left, right)| left * right)
-                    .sum::<f32>();
-                scored.push((key.value().to_string(), score));
             }
 
-            // Exact scan/sort is the deliberate baseline; add ANN only after
-            // measured collection-scale latency warrants its index lifecycle complexity.
-            scored.sort_by(|left, right| right.1.total_cmp(&left.1));
-            scored.truncate(limit);
+            let mut scored: Vec<ScoredKey> = top_k.into_iter().map(|Reverse(item)| item).collect();
+            scored.sort_by(|left, right| right.score.total_cmp(&left.score));
 
             let metadata = transaction
                 .open_table(METADATA)
                 .map_err(|error| storage_error("open vector metadata", error))?;
             scored
                 .into_iter()
-                .map(|(key, score)| {
+                .map(|ScoredKey { key, score }| {
                     let value = metadata
                         .get(key.as_str())
                         .map_err(|error| storage_error("read vector metadata", error))?
@@ -472,19 +488,74 @@ fn encode_embedding(embedding: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-fn decode_embedding(bytes: &[u8]) -> Result<Vec<f32>, DomainError> {
+struct ScoredKey {
+    score: f32,
+    key: String,
+}
+
+impl PartialEq for ScoredKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.total_cmp(&other.score) == Ordering::Equal && self.key == other.key
+    }
+}
+
+impl Eq for ScoredKey {}
+
+impl PartialOrd for ScoredKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScoredKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.key.cmp(&self.key))
+    }
+}
+
+/// Validates and computes the dot product directly over little-endian `f32` bytes without
+/// allocating an intermediate `Vec<f32>` per stored vector.
+fn dot_product_encoded_embedding(
+    bytes: &[u8],
+    query: &[f32],
+    key: &str,
+) -> Result<f32, DomainError> {
     let (chunks, remainder) = bytes.as_chunks::<4>();
     if !remainder.is_empty() {
         return Err(DomainError::InternalError(
             "Vector index contains malformed embedding bytes".to_string(),
         ));
     }
-    let embedding = chunks
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect::<Vec<_>>();
-    validate_embedding(&embedding)?;
-    Ok(embedding)
+    if chunks.is_empty() {
+        return Err(DomainError::InvalidData(
+            "Embedding must not be empty".to_string(),
+        ));
+    }
+    if chunks.len() != query.len() {
+        return Err(DomainError::InternalError(format!(
+            "Vector index contains an invalid dimension for key {key}"
+        )));
+    }
+    let mut dot = 0.0f32;
+    let mut norm_sq = 0.0f64;
+    for (chunk, &q) in chunks.iter().zip(query) {
+        let value = f32::from_le_bytes(*chunk);
+        if !value.is_finite() {
+            return Err(DomainError::InvalidData(
+                "Embedding contains a non-finite value".to_string(),
+            ));
+        }
+        norm_sq += f64::from(value).powi(2);
+        dot += value * q;
+    }
+    if norm_sq <= f64::EPSILON {
+        return Err(DomainError::InvalidData(
+            "Embedding must not be a zero vector".to_string(),
+        ));
+    }
+    Ok(dot)
 }
 
 fn storage_error(action: &str, error: impl std::fmt::Display) -> DomainError {

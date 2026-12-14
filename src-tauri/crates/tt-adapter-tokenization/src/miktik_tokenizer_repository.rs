@@ -59,7 +59,10 @@ const DOWNLOAD_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 /// so a message counts its framing and one token more.
 const SILLYTAVERN_REPLY_TOKENS: usize = 3;
 /// The bytes of segment text whose estimates each tokenizer keeps.
-const SEGMENT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const SEGMENT_CACHE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of compiled tokenizers kept resident in memory simultaneously; least-recently
+/// used entries demote to `Evicted` and reload from their on-disk `.mtk` artifact on demand.
+const MAX_RESIDENT_TOKENIZERS: usize = 2;
 
 #[derive(Clone, Copy)]
 enum ResourceCompression {
@@ -91,13 +94,16 @@ struct TokenizerSource {
 }
 
 enum TokenizerState {
-    Ready(Arc<Tokenizer>),
+    Ready {
+        tokenizer: Arc<Tokenizer>,
+        last_used: Instant,
+    },
+    /// Previously prepared and persisted to disk as `.mtk`, evicted from RAM to cap resident
+    /// memory. Subsequent calls reload the artifact on demand without re-downloading.
+    Evicted,
     /// The source could not be downloaded: until `retry_at`, estimates use the fallback tokenizer
     /// and exact methods fail with `error`.
-    Unavailable {
-        error: String,
-        retry_at: Instant,
-    },
+    Unavailable { error: String, retry_at: Instant },
 }
 
 /// Why a tokenizer could not be prepared.
@@ -288,16 +294,94 @@ impl MiktikTokenizerRepository {
     fn is_settled(&self, model: &Model) -> bool {
         let states = self.read_states();
         match states.get(model.id()) {
-            Some(TokenizerState::Ready(_)) => true,
+            Some(TokenizerState::Ready { .. } | TokenizerState::Evicted) => true,
             Some(TokenizerState::Unavailable { retry_at, .. }) => {
                 Instant::now() < *retry_at
                     && matches!(
                         states.get(Self::fallback().id()),
-                        Some(TokenizerState::Ready(_))
+                        Some(TokenizerState::Ready { .. } | TokenizerState::Evicted)
                     )
             }
             None => false,
         }
+    }
+
+    fn insert_ready_and_enforce_cap(&self, model_id: &'static str, tokenizer: Arc<Tokenizer>) {
+        let mut states = self.write_states();
+        states.insert(
+            model_id,
+            TokenizerState::Ready {
+                tokenizer,
+                last_used: Instant::now(),
+            },
+        );
+        let ready_count = states
+            .values()
+            .filter(|state| matches!(state, TokenizerState::Ready { .. }))
+            .count();
+        if ready_count > MAX_RESIDENT_TOKENIZERS {
+            let mut to_evict = ready_count - MAX_RESIDENT_TOKENIZERS;
+            while to_evict > 0 {
+                let victim = states
+                    .iter()
+                    .filter(|(id, state)| {
+                        **id != model_id && matches!(state, TokenizerState::Ready { .. })
+                    })
+                    .min_by_key(|(_, state)| match state {
+                        TokenizerState::Ready { last_used, .. } => *last_used,
+                        _ => Instant::now(),
+                    })
+                    .map(|(id, _)| *id);
+                let Some(victim_id) = victim else {
+                    break;
+                };
+                states.insert(victim_id, TokenizerState::Evicted);
+                to_evict -= 1;
+            }
+        }
+    }
+
+    fn reload_evicted(&self, model: &'static Model) -> Result<Arc<Tokenizer>, DomainError> {
+        let id = model.id();
+        let source = Self::source(model).ok_or_else(|| {
+            DomainError::NotFound(format!("No tokenizer source is known for '{id}'"))
+        })?;
+        let artifact_path = self.artifact_path(model, source);
+        let artifact = std::fs::read(&artifact_path).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to reload evicted tokenizer artifact '{}': {error}",
+                artifact_path.display()
+            ))
+        })?;
+        let tokenizer = load(model, artifact)
+            .map_err(|error| tokenizer_error("reload the compiled tokenizer", id, error))?;
+        self.insert_ready_and_enforce_cap(id, Arc::clone(&tokenizer));
+        Ok(tokenizer)
+    }
+
+    fn acquire_ready(&self, model: &'static Model) -> Result<Arc<Tokenizer>, DomainError> {
+        let id = model.id();
+        let evicted = {
+            let states = self.read_states();
+            match states.get(id) {
+                Some(TokenizerState::Ready { tokenizer, .. }) => return Ok(Arc::clone(tokenizer)),
+                Some(TokenizerState::Evicted) => true,
+                Some(TokenizerState::Unavailable { error, .. }) => {
+                    return Err(DomainError::InternalError(format!(
+                        "The tokenizer for '{id}' is unavailable: {error}"
+                    )));
+                }
+                None => {
+                    return Err(DomainError::InternalError(format!(
+                        "The tokenizer for '{id}' is not prepared"
+                    )));
+                }
+            }
+        };
+        if evicted {
+            return self.reload_evicted(model);
+        }
+        unreachable!()
     }
 
     /// Estimates with the tokenizer for the name: the model's own, or the fallback tokenizer while
@@ -308,24 +392,15 @@ impl MiktikTokenizerRepository {
         estimate: impl FnOnce(&Tokenizer) -> T,
     ) -> Result<Estimated<T>, DomainError> {
         let model = Self::resolve(name);
-        let (tokenizer, fallback) = {
+        let fallback = {
             let states = self.read_states();
-            let fallback = matches!(
+            matches!(
                 states.get(model.id()),
                 Some(TokenizerState::Unavailable { .. })
-            );
-            let id = if fallback {
-                Self::fallback().id()
-            } else {
-                model.id()
-            };
-            let Some(TokenizerState::Ready(tokenizer)) = states.get(id) else {
-                return Err(DomainError::InternalError(format!(
-                    "The tokenizer for '{id}' is not prepared"
-                )));
-            };
-            (Arc::clone(tokenizer), fallback)
+            )
         };
+        let target_model = if fallback { Self::fallback() } else { model };
+        let tokenizer = self.acquire_ready(target_model)?;
         Ok(Estimated {
             value: estimate(&tokenizer),
             fallback,
@@ -334,16 +409,7 @@ impl MiktikTokenizerRepository {
 
     /// The model's own tokenizer, which exact methods need.
     fn exact(&self, name: &str) -> Result<Arc<Tokenizer>, DomainError> {
-        let id = Self::resolve(name).id();
-        match self.read_states().get(id) {
-            Some(TokenizerState::Ready(tokenizer)) => Ok(Arc::clone(tokenizer)),
-            Some(TokenizerState::Unavailable { error, .. }) => Err(DomainError::InternalError(
-                format!("The tokenizer for '{id}' is unavailable: {error}"),
-            )),
-            None => Err(DomainError::InternalError(format!(
-                "The tokenizer for '{id}' is not prepared"
-            ))),
-        }
+        self.acquire_ready(Self::resolve(name))
     }
 
     /// Loads the model's artifact, compiling it first when there is none or it does not load.
@@ -504,7 +570,7 @@ impl MiktikTokenizerRepository {
         let mut states = self.write_states();
         if !matches!(
             states.get(model.id()),
-            Some(TokenizerState::Ready(current)) if Arc::ptr_eq(current, tokenizer)
+            Some(TokenizerState::Ready { tokenizer: current, .. }) if Arc::ptr_eq(current, tokenizer)
         ) {
             return;
         }
@@ -561,8 +627,7 @@ impl TokenizerRepository for MiktikTokenizerRepository {
 
         match self.prepare(model).await {
             Ok(tokenizer) => {
-                self.write_states()
-                    .insert(model.id(), TokenizerState::Ready(tokenizer));
+                self.insert_ready_and_enforce_cap(model.id(), tokenizer);
                 Ok(())
             }
             Err(PrepareError::Download(error)) => {
@@ -596,6 +661,18 @@ impl TokenizerRepository for MiktikTokenizerRepository {
         tokenizer
             .decode(token_ids)
             .map_err(|error| self.exact_error("decode token ids", &tokenizer, error))
+    }
+
+    fn decode_chunks(&self, model: &str, token_ids: &[u32]) -> Result<Vec<String>, DomainError> {
+        let tokenizer = self.exact(model)?;
+        Ok(token_ids
+            .iter()
+            .map(|id| {
+                tokenizer
+                    .decode(&[*id])
+                    .unwrap_or_else(|_| "\u{fffd}".to_string())
+            })
+            .collect())
     }
 
     fn estimate_messages(
@@ -1126,5 +1203,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn resident_tokenizers_are_capped_and_reload_from_artifact_on_eviction() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repository = prepared(temp.path(), &["gpt-4o", "claude", "deepseek"]).await;
+
+        let ready_count = repository
+            .read_states()
+            .values()
+            .filter(|state| matches!(state, super::TokenizerState::Ready { .. }))
+            .count();
+        assert_eq!(ready_count, super::MAX_RESIDENT_TOKENIZERS);
+
+        // Even the evicted model transparently reloads from its persisted .mtk artifact.
+        let count = repository
+            .estimate_text("gpt-4o", "hello world")
+            .expect("evicted tokenizer should reload transparently");
+        assert!(count.value > 0);
+        let chunks = repository
+            .decode_chunks("gpt-4o", &repository.encode("gpt-4o", "hello").unwrap())
+            .expect("batch chunk decode");
+        assert!(!chunks.is_empty());
     }
 }

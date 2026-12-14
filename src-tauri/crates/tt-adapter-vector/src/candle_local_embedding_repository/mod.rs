@@ -1,9 +1,11 @@
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
 
 use tt_adapter_http::{HttpClientPool, PinnedFile, PinnedFileCache};
 use tt_domain::errors::DomainError;
@@ -25,6 +27,7 @@ mod progress;
 
 /// Changing the truncation limit requires a new index profile for every affected model.
 const MAX_TOKENS: usize = 8_192;
+const DEFAULT_IDLE_UNLOAD_TTL: Duration = Duration::from_secs(300);
 
 type EmbeddingResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -40,6 +43,10 @@ pub struct CandleLocalEmbeddingRepository {
     downloads: Arc<dyn LocalModelDownloadEventPublisher>,
     /// Inference holds a read guard until the blocking task finishes; only then can a switch unload it.
     loaded: Arc<RwLock<Option<LoadedModel>>>,
+    /// Serializes heavy CPU embedding inference to prevent concurrent peak RAM multiplication.
+    inference_gate: Arc<Semaphore>,
+    idle_ttl: Duration,
+    activity_generation: Arc<AtomicU64>,
 }
 
 impl CandleLocalEmbeddingRepository {
@@ -48,11 +55,46 @@ impl CandleLocalEmbeddingRepository {
         http_clients: Arc<HttpClientPool>,
         downloads: Arc<dyn LocalModelDownloadEventPublisher>,
     ) -> Self {
+        Self::with_idle_unload(cache_dir, http_clients, downloads, DEFAULT_IDLE_UNLOAD_TTL)
+    }
+
+    pub fn with_idle_unload(
+        cache_dir: PathBuf,
+        http_clients: Arc<HttpClientPool>,
+        downloads: Arc<dyn LocalModelDownloadEventPublisher>,
+        idle_ttl: Duration,
+    ) -> Self {
         Self {
             files: PinnedFileCache::new(cache_dir, http_clients),
             downloads,
             loaded: Arc::new(RwLock::new(None)),
+            inference_gate: Arc::new(Semaphore::new(1)),
+            idle_ttl,
+            activity_generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn schedule_idle_unload(&self) {
+        if self.idle_ttl.is_zero() {
+            return;
+        }
+        let expected_generation = self.activity_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let loaded = Arc::clone(&self.loaded);
+        let generation = Arc::clone(&self.activity_generation);
+        let ttl = self.idle_ttl;
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            if generation.load(Ordering::Acquire) != expected_generation {
+                return;
+            }
+            if let Ok(mut guard) = loaded.try_write()
+                && generation.load(Ordering::Acquire) == expected_generation
+                && guard.is_some()
+            {
+                *guard = None;
+                tracing::info!("Unloaded idle local embedding model after {:?}", ttl);
+            }
+        });
     }
 
     async fn embedder(&self, model: LocalEmbeddingModel) -> Result<EmbedderGuard, DomainError> {
@@ -131,8 +173,17 @@ impl LocalEmbeddingRepository for CandleLocalEmbeddingRepository {
             texts,
             is_query,
         } = request;
+        self.activity_generation.fetch_add(1, Ordering::AcqRel);
+        let _permit = self
+            .inference_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                DomainError::InternalError("Local embedding inference gate closed".to_string())
+            })?;
         let embedder = self.embedder(model).await?;
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             texts
                 .iter()
                 .map(|text| embedder.embed(text, is_query))
@@ -147,6 +198,8 @@ impl LocalEmbeddingRepository for CandleLocalEmbeddingRepository {
                 "Local embedding inference failed for {}: {error}",
                 model.id()
             ))
-        })
+        });
+        self.schedule_idle_unload();
+        result
     }
 }

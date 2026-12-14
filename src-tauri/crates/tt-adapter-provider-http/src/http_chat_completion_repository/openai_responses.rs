@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::HeaderName;
@@ -32,9 +33,17 @@ type ResponsesWsStream = tokio_tungstenite::WebSocketStream<reqwest::Upgraded>;
 const OPERATION_GENERATE_STREAM_HTTP: &str = "generate_stream_http";
 const OPERATION_GENERATE_PERSISTENT_WS: &str = "generate_persistent_ws";
 
+const MAX_WS_SESSIONS: usize = 8;
+const WS_SESSION_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
+
+struct PooledWsSession {
+    session: Arc<Mutex<ResponsesWsSession>>,
+    last_used: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct ResponsesWsSessionPool {
-    sessions: Mutex<HashMap<String, Arc<Mutex<ResponsesWsSession>>>>,
+    sessions: Mutex<HashMap<String, PooledWsSession>>,
 }
 
 struct ResponsesWsSession {
@@ -53,7 +62,25 @@ impl ResponsesWsSessionPool {
         handshake: ProviderRequest,
     ) -> Result<Arc<Mutex<ResponsesWsSession>>, DomainError> {
         let (client, transport_revision) = repository.websocket_client(config)?;
-        let open = self.sessions.lock().await.get(session_id).cloned();
+        let (open, evicted) = {
+            let mut sessions = self.sessions.lock().await;
+            let mut evicted = Vec::new();
+            sessions.retain(|id, entry| {
+                let keep = id == session_id || entry.last_used.elapsed() < WS_SESSION_IDLE_TTL;
+                if !keep {
+                    evicted.push(Arc::clone(&entry.session));
+                }
+                keep
+            });
+            let open = sessions.get_mut(session_id).map(|entry| {
+                entry.last_used = Instant::now();
+                Arc::clone(&entry.session)
+            });
+            (open, evicted)
+        };
+        for stale in evicted {
+            let _ = stale.lock().await.close().await;
+        }
         if let Some(session) = open {
             let reusable = {
                 let session = session.lock().await;
@@ -70,17 +97,42 @@ impl ResponsesWsSessionPool {
             transport_revision,
             socket,
         }));
-        self.sessions
-            .lock()
-            .await
-            .insert(session_id.to_string(), session.clone());
+        let evicted = {
+            let mut sessions = self.sessions.lock().await;
+            let mut evicted = Vec::new();
+            while sessions.len() >= MAX_WS_SESSIONS && !sessions.contains_key(session_id) {
+                let Some(oldest_id) = sessions
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(id, _)| id.clone())
+                else {
+                    break;
+                };
+                if let Some(removed) = sessions.remove(&oldest_id) {
+                    evicted.push(removed.session);
+                }
+            }
+            if let Some(previous) = sessions.insert(
+                session_id.to_string(),
+                PooledWsSession {
+                    session: session.clone(),
+                    last_used: Instant::now(),
+                },
+            ) {
+                evicted.push(previous.session);
+            }
+            evicted
+        };
+        for stale in evicted {
+            let _ = stale.lock().await.close().await;
+        }
         Ok(session)
     }
 
     pub(super) async fn close(&self, session_id: &str) {
-        let session = self.sessions.lock().await.remove(session_id);
-        if let Some(session) = session {
-            let close_result = session.lock().await.close().await;
+        let entry = self.sessions.lock().await.remove(session_id);
+        if let Some(entry) = entry {
+            let close_result = entry.session.lock().await.close().await;
             if let Err(error) = close_result {
                 tracing::warn!(
                     session_id,

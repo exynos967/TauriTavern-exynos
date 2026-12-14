@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tt_domain::models::upstream_failure::UpstreamFailure;
@@ -12,6 +13,8 @@ use crate::errors::ApplicationError;
 const READ_BATCH_SIZE: usize = 64;
 const MAX_REPLAY_BYTES: usize = 16 * 1024 * 1024;
 const PROVIDER_DONE_SENTINEL: &str = "[DONE]";
+const FINISHED_STREAM_RETENTION: Duration = Duration::from_secs(5 * 60);
+const MAX_RETAINED_STREAMS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamAppendOutcome {
@@ -30,6 +33,7 @@ impl StreamSessionRegistry {
         &self,
         stream_id: &str,
     ) -> Result<watch::Receiver<bool>, ApplicationError> {
+        self.reap_stale_finished_streams().await;
         let mut active = self.active.write().await;
         if active.contains_key(stream_id) {
             return Err(ApplicationError::Conflict(format!(
@@ -40,6 +44,42 @@ impl StreamSessionRegistry {
         let (session, cancel) = StreamSession::new();
         active.insert(stream_id.to_string(), Arc::new(session));
         Ok(cancel)
+    }
+
+    async fn reap_stale_finished_streams(&self) {
+        let candidates: Vec<(String, Arc<StreamSession>)> = {
+            let active = self.active.read().await;
+            if active.is_empty() {
+                return;
+            }
+            active
+                .iter()
+                .map(|(id, session)| (id.clone(), Arc::clone(session)))
+                .collect()
+        };
+        let mut finished = Vec::new();
+        let mut expired_ids = Vec::new();
+        for (id, session) in candidates {
+            let ended_at = session.state.lock().await.ended_at;
+            if let Some(ended_at) = ended_at {
+                if ended_at.elapsed() >= FINISHED_STREAM_RETENTION {
+                    expired_ids.push(id);
+                } else {
+                    finished.push((id, ended_at));
+                }
+            }
+        }
+        let mut active = self.active.write().await;
+        for id in expired_ids {
+            active.remove(&id);
+        }
+        if active.len() >= MAX_RETAINED_STREAMS && !finished.is_empty() {
+            finished.sort_by_key(|(_, ended_at)| *ended_at);
+            let excess = active.len().saturating_sub(MAX_RETAINED_STREAMS - 1);
+            for (id, _) in finished.into_iter().take(excess) {
+                active.remove(&id);
+            }
+        }
     }
 
     pub(super) async fn read(
@@ -151,6 +191,7 @@ impl StreamSession {
                 .events
                 .push_back(GenerationStreamEventDto::Done { seq });
             state.status = GenerationStreamStatusDto::Done;
+            state.ended_at = Some(Instant::now());
         }
 
         drop(state);
@@ -174,6 +215,7 @@ impl StreamSession {
             .events
             .push_back(GenerationStreamEventDto::Done { seq });
         state.status = GenerationStreamStatusDto::Done;
+        state.ended_at = Some(Instant::now());
         drop(state);
         self.wake_reader();
     }
@@ -192,6 +234,7 @@ impl StreamSession {
             details,
         });
         state.status = GenerationStreamStatusDto::Error;
+        state.ended_at = Some(Instant::now());
         drop(state);
         self.wake_reader();
     }
@@ -201,6 +244,7 @@ impl StreamSession {
         let was_running = state.status == GenerationStreamStatusDto::Running;
         if was_running {
             state.status = GenerationStreamStatusDto::Cancelled;
+            state.ended_at = Some(Instant::now());
         }
         drop(state);
 
@@ -273,6 +317,7 @@ struct StreamSessionState {
     delivered_seq: u64,
     acknowledged_seq: u64,
     buffered_bytes: usize,
+    ended_at: Option<Instant>,
 }
 
 impl Default for StreamSessionState {
@@ -284,6 +329,7 @@ impl Default for StreamSessionState {
             delivered_seq: 0,
             acknowledged_seq: 0,
             buffered_bytes: 0,
+            ended_at: None,
         }
     }
 }

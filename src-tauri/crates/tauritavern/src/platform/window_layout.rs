@@ -63,7 +63,12 @@ pub async fn set_backdrop(
         };
         let renderer = app
             .state::<std::sync::Arc<tt_adapter_media::window_backdrop::WindowBackdropRenderer>>();
-        let strips = renderer.render(target.window.clone(), wallpaper).await?;
+        let Some(strips) = renderer
+            .render_if_latest(target.window.clone(), wallpaper)
+            .await?
+        else {
+            return Ok(());
+        };
         native::apply_backdrop(app, target, strips).await
     }
     #[cfg(desktop)]

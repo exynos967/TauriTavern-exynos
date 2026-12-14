@@ -25,6 +25,18 @@ pub trait TokenizerRepository: Send + Sync {
 
     fn decode(&self, model: &str, token_ids: &[u32]) -> Result<String, DomainError>;
 
+    /// Decodes each token id independently for display chunks, replacing incomplete UTF-8 fragments
+    /// with `U+FFFD` while holding at most one lookup lock.
+    fn decode_chunks(&self, model: &str, token_ids: &[u32]) -> Result<Vec<String>, DomainError> {
+        Ok(token_ids
+            .iter()
+            .map(|id| {
+                self.decode(model, &[*id])
+                    .unwrap_or_else(|_| "\u{fffd}".to_string())
+            })
+            .collect())
+    }
+
     /// Estimates each request, a list of OpenAI-style messages, with the tokens that frame each
     /// message and the reply.
     fn estimate_messages(
