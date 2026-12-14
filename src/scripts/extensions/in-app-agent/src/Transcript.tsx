@@ -3,7 +3,11 @@ import type { AssistantSnapshot } from './controller';
 import type { AssistantActions, AssistantController } from './host';
 import { CopyButton, Disclosure, ErrorNotice, Icon, Markdown, formatDuration, formatTick, useNow } from './components';
 import { tr, type MessageKey } from './i18n';
-import { VIRTUALIZE_RUN_THRESHOLD, computeRunWindow, mergeMeasuredRunHeights, type TranscriptViewport } from './transcript-window';
+import {
+    VIRTUALIZE_RUN_THRESHOLD, capturePagingAnchor, captureVisibleRunAnchor, computeRunWindow, measureTranscriptLayout,
+    mergeMeasuredRunHeights, nextViewportOnScroll, restoreVisibleRunAnchor, syncViewportLayout,
+    type PagingAnchor, type TranscriptViewport, type VisibleRunAnchor,
+} from './transcript-window';
 
 type Part = TauriTavernAgentModelContentPart;
 type Call = Extract<Part, { type: 'toolCall' }>['call'];
@@ -340,11 +344,13 @@ export function Transcript({ snapshot, controller, actions, visible }: {
     const [linkError, setLinkError] = useState<unknown>(null);
     const [initialSeq] = useState(() => snapshot.messages.at(-1)?.seq ?? 0);
     const lastMessageSeq = useRef(snapshot.messages.at(-1)?.seq ?? 0);
-    const anchor = useRef<{ seq: string; offset: number; firstSeq: number } | null>(null);
+    const anchor = useRef<PagingAnchor | null>(null);
+    const scrollAnchor = useRef<VisibleRunAnchor | null>(null);
+    const expectedAdjustedScrollTop = useRef<number | null>(null);
     const [expandOverride, setExpandOverride] = useState<ReadonlyMap<string, boolean>>(new Map());
     const [runHeights, setRunHeights] = useState<ReadonlyMap<string, number>>(() => new Map());
     const [viewport, setViewport] = useState<TranscriptViewport>({
-        scrollTop: 0, viewportHeight: 600, pinnedToBottom: true, anchorRunId: null,
+        scrollTop: 0, viewportHeight: 600, gapPx: 0, leadingOffsetPx: 0, pinnedToBottom: true, anchorRunId: null,
     });
     const toggle = useCallback((runId: string, expanded: boolean) => setExpandOverride(prev => new Map(prev).set(runId, !expanded)), []);
     const derive = useMemo(() => createRunDerivation(), []);
@@ -370,6 +376,10 @@ export function Transcript({ snapshot, controller, actions, visible }: {
         let frame = 0;
         const observer = new ResizeObserver(() => {
             if (runs.length > VIRTUALIZE_RUN_THRESHOLD) {
+                if (!following.current && !anchor.current && !scrollAnchor.current) {
+                    scrollAnchor.current = captureVisibleRunAnchor(root);
+                }
+                setViewport(prev => syncViewportLayout(root, prev));
                 setRunHeights(prev => mergeMeasuredRunHeights(root, prev));
             }
             if (!following.current || frame) return;
@@ -393,39 +403,31 @@ export function Transcript({ snapshot, controller, actions, visible }: {
         lastMessageSeq.current = snapshot.messages.at(-1)?.seq ?? 0;
         if (anchor.current && (snapshot.messages[0]?.seq ?? Infinity) < anchor.current.firstSeq) {
             const item = root.querySelector<HTMLElement>(`[data-message-seq="${anchor.current.seq}"]`);
-            if (item) root.scrollTop += item.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.current.offset;
+            if (item) {
+                root.scrollTop += item.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.current.offset;
+                expectedAdjustedScrollTop.current = root.scrollTop;
+            }
             anchor.current = null;
+            scrollAnchor.current = null;
         } else if (!anchor.current && following.current) {
+            scrollAnchor.current = null;
             root.scrollTop = root.scrollHeight;
+        } else if (!anchor.current && scrollAnchor.current) {
+            const saved = scrollAnchor.current;
+            scrollAnchor.current = null;
+            if (restoreVisibleRunAnchor(root, saved)) expectedAdjustedScrollTop.current = root.scrollTop;
         }
-    }, [snapshot.messages, snapshot.responses, visible, windowSlice.start, windowSlice.end]);
+    }, [snapshot.messages, snapshot.responses, visible, windowSlice.start, windowSlice.end, windowSlice.topSpacer, runHeights]);
     async function loadOlder() {
         const root = scroller.current;
-        let anchorRunId: string | null = null;
-        if (root) {
-            const rootTop = root.getBoundingClientRect().top;
-            let first: HTMLElement | null = null;
-            let firstTop = 0;
-            // Collapsed content keeps its boxes until the collapse finishes; exclude it from paging anchors.
-            for (const item of root.querySelectorAll<HTMLElement>('[data-message-seq]')) {
-                if (item.closest('[aria-hidden="true"]')) continue;
-                const rect = item.getBoundingClientRect();
-                if (rect.bottom > rootTop && rect.height > 0) {
-                    first = item;
-                    firstTop = rect.top;
-                    break;
-                }
-            }
-            const seq = first?.dataset.messageSeq;
-            anchorRunId = first?.closest<HTMLElement>('.ttia-run[data-run-id]')?.dataset.runId ?? null;
-            if (first && seq) anchor.current = { seq, offset: firstTop - rootTop, firstSeq: snapshot.messages[0]?.seq ?? 0 };
-        }
+        const captured = root ? capturePagingAnchor(root, snapshot.messages[0]?.seq ?? 0) : null;
+        if (captured) anchor.current = captured;
         following.current = false; setLoadingOlder(true); setPageError(null);
+        const layout = root ? measureTranscriptLayout(root) : { gapPx: 0, leadingOffsetPx: 0 };
         setViewport(prev => ({
-            scrollTop: root?.scrollTop ?? prev.scrollTop,
-            viewportHeight: root?.clientHeight || prev.viewportHeight,
-            pinnedToBottom: false,
-            anchorRunId,
+            scrollTop: root?.scrollTop ?? prev.scrollTop, viewportHeight: root?.clientHeight || prev.viewportHeight,
+            gapPx: layout.gapPx || prev.gapPx, leadingOffsetPx: layout.leadingOffsetPx,
+            pinnedToBottom: false, anchorRunId: captured?.runId ?? null,
         }));
         try { await controller.loadOlder(); } catch (error) { anchor.current = null; setPageError(error); }
         finally { setLoadingOlder(false); }
@@ -447,16 +449,18 @@ export function Transcript({ snapshot, controller, actions, visible }: {
             }} onScroll={() => {
                 const root = scroller.current;
                 if (!root) return;
+                if (expectedAdjustedScrollTop.current !== null) {
+                    const expected = expectedAdjustedScrollTop.current;
+                    expectedAdjustedScrollTop.current = null;
+                    if (Math.abs(root.scrollTop - expected) < 0.5) return;
+                }
                 const nextFollowing = root.scrollHeight - root.clientHeight - root.scrollTop < 40;
                 following.current = nextFollowing;
                 setAway(prev => prev === !nextFollowing ? prev : !nextFollowing);
                 if (runs.length > VIRTUALIZE_RUN_THRESHOLD) {
-                    const nextViewport: TranscriptViewport = {
-                        scrollTop: root.scrollTop, viewportHeight: root.clientHeight || 600,
-                        pinnedToBottom: nextFollowing, anchorRunId: null,
-                    };
-                    const nextWindow = computeRunWindow(runIds, runHeights, nextViewport);
-                    if (nextWindow.start !== windowSlice.start || nextWindow.end !== windowSlice.end || viewport.pinnedToBottom !== nextFollowing) {
+                    const nextViewport = nextViewportOnScroll(root, runIds, runHeights, viewport, windowSlice, nextFollowing);
+                    if (nextViewport) {
+                        if (!nextFollowing) scrollAnchor.current = captureVisibleRunAnchor(root);
                         setViewport(nextViewport);
                     }
                 }
@@ -466,14 +470,14 @@ export function Transcript({ snapshot, controller, actions, visible }: {
                     onClick={() => { void loadOlder(); }}>{loadingOlder ? tr('loading') : tr('older')}</button>}
                 {pageError != null && <ErrorNotice error={pageError} retry={() => { void loadOlder(); }} />}
                 {linkError != null && <ErrorNotice error={linkError} />}
-                {windowSlice.topSpacer > 0 && <div className="ttia-virtual-spacer" aria-hidden="true" style={{ height: `${windowSlice.topSpacer}px` }} />}
+                {windowSlice.hasTopSpacer && <div className="ttia-virtual-spacer" aria-hidden="true" style={{ height: `${windowSlice.topSpacer}px`, flexShrink: 0 }} />}
                 {visibleRuns.map((run, localIndex) => {
                     const index = windowSlice.start + localIndex;
                     const isCurrent = run.runId === currentId;
                     return <RunView key={run.runId} run={run} current={isCurrent ? current : undefined} initialSeq={initialSeq} actions={actions} onToggle={toggle}
                         expanded={expandOverride.get(run.runId) ?? ((isCurrent && Boolean(current?.active)) || index === runs.length - 1)} />;
                 })}
-                {windowSlice.bottomSpacer > 0 && <div className="ttia-virtual-spacer" aria-hidden="true" style={{ height: `${windowSlice.bottomSpacer}px` }} />}
+                {windowSlice.hasBottomSpacer && <div className="ttia-virtual-spacer" aria-hidden="true" style={{ height: `${windowSlice.bottomSpacer}px`, flexShrink: 0 }} />}
             </div>
         </div>
         {away && <button type="button" className="ttia-latest" onClick={() => {

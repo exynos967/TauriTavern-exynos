@@ -428,3 +428,60 @@ test('multi-page transcript caps mounted run DOM and preserves scroll anchor on 
     // Cleanup container.
     view.container.remove();
 });
+
+test('small incremental scrolling across virtualized runs preserves anchor, flex gap geometry, and never snaps back to bottom', async () => {
+    const h = harness();
+    const list: TauriTavernAgentSessionMessage[] = [];
+    for (let r = 0; r < 30; r += 1) {
+        const padding = r % 3 === 0 ? '\n\nExtra detail line '.repeat(5) : '';
+        list.push(
+            { seq: r * 2 + 1, runId: `run-${r}`, createdAt: '', message: { role: 'user', providerMetadata: null, parts: [{ type: 'text', text: `Prompt ${r}` }] } },
+            { seq: r * 2 + 2, runId: `run-${r}`, createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: `Answer ${r}${padding}` }] } },
+        );
+    }
+    h.publish({ messages: list, nextBeforeSeq: null });
+    const view = renderTranscript(h);
+    const { root } = view;
+    const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    await act(async () => { await nextFrame(); await nextFrame(); });
+
+    expect(root.scrollHeight - root.clientHeight).toBeGreaterThan(1000);
+    expect(root.scrollHeight - root.clientHeight - root.scrollTop).toBeLessThan(5);
+
+    await act(async () => {
+        root.scrollTop = Math.max(0, root.scrollTop - 50);
+        fireEvent.scroll(root);
+        await nextFrame();
+    });
+    expect(root.scrollHeight - root.clientHeight - root.scrollTop).toBeGreaterThanOrEqual(45);
+    expect(screen.queryByRole('button', { name: 'Back to latest' })).not.toBeNull();
+
+    const collectVisible = (target: Set<string>) => {
+        const rootRect = root.getBoundingClientRect();
+        for (const el of view.container.querySelectorAll<HTMLElement>('.ttia-run[data-run-id]')) {
+            const rect = el.getBoundingClientRect();
+            if (rect.bottom > rootRect.top && rect.top < rootRect.bottom && el.dataset.runId) target.add(el.dataset.runId);
+        }
+    };
+    const seenUp = new Set<string>();
+    collectVisible(seenUp);
+    for (let guard = 0; guard < 200 && root.scrollTop > 0; guard += 1) {
+        await act(async () => { root.scrollTop = Math.max(0, root.scrollTop - 50); fireEvent.scroll(root); await nextFrame(); });
+        expect(root.scrollHeight - root.clientHeight - root.scrollTop).toBeGreaterThan(40);
+        collectVisible(seenUp);
+    }
+    expect(root.scrollTop).toBe(0);
+    expect(seenUp.size).toBe(30);
+
+    const seenDown = new Set<string>();
+    collectVisible(seenDown);
+    for (let guard = 0; guard < 200 && root.scrollHeight - root.clientHeight - root.scrollTop >= 40; guard += 1) {
+        const maxTop = root.scrollHeight - root.clientHeight;
+        await act(async () => { root.scrollTop = Math.min(maxTop, root.scrollTop + 50); fireEvent.scroll(root); await nextFrame(); });
+        collectVisible(seenDown);
+    }
+    expect(root.scrollHeight - root.clientHeight - root.scrollTop).toBeLessThan(40);
+    expect(seenDown.has('run-29')).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Back to latest' })).toBeNull();
+    view.container.remove();
+});
