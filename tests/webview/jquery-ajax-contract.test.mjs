@@ -52,10 +52,16 @@ test('jQuery accepts text responses when dataType is omitted', async () => {
     expect(await completed(xhr)).toBe('OK');
 });
 
-for (const [label, createPayload] of [
-    ['ownedJsonResponse', () => ownedJsonResponse([{ name: 'Alice' }])],
-    ['materialized jsonResponse', () => jsonResponse([{ name: 'Alice' }])],
-    ['materialized textResponse', () => textResponse('hello')],
+for (const [label, createPayload, expectedText] of [
+    ['ownedJsonResponse', () => ownedJsonResponse([{ name: 'Alice' }]), '[{"name":"Alice"}]'],
+    ['materialized jsonResponse', () => jsonResponse([{ name: 'Alice' }]), '[{"name":"Alice"}]'],
+    ['materialized textResponse', () => textResponse('sample'), 'sample'],
+    ['raw streamed Response', () => new Response(new ReadableStream({
+        start(controller) {
+            controller.enqueue(new TextEncoder().encode('streamed'));
+            controller.close();
+        },
+    })), 'streamed'],
 ]) {
     test(`${label} rejects body reader, clones, and convenience readers consistently after abort`, async () => {
         const { frame, cleanup } = installInterceptors(async () => createPayload());
@@ -81,7 +87,21 @@ for (const [label, createPayload] of [
                 await expect(copyForText.text()).rejects.toMatchObject({ name: 'AbortError' });
             }
 
-            // 3. Clone created AFTER abort also rejects via reader and convenience methods.
+            // 3. Consuming one branch BEFORE abort still leaves unconsumed clones abortable via reader AND convenience methods.
+            {
+                const ac = new AbortController();
+                const res = await frame.fetch('/api/characters/all', { method: 'POST', signal: ac.signal });
+                const branchReader = res.clone();
+                const branchText = res.clone();
+                const branchNested = branchText.clone();
+                expect(await res.text()).toBe(expectedText);
+                ac.abort();
+                await expect(branchReader.body.getReader().read()).rejects.toMatchObject({ name: 'AbortError' });
+                await expect(branchText.text()).rejects.toMatchObject({ name: 'AbortError' });
+                await expect(branchNested.arrayBuffer()).rejects.toMatchObject({ name: 'AbortError' });
+            }
+
+            // 4. Clone created AFTER abort also rejects via reader and convenience methods.
             {
                 const ac = new AbortController();
                 const res = await frame.fetch('/api/characters/all', { method: 'POST', signal: ac.signal });
@@ -91,7 +111,8 @@ for (const [label, createPayload] of [
                 await expect(res.arrayBuffer()).rejects.toMatchObject({ name: 'AbortError' });
             }
 
-            // 4. Unaborted ownedJsonResponse preserves zero-serialization object identity on .json().
+            // 5. Unaborted ownedJsonResponse preserves zero-serialization object identity on .json(),
+            //    and cloned ownedJsonResponse lets both branches read independently without sharing mutations.
             if (label === 'ownedJsonResponse') {
                 const payload = [{ name: 'Direct' }];
                 const ownedHarness = installInterceptors(async () => ownedJsonResponse(payload));
@@ -101,6 +122,17 @@ for (const [label, createPayload] of [
                     expect(await res.json()).toBe(payload);
                 } finally {
                     ownedHarness.cleanup();
+                }
+
+                const cloneHarness = installInterceptors(async () => ownedJsonResponse([{ name: 'Cloned' }]));
+                try {
+                    const ac = new AbortController();
+                    const res = await cloneHarness.frame.fetch('/api/characters/all', { method: 'POST', signal: ac.signal });
+                    const copy = res.clone();
+                    expect(await res.json()).toEqual([{ name: 'Cloned' }]);
+                    expect(await copy.json()).toEqual([{ name: 'Cloned' }]);
+                } finally {
+                    cloneHarness.cleanup();
                 }
             }
         } finally {
