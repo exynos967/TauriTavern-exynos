@@ -195,7 +195,11 @@ export function createSameOriginIframeLogCapture({ push, formatConsoleArgs, isCo
             return;
         }
 
-        const getTarget = () => describeIframeTarget(iframe);
+        const iframeRef = typeof WeakRef === 'function' ? new WeakRef(iframe) : null;
+        const getTarget = () => {
+            const current = iframeRef ? iframeRef.deref() : iframe;
+            return current ? describeIframeTarget(current) : 'iframe:detached';
+        };
         installErrorCapture(win, getTarget);
         if (isConsoleCaptureEnabled()) {
             patchConsole(win, getTarget);
@@ -235,7 +239,7 @@ export function createSameOriginIframeLogCapture({ push, formatConsoleArgs, isCo
                         tryInstall(node);
                         continue;
                     }
-                    if (node instanceof HTMLElement) {
+                    if (node instanceof HTMLElement && node.childElementCount > 0) {
                         for (const iframe of node.querySelectorAll('iframe')) {
                             if (iframe instanceof HTMLIFrameElement) {
                                 tryInstall(iframe);
@@ -250,10 +254,13 @@ export function createSameOriginIframeLogCapture({ push, formatConsoleArgs, isCo
     }
 
     return Object.freeze({
-        install: () => {
-            installObserver();
+        install: ({ observeDom = true } = {}) => {
+            if (observeDom) {
+                installObserver();
+            }
             scan();
         },
+        observeIframe: tryInstall,
         scan,
         restore,
     });

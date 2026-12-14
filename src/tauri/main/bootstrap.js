@@ -49,7 +49,11 @@ import {
 } from './http-utils.js';
 import { registerRoutes } from './routes/index.js';
 import { isEmbeddedRuntimeTakeoverDisabled } from './services/embedded-runtime/embedded-runtime-profile-state.js';
-import { installFrontendLogCapture, setFrontendLogBackendForwardingEnabled } from './services/dev-logging/frontend-log-capture.js';
+import {
+    installFrontendLogCapture,
+    observeFrontendLogIframe,
+    setFrontendLogBackendForwardingEnabled,
+} from './services/dev-logging/frontend-log-capture.js';
 import { registerLifecycleFlushHandler } from './services/lifecycle/lifecycle-flush-service.js';
 import { preinstallPanelRuntime } from './services/panel-runtime/preinstall.js';
 import { runScheduledWebStorageCleanup } from './services/web-storage/web-storage.js';
@@ -178,6 +182,7 @@ function installSameOriginWindowPatches(interceptors, downloadBridge, { runtimeC
 
         iframeElement.addEventListener('load', patchFromIframe);
         patchFromIframe();
+        observeFrontendLogIframe(iframeElement);
     };
 
     const scanForIframes = (rootNode) => {
@@ -187,6 +192,11 @@ function installSameOriginWindowPatches(interceptors, downloadBridge, { runtimeC
 
         if (rootNode instanceof HTMLIFrameElement) {
             watchIframe(rootNode);
+            return;
+        }
+
+        if (rootNode.childElementCount === 0) {
+            return;
         }
 
         for (const iframeElement of rootNode.querySelectorAll('iframe')) {
@@ -252,7 +262,7 @@ export function bootstrapTauriMain() {
     const isMobile = isMobileHost();
     if (isMobile) installMobileRuntimeCompat();
 
-    installFrontendLogCapture();
+    installFrontendLogCapture({ observeIframes: false });
     installDialogPolyfillCoverage();
     if (isDesktopHost()) {
         installDesktopFullscreenShortcut();

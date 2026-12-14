@@ -504,9 +504,8 @@ function activatePreview(preBlock, shouldReplaceLastMessageByDefault) {
     } catch (error) {
         cancelDefaultReplacement();
         previewFrames.delete(previewId);
-        iframe.srcdoc = '';
-        iframe.removeAttribute('srcdoc');
         container.remove();
+        iframe.removeAttribute('srcdoc');
         preBlock.hidden = sourceWasHidden;
         throw error;
     }
@@ -520,9 +519,8 @@ function activatePreview(preBlock, shouldReplaceLastMessageByDefault) {
         cancelDefaultReplacement();
         collapseExpandedPreview(container);
         previewFrames.delete(previewId);
-        iframe.srcdoc = '';
-        iframe.removeAttribute('srcdoc');
         container.remove();
+        iframe.removeAttribute('srcdoc');
         preBlock.hidden = sourceWasHidden;
         previewExpansionStates.delete(container);
     };

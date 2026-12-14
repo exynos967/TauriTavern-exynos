@@ -246,3 +246,39 @@ for (const change of ['replacement', 'source attributes']) {
         }
     });
 }
+
+test('chat embedded-runtime adapter unregisters slots on .mes_text removal and clears parked iframes on CHAT_CHANGED', async () => {
+    const chat = createChat();
+    const { message, wrapper } = createJsrMessage({ mesid: '15' });
+    const mesText = document.createElement('div');
+    mesText.classList.add('mes_text');
+    mesText.append(wrapper);
+    message.append(mesText);
+    chat.append(message);
+
+    const { message: orphanedMessage, wrapper: orphanedWrapper, iframe: orphanedIframe } = createJsrMessage({ mesid: '16', orphaned: true });
+    chat.append(orphanedMessage);
+
+    const manager = createManagerStub({ maxSoftParkedIframes: 2, softParkTtlMs: 60_000 });
+    const handle = installChatEmbeddedRuntimeAdapters({ manager });
+    try {
+        const slotId = String(wrapper.dataset.ttRuntimeSlotId || '');
+        const parkedSlotId = String(orphanedWrapper.dataset.ttRuntimeSlotId || '');
+        expect(slotId).not.toBe('');
+        expect(parkedSlotId).not.toBe('');
+
+        mesText.remove();
+        orphanedIframe.remove();
+        await nextTask();
+        rs.advanceTimersToNextFrame();
+
+        expect(manager.calls.unregister).toContain(slotId);
+        expect(wrapper.dataset.ttRuntimeSlotId).toBeUndefined();
+
+        await eventSource.emit(event_types.CHAT_CHANGED);
+        expect(takeParkedManagedIframe(parkedSlotId)).toBeNull();
+    } finally {
+        dropParkedManagedIframe(String(orphanedWrapper.dataset.ttRuntimeSlotId || ''));
+        handle.dispose();
+    }
+});

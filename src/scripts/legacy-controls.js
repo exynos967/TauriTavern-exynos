@@ -82,31 +82,41 @@ function isNativeActionContent(control) {
     return control.localName !== 'label' && Boolean(control.parentElement?.closest('button,a[href],summary'));
 }
 
-/** @param {Element} control */
-function needsLegacyActivation(control) {
-    return isKeyboardInteractable(control) && !control.matches(nativeControls)
+/**
+ * @param {Element} control
+ * @param {boolean} [interactable]
+ */
+function needsLegacyActivation(control, interactable = isKeyboardInteractable(control)) {
+    return interactable && !control.matches(nativeControls)
         && !control.classList.contains(CONTROL_SHELL_CLASS) && !isEditable(control) && !isNativeActionContent(control);
 }
 
-/** @param {Element} control */
-function getFallbackRole(control) {
+/**
+ * @param {Element} control
+ * @param {boolean} [interactable]
+ */
+function getFallbackRole(control, interactable) {
     // Add semantics only to the neutral elements used by the old markup. This
     // leaves labels, headings, images and native controls with their own meaning.
-    if (!control.matches('div,span,i,a:not([href])') || control.classList.contains(CONTROL_SHELL_CLASS)
+    const tag = control.localName;
+    if ((tag !== 'div' && tag !== 'span' && tag !== 'i' && !(tag === 'a' && !control.hasAttribute('href')))
+        || control.classList.contains(CONTROL_SHELL_CLASS)
         || isEditable(control) || isNativeActionContent(control)) return null;
     // Menu groups are layout, even when an extension opts the wrapper into focus.
     if (control.matches('#extensionsMenu .extension_container')) return null;
     for (const [selector, role] of structuralRoles) {
         if (control.matches(selector)) return role;
     }
-    return isKeyboardInteractable(control) && !control.matches(rowSelectors) ? 'button' : null;
+    const isInteractable = interactable ?? isKeyboardInteractable(control);
+    return isInteractable && !control.matches(rowSelectors) ? 'button' : null;
 }
 
 /** @param {Element} control */
 function syncControl(control) {
+    const interactable = isKeyboardInteractable(control);
     const previousRole = inferredRoles.get(control);
     const currentRole = control.getAttribute('role');
-    const fallbackRole = getFallbackRole(control);
+    const fallbackRole = getFallbackRole(control, interactable);
     if (!control.hasAttribute('role') || currentRole === previousRole) {
         if (fallbackRole) {
             if (currentRole !== fallbackRole) control.setAttribute('role', fallbackRole);
@@ -119,11 +129,11 @@ function syncControl(control) {
         inferredRoles.delete(control);
     }
 
-    if (!isKeyboardInteractable(control)) return;
+    if (!interactable) return;
     if (!control.classList.contains(INTERACTABLE_CONTROL_CLASS)) {
         control.classList.add(INTERACTABLE_CONTROL_CLASS);
     }
-    if (!needsLegacyActivation(control)) {
+    if (!needsLegacyActivation(control, true)) {
         if (addedTabIndices.has(control) && control.getAttribute('tabindex') === '0') {
             control.removeAttribute('tabindex');
         }
@@ -145,7 +155,10 @@ function syncControl(control) {
 
 /** @param {Element|Document} root */
 function initializeSubtree(root) {
-    if (isElement(root)) syncControl(root);
+    if (isElement(root)) {
+        syncControl(root);
+        if (root.childElementCount === 0) return;
+    }
     root.querySelectorAll(`${interactableSelectors},${structuralSelectors}`).forEach(syncControl);
 }
 
@@ -188,28 +201,37 @@ export function initLegacyControls() {
     initializeSubtree(doc.body);
 
     const observer = new MutationObserver(mutations => {
+        /** @type {Set<Element> | null} */
+        let syncedAttrTargets = null;
         for (const mutation of mutations) {
             if (mutation.type === 'childList') {
                 for (const node of mutation.addedNodes) {
-                    if (isElement(node)) initializeSubtree(node);
+                    if (isElement(node) && node.isConnected) initializeSubtree(node);
                 }
                 continue;
             }
             const control = /** @type {Element} */ (mutation.target);
-            if (mutation.attributeName === 'href' && control.localName === 'a') {
+            if (!control.isConnected) continue;
+            const attrName = mutation.attributeName;
+            if (attrName === 'class') {
+                const nextClass = control.getAttribute('class');
+                if (nextClass === mutation.oldValue) continue;
+                const wasNotFocusable = mutation.oldValue?.split(/\s+/).includes(NOT_FOCUSABLE_CONTROL_CLASS) ?? false;
+                if (wasNotFocusable !== control.classList.contains(NOT_FOCUSABLE_CONTROL_CLASS)) {
+                    control.querySelectorAll(interactableSelectors).forEach(syncControl);
+                }
+            }
+            if (attrName === 'href' && control.localName === 'a') {
                 initializeSubtree(control);
             } else {
+                if (!syncedAttrTargets) syncedAttrTargets = new Set();
+                if (syncedAttrTargets.has(control)) continue;
+                syncedAttrTargets.add(control);
                 syncControl(control);
             }
             // Labels can proxy controls elsewhere in the document.
             if ('labels' in control) {
                 for (const label of /** @type {HTMLInputElement} */ (control).labels ?? []) syncControl(label);
-            }
-            if (mutation.attributeName === 'class') {
-                const wasNotFocusable = mutation.oldValue?.split(/\s+/).includes(NOT_FOCUSABLE_CONTROL_CLASS) ?? false;
-                if (wasNotFocusable !== control.classList.contains(NOT_FOCUSABLE_CONTROL_CLASS)) {
-                    control.querySelectorAll(interactableSelectors).forEach(syncControl);
-                }
             }
         }
     });

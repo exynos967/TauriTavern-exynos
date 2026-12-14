@@ -4,7 +4,7 @@ import { eventSource, event_types } from '../../../../scripts/events.js';
 import { scanForHosts, unregisterSlotsInSubtree } from './dom-runtime-adapter.js';
 import { createJsSlashRunnerRuntimeAdapter } from './js-slash-runner-runtime-adapter.js';
 import { createLittleWhiteBoxRuntimeAdapter } from './littlewhitebox-runtime-adapter.js';
-import { parkManagedIframe } from './managed-iframe-parking-lot.js';
+import { clearParkedManagedIframes, parkManagedIframe } from './managed-iframe-parking-lot.js';
 
 /**
  * @typedef {import('../../services/embedded-runtime/embedded-runtime-manager.js').createEmbeddedRuntimeManager} createEmbeddedRuntimeManager
@@ -224,7 +224,7 @@ export function installChatEmbeddedRuntimeAdapters({ manager }) {
                 if (removedNode.dataset.ttRuntimeMoving === '1') {
                     continue;
                 }
-                if (removedNode.matches(SLOT_ID_SELECTOR) || removedNode.classList.contains('mes')) {
+                if (removedNode.matches(SLOT_ID_SELECTOR) || removedNode.classList.contains('mes') || removedNode.classList.contains('mes_text')) {
                     unregisterSlotsInSubtree(manager, removedNode);
                 }
             }
@@ -267,6 +267,7 @@ export function installChatEmbeddedRuntimeAdapters({ manager }) {
         if (disposed) {
             return;
         }
+        clearParkedManagedIframes();
         scannedMessages = new WeakSet();
         scanUnseenMessages();
     };

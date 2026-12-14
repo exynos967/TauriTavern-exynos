@@ -147,6 +147,16 @@ export function dropParkedManagedIframe(id) {
 }
 
 /**
+ * Drops all parked iframes (for example on chat change) so detached documents
+ * never accumulate across chats.
+ */
+export function clearParkedManagedIframes() {
+    for (const id of [...parkedById.keys()]) {
+        dropParkedManagedIframe(id);
+    }
+}
+
+/**
  * Returns the current number of parked iframes.
  * @returns {number}
  */

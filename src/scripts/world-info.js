@@ -10,7 +10,7 @@ import {
     worldInfoCache,
 } from './world-info-persistence.js';
 
-import { isInlineDrawerOpen } from './drawers.js';
+import { isInlineDrawerOpen, subscribeDrawerState } from './drawers.js';
 
 import { saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, create_save, createOrEditCharacter, name1, getOneCharacter, select_selected_character } from '../script.js';
 import { extension_prompt_roles } from './extension-prompts.js';
@@ -3636,26 +3636,37 @@ export async function getWorldEntry(name, data, entry) {
     let drawerDestroyTimeout = null;
     let contentEditor = null;
     let contentCommitTimeout = null;
+    /** @type {AbortController | null} */
+    let contentEditorAbort = null;
     const commitContent = () => {
         clearTimeout(contentCommitTimeout);
         contentEditor?.flush({ input: true });
     };
+    const destroyContentEditor = () => {
+        contentEditorAbort?.abort();
+        contentEditorAbort = null;
+        commitContent();
+        contentEditor?.destroy();
+        contentEditor = null;
+    };
 
-    headerTemplate.find('.inline-drawer').on('inline-drawer-toggle', function (event) {
+    headerTemplate.find('.inline-drawer').first().on('inline-drawer-toggle', function (event) {
+        if (event.target !== this) {
+            return;
+        }
         if (drawerDestroyTimeout) {
             clearTimeout(drawerDestroyTimeout);
             drawerDestroyTimeout = null;
         }
         const open = event.originalEvent?.detail?.open ?? isInlineDrawerOpen(editOutlet.closest('.inline-drawer').get(0));
         if (!open) {
-            commitContent();
+            destroyContentEditor();
             drawerDestroyTimeout = setTimeout(() => {
                 // Drawer was reopened, so we don't destroy it
                 if (isInlineDrawerOpen(editOutlet.closest('.inline-drawer').get(0))) {
                     return;
                 }
-                commitContent();
-                contentEditor = null;
+                destroyContentEditor();
                 drawerInitialized = false;
                 clearEntryList(editOutlet);
                 drawerDestroyTimeout = null;
@@ -3979,12 +3990,20 @@ export async function getWorldEntry(name, data, entry) {
 
         editTemplate.find('.inline-drawer-content').css('display', 'none');
         editOutlet.append(editTemplate);
+        contentEditorAbort?.abort();
+        const mountController = new AbortController();
+        contentEditorAbort = mountController;
         void mountCodeMirrorEditor(contentInput[0], {
+            signal: mountController.signal,
             onChange: () => {
                 clearTimeout(contentCommitTimeout);
                 contentCommitTimeout = setTimeout(commitContent, debounce_timeout.relaxed);
             },
         }).then(editor => {
+            if (mountController.signal.aborted) {
+                editor?.destroy();
+                return;
+            }
             contentEditor = editor;
             editor?.wrapper.addEventListener('focusout', event => {
                 if (event.relatedTarget instanceof Node && editor.wrapper.contains(event.relatedTarget)) return;
@@ -6392,6 +6411,36 @@ export function initWorldInfo() {
             await showWorldEditor(worldName);
         }
     });
+
+    const worldInfoPanel = document.getElementById('WorldInfo');
+    if (worldInfoPanel instanceof HTMLElement) {
+        let suspendedWorldName = null;
+        let wasClosed = worldInfoPanel.classList.contains('closedDrawer');
+        subscribeDrawerState(worldInfoPanel, () => {
+            const isClosed = worldInfoPanel.classList.contains('closedDrawer');
+            if (isClosed === wasClosed) {
+                return;
+            }
+            wasClosed = isClosed;
+            if (isClosed) {
+                const selectedIndex = String($('#world_editor_select').find(':selected').val() ?? '');
+                const activeName = selectedIndex !== '' ? (world_names?.[Number(selectedIndex)] ?? null) : null;
+                if (activeName && worldEntriesList[0]?.childElementCount > 0) {
+                    suspendedWorldName = activeName;
+                    clearEntryList(worldEntriesList);
+                    $('#world_info_pagination').empty();
+                }
+            } else if (suspendedWorldName && worldEntriesList[0]?.childElementCount === 0) {
+                const worldToRestore = suspendedWorldName;
+                suspendedWorldName = null;
+                const selectedIndex = String($('#world_editor_select').find(':selected').val() ?? '');
+                const selectedName = selectedIndex !== '' ? (world_names?.[Number(selectedIndex)] ?? null) : null;
+                if (selectedName === worldToRestore) {
+                    void showWorldEditor(worldToRestore);
+                }
+            }
+        });
+    }
 
     const saveSettings = () => {
         saveSettingsDebounced();

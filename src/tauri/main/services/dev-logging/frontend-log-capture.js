@@ -7,6 +7,7 @@ import { trimFrontendLogEntriesInPlace } from './frontend-log-retention.js';
 const CONSOLE_CAPTURE_STORAGE_KEY = 'tt:devConsoleCapture';
 
 const FLUSH_INTERVAL_MS = 250;
+const MAX_FLUSH_BACKOFF_MS = 10_000;
 const MAX_MESSAGE_CHARS = 3072;
 
 /** @typedef {'debug' | 'info' | 'warn' | 'error'} FrontendLogLevel */
@@ -86,6 +87,7 @@ let nextId = 1;
 let backendForwardingEnabled = false;
 let flushTimer = /** @type {ReturnType<typeof setTimeout> | null} */ (null);
 let lastForwardedId = 0;
+let consecutiveFlushFailures = 0;
 // An unloading page captures nothing: its logs cannot reach the backend, and subscribers must not run during teardown.
 let pageUnloading = false;
 
@@ -265,7 +267,7 @@ function formatConsoleArgs(args) {
  * @param {string} message
  * @param {string | undefined} [target]
  */
-function push(level, message, target) {
+function push(level, message, target, alreadyTruncated = false) {
     if (pageUnloading) {
         return;
     }
@@ -274,7 +276,7 @@ function push(level, message, target) {
         id: nextId++,
         timestampMs: Date.now(),
         level,
-        message: truncateString(String(message ?? ''), MAX_MESSAGE_CHARS),
+        message: alreadyTruncated ? message : truncateString(String(message ?? ''), MAX_MESSAGE_CHARS),
         ...(target ? { target } : {}),
     };
 
@@ -285,28 +287,28 @@ function push(level, message, target) {
     scheduleFlush();
 }
 
-function scheduleFlush() {
-    if (!backendForwardingEnabled) {
-        return;
-    }
-
-    if (flushTimer) {
+function scheduleFlush(delayMs = FLUSH_INTERVAL_MS) {
+    if (!backendForwardingEnabled || flushTimer) {
         return;
     }
 
     flushTimer = setTimeout(() => {
         void (async () => {
+            let failed = false;
             try {
-                await flushPending();
+                failed = !(await flushPending());
             } finally {
                 flushTimer = null;
                 const lastEntry = entries.length > 0 ? entries[entries.length - 1] : null;
                 if (backendForwardingEnabled && lastEntry && lastEntry.id > lastForwardedId) {
-                    scheduleFlush();
+                    const nextDelay = failed
+                        ? Math.min(MAX_FLUSH_BACKOFF_MS, FLUSH_INTERVAL_MS * (2 ** Math.min(consecutiveFlushFailures, 6)))
+                        : FLUSH_INTERVAL_MS;
+                    scheduleFlush(nextDelay);
                 }
             }
         })();
-    }, FLUSH_INTERVAL_MS);
+    }, delayMs);
 }
 
 /** @param {unknown} error */
@@ -321,27 +323,39 @@ function reportFlushError(error) {
 }
 
 async function flushPending() {
-    if (!backendForwardingEnabled) {
-        return;
+    if (!backendForwardingEnabled || entries.length === 0) {
+        return true;
     }
 
-    const batch = entries.filter((entry) => entry.id > lastForwardedId);
-    if (batch.length === 0) {
-        return;
+    // Entries are strictly ordered by ascending id; scan from tail to avoid O(N) full-array filter.
+    let startIndex = entries.length;
+    while (startIndex > 0 && entries[startIndex - 1].id > lastForwardedId) {
+        startIndex -= 1;
     }
+    if (startIndex >= entries.length) {
+        return true;
+    }
+
+    const payload = [];
+    for (let i = startIndex; i < entries.length; i += 1) {
+        const entry = entries[i];
+        payload.push({
+            level: entry.level,
+            message: entry.message,
+            ...(entry.target ? { target: entry.target } : {}),
+        });
+    }
+    const lastId = entries[entries.length - 1].id;
 
     try {
-        await invoke('devlog_append_frontend_logs', {
-            entries: batch.map((entry) => ({
-                level: entry.level,
-                message: entry.message,
-                ...(entry.target ? { target: entry.target } : {}),
-            })),
-        });
-        const last = /** @type {FrontendLogEntry} */ (batch[batch.length - 1]);
-        lastForwardedId = last.id;
+        await invoke('devlog_append_frontend_logs', { entries: payload });
+        lastForwardedId = lastId;
+        consecutiveFlushFailures = 0;
+        return true;
     } catch (error) {
+        consecutiveFlushFailures += 1;
         reportFlushError(error);
+        return false;
     }
 }
 
@@ -380,6 +394,15 @@ function captureWindowErrors() {
     });
 }
 
+/** @type {readonly [keyof Console, FrontendLogLevel][]} */
+const PATCHED_CONSOLE_METHODS = [
+    ['debug', 'debug'],
+    ['log', 'info'],
+    ['info', 'info'],
+    ['warn', 'warn'],
+    ['error', 'error'],
+];
+
 function patchConsole() {
     if (originalConsole) {
         return;
@@ -393,38 +416,14 @@ function patchConsole() {
         error: console.error?.bind(console),
     };
 
-    if (originalConsole.debug) {
-        console.debug = (...args) => {
-            originalConsole?.debug?.(...args);
-            push('debug', formatConsoleArgs(args), detectCurrentLogTarget());
-        };
-    }
-
-    if (originalConsole.log) {
-        console.log = (...args) => {
-            originalConsole?.log?.(...args);
-            push('info', formatConsoleArgs(args), detectCurrentLogTarget());
-        };
-    }
-
-    if (originalConsole.info) {
-        console.info = (...args) => {
-            originalConsole?.info?.(...args);
-            push('info', formatConsoleArgs(args), detectCurrentLogTarget());
-        };
-    }
-
-    if (originalConsole.warn) {
-        console.warn = (...args) => {
-            originalConsole?.warn?.(...args);
-            push('warn', formatConsoleArgs(args), detectCurrentLogTarget());
-        };
-    }
-
-    if (originalConsole.error) {
-        console.error = (...args) => {
-            originalConsole?.error?.(...args);
-            push('error', formatConsoleArgs(args), detectCurrentLogTarget());
+    for (const [method, level] of PATCHED_CONSOLE_METHODS) {
+        const original = originalConsole[method];
+        if (!original) {
+            continue;
+        }
+        console[method] = (...args) => {
+            original(...args);
+            push(level, formatConsoleArgs(args), detectCurrentLogTarget(), true);
         };
     }
 }
@@ -443,18 +442,23 @@ function restoreConsole() {
     originalConsole = null;
 }
 
-export function installFrontendLogCapture() {
+export function installFrontendLogCapture({ observeIframes = true } = {}) {
     globalThis.addEventListener('pagehide', (event) => {
         if (!event.persisted) {
             pageUnloading = true;
         }
     });
     captureWindowErrors();
-    iframeLogCapture.install();
+    iframeLogCapture.install({ observeDom: observeIframes });
 
     if (consoleCaptureEnabled) {
         patchConsole();
     }
+}
+
+/** @param {HTMLIFrameElement} iframe */
+export function observeFrontendLogIframe(iframe) {
+    iframeLogCapture.observeIframe(iframe);
 }
 
 /** @param {boolean} enabled */

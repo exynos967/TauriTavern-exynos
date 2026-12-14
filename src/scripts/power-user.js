@@ -1130,9 +1130,9 @@ function applyBlurStrength() {
 
 function applyShadowWidth() {
     document.documentElement.style.setProperty('--shadowWidth', String(power_user.shadow_width));
+    document.documentElement.classList.toggle('tt-no-text-shadow', Number(power_user.shadow_width) <= 0);
     $('#shadow_width_counter').val(power_user.shadow_width);
     $('#shadow_width').val(power_user.shadow_width);
-
 }
 
 function applyFontScale(type) {
