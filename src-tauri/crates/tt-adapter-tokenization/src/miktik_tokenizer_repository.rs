@@ -143,6 +143,7 @@ pub struct MiktikTokenizerRepository {
     access_tick: AtomicU64,
     idle_ttl: Duration,
     sweep_scheduled: Arc<AtomicBool>,
+    runtime_handle: StdMutex<Option<tokio::runtime::Handle>>,
     #[cfg(test)]
     idle_evicted_notify: Arc<tokio::sync::Notify>,
 }
@@ -174,9 +175,35 @@ impl MiktikTokenizerRepository {
             access_tick: AtomicU64::new(1),
             idle_ttl,
             sweep_scheduled: Arc::new(AtomicBool::new(false)),
+            runtime_handle: StdMutex::new(tokio::runtime::Handle::try_current().ok()),
             #[cfg(test)]
             idle_evicted_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    fn capture_runtime_handle(&self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut slot = self
+                .runtime_handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = Some(handle);
+        }
+    }
+
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut slot = self
+                .runtime_handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = Some(handle.clone());
+            return Some(handle);
+        }
+        self.runtime_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -196,7 +223,7 @@ impl MiktikTokenizerRepository {
         if self.idle_ttl.is_zero() {
             return;
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Some(handle) = self.runtime_handle() else {
             return;
         };
         if self
@@ -451,18 +478,20 @@ impl MiktikTokenizerRepository {
     }
 
     /// Whether estimates for `model` need no preparation now.
+    /// Evicted models return `false` so `ensure_model_ready` routes through `prepare()`,
+    /// seamlessly reloading intact `.mtk` artifacts or rebuilding missing/corrupt ones.
     fn is_settled(&self, model: &Model) -> bool {
         let states = self.read_states();
         match states.get(model.id()) {
-            Some(TokenizerState::Ready { .. } | TokenizerState::Evicted) => true,
+            Some(TokenizerState::Ready { .. }) => true,
             Some(TokenizerState::Unavailable { retry_at, .. }) => {
                 Instant::now() < *retry_at
                     && matches!(
                         states.get(Self::fallback().id()),
-                        Some(TokenizerState::Ready { .. } | TokenizerState::Evicted)
+                        Some(TokenizerState::Ready { .. })
                     )
             }
-            None => false,
+            Some(TokenizerState::Evicted) | None => false,
         }
     }
 
@@ -509,6 +538,16 @@ impl MiktikTokenizerRepository {
         self.schedule_idle_sweep();
     }
 
+    fn clear_evicted_state(&self, id: &'static str, artifact_path: &Path, remove_artifact: bool) {
+        if remove_artifact {
+            let _ = std::fs::remove_file(artifact_path);
+        }
+        let mut states = self.write_states();
+        if matches!(states.get(id), Some(TokenizerState::Evicted)) {
+            states.remove(id);
+        }
+    }
+
     fn reload_evicted(&self, model: &'static Model) -> Result<Arc<Tokenizer>, DomainError> {
         let id = model.id();
         let _guard = self.reloading[id]
@@ -530,14 +569,25 @@ impl MiktikTokenizerRepository {
             DomainError::NotFound(format!("No tokenizer source is known for '{id}'"))
         })?;
         let artifact_path = self.artifact_path(model, source);
-        let artifact = std::fs::read(&artifact_path).map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to reload evicted tokenizer artifact '{}': {error}",
-                artifact_path.display()
-            ))
-        })?;
-        let tokenizer = load(model, artifact)
-            .map_err(|error| tokenizer_error("reload the compiled tokenizer", id, error))?;
+        let artifact = match std::fs::read(&artifact_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // Clear `Evicted` back to uninitialized so subsequent `ensure_model_ready` rebuilds it.
+                self.clear_evicted_state(id, &artifact_path, false);
+                return Err(DomainError::InternalError(format!(
+                    "Failed to reload evicted tokenizer artifact '{}': {error}",
+                    artifact_path.display()
+                )));
+            }
+        };
+        let tokenizer = match load(model, artifact) {
+            Ok(tokenizer) => tokenizer,
+            Err(error) => {
+                let remove_corrupt = matches!(error, TokenizerError::Artifact(_));
+                self.clear_evicted_state(id, &artifact_path, remove_corrupt);
+                return Err(tokenizer_error("reload the compiled tokenizer", id, error));
+            }
+        };
         self.insert_ready_and_enforce_cap(id, Arc::clone(&tokenizer));
         Ok(tokenizer)
     }
@@ -798,6 +848,7 @@ impl MiktikTokenizerRepository {
 #[async_trait::async_trait]
 impl TokenizerRepository for MiktikTokenizerRepository {
     async fn ensure_model_ready(&self, name: &str) -> Result<(), DomainError> {
+        self.capture_runtime_handle();
         let model = Self::resolve(name);
         if self.is_settled(model) {
             return Ok(());
@@ -1481,7 +1532,8 @@ mod tests {
                 .expect("idle sweep must evict resident tokenizers before timeout");
         }
 
-        // Concurrent reloads from multiple threads must all succeed with identical counts.
+        // Concurrent reloads from plain OS threads (no Tokio runtime handle) must succeed
+        // AND still reschedule the idle unload timer on the owning runtime.
         let workers = 6;
         let barrier = Arc::new(std::sync::Barrier::new(workers));
         let mut handles = Vec::with_capacity(workers);
@@ -1489,6 +1541,10 @@ mod tests {
             let repo = Arc::clone(&repository);
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
+                assert!(
+                    tokio::runtime::Handle::try_current().is_err(),
+                    "worker must run on a plain OS thread without a current Tokio handle"
+                );
                 barrier.wait();
                 repo.estimate_text("gpt-4o", "concurrent reload check")
                     .expect("concurrent reload succeeds")
@@ -1498,5 +1554,74 @@ mod tests {
         for handle in handles {
             assert_eq!(handle.join().expect("worker joined"), baseline_count);
         }
+
+        // Verify the reloaded tokenizer is automatically evicted again by the idle TTL timer.
+        let second_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let ready_count = repository
+                .read_states()
+                .values()
+                .filter(|state| matches!(state, super::TokenizerState::Ready { .. }))
+                .count();
+            if ready_count == 0 {
+                break;
+            }
+            let notified = repository.idle_evicted_notify.notified();
+            tokio::time::timeout_at(second_deadline, notified)
+                .await
+                .expect("plain-thread reload must re-arm idle sweep and evict again");
+        }
+    }
+
+    #[tokio::test]
+    async fn evicted_tokenizer_recovers_after_artifact_deleted_or_corrupted() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repository = prepared(temp.path(), &["gpt-4o", "claude", "deepseek"]).await;
+        // gpt-4o was evicted under MAX_RESIDENT_TOKENIZERS = 2.
+        assert!(matches!(
+            repository.read_states().get("gpt-4o"),
+            Some(super::TokenizerState::Evicted)
+        ));
+
+        let gpt_model = MiktikTokenizerRepository::resolve("gpt-4o");
+        let gpt_source = MiktikTokenizerRepository::source(gpt_model).expect("gpt-4o source");
+        let gpt_artifact = repository.artifact_path(gpt_model, gpt_source);
+        assert!(gpt_artifact.exists());
+
+        // 1. Delete evicted .mtk: direct sync encode fails with a clear error and clears stuck Evicted state;
+        //    ensure_model_ready then rebuilds the artifact and restores encoding.
+        std::fs::remove_file(&gpt_artifact).expect("delete evicted gpt-4o artifact");
+        assert!(repository.encode("gpt-4o", "hello").is_err());
+        assert!(
+            repository.read_states().get("gpt-4o").is_none(),
+            "failed evicted reload must clear Evicted state so preparation can rebuild"
+        );
+        repository
+            .ensure_model_ready("gpt-4o")
+            .await
+            .expect("ensure_model_ready rebuilds deleted artifact");
+        assert!(gpt_artifact.exists());
+        assert!(!repository.encode("gpt-4o", "hello").unwrap().is_empty());
+
+        // 2. Now claude was evicted when gpt-4o re-entered: corrupt claude's .mtk on disk and call
+        //    ensure_model_ready directly without hitting sync reload first.
+        assert!(matches!(
+            repository.read_states().get("claude"),
+            Some(super::TokenizerState::Evicted)
+        ));
+        let claude_model = MiktikTokenizerRepository::resolve("claude");
+        let claude_source = MiktikTokenizerRepository::source(claude_model).expect("claude source");
+        let claude_artifact = repository.artifact_path(claude_model, claude_source);
+        std::fs::write(&claude_artifact, b"corrupted-mtk-bytes")
+            .expect("corrupt evicted claude artifact");
+
+        repository
+            .ensure_model_ready("claude")
+            .await
+            .expect("ensure_model_ready rebuilds corrupted evicted artifact");
+        let tokens = repository
+            .encode("claude", "corrupt artifact recovery")
+            .expect("encoding succeeds after corrupt artifact rebuild");
+        assert!(!tokens.is_empty());
     }
 }
