@@ -99,9 +99,13 @@ export function createInAppAgentController({ agent, selection }: { agent: Agent;
             const progress = progressStatus(event);
             const status = terminal ?? progress ?? snapshot.activeRun?.status ?? handle.status;
             const next = { ...run, status, active: !terminal };
-            if (terminal) detach();
+            const latestEvents = taskEvents;
+            if (terminal) {
+                detach();
+                taskEvents = [];
+            }
             publish({ activeRun: terminal ? null : next,
-                ...(snapshot.sessionId === handle.sessionId ? { run: next, events: taskEvents } : {}) });
+                ...(snapshot.sessionId === handle.sessionId ? { run: next, events: latestEvents } : {}) });
             if (snapshot.sessionId === handle.sessionId && (terminal || event.type === 'session_message_appended')) {
                 void refresh().catch(reportError);
             }
@@ -196,6 +200,9 @@ export function createInAppAgentController({ agent, selection }: { agent: Agent;
     async function selectSession(sessionId: string | null): Promise<void> {
         assertOpen();
         const epoch = ++selectionEpoch;
+        if (!snapshot.activeRun) {
+            taskEvents = [];
+        }
         publish({ sessionId, messages: [], nextBeforeSeq: null, run: null, events: [], loading: sessionId !== null, error: null });
         remember();
         try { await refresh(); }
@@ -248,7 +255,12 @@ export function createInAppAgentController({ agent, selection }: { agent: Agent;
         setDraft(text: string) {
             assertOpen();
             if (snapshot.startingSessionId !== undefined && snapshot.startingSessionId === snapshot.sessionId) return;
-            drafts.set(snapshot.sessionId, text); publish({});
+            if (text) {
+                drafts.set(snapshot.sessionId, text);
+            } else {
+                drafts.delete(snapshot.sessionId);
+            }
+            publish({});
         },
         refreshSessions: () => action(refreshSessions),
         renameSession: (sessionId: string, title: string) => action(async () => {
@@ -328,7 +340,7 @@ export function createInAppAgentController({ agent, selection }: { agent: Agent;
             } catch (error) { if (current(epoch)) throw error; }
         },
         refresh: () => action(async () => { await refreshSessions(); await refresh(); }),
-        dispose() { disposed = true; detach(); listeners.clear(); },
+        dispose() { disposed = true; detach(); taskEvents = []; drafts.clear(); listeners.clear(); },
     };
 }
 

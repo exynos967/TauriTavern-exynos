@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, memo, useMemo, type ReactNode } from 'react';
+import { useEffect, useState, memo, useMemo, type ReactNode } from 'react';
 import { errorText, tr } from './i18n';
 import type { AssistantActions } from './host';
-import { createMarkdownRenderer } from './markdown';
+import { createMarkdownRenderer, renderStaticMarkdown } from './markdown';
 
 export function Icon({ name }: { name: string }) {
     return <i className={`fa-solid fa-${name}`} aria-hidden="true" />;
@@ -24,7 +24,9 @@ export function Disclosure({ label, children, className = '' }: { label: ReactNo
         <button className="ttia-fold-toggle" type="button" aria-expanded={open} data-assistant-disclosure onClick={() => setOpen(!open)}>
             <Icon name="chevron-right" />{label}
         </button>
-        <div className="ttia-fold-body" inert={!open} aria-hidden={!open}><div>{typeof children === 'function' ? children(open) : children}</div></div>
+        <div className="ttia-fold-body" inert={!open} aria-hidden={!open}>
+            <div>{open ? (typeof children === 'function' ? children(open) : children) : null}</div>
+        </div>
     </div>;
 }
 export function CopyButton({ text, copy }: { text: string; copy: AssistantActions['copy'] }) {
@@ -62,22 +64,13 @@ export function formatDuration(ms: number): string {
     return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 export const Markdown = memo(function Markdown({ text, actions, streaming }: { text: string; actions: AssistantActions; streaming?: boolean }) {
-    const render = useMemo(() => createMarkdownRenderer(actions.markdown), [actions]);
-    const html = useMemo(() => render(text), [render, text]);
-    const root = useRef<HTMLDivElement>(null);
-    const [error, setError] = useState<unknown>(null);
-    useEffect(() => {
-        const element = root.current;
-        if (!element) return;
-        const click = (event: MouseEvent) => {
-            const anchor = event.target instanceof Element ? event.target.closest('a') : null;
-            if (!anchor) return;
-            event.preventDefault();
-            void actions.openLink(anchor.href).catch(setError);
-        };
-        element.addEventListener('click', click);
-        return () => element.removeEventListener('click', click);
-    }, [actions]);
-    return <><div className={`ttia-markdown${streaming ? ' is-streaming' : ''}`} ref={root} dangerouslySetInnerHTML={{ __html: html }} />
-        {error != null && <ErrorNotice error={error} />}</>;
+    const streamRenderer = useMemo(
+        () => (streaming ? createMarkdownRenderer(actions.markdown) : null),
+        [actions.markdown, streaming],
+    );
+    const html = useMemo(
+        () => (streamRenderer ? streamRenderer(text) : renderStaticMarkdown(actions.markdown, text)),
+        [actions.markdown, streamRenderer, text],
+    );
+    return <div className={`ttia-markdown${streaming ? ' is-streaming' : ''}`} dangerouslySetInnerHTML={{ __html: html }} />;
 });

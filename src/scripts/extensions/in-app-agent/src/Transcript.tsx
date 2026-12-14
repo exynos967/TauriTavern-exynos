@@ -75,13 +75,17 @@ function parseTime(value: string): number | null {
     const time = Date.parse(value);
     return Number.isFinite(time) ? time : null;
 }
-function currentRun(snapshot: AssistantSnapshot): CurrentRun | undefined {
-    if (!snapshot.run) return undefined;
-    const terminalEvent = [...snapshot.events].reverse().find(item => runTerminalEvents.includes(item.type));
+function currentRun(
+    run: AssistantSnapshot['run'],
+    responses: AssistantSnapshot['responses'],
+    events: AssistantSnapshot['events'],
+): CurrentRun | undefined {
+    if (!run) return undefined;
+    const terminalEvent = [...events].reverse().find(item => runTerminalEvents.includes(item.type));
     return {
-        responses: snapshot.responses, active: snapshot.run.active, events: snapshot.events,
+        responses, active: run.active, events,
         // The run record's creation time; older pages of messages may not be loaded.
-        startedAt: snapshot.run.createdAt ? parseTime(snapshot.run.createdAt) : null,
+        startedAt: run.createdAt ? parseTime(run.createdAt) : null,
         endedAt: terminalEvent ? parseTime(terminalEvent.timestamp) : null,
     };
 }
@@ -307,14 +311,17 @@ const RunView = memo(function RunView({ run, current, expanded, onToggle, initia
     </div>;
     const workResponses = responses.slice(0, -1);
     const finalResponse = responses.at(-1);
-    const workContent = [...run.workEntries.map(entry => renderEntry(entry)), ...workResponses.map(response => renderResponse(response, false))];
+    const hasWork = run.workEntries.length > 0 || workResponses.length > 0;
+    const workContent = expanded
+        ? [...run.workEntries.map(entry => renderEntry(entry)), ...workResponses.map(response => renderResponse(response, false))]
+        : run.workEntries.map(entry => <div key={entry.seq} data-message-seq={entry.seq} />);
     const hasReasoning = run.finalEntry?.message.parts.some(part => part.type === 'reasoning' && part.text) || Boolean(finalResponse?.reasoning);
-    const showBar = workContent.length > 0 || hasReasoning || (active && run.userEntries.length > 0);
+    const showBar = hasWork || hasReasoning || (active && run.userEntries.length > 0);
     return <div className="ttia-run">
         {run.userEntries.map(entry => renderEntry(entry))}
         {showBar && <RunBar active={active} startedAt={current?.startedAt ?? run.startedAt} endedAt={current?.endedAt ?? run.endedAt} toolCalls={run.toolCalls}
             expanded={expanded} onToggle={() => onToggle(run.runId, expanded)} />}
-        {workContent.length > 0 && <div className={`ttia-run-work${expanded ? ' is-open' : ''}`} inert={!expanded} aria-hidden={!expanded}><div>{workContent}</div></div>}
+        {hasWork && <div className={`ttia-run-work${expanded ? ' is-open' : ''}`} inert={!expanded} aria-hidden={!expanded}><div>{workContent}</div></div>}
         {run.finalEntry && renderEntry(run.finalEntry, !expanded)}
         {finalResponse && renderResponse(finalResponse, true, !expanded)}
     </div>;
@@ -328,6 +335,7 @@ export function Transcript({ snapshot, controller, actions, visible }: {
     const [away, setAway] = useState(false);
     const [loadingOlder, setLoadingOlder] = useState(false);
     const [pageError, setPageError] = useState<unknown>(null);
+    const [linkError, setLinkError] = useState<unknown>(null);
     const [initialSeq] = useState(() => snapshot.messages.at(-1)?.seq ?? 0);
     const lastMessageSeq = useRef(snapshot.messages.at(-1)?.seq ?? 0);
     const anchor = useRef<{ seq: string; offset: number; firstSeq: number } | null>(null);
@@ -335,20 +343,35 @@ export function Transcript({ snapshot, controller, actions, visible }: {
     const toggle = useCallback((runId: string, expanded: boolean) => setExpandOverride(prev => new Map(prev).set(runId, !expanded)), []);
     const derive = useMemo(() => createRunDerivation(), []);
     const held = useMemo(() => derive(snapshot.messages), [derive, snapshot.messages]);
-    const current = currentRun(snapshot);
+    const current = useMemo(
+        () => currentRun(snapshot.run, snapshot.responses, snapshot.events),
+        [snapshot.run, snapshot.responses, snapshot.events],
+    );
     const currentId = snapshot.run?.runId;
     // A run that has saved nothing yet shows while it has live responses.
-    const runs = currentId && held.at(-1)?.runId !== currentId && snapshot.responses.length ? [...held, deriveRun(currentId, [])] : held;
-    useLayoutEffect(() => {
+    const runs = useMemo(
+        () => (currentId && held.at(-1)?.runId !== currentId && snapshot.responses.length ? [...held, deriveRun(currentId, [])] : held),
+        [currentId, held, snapshot.responses.length],
+    );
+    useEffect(() => {
         const root = scroller.current;
         if (!root || !visible) return;
         const content = root.firstElementChild;
         if (!content) return;
-        const observer = new ResizeObserver(() => { if (following.current) root.scrollTop = root.scrollHeight; });
+        let frame = 0;
+        const observer = new ResizeObserver(() => {
+            if (!following.current || frame) return;
+            frame = requestAnimationFrame(() => {
+                frame = 0;
+                if (following.current) root.scrollTop = root.scrollHeight;
+            });
+        });
         observer.observe(content);
         observer.observe(root);
-        if (following.current) root.scrollTop = root.scrollHeight;
-        return () => observer.disconnect();
+        return () => {
+            if (frame) cancelAnimationFrame(frame);
+            observer.disconnect();
+        };
     }, [visible]);
     useLayoutEffect(() => {
         const root = scroller.current;
@@ -360,16 +383,29 @@ export function Transcript({ snapshot, controller, actions, visible }: {
             const item = root.querySelector<HTMLElement>(`[data-message-seq="${anchor.current.seq}"]`);
             if (item) root.scrollTop += item.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.current.offset;
             anchor.current = null;
-        } else if (!anchor.current && following.current) root.scrollTop = root.scrollHeight;
+        } else if (!anchor.current && following.current) {
+            root.scrollTop = root.scrollHeight;
+        }
     }, [snapshot.messages, snapshot.responses, visible]);
     async function loadOlder() {
         const root = scroller.current;
-        // Collapsed content keeps its boxes until the collapse finishes; exclude it from paging anchors.
-        const first = root && [...root.querySelectorAll<HTMLElement>('[data-message-seq]')]
-            .find(item => !item.closest('[aria-hidden="true"]')
-                && item.getBoundingClientRect().bottom > root.getBoundingClientRect().top && item.getBoundingClientRect().height > 0);
-        const seq = first?.dataset.messageSeq;
-        if (root && first && seq) anchor.current = { seq, offset: first.getBoundingClientRect().top - root.getBoundingClientRect().top, firstSeq: snapshot.messages[0]?.seq ?? 0 };
+        if (root) {
+            const rootTop = root.getBoundingClientRect().top;
+            let first: HTMLElement | null = null;
+            let firstTop = 0;
+            // Collapsed content keeps its boxes until the collapse finishes; exclude it from paging anchors.
+            for (const item of root.querySelectorAll<HTMLElement>('[data-message-seq]')) {
+                if (item.closest('[aria-hidden="true"]')) continue;
+                const rect = item.getBoundingClientRect();
+                if (rect.bottom > rootTop && rect.height > 0) {
+                    first = item;
+                    firstTop = rect.top;
+                    break;
+                }
+            }
+            const seq = first?.dataset.messageSeq;
+            if (first && seq) anchor.current = { seq, offset: firstTop - rootTop, firstSeq: snapshot.messages[0]?.seq ?? 0 };
+        }
         following.current = false; setLoadingOlder(true); setPageError(null);
         try { await controller.loadOlder(); } catch (error) { anchor.current = null; setPageError(error); }
         finally { setLoadingOlder(false); }
@@ -377,19 +413,29 @@ export function Transcript({ snapshot, controller, actions, visible }: {
     return <div className="ttia-history-wrap">
         <div className="ttia-history" ref={scroller} role="region" aria-label={tr('conversation')}
             onClickCapture={event => {
-                if (event.target instanceof Element && event.target.closest('[data-assistant-disclosure]')) {
+                if (!(event.target instanceof Element)) return;
+                if (event.target.closest('[data-assistant-disclosure]')) {
                     following.current = false; setAway(true);
+                    return;
+                }
+                const anchorEl = event.target.closest<HTMLAnchorElement>('.ttia-markdown a[href]');
+                if (anchorEl) {
+                    event.preventDefault();
+                    setLinkError(null);
+                    void actions.openLink(anchorEl.href).catch(setLinkError);
                 }
             }} onScroll={() => {
                 const root = scroller.current;
                 if (!root) return;
-                following.current = root.scrollHeight - root.clientHeight - root.scrollTop < 40;
-                setAway(!following.current);
+                const nextFollowing = root.scrollHeight - root.clientHeight - root.scrollTop < 40;
+                following.current = nextFollowing;
+                setAway(prev => prev === !nextFollowing ? prev : !nextFollowing);
             }}>
             <div className="ttia-messages">
                 {snapshot.nextBeforeSeq !== null && <button type="button" className="ttia-older" disabled={loadingOlder || snapshot.busy}
                     onClick={() => { void loadOlder(); }}>{loadingOlder ? tr('loading') : tr('older')}</button>}
                 {pageError != null && <ErrorNotice error={pageError} retry={() => { void loadOlder(); }} />}
+                {linkError != null && <ErrorNotice error={linkError} />}
                 {runs.map((run, index) => {
                     const isCurrent = run.runId === currentId;
                     return <RunView key={run.runId} run={run} current={isCurrent ? current : undefined} initialSeq={initialSeq} actions={actions} onToggle={toggle}

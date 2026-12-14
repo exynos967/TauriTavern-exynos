@@ -12,6 +12,8 @@ import { Settings, type ContextField } from './Settings';
 import { Transcript, toolName } from './Transcript';
 import { History, sessionTitle } from './History';
 
+const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+
 /** A typed draft belongs to the preset it was typed for. */
 function readContextField(actions: AssistantActions, preset: string, draft: { preset: string; text: string } | null): ContextField {
     let stored;
@@ -115,6 +117,7 @@ export function AssistantApp({ controller, actions, drawer }: { controller: Assi
         if (visible && view === 'chat' && snapshot.initialized && !actions.isMobileHost()) input.current?.focus({ preventScroll: true });
     }, [visible, view, snapshot.initialized, snapshot.sessionId, actions]);
     useLayoutEffect(() => {
+        if (SUPPORTS_FIELD_SIZING) return;
         const element = input.current;
         if (!element || !visible || view !== 'chat') return;
         const previousHeight = element.getBoundingClientRect().height;
@@ -270,9 +273,11 @@ export function AssistantApp({ controller, actions, drawer }: { controller: Assi
                                 <button type="button" key={key} style={{ '--ttia-stagger': index } as CSSProperties} onClick={() => { controller.setDraft(tr(key)); input.current?.focus(); }}>
                                     <span className="ttia-tile" aria-hidden="true"><Icon name={icon} /></span><span>{tr(key)}</span><Icon name="arrow-up" /></button>)}</div>}
                             </div>}
-                            <div className="ttia-history-area" hidden={snapshot.messages.length === 0 && !snapshot.run}>
-                                <Transcript key={snapshot.sessionId ?? 'new'} snapshot={snapshot} controller={controller} actions={actions} visible={visible && view === 'chat' && (snapshot.messages.length > 0 || snapshot.run !== null)} />
-                            </div>
+                            {visible && view === 'chat' && (snapshot.messages.length > 0 || snapshot.run !== null) && (
+                                <div className="ttia-history-area">
+                                    <Transcript key={snapshot.sessionId ?? 'new'} snapshot={snapshot} controller={controller} actions={actions} visible />
+                                </div>
+                            )}
                         </div>}
                 <div className="ttia-bottom">
                     <RunEnd snapshot={snapshot} />
@@ -310,7 +315,7 @@ export function AssistantApp({ controller, actions, drawer }: { controller: Assi
                 </div>
             </div>
             {view === 'history' && <History snapshot={snapshot} controller={controller} actions={actions} onOpen={openSession} onNew={() => openSession(null)} />}
-            <div className="ttia-settings-view" hidden={view !== 'settings'}>
+            {view === 'settings' && visible && <div className="ttia-settings-view">
                 {optionsError != null && <ErrorNotice error={optionsError} retry={() => { void refreshOptions(); }} />}
                 {options && <Settings key={settingsVersion} draft={draft} setDraft={setDraft} options={options} actions={actions} busy={snapshot.busy || operation === 'save'}
                     contentWidth={contentWidth} onContentWidthChange={setContentWidth}
@@ -318,7 +323,7 @@ export function AssistantApp({ controller, actions, drawer }: { controller: Assi
                     error={error} dirty={JSON.stringify(draft) !== JSON.stringify(snapshot.profile) || contentWidth !== savedContentWidth || contextChange !== null}
                     onSave={() => { void save(draft).catch(() => { /* The settings error stays next to the form. */ }); }}
                     onCancel={() => { setDraft(structuredClone(snapshot.profile)); setContentWidth(savedContentWidth); setContextDraft(null); setSettingsVersion(value => value + 1); setError(null); setView('chat'); }} refreshOptions={() => { void refreshOptions(); }} />}
-            </div>
+            </div>}
         </div>
     </div>;
 }

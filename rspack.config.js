@@ -195,7 +195,7 @@ export function createRspackConfigs(mode = 'production') {
     },
     module: {
       rules: [
-        ...createReactModule(development).rules,
+        ...createReactModule(development, true).rules,
         { test: /\.css$/, type: 'css' },
       ],
     },
