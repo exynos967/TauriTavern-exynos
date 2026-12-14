@@ -415,7 +415,7 @@ export function createChatSurfaceController({
             // Remove each `.mes` intact first so EmbeddedRuntime observes its `.mes_text` slots.
             domAdapter.discard(owned.flatMap(record => [
                 record.element,
-                ...record.runtimeSources.filter(source => !record.element.contains(source)),
+                ...record.runtimeSources.filter(/** @param {Node} source */ source => !record.element.contains(source)),
             ]));
             includeAuxiliary ? domAdapter.clearAll() : domAdapter.clearMessages();
         } catch (error) {

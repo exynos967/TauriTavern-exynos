@@ -329,23 +329,17 @@ async function flushPending() {
 
     // Entries are strictly ordered by ascending id; scan from tail to avoid O(N) full-array filter.
     let startIndex = entries.length;
-    while (startIndex > 0 && entries[startIndex - 1].id > lastForwardedId) {
-        startIndex -= 1;
-    }
-    if (startIndex >= entries.length) {
-        return true;
-    }
+    while (startIndex > 0 && (entries[startIndex - 1]?.id ?? 0) > lastForwardedId) startIndex -= 1;
+    if (startIndex >= entries.length) return true;
 
     const payload = [];
+    let lastId = lastForwardedId;
     for (let i = startIndex; i < entries.length; i += 1) {
         const entry = entries[i];
-        payload.push({
-            level: entry.level,
-            message: entry.message,
-            ...(entry.target ? { target: entry.target } : {}),
-        });
+        if (!entry) continue;
+        lastId = entry.id;
+        payload.push({ level: entry.level, message: entry.message, ...(entry.target ? { target: entry.target } : {}) });
     }
-    const lastId = entries[entries.length - 1].id;
 
     try {
         await invoke('devlog_append_frontend_logs', { entries: payload });
