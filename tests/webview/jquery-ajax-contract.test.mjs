@@ -3,7 +3,10 @@ import { frontendText, importFrontend } from '../helpers/frontend.mjs';
 
 const jquerySource = await frontendText('lib/jquery-3.5.1.min.js');
 const { createInterceptors } = await importFrontend('tauri/main/interceptors.js');
+const { createRouteRegistry } = await importFrontend('tauri/main/router.js');
 const { jsonResponse, ownedJsonResponse, textResponse } = await importFrontend('tauri/main/http-utils.js');
+const { registerTextCompletionRoutes } = await importFrontend('tauri/main/routes/text-completion-routes.js');
+const { registerCharacterRoutes } = await importFrontend('tauri/main/routes/character-routes.js');
 
 function installInterceptors(routeRequest) {
     const iframe = document.createElement('iframe');
@@ -111,7 +114,45 @@ for (const [label, createPayload, expectedText] of [
                 await expect(res.arrayBuffer()).rejects.toMatchObject({ name: 'AbortError' });
             }
 
-            // 5. Unaborted ownedJsonResponse preserves zero-serialization object identity on .json(),
+            // 5. Post-construction mutated headers are inherited by clones and nested clones,
+            //    while header mutations after cloning remain isolated per branch.
+            {
+                const ac = new AbortController();
+                const res = await frame.fetch('/api/characters/all', { method: 'POST', signal: ac.signal });
+                res.headers.set('x-supports-tokenization', 'true');
+                res.headers.set('x-tauritavern-trace-id', 'trace-r4');
+
+                const copy = res.clone();
+                expect(copy.status).toBe(res.status);
+                expect(copy.headers.get('x-supports-tokenization')).toBe('true');
+                expect(copy.headers.get('x-tauritavern-trace-id')).toBe('trace-r4');
+
+                copy.headers.set('x-branch-only', 'copy-value');
+                const nested = copy.clone();
+                expect(nested.headers.get('x-supports-tokenization')).toBe('true');
+                expect(nested.headers.get('x-tauritavern-trace-id')).toBe('trace-r4');
+                expect(nested.headers.get('x-branch-only')).toBe('copy-value');
+
+                // Mutating original or clone headers afterward must not leak across branches.
+                res.headers.set('x-tauritavern-trace-id', 'mutated-origin');
+                copy.headers.delete('x-supports-tokenization');
+                nested.headers.set('x-nested-only', 'nested-value');
+
+                expect(copy.headers.get('x-tauritavern-trace-id')).toBe('trace-r4');
+                expect(nested.headers.get('x-tauritavern-trace-id')).toBe('trace-r4');
+                expect(res.headers.get('x-supports-tokenization')).toBe('true');
+                expect(nested.headers.get('x-supports-tokenization')).toBe('true');
+                expect(res.headers.get('x-branch-only')).toBeNull();
+                expect(copy.headers.get('x-nested-only')).toBeNull();
+
+                // Independent abort semantics still apply after cloning with post-construction headers.
+                expect(await res.text()).toBe(expectedText);
+                ac.abort();
+                await expect(copy.body.getReader().read()).rejects.toMatchObject({ name: 'AbortError' });
+                await expect(nested.text()).rejects.toMatchObject({ name: 'AbortError' });
+            }
+
+            // 6. Unaborted ownedJsonResponse preserves zero-serialization object identity on .json(),
             //    and cloned ownedJsonResponse lets both branches read independently without sharing mutations.
             if (label === 'ownedJsonResponse') {
                 const payload = [{ name: 'Direct' }];
@@ -140,3 +181,95 @@ for (const [label, createPayload, expectedText] of [
         }
     });
 }
+
+test('cloning responses from real host routes preserves post-construction headers and branch isolation', async () => {
+    const router = createRouteRegistry();
+    registerTextCompletionRoutes(
+        router,
+        {
+            safeInvoke: async (cmd) => {
+                if (cmd === 'get_text_completions_status') {
+                    return { result: 'ok', data: { model: 'demo' }, supports_tokenization: true };
+                }
+                throw new Error(`Unexpected command ${cmd}`);
+            },
+        },
+        { jsonResponse },
+        {},
+    );
+    registerCharacterRoutes(
+        router,
+        {
+            createCharacterFromPayload: async () => ({
+                character: { avatar: 'Warned.png' },
+                warnings: [{ code: 'avatar-import-failed' }],
+            }),
+            invalidateCharacterCache: () => {},
+            getAllCharacters: async () => [{ name: 'Alice' }],
+        },
+        { jsonResponse, ownedJsonResponse, textResponse },
+    );
+
+    const { frame, cleanup } = installInterceptors(async (url, input, init) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        const response = await router.handle({
+            url,
+            path: url.pathname,
+            method: (init?.method || 'GET').toUpperCase(),
+            body,
+            input,
+            init,
+            traceId: 'trace-real-route',
+        });
+        response.headers.set('x-tauritavern-trace-id', 'trace-real-route');
+        return response;
+    });
+
+    try {
+        // 1. /api/backends/text-completions/status sets x-supports-tokenization after jsonResponse()
+        {
+            const ac = new AbortController();
+            const res = await frame.fetch('/api/backends/text-completions/status', {
+                method: 'POST',
+                body: JSON.stringify({ api_server: 'http://localhost' }),
+                signal: ac.signal,
+            });
+            const copy = res.clone();
+            const nested = copy.clone();
+            expect(copy.headers.get('x-supports-tokenization')).toBe('true');
+            expect(copy.headers.get('x-tauritavern-trace-id')).toBe('trace-real-route');
+            expect(nested.headers.get('x-supports-tokenization')).toBe('true');
+            expect(nested.headers.get('x-tauritavern-trace-id')).toBe('trace-real-route');
+            expect(await copy.json()).toEqual({ result: 'ok', data: { model: 'demo' } });
+            ac.abort();
+            await expect(nested.text()).rejects.toMatchObject({ name: 'AbortError' });
+        }
+
+        // 2. /api/characters/create sets x-tauritavern-warning after textResponse()
+        {
+            const res = await frame.fetch('/api/characters/create', {
+                method: 'POST',
+                body: JSON.stringify({ name: 'Warned' }),
+            });
+            const copy = res.clone();
+            const nested = copy.clone();
+            expect(copy.headers.get('x-tauritavern-warning')).toBe('avatar-import-failed');
+            expect(copy.headers.get('x-tauritavern-trace-id')).toBe('trace-real-route');
+            expect(nested.headers.get('x-tauritavern-warning')).toBe('avatar-import-failed');
+            expect(nested.headers.get('x-tauritavern-trace-id')).toBe('trace-real-route');
+            expect(await copy.text()).toBe('Warned.png');
+            expect(await nested.text()).toBe('Warned.png');
+        }
+
+        // 3. /api/characters/all sets x-tauritavern-trace-id after ownedJsonResponse()
+        {
+            const res = await frame.fetch('/api/characters/all', { method: 'POST' });
+            const copy = res.clone();
+            expect(copy.headers.get('x-tauritavern-trace-id')).toBe('trace-real-route');
+            expect(await res.json()).toEqual([{ name: 'Alice' }]);
+            expect(await copy.json()).toEqual([{ name: 'Alice' }]);
+        }
+    } finally {
+        cleanup();
+    }
+});

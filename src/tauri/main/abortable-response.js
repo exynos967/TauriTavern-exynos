@@ -11,6 +11,25 @@ function abortErrorForSignal(signal) {
 }
 
 /**
+ * Snapshots a Response's current status and headers so clones inherit headers mutated after
+ * construction while keeping independent Headers instances.
+ *
+ * @param {Response} response
+ * @returns {ResponseInit}
+ */
+function snapshotResponseInit(response) {
+    /** @type {ResponseInit} */
+    const init = {
+        status: response.status,
+        headers: new Headers(response.headers),
+    };
+    if (response.statusText) {
+        init.statusText = response.statusText;
+    }
+    return init;
+}
+
+/**
  * Builds a lazy UTF-8 Response whose stream, independent clones, and convenience readers all honor
  * a later `attachAbortSignalToResponse(response, signal)` call without allocating a TransformStream.
  * Consuming one branch never disarms abort handling for unconsumed clones.
@@ -79,8 +98,12 @@ export function createAbortablePayloadResponse(getText, init, options = {}) {
         }
     };
 
-    /** @param {boolean} allowOwnedJson @returns {Response} */
-    const createBranch = (allowOwnedJson) => {
+    /**
+     * @param {boolean} allowOwnedJson
+     * @param {ResponseInit} branchInit
+     * @returns {Response}
+     */
+    const createBranch = (allowOwnedJson, branchInit) => {
         /** @type {ReadableStreamDefaultController<Uint8Array> | null} */
         let branchController = null;
         let branchSettled = false;
@@ -140,7 +163,7 @@ export function createAbortablePayloadResponse(getText, init, options = {}) {
             ensureSharedAbortListener();
         }
 
-        const target = new Response(body, init);
+        const target = new Response(body, branchInit);
         if (boundSignal) {
             target[STREAM_BOUND_SIGNAL] = boundSignal;
         }
@@ -155,7 +178,7 @@ export function createAbortablePayloadResponse(getText, init, options = {}) {
                 options.ownedValue.clear();
             }
             cloned = true;
-            return createBranch(false);
+            return createBranch(false, snapshotResponseInit(target));
         };
 
         for (const method of BODY_READ_METHODS) {
@@ -208,7 +231,7 @@ export function createAbortablePayloadResponse(getText, init, options = {}) {
         return target;
     };
 
-    return createBranch(Boolean(options.ownedValue));
+    return createBranch(Boolean(options.ownedValue), init);
 }
 
 /**
@@ -338,13 +361,17 @@ export function streamResponse(stream, init, signal) {
     const { readable, writable } = new TransformStream();
     const failure = stream.pipeTo(writable, { signal }).then(() => null, error => error);
 
-    /** @param {ReadableStream<Uint8Array>} branchSource @returns {Response} */
-    const buildStreamBranch = (branchSource) => {
+    /**
+     * @param {ReadableStream<Uint8Array>} branchSource
+     * @param {ResponseInit} branchInit
+     * @returns {Response}
+     */
+    const buildStreamBranch = (branchSource, branchInit) => {
         let teeSource = branchSource;
         const body = signal
             ? abortGatedBranchStream(() => teeSource, signal, failure)
             : branchSource;
-        const response = new Response(body, init);
+        const response = new Response(body, branchInit);
         if (signal) {
             response[STREAM_BOUND_SIGNAL] = signal;
             const nativeClone = Response.prototype.clone;
@@ -354,7 +381,7 @@ export function streamResponse(stream, init, signal) {
                 }
                 const [left, right] = teeSource.tee();
                 teeSource = left;
-                return buildStreamBranch(right);
+                return buildStreamBranch(right, snapshotResponseInit(response));
             };
         }
         for (const method of BODY_READ_METHODS) {
@@ -387,7 +414,7 @@ export function streamResponse(stream, init, signal) {
         return response;
     };
 
-    return buildStreamBranch(readable);
+    return buildStreamBranch(readable, init);
 }
 
 /** @this {Response} */
