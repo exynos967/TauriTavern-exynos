@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Condvar, Mutex as StdMutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brotli_decompressor::Decompressor;
@@ -12,7 +14,7 @@ use miktik::{
     ARTIFACT_VERSION, Framing, Model, Source, Tokenizer, TokenizerError, TokenizerRegistry,
 };
 use serde_json::Value;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Notify, OnceCell};
 
 use tt_adapter_http::{HttpClientPool, PinnedFile, PinnedFileCache};
 use tt_domain::errors::DomainError;
@@ -123,6 +125,85 @@ impl From<DomainError> for PrepareError {
     }
 }
 
+/// Single-flight coordinator shared by both async `ensure_model_ready` and sync `reload_evicted`
+/// for the same model id so artifact compilation, atomic publication, and corrupt-file cleanup
+/// never race or load a large vocabulary twice concurrently.
+struct ModelLoadCoord {
+    busy: StdMutex<bool>,
+    sync_waiter: Condvar,
+    async_waiter: Notify,
+    #[cfg(test)]
+    waiter_parked: Arc<Notify>,
+}
+
+struct ModelLoadGuard<'a> {
+    coord: &'a ModelLoadCoord,
+}
+
+impl ModelLoadCoord {
+    fn new() -> Self {
+        Self {
+            busy: StdMutex::new(false),
+            sync_waiter: Condvar::new(),
+            async_waiter: Notify::new(),
+            #[cfg(test)]
+            waiter_parked: Arc::new(Notify::new()),
+        }
+    }
+
+    fn acquire_sync(&self) -> ModelLoadGuard<'_> {
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        while *busy {
+            #[cfg(test)]
+            self.waiter_parked.notify_waiters();
+            busy = self
+                .sync_waiter
+                .wait(busy)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *busy = true;
+        ModelLoadGuard { coord: self }
+    }
+
+    async fn acquire_async(&self) -> ModelLoadGuard<'_> {
+        loop {
+            let notified = self.async_waiter.notified();
+            tokio::pin!(notified);
+            {
+                let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+                if !*busy {
+                    *busy = true;
+                    return ModelLoadGuard { coord: self };
+                }
+                // Register in Notify's waiter list while holding `busy` to prevent lost wakeups.
+                notified.as_mut().enable();
+                #[cfg(test)]
+                self.waiter_parked.notify_waiters();
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for ModelLoadGuard<'_> {
+    fn drop(&mut self) {
+        let mut busy = self
+            .coord
+            .busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *busy = false;
+        self.coord.sync_waiter.notify_one();
+        self.coord.async_waiter.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+struct TestInterleaveHooks {
+    async_locked: Option<(Arc<Notify>, Arc<Notify>)>,
+    sync_locked: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
+}
+
 /// Tokenizers from MikTik, kept as artifacts in the cache directory.
 ///
 /// A model's tokenizer is compiled from its source once, written as an artifact, and loaded from
@@ -133,10 +214,8 @@ pub struct MiktikTokenizerRepository {
     sources: PinnedFileCache,
     /// Each model's tokenizer by model id, once its preparation finished.
     states: Arc<RwLock<HashMap<&'static str, TokenizerState>>>,
-    /// One lock per model id, held while that model's tokenizer is prepared.
-    preparing: HashMap<&'static str, Mutex<()>>,
-    /// One blocking lock per model id so concurrent callers reloading an evicted `.mtk` share one load.
-    reloading: HashMap<&'static str, StdMutex<()>>,
+    /// One coordinator per model id shared by async preparation and sync evicted reloads.
+    model_loads: HashMap<&'static str, ModelLoadCoord>,
     /// Set once stale files were removed from the cache, before the first preparation.
     swept: OnceCell<()>,
     created_at: Instant,
@@ -145,7 +224,11 @@ pub struct MiktikTokenizerRepository {
     sweep_scheduled: Arc<AtomicBool>,
     runtime_handle: StdMutex<Option<tokio::runtime::Handle>>,
     #[cfg(test)]
-    idle_evicted_notify: Arc<tokio::sync::Notify>,
+    idle_evicted_notify: Arc<Notify>,
+    #[cfg(test)]
+    load_invocations: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_hooks: StdMutex<Option<TestInterleaveHooks>>,
 }
 
 impl MiktikTokenizerRepository {
@@ -162,13 +245,9 @@ impl MiktikTokenizerRepository {
             sources: PinnedFileCache::new(cache_dir.join(SOURCES_DIR), http_clients),
             cache_dir,
             states: Arc::new(RwLock::new(HashMap::new())),
-            preparing: Model::all()
+            model_loads: Model::all()
                 .iter()
-                .map(|model| (model.id(), Mutex::new(())))
-                .collect(),
-            reloading: Model::all()
-                .iter()
-                .map(|model| (model.id(), StdMutex::new(())))
+                .map(|model| (model.id(), ModelLoadCoord::new()))
                 .collect(),
             swept: OnceCell::new(),
             created_at: Instant::now(),
@@ -177,7 +256,11 @@ impl MiktikTokenizerRepository {
             sweep_scheduled: Arc::new(AtomicBool::new(false)),
             runtime_handle: StdMutex::new(tokio::runtime::Handle::try_current().ok()),
             #[cfg(test)]
-            idle_evicted_notify: Arc::new(tokio::sync::Notify::new()),
+            idle_evicted_notify: Arc::new(Notify::new()),
+            #[cfg(test)]
+            load_invocations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_hooks: StdMutex::new(None),
         }
     }
 
@@ -538,33 +621,77 @@ impl MiktikTokenizerRepository {
         self.schedule_idle_sweep();
     }
 
+    #[cfg(test)]
+    fn fire_sync_locked_hook(&self) {
+        let pair = self
+            .test_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|hooks| hooks.sync_locked.clone());
+        if let Some((entered, release)) = pair {
+            entered.wait();
+            release.wait();
+        }
+    }
+
+    #[cfg(test)]
+    async fn fire_async_locked_hook(&self) {
+        let pair = self
+            .test_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|hooks| hooks.async_locked.clone());
+        if let Some((entered, release)) = pair {
+            let wait_release = release.notified();
+            tokio::pin!(wait_release);
+            wait_release.as_mut().enable();
+            entered.notify_waiters();
+            wait_release.await;
+        }
+    }
+
     fn clear_evicted_state(&self, id: &'static str, artifact_path: &Path, remove_artifact: bool) {
+        let mut states = self.write_states();
+        if !matches!(states.get(id), Some(TokenizerState::Evicted)) {
+            return;
+        }
+        states.remove(id);
         if remove_artifact {
             let _ = std::fs::remove_file(artifact_path);
-        }
-        let mut states = self.write_states();
-        if matches!(states.get(id), Some(TokenizerState::Evicted)) {
-            states.remove(id);
         }
     }
 
     fn reload_evicted(&self, model: &'static Model) -> Result<Arc<Tokenizer>, DomainError> {
         let id = model.id();
-        let _guard = self.reloading[id]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _load_guard = self.model_loads[id].acquire_sync();
         {
             let states = self.read_states();
-            if let Some(TokenizerState::Ready {
-                tokenizer,
-                last_used_tick,
-                last_used_epoch_ms,
-            }) = states.get(id)
-            {
-                self.touch_ready(last_used_tick, last_used_epoch_ms);
-                return Ok(Arc::clone(tokenizer));
+            match states.get(id) {
+                Some(TokenizerState::Ready {
+                    tokenizer,
+                    last_used_tick,
+                    last_used_epoch_ms,
+                }) => {
+                    self.touch_ready(last_used_tick, last_used_epoch_ms);
+                    return Ok(Arc::clone(tokenizer));
+                }
+                Some(TokenizerState::Evicted) => {}
+                Some(TokenizerState::Unavailable { error, .. }) => {
+                    return Err(DomainError::InternalError(format!(
+                        "The tokenizer for '{id}' is unavailable: {error}"
+                    )));
+                }
+                None => {
+                    return Err(DomainError::InternalError(format!(
+                        "The tokenizer for '{id}' is not prepared"
+                    )));
+                }
             }
         }
+        #[cfg(test)]
+        self.fire_sync_locked_hook();
         let source = Self::source(model).ok_or_else(|| {
             DomainError::NotFound(format!("No tokenizer source is known for '{id}'"))
         })?;
@@ -580,6 +707,8 @@ impl MiktikTokenizerRepository {
                 )));
             }
         };
+        #[cfg(test)]
+        self.load_invocations.fetch_add(1, Ordering::SeqCst);
         let tokenizer = match load(model, artifact) {
             Ok(tokenizer) => tokenizer,
             Err(error) => {
@@ -660,8 +789,12 @@ impl MiktikTokenizerRepository {
         })?;
         let artifact_path = self.artifact_path(model, source);
 
+        #[cfg(test)]
+        self.fire_async_locked_hook().await;
         match tokio::fs::read(&artifact_path).await {
             Ok(artifact) => {
+                #[cfg(test)]
+                self.load_invocations.fetch_add(1, Ordering::SeqCst);
                 match blocking("Tokenizer load", move || load(model, artifact)).await? {
                     Ok(tokenizer) => return Ok(tokenizer),
                     Err(error) => tracing::warn!(
@@ -698,6 +831,8 @@ impl MiktikTokenizerRepository {
         })
         .await??;
         self.write_bytes(&artifact_path, &artifact).await?;
+        #[cfg(test)]
+        self.load_invocations.fetch_add(1, Ordering::SeqCst);
         let tokenizer = blocking("Tokenizer load", move || load(model, artifact))
             .await?
             .map_err(|error| tokenizer_error("load the compiled tokenizer", id, error))?;
@@ -861,7 +996,7 @@ impl TokenizerRepository for MiktikTokenizerRepository {
                 }
             })
             .await;
-        let _preparing = self.preparing[model.id()].lock().await;
+        let _load_guard = self.model_loads[model.id()].acquire_async().await;
         if self.is_settled(model) {
             return Ok(());
         }
@@ -1623,5 +1758,161 @@ mod tests {
             .encode("claude", "corrupt artifact recovery")
             .expect("encoding succeeds after corrupt artifact rebuild");
         assert!(!tokens.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_reload_and_async_prepare_coordinate_same_model_without_duplicate_load_or_stale_delete()
+     {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repository = Arc::new(prepared(temp.path(), &["gpt-4o", "claude", "deepseek"]).await);
+        let gpt_model = MiktikTokenizerRepository::resolve("gpt-4o");
+        let gpt_source = MiktikTokenizerRepository::source(gpt_model).expect("gpt-4o source");
+        let gpt_artifact = repository.artifact_path(gpt_model, gpt_source);
+        assert!(matches!(
+            repository.read_states().get("gpt-4o"),
+            Some(super::TokenizerState::Evicted)
+        ));
+
+        // 1. Normal concurrent single-flight: sync reload holds shared coordinator while async
+        //    ensure_model_ready parks on it -> vocabulary loads strictly ONCE.
+        let sync_entered = Arc::new(std::sync::Barrier::new(2));
+        let sync_release = Arc::new(std::sync::Barrier::new(2));
+        *repository.test_hooks.lock().unwrap() = Some(super::TestInterleaveHooks {
+            async_locked: None,
+            sync_locked: Some((Arc::clone(&sync_entered), Arc::clone(&sync_release))),
+        });
+        let loads_before = repository.load_invocations.load(Ordering::SeqCst);
+
+        let repo_sync = Arc::clone(&repository);
+        let sync_handle = std::thread::spawn(move || repo_sync.encode("gpt-4o", "single-flight"));
+        sync_entered.wait();
+
+        let async_parked = repository.model_loads["gpt-4o"].waiter_parked.notified();
+        tokio::pin!(async_parked);
+        async_parked.as_mut().enable();
+        let repo_async = Arc::clone(&repository);
+        let async_handle =
+            tokio::spawn(async move { repo_async.ensure_model_ready("gpt-4o").await });
+        async_parked.await;
+
+        sync_release.wait();
+        let sync_tokens = sync_handle
+            .join()
+            .expect("sync thread joined")
+            .expect("sync encode succeeds");
+        async_handle
+            .await
+            .expect("async task joined")
+            .expect("async ensure_model_ready sees Ready without reloading");
+        assert!(!sync_tokens.is_empty());
+        assert_eq!(
+            repository.load_invocations.load(Ordering::SeqCst) - loads_before,
+            1,
+            "concurrent sync reload and async prepare for the same model must load once"
+        );
+        *repository.test_hooks.lock().unwrap() = None;
+
+        // 2. Corrupt-artifact interleaving A (async prepare holds shared coordinator while sync reload waits):
+        //    async rebuilds & publishes fresh .mtk; waiting sync reload sees Ready, succeeds, and never deletes fresh .mtk.
+        repository.ensure_model_ready("claude").await.unwrap();
+        repository.ensure_model_ready("deepseek").await.unwrap();
+        assert!(matches!(
+            repository.read_states().get("gpt-4o"),
+            Some(super::TokenizerState::Evicted)
+        ));
+        std::fs::write(&gpt_artifact, b"corrupt-interleave-a").expect("corrupt artifact A");
+
+        let async_entered = Arc::new(tokio::sync::Notify::new());
+        let async_release = Arc::new(tokio::sync::Notify::new());
+        let wait_async_entered = async_entered.notified();
+        tokio::pin!(wait_async_entered);
+        wait_async_entered.as_mut().enable();
+        *repository.test_hooks.lock().unwrap() = Some(super::TestInterleaveHooks {
+            async_locked: Some((Arc::clone(&async_entered), Arc::clone(&async_release))),
+            sync_locked: None,
+        });
+
+        let repo_async = Arc::clone(&repository);
+        let async_rebuild =
+            tokio::spawn(async move { repo_async.ensure_model_ready("gpt-4o").await });
+        wait_async_entered.await;
+
+        let sync_parked = repository.model_loads["gpt-4o"].waiter_parked.notified();
+        tokio::pin!(sync_parked);
+        sync_parked.as_mut().enable();
+        let repo_sync = Arc::clone(&repository);
+        let sync_waiting =
+            std::thread::spawn(move || repo_sync.encode("gpt-4o", "after async rebuild"));
+        sync_parked.await;
+
+        async_release.notify_waiters();
+        async_rebuild
+            .await
+            .expect("async rebuild joined")
+            .expect("async rebuild succeeds");
+        let recovered_a = sync_waiting
+            .join()
+            .expect("sync thread joined")
+            .expect("sync encode sees Ready");
+        assert_eq!(
+            recovered_a,
+            repository.encode("gpt-4o", "after async rebuild").unwrap()
+        );
+        assert!(
+            gpt_artifact.exists(),
+            "freshly published artifact must remain intact on disk"
+        );
+        *repository.test_hooks.lock().unwrap() = None;
+
+        // 3. Corrupt-artifact interleaving B (sync reload holds shared coordinator on corrupt file while async waits):
+        //    sync reads corrupt bytes, deletes corrupt .mtk, clears Evicted and returns error;
+        //    waiting async prepare then runs, rebuilds & publishes fresh .mtk, leaving valid file and Ready state.
+        repository.ensure_model_ready("claude").await.unwrap();
+        repository.ensure_model_ready("deepseek").await.unwrap();
+        assert!(matches!(
+            repository.read_states().get("gpt-4o"),
+            Some(super::TokenizerState::Evicted)
+        ));
+        std::fs::write(&gpt_artifact, b"corrupt-interleave-b").expect("corrupt artifact B");
+
+        let sync_entered = Arc::new(std::sync::Barrier::new(2));
+        let sync_release = Arc::new(std::sync::Barrier::new(2));
+        *repository.test_hooks.lock().unwrap() = Some(super::TestInterleaveHooks {
+            async_locked: None,
+            sync_locked: Some((Arc::clone(&sync_entered), Arc::clone(&sync_release))),
+        });
+
+        let repo_sync = Arc::clone(&repository);
+        let sync_corrupt = std::thread::spawn(move || repo_sync.encode("gpt-4o", "hits corrupt"));
+        sync_entered.wait();
+
+        let async_parked = repository.model_loads["gpt-4o"].waiter_parked.notified();
+        tokio::pin!(async_parked);
+        async_parked.as_mut().enable();
+        let repo_async = Arc::clone(&repository);
+        let async_waiting =
+            tokio::spawn(async move { repo_async.ensure_model_ready("gpt-4o").await });
+        async_parked.await;
+
+        sync_release.wait();
+        assert!(
+            sync_corrupt.join().expect("sync thread joined").is_err(),
+            "sync reload on corrupt artifact returns explicit error"
+        );
+        async_waiting
+            .await
+            .expect("async task joined")
+            .expect("waiting async prepare rebuilds fresh artifact");
+        assert!(
+            gpt_artifact.exists(),
+            "rebuilt artifact must not be deleted by prior sync error"
+        );
+        let recovered_b = repository
+            .encode("gpt-4o", "after sync-first interleave")
+            .expect("encode succeeds");
+        assert!(!recovered_b.is_empty());
+        *repository.test_hooks.lock().unwrap() = None;
     }
 }
