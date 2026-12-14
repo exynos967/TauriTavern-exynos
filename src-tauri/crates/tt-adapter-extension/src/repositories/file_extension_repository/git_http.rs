@@ -15,7 +15,8 @@ use reqwest::header::{
 };
 use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode, Url};
-use tt_adapter_http::upstream;
+use tt_adapter_http::{HttpClientPool, upstream};
+use tt_domain::errors::DomainError;
 use tt_domain::models::upstream_failure::UpstreamFailure;
 
 const MAX_INITIAL_REDIRECTS: usize = 5;
@@ -93,6 +94,12 @@ struct SafeResponseReader(Response);
 struct TransportFailure(UpstreamFailure);
 
 impl GitHttp {
+    pub(super) fn from_pool(http_clients: &HttpClientPool) -> Result<Self, DomainError> {
+        Self::new(http_clients.git_blocking_client_builder_shared_tls()?).map_err(|error| {
+            DomainError::InternalError(format!("Failed to create Git HTTP client: {error}"))
+        })
+    }
+
     pub(super) fn new(builder: ClientBuilder) -> Result<Self, HttpError> {
         let redirect_gate = Arc::new(AtomicBool::new(false));
         let client = builder

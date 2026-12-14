@@ -11,7 +11,9 @@ use tt_domain::models::settings::RequestProxySettings;
 use tt_ports::settings::RequestProxyRuntime;
 use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
 
-use crate::client::{build_http_client, configure_blocking_http_client};
+use crate::client::{
+    build_http_client, configure_blocking_http_client, install_rustls_crypto_provider,
+};
 use crate::restricted_endpoint::{
     UserEndpointRoute, restricted_redirect_policy, user_endpoint_route,
 };
@@ -245,6 +247,20 @@ impl HttpClientPool {
     }
 
     pub fn git_blocking_client_builder(&self) -> Result<BlockingClientBuilder, DomainError> {
+        self.build_git_blocking_client_builder(false)
+    }
+
+    /// Blocking client builder for Git HTTP operations reusing the process-wide shared TLS store.
+    pub fn git_blocking_client_builder_shared_tls(
+        &self,
+    ) -> Result<BlockingClientBuilder, DomainError> {
+        self.build_git_blocking_client_builder(true)
+    }
+
+    fn build_git_blocking_client_builder(
+        &self,
+        use_shared_tls: bool,
+    ) -> Result<BlockingClientBuilder, DomainError> {
         let proxy = self.state.read().unwrap().proxy.configured()?;
         let mut builder = BlockingClient::builder()
             .no_proxy()
@@ -255,20 +271,8 @@ impl HttpClientPool {
             builder = builder.proxy(proxy);
         }
 
-        Ok(configure_blocking_http_client(
-            builder,
-            &self.product_user_agent,
-        ))
+        configure_blocking_http_client(builder, &self.product_user_agent, use_shared_tls)
     }
-}
-
-fn install_rustls_crypto_provider() {
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
-        // Workspace dependencies may compile both rustls providers. Choosing the provider already
-        // used by reqwest keeps every TLS consumer deterministic instead of relying on features.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
 }
 
 impl RequestProxyRuntime for HttpClientPool {
@@ -384,9 +388,8 @@ fn build_profile_client(
         builder = builder.proxy(proxy);
     }
 
-    build_http_client(builder, product_user_agent).map_err(|error| {
-        DomainError::InternalError(format!("Failed to build HTTP client: {error}"))
-    })
+    let http1_only = matches!(profile, HttpClientProfile::ChatCompletionWebSocket);
+    build_http_client(builder, product_user_agent, http1_only)
 }
 
 #[cfg(test)]

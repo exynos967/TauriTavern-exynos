@@ -2,17 +2,16 @@ use std::path::Path;
 
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::models::qwen3;
 use tokenizers::{Tokenizer, TruncationParams};
 
 use super::gemma3::Gemma3Text;
 use super::model_spec::{Architecture, ModelSpec, Pooling};
 use super::modernbert::ModernBert;
+use super::qwen3::Qwen3Text;
 use super::{EmbeddingResult, MAX_TOKENS};
 
 enum Backbone {
-    /// Keep this model's KV cache empty: run each text on a fresh clone.
-    Qwen3(qwen3::Model),
+    Qwen3(Qwen3Text),
     Gemma3(Gemma3Text),
     ModernBert(ModernBert),
 }
@@ -36,7 +35,7 @@ impl Embedder {
         let weights =
             unsafe { VarBuilder::from_mmaped_safetensors(&[weights], spec.dtype, &Device::Cpu)? };
         let backbone = match spec.architecture {
-            Architecture::Qwen3 => Backbone::Qwen3(qwen3::Model::new(
+            Architecture::Qwen3 => Backbone::Qwen3(Qwen3Text::new(
                 &serde_json::from_slice(&config)?,
                 weights.rename_f(|name| name.strip_prefix("model.").unwrap_or(name).to_string()),
             )?),
@@ -73,7 +72,7 @@ impl Embedder {
         };
         let input = Tensor::new(ids, &Device::Cpu)?.unsqueeze(0)?;
         let hidden = match &self.backbone {
-            Backbone::Qwen3(model) => model.clone().forward(&input, 0)?,
+            Backbone::Qwen3(model) => model.forward(&input)?,
             Backbone::Gemma3(model) => model.forward(&input)?,
             Backbone::ModernBert(model) => model.forward(&input)?,
         }

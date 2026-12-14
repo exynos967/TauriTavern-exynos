@@ -72,9 +72,7 @@ fn embedded_version(
 ) -> Result<ExtensionVersion, DomainError> {
     let repo = super::git_remote::open_embedded(extension_path)?;
     let state = read_managed_state(&repo)?;
-    let http = GitHttp::new(http_clients.git_blocking_client_builder()?).map_err(|error| {
-        DomainError::InternalError(format!("Failed to create Git HTTP client: {error}"))
-    })?;
+    let http = GitHttp::from_pool(http_clients)?;
     let requested = state.selected.remote_ref().to_string();
     let refs = advertise_refs(http, &state.remote_url, std::slice::from_ref(&requested))?;
     let remote_commit = remote_ref_commit(exact_remote_ref(&refs, &requested)?)?;
@@ -95,9 +93,7 @@ fn legacy_version(
 ) -> Result<ExtensionVersion, DomainError> {
     let branch = branch_ref(reference)?;
     let tag = tag_ref(reference)?;
-    let http = GitHttp::new(http_clients.git_blocking_client_builder()?).map_err(|error| {
-        DomainError::InternalError(format!("Failed to create Git HTTP client: {error}"))
-    })?;
+    let http = GitHttp::from_pool(http_clients)?;
     let refs = advertise_refs(http, remote_url, &[branch.clone(), tag.clone()])?;
     let selected = if refs
         .iter()

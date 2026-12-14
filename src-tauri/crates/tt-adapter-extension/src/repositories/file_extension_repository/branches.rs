@@ -77,9 +77,7 @@ fn list_remote_branches(
     current: Option<&str>,
     http_clients: &tt_adapter_http::HttpClientPool,
 ) -> Result<Vec<ExtensionBranch>, DomainError> {
-    let http = GitHttp::new(http_clients.git_blocking_client_builder()?).map_err(|error| {
-        DomainError::InternalError(format!("Failed to create Git HTTP client: {error}"))
-    })?;
+    let http = GitHttp::from_pool(http_clients)?;
     let refs = advertise_ref_prefix(http, remote_url, BRANCH_PREFIX)?;
     let mut branches = refs
         .iter()

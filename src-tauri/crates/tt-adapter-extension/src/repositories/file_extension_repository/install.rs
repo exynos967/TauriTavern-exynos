@@ -128,9 +128,7 @@ pub(super) fn stage_embedded(
     http_clients: &tt_adapter_http::HttpClientPool,
 ) -> Result<StagedEmbedded, DomainError> {
     let mut repo = init_embedded(staging_dir)?;
-    let http = GitHttp::new(http_clients.git_blocking_client_builder()?).map_err(|error| {
-        DomainError::InternalError(format!("Failed to create Git HTTP client: {error}"))
-    })?;
+    let http = GitHttp::from_pool(http_clients)?;
     let (selected, candidate) = match requested_reference {
         Some(reference) => fetch_requested_ref(&mut repo, http, remote_url, reference)?,
         None => fetch_default_branch(&mut repo, http, remote_url)?,
@@ -146,9 +144,7 @@ pub(super) fn stage_embedded_branch(
     http_clients: &tt_adapter_http::HttpClientPool,
 ) -> Result<StagedEmbedded, DomainError> {
     let mut repo = init_embedded(staging_dir)?;
-    let http = GitHttp::new(http_clients.git_blocking_client_builder()?).map_err(|error| {
-        DomainError::InternalError(format!("Failed to create Git HTTP client: {error}"))
-    })?;
+    let http = GitHttp::from_pool(http_clients)?;
     let (selected, candidate) = fetch_branch(&mut repo, http, remote_url, branch)?;
 
     finish_staged_embedded(repo, staging_dir, remote_url, selected, candidate)

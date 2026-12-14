@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio"] }
-axum-server = { version = "0.8", features = ["tls-rustls"] }
+axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 filetime = "0.2"
 if-addrs = "0.15"
 rand = { workspace = true }

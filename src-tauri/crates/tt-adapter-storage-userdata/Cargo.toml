@@ -25,6 +25,6 @@ tt-domain = { path = "../tt-domain" }
 tt-ports = { path = "../tt-ports" }
 
 [dev-dependencies]
-flate2 = "1.1.9"
+flate2 = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = { workspace = true }

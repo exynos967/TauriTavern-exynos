@@ -24,6 +24,7 @@ mod layers;
 mod model_spec;
 mod modernbert;
 mod progress;
+mod qwen3;
 
 /// Changing the truncation limit requires a new index profile for every affected model.
 const MAX_TOKENS: usize = 8_192;
