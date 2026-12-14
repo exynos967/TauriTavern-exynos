@@ -17,7 +17,7 @@ use super::{ChatSummary, FileSignature};
 // changes to persisted keys, fields OR projection semantics (preview, dates, fingerprints).
 const INDEX_FILE_NAME: &str = "chat_summary_index_v2.json";
 const LEGACY_INDEX_FILE_NAMES: &[&str] = &["chat_summary_index_v1.json"];
-pub(super) const SCHEMA_VERSION: u32 = 3;
+pub(super) const SCHEMA_VERSION: u32 = 4;
 
 const MAX_SEARCH_ENTRIES: usize = 128;
 

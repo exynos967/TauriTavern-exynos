@@ -250,12 +250,17 @@ pub fn read_preferred_text_chunk(
     let mut selected = None;
     let mut priority = keywords.len();
     let mut offset = 8u64;
-    while offset + 8 <= length {
+    while let Some(header_end) = offset.checked_add(8)
+        && header_end <= length
+    {
         let mut header = [0; 8];
         reader.read_exact(&mut header).map_err(io_error)?;
         let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as u64;
         let chunk_type = header[4..].try_into().unwrap();
-        let end = offset + 12 + size;
+        let end = offset
+            .checked_add(12)
+            .and_then(|value| value.checked_add(size))
+            .ok_or_else(|| DomainError::InvalidData("truncated PNG chunk".into()))?;
         if end > length {
             return Err(DomainError::InvalidData("truncated PNG chunk".into()));
         }
@@ -266,7 +271,9 @@ pub fn read_preferred_text_chunk(
             chunk_type,
             CHUNK_TYPE_TEXT | CHUNK_TYPE_ITXT | CHUNK_TYPE_ZTXT
         ) {
-            let mut data = vec![0; size as usize];
+            let alloc_size = usize::try_from(size)
+                .map_err(|_| DomainError::InvalidData("PNG chunk too large".into()))?;
+            let mut data = vec![0; alloc_size];
             reader.read_exact(&mut data).map_err(io_error)?;
             if let Some(keyword) = text_chunk_keyword(chunk_type, &data)?
                 && let Some(index) = keywords
@@ -325,4 +332,21 @@ pub fn write_utf8_text_chunk(output: &mut Vec<u8>, keyword: &str, text: &str) {
     data.extend_from_slice(&[0; 5]); // Uncompressed iTXt, no language or translated keyword.
     data.extend_from_slice(text.as_bytes());
     write_chunk(output, CHUNK_TYPE_ITXT, &data);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_preferred_text_chunk_rejects_overflowing_chunk_length() {
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(&u32::MAX.to_be_bytes());
+        png.extend_from_slice(&CHUNK_TYPE_TEXT);
+
+        let err = read_preferred_text_chunk(Cursor::new(png), &["ccv3", "chara"])
+            .expect_err("overflowing chunk length must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)), "{err:?}");
+    }
 }

@@ -9,6 +9,9 @@ use tt_adapter_http::upstream;
 use tt_domain::errors::DomainError;
 use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
 
+const MAX_STREAM_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 8 * 1024 * 1024;
+
 pub(crate) async fn stream_sse_response(
     provider_name: &str,
     response: Response,
@@ -123,29 +126,64 @@ async fn consume_lines(
         .await
         .map_err(|error| upstream::body_failure(error, &endpoint))?
     {
-        buffer.extend_from_slice(&chunk);
-        drain_lines(&mut buffer, on_line)?;
+        append_chunk_and_drain_lines(&mut buffer, &chunk, MAX_STREAM_LINE_BYTES, on_line)?;
     }
 
     Ok(buffer)
 }
 
+fn append_chunk_and_drain_lines(
+    buffer: &mut Vec<u8>,
+    chunk: &[u8],
+    max_line_bytes: usize,
+    on_line: &mut impl FnMut(&[u8]) -> Result<(), DomainError>,
+) -> Result<(), DomainError> {
+    let mut start = 0_usize;
+    while let Some(rel_nl) = chunk[start..].iter().position(|byte| *byte == b'\n') {
+        let segment = &chunk[start..start + rel_nl];
+        let total_len = buffer.len().saturating_add(segment.len());
+        let line_len =
+            if segment.ends_with(b"\r") || (segment.is_empty() && buffer.ends_with(b"\r")) {
+                total_len.saturating_sub(1)
+            } else {
+                total_len
+            };
+        if line_len > max_line_bytes {
+            return Err(DomainError::InvalidData(format!(
+                "Upstream stream line exceeded maximum allowed size ({max_line_bytes} bytes)"
+            )));
+        }
+
+        if buffer.is_empty() {
+            let line = segment.strip_suffix(b"\r").unwrap_or(segment);
+            on_line(line)?;
+        } else {
+            buffer.extend_from_slice(segment);
+            let line = buffer.strip_suffix(b"\r").unwrap_or(buffer.as_slice());
+            on_line(line)?;
+            buffer.clear();
+        }
+        start += rel_nl + 1;
+    }
+
+    let trailing = &chunk[start..];
+    if buffer.len().saturating_add(trailing.len()) > max_line_bytes {
+        return Err(DomainError::InvalidData(format!(
+            "Upstream stream line exceeded maximum allowed size ({max_line_bytes} bytes)"
+        )));
+    }
+    buffer.extend_from_slice(trailing);
+    Ok(())
+}
+
+#[cfg(test)]
 /// Lines end with `\n` or `\r\n`; the line ending is not passed to `on_line`.
 fn drain_lines(
     buffer: &mut Vec<u8>,
     on_line: &mut impl FnMut(&[u8]) -> Result<(), DomainError>,
 ) -> Result<(), DomainError> {
-    let mut consumed = 0_usize;
-
-    while let Some(offset) = buffer[consumed..].iter().position(|byte| *byte == b'\n') {
-        let end = consumed + offset;
-        let line = &buffer[consumed..end];
-        on_line(line.strip_suffix(b"\r").unwrap_or(line))?;
-        consumed = end + 1;
-    }
-
-    buffer.drain(..consumed);
-    Ok(())
+    let chunk = std::mem::take(buffer);
+    append_chunk_and_drain_lines(buffer, &chunk, MAX_STREAM_LINE_BYTES, on_line)
 }
 
 #[derive(Default)]
@@ -159,6 +197,15 @@ impl SseEventAccumulator {
         line: &[u8],
         on_event: &mut F,
     ) -> Result<(), DomainError> {
+        self.on_line_with_limit(line, MAX_SSE_EVENT_BYTES, on_event)
+    }
+
+    fn on_line_with_limit<F: FnMut(&[u8]) -> Result<(), DomainError>>(
+        &mut self,
+        line: &[u8],
+        max_event_bytes: usize,
+        on_event: &mut F,
+    ) -> Result<(), DomainError> {
         if line.is_empty() {
             return self.dispatch(on_event);
         }
@@ -169,7 +216,19 @@ impl SseEventAccumulator {
 
         let (field, value) = split_sse_field(line);
         if field == b"data" {
-            if !self.data.is_empty() {
+            let separator_len = usize::from(!self.data.is_empty());
+            if self
+                .data
+                .len()
+                .saturating_add(separator_len)
+                .saturating_add(value.len())
+                > max_event_bytes
+            {
+                return Err(DomainError::InvalidData(format!(
+                    "Upstream SSE event exceeded maximum allowed size ({max_event_bytes} bytes)"
+                )));
+            }
+            if separator_len == 1 {
                 self.data.push(b'\n');
             }
             self.data.extend_from_slice(value);
@@ -318,5 +377,22 @@ mod tests {
 
         result.unwrap();
         assert_eq!(lines, ["{\"a\":1}", "{\"b\":\"好\"}", "{\"c\":3}"]);
+    }
+
+    #[test]
+    fn oversized_stream_line_and_sse_event_fail_fast() {
+        let mut buffer = Vec::new();
+        let err = append_chunk_and_drain_lines(&mut buffer, b"123456789", 8, &mut |_| Ok(()))
+            .expect_err("line exceeding limit must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)), "{err:?}");
+
+        let mut accumulator = SseEventAccumulator::default();
+        accumulator
+            .on_line_with_limit(b"data: 12345", 8, &mut |_| Ok(()))
+            .expect("within limit");
+        let err = accumulator
+            .on_line_with_limit(b"data: 6789", 8, &mut |_| Ok(()))
+            .expect_err("event exceeding limit must fail");
+        assert!(matches!(err, DomainError::InvalidData(_)), "{err:?}");
     }
 }

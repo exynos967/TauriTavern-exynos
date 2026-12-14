@@ -1,4 +1,3 @@
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use crate::chat_jsonl::{RecordPrefix, trim_whitespace};
@@ -49,11 +48,16 @@ impl SearchFingerprint {
     }
 
     fn hash_trigram(chars: [char; 3]) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (chars[0] as u32).hash(&mut hasher);
-        (chars[1] as u32).hash(&mut hasher);
-        (chars[2] as u32).hash(&mut hasher);
-        hasher.finish()
+        const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0100_0000_01b3;
+        let mut hash = FNV_OFFSET_BASIS;
+        for ch in chars {
+            for byte in (ch as u32).to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
+        hash
     }
 
     fn visit_trigram_hashes(value: &str, mut visit: impl FnMut(u64)) -> bool {

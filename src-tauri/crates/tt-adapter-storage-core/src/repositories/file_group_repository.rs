@@ -1,14 +1,15 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde_json::{Number, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 
-use crate::file_system::{list_files_with_extension, read_json_file, write_json_file};
+use crate::file_system::{list_files_with_extension, write_json_file};
 use tt_domain::errors::DomainError;
 use tt_domain::models::group::Group;
 use tt_ports::repositories::group_repository::GroupRepository;
@@ -21,11 +22,11 @@ pub struct FileGroupRepository {
     /// Directory where group chat files are stored
     group_chats_dir: PathBuf,
 
-    /// Cache for groups to improve performance
-    cache: Arc<Mutex<HashMap<String, Group>>>,
+    /// Single-lock group cache (`None` means uninitialized / invalidated)
+    cache: Arc<RwLock<Option<HashMap<String, Group>>>>,
 
-    /// Flag to indicate if the cache is initialized
-    cache_initialized: Arc<Mutex<bool>>,
+    /// Monotonic invalidation counter preventing stale off-lock scans from repopulating after `clear_cache`
+    generation: Arc<AtomicU64>,
 }
 
 impl FileGroupRepository {
@@ -34,13 +35,13 @@ impl FileGroupRepository {
         Self {
             groups_dir,
             group_chats_dir,
-            cache: Arc::new(Mutex::new(HashMap::new())),
-            cache_initialized: Arc::new(Mutex::new(false)),
+            cache: Arc::new(RwLock::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// Format a timestamp as a human-readable date string
-    fn format_timestamp(&self, timestamp: i64) -> String {
+    fn format_timestamp(timestamp: i64) -> String {
         let dt = DateTime::<Utc>::from_timestamp(timestamp / 1000, 0).unwrap_or_else(Utc::now);
         format!(
             "{}-{}-{} @{}h {}m {}s {}ms",
@@ -59,42 +60,56 @@ impl FileGroupRepository {
         self.groups_dir.join(format!("{}.json", id))
     }
 
-    /// Initialize the cache with all groups
-    async fn initialize_cache_if_needed(&self) -> Result<(), DomainError> {
-        let mut initialized = self.cache_initialized.lock().await;
-        if !*initialized {
+    /// Scan group manifests and chat metadata off-lock in a single blocking pass (`O(G + C)`).
+    async fn scan_groups_from_disk(&self) -> Result<HashMap<String, Group>, DomainError> {
+        let groups_dir = self.groups_dir.clone();
+        let group_chats_dir = self.group_chats_dir.clone();
+
+        tokio::task::spawn_blocking(move || {
             tracing::debug!("Initializing group cache");
 
-            // Ensure directories exist
-            if !self.groups_dir.exists() {
-                fs::create_dir_all(&self.groups_dir).await.map_err(|e| {
-                    tracing::error!("Failed to create groups directory: {}", e);
-                    DomainError::InternalError(format!("Failed to create groups directory: {}", e))
-                })?;
-            }
+            std::fs::create_dir_all(&groups_dir).map_err(|e| {
+                tracing::error!("Failed to create groups directory: {}", e);
+                DomainError::InternalError(format!("Failed to create groups directory: {}", e))
+            })?;
 
-            if !self.group_chats_dir.exists() {
-                fs::create_dir_all(&self.group_chats_dir)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!("Failed to create group chats directory: {}", e);
-                        DomainError::InternalError(format!(
-                            "Failed to create group chats directory: {}",
-                            e
-                        ))
-                    })?;
-            }
+            std::fs::create_dir_all(&group_chats_dir).map_err(|e| {
+                tracing::error!("Failed to create group chats directory: {}", e);
+                DomainError::InternalError(format!("Failed to create group chats directory: {}", e))
+            })?;
 
-            // Load all groups into cache
-            let group_files = list_files_with_extension(&self.groups_dir, "json").await?;
-            let chat_files = list_files_with_extension(&self.group_chats_dir, "jsonl").await?;
+            let chat_metadata = collect_group_chat_metadata(&group_chats_dir)?;
+            let mut groups = HashMap::new();
 
-            let mut cache = self.cache.lock().await;
+            let entries = std::fs::read_dir(&groups_dir).map_err(|e| {
+                DomainError::InternalError(format!(
+                    "Failed to read groups directory {:?}: {}",
+                    groups_dir, e
+                ))
+            })?;
 
-            for file_path in group_files {
-                match self.load_group_with_metadata(&file_path, &chat_files).await {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        tracing::error!("Failed to read group directory entry: {}", e);
+                        continue;
+                    }
+                };
+                let file_path = entry.path();
+                if file_path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if !metadata.is_file() {
+                    continue;
+                }
+
+                match load_group_with_metadata_blocking(&file_path, &metadata, &chat_metadata) {
                     Ok(group) => {
-                        cache.insert(group.id.clone(), group);
+                        groups.insert(group.id.clone(), group);
                     }
                     Err(e) => {
                         tracing::error!(
@@ -107,69 +122,120 @@ impl FileGroupRepository {
                 }
             }
 
-            *initialized = true;
-            tracing::debug!("Group cache initialized with {} groups", cache.len());
-        }
-
-        Ok(())
+            tracing::debug!("Group cache initialized with {} groups", groups.len());
+            Ok(groups)
+        })
+        .await
+        .map_err(|e| DomainError::InternalError(format!("Group scan task failed: {}", e)))?
     }
 
-    /// Load a group from a file and add metadata
-    async fn load_group_with_metadata(
+    /// Populate cache off-lock if uninitialized, returning a consistent snapshot when concurrent invalidations occur.
+    async fn load_or_populate_cache<T>(
         &self,
-        file_path: &Path,
-        chat_files: &[PathBuf],
-    ) -> Result<Group, DomainError> {
-        // Read the group file
-        let mut group = read_group_manifest_compat(file_path).await?;
-
-        // Get file stats for metadata
-        let metadata = fs::metadata(file_path).await.map_err(|e| {
-            tracing::error!("Failed to get metadata for {:?}: {}", file_path, e);
-            DomainError::InternalError(format!("Failed to get file metadata: {}", e))
-        })?;
-
-        // Set creation time
-        if let Ok(created) = metadata.created()
-            && let Ok(timestamp) = created.duration_since(UNIX_EPOCH)
+        read_fn: impl Fn(&HashMap<String, Group>) -> T,
+    ) -> Result<T, DomainError> {
         {
-            let timestamp_millis = timestamp.as_millis() as i64;
-            group.date_added = Some(timestamp_millis);
-            group.create_date = Some(self.format_timestamp(timestamp_millis));
-        }
-
-        // Calculate chat size and last chat date
-        let mut chat_size: u64 = 0;
-        let mut date_last_chat: i64 = 0;
-
-        // 直接使用 group.chats，因为它是 Vec<String> 而不是 Option<Vec<String>>
-        for chat_file in chat_files {
-            let file_name = chat_file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-
-            if group.chats.contains(&file_name.to_string())
-                && let Ok(chat_metadata) = fs::metadata(chat_file).await
-            {
-                chat_size += chat_metadata.len();
-
-                if let Ok(modified) = chat_metadata.modified()
-                    && let Ok(timestamp) = modified.duration_since(UNIX_EPOCH)
-                {
-                    let timestamp_millis = timestamp.as_millis() as i64;
-                    date_last_chat = date_last_chat.max(timestamp_millis);
-                }
+            let guard = self.cache.read().await;
+            if let Some(map) = guard.as_ref() {
+                return Ok(read_fn(map));
             }
         }
 
-        group.chat_size = Some(chat_size);
-        group.date_last_chat = Some(date_last_chat);
+        let observed_generation = self.generation.load(Ordering::Acquire);
+        let scanned = self.scan_groups_from_disk().await?;
 
-        Ok(group)
+        let mut guard = self.cache.write().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(read_fn(existing));
+        }
+
+        let result = read_fn(&scanned);
+        if self.generation.load(Ordering::Acquire) == observed_generation {
+            *guard = Some(scanned);
+        }
+        Ok(result)
     }
 }
 
-async fn read_group_manifest_compat(file_path: &Path) -> Result<Group, DomainError> {
-    let value: Value = read_json_file(file_path).await?;
-    decode_group_manifest_compat(value, file_path)
+fn collect_group_chat_metadata(
+    group_chats_dir: &Path,
+) -> Result<HashMap<String, (u64, i64)>, DomainError> {
+    let entries = std::fs::read_dir(group_chats_dir).map_err(|e| {
+        DomainError::InternalError(format!(
+            "Failed to read group chats directory {:?}: {}",
+            group_chats_dir, e
+        ))
+    })?;
+
+    let mut chat_meta = HashMap::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let modified_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        chat_meta.insert(stem.to_string(), (metadata.len(), modified_ms));
+    }
+
+    Ok(chat_meta)
+}
+
+fn load_group_with_metadata_blocking(
+    file_path: &Path,
+    metadata: &std::fs::Metadata,
+    chat_metadata: &HashMap<String, (u64, i64)>,
+) -> Result<Group, DomainError> {
+    let bytes = std::fs::read(file_path).map_err(|e| {
+        DomainError::InternalError(format!("Failed to read group file {:?}: {}", file_path, e))
+    })?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
+        DomainError::InvalidData(format!("Invalid JSON in group file {:?}: {}", file_path, e))
+    })?;
+    let mut group = decode_group_manifest_compat(value, file_path)?;
+
+    if let Ok(created) = metadata.created()
+        && let Ok(timestamp) = created.duration_since(UNIX_EPOCH)
+    {
+        let timestamp_millis = timestamp.as_millis() as i64;
+        group.date_added = Some(timestamp_millis);
+        group.create_date = Some(FileGroupRepository::format_timestamp(timestamp_millis));
+    }
+
+    let mut chat_size: u64 = 0;
+    let mut date_last_chat: i64 = 0;
+    let mut seen_chats = HashSet::with_capacity(group.chats.len());
+
+    for chat_id in &group.chats {
+        if !seen_chats.insert(chat_id.as_str()) {
+            continue;
+        }
+        if let Some(&(size, modified_ms)) = chat_metadata.get(chat_id) {
+            chat_size += size;
+            date_last_chat = date_last_chat.max(modified_ms);
+        }
+    }
+
+    group.chat_size = Some(chat_size);
+    group.date_last_chat = Some(date_last_chat);
+
+    Ok(group)
 }
 
 fn decode_group_manifest_compat(mut value: Value, file_path: &Path) -> Result<Group, DomainError> {
@@ -396,25 +462,17 @@ fn json_value_type_name(value: &Value) -> &'static str {
 #[async_trait]
 impl GroupRepository for FileGroupRepository {
     async fn get_all_groups(&self) -> Result<Vec<Group>, DomainError> {
-        self.initialize_cache_if_needed().await?;
-
-        let cache = self.cache.lock().await;
-        let groups: Vec<Group> = cache.values().cloned().collect();
-
-        Ok(groups)
+        self.load_or_populate_cache(|cache| cache.values().cloned().collect())
+            .await
     }
 
     async fn get_group(&self, id: &str) -> Result<Option<Group>, DomainError> {
-        self.initialize_cache_if_needed().await?;
-
-        let cache = self.cache.lock().await;
-        let group = cache.get(id).cloned();
-
-        Ok(group)
+        self.load_or_populate_cache(|cache| cache.get(id).cloned())
+            .await
     }
 
     async fn create_group(&self, group: &Group) -> Result<Group, DomainError> {
-        self.initialize_cache_if_needed().await?;
+        self.load_or_populate_cache(|_| ()).await?;
 
         let file_path = self.get_group_file_path(&group.id);
         let mut group_to_write = group.clone();
@@ -424,27 +482,28 @@ impl GroupRepository for FileGroupRepository {
         group_to_write.date_last_chat = None;
         write_json_file(&file_path, &group_to_write).await?;
 
-        // Update cache
-        let mut cache = self.cache.lock().await;
-
         // Add metadata
         let mut group_with_metadata = group.clone();
         let now = SystemTime::now();
         if let Ok(timestamp) = now.duration_since(UNIX_EPOCH) {
             let timestamp_millis = timestamp.as_millis() as i64;
             group_with_metadata.date_added = Some(timestamp_millis);
-            group_with_metadata.create_date = Some(self.format_timestamp(timestamp_millis));
+            group_with_metadata.create_date = Some(Self::format_timestamp(timestamp_millis));
             group_with_metadata.chat_size = Some(0);
             group_with_metadata.date_last_chat = Some(timestamp_millis);
         }
 
-        cache.insert(group.id.clone(), group_with_metadata.clone());
+        // Update cache if still initialized
+        let mut cache = self.cache.write().await;
+        if let Some(map) = cache.as_mut() {
+            map.insert(group.id.clone(), group_with_metadata.clone());
+        }
 
         Ok(group_with_metadata)
     }
 
     async fn update_group(&self, group: &Group) -> Result<Group, DomainError> {
-        self.initialize_cache_if_needed().await?;
+        self.load_or_populate_cache(|_| ()).await?;
 
         let file_path = self.get_group_file_path(&group.id);
 
@@ -464,24 +523,25 @@ impl GroupRepository for FileGroupRepository {
         write_json_file(&file_path, &group_to_write).await?;
 
         // Update cache with preserved metadata
-        let mut cache = self.cache.lock().await;
+        let mut cache = self.cache.write().await;
         let mut updated_group = group.clone();
 
         // Preserve metadata from cache if available
-        if let Some(cached_group) = cache.get(&group.id) {
-            updated_group.date_added = cached_group.date_added;
-            updated_group.create_date = cached_group.create_date.clone();
-            updated_group.chat_size = cached_group.chat_size;
-            updated_group.date_last_chat = cached_group.date_last_chat;
+        if let Some(map) = cache.as_mut() {
+            if let Some(cached_group) = map.get(&group.id) {
+                updated_group.date_added = cached_group.date_added;
+                updated_group.create_date = cached_group.create_date.clone();
+                updated_group.chat_size = cached_group.chat_size;
+                updated_group.date_last_chat = cached_group.date_last_chat;
+            }
+            map.insert(group.id.clone(), updated_group.clone());
         }
-
-        cache.insert(group.id.clone(), updated_group.clone());
 
         Ok(updated_group)
     }
 
     async fn delete_group(&self, id: &str) -> Result<(), DomainError> {
-        self.initialize_cache_if_needed().await?;
+        let group = self.get_group(id).await?;
 
         let file_path = self.get_group_file_path(id);
 
@@ -489,9 +549,6 @@ impl GroupRepository for FileGroupRepository {
         if !file_path.exists() {
             return Err(DomainError::NotFound(format!("Group not found: {}", id)));
         }
-
-        // Get the group to find associated chats
-        let group = self.get_group(id).await?;
 
         // Delete the group file
         fs::remove_file(&file_path).await.map_err(|e| {
@@ -520,8 +577,10 @@ impl GroupRepository for FileGroupRepository {
         }
 
         // Update cache
-        let mut cache = self.cache.lock().await;
-        cache.remove(id);
+        let mut cache = self.cache.write().await;
+        if let Some(map) = cache.as_mut() {
+            map.remove(id);
+        }
 
         Ok(())
     }
@@ -542,11 +601,9 @@ impl GroupRepository for FileGroupRepository {
     }
 
     async fn clear_cache(&self) -> Result<(), DomainError> {
-        let mut cache = self.cache.lock().await;
-        cache.clear();
-
-        let mut initialized = self.cache_initialized.lock().await;
-        *initialized = false;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut cache = self.cache.write().await;
+        *cache = None;
 
         tracing::debug!("Group cache cleared");
         Ok(())
@@ -685,5 +742,56 @@ mod tests {
         assert_eq!(persisted["vendor_extra"], json!("kept"));
         assert!(persisted.get("date_added").is_none());
         assert!(persisted.get("date_last_chat").is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_get_all_groups_and_clear_cache_never_deadlocks() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let groups_dir = temp.path().join("groups");
+        let group_chats_dir = temp.path().join("group chats");
+        tokio::fs::create_dir_all(&groups_dir)
+            .await
+            .expect("create groups dir");
+        tokio::fs::create_dir_all(&group_chats_dir)
+            .await
+            .expect("create group chats dir");
+
+        let mut manifest = base_group_manifest();
+        manifest["id"] = json!("group-1");
+        tokio::fs::write(
+            groups_dir.join("group-1.json"),
+            serde_json::to_string(&manifest).expect("serialize"),
+        )
+        .await
+        .expect("write group");
+        tokio::fs::write(group_chats_dir.join("legacy-chat.jsonl"), "{\"chat\":1}\n")
+            .await
+            .expect("write chat");
+
+        let repository = Arc::new(FileGroupRepository::new(groups_dir, group_chats_dir));
+        let workers = 8;
+        let barrier = Arc::new(tokio::sync::Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for index in 0..workers {
+            let repo = Arc::clone(&repository);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                for _ in 0..25 {
+                    if index % 2 == 0 {
+                        let groups = repo.get_all_groups().await.expect("list groups");
+                        assert_eq!(groups.len(), 1);
+                        assert_eq!(groups[0].chat_size, Some(11));
+                    } else {
+                        repo.clear_cache().await.expect("clear cache");
+                    }
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.await.expect("worker join");
+        }
     }
 }

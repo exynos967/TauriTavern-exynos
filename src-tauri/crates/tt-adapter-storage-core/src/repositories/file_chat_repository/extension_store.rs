@@ -19,9 +19,10 @@ fn validate_store_component(raw: &str, label: &str) -> Result<String, DomainErro
         )));
     }
 
-    if !value
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    if value.starts_with('.')
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
     {
         return Err(DomainError::InvalidData(format!(
             "Chat store {} contains illegal characters",
@@ -411,4 +412,23 @@ async fn list_store_keys(dir: &Path) -> Result<Vec<String>, DomainError> {
 
     keys.sort();
     Ok(keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_store_component;
+
+    #[test]
+    fn validate_store_component_rejects_leading_dot_and_parent_traversal() {
+        for invalid in [".", "..", ".hidden", " .. ", "../escape"] {
+            assert!(
+                validate_store_component(invalid, "key").is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+        assert_eq!(
+            validate_store_component("ext.v1_key-2", "key").expect("valid key"),
+            "ext.v1_key-2"
+        );
+    }
 }
