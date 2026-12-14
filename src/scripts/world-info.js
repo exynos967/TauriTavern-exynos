@@ -2222,14 +2222,34 @@ async function renderWorldInfoEditor(name, options = {}) {
     return true;
 }
 
+/** Monotonic generation token cancelling stale async WorldInfo editor loads/renders on close or switch. */
+let worldEditorRenderGeneration = 0;
+/** Tracks the latest active/in-flight WorldInfo editor target so closing mid-render still parks it. */
+/** @type {{ name: string; page: number } | null} */
+let worldEditorActiveRequest = null;
+let worldEditorRenderInFlight = false;
+
 export async function showWorldEditor(name, options = {}) {
     name = String(name ?? '');
     if (name === '') {
+        worldEditorRenderGeneration += 1;
+        worldEditorActiveRequest = null;
+        worldEditorRenderInFlight = false;
         await hideWorldEditor();
         return;
     }
 
+    const showGeneration = ++worldEditorRenderGeneration;
+    const requestedPage = typeof options?.pageNumber === 'number' && Number.isFinite(options.pageNumber) && options.pageNumber >= 1
+        ? Math.floor(options.pageNumber)
+        : 1;
+    worldEditorActiveRequest = { name, page: requestedPage };
+    worldEditorRenderInFlight = true;
+
     const wiData = await loadWorldInfo(name);
+    if (showGeneration !== worldEditorRenderGeneration) {
+        return;
+    }
     await displayWorldEntries(name, wiData, navigation_option.none, true, options);
 }
 
@@ -2441,11 +2461,14 @@ function clearEntryList($list) {
 //MARK: displayWorldEntries
 async function displayWorldEntries(name, data, navigation = navigation_option.none, flashOnNav = true, { pageNumber: requestedPage } = {}) {
     updateEditor = async (navigation, flashOnNav = true) => await displayWorldEntries(name, data, navigation, flashOnNav);
+    const displayGeneration = ++worldEditorRenderGeneration;
 
     clearEntryList(worldEntriesList);
     worldEntriesList.show();
 
     if (!data || !('entries' in data)) {
+        worldEditorActiveRequest = null;
+        worldEditorRenderInFlight = false;
         $('#world_popup_new').off('click').on('click', nullWorldInfo);
         $('#world_popup_name_button').off('click').on('click', nullWorldInfo);
         $('#world_popup_export').off('click').on('click', nullWorldInfo);
@@ -2524,27 +2547,46 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
         startPage = Math.min(Math.max(1, Math.floor(requestedPage)), maxPage);
     }
 
+    worldEditorActiveRequest = { name, page: startPage ?? 1 };
+
     initPagination($('#world_info_pagination'), {
         ...paginationSettings,
         sizeChangerOptions: [10, 25, 50, 100, 500, 1000],
         dataSource: getDataArray,
         pageNumber: startPage,
-        callback: async function (/** @type {object[]} */ page) {
+        callback: async function (/** @type {object[]} */ page, /** @type {{ pageNumber?: number } | undefined} */ pagination) {
+            if (displayGeneration > worldEditorRenderGeneration) {
+                return;
+            }
+            const renderGeneration = ++worldEditorRenderGeneration;
+            const pageNum = Number(pagination?.pageNumber) || startPage || 1;
+            worldEditorActiveRequest = { name, page: pageNum };
+            worldEditorRenderInFlight = true;
             try {
                 clearEntryList(worldEntriesList);
 
                 const keywordHeaders = await renderTemplateAsync('worldInfoKeywordHeaders');
+                if (renderGeneration !== worldEditorRenderGeneration) {
+                    return;
+                }
                 const blocks = [];
 
                 for (const entry of page) {
                     try {
                         const block = await getWorldEntry(name, data, entry);
+                        if (renderGeneration !== worldEditorRenderGeneration) {
+                            return;
+                        }
                         if (block) {
                             blocks.push(block);
                         }
                     } catch (error) {
                         console.error(`Error while processing entry ${entry.uid}:`, error);
                     }
+                }
+
+                if (renderGeneration !== worldEditorRenderGeneration) {
+                    return;
                 }
 
                 const isCustomOrder = $('#world_info_sort_order').find(':selected').data('rule') === 'custom';
@@ -2559,6 +2601,10 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
                 blocks.forEach(block => entryWaker.observe(block[0]));
             } catch (error) {
                 console.error('Error while rendering WI entries:', error);
+            } finally {
+                if (renderGeneration === worldEditorRenderGeneration) {
+                    worldEditorRenderInFlight = false;
+                }
             }
         },
     });
@@ -6430,11 +6476,21 @@ export function initWorldInfo() {
             if (isClosed) {
                 const selectedIndex = String($('#world_editor_select').find(':selected').val() ?? '');
                 const activeName = selectedIndex !== '' ? (world_names?.[Number(selectedIndex)] ?? null) : null;
-                if (activeName && worldEntriesList[0]?.childElementCount > 0) {
+                const hasMountedOrPending = worldEntriesList[0]?.childElementCount > 0
+                    || worldEditorRenderInFlight
+                    || Boolean(activeName && worldEditorActiveRequest?.name === activeName);
+                // Cancel any in-flight async load or template render before clearing the drawer.
+                worldEditorRenderGeneration += 1;
+                worldEditorRenderInFlight = false;
+                if (activeName && hasMountedOrPending) {
                     const pagination = $('#world_info_pagination');
-                    const currentPage = pagination.data('pagination')?.initialized
-                        ? Number(pagination.pagination('getSelectedPageNum')) || 1
+                    const paginationPage = pagination.data('pagination')?.initialized
+                        ? Number(pagination.pagination('getSelectedPageNum'))
+                        : 0;
+                    const trackedPage = worldEditorActiveRequest?.name === activeName
+                        ? worldEditorActiveRequest.page
                         : 1;
+                    const currentPage = paginationPage >= 1 ? paginationPage : (trackedPage >= 1 ? trackedPage : 1);
                     suspendedWorldState = { name: activeName, page: currentPage };
                     clearEntryList(worldEntriesList);
                     pagination.empty();
