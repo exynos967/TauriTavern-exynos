@@ -2222,7 +2222,7 @@ async function renderWorldInfoEditor(name, options = {}) {
     return true;
 }
 
-export async function showWorldEditor(name) {
+export async function showWorldEditor(name, options = {}) {
     name = String(name ?? '');
     if (name === '') {
         await hideWorldEditor();
@@ -2230,7 +2230,7 @@ export async function showWorldEditor(name) {
     }
 
     const wiData = await loadWorldInfo(name);
-    await displayWorldEntries(name, wiData);
+    await displayWorldEntries(name, wiData, navigation_option.none, true, options);
 }
 
 export async function updateWorldInfoList() {
@@ -2439,7 +2439,7 @@ function clearEntryList($list) {
 }
 
 //MARK: displayWorldEntries
-async function displayWorldEntries(name, data, navigation = navigation_option.none, flashOnNav = true) {
+async function displayWorldEntries(name, data, navigation = navigation_option.none, flashOnNav = true, { pageNumber: requestedPage } = {}) {
     updateEditor = async (navigation, flashOnNav = true) => await displayWorldEntries(name, data, navigation, flashOnNav);
 
     clearEntryList(worldEntriesList);
@@ -2515,9 +2515,13 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
     let startPage = navigation === navigation_option.previous ? undefined : 1;
 
     if (typeof navigation === 'number' && Number(navigation) >= 0) {
-        const data = getDataArray();
-        const uidIndex = data.findIndex(x => x.uid === navigation);
+        const entries = getDataArray();
+        const uidIndex = entries.findIndex(x => x.uid === navigation);
         startPage = getPageForItem(uidIndex, paginationSettings);
+    } else if (navigation === navigation_option.none && typeof requestedPage === 'number' && Number.isFinite(requestedPage) && requestedPage >= 1) {
+        const entries = getDataArray();
+        const maxPage = entries.length > 0 ? getPageForItem(entries.length - 1, paginationSettings) : 1;
+        startPage = Math.min(Math.max(1, Math.floor(requestedPage)), maxPage);
     }
 
     initPagination($('#world_info_pagination'), {
@@ -6414,7 +6418,8 @@ export function initWorldInfo() {
 
     const worldInfoPanel = document.getElementById('WorldInfo');
     if (worldInfoPanel instanceof HTMLElement) {
-        let suspendedWorldName = null;
+        /** @type {{ name: string; page: number } | null} */
+        let suspendedWorldState = null;
         let wasClosed = worldInfoPanel.classList.contains('closedDrawer');
         subscribeDrawerState(worldInfoPanel, () => {
             const isClosed = worldInfoPanel.classList.contains('closedDrawer');
@@ -6426,17 +6431,21 @@ export function initWorldInfo() {
                 const selectedIndex = String($('#world_editor_select').find(':selected').val() ?? '');
                 const activeName = selectedIndex !== '' ? (world_names?.[Number(selectedIndex)] ?? null) : null;
                 if (activeName && worldEntriesList[0]?.childElementCount > 0) {
-                    suspendedWorldName = activeName;
+                    const pagination = $('#world_info_pagination');
+                    const currentPage = pagination.data('pagination')?.initialized
+                        ? Number(pagination.pagination('getSelectedPageNum')) || 1
+                        : 1;
+                    suspendedWorldState = { name: activeName, page: currentPage };
                     clearEntryList(worldEntriesList);
-                    $('#world_info_pagination').empty();
+                    pagination.empty();
                 }
-            } else if (suspendedWorldName && worldEntriesList[0]?.childElementCount === 0) {
-                const worldToRestore = suspendedWorldName;
-                suspendedWorldName = null;
+            } else if (suspendedWorldState && worldEntriesList[0]?.childElementCount === 0) {
+                const { name: worldToRestore, page: pageToRestore } = suspendedWorldState;
+                suspendedWorldState = null;
                 const selectedIndex = String($('#world_editor_select').find(':selected').val() ?? '');
                 const selectedName = selectedIndex !== '' ? (world_names?.[Number(selectedIndex)] ?? null) : null;
                 if (selectedName === worldToRestore) {
-                    void showWorldEditor(worldToRestore);
+                    void showWorldEditor(worldToRestore, { pageNumber: pageToRestore });
                 }
             }
         });
