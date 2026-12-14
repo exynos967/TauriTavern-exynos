@@ -176,7 +176,8 @@ export function flushPendingWorldInfoSettings() {
     return true;
 }
 const sortFn = (a, b) => b.order - a.order;
-let updateEditor = (navigation, flashOnNav = true) => { console.debug('Triggered WI navigation', navigation, flashOnNav); };
+const noopUpdateEditor = (navigation, flashOnNav = true) => { console.debug('Triggered WI navigation', navigation, flashOnNav); };
+let updateEditor = noopUpdateEditor;
 
 // Do not optimize. updateEditor is a function that is updated by the displayWorldEntries with new data.
 export const worldInfoFilter = new FilterHelper(() => updateEditor());
@@ -2172,6 +2173,43 @@ function registerWorldInfoSlashCommands() {
 }
 
 
+/** Monotonic session token identifying the active WorldInfo editor target; invalidated on close, hide, or book switch. */
+let worldEditorSessionGeneration = 0;
+/** Monotonic display token identifying the active pagination binding within the current session. */
+let worldEditorDisplayGeneration = 0;
+/** Monotonic render token cancelling stale async template/entry commits on page change, close, or switch. */
+let worldEditorRenderGeneration = 0;
+/** Tracks the latest active/in-flight WorldInfo editor target so closing mid-render still parks it. */
+/** @type {{ name: string; page: number } | null} */
+let worldEditorActiveRequest = null;
+let worldEditorRenderInFlight = false;
+/** @type {{ name: string; page: number } | null} */
+let suspendedWorldEditorState = null;
+
+const debouncedWorldInfoSearch = debounce((searchQuery, scheduledSession) => {
+    if (scheduledSession !== worldEditorSessionGeneration) {
+        return;
+    }
+    worldInfoFilter.setFilterData(FILTER_TYPES.WORLD_INFO_SEARCH, searchQuery);
+});
+
+function cancelPendingWorldInfoSearch() {
+    cancelDebounce(debouncedWorldInfoSearch);
+}
+
+function advanceWorldEditorSession({ clearSuspended = true } = {}) {
+    cancelPendingWorldInfoSearch();
+    worldEditorSessionGeneration += 1;
+    worldEditorDisplayGeneration += 1;
+    worldEditorRenderGeneration += 1;
+    worldEditorRenderInFlight = false;
+    updateEditor = noopUpdateEditor;
+    if (clearSuspended) {
+        suspendedWorldEditorState = null;
+    }
+    return worldEditorSessionGeneration;
+}
+
 /**
  * Loads the given world into the World Editor.
  *
@@ -2179,6 +2217,7 @@ function registerWorldInfoSlashCommands() {
  * @return {Promise<void>} A promise that resolves when the world editor is loaded
  */
 function resetWorldInfoEditorSearch() {
+    cancelPendingWorldInfoSearch();
     $('#world_info_search').val('');
     worldInfoFilter.setFilterData(FILTER_TYPES.WORLD_INFO_SEARCH, '', true);
 }
@@ -2205,8 +2244,17 @@ async function renderWorldInfoEditor(name, options = {}) {
         wiData = null,
         syncSelection = false,
     } = options;
+    const sessionGeneration = advanceWorldEditorSession();
+    worldEditorActiveRequest = { name: worldName, page: 1 };
+    worldEditorRenderInFlight = true;
+
     const data = wiData ?? await loadWorldInfo(worldName);
+    if (sessionGeneration !== worldEditorSessionGeneration) {
+        return false;
+    }
     if (!data || !('entries' in data)) {
+        worldEditorActiveRequest = null;
+        worldEditorRenderInFlight = false;
         return false;
     }
 
@@ -2218,28 +2266,18 @@ async function renderWorldInfoEditor(name, options = {}) {
     if (syncSelection) {
         $('#world_editor_select').val(index).trigger('change.select2');
     }
-    await displayWorldEntries(worldName, data, navigation, flashOnNav);
+    await displayWorldEntries(worldName, data, navigation, flashOnNav, { sessionGeneration });
     return true;
 }
-
-/** Monotonic generation token cancelling stale async WorldInfo editor loads/renders on close or switch. */
-let worldEditorRenderGeneration = 0;
-/** Tracks the latest active/in-flight WorldInfo editor target so closing mid-render still parks it. */
-/** @type {{ name: string; page: number } | null} */
-let worldEditorActiveRequest = null;
-let worldEditorRenderInFlight = false;
 
 export async function showWorldEditor(name, options = {}) {
     name = String(name ?? '');
     if (name === '') {
-        worldEditorRenderGeneration += 1;
-        worldEditorActiveRequest = null;
-        worldEditorRenderInFlight = false;
         await hideWorldEditor();
         return;
     }
 
-    const showGeneration = ++worldEditorRenderGeneration;
+    const sessionGeneration = advanceWorldEditorSession();
     const requestedPage = typeof options?.pageNumber === 'number' && Number.isFinite(options.pageNumber) && options.pageNumber >= 1
         ? Math.floor(options.pageNumber)
         : 1;
@@ -2247,10 +2285,10 @@ export async function showWorldEditor(name, options = {}) {
     worldEditorRenderInFlight = true;
 
     const wiData = await loadWorldInfo(name);
-    if (showGeneration !== worldEditorRenderGeneration) {
+    if (sessionGeneration !== worldEditorSessionGeneration) {
         return;
     }
-    await displayWorldEntries(name, wiData, navigation_option.none, true, options);
+    await displayWorldEntries(name, wiData, navigation_option.none, true, { ...options, sessionGeneration });
 }
 
 export async function updateWorldInfoList() {
@@ -2279,7 +2317,9 @@ export async function updateWorldInfoList() {
 }
 
 async function hideWorldEditor() {
-    await displayWorldEntries(null, null);
+    const sessionGeneration = advanceWorldEditorSession();
+    worldEditorActiveRequest = null;
+    await displayWorldEntries(null, null, navigation_option.none, true, { sessionGeneration });
 }
 
 function getWIElement(name) {
@@ -2459,14 +2499,19 @@ function clearEntryList($list) {
 }
 
 //MARK: displayWorldEntries
-async function displayWorldEntries(name, data, navigation = navigation_option.none, flashOnNav = true, { pageNumber: requestedPage } = {}) {
-    updateEditor = async (navigation, flashOnNav = true) => await displayWorldEntries(name, data, navigation, flashOnNav);
-    const displayGeneration = ++worldEditorRenderGeneration;
+async function displayWorldEntries(name, data, navigation = navigation_option.none, flashOnNav = true, { pageNumber: requestedPage, sessionGeneration = null } = {}) {
+    const activeSession = sessionGeneration ?? worldEditorSessionGeneration;
+    if (activeSession !== worldEditorSessionGeneration) {
+        return;
+    }
+    const displayGeneration = ++worldEditorDisplayGeneration;
+    worldEditorRenderGeneration += 1;
 
     clearEntryList(worldEntriesList);
     worldEntriesList.show();
 
     if (!data || !('entries' in data)) {
+        updateEditor = noopUpdateEditor;
         worldEditorActiveRequest = null;
         worldEditorRenderInFlight = false;
         $('#world_popup_new').off('click').on('click', nullWorldInfo);
@@ -2478,6 +2523,13 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
         $('#world_info_pagination').html('');
         return;
     }
+
+    updateEditor = async (nextNavigation, nextFlashOnNav = true) => {
+        if (activeSession !== worldEditorSessionGeneration) {
+            return;
+        }
+        await displayWorldEntries(name, data, nextNavigation, nextFlashOnNav, { sessionGeneration: activeSession });
+    };
 
     // Regardless of whether success is displayed or not. Make sure the delete button is available.
     // Do not put this code behind.
@@ -2555,18 +2607,21 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
         dataSource: getDataArray,
         pageNumber: startPage,
         callback: async function (/** @type {object[]} */ page, /** @type {{ pageNumber?: number } | undefined} */ pagination) {
-            if (displayGeneration > worldEditorRenderGeneration) {
+            if (activeSession !== worldEditorSessionGeneration || displayGeneration !== worldEditorDisplayGeneration) {
                 return;
             }
             const renderGeneration = ++worldEditorRenderGeneration;
             const pageNum = Number(pagination?.pageNumber) || startPage || 1;
             worldEditorActiveRequest = { name, page: pageNum };
             worldEditorRenderInFlight = true;
+            const isCurrentRender = () => activeSession === worldEditorSessionGeneration
+                && displayGeneration === worldEditorDisplayGeneration
+                && renderGeneration === worldEditorRenderGeneration;
             try {
                 clearEntryList(worldEntriesList);
 
                 const keywordHeaders = await renderTemplateAsync('worldInfoKeywordHeaders');
-                if (renderGeneration !== worldEditorRenderGeneration) {
+                if (!isCurrentRender()) {
                     return;
                 }
                 const blocks = [];
@@ -2574,7 +2629,7 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
                 for (const entry of page) {
                     try {
                         const block = await getWorldEntry(name, data, entry);
-                        if (renderGeneration !== worldEditorRenderGeneration) {
+                        if (!isCurrentRender()) {
                             return;
                         }
                         if (block) {
@@ -2585,7 +2640,7 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
                     }
                 }
 
-                if (renderGeneration !== worldEditorRenderGeneration) {
+                if (!isCurrentRender()) {
                     return;
                 }
 
@@ -2602,7 +2657,7 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
             } catch (error) {
                 console.error('Error while rendering WI entries:', error);
             } finally {
-                if (renderGeneration === worldEditorRenderGeneration) {
+                if (isCurrentRender()) {
                     worldEditorRenderInFlight = false;
                 }
             }
@@ -6464,8 +6519,6 @@ export function initWorldInfo() {
 
     const worldInfoPanel = document.getElementById('WorldInfo');
     if (worldInfoPanel instanceof HTMLElement) {
-        /** @type {{ name: string; page: number } | null} */
-        let suspendedWorldState = null;
         let wasClosed = worldInfoPanel.classList.contains('closedDrawer');
         subscribeDrawerState(worldInfoPanel, () => {
             const isClosed = worldInfoPanel.classList.contains('closedDrawer');
@@ -6479,25 +6532,26 @@ export function initWorldInfo() {
                 const hasMountedOrPending = worldEntriesList[0]?.childElementCount > 0
                     || worldEditorRenderInFlight
                     || Boolean(activeName && worldEditorActiveRequest?.name === activeName);
-                // Cancel any in-flight async load or template render before clearing the drawer.
-                worldEditorRenderGeneration += 1;
-                worldEditorRenderInFlight = false;
+                const pagination = $('#world_info_pagination');
+                const paginationPage = pagination.data('pagination')?.initialized
+                    ? Number(pagination.pagination('getSelectedPageNum'))
+                    : 0;
+                const trackedPage = worldEditorActiveRequest?.name === activeName
+                    ? worldEditorActiveRequest.page
+                    : 1;
+                // Invalidate current editor session, pending debounced search, and any in-flight render before clearing.
+                advanceWorldEditorSession({ clearSuspended: false });
                 if (activeName && hasMountedOrPending) {
-                    const pagination = $('#world_info_pagination');
-                    const paginationPage = pagination.data('pagination')?.initialized
-                        ? Number(pagination.pagination('getSelectedPageNum'))
-                        : 0;
-                    const trackedPage = worldEditorActiveRequest?.name === activeName
-                        ? worldEditorActiveRequest.page
-                        : 1;
                     const currentPage = paginationPage >= 1 ? paginationPage : (trackedPage >= 1 ? trackedPage : 1);
-                    suspendedWorldState = { name: activeName, page: currentPage };
+                    suspendedWorldEditorState = { name: activeName, page: currentPage };
                     clearEntryList(worldEntriesList);
                     pagination.empty();
+                } else {
+                    suspendedWorldEditorState = null;
                 }
-            } else if (suspendedWorldState && worldEntriesList[0]?.childElementCount === 0) {
-                const { name: worldToRestore, page: pageToRestore } = suspendedWorldState;
-                suspendedWorldState = null;
+            } else if (suspendedWorldEditorState && worldEntriesList[0]?.childElementCount === 0) {
+                const { name: worldToRestore, page: pageToRestore } = suspendedWorldEditorState;
+                suspendedWorldEditorState = null;
                 const selectedIndex = String($('#world_editor_select').find(':selected').val() ?? '');
                 const selectedName = selectedIndex !== '' ? (world_names?.[Number(selectedIndex)] ?? null) : null;
                 if (selectedName === worldToRestore) {
@@ -6620,12 +6674,9 @@ export function initWorldInfo() {
         $(this).trigger($.Event('click', { shiftKey: true }));
     });
 
-    const debouncedWorldInfoSearch = debounce((searchQuery) => {
-        worldInfoFilter.setFilterData(FILTER_TYPES.WORLD_INFO_SEARCH, searchQuery);
-    });
     $('#world_info_search').on('input', function () {
         const searchQuery = $(this).val();
-        debouncedWorldInfoSearch(searchQuery);
+        debouncedWorldInfoSearch(searchQuery, worldEditorSessionGeneration);
     });
 
     $('#world_refresh').on('click', () => {

@@ -267,3 +267,159 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
     expect(renderedTitles.length).toBe(4);
     expect(renderedTitles.every(title => title.startsWith('Beta '))).toBe(true);
 });
+
+test('pending debounced search is cancelled on drawer close and slow book switch so stale book never remounts or hijacks edits', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const worldInfo = await load('scripts/world-info.js');
+    const $ = window.jQuery;
+
+    const makeBook = (prefix, count) => {
+        const entries = {};
+        for (let i = 0; i < count; i += 1) {
+            entries[i] = {
+                ...structuredClone(worldInfo.newWorldInfoEntryTemplate),
+                uid: i,
+                displayIndex: i,
+                comment: `${prefix} Entry ${i}`,
+                content: `${prefix} Body ${i}`,
+            };
+        }
+        return { entries };
+    };
+
+    const bookA = 'BookAlpha';
+    const bookB = 'BookBeta';
+    const savedTargets = [];
+    const slowBookBLoad = Promise.withResolvers();
+    let delayBookB = false;
+
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (url, init) => {
+        if (url === '/api/settings/get') {
+            return new window.Response(JSON.stringify({ world_names: [bookA, bookB] }), {
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+        if (url === '/api/worldinfo/get') {
+            const { name } = JSON.parse(init.body);
+            if (name === bookA) {
+                return new window.Response(JSON.stringify(makeBook('Alpha', 4)), {
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            if (name === bookB) {
+                if (delayBookB) {
+                    await slowBookBLoad.promise;
+                }
+                return new window.Response(JSON.stringify(makeBook('Beta', 3)), {
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+        }
+        if (url === '/api/worldinfo/edit') {
+            const payload = JSON.parse(init.body);
+            savedTargets.push(payload.name);
+            return new window.Response(JSON.stringify({ ok: true }), {
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+        return origFetch(url, init);
+    };
+
+    // Intercept 300ms debounce timers deterministically without wall-clock sleeps.
+    const capturedSearchTimers = [];
+    const origSetTimeout = window.setTimeout.bind(window);
+    const origClearTimeout = window.clearTimeout.bind(window);
+    let fakeTimerId = 900000;
+    window.setTimeout = (fn, delay, ...args) => {
+        if (delay === 300) {
+            const id = ++fakeTimerId;
+            capturedSearchTimers.push({ id, fn, args, cleared: false });
+            return id;
+        }
+        return origSetTimeout(fn, delay, ...args);
+    };
+    window.clearTimeout = (id) => {
+        const record = capturedSearchTimers.find(t => t.id === id);
+        if (record) {
+            record.cleared = true;
+            return;
+        }
+        return origClearTimeout(id);
+    };
+
+    await worldInfo.updateWorldInfoList();
+    const drawer = window.document.getElementById('WorldInfo');
+    drawer.classList.remove('closedDrawer');
+    drawer.classList.add('openDrawer');
+    worldInfo.initWorldInfo();
+    const waitForPagination = createPaginationWaiter(window);
+
+    // Load Book A initially.
+    $('#world_editor_select').val('0');
+    await waitForPagination(() => worldInfo.showWorldEditor(bookA));
+    expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(4);
+
+    // 1. Type a search term in Book A (queues 300ms debounced callback), then close drawer before 300ms.
+    $('#world_info_search').val('Alpha Entry 1').trigger('input');
+    expect(capturedSearchTimers.length).toBe(1);
+    const closeTimer = capturedSearchTimers[0];
+    expect(closeTimer.cleared).toBe(false);
+
+    drawer.classList.remove('openDrawer');
+    drawer.classList.add('closedDrawer');
+    await new Promise(resolve => window.queueMicrotask(resolve));
+    expect(closeTimer.cleared).toBe(true);
+    expect(window.document.getElementById('world_popup_entries_list').childElementCount).toBe(0);
+
+    // Even if the stale timer callback somehow fired after close, session invalidation must block remounting.
+    closeTimer.fn(...closeTimer.args);
+    await new Promise(resolve => window.queueMicrotask(resolve));
+    await new Promise(resolve => window.requestAnimationFrame(resolve));
+    expect(window.document.getElementById('world_popup_entries_list').childElementCount).toBe(0);
+
+    // Reopen drawer -> Book A restores cleanly.
+    await waitForPagination(() => {
+        drawer.classList.remove('closedDrawer');
+        drawer.classList.add('openDrawer');
+    });
+    expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(4);
+
+    // 2. Type a search term in Book A, then switch via #world_editor_select to slow-loading Book B before 300ms.
+    worldInfo.worldInfoCache.delete(bookB);
+    delayBookB = true;
+    $('#world_info_search').val('Alpha Entry 2').trigger('input');
+    expect(capturedSearchTimers.length).toBe(2);
+    const switchTimer = capturedSearchTimers[1];
+    expect(switchTimer.cleared).toBe(false);
+
+    $('#world_editor_select').val('1').trigger('change');
+    expect(switchTimer.cleared).toBe(true);
+
+    // Even if the old debounced callback or filter notification fires while Book B is still loading,
+    // it must NOT cancel Book B or render Book A.
+    switchTimer.fn(...switchTimer.args);
+    await new Promise(resolve => window.queueMicrotask(resolve));
+
+    await waitForPagination(() => {
+        slowBookBLoad.resolve();
+    });
+
+    const betaTitles = Array.from(
+        window.document.querySelectorAll('#world_popup_entries_list .world_entry textarea[name="comment"]'),
+    ).map(el => el.value);
+    expect(betaTitles.length).toBe(3);
+    expect(betaTitles.every(title => title.startsWith('Beta '))).toBe(true);
+
+    // Toggling an entry in the rendered editor must save to Book B, never Book A.
+    const killSwitch = window.document.querySelector('#world_popup_entries_list .world_entry .killSwitch');
+    expect(killSwitch).not.toBeNull();
+    $(killSwitch).trigger('click');
+    await worldInfo.flushWorldInfoSaves();
+    expect(savedTargets).toEqual([bookB]);
+    expect(worldInfo.worldInfoCache.get(bookB).entries[0].disable).toBe(true);
+    expect(worldInfo.worldInfoCache.get(bookA).entries[0].disable).toBe(false);
+});
