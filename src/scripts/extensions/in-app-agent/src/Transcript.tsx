@@ -3,6 +3,7 @@ import type { AssistantSnapshot } from './controller';
 import type { AssistantActions, AssistantController } from './host';
 import { CopyButton, Disclosure, ErrorNotice, Icon, Markdown, formatDuration, formatTick, useNow } from './components';
 import { tr, type MessageKey } from './i18n';
+import { VIRTUALIZE_RUN_THRESHOLD, computeRunWindow, mergeMeasuredRunHeights, type TranscriptViewport } from './transcript-window';
 
 type Part = TauriTavernAgentModelContentPart;
 type Call = Extract<Part, { type: 'toolCall' }>['call'];
@@ -312,12 +313,13 @@ const RunView = memo(function RunView({ run, current, expanded, onToggle, initia
     const workResponses = responses.slice(0, -1);
     const finalResponse = responses.at(-1);
     const hasWork = run.workEntries.length > 0 || workResponses.length > 0;
+    const firstWork = run.workEntries[0];
     const workContent = expanded
         ? [...run.workEntries.map(entry => renderEntry(entry)), ...workResponses.map(response => renderResponse(response, false))]
-        : run.workEntries.map(entry => <div key={entry.seq} data-message-seq={entry.seq} />);
+        : (firstWork ? <div data-message-seq={firstWork.seq} /> : null);
     const hasReasoning = run.finalEntry?.message.parts.some(part => part.type === 'reasoning' && part.text) || Boolean(finalResponse?.reasoning);
     const showBar = hasWork || hasReasoning || (active && run.userEntries.length > 0);
-    return <div className="ttia-run">
+    return <div className="ttia-run" data-run-id={run.runId}>
         {run.userEntries.map(entry => renderEntry(entry))}
         {showBar && <RunBar active={active} startedAt={current?.startedAt ?? run.startedAt} endedAt={current?.endedAt ?? run.endedAt} toolCalls={run.toolCalls}
             expanded={expanded} onToggle={() => onToggle(run.runId, expanded)} />}
@@ -340,6 +342,10 @@ export function Transcript({ snapshot, controller, actions, visible }: {
     const lastMessageSeq = useRef(snapshot.messages.at(-1)?.seq ?? 0);
     const anchor = useRef<{ seq: string; offset: number; firstSeq: number } | null>(null);
     const [expandOverride, setExpandOverride] = useState<ReadonlyMap<string, boolean>>(new Map());
+    const [runHeights, setRunHeights] = useState<ReadonlyMap<string, number>>(() => new Map());
+    const [viewport, setViewport] = useState<TranscriptViewport>({
+        scrollTop: 0, viewportHeight: 600, pinnedToBottom: true, anchorRunId: null,
+    });
     const toggle = useCallback((runId: string, expanded: boolean) => setExpandOverride(prev => new Map(prev).set(runId, !expanded)), []);
     const derive = useMemo(() => createRunDerivation(), []);
     const held = useMemo(() => derive(snapshot.messages), [derive, snapshot.messages]);
@@ -353,6 +359,9 @@ export function Transcript({ snapshot, controller, actions, visible }: {
         () => (currentId && held.at(-1)?.runId !== currentId && snapshot.responses.length ? [...held, deriveRun(currentId, [])] : held),
         [currentId, held, snapshot.responses.length],
     );
+    const runIds = useMemo(() => runs.map(run => run.runId), [runs]);
+    const windowSlice = useMemo(() => computeRunWindow(runIds, runHeights, viewport), [runIds, runHeights, viewport]);
+    const visibleRuns = useMemo(() => runs.slice(windowSlice.start, windowSlice.end), [runs, windowSlice.start, windowSlice.end]);
     useEffect(() => {
         const root = scroller.current;
         if (!root || !visible) return;
@@ -360,6 +369,9 @@ export function Transcript({ snapshot, controller, actions, visible }: {
         if (!content) return;
         let frame = 0;
         const observer = new ResizeObserver(() => {
+            if (runs.length > VIRTUALIZE_RUN_THRESHOLD) {
+                setRunHeights(prev => mergeMeasuredRunHeights(root, prev));
+            }
             if (!following.current || frame) return;
             frame = requestAnimationFrame(() => {
                 frame = 0;
@@ -372,7 +384,7 @@ export function Transcript({ snapshot, controller, actions, visible }: {
             if (frame) cancelAnimationFrame(frame);
             observer.disconnect();
         };
-    }, [visible]);
+    }, [visible, runs.length]);
     useLayoutEffect(() => {
         const root = scroller.current;
         if (!root || !visible) return;
@@ -386,9 +398,10 @@ export function Transcript({ snapshot, controller, actions, visible }: {
         } else if (!anchor.current && following.current) {
             root.scrollTop = root.scrollHeight;
         }
-    }, [snapshot.messages, snapshot.responses, visible]);
+    }, [snapshot.messages, snapshot.responses, visible, windowSlice.start, windowSlice.end]);
     async function loadOlder() {
         const root = scroller.current;
+        let anchorRunId: string | null = null;
         if (root) {
             const rootTop = root.getBoundingClientRect().top;
             let first: HTMLElement | null = null;
@@ -404,9 +417,16 @@ export function Transcript({ snapshot, controller, actions, visible }: {
                 }
             }
             const seq = first?.dataset.messageSeq;
+            anchorRunId = first?.closest<HTMLElement>('.ttia-run[data-run-id]')?.dataset.runId ?? null;
             if (first && seq) anchor.current = { seq, offset: firstTop - rootTop, firstSeq: snapshot.messages[0]?.seq ?? 0 };
         }
         following.current = false; setLoadingOlder(true); setPageError(null);
+        setViewport(prev => ({
+            scrollTop: root?.scrollTop ?? prev.scrollTop,
+            viewportHeight: root?.clientHeight || prev.viewportHeight,
+            pinnedToBottom: false,
+            anchorRunId,
+        }));
         try { await controller.loadOlder(); } catch (error) { anchor.current = null; setPageError(error); }
         finally { setLoadingOlder(false); }
     }
@@ -430,21 +450,36 @@ export function Transcript({ snapshot, controller, actions, visible }: {
                 const nextFollowing = root.scrollHeight - root.clientHeight - root.scrollTop < 40;
                 following.current = nextFollowing;
                 setAway(prev => prev === !nextFollowing ? prev : !nextFollowing);
+                if (runs.length > VIRTUALIZE_RUN_THRESHOLD) {
+                    const nextViewport: TranscriptViewport = {
+                        scrollTop: root.scrollTop, viewportHeight: root.clientHeight || 600,
+                        pinnedToBottom: nextFollowing, anchorRunId: null,
+                    };
+                    const nextWindow = computeRunWindow(runIds, runHeights, nextViewport);
+                    if (nextWindow.start !== windowSlice.start || nextWindow.end !== windowSlice.end || viewport.pinnedToBottom !== nextFollowing) {
+                        setViewport(nextViewport);
+                    }
+                }
             }}>
             <div className="ttia-messages">
                 {snapshot.nextBeforeSeq !== null && <button type="button" className="ttia-older" disabled={loadingOlder || snapshot.busy}
                     onClick={() => { void loadOlder(); }}>{loadingOlder ? tr('loading') : tr('older')}</button>}
                 {pageError != null && <ErrorNotice error={pageError} retry={() => { void loadOlder(); }} />}
                 {linkError != null && <ErrorNotice error={linkError} />}
-                {runs.map((run, index) => {
+                {windowSlice.topSpacer > 0 && <div className="ttia-virtual-spacer" aria-hidden="true" style={{ height: `${windowSlice.topSpacer}px` }} />}
+                {visibleRuns.map((run, localIndex) => {
+                    const index = windowSlice.start + localIndex;
                     const isCurrent = run.runId === currentId;
                     return <RunView key={run.runId} run={run} current={isCurrent ? current : undefined} initialSeq={initialSeq} actions={actions} onToggle={toggle}
                         expanded={expandOverride.get(run.runId) ?? ((isCurrent && Boolean(current?.active)) || index === runs.length - 1)} />;
                 })}
+                {windowSlice.bottomSpacer > 0 && <div className="ttia-virtual-spacer" aria-hidden="true" style={{ height: `${windowSlice.bottomSpacer}px` }} />}
             </div>
         </div>
         {away && <button type="button" className="ttia-latest" onClick={() => {
-            following.current = true; setAway(false); scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' });
+            following.current = true; setAway(false);
+            setViewport(prev => ({ ...prev, pinnedToBottom: true, anchorRunId: null }));
+            scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' });
         }}><Icon name="arrow-down" />{tr('latest')}</button>}
     </div>;
 }

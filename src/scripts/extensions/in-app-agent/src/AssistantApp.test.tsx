@@ -373,3 +373,58 @@ test('cancelling settings releases an unconfirmed Skill import and saving waits 
     await waitFor(() => expect(saveProfile).toHaveBeenCalledWith(expect.objectContaining({ skills: { visible: ['*'], deny: [] } })));
     drawer.dispose();
 });
+
+test('multi-page transcript caps mounted run DOM and preserves scroll anchor on loadOlder', async () => {
+    const h = harness();
+    const makeRuns = (startRun: number, count: number): TauriTavernAgentSessionMessage[] => {
+        const list: TauriTavernAgentSessionMessage[] = [];
+        for (let r = startRun; r < startRun + count; r += 1) {
+            const baseSeq = r * 4;
+            list.push(
+                { seq: baseSeq + 1, runId: `run-${r}`, createdAt: '', message: { role: 'user', providerMetadata: null, parts: [{ type: 'text', text: `User ${r}` }] } },
+                { seq: baseSeq + 2, runId: `run-${r}`, createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: `Work A ${r}` }] } },
+                { seq: baseSeq + 3, runId: `run-${r}`, createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: `Work B ${r}` }] } },
+                { seq: baseSeq + 4, runId: `run-${r}`, createdAt: '', message: { role: 'assistant', providerMetadata: null, parts: [{ type: 'text', text: `Reply ${r}` }] } },
+            );
+        }
+        return list;
+    };
+
+    const page = deferred<void>();
+    h.controller.loadOlder = () => page.promise;
+    h.publish({ messages: makeRuns(30, 30), nextBeforeSeq: 121 });
+    const view = renderTranscript(h);
+    const { root } = view;
+
+    // Pinned at bottom with 30 runs: mounted runs stay capped (<= 20) and collapsed work entries stay O(1) per run.
+    const initialMountedRuns = view.container.querySelectorAll('.ttia-run').length;
+    expect(initialMountedRuns).toBeLessThanOrEqual(20);
+    expect(initialMountedRuns).toBeGreaterThan(0);
+    expect(view.container.querySelector('.ttia-virtual-spacer')).not.toBeNull();
+
+    // Scroll to top to reveal the earliest currently-loaded run, then prepend 30 older runs (60 total).
+    root.scrollTop = 0;
+    fireEvent.scroll(root);
+    const anchorRow = view.container.querySelector<HTMLElement>('[data-message-seq="121"]');
+    expect(anchorRow).not.toBeNull();
+    const beforeOffset = anchorRow!.getBoundingClientRect().top - root.getBoundingClientRect().top;
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier messages' }));
+    h.publish({ messages: [...makeRuns(0, 30), ...h.snapshot.messages], nextBeforeSeq: null });
+    view.rerender();
+    await act(async () => { page.resolve(); await page.promise; });
+
+    // Even with 60 runs loaded across multiple pages, mounted runs remain bounded (<= 20) and anchor stays stable.
+    const afterMountedRuns = view.container.querySelectorAll('.ttia-run').length;
+    expect(afterMountedRuns).toBeLessThanOrEqual(20);
+    const firstMountedSeq = Number(view.container.querySelector<HTMLElement>('[data-message-seq]')?.dataset.messageSeq);
+    expect(firstMountedSeq).toBeLessThan(121);
+
+    const movedAnchor = view.container.querySelector<HTMLElement>('[data-message-seq="121"]');
+    expect(movedAnchor).not.toBeNull();
+    const afterOffset = movedAnchor!.getBoundingClientRect().top - root.getBoundingClientRect().top;
+    expect(Math.abs(afterOffset - beforeOffset)).toBeLessThan(2);
+
+    // Cleanup container.
+    view.container.remove();
+});
