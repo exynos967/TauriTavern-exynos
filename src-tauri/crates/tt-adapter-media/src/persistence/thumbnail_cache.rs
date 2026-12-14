@@ -476,13 +476,17 @@ fn generate_thumbnail_sync(
         )));
     }
 
-    let source_image = image::load_from_memory(&source_bytes).map_err(|error| {
-        DomainError::InternalError(format!(
-            "Failed to decode source image '{}': {}",
-            original_path.display(),
-            error
-        ))
-    })?;
+    let source_image = {
+        #[cfg(test)]
+        notify_thumbnail_decode_for_test(thumbnail_path);
+        image::load_from_memory(&source_bytes).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to decode source image '{}': {}",
+                original_path.display(),
+                error
+            ))
+        })?
+    };
     drop(source_bytes);
 
     let thumbnail_image = fit_thumbnail(source_image, config);
@@ -626,6 +630,26 @@ fn rewind_original(
         ))
     })?;
     Ok(OpenThumbnailSource::Original(original_file))
+}
+
+#[cfg(test)]
+type ThumbnailDecodeHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+static THUMBNAIL_DECODE_HOOK: OnceLock<Mutex<Option<ThumbnailDecodeHook>>> = OnceLock::new();
+#[cfg(test)]
+static THUMBNAIL_HOOK_SERIAL: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn notify_thumbnail_decode_for_test(thumbnail_path: &Path) {
+    let hook = THUMBNAIL_DECODE_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(hook) = hook {
+        hook(thumbnail_path);
+    }
 }
 
 #[cfg(test)]
@@ -812,7 +836,10 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_cold_thumbnail_requests_singleflight_and_produce_valid_cache() {
+    fn concurrent_cold_thumbnail_requests_singleflight_and_decode_exactly_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _serial = THUMBNAIL_HOOK_SERIAL.lock().unwrap();
+
         let temp = tempfile::tempdir().expect("create temp dir");
         let original_path = temp.path().join("source.png");
         let thumbnail_path = temp.path().join("thumb.jpg");
@@ -827,6 +854,19 @@ mod tests {
             resize_mode: ThumbnailResizeMode::Cover,
         };
         let identity = Arc::new(thumbnail_cache_identity(b"singleflight-v1", config));
+
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let tracked_path = thumbnail_path.clone();
+        let decode_calls_hook = Arc::clone(&decode_calls);
+        *THUMBNAIL_DECODE_HOOK
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = Some(Arc::new(move |path: &Path| {
+            if path == tracked_path {
+                decode_calls_hook.fetch_add(1, Ordering::AcqRel);
+            }
+        }));
+
         let workers = 6;
         let barrier = Arc::new(std::sync::Barrier::new(workers));
         let mut handles = Vec::with_capacity(workers);
@@ -856,7 +896,76 @@ mod tests {
         for handle in handles {
             assert!(handle.join().expect("thread join"));
         }
+        *THUMBNAIL_DECODE_HOOK
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = None;
+
+        assert_eq!(
+            decode_calls.load(Ordering::Acquire),
+            1,
+            "6 concurrent cold requests for the same thumbnail must decode exactly once"
+        );
         let bytes = std::fs::read(&thumbnail_path).expect("read cached thumbnail");
         image::load_from_memory(&bytes).expect("decode cached jpeg");
+    }
+
+    #[test]
+    fn distinct_cold_thumbnails_decode_in_parallel_without_global_lock_blocking() {
+        let _serial = THUMBNAIL_HOOK_SERIAL.lock().unwrap();
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let orig_a = temp.path().join("a.png");
+        let orig_b = temp.path().join("b.png");
+        let thumb_a = temp.path().join("thumb_a.jpg");
+        let thumb_b = temp.path().join("thumb_b.jpg");
+        ImageBuffer::from_pixel(32, 32, Rgb([200u8, 40, 40]))
+            .save(&orig_a)
+            .expect("write a");
+        ImageBuffer::from_pixel(32, 32, Rgb([40u8, 200, 40]))
+            .save(&orig_b)
+            .expect("write b");
+
+        let config = ThumbnailConfig {
+            width: 16,
+            height: 16,
+            quality: 85,
+            resize_mode: ThumbnailResizeMode::Cover,
+        };
+        let identity = Arc::new(thumbnail_cache_identity(b"parallel-v1", config));
+        // Both distinct thumbnails must reach the decode stage concurrently to pass the barrier.
+        let decode_barrier = Arc::new(std::sync::Barrier::new(2));
+        let path_a = thumb_a.clone();
+        let path_b = thumb_b.clone();
+        let barrier_hook = Arc::clone(&decode_barrier);
+        *THUMBNAIL_DECODE_HOOK
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = Some(Arc::new(move |path: &Path| {
+            if path == path_a || path == path_b {
+                barrier_hook.wait();
+            }
+        }));
+
+        let snap_a = source_snapshot(&orig_a);
+        let snap_b = source_snapshot(&orig_b);
+        let id_a = Arc::clone(&identity);
+        let id_b = Arc::clone(&identity);
+        let h_a = std::thread::spawn(move || {
+            let f = File::open(&orig_a).unwrap();
+            open_thumbnail_or_original_sync(f, &orig_a, snap_a, &thumb_a, config, &id_a, true)
+                .unwrap()
+        });
+        let h_b = std::thread::spawn(move || {
+            let f = File::open(&orig_b).unwrap();
+            open_thumbnail_or_original_sync(f, &orig_b, snap_b, &thumb_b, config, &id_b, true)
+                .unwrap()
+        });
+
+        assert!(matches!(h_a.join().unwrap(), OpenThumbnailSource::CachedJpeg(_)));
+        assert!(matches!(h_b.join().unwrap(), OpenThumbnailSource::CachedJpeg(_)));
+        *THUMBNAIL_DECODE_HOOK
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = None;
     }
 }
