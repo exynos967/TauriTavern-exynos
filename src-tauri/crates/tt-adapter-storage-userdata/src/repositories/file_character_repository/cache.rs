@@ -229,7 +229,10 @@ impl MemoryCache {
             return true;
         }
 
-        let added_bytes = serialized_json.len();
+        let added_bytes = serialized_json
+            .capacity()
+            .max(serialized_json.len())
+            .saturating_add(std::mem::size_of::<String>() + 32);
         let combined_bytes = existing.bytes.saturating_add(added_bytes);
         if combined_bytes > self.max_bytes {
             return false;
@@ -287,28 +290,10 @@ impl MemoryCache {
 }
 
 fn estimate_character_bytes(character: &Character) -> usize {
-    let mut bytes = std::mem::size_of::<Character>()
-        + character.name.len()
-        + character.description.len()
-        + character.personality.len()
-        + character.scenario.len()
-        + character.first_mes.len()
-        + character.mes_example.len()
-        + character.creator_notes.len()
-        + character.data.description.len()
-        + character.data.first_mes.len()
-        + character.data.system_prompt.len()
-        + character.data.post_history_instructions.len()
-        + character.json_data.as_ref().map_or(0, String::len)
-        + character
-            .data
-            .character_book
-            .as_ref()
-            .map_or(0, |raw| raw.get().len());
-    for greeting in &character.data.alternate_greetings {
-        bytes += greeting.len();
-    }
-    bytes.max(128)
+    std::mem::size_of::<CharacterCacheEntry>()
+        .saturating_add(64)
+        .saturating_add(character.estimated_memory_bytes())
+        .max(128)
 }
 
 #[cfg(test)]
@@ -396,5 +381,61 @@ mod tests {
         v1.description = "stale".into();
         assert!(!cache.set_shared_if_version("alice".into(), Arc::new(v1), read_version));
         assert_eq!(cache.get_shared("alice").unwrap().description, "fresh");
+    }
+
+    #[test]
+    fn conservative_accounting_covers_extensions_greetings_and_oversized_bypass() {
+        // 1. Extension-heavy card: dense nested JSON tree must be accounted even with tiny core strings.
+        let mut ext_card = character("ext-heavy");
+        let mut nested = serde_json::Map::new();
+        for i in 0..512 {
+            nested.insert(
+                format!("rule_{i:04}"),
+                serde_json::json!({
+                    "enabled": true,
+                    "pattern": "x".repeat(48),
+                    "tags": ["a", "b", "c"],
+                }),
+            );
+        }
+        ext_card
+            .data
+            .extensions
+            .insert("third_party_blob", serde_json::Value::Object(nested));
+        let ext_bytes = estimate_character_bytes(&ext_card);
+        assert!(
+            ext_bytes > 100_000,
+            "extension-heavy card estimate ({ext_bytes}) must include nested data.extensions heap storage"
+        );
+
+        // 2. Many empty greetings: 3,000 empty strings in alternate_greetings + group_only_greetings
+        //    allocate >= 3,000 * size_of::<String>() container bytes despite ~9 KiB raw JSON size.
+        let mut greetings_card = character("many-empty-greetings");
+        greetings_card.data.alternate_greetings = vec![String::new(); 1_500];
+        greetings_card.data.group_only_greetings = vec![String::new(); 1_500];
+        let greetings_bytes = estimate_character_bytes(&greetings_card);
+        let min_container_bytes = 3_000 * std::mem::size_of::<String>();
+        assert!(
+            greetings_bytes >= min_container_bytes,
+            "empty-greetings card estimate ({greetings_bytes}) must account for >= {min_container_bytes} container bytes"
+        );
+
+        // 3. Oversized bypass: cards whose conservative estimate exceeds max_bytes bypass cache without
+        //    evicting existing smaller resident entries.
+        let max_bytes = 64 * 1024;
+        let mut cache = MemoryCache::with_max_bytes(16, max_bytes, Duration::from_secs(60));
+        cache.publish_write("small_a".into(), character("small_a"));
+        cache.publish_write("small_b".into(), character("small_b"));
+        let bytes_before = cache.total_bytes();
+
+        cache.publish_write("ext-heavy".into(), ext_card);
+        cache.publish_write("many-empty-greetings".into(), greetings_card);
+
+        assert!(cache.get_shared("ext-heavy").is_none());
+        assert!(cache.get_shared("many-empty-greetings").is_none());
+        assert!(cache.get_shared("small_a").is_some());
+        assert!(cache.get_shared("small_b").is_some());
+        assert_eq!(cache.total_bytes(), bytes_before);
+        assert!(cache.total_bytes() <= max_bytes);
     }
 }

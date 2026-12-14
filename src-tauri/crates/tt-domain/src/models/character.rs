@@ -133,6 +133,81 @@ impl CharacterExtensions {
     pub fn world(&self) -> &str {
         self.get("world").and_then(Value::as_str).unwrap_or("")
     }
+
+    /// Conservative heap estimate for the retained open extension JSON tree.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        estimate_json_map_heap_bytes(&self.values)
+    }
+}
+
+const ALLOC_OVERHEAD_BYTES: usize = 16;
+const JSON_MAP_ENTRY_OVERHEAD_BYTES: usize = 32;
+
+fn estimate_string_heap_bytes(value: &str, capacity: usize) -> usize {
+    let bytes = capacity.max(value.len());
+    if bytes == 0 {
+        0
+    } else {
+        bytes.saturating_add(ALLOC_OVERHEAD_BYTES)
+    }
+}
+
+fn estimate_string_vec_heap_bytes(values: &[String], capacity: usize) -> usize {
+    let mut total = capacity
+        .max(values.len())
+        .saturating_mul(std::mem::size_of::<String>());
+    if capacity > 0 || !values.is_empty() {
+        total = total.saturating_add(ALLOC_OVERHEAD_BYTES);
+    }
+    for item in values {
+        total = total.saturating_add(estimate_string_heap_bytes(item, item.capacity()));
+    }
+    total
+}
+
+fn push_json_map<'a>(map: &'a Map<String, Value>, total: &mut usize, stack: &mut Vec<&'a Value>) {
+    if !map.is_empty() {
+        *total = total.saturating_add(map.len().saturating_mul(
+            std::mem::size_of::<String>()
+                + std::mem::size_of::<Value>()
+                + JSON_MAP_ENTRY_OVERHEAD_BYTES,
+        ));
+    }
+    for (key, value) in map {
+        *total = total.saturating_add(estimate_string_heap_bytes(key, key.capacity()));
+        stack.push(value);
+    }
+}
+
+fn estimate_json_map_heap_bytes(root: &Map<String, Value>) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<&Value> = Vec::new();
+    push_json_map(root, &mut total, &mut stack);
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(text) => {
+                total = total.saturating_add(estimate_string_heap_bytes(text, text.capacity()));
+            }
+            Value::Array(items) => {
+                if items.capacity() > 0 || !items.is_empty() {
+                    total = total
+                        .saturating_add(
+                            items
+                                .capacity()
+                                .max(items.len())
+                                .saturating_mul(std::mem::size_of::<Value>()),
+                        )
+                        .saturating_add(ALLOC_OVERHEAD_BYTES);
+                }
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => push_json_map(map, &mut total, &mut stack),
+        }
+    }
+    total
 }
 
 fn default_spec() -> String {
@@ -210,6 +285,49 @@ fn projected_bool(value: Option<&Value>) -> bool {
 }
 
 impl CharacterData {
+    /// Conservative heap estimate covering all projected strings, greeting/tag containers,
+    /// the raw character book, and the full `extensions` JSON tree.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for field in [
+            &self.name,
+            &self.description,
+            &self.personality,
+            &self.scenario,
+            &self.first_mes,
+            &self.mes_example,
+            &self.creator_notes,
+            &self.system_prompt,
+            &self.post_history_instructions,
+            &self.creator,
+            &self.character_version,
+        ] {
+            total = total.saturating_add(estimate_string_heap_bytes(field, field.capacity()));
+        }
+        total = total
+            .saturating_add(estimate_string_vec_heap_bytes(
+                &self.tags,
+                self.tags.capacity(),
+            ))
+            .saturating_add(estimate_string_vec_heap_bytes(
+                &self.alternate_greetings,
+                self.alternate_greetings.capacity(),
+            ))
+            .saturating_add(estimate_string_vec_heap_bytes(
+                &self.group_only_greetings,
+                self.group_only_greetings.capacity(),
+            ))
+            .saturating_add(self.extensions.estimated_heap_bytes());
+        if let Some(book) = &self.character_book {
+            total = total.saturating_add(
+                book.get()
+                    .len()
+                    .saturating_add(std::mem::size_of::<usize>() * 2 + ALLOC_OVERHEAD_BYTES),
+            );
+        }
+        total
+    }
+
     fn from_card_value(value: Option<&Value>, legacy_alternate_greetings: Option<&Value>) -> Self {
         let object = value.and_then(Value::as_object);
         let field = |name| object.and_then(|object| object.get(name));
@@ -240,6 +358,44 @@ impl CharacterData {
 }
 
 impl Character {
+    /// Conservative in-memory estimate for this `Character` including inline struct storage,
+    /// all projected fields, `data.extensions`, greeting/tag containers, and raw `json_data`.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>();
+        for field in [
+            &self.spec,
+            &self.spec_version,
+            &self.name,
+            &self.description,
+            &self.personality,
+            &self.scenario,
+            &self.first_mes,
+            &self.mes_example,
+            &self.avatar,
+            &self.chat,
+            &self.creator,
+            &self.creator_notes,
+            &self.character_version,
+            &self.create_date,
+        ] {
+            total = total.saturating_add(estimate_string_heap_bytes(field, field.capacity()));
+        }
+        if let Some(file_name) = &self.file_name {
+            total =
+                total.saturating_add(estimate_string_heap_bytes(file_name, file_name.capacity()));
+        }
+        if let Some(json_data) = &self.json_data {
+            total =
+                total.saturating_add(estimate_string_heap_bytes(json_data, json_data.capacity()));
+        }
+        total
+            .saturating_add(estimate_string_vec_heap_bytes(
+                &self.tags,
+                self.tags.capacity(),
+            ))
+            .saturating_add(self.data.estimated_heap_bytes())
+    }
+
     /// Build the internal projection of an open character-card document.
     ///
     /// External cards must enter through this function rather than Serde's
