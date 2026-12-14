@@ -254,13 +254,6 @@ impl PresetRepository for StubPresetRepository {
         Ok(None)
     }
 
-    async fn list_presets(&self, preset_type: &PresetType) -> Result<Vec<String>, DomainError> {
-        if *preset_type != PresetType::OpenAI {
-            return Ok(Vec::new());
-        }
-        Ok(self.user_openai.iter().cloned().collect())
-    }
-
     async fn get_default_preset(
         &self,
         name: &str,

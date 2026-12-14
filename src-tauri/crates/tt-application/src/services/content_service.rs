@@ -48,24 +48,6 @@ impl ContentService {
         Ok(())
     }
 
-    /// Check if default content is initialized
-    pub async fn is_default_content_initialized(
-        &self,
-        user_handle: &str,
-    ) -> Result<bool, DomainError> {
-        tracing::debug!("Checking if default content is initialized");
-
-        // Check if content is initialized
-        let is_initialized = self
-            .content_repository
-            .is_default_content_initialized(user_handle)
-            .await?;
-
-        tracing::debug!("Default content initialized: {}", is_initialized);
-
-        Ok(is_initialized)
-    }
-
     /// Downloads into `destination`, which the caller owns, from any source: saving a file is not
     /// an import.
     pub async fn download_external_file(
@@ -380,13 +362,6 @@ mod tests {
         }
 
         async fn get_content_index(&self) -> Result<Vec<ContentItem>, DomainError> {
-            unimplemented!("not used by these tests")
-        }
-
-        async fn is_default_content_initialized(
-            &self,
-            _user_handle: &str,
-        ) -> Result<bool, DomainError> {
             unimplemented!("not used by these tests")
         }
     }

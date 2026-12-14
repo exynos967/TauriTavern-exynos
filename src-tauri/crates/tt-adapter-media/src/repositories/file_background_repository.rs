@@ -134,24 +134,6 @@ impl BackgroundRepository for FileBackgroundRepository {
         Ok(())
     }
 
-    async fn upload_background(&self, filename: &str, data: &[u8]) -> Result<String, DomainError> {
-        tracing::debug!(
-            "FileBackgroundRepository: Uploading background: {}",
-            filename
-        );
-
-        self.ensure_backgrounds_dir_exists().await?;
-
-        let normalized = self.normalize_filename(filename)?;
-        let file_path = self.backgrounds_dir.join(&normalized);
-        fs::write(&file_path, data).await.map_err(|error| {
-            tracing::error!("Failed to write background file: {}", error);
-            DomainError::InternalError(format!("Failed to write background file: {}", error))
-        })?;
-
-        Ok(normalized)
-    }
-
     async fn upload_background_from_path(
         &self,
         filename: &str,

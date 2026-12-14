@@ -67,25 +67,6 @@ impl PresetService {
         Ok(())
     }
 
-    /// List all presets of a specific type
-    ///
-    /// # Arguments
-    ///
-    /// * `preset_type` - Type of presets to list
-    ///
-    /// # Returns
-    ///
-    /// * `Result<Vec<String>, DomainError>` - List of preset names
-    pub async fn list_presets(&self, preset_type: &PresetType) -> Result<Vec<String>, DomainError> {
-        tracing::debug!("Listing presets of type: {}", preset_type);
-
-        let presets = self.preset_repository.list_presets(preset_type).await?;
-
-        tracing::debug!("Found {} presets of type {}", presets.len(), preset_type);
-
-        Ok(presets)
-    }
-
     /// Restore a default preset
     ///
     /// # Arguments

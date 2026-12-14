@@ -998,10 +998,6 @@ impl PresetRepository for TestPresetRepository {
             .cloned())
     }
 
-    async fn list_presets(&self, _preset_type: &PresetType) -> Result<Vec<String>, DomainError> {
-        Ok(Vec::new())
-    }
-
     async fn get_default_preset(
         &self,
         _name: &str,

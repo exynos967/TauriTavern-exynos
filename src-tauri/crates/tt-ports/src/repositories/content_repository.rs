@@ -55,7 +55,4 @@ pub trait ContentRepository: Send + Sync {
 
     /// Get content index
     async fn get_content_index(&self) -> Result<Vec<ContentItem>, DomainError>;
-
-    /// Check if default content is initialized for a user
-    async fn is_default_content_initialized(&self, user_handle: &str) -> Result<bool, DomainError>;
 }

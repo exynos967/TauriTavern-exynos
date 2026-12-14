@@ -15,9 +15,6 @@ pub trait BackgroundRepository: Send + Sync {
         new_filename: &str,
     ) -> Result<(), DomainError>;
 
-    /// Upload a new background image
-    async fn upload_background(&self, filename: &str, data: &[u8]) -> Result<String, DomainError>;
-
     /// Upload a new background image from a local path.
     async fn upload_background_from_path(
         &self,

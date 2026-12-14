@@ -34,30 +34,6 @@ impl fmt::Display for ChatTarget {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum ChatImportFormat {
-    SillyTavern,
-    Ooba,
-    Agnai,
-    CAITools,
-    KoboldLite,
-    RisuAI,
-}
-
-impl From<String> for ChatImportFormat {
-    fn from(s: String) -> Self {
-        match s.to_lowercase().as_str() {
-            "sillytavern" => ChatImportFormat::SillyTavern,
-            "ooba" => ChatImportFormat::Ooba,
-            "agnai" => ChatImportFormat::Agnai,
-            "caitools" => ChatImportFormat::CAITools,
-            "koboldlite" => ChatImportFormat::KoboldLite,
-            "risuai" => ChatImportFormat::RisuAI,
-            _ => ChatImportFormat::SillyTavern,
-        }
-    }
-}
-
 /// Chat search result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSearchResult {

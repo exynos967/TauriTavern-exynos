@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::infrastructure::assets::{BundledResources, read_resource_document};
 use tt_adapter_storage_core::file_system::{delete_file, write_bytes_file};
-use tt_adapter_storage_core::preset_file_naming::{PresetFilePaths, load_named_preset_files};
+use tt_adapter_storage_core::preset_file_naming::PresetFilePaths;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::preset::PresetType;
@@ -223,31 +223,6 @@ impl PresetRepository for FilePresetRepository {
                 error
             ))
         })
-    }
-
-    async fn list_presets(&self, preset_type: &PresetType) -> Result<Vec<String>, DomainError> {
-        tracing::debug!("Listing presets of type: {}", preset_type);
-
-        let directory = self.get_preset_directory(preset_type);
-
-        if !directory.exists() {
-            tracing::debug!("Preset directory does not exist: {:?}", directory);
-            return Ok(vec![]);
-        }
-
-        let preset_names: Vec<String> = load_named_preset_files(&directory)
-            .await?
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect();
-
-        tracing::debug!(
-            "Found {} presets of type {}",
-            preset_names.len(),
-            preset_type
-        );
-
-        Ok(preset_names)
     }
 
     async fn get_default_preset(

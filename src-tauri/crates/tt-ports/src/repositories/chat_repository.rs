@@ -7,7 +7,7 @@ use tt_domain::errors::DomainError;
 use tt_domain::models::chat::{Chat, ChatMessage};
 
 pub use super::chat_types::{
-    CharacterChatIdentity, ChatBackupCatalogEntry, ChatImportFormat, ChatMessageReadItem,
+    CharacterChatIdentity, ChatBackupCatalogEntry, ChatMessageReadItem,
     ChatMessageRole, ChatMessageSearchFilters, ChatMessageSearchHit, ChatMessageSearchQuery,
     ChatMessagesReadResult, ChatPayloadChunk, ChatPayloadCursor, ChatPayloadTail, ChatSearchResult,
     FindLastMessageQuery, LocatedChatMessage, PinnedCharacterChat, PinnedGroupChat,
@@ -26,12 +26,6 @@ pub trait ChatRepository: Send + Sync {
 
     /// Get a chat by character name and file name
     async fn get_chat(&self, character_name: &str, file_name: &str) -> Result<Chat, DomainError>;
-
-    /// Get all chats for a character
-    async fn get_character_chats(&self, character_name: &str) -> Result<Vec<Chat>, DomainError>;
-
-    /// Get all chats
-    async fn get_all_chats(&self) -> Result<Vec<Chat>, DomainError>;
 
     /// Delete a chat
     async fn delete_chat(&self, character_name: &str, file_name: &str) -> Result<(), DomainError>;
@@ -74,14 +68,6 @@ pub trait ChatRepository: Send + Sync {
         max_entries: usize,
         pinned: &[PinnedCharacterChat],
     ) -> Result<Vec<ChatSearchResult>, DomainError>;
-
-    /// Import a chat from a file
-    async fn import_chat(
-        &self,
-        character_name: &str,
-        file_path: &Path,
-        format: ChatImportFormat,
-    ) -> Result<Chat, DomainError>;
 
     /// Backup a chat
     async fn backup_chat(&self, character_name: &str, file_name: &str) -> Result<(), DomainError>;

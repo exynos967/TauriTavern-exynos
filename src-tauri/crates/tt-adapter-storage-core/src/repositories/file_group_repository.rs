@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::sync::RwLock;
 
-use crate::file_system::{list_files_with_extension, write_json_file};
+use crate::file_system::write_json_file;
 use tt_domain::errors::DomainError;
 use tt_domain::models::group::Group;
 use tt_ports::repositories::group_repository::GroupRepository;
@@ -583,21 +583,6 @@ impl GroupRepository for FileGroupRepository {
         }
 
         Ok(())
-    }
-
-    async fn get_group_chat_paths(&self) -> Result<Vec<String>, DomainError> {
-        let chat_files = list_files_with_extension(&self.group_chats_dir, "jsonl").await?;
-
-        let paths: Vec<String> = chat_files
-            .iter()
-            .filter_map(|path| {
-                path.file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .map(|s| s.to_string())
-            })
-            .collect();
-
-        Ok(paths)
     }
 
     async fn clear_cache(&self) -> Result<(), DomainError> {

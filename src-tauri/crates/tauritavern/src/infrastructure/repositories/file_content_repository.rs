@@ -262,29 +262,6 @@ impl FileContentRepository {
             Ok(())
         }
     }
-
-    async fn content_log_contains_any(
-        &self,
-        scope: ContentScope,
-        content_items: &[ContentItem],
-        user_dir: &Path,
-    ) -> Result<bool, DomainError> {
-        let scoped_items = content_items
-            .iter()
-            .filter(|item| item.content_type.scope() == scope)
-            .collect::<Vec<_>>();
-
-        if scoped_items.is_empty() {
-            return Ok(false);
-        }
-
-        let (content_log, _) =
-            Self::read_content_log(&self.content_log_path(scope, user_dir)).await?;
-        let seen: HashSet<&str> = content_log.iter().map(String::as_str).collect();
-        Ok(scoped_items
-            .iter()
-            .any(|item| seen.contains(item.filename.as_str())))
-    }
 }
 
 #[async_trait]
@@ -323,27 +300,5 @@ impl ContentRepository for FileContentRepository {
         }
 
         Ok(content_items)
-    }
-
-    async fn is_default_content_initialized(&self, user_handle: &str) -> Result<bool, DomainError> {
-        tracing::debug!(
-            "Checking if default content is initialized for user: {}",
-            user_handle
-        );
-
-        let user_dir = self.user_content_dir.clone();
-        let content_items = self.get_content_index().await?;
-
-        let has_content = self
-            .content_log_contains_any(ContentScope::User, &content_items, &user_dir)
-            .await?;
-
-        tracing::debug!(
-            "Default content initialized for user {}: {}",
-            user_handle,
-            has_content
-        );
-
-        Ok(has_content)
     }
 }

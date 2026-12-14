@@ -9,11 +9,11 @@ use tokio::fs;
 
 use crate::chat_format_importers::{import_chat_jsonl_bytes, import_chat_payloads_from_json};
 use crate::chat_jsonl::{read_payload, write_payload, write_payload_bytes};
-use crate::file_system::{list_files_with_extension, move_file_no_replace_with_fallback};
+use crate::file_system::move_file_no_replace_with_fallback;
 use tt_domain::errors::DomainError;
-use tt_domain::models::chat::{Chat, ChatMessage, strip_jsonl_extension};
+use tt_domain::models::chat::{Chat, ChatMessage};
 use tt_ports::repositories::chat_repository::{
-    CharacterChatIdentity, ChatBackupCatalogEntry, ChatImportFormat, ChatMessageSearchHit,
+    CharacterChatIdentity, ChatBackupCatalogEntry, ChatMessageSearchHit,
     ChatMessageSearchQuery, ChatMessagesReadResult, ChatPayloadChunk, ChatPayloadCursor,
     ChatPayloadTail, ChatRepository, ChatSearchResult, FindLastMessageQuery, LocatedChatMessage,
     PinnedCharacterChat,
@@ -60,99 +60,6 @@ impl ChatRepository for FileChatRepository {
         }
 
         Ok(chat)
-    }
-
-    async fn get_character_chats(&self, character_name: &str) -> Result<Vec<Chat>, DomainError> {
-        tracing::debug!("Getting chats for character: {}", character_name);
-
-        // Ensure the character directory exists
-        let character_dir = self.resolve_character_chat_dir(character_name).await?;
-        if !character_dir.exists() {
-            return Ok(Vec::new());
-        }
-
-        // List all JSONL files in the character directory
-        let chat_files = list_files_with_extension(&character_dir, "jsonl").await?;
-        let mut chats = Vec::new();
-
-        for file_path in chat_files {
-            let file_name = file_path
-                .file_name()
-                .and_then(|f| f.to_str())
-                .unwrap_or("")
-                .to_string();
-
-            let mut chat = self.get_chat(character_name, &file_name).await?;
-            // Keep the internal character ID stable for list/read-model flows.
-            // Chat metadata may contain a mutable display name, but filesystem
-            // layout and routing logic are keyed by directory (character_name).
-            chat.character_name = character_name.to_string();
-            chats.push(chat);
-        }
-
-        // Sort chats by last message date (newest first)
-        chats.sort_by(|a, b| {
-            b.get_last_message_timestamp()
-                .cmp(&a.get_last_message_timestamp())
-        });
-
-        Ok(chats)
-    }
-
-    async fn get_all_chats(&self) -> Result<Vec<Chat>, DomainError> {
-        tracing::debug!("Getting all chats");
-
-        // Ensure the chats directory exists
-        self.ensure_directory_exists().await?;
-
-        // List all directories in the chats directory
-        let mut entries = fs::read_dir(&self.chats_dir).await.map_err(|e| {
-            tracing::error!("Failed to read chats directory: {}", e);
-            DomainError::InternalError(format!("Failed to read chats directory: {}", e))
-        })?;
-
-        let mut all_chats = Vec::new();
-
-        while let Some(entry) = entries.next_entry().await.map_err(|e| {
-            tracing::error!("Failed to read directory entry: {}", e);
-            DomainError::InternalError(format!("Failed to read directory entry: {}", e))
-        })? {
-            let path = entry.path();
-
-            if path.is_dir() {
-                let character_name = path
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let chats = self.get_character_chats(&character_name).await?;
-                all_chats.extend(chats);
-            } else if path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext == "jsonl")
-                .unwrap_or(false)
-            {
-                let file_name = path
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let payload = read_payload(&path).await?;
-                let chat = self.parse_chat_from_payload("", &file_name, &payload)?;
-                all_chats.push(chat);
-            }
-        }
-
-        // Sort chats by last message date (newest first)
-        all_chats.sort_by(|a, b| {
-            b.get_last_message_timestamp()
-                .cmp(&a.get_last_message_timestamp())
-        });
-
-        Ok(all_chats)
     }
 
     async fn delete_chat(&self, character_name: &str, file_name: &str) -> Result<(), DomainError> {
@@ -354,41 +261,6 @@ impl ChatRepository for FileChatRepository {
         results.sort_by_key(|result| Reverse(result.date));
         self.flush_summary_index_best_effort().await;
         Ok(results)
-    }
-
-    async fn import_chat(
-        &self,
-        character_name: &str,
-        file_path: &Path,
-        format: ChatImportFormat,
-    ) -> Result<Chat, DomainError> {
-        tracing::debug!(
-            "Importing chat for character {} from {:?}",
-            character_name,
-            file_path
-        );
-
-        let import_type = match format {
-            ChatImportFormat::SillyTavern => "jsonl",
-            _ => "json",
-        };
-
-        let imported_files = self
-            .import_chat_payload(
-                character_name,
-                character_name,
-                "User",
-                file_path,
-                import_type,
-            )
-            .await?;
-
-        let first = imported_files.first().ok_or_else(|| {
-            DomainError::InvalidData("No chat was imported from the provided file".to_string())
-        })?;
-
-        self.get_chat(character_name, strip_jsonl_extension(first))
-            .await
     }
 
     async fn backup_chat(&self, character_name: &str, file_name: &str) -> Result<(), DomainError> {

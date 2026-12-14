@@ -58,17 +58,6 @@ pub trait PresetRepository: Send + Sync {
         preset_type: &PresetType,
     ) -> Result<Option<JsonDocument>, DomainError>;
 
-    /// List all presets of a specific type
-    ///
-    /// # Arguments
-    ///
-    /// * `preset_type` - Type of presets to list
-    ///
-    /// # Returns
-    ///
-    /// * `Result<Vec<String>, DomainError>` - List of preset names
-    async fn list_presets(&self, preset_type: &PresetType) -> Result<Vec<String>, DomainError>;
-
     /// Get a default preset by name and type from the content system
     ///
     /// # Arguments

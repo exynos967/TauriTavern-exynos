@@ -20,9 +20,6 @@ pub trait GroupRepository: Send + Sync {
     /// Delete a group by ID
     async fn delete_group(&self, id: &str) -> Result<(), DomainError>;
 
-    /// Get group chat file paths
-    async fn get_group_chat_paths(&self) -> Result<Vec<String>, DomainError>;
-
     /// Clear the group cache (if implemented)
     async fn clear_cache(&self) -> Result<(), DomainError>;
 }
