@@ -64,7 +64,10 @@ import {
 import { getActiveIosPolicyCapabilities } from './scripts/tauritavern/ios-policy.js';
 import { applyIosPolicyUiProjection } from './scripts/tauritavern/ios-policy-ui.js';
 import { onDocumentInput } from './scripts/tauri/document-input-dispatch.js';
-import { resetMessageStyleRegistry } from './scripts/tauri/message/style-dedup.js';
+import {
+    registerMessageStyleDedupParticipant,
+    resetMessageStyleRegistry,
+} from './scripts/tauri/message/style-dedup.js';
 import {
     createLegacyMcpGenerationContext,
     createUnavailableLegacyMcpGenerationContext,
@@ -766,6 +769,8 @@ registerHtmlCodePreviewParticipant({
     isSuppressed: () => isCodeRenderDelegatedToThirdPartyRenderer(),
     shouldReplaceLastMessageByDefault: () => extension_settings.code_render?.replace_last_message_by_default === true,
 });
+
+registerMessageStyleDedupParticipant();
 
 const chatSurface = installChatSurfaceRuntime({
     root: /** @type {HTMLElement} */ (chatElement[0]),

@@ -1,173 +1,491 @@
 // @ts-check
 
+import { CHAT_SURFACE_PROTOCOL_VERSION } from '../../../tauri/main/services/chat-surface/participant-registry.js';
+import { getChatSurfaceParticipantRegistry } from '../../../tauri/main/services/chat-surface/runtime.js';
+
 /**
- * Deduplicates identical inline `<style>` elements across `.mes_text` nodes in `#chat`
- * using reference counting while preserving:
- * - exact in-place `<style>` DOM for single-owner messages;
- * - last-seen cascade order when distinct stylesheets interleave;
- * - zero leaked `<style>` tags on chat change (`resetMessageStyleRegistry`).
+ * Deduplicates identical inline `<style>` elements across connected `.mes_text` nodes
+ * strictly in DOM document order:
+ * - Never relocates styles to `<head>` (which would reorder equal-specificity cascades).
+ * - Always keeps the LAST connected occurrence in DOM order as a live `<style>` element
+ *   and parks earlier identical occurrences as in-place comment anchors so removing or
+ *   unmounting the last host restores the previous host's `<style>` in its exact original
+ *   DOM position.
+ * - Never deduplicates styles with attributes or `@import` / `@layer` rules whose order
+ *   cannot be proven cascade-equivalent.
+ * - Never retains detached `.mes_text` elements: ChatSurface mount/content leases and a
+ *   lightweight container childList observer release unmounted/removed hosts immediately.
+ */
+
+const NON_DEDUP_AT_RULE_RE = /@(?:import|layer)\b/i;
+const STYLE_ANCHOR_TEXT = 'tt-dedup-style';
+
+/**
+ * @typedef {{
+ *   mesText: HTMLElement;
+ *   node: HTMLStyleElement | Comment;
+ *   parked: boolean;
+ * }} StyleSlot
  */
 
 /**
  * @typedef {{
- *   owners: Set<HTMLElement>;
- *   hostStyle: HTMLStyleElement;
- *   inHead: boolean;
- *   order: number;
- * }} StyleEntry
+ *   observer: MutationObserver;
+ *   trackedMesTexts: Set<HTMLElement>;
+ * }} ContainerWatcher
  */
 
-/** @type {Map<string, StyleEntry>} */
-const activeStyles = new Map();
-/** @type {WeakMap<HTMLElement, Set<string>>} */
-const ownerStyleKeys = new WeakMap();
-let styleOrder = 0;
+/** @type {WeakMap<Node, Map<string, StyleSlot[]>>} */
+const groupsByRoot = new WeakMap();
+/** @type {Set<Map<string, StyleSlot[]>>} */
+const activeRootMaps = new Set();
+/** @type {WeakMap<HTMLElement, { root: Node; keys: Set<string>; container: Element | null }>} */
+const ownerState = new WeakMap();
+/** @type {WeakMap<Element, ContainerWatcher>} */
+const containerWatchers = new WeakMap();
+/** @type {Set<Element>} */
+const activeWatchedContainers = new Set();
 
 /**
- * @param {string} cssText
- * @param {Document} doc
- * @returns {HTMLStyleElement}
+ * @param {Node} node
+ * @returns {string | null}
  */
-function createSharedHeadStyle(cssText, doc) {
-    const style = doc.createElement('style');
-    style.dataset.ttMesStyleShared = '1';
-    style.textContent = cssText;
-    (doc.head || doc.documentElement).appendChild(style);
-    return style;
+function getDeduplicableCssText(node) {
+    if (!(node instanceof HTMLStyleElement) || node.attributes.length > 0) {
+        return null;
+    }
+    const cssText = node.textContent || '';
+    if (!cssText || NON_DEDUP_AT_RULE_RE.test(cssText)) {
+        return null;
+    }
+    return cssText;
 }
 
 /**
- * @param {StyleEntry} entry
- * @param {string} cssText
- * @param {Document} doc
+ * @param {Node} a
+ * @param {Node} b
+ * @returns {number}
  */
-function promoteEntryToHead(entry, cssText, doc) {
-    if (entry.inHead && entry.hostStyle.isConnected) {
-        const container = doc.head || doc.documentElement;
-        if (container.lastElementChild !== entry.hostStyle) {
-            container.appendChild(entry.hostStyle);
-        }
-        entry.order = ++styleOrder;
+function compareDomOrder(a, b) {
+    if (a === b) return 0;
+    const pos = a.compareDocumentPosition(b);
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+    return 0;
+}
+
+/**
+ * @param {Node} root
+ * @param {boolean} create
+ * @returns {Map<string, StyleSlot[]> | undefined}
+ */
+function getRootGroups(root, create) {
+    let groups = groupsByRoot.get(root);
+    if (!groups && create) {
+        groups = new Map();
+        groupsByRoot.set(root, groups);
+        activeRootMaps.add(groups);
+    }
+    return groups;
+}
+
+/**
+ * @param {StyleSlot} slot
+ * @param {string} cssText
+ */
+function restoreSlotStyle(slot, cssText) {
+    if (!slot.parked) {
         return;
     }
-    if (entry.inHead) {
-        entry.hostStyle.remove();
+    if (slot.node.parentNode) {
+        const doc = slot.mesText.ownerDocument || document;
+        const style = doc.createElement('style');
+        style.textContent = cssText;
+        slot.node.parentNode.replaceChild(style, slot.node);
+        slot.node = style;
     }
-    entry.hostStyle = createSharedHeadStyle(cssText, doc);
-    entry.inHead = true;
-    entry.order = ++styleOrder;
+    slot.parked = false;
+}
+
+/**
+ * @param {StyleSlot} slot
+ */
+function parkSlotStyle(slot) {
+    if (slot.parked) {
+        return;
+    }
+    if (slot.node.parentNode) {
+        const doc = slot.mesText.ownerDocument || document;
+        const anchor = doc.createComment(STYLE_ANCHOR_TEXT);
+        slot.node.parentNode.replaceChild(anchor, slot.node);
+        slot.node = anchor;
+    }
+    slot.parked = true;
 }
 
 /**
  * @param {HTMLElement} mesText
- * @param {Set<string>} [keepKeys]
+ * @returns {Element | null}
  */
-export function releaseMessageStyles(mesText, keepKeys) {
-    const previous = ownerStyleKeys.get(mesText);
-    if (!previous || previous.size === 0) {
-        return;
+function findMessageContainer(mesText) {
+    const mes = mesText.closest('.mes');
+    if (mes?.parentElement) {
+        return mes.parentElement;
     }
-    const doc = mesText.ownerDocument || document;
-    for (const cssText of previous) {
-        if (keepKeys?.has(cssText)) {
-            continue;
-        }
-        const entry = activeStyles.get(cssText);
-        if (!entry) {
-            continue;
-        }
-        const hostOwnedByMesText = !entry.inHead && mesText.contains(entry.hostStyle);
-        entry.owners.delete(mesText);
-        if (entry.owners.size === 0) {
-            if (entry.inHead) {
-                entry.hostStyle.remove();
+    return mesText.parentElement;
+}
+
+/**
+ * @param {Element} container
+ * @param {HTMLElement} mesText
+ */
+function watchContainerForMesText(container, mesText) {
+    let watcher = containerWatchers.get(container);
+    if (!watcher) {
+        /** @type {Set<HTMLElement>} */
+        const trackedMesTexts = new Set();
+        const observer = new MutationObserver((records) => {
+            /** @type {HTMLElement[]} */
+            const detached = [];
+            for (const record of records) {
+                for (const removed of record.removedNodes) {
+                    if (!(removed instanceof HTMLElement)) {
+                        continue;
+                    }
+                    if (trackedMesTexts.has(removed)) {
+                        detached.push(removed);
+                        continue;
+                    }
+                    for (const candidate of trackedMesTexts) {
+                        if (!candidate.isConnected || removed.contains(candidate)) {
+                            detached.push(candidate);
+                        }
+                    }
+                }
             }
-            activeStyles.delete(cssText);
-        } else if (hostOwnedByMesText) {
-            promoteEntryToHead(entry, cssText, doc);
-        }
+            for (const item of detached) {
+                releaseMessageStyles(item);
+            }
+        });
+        observer.observe(container, { childList: true });
+        watcher = { observer, trackedMesTexts };
+        containerWatchers.set(container, watcher);
+        activeWatchedContainers.add(container);
     }
-    if (!keepKeys || keepKeys.size === 0) {
-        ownerStyleKeys.delete(mesText);
+    watcher.trackedMesTexts.add(mesText);
+}
+
+/**
+ * @param {Element | null} container
+ * @param {HTMLElement} mesText
+ */
+function unwatchContainerForMesText(container, mesText) {
+    if (!container) {
+        return;
+    }
+    const watcher = containerWatchers.get(container);
+    if (!watcher) {
+        return;
+    }
+    watcher.trackedMesTexts.delete(mesText);
+    if (watcher.trackedMesTexts.size === 0) {
+        watcher.observer.disconnect();
+        containerWatchers.delete(container);
+        activeWatchedContainers.delete(container);
     }
 }
 
 /**
- * Deduplicates identical inline `<style>` tags in `content` before committing to `mesText`.
- * @param {HTMLElement} mesText
+ * Keeps only the last connected slot in real DOM order as a live `<style>`,
+ * parking earlier connected slots in place and pruning detached hosts.
+ *
+ * @param {Map<string, StyleSlot[]>} groups
+ * @param {string} cssText
+ */
+function reconcileStyleGroup(groups, cssText) {
+    const slots = groups.get(cssText);
+    if (!slots) {
+        return;
+    }
+
+    /** @type {StyleSlot[]} */
+    const liveSlots = [];
+    for (const slot of slots) {
+        if (!slot.mesText.isConnected || !slot.mesText.contains(slot.node)) {
+            restoreSlotStyle(slot, cssText);
+            const state = ownerState.get(slot.mesText);
+            if (state) {
+                state.keys.delete(cssText);
+                if (state.keys.size === 0) {
+                    unwatchContainerForMesText(state.container, slot.mesText);
+                    ownerState.delete(slot.mesText);
+                }
+            }
+            continue;
+        }
+        liveSlots.push(slot);
+    }
+
+    if (liveSlots.length === 0) {
+        groups.delete(cssText);
+        if (groups.size === 0) {
+            activeRootMaps.delete(groups);
+        }
+        return;
+    }
+
+    if (liveSlots.length > 1) {
+        liveSlots.sort((a, b) => compareDomOrder(a.node, b.node));
+    }
+
+    const lastIndex = liveSlots.length - 1;
+    for (let i = 0; i < lastIndex; i += 1) {
+        parkSlotStyle(liveSlots[i]);
+    }
+    restoreSlotStyle(liveSlots[lastIndex], cssText);
+    groups.set(cssText, liveSlots);
+}
+
+/**
+ * Deduplicates identical inline `<style>` tags strictly within a single message content
+ * container, always keeping the LAST occurrence so intra-message cascade order is preserved.
+ *
  * @param {HTMLElement} content
  */
-export function dedupeMessageStylesInContent(mesText, content) {
+export function dedupeStylesWithinContent(content) {
     const styleNodes = content.querySelectorAll('style');
-    if (styleNodes.length === 0) {
+    if (styleNodes.length < 2) {
+        return;
+    }
+    /** @type {Map<string, HTMLStyleElement>} */
+    const lastByCss = new Map();
+    for (const node of styleNodes) {
+        const cssText = getDeduplicableCssText(node);
+        if (!cssText) {
+            continue;
+        }
+        const previous = lastByCss.get(cssText);
+        if (previous) {
+            previous.remove();
+        }
+        lastByCss.set(cssText, /** @type {HTMLStyleElement} */ (node));
+    }
+}
+
+/**
+ * Releases all deduplication state owned by `mesText`, restoring any parked styles
+ * on `mesText` itself and promoting the new last connected host in each affected group.
+ *
+ * @param {HTMLElement} mesText
+ */
+export function releaseMessageStyles(mesText) {
+    const state = ownerState.get(mesText);
+    if (!state) {
+        return;
+    }
+    ownerState.delete(mesText);
+    unwatchContainerForMesText(state.container, mesText);
+
+    const groups = groupsByRoot.get(state.root);
+    if (!groups) {
+        return;
+    }
+
+    for (const cssText of state.keys) {
+        const slots = groups.get(cssText);
+        if (!slots) {
+            continue;
+        }
+        /** @type {StyleSlot[]} */
+        const remaining = [];
+        for (const slot of slots) {
+            if (slot.mesText === mesText) {
+                restoreSlotStyle(slot, cssText);
+            } else {
+                remaining.push(slot);
+            }
+        }
+        if (remaining.length === 0) {
+            groups.delete(cssText);
+            if (groups.size === 0) {
+                activeRootMaps.delete(groups);
+            }
+        } else {
+            groups.set(cssText, remaining);
+            reconcileStyleGroup(groups, cssText);
+        }
+    }
+}
+
+/**
+ * Registers or refreshes a connected `.mes_text` element's deduplicable inline `<style>` tags
+ * in DOM document order. Disconnected elements are released instead of retained.
+ *
+ * @param {HTMLElement} mesText
+ */
+export function syncConnectedMessageStyles(mesText) {
+    if (!mesText.isConnected) {
         releaseMessageStyles(mesText);
         return;
     }
 
-    const doc = mesText.ownerDocument || document;
+    // Restore any previously parked styles owned by this mesText before rescanning so
+    // an idempotent sync on an already-mounted message observes its full style set.
+    const previousState = ownerState.get(mesText);
+    const affectedKeys = new Set();
+    if (previousState) {
+        const prevGroups = groupsByRoot.get(previousState.root);
+        if (prevGroups) {
+            for (const cssText of previousState.keys) {
+                affectedKeys.add(cssText);
+                const slots = prevGroups.get(cssText);
+                if (!slots) continue;
+                const remaining = [];
+                for (const slot of slots) {
+                    if (slot.mesText === mesText) {
+                        restoreSlotStyle(slot, cssText);
+                    } else {
+                        remaining.push(slot);
+                    }
+                }
+                if (remaining.length === 0) {
+                    prevGroups.delete(cssText);
+                } else {
+                    prevGroups.set(cssText, remaining);
+                }
+            }
+        }
+        unwatchContainerForMesText(previousState.container, mesText);
+        ownerState.delete(mesText);
+    }
+
+    dedupeStylesWithinContent(mesText);
+
+    const styleNodes = mesText.querySelectorAll('style');
+    const root = mesText.getRootNode();
+    const prevGroups = previousState ? groupsByRoot.get(previousState.root) : undefined;
+
     /** @type {Set<string>} */
     const nextKeys = new Set();
-
+    /** @type {Array<{ cssText: string; node: HTMLStyleElement }>} */
+    const collected = [];
     for (const node of styleNodes) {
-        if (!(node instanceof HTMLStyleElement) || node.attributes.length > 0) {
-            continue;
-        }
-        const cssText = node.textContent || '';
+        const cssText = getDeduplicableCssText(node);
         if (!cssText) {
             continue;
         }
-
-        const alreadySeenInThisMessage = nextKeys.has(cssText);
         nextKeys.add(cssText);
-
-        if (alreadySeenInThisMessage) {
-            node.remove();
-            continue;
-        }
-
-        const existing = activeStyles.get(cssText);
-        if (existing) {
-            const hostOwnedBySelf = !existing.inHead && mesText.contains(existing.hostStyle);
-            const hostDetachedOrphan = !existing.inHead && !existing.hostStyle.parentNode;
-            if (hostOwnedBySelf || hostDetachedOrphan) {
-                existing.hostStyle = node;
-                existing.inHead = false;
-                existing.owners.add(mesText);
-                existing.order = ++styleOrder;
-                continue;
-            }
-            // Another live message or shared head sheet already hosts this exact stylesheet.
-            node.remove();
-            existing.owners.add(mesText);
-            if (existing.order < styleOrder) {
-                promoteEntryToHead(existing, cssText, doc);
-            }
-            continue;
-        }
-
-        activeStyles.set(cssText, {
-            owners: new Set([mesText]),
-            hostStyle: node,
-            inHead: false,
-            order: ++styleOrder,
-        });
+        collected.push({ cssText, node: /** @type {HTMLStyleElement} */ (node) });
     }
 
-    releaseMessageStyles(mesText, nextKeys);
-    if (nextKeys.size > 0) {
-        ownerStyleKeys.set(mesText, nextKeys);
+    if (collected.length > 0) {
+        const groups = /** @type {Map<string, StyleSlot[]>} */ (getRootGroups(root, true));
+        for (const { cssText, node } of collected) {
+            let slots = groups.get(cssText);
+            if (!slots) {
+                slots = [];
+                groups.set(cssText, slots);
+            }
+            slots.push({ mesText, node, parked: false });
+            affectedKeys.add(cssText);
+        }
+        const container = findMessageContainer(mesText);
+        ownerState.set(mesText, { root, keys: nextKeys, container });
+        if (container) {
+            watchContainerForMesText(container, mesText);
+        }
+        for (const cssText of affectedKeys) {
+            reconcileStyleGroup(groups, cssText);
+        }
+    }
+
+    if (prevGroups && (!collected.length || previousState?.root !== root)) {
+        for (const cssText of affectedKeys) {
+            reconcileStyleGroup(prevGroups, cssText);
+        }
     }
 }
 
 /**
- * Releases all deduplicated shared `<style>` elements on chat epoch reset.
+ * Backward-compatible entrypoint called during content transaction commit.
+ * Deduplicates intra-message duplicates before DOM write; cross-message DOM-order
+ * deduplication runs once `mesText` is connected via `syncConnectedMessageStyles`.
+ *
+ * @param {HTMLElement} mesText
+ * @param {HTMLElement} content
+ */
+export function dedupeMessageStylesInContent(mesText, content) {
+    releaseMessageStyles(mesText);
+    dedupeStylesWithinContent(content);
+}
+
+/**
+ * Releases all tracked message style state and container observers on chat epoch reset.
  */
 export function resetMessageStyleRegistry() {
-    for (const entry of activeStyles.values()) {
-        if (entry.inHead) {
-            entry.hostStyle.remove();
+    for (const container of activeWatchedContainers) {
+        const watcher = containerWatchers.get(container);
+        watcher?.observer.disconnect();
+        containerWatchers.delete(container);
+    }
+    activeWatchedContainers.clear();
+
+    for (const groups of activeRootMaps) {
+        for (const [cssText, slots] of groups) {
+            for (const slot of slots) {
+                restoreSlotStyle(slot, cssText);
+                ownerState.delete(slot.mesText);
+            }
+        }
+        groups.clear();
+    }
+    activeRootMaps.clear();
+}
+
+/**
+ * Creates the ChatSurface participant that synchronizes cross-message `<style>`
+ * deduplication strictly with mount/content/unmount leases.
+ */
+export function createMessageStyleDedupParticipant() {
+    return Object.freeze({
+        id: 'tt-message-style-dedup',
+        protocolVersion: CHAT_SURFACE_PROTOCOL_VERSION,
+        /** @param {{ content: HTMLElement }} ctx */
+        didMount({ content }) {
+            syncConnectedMessageStyles(content);
+            return () => releaseMessageStyles(content);
+        },
+        /** @param {{ content: HTMLElement }} ctx */
+        didCommitContent({ content }) {
+            syncConnectedMessageStyles(content);
+            return () => releaseMessageStyles(content);
+        },
+    });
+}
+
+export function registerMessageStyleDedupParticipant() {
+    const registry = getChatSurfaceParticipantRegistry();
+    if (registry.has('tt-message-style-dedup')) {
+        return null;
+    }
+    return registry.register(createMessageStyleDedupParticipant());
+}
+
+/**
+ * Diagnostic helper for tests to verify zero retained detached message references.
+ * @param {Node} [root]
+ * @returns {number}
+ */
+export function getTrackedMessageStyleOwnerCount(root = document) {
+    const groups = groupsByRoot.get(root);
+    if (!groups) {
+        return 0;
+    }
+    const owners = new Set();
+    for (const slots of groups.values()) {
+        for (const slot of slots) {
+            owners.add(slot.mesText);
         }
     }
-    activeStyles.clear();
-    styleOrder = 0;
+    return owners.size;
 }

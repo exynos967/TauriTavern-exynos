@@ -5,7 +5,10 @@ import {
     prepareMesTextHtmlPreservingEmbeddedRuntimes,
 } from '../../../tauri/main/adapters/embedded-runtime/message-render-transaction.js';
 import { syncElementAttributes } from './mes-text-content.js';
-import { dedupeMessageStylesInContent } from './style-dedup.js';
+import {
+    dedupeMessageStylesInContent,
+    syncConnectedMessageStyles,
+} from './style-dedup.js';
 import { isEmbeddedRuntimeTakeoverDisabled } from '../../../tauri/main/services/embedded-runtime/embedded-runtime-profile-state.js';
 import { getInstalledChatSurfaceController } from '../../../tauri/main/services/chat-surface/runtime.js';
 import { isChatVirtualizationEnabled } from '../../../tauri/main/services/chat-surface/chat-virtualization-state.js';
@@ -120,7 +123,11 @@ export function prepareMesTextHtmlWithRuntimePolicy(messageElement, html, { fron
             content: inner.content,
             commit() {
                 dedupeMessageStylesInContent(mesText, inner.content);
-                return inner.commit();
+                const result = inner.commit();
+                if (mesText.isConnected) {
+                    syncConnectedMessageStyles(mesText);
+                }
+                return result;
             },
         });
     }
@@ -138,6 +145,9 @@ export function prepareMesTextHtmlWithRuntimePolicy(messageElement, html, { fron
             dedupeMessageStylesInContent(mesText, content);
             syncElementAttributes(mesText, content);
             mesText.replaceChildren(...content.childNodes);
+            if (mesText.isConnected) {
+                syncConnectedMessageStyles(mesText);
+            }
             return mesText;
         },
     });
