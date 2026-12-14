@@ -2,7 +2,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brotli_decompressor::Decompressor;
@@ -63,6 +64,8 @@ const SEGMENT_CACHE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of compiled tokenizers kept resident in memory simultaneously; least-recently
 /// used entries demote to `Evicted` and reload from their on-disk `.mtk` artifact on demand.
 const MAX_RESIDENT_TOKENIZERS: usize = 2;
+/// How long an unused resident tokenizer stays in RAM before demoting to `Evicted`.
+const DEFAULT_IDLE_UNLOAD_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy)]
 enum ResourceCompression {
@@ -96,7 +99,8 @@ struct TokenizerSource {
 enum TokenizerState {
     Ready {
         tokenizer: Arc<Tokenizer>,
-        last_used: Instant,
+        last_used_tick: AtomicU64,
+        last_used_epoch_ms: AtomicU64,
     },
     /// Previously prepared and persisted to disk as `.mtk`, evicted from RAM to cap resident
     /// memory. Subsequent calls reload the artifact on demand without re-downloading.
@@ -128,25 +132,179 @@ pub struct MiktikTokenizerRepository {
     cache_dir: PathBuf,
     sources: PinnedFileCache,
     /// Each model's tokenizer by model id, once its preparation finished.
-    states: RwLock<HashMap<&'static str, TokenizerState>>,
+    states: Arc<RwLock<HashMap<&'static str, TokenizerState>>>,
     /// One lock per model id, held while that model's tokenizer is prepared.
     preparing: HashMap<&'static str, Mutex<()>>,
+    /// One blocking lock per model id so concurrent callers reloading an evicted `.mtk` share one load.
+    reloading: HashMap<&'static str, StdMutex<()>>,
     /// Set once stale files were removed from the cache, before the first preparation.
     swept: OnceCell<()>,
+    created_at: Instant,
+    access_tick: AtomicU64,
+    idle_ttl: Duration,
+    sweep_scheduled: Arc<AtomicBool>,
+    #[cfg(test)]
+    idle_evicted_notify: Arc<tokio::sync::Notify>,
 }
 
 impl MiktikTokenizerRepository {
     pub fn new(cache_dir: PathBuf, http_clients: Arc<HttpClientPool>) -> Self {
+        Self::with_idle_unload(cache_dir, http_clients, DEFAULT_IDLE_UNLOAD_TTL)
+    }
+
+    pub fn with_idle_unload(
+        cache_dir: PathBuf,
+        http_clients: Arc<HttpClientPool>,
+        idle_ttl: Duration,
+    ) -> Self {
         Self {
             sources: PinnedFileCache::new(cache_dir.join(SOURCES_DIR), http_clients),
             cache_dir,
-            states: RwLock::new(HashMap::new()),
+            states: Arc::new(RwLock::new(HashMap::new())),
             preparing: Model::all()
                 .iter()
                 .map(|model| (model.id(), Mutex::new(())))
                 .collect(),
+            reloading: Model::all()
+                .iter()
+                .map(|model| (model.id(), StdMutex::new(())))
+                .collect(),
             swept: OnceCell::new(),
+            created_at: Instant::now(),
+            access_tick: AtomicU64::new(1),
+            idle_ttl,
+            sweep_scheduled: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            idle_evicted_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn next_access_tick(&self) -> u64 {
+        self.access_tick.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn touch_ready(&self, last_used_tick: &AtomicU64, last_used_epoch_ms: &AtomicU64) {
+        last_used_tick.store(self.next_access_tick(), Ordering::Relaxed);
+        last_used_epoch_ms.store(self.elapsed_ms(), Ordering::Relaxed);
+    }
+
+    fn schedule_idle_sweep(&self) {
+        if self.idle_ttl.is_zero() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .sweep_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let states = Arc::clone(&self.states);
+        let sweep_scheduled = Arc::clone(&self.sweep_scheduled);
+        let created_at = self.created_at;
+        let idle_ttl = self.idle_ttl;
+        let ttl_ms = u64::try_from(idle_ttl.as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        let idle_evicted_notify = Arc::clone(&self.idle_evicted_notify);
+
+        handle.spawn(async move {
+            let mut next_sleep = idle_ttl;
+            loop {
+                tokio::time::sleep(next_sleep).await;
+                let now_ms = u64::try_from(created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let (evicted_any, earliest_remaining_ms) = {
+                    let mut guard = states.write().unwrap_or_else(PoisonError::into_inner);
+                    let mut expired_ids = Vec::new();
+                    let mut min_remaining: Option<u64> = None;
+                    for (&id, state) in guard.iter() {
+                        if let TokenizerState::Ready {
+                            last_used_epoch_ms, ..
+                        } = state
+                        {
+                            let used_ms = last_used_epoch_ms.load(Ordering::Relaxed);
+                            let idle_for = now_ms.saturating_sub(used_ms);
+                            if idle_for >= ttl_ms {
+                                expired_ids.push(id);
+                            } else {
+                                let remaining = ttl_ms.saturating_sub(idle_for);
+                                min_remaining = Some(match min_remaining {
+                                    Some(prev) => prev.min(remaining),
+                                    None => remaining,
+                                });
+                            }
+                        }
+                    }
+                    let evicted = !expired_ids.is_empty();
+                    for id in expired_ids {
+                        guard.insert(id, TokenizerState::Evicted);
+                    }
+                    (evicted, min_remaining)
+                };
+
+                #[cfg(test)]
+                if evicted_any {
+                    idle_evicted_notify.notify_waiters();
+                }
+                let _ = evicted_any;
+
+                if let Some(remaining_ms) = earliest_remaining_ms {
+                    next_sleep = Duration::from_millis(remaining_ms.max(1));
+                    continue;
+                }
+
+                sweep_scheduled.store(false, Ordering::Release);
+                // Re-check once after clearing the flag in case a model was inserted concurrently.
+                let has_ready = {
+                    let guard = states.read().unwrap_or_else(PoisonError::into_inner);
+                    guard
+                        .values()
+                        .any(|state| matches!(state, TokenizerState::Ready { .. }))
+                };
+                if has_ready
+                    && sweep_scheduled
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    next_sleep = idle_ttl;
+                    continue;
+                }
+                break;
+            }
+        });
+    }
+
+    /// Evicts any resident tokenizers idle for at least `self.idle_ttl` synchronously.
+    pub fn evict_idle_now(&self) -> usize {
+        if self.idle_ttl.is_zero() {
+            return 0;
+        }
+        let now_ms = self.elapsed_ms();
+        let ttl_ms = u64::try_from(self.idle_ttl.as_millis()).unwrap_or(u64::MAX);
+        let mut states = self.write_states();
+        let expired: Vec<&'static str> = states
+            .iter()
+            .filter_map(|(&id, state)| match state {
+                TokenizerState::Ready {
+                    last_used_epoch_ms, ..
+                } if now_ms.saturating_sub(last_used_epoch_ms.load(Ordering::Relaxed)) >= ttl_ms => {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        let count = expired.len();
+        for id in expired {
+            states.insert(id, TokenizerState::Evicted);
+        }
+        count
     }
 
     fn resolve(name: &str) -> &'static Model {
@@ -307,42 +465,65 @@ impl MiktikTokenizerRepository {
     }
 
     fn insert_ready_and_enforce_cap(&self, model_id: &'static str, tokenizer: Arc<Tokenizer>) {
-        let mut states = self.write_states();
-        states.insert(
-            model_id,
-            TokenizerState::Ready {
-                tokenizer,
-                last_used: Instant::now(),
-            },
-        );
-        let ready_count = states
-            .values()
-            .filter(|state| matches!(state, TokenizerState::Ready { .. }))
-            .count();
-        if ready_count > MAX_RESIDENT_TOKENIZERS {
-            let mut to_evict = ready_count - MAX_RESIDENT_TOKENIZERS;
-            while to_evict > 0 {
-                let victim = states
-                    .iter()
-                    .filter(|(id, state)| {
-                        **id != model_id && matches!(state, TokenizerState::Ready { .. })
-                    })
-                    .min_by_key(|(_, state)| match state {
-                        TokenizerState::Ready { last_used, .. } => *last_used,
-                        _ => Instant::now(),
-                    })
-                    .map(|(id, _)| *id);
-                let Some(victim_id) = victim else {
-                    break;
-                };
-                states.insert(victim_id, TokenizerState::Evicted);
-                to_evict -= 1;
+        let now_ms = self.elapsed_ms();
+        let tick = self.next_access_tick();
+        {
+            let mut states = self.write_states();
+            states.insert(
+                model_id,
+                TokenizerState::Ready {
+                    tokenizer,
+                    last_used_tick: AtomicU64::new(tick),
+                    last_used_epoch_ms: AtomicU64::new(now_ms),
+                },
+            );
+            let ready_count = states
+                .values()
+                .filter(|state| matches!(state, TokenizerState::Ready { .. }))
+                .count();
+            if ready_count > MAX_RESIDENT_TOKENIZERS {
+                let mut to_evict = ready_count - MAX_RESIDENT_TOKENIZERS;
+                while to_evict > 0 {
+                    let victim = states
+                        .iter()
+                        .filter(|(id, state)| {
+                            **id != model_id && matches!(state, TokenizerState::Ready { .. })
+                        })
+                        .min_by_key(|(_, state)| match state {
+                            TokenizerState::Ready { last_used_tick, .. } => {
+                                last_used_tick.load(Ordering::Relaxed)
+                            }
+                            _ => u64::MAX,
+                        })
+                        .map(|(id, _)| *id);
+                    let Some(victim_id) = victim else {
+                        break;
+                    };
+                    states.insert(victim_id, TokenizerState::Evicted);
+                    to_evict -= 1;
+                }
             }
         }
+        self.schedule_idle_sweep();
     }
 
     fn reload_evicted(&self, model: &'static Model) -> Result<Arc<Tokenizer>, DomainError> {
         let id = model.id();
+        let _guard = self.reloading[id]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let states = self.read_states();
+            if let Some(TokenizerState::Ready {
+                tokenizer,
+                last_used_tick,
+                last_used_epoch_ms,
+            }) = states.get(id)
+            {
+                self.touch_ready(last_used_tick, last_used_epoch_ms);
+                return Ok(Arc::clone(tokenizer));
+            }
+        }
         let source = Self::source(model).ok_or_else(|| {
             DomainError::NotFound(format!("No tokenizer source is known for '{id}'"))
         })?;
@@ -364,7 +545,14 @@ impl MiktikTokenizerRepository {
         let evicted = {
             let states = self.read_states();
             match states.get(id) {
-                Some(TokenizerState::Ready { tokenizer, .. }) => return Ok(Arc::clone(tokenizer)),
+                Some(TokenizerState::Ready {
+                    tokenizer,
+                    last_used_tick,
+                    last_used_epoch_ms,
+                }) => {
+                    self.touch_ready(last_used_tick, last_used_epoch_ms);
+                    return Ok(Arc::clone(tokenizer));
+                }
                 Some(TokenizerState::Evicted) => true,
                 Some(TokenizerState::Unavailable { error, .. }) => {
                     return Err(DomainError::InternalError(format!(
@@ -1226,5 +1414,87 @@ mod tests {
             .decode_chunks("gpt-4o", &repository.encode("gpt-4o", "hello").unwrap())
             .expect("batch chunk decode");
         assert!(!chunks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lru_evicts_least_recently_used_model_after_hit() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        // Prepare A ("gpt-4o") then B ("claude"), then hit A so B becomes least recently used.
+        let repository = prepared(temp.path(), &["gpt-4o", "claude"]).await;
+        let _ = repository
+            .estimate_text("gpt-4o", "touch model A to refresh LRU")
+            .expect("hit model A");
+
+        // Preparing C ("deepseek") under MAX_RESIDENT_TOKENIZERS=2 must evict B, keeping A and C resident.
+        repository
+            .ensure_model_ready("deepseek")
+            .await
+            .expect("prepare model C");
+
+        let states = repository.read_states();
+        assert!(matches!(
+            states.get("gpt-4o"),
+            Some(super::TokenizerState::Ready { .. })
+        ));
+        assert!(matches!(
+            states.get("deepseek"),
+            Some(super::TokenizerState::Ready { .. })
+        ));
+        assert!(matches!(
+            states.get("claude"),
+            Some(super::TokenizerState::Evicted)
+        ));
+    }
+
+    #[tokio::test]
+    async fn idle_ttl_unloads_resident_tokenizers_and_concurrent_reload_succeeds() {
+        use std::time::Duration;
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repository = Arc::new(MiktikTokenizerRepository::with_idle_unload(
+            temp.path().to_path_buf(),
+            Arc::new(HttpClientPool::new("test")),
+            Duration::from_millis(40),
+        ));
+        repository.ensure_model_ready("gpt-4o").await.unwrap();
+        repository.ensure_model_ready("claude").await.unwrap();
+        let baseline_count = repository
+            .estimate_text("gpt-4o", "concurrent reload check")
+            .unwrap()
+            .value;
+
+        // Wait deterministically via notification for idle TTL sweep to demote all resident models.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let ready_count = repository
+                .read_states()
+                .values()
+                .filter(|state| matches!(state, super::TokenizerState::Ready { .. }))
+                .count();
+            if ready_count == 0 {
+                break;
+            }
+            let notified = repository.idle_evicted_notify.notified();
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .expect("idle sweep must evict resident tokenizers before timeout");
+        }
+
+        // Concurrent reloads from multiple threads must all succeed with identical counts.
+        let workers = 6;
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let repo = Arc::clone(&repository);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                repo.estimate_text("gpt-4o", "concurrent reload check")
+                    .expect("concurrent reload succeeds")
+                    .value
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.join().expect("worker joined"), baseline_count);
+        }
     }
 }
