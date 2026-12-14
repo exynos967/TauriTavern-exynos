@@ -655,18 +655,15 @@ fn is_zai_coding_endpoint(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
-    use async_trait::async_trait;
     use serde_json::json;
 
     use crate::dto::chat_completion_dto::{
         ChatCompletionGenerateRequestDto, ChatCompletionStatusRequestDto,
     };
     use crate::errors::ApplicationError;
-    use tt_domain::errors::DomainError;
-    use tt_domain::models::secret::{SecretKeys, Secrets};
+    use tt_domain::models::secret::SecretKeys;
     use tt_ports::repositories::chat_completion_repository::{
         ChatCompletionApiConfig, ChatCompletionSource,
     };
@@ -678,29 +675,7 @@ mod tests {
         resolve_user_configured_endpoint,
     };
 
-    struct TestSecretRepository {
-        secrets: HashMap<(String, Option<String>), String>,
-    }
-
-    impl TestSecretRepository {
-        fn active(key: &str, value: &str) -> Self {
-            Self::with_entries(&[(key, None, value)])
-        }
-
-        fn with_entries(entries: &[(&str, Option<&str>, &str)]) -> Self {
-            Self {
-                secrets: entries
-                    .iter()
-                    .map(|(key, id, value)| {
-                        (
-                            ((*key).to_string(), (*id).map(str::to_string)),
-                            (*value).to_string(),
-                        )
-                    })
-                    .collect(),
-            }
-        }
-    }
+    use crate::test_support::TestSecretRepository;
 
     async fn resolve_generate_for_test(
         source: ChatCompletionSource,
@@ -709,58 +684,6 @@ mod tests {
     ) -> Result<ChatCompletionApiConfig, ApplicationError> {
         let additional_parameters = AdditionalParameters::from_payload(&dto.payload)?;
         resolve_generate_api_config(source, dto, &additional_parameters, secret_repository).await
-    }
-
-    #[async_trait]
-    impl SecretRepository for TestSecretRepository {
-        async fn save(&self, _secrets: &Secrets) -> Result<(), DomainError> {
-            unimplemented!()
-        }
-
-        async fn load(&self) -> Result<Secrets, DomainError> {
-            unimplemented!()
-        }
-
-        async fn clear_cache(&self) -> Result<(), DomainError> {
-            Ok(())
-        }
-
-        async fn write_secret(
-            &self,
-            _key: &str,
-            _value: &str,
-            _label: &str,
-        ) -> Result<String, DomainError> {
-            unimplemented!()
-        }
-
-        async fn read_secret(
-            &self,
-            key: &str,
-            id: Option<&str>,
-        ) -> Result<Option<String>, DomainError> {
-            Ok(self
-                .secrets
-                .get(&(key.to_string(), id.map(str::to_string)))
-                .cloned())
-        }
-
-        async fn delete_secret(&self, _key: &str, _id: Option<&str>) -> Result<(), DomainError> {
-            unimplemented!()
-        }
-
-        async fn rotate_secret(&self, _key: &str, _id: &str) -> Result<(), DomainError> {
-            unimplemented!()
-        }
-
-        async fn rename_secret(
-            &self,
-            _key: &str,
-            _id: &str,
-            _label: &str,
-        ) -> Result<(), DomainError> {
-            unimplemented!()
-        }
     }
 
     #[test]

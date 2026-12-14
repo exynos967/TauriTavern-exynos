@@ -350,7 +350,6 @@ fn blocks(diagnostics: &[AgentProfileDiagnostic], block: AgentProfileDiagnosticB
 mod tests {
     use crate::services::agent_profile_service::TestAgentProfileRepository;
     use crate::services::agent_run_retention_test_support::TestSettingsRepository;
-    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     use async_trait::async_trait;
@@ -358,7 +357,6 @@ mod tests {
     use super::*;
     use crate::services::agent_tools::BuiltinAgentToolRegistry;
     use tt_domain::errors::DomainError;
-    use tt_domain::json_document::JsonDocument;
     use tt_domain::models::agent::profile::{
         AgentModelBindingMode, AgentPresetBindingMode, AgentPresetRef,
     };
@@ -539,68 +537,7 @@ mod tests {
         &health.diagnostics[0]
     }
 
-    #[derive(Default)]
-    struct TestPresetRepository {
-        user_openai: BTreeSet<String>,
-        default_openai: BTreeSet<String>,
-    }
-
-    #[async_trait]
-    impl PresetRepository for TestPresetRepository {
-        async fn save_preset(
-            &self,
-            _name: &str,
-            _preset_type: &PresetType,
-            _preset: JsonDocument,
-        ) -> Result<(), DomainError> {
-            Ok(())
-        }
-
-        async fn delete_preset(
-            &self,
-            _name: &str,
-            _preset_type: &PresetType,
-        ) -> Result<(), DomainError> {
-            Ok(())
-        }
-
-        async fn preset_exists(
-            &self,
-            name: &str,
-            preset_type: &PresetType,
-        ) -> Result<bool, DomainError> {
-            Ok(*preset_type == PresetType::OpenAI && self.user_openai.contains(name))
-        }
-
-        async fn get_preset(
-            &self,
-            name: &str,
-            preset_type: &PresetType,
-        ) -> Result<Option<JsonDocument>, DomainError> {
-            if *preset_type == PresetType::OpenAI && self.user_openai.contains(name) {
-                return Ok(Some(JsonDocument::default()));
-            }
-            Ok(None)
-        }
-
-        async fn list_presets(&self, preset_type: &PresetType) -> Result<Vec<String>, DomainError> {
-            if *preset_type != PresetType::OpenAI {
-                return Ok(Vec::new());
-            }
-            Ok(self.user_openai.iter().cloned().collect())
-        }
-
-        async fn get_default_preset(
-            &self,
-            name: &str,
-            preset_type: &PresetType,
-        ) -> Result<Option<JsonDocument>, DomainError> {
-            if *preset_type == PresetType::OpenAI && self.default_openai.contains(name) {
-                return Ok(Some(JsonDocument::default()));
-            }
-            Ok(None)
-        }
-    }
+    use crate::test_support::StubPresetRepository as TestPresetRepository;
 
     #[derive(Default)]
     struct TestLlmConnectionRepository {

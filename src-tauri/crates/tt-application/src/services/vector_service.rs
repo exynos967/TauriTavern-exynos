@@ -945,7 +945,6 @@ mod tests {
     use serde_json::json;
     use tt_domain::errors::DomainError;
     use tt_domain::ios_policy::resolve_ios_policy_activation_report;
-    use tt_domain::models::secret::Secrets;
     use tt_domain::models::vertex_ai::VertexAiCredential;
     use tt_ports::repositories::vector_repository::RemoteEmbeddingBatch;
 
@@ -1137,57 +1136,6 @@ mod tests {
         }
     }
 
-    struct ActiveSecrets(HashMap<&'static str, &'static str>);
-
-    #[async_trait]
-    impl SecretRepository for ActiveSecrets {
-        async fn save(&self, _secrets: &Secrets) -> Result<(), DomainError> {
-            unimplemented!()
-        }
-
-        async fn load(&self) -> Result<Secrets, DomainError> {
-            unimplemented!()
-        }
-
-        async fn clear_cache(&self) -> Result<(), DomainError> {
-            unimplemented!()
-        }
-
-        async fn write_secret(
-            &self,
-            _key: &str,
-            _value: &str,
-            _label: &str,
-        ) -> Result<String, DomainError> {
-            unimplemented!()
-        }
-
-        async fn read_secret(
-            &self,
-            key: &str,
-            _id: Option<&str>,
-        ) -> Result<Option<String>, DomainError> {
-            Ok(self.0.get(key).map(ToString::to_string))
-        }
-
-        async fn delete_secret(&self, _key: &str, _id: Option<&str>) -> Result<(), DomainError> {
-            unimplemented!()
-        }
-
-        async fn rotate_secret(&self, _key: &str, _id: &str) -> Result<(), DomainError> {
-            unimplemented!()
-        }
-
-        async fn rename_secret(
-            &self,
-            _key: &str,
-            _id: &str,
-            _label: &str,
-        ) -> Result<(), DomainError> {
-            unimplemented!()
-        }
-    }
-
     #[tokio::test]
     async fn connection_settings_from_the_upstream_body_reach_the_provider() {
         let embeddings = Arc::new(RecordingEmbeddings::default());
@@ -1195,14 +1143,16 @@ mod tests {
             Arc::new(EmptyIndex),
             embeddings.clone(),
             Arc::new(NoLocalModel),
-            Arc::new(ActiveSecrets(HashMap::from([
-                (SecretKeys::SILICONFLOW, "siliconflow-key"),
-                (SecretKeys::WORKERS_AI, "workers-key"),
-                (
-                    SecretKeys::VERTEXAI_SERVICE_ACCOUNT,
-                    r#"{"project_id":"vertex-project"}"#,
-                ),
-            ]))),
+            Arc::new(
+                crate::test_support::TestSecretRepository::from_active_pairs(&[
+                    (SecretKeys::SILICONFLOW, "siliconflow-key"),
+                    (SecretKeys::WORKERS_AI, "workers-key"),
+                    (
+                        SecretKeys::VERTEXAI_SERVICE_ACCOUNT,
+                        r#"{"project_id":"vertex-project"}"#,
+                    ),
+                ]),
+            ),
             resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
         );
 

@@ -8,7 +8,6 @@ use ttsync_contract::sync::{OverwritePolicy, SyncMode};
 use super::pairing_link::{default_lan_permissions, device_pubkey_b64url};
 use super::ports::{LanPairingApprovalRequest, LocalLanAddresses};
 use super::*;
-use crate::services::data_change_reconciler::DataChangeReconciler;
 use crate::services::sync_job_coordinator::{SyncJobEventPublisher, SyncJobExecutor};
 use crate::services::sync_policy::default_sync_operation_options;
 use tt_contracts::sync::{
@@ -135,11 +134,7 @@ impl PairingApproval for StaticApproval {
     async fn cancel_all(&self) {}
 }
 
-struct NoopEvents;
-
-impl SyncJobEventPublisher for NoopEvents {
-    fn publish_sync_job(&self, _event: SyncJobEvent) {}
-}
+use crate::test_support::{NoopSyncJobEvents as NoopEvents, TestReconciler};
 
 struct RecordingEvents {
     events: mpsc::UnboundedSender<SyncJobEvent>,
@@ -181,15 +176,6 @@ impl SyncJobExecutor for BlockingExecutor {
             SyncJobSummary::new(1, 2, 3),
             LocalAppliedChangeSummary::default(),
         ))
-    }
-}
-
-struct NoopReconciler;
-
-#[async_trait]
-impl DataChangeReconciler for NoopReconciler {
-    async fn reconcile(&self, _reason: &str) -> Result<(), DomainError> {
-        Ok(())
     }
 }
 
@@ -302,7 +288,7 @@ fn inbound_service(
     let settings_repository = Arc::new(MemorySettingsRepository::new(mode));
     let coordinator = Arc::new(SyncJobCoordinator::new(
         Arc::new(RecordingExecutor { jobs }),
-        Arc::new(NoopReconciler),
+        TestReconciler::noop(),
         Arc::new(NoopEvents),
         Arc::new(Semaphore::new(1)),
     ));
@@ -467,7 +453,7 @@ async fn resolving_a_target_never_contacts_the_peer_and_relocation_preserves_tru
         }),
         Arc::new(SyncJobCoordinator::new(
             Arc::new(RecordingExecutor { jobs }),
-            Arc::new(NoopReconciler),
+            TestReconciler::noop(),
             Arc::new(NoopEvents),
             Arc::new(Semaphore::new(1)),
         )),
@@ -655,7 +641,7 @@ async fn stop_server_does_not_abort_accepted_inbound_job() {
             started: started_tx,
             release: Mutex::new(Some(release_rx)),
         }),
-        Arc::new(NoopReconciler),
+        TestReconciler::noop(),
         Arc::new(RecordingEvents {
             events: completed_tx,
         }),

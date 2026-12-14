@@ -410,8 +410,9 @@ fn status_and_timeout_errors_are_typed_and_redacted() {
         server.finish();
     }
 
-    let server = spawn_server(1, |_index, _request, stream| {
-        thread::sleep(Duration::from_millis(200));
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let server = spawn_server(1, move |_index, _request, stream| {
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
         let _ = ok(stream, b"late");
         Ok(())
     });
@@ -434,6 +435,7 @@ fn status_and_timeout_errors_are_typed_and_redacted() {
         .headers
         .fill_buf()
         .expect_err("request must time out");
+    drop(release_tx);
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(!error.to_string().contains("TIMEOUT_SECRET"));
     assert_eq!(

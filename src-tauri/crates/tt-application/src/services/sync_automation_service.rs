@@ -608,13 +608,12 @@ mod tests {
 
     use std::sync::Mutex as StdMutex;
 
-    use crate::services::data_change_reconciler::DataChangeReconciler;
-    use crate::services::sync_job_coordinator::{SyncJobEventPublisher, SyncJobExecutor};
+    use crate::services::sync_job_coordinator::SyncJobExecutor;
     use crate::services::sync_policy::default_scheduled_sync_rule;
     use async_trait::async_trait;
     use tt_contracts::sync::{
         LocalAppliedChangeSummary, SyncExecutionFailure, SyncExecutionKind, SyncExecutionReport,
-        SyncJob, SyncJobEvent, SyncJobSummary,
+        SyncJob, SyncJobSummary,
     };
     use ttsync_contract::sync::{OverwritePolicy, SyncMode};
 
@@ -634,11 +633,7 @@ mod tests {
         }
     }
 
-    struct NoopJobEvents;
-
-    impl SyncJobEventPublisher for NoopJobEvents {
-        fn publish_sync_job(&self, _event: SyncJobEvent) {}
-    }
+    use crate::test_support::{NoopSyncJobEvents as NoopJobEvents, TestReconciler};
 
     struct NoopRuleRepository;
 
@@ -782,15 +777,6 @@ mod tests {
         }
     }
 
-    struct NoopReconciler;
-
-    #[async_trait]
-    impl DataChangeReconciler for NoopReconciler {
-        async fn reconcile(&self, _reason: &str) -> Result<(), DomainError> {
-            Ok(())
-        }
-    }
-
     fn service_with_repositories(
         rule_repository: Arc<dyn SyncAutomationRuleRepository>,
         lan_settings_repository: Arc<dyn SyncAutomationLanSettingsRepository>,
@@ -801,7 +787,7 @@ mod tests {
             lan_settings_repository,
             Arc::new(SyncJobCoordinator::new(
                 Arc::new(OutcomeExecutor::default()),
-                Arc::new(NoopReconciler),
+                TestReconciler::noop(),
                 Arc::new(NoopJobEvents),
                 Arc::new(tokio::sync::Semaphore::new(1)),
             )),
@@ -898,7 +884,7 @@ mod tests {
             Arc::new(NoopLanSettingsRepository(OverwritePolicy::PreferNewer)),
             Arc::new(SyncJobCoordinator::new(
                 Arc::new(OutcomeExecutor { jobs: jobs.clone() }),
-                Arc::new(NoopReconciler),
+                TestReconciler::noop(),
                 Arc::new(NoopJobEvents),
                 Arc::new(tokio::sync::Semaphore::new(1)),
             )),

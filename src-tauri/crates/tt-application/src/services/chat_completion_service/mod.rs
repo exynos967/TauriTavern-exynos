@@ -1041,7 +1041,6 @@ mod tests {
         use tt_contracts::observability::{RequestDescriptionDto, RequestTransportDto};
         use tt_domain::errors::DomainError;
         use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
-        use tt_domain::models::secret::Secrets;
         use tt_domain::models::settings::{PromptCacheTtl, TauriTavernSettings};
         use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
         use tt_ports::repositories::chat_completion_repository::{
@@ -1052,7 +1051,6 @@ mod tests {
         use tt_ports::repositories::prompt_cache_repository::{
             PromptCacheRepository, PromptDigestSnapshot,
         };
-        use tt_ports::repositories::secret_repository::SecretRepository;
 
         use super::prompt_caching;
         use crate::dto::chat_completion_dto::ChatCompletionGenerateRequestDto;
@@ -1151,40 +1149,6 @@ mod tests {
             }
         }
 
-        struct StaticSecretRepo;
-
-        #[async_trait]
-        impl SecretRepository for StaticSecretRepo {
-            async fn save(&self, _secrets: &Secrets) -> Result<(), DomainError> {
-                unreachable!()
-            }
-            async fn load(&self) -> Result<Secrets, DomainError> {
-                unreachable!()
-            }
-            async fn clear_cache(&self) -> Result<(), DomainError> {
-                Ok(())
-            }
-            async fn write_secret(&self, _: &str, _: &str, _: &str) -> Result<String, DomainError> {
-                unreachable!()
-            }
-            async fn read_secret(
-                &self,
-                _key: &str,
-                _id: Option<&str>,
-            ) -> Result<Option<String>, DomainError> {
-                Ok(Some("sk-ant-test".to_string()))
-            }
-            async fn delete_secret(&self, _: &str, _: Option<&str>) -> Result<(), DomainError> {
-                unreachable!()
-            }
-            async fn rotate_secret(&self, _: &str, _: &str) -> Result<(), DomainError> {
-                unreachable!()
-            }
-            async fn rename_secret(&self, _: &str, _: &str, _: &str) -> Result<(), DomainError> {
-                unreachable!()
-            }
-        }
-
         #[derive(Default)]
         struct RecordingPromptCacheRepo {
             snapshots: Mutex<HashMap<PromptCacheKey, PromptDigestSnapshot>>,
@@ -1223,7 +1187,9 @@ mod tests {
             resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
         let service = ChatCompletionService::new(
             chat_repo.clone(),
-            Arc::new(StaticSecretRepo),
+            Arc::new(crate::test_support::TestSecretRepository::always(
+                "sk-ant-test",
+            )),
             settings_repo,
             cache_repo.clone(),
             runtime.clone(),

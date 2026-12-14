@@ -5,7 +5,6 @@ use serde_json::json;
 
 use crate::services::agent_tools::BuiltinAgentToolRegistry;
 use tt_domain::errors::DomainError;
-use tt_domain::json_document::JsonDocument;
 use tt_domain::models::agent::profile::{
     AGENT_PROFILE_SCHEMA_VERSION, AgentContextPolicy, AgentModelBinding, AgentModelBindingMode,
     AgentPresetBindingMode, AgentPresetRef, AgentProfileDefinition, AgentProfileId,
@@ -13,7 +12,6 @@ use tt_domain::models::agent::profile::{
 };
 use tt_domain::models::agent::session::{AgentSession, AgentSessionMessage};
 use tt_domain::models::agent::{AgentInvocationExitPolicy, AgentModelTool};
-use tt_domain::models::preset::PresetType;
 use tt_domain::models::tool::ToolId;
 use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
 use tt_ports::repositories::agent_profile_storage_health_repository::{
@@ -22,7 +20,6 @@ use tt_ports::repositories::agent_profile_storage_health_repository::{
 use tt_ports::repositories::agent_session_repository::{
     AgentSessionMessageReadQuery, AgentSessionRepository,
 };
-use tt_ports::repositories::preset_repository::PresetRepository;
 
 use super::{AgentProfileService, materialize_agent_system_prompt};
 
@@ -472,84 +469,7 @@ fn preset_ref(api_id: &str, name: &str) -> AgentPresetRef {
     }
 }
 
-#[derive(Default)]
-struct TestPresetRepository {
-    user_openai: Vec<String>,
-    default_openai: Vec<String>,
-}
-
-impl TestPresetRepository {
-    fn with_user_openai(name: &str) -> Self {
-        Self {
-            user_openai: vec![name.to_string()],
-            default_openai: Vec::new(),
-        }
-    }
-}
-
-#[async_trait]
-impl PresetRepository for TestPresetRepository {
-    async fn save_preset(
-        &self,
-        _name: &str,
-        _preset_type: &PresetType,
-        _preset: JsonDocument,
-    ) -> Result<(), DomainError> {
-        Ok(())
-    }
-
-    async fn delete_preset(
-        &self,
-        _name: &str,
-        _preset_type: &PresetType,
-    ) -> Result<(), DomainError> {
-        Ok(())
-    }
-
-    async fn preset_exists(
-        &self,
-        name: &str,
-        preset_type: &PresetType,
-    ) -> Result<bool, DomainError> {
-        Ok(*preset_type == PresetType::OpenAI
-            && self.user_openai.iter().any(|preset| preset == name))
-    }
-
-    async fn get_preset(
-        &self,
-        name: &str,
-        preset_type: &PresetType,
-    ) -> Result<Option<JsonDocument>, DomainError> {
-        if self.preset_exists(name, preset_type).await? {
-            return Ok(Some(openai_preset()));
-        }
-        Ok(None)
-    }
-
-    async fn list_presets(&self, preset_type: &PresetType) -> Result<Vec<String>, DomainError> {
-        if *preset_type == PresetType::OpenAI {
-            return Ok(self.user_openai.clone());
-        }
-        Ok(Vec::new())
-    }
-
-    async fn get_default_preset(
-        &self,
-        name: &str,
-        preset_type: &PresetType,
-    ) -> Result<Option<JsonDocument>, DomainError> {
-        if *preset_type != PresetType::OpenAI
-            || !self.default_openai.iter().any(|preset| preset == name)
-        {
-            return Ok(None);
-        }
-        Ok(Some(openai_preset()))
-    }
-}
-
-fn openai_preset() -> JsonDocument {
-    JsonDocument::parse(br#"{"chat_completion_source":"openai"}"#).unwrap()
-}
+use crate::test_support::StubPresetRepository as TestPresetRepository;
 
 fn tool(name: &str, model_alias: &str) -> AgentModelTool {
     AgentModelTool {

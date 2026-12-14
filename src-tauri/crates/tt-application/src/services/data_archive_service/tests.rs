@@ -23,14 +23,7 @@ impl DataRootInitializer for UnusedInitializer {
     }
 }
 
-struct UnusedReconciler;
-
-#[async_trait]
-impl DataChangeReconciler for UnusedReconciler {
-    async fn reconcile(&self, _reason: &str) -> Result<(), DomainError> {
-        unreachable!()
-    }
-}
+use crate::test_support::TestReconciler;
 
 #[derive(Default)]
 struct RecordingExecutor {
@@ -233,15 +226,6 @@ impl DataChangeReconciler for RecordingReconciler {
             .expect("lock reconcile reasons")
             .push(reason.to_string());
         Ok(())
-    }
-}
-
-struct FailingReconciler;
-
-#[async_trait]
-impl DataChangeReconciler for FailingReconciler {
-    async fn reconcile(&self, _reason: &str) -> Result<(), DomainError> {
-        Err(DomainError::InternalError("cache stale".to_string()))
     }
 }
 
@@ -482,7 +466,7 @@ async fn partial_import_failure_reports_reconcile_error() {
         )),
         files.clone(),
         Arc::new(RecordingInitializer::default()),
-        Arc::new(FailingReconciler),
+        TestReconciler::failing("cache stale"),
     );
 
     let job_id = service
@@ -515,7 +499,7 @@ async fn start_export_cleans_partial_archive_on_failure() {
         ))),
         files.clone(),
         Arc::new(UnusedInitializer),
-        Arc::new(UnusedReconciler),
+        TestReconciler::unused(),
     );
 
     let job_id = service.start_export().expect("start export");
@@ -543,7 +527,7 @@ async fn export_artifact_is_claimed_once_and_disposed_when_delivery_ends() {
         Arc::new(RecordingExecutor::default()),
         Arc::new(RecordingFiles::default()),
         Arc::new(UnusedInitializer),
-        Arc::new(UnusedReconciler),
+        TestReconciler::unused(),
     );
     let artifact = service
         .claim_export_artifact("job-1")

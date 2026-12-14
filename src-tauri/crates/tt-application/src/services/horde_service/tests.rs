@@ -7,9 +7,7 @@ use tokio::sync::Notify;
 
 use tt_domain::errors::DomainError;
 use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
-use tt_domain::models::secret::Secrets;
 use tt_ports::repositories::horde_repository::HordeRepository;
-use tt_ports::repositories::secret_repository::SecretRepository;
 
 use super::{ANONYMOUS_API_KEY, HordeService, text};
 use crate::dto::horde_dto::HordeTextGenerationRequestDto;
@@ -89,55 +87,14 @@ impl HordeRepository for FakeHorde {
     }
 }
 
-struct NoSecrets;
-
-#[async_trait]
-impl SecretRepository for NoSecrets {
-    async fn save(&self, _secrets: &Secrets) -> Result<(), DomainError> {
-        unimplemented!()
-    }
-
-    async fn load(&self) -> Result<Secrets, DomainError> {
-        unimplemented!()
-    }
-
-    async fn clear_cache(&self) -> Result<(), DomainError> {
-        unimplemented!()
-    }
-
-    async fn write_secret(
-        &self,
-        _key: &str,
-        _value: &str,
-        _label: &str,
-    ) -> Result<String, DomainError> {
-        unimplemented!()
-    }
-
-    async fn read_secret(
-        &self,
-        _key: &str,
-        _id: Option<&str>,
-    ) -> Result<Option<String>, DomainError> {
-        Ok(None)
-    }
-
-    async fn delete_secret(&self, _key: &str, _id: Option<&str>) -> Result<(), DomainError> {
-        unimplemented!()
-    }
-
-    async fn rotate_secret(&self, _key: &str, _id: &str) -> Result<(), DomainError> {
-        unimplemented!()
-    }
-
-    async fn rename_secret(&self, _key: &str, _id: &str, _label: &str) -> Result<(), DomainError> {
-        unimplemented!()
-    }
-}
-
 fn service(horde: Arc<FakeHorde>, runtime: Arc<GenerationRuntime>) -> HordeService {
     let policy = resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
-    HordeService::new(horde, Arc::new(NoSecrets), runtime, policy)
+    HordeService::new(
+        horde,
+        Arc::new(crate::test_support::TestSecretRepository::empty()),
+        runtime,
+        policy,
+    )
 }
 
 async fn follow(horde: &FakeHorde) -> (Result<(), ApplicationError>, Vec<String>) {

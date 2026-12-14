@@ -142,14 +142,12 @@ impl AgentRunRetentionAutomationService {
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
     use chrono::{DateTime, Utc};
 
     use super::*;
     use crate::services::agent_run_retention_test_support::{
         TestAgentRunRepository, TestSettingsRepository,
     };
-    use crate::services::agent_workspace_lifecycle_service::AgentRunActivity;
     use tt_domain::models::agent::{
         AgentChatRef, AgentRun, AgentRunPresentation, AgentRunSkillScopeRefs, AgentRunStatus,
     };
@@ -158,21 +156,7 @@ mod tests {
     };
     use tt_ports::repositories::agent_run_repository::AgentRunRepository;
 
-    struct TestRunActivity;
-
-    #[async_trait]
-    impl AgentRunActivity for TestRunActivity {
-        async fn active_run_ids(&self) -> Result<Vec<String>, ApplicationError> {
-            Ok(Vec::new())
-        }
-
-        async fn active_run_ids_for_workspace(
-            &self,
-            _workspace_id: &str,
-        ) -> Result<Vec<String>, ApplicationError> {
-            Ok(Vec::new())
-        }
-    }
+    use crate::test_support::StaticRunActivity;
 
     fn instant(value: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(value)
@@ -212,7 +196,7 @@ mod tests {
         let history_service = Arc::new(AgentRunHistoryService::new(
             run_repository,
             settings_repository.clone(),
-            Arc::new(TestRunActivity),
+            StaticRunActivity::none(),
             Arc::new(tokio::sync::Mutex::new(())),
         ));
         Arc::new(AgentRunRetentionAutomationService::new(

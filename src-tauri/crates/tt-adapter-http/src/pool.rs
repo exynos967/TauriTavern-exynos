@@ -399,7 +399,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver};
     use std::thread::{self, JoinHandle};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::{HttpClientPool, HttpClientProfile};
     use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -452,34 +452,54 @@ mod tests {
         }
     }
 
-    fn proxy_probe(window: Duration) -> (String, Receiver<bool>, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy probe");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking proxy probe");
-        let url = format!("http://{}", listener.local_addr().expect("proxy address"));
-        let (hit_tx, hit_rx) = mpsc::channel();
-        let handle = thread::spawn(move || {
-            let deadline = Instant::now() + window;
-            while Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _peer)) => {
-                        let _ = read_request_head(&stream);
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                        hit_tx.send(true).expect("report proxy hit");
-                        return;
+    struct UnusedServerProbe {
+        url: String,
+        addr: std::net::SocketAddr,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        hit: Receiver<bool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl UnusedServerProbe {
+        fn bind() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy probe");
+            let addr = listener.local_addr().expect("proxy address");
+            let url = format!("http://{addr}");
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_in_thread = Arc::clone(&stop);
+            let (hit_tx, hit_rx) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                let mut hit = false;
+                while let Ok((mut stream, _peer)) = listener.accept() {
+                    if stop_in_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("proxy probe failed: {error}"),
+                    hit = true;
+                    let _ = read_request_head(&stream);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    break;
                 }
+                let _ = hit_tx.send(hit);
+            });
+            Self {
+                url,
+                addr,
+                stop,
+                hit: hit_rx,
+                handle: Some(handle),
             }
-            hit_tx.send(false).expect("report proxy bypass");
-        });
-        (url, hit_rx, handle)
+        }
+
+        fn assert_not_hit(mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("proxy probe thread");
+            }
+            assert!(!self.hit.recv_timeout(Duration::from_secs(1)).unwrap());
+        }
     }
 
     fn read_request_head(stream: &TcpStream) -> std::io::Result<String> {
@@ -683,11 +703,11 @@ mod tests {
     #[test]
     fn git_blocking_builder_honors_no_proxy() {
         let origin = capture_server();
-        let (proxy_url, proxy_hit, proxy_handle) = proxy_probe(Duration::from_millis(150));
+        let proxy = UnusedServerProbe::bind();
         let pool = pool();
         pool.apply_request_proxy_settings(&RequestProxySettings {
             enabled: true,
-            url: proxy_url,
+            url: proxy.url.clone(),
             bypass: vec!["127.0.0.1".to_string()],
         })
         .unwrap();
@@ -699,9 +719,8 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("origin request");
         assert!(origin_request.starts_with("GET / HTTP/1.1"));
-        assert!(!proxy_hit.recv_timeout(Duration::from_secs(1)).unwrap());
         origin.finish();
-        proxy_handle.join().expect("proxy probe thread");
+        proxy.assert_not_hit();
     }
 
     #[test]
@@ -773,11 +792,11 @@ mod tests {
     #[tokio::test]
     async fn approved_loopback_user_endpoint_forces_direct_client() {
         let origin = capture_server();
-        let (proxy_url, proxy_hit, proxy_handle) = proxy_probe(Duration::from_millis(150));
+        let proxy = UnusedServerProbe::bind();
         let pool = pool();
         pool.apply_request_proxy_settings(&RequestProxySettings {
             enabled: true,
-            url: proxy_url,
+            url: proxy.url.clone(),
             bypass: vec![],
         })
         .unwrap();
@@ -793,9 +812,8 @@ mod tests {
         client.get(&origin.url).send().await.unwrap();
 
         assert!(origin.requests.recv_timeout(Duration::from_secs(1)).is_ok());
-        assert!(!proxy_hit.recv_timeout(Duration::from_secs(1)).unwrap());
         origin.finish();
-        proxy_handle.join().expect("proxy probe thread");
+        proxy.assert_not_hit();
     }
 
     #[tokio::test]
@@ -892,7 +910,8 @@ mod tests {
 
     #[tokio::test]
     async fn user_endpoint_client_rejects_cross_origin_redirects() {
-        let (target_url, target_hit, target_handle) = proxy_probe(Duration::from_millis(150));
+        let target = UnusedServerProbe::bind();
+        let target_url = target.url.clone();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
         let redirect_url = format!("http://{}", listener.local_addr().unwrap());
         let redirect_handle = thread::spawn(move || {
@@ -913,8 +932,7 @@ mod tests {
         let error = client.get(&redirect_url).send().await.unwrap_err();
 
         assert!(error.is_redirect());
-        assert!(!target_hit.recv_timeout(Duration::from_secs(1)).unwrap());
         redirect_handle.join().expect("redirect server thread");
-        target_handle.join().expect("redirect target thread");
+        target.assert_not_hit();
     }
 }

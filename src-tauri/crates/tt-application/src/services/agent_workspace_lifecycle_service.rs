@@ -214,23 +214,7 @@ mod tests {
         }
     }
 
-    struct MockRunActivity {
-        active_run_ids: Vec<String>,
-    }
-
-    #[async_trait]
-    impl AgentRunActivity for MockRunActivity {
-        async fn active_run_ids(&self) -> Result<Vec<String>, ApplicationError> {
-            Ok(self.active_run_ids.clone())
-        }
-
-        async fn active_run_ids_for_workspace(
-            &self,
-            _workspace_id: &str,
-        ) -> Result<Vec<String>, ApplicationError> {
-            Ok(self.active_run_ids.clone())
-        }
-    }
+    use crate::test_support::StaticRunActivity;
 
     #[tokio::test]
     async fn chat_workspace_cleanup_preserves_identity_and_waits_for_active_runs() {
@@ -247,7 +231,7 @@ mod tests {
             let busy = !active_run_ids.is_empty();
             let service = AgentWorkspaceLifecycleService::new(
                 repository.clone(),
-                Arc::new(MockRunActivity { active_run_ids }),
+                StaticRunActivity::with_active(active_run_ids),
                 Arc::new(Mutex::new(())),
             );
             let _guard = service.lock_run_lifecycle().await;

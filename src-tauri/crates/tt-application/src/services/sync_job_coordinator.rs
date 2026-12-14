@@ -330,20 +330,7 @@ mod tests {
         }
     }
 
-    struct NoopReconciler;
-
-    #[async_trait]
-    impl DataChangeReconciler for NoopReconciler {
-        async fn reconcile(&self, _reason: &str) -> Result<(), DomainError> {
-            Ok(())
-        }
-    }
-
-    struct NoopJobEvents;
-
-    impl SyncJobEventPublisher for NoopJobEvents {
-        fn publish_sync_job(&self, _event: SyncJobEvent) {}
-    }
+    use crate::test_support::{NoopSyncJobEvents as NoopJobEvents, TestReconciler};
 
     struct ReleaseCheckingJobEvents {
         gate: Arc<Semaphore>,
@@ -402,7 +389,7 @@ mod tests {
         let external_permit = gate.clone().try_acquire_owned().unwrap();
         let coordinator = SyncJobCoordinator::new(
             Arc::new(NoopExecutor),
-            Arc::new(NoopReconciler),
+            TestReconciler::noop(),
             Arc::new(NoopJobEvents),
             gate,
         );
@@ -424,7 +411,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_pull_request_does_not_wait_for_transfer_gate() {
-        let coordinator = coordinator(Arc::new(NoopExecutor), Arc::new(NoopReconciler));
+        let coordinator = coordinator(Arc::new(NoopExecutor), TestReconciler::noop());
         let _started = coordinator
             .try_start(request(SyncIntent::PullToLocal))
             .expect("transfer job should start");
@@ -510,20 +497,11 @@ mod tests {
         }
     }
 
-    struct FailingReconciler;
-
-    #[async_trait]
-    impl DataChangeReconciler for FailingReconciler {
-        async fn reconcile(&self, _reason: &str) -> Result<(), DomainError> {
-            Err(DomainError::InternalError("cache stale".to_string()))
-        }
-    }
-
     #[tokio::test]
     async fn partial_failure_reports_reconcile_error() {
         let coordinator = coordinator(
             Arc::new(PartialFailureExecutor),
-            Arc::new(FailingReconciler),
+            TestReconciler::failing("cache stale"),
         );
 
         let report = coordinator.run(request(SyncIntent::PullToLocal)).await;
@@ -570,7 +548,7 @@ mod tests {
     async fn completed_with_reconcile_failure_is_failed() {
         let coordinator = coordinator(
             Arc::new(CompletedWithMutationExecutor),
-            Arc::new(FailingReconciler),
+            TestReconciler::failing("cache stale"),
         );
 
         let report = coordinator.run(request(SyncIntent::PullToLocal)).await;

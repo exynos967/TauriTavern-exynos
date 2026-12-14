@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,7 +12,7 @@ use chrono::Utc;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
 use tokio::fs;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use tt_adapter_http::HttpClientPool;
@@ -98,9 +99,155 @@ mod safe_mode;
 mod settings;
 mod world_info;
 
+struct NotifyingAgentRunRepository {
+    inner: Arc<FileAgentRepository>,
+    notify: Arc<Notify>,
+}
+
+impl NotifyingAgentRunRepository {
+    fn new(inner: Arc<FileAgentRepository>) -> Self {
+        Self {
+            inner,
+            notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl Deref for NotifyingAgentRunRepository {
+    type Target = FileAgentRepository;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl AgentRunRepository for NotifyingAgentRunRepository {
+    async fn create_run(&self, run: &AgentRun) -> Result<(), DomainError> {
+        let result = self.inner.create_run(run).await;
+        if result.is_ok() {
+            self.notify.notify_waiters();
+        }
+        result
+    }
+
+    async fn load_run(&self, run_id: &str) -> Result<AgentRun, DomainError> {
+        self.inner.load_run(run_id).await
+    }
+
+    async fn list_runs(
+        &self,
+        query: tt_ports::repositories::agent_run_repository::AgentRunListQuery,
+    ) -> Result<Vec<AgentRun>, DomainError> {
+        self.inner.list_runs(query).await
+    }
+
+    async fn list_all_runs(&self) -> Result<Vec<AgentRun>, DomainError> {
+        self.inner.list_all_runs().await
+    }
+
+    async fn inspect_run_storage(
+        &self,
+        run: &AgentRun,
+    ) -> Result<tt_ports::repositories::agent_run_repository::AgentRunStorageStats, DomainError>
+    {
+        self.inner.inspect_run_storage(run).await
+    }
+
+    async fn slim_run_heavy_artifacts(
+        &self,
+        run: &AgentRun,
+    ) -> Result<tt_ports::repositories::agent_run_repository::AgentRunStorageEntryStats, DomainError>
+    {
+        self.inner.slim_run_heavy_artifacts(run).await
+    }
+
+    async fn delete_run(
+        &self,
+        run: &AgentRun,
+    ) -> Result<tt_ports::repositories::agent_run_repository::AgentRunStorageEntryStats, DomainError>
+    {
+        let result = self.inner.delete_run(run).await;
+        if result.is_ok() {
+            self.notify.notify_waiters();
+        }
+        result
+    }
+
+    async fn load_run_summary_projection(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<tt_domain::models::agent::AgentRunSummaryProjection>, DomainError> {
+        self.inner.load_run_summary_projection(run_id).await
+    }
+
+    async fn save_run_summary_projection(
+        &self,
+        projection: &tt_domain::models::agent::AgentRunSummaryProjection,
+    ) -> Result<(), DomainError> {
+        self.inner.save_run_summary_projection(projection).await
+    }
+
+    async fn save_run(&self, run: &AgentRun) -> Result<(), DomainError> {
+        let result = self.inner.save_run(run).await;
+        if result.is_ok() {
+            self.notify.notify_waiters();
+        }
+        result
+    }
+
+    async fn save_run_checkpoint(&self, run_id: &str, data: &[u8]) -> Result<(), DomainError> {
+        let result = self.inner.save_run_checkpoint(run_id, data).await;
+        if result.is_ok() {
+            self.notify.notify_waiters();
+        }
+        result
+    }
+
+    async fn load_run_checkpoint(&self, run_id: &str) -> Result<Option<Vec<u8>>, DomainError> {
+        self.inner.load_run_checkpoint(run_id).await
+    }
+
+    async fn reset_event_sequence(&self, run_id: &str) -> Result<(), DomainError> {
+        self.inner.reset_event_sequence(run_id).await
+    }
+
+    async fn append_event(
+        &self,
+        run_id: &str,
+        level: AgentRunEventLevel,
+        event_type: &str,
+        payload: Value,
+    ) -> Result<tt_domain::models::agent::AgentRunEvent, DomainError> {
+        let result = self
+            .inner
+            .append_event(run_id, level, event_type, payload)
+            .await;
+        if result.is_ok() {
+            self.notify.notify_waiters();
+        }
+        result
+    }
+
+    async fn read_events(
+        &self,
+        run_id: &str,
+        query: AgentRunEventReadQuery,
+    ) -> Result<Vec<tt_domain::models::agent::AgentRunEvent>, DomainError> {
+        self.inner.read_events(run_id, query).await
+    }
+
+    async fn read_all_events(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<tt_domain::models::agent::AgentRunEvent>, DomainError> {
+        self.inner.read_all_events(run_id).await
+    }
+}
+
 struct AgentRuntimeFixture {
     service: Arc<AgentRuntimeService>,
-    agent_repository: Arc<FileAgentRepository>,
+    agent_repository: Arc<NotifyingAgentRunRepository>,
     chat_repository: Arc<FileChatRepository>,
     profile_service: Arc<AgentProfileService>,
     preset_repository: Arc<TestPresetRepository>,
@@ -201,8 +348,11 @@ fn agent_runtime_fixture_with_shell(
     std::fs::create_dir_all(root.join("builtin-skills")).unwrap();
     let default_user = root.join("default-user");
     let aliases = new_shared_chat_alias_store_for_user_dir(&default_user);
-    let agent_repository = Arc::new(FileAgentRepository::new(
+    let file_agent_repository = Arc::new(FileAgentRepository::new(
         root.join("_tauritavern/agent-workspaces"),
+    ));
+    let agent_repository = Arc::new(NotifyingAgentRunRepository::new(
+        file_agent_repository.clone(),
     ));
     let chat_file_repository = Arc::new(FileChatRepository::with_chat_aliases(
         default_user.join("characters"),
@@ -222,7 +372,7 @@ fn agent_runtime_fixture_with_shell(
         profile_repository,
         profile_health_repository,
         preset_repository.clone(),
-        agent_repository.clone(),
+        file_agent_repository.clone(),
     ));
     let skill_service = Arc::new(SkillService::new(Arc::new(FileSkillRepository::new(
         root.join("_tauritavern/skills"),
@@ -256,10 +406,10 @@ fn agent_runtime_fixture_with_shell(
         Arc::new(crate::infrastructure::agent_extension_tools::AgentExtensionTools::default());
     let service = Arc::new(AgentRuntimeService::new(
         agent_repository.clone() as Arc<dyn AgentRunRepository>,
-        agent_repository.clone()
+        file_agent_repository.clone()
             as Arc<dyn tt_ports::repositories::agent_session_repository::AgentSessionRepository>,
-        agent_repository.clone() as Arc<dyn AgentInvocationRepository>,
-        agent_repository.clone() as Arc<dyn WorkspaceRepository>,
+        file_agent_repository.clone() as Arc<dyn AgentInvocationRepository>,
+        file_agent_repository.clone() as Arc<dyn WorkspaceRepository>,
         chat_file_repository.clone() as Arc<dyn ChatRepository>,
         chat_file_repository.clone() as Arc<dyn GroupChatRepository>,
         skill_service,
@@ -421,9 +571,15 @@ fn contract_frozen_run_input() -> Value {
     })
 }
 
-async fn wait_for_terminal_agent_run(repository: &FileAgentRepository, run_id: &str) -> AgentRun {
+async fn wait_for_terminal_agent_run(
+    repository: &NotifyingAgentRunRepository,
+    run_id: &str,
+) -> AgentRun {
     tokio::time::timeout(AGENT_CONTRACT_ASYNC_TIMEOUT, async {
         loop {
+            let notified = repository.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let run = repository.load_run(run_id).await.expect("load Agent run");
             if matches!(
                 run.status,
@@ -434,7 +590,7 @@ async fn wait_for_terminal_agent_run(repository: &FileAgentRepository, run_id: &
             ) {
                 return run;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            notified.await;
         }
     })
     .await
@@ -592,7 +748,7 @@ where
 
 async fn resolve_chat_commits_and_persistent_state_update(
     service: Arc<AgentRuntimeService>,
-    repository: Arc<FileAgentRepository>,
+    repository: Arc<NotifyingAgentRunRepository>,
     run_id: String,
     message_id: &'static str,
     rejected_call_ids: &[&str],
@@ -600,6 +756,9 @@ async fn resolve_chat_commits_and_persistent_state_update(
     tokio::time::timeout(AGENT_CONTRACT_ASYNC_TIMEOUT, async {
         let mut resolved_commits = 0;
         loop {
+            let notified = repository.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let events = read_agent_events(&repository, &run_id).await;
             for event in events
                 .iter()
@@ -636,7 +795,7 @@ async fn resolve_chat_commits_and_persistent_state_update(
                     )
                     .await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            notified.await;
         }
     })
     .await
@@ -648,9 +807,16 @@ async fn resolve_chat_commits_and_persistent_state_update(
     })?
 }
 
-async fn wait_for_event_type(repository: &FileAgentRepository, run_id: &str, event_type: &str) {
+async fn wait_for_event_type(
+    repository: &NotifyingAgentRunRepository,
+    run_id: &str,
+    event_type: &str,
+) {
     tokio::time::timeout(AGENT_CONTRACT_ASYNC_TIMEOUT, async {
         loop {
+            let notified = repository.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if read_agent_events(repository, run_id)
                 .await
                 .iter()
@@ -658,7 +824,7 @@ async fn wait_for_event_type(repository: &FileAgentRepository, run_id: &str, eve
             {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            notified.await;
         }
     })
     .await
@@ -699,12 +865,15 @@ async fn wait_for_closed_sessions(gateway: &MockAgentModelGateway, expected: Vec
     expected.sort();
     tokio::time::timeout(AGENT_CONTRACT_ASYNC_TIMEOUT, async {
         loop {
+            let notified = gateway.closed_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let mut sessions = gateway.closed_sessions().await;
             sessions.sort();
             if sessions == expected {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            notified.await;
         }
     })
     .await
@@ -901,6 +1070,7 @@ struct MockAgentModelGateway {
     wait_for_cancel_on_request: AtomicUsize,
     stream_requests: Mutex<Vec<bool>>,
     closed_sessions: Mutex<Vec<String>>,
+    closed_notify: Notify,
 }
 
 impl MockAgentModelGateway {
@@ -913,6 +1083,7 @@ impl MockAgentModelGateway {
             wait_for_cancel_on_request: AtomicUsize::new(0),
             stream_requests: Mutex::new(Vec::new()),
             closed_sessions: Mutex::new(Vec::new()),
+            closed_notify: Notify::new(),
         }
     }
 
@@ -981,5 +1152,6 @@ impl AgentModelGateway for MockAgentModelGateway {
             .lock()
             .await
             .push(session_id.to_string());
+        self.closed_notify.notify_waiters();
     }
 }

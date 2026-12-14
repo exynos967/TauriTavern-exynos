@@ -621,7 +621,6 @@ mod tests {
     use crate::services::agent_run_retention_test_support::{
         TestAgentRunRepository, TestSettingsRepository,
     };
-    use async_trait::async_trait;
     use chrono::{DateTime, Utc};
     use tt_domain::models::agent::{
         AgentChatRef, AgentRunPresentation, AgentRunSkillScopeRefs, AgentRunStatus,
@@ -631,37 +630,7 @@ mod tests {
     };
     use tt_ports::repositories::agent_run_repository::AgentRunRepository;
 
-    struct TestRunActivity {
-        active_run_ids: Vec<String>,
-    }
-
-    impl TestRunActivity {
-        fn none() -> Arc<Self> {
-            Arc::new(Self {
-                active_run_ids: Vec::new(),
-            })
-        }
-
-        fn with_active(run_ids: Vec<String>) -> Arc<Self> {
-            Arc::new(Self {
-                active_run_ids: run_ids,
-            })
-        }
-    }
-
-    #[async_trait]
-    impl AgentRunActivity for TestRunActivity {
-        async fn active_run_ids(&self) -> Result<Vec<String>, ApplicationError> {
-            Ok(self.active_run_ids.clone())
-        }
-
-        async fn active_run_ids_for_workspace(
-            &self,
-            _workspace_id: &str,
-        ) -> Result<Vec<String>, ApplicationError> {
-            Ok(self.active_run_ids.clone())
-        }
-    }
+    use crate::test_support::StaticRunActivity as TestRunActivity;
 
     fn instant(value: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(value)
