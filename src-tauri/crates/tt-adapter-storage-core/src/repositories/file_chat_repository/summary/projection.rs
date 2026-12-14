@@ -289,13 +289,11 @@ fn find_last_record_span(
 }
 
 fn scan_file_blocking(path: &Path, format: BackupFormat) -> Result<FileProjection, DomainError> {
-    // Raw files can seek; zstd needs one bounded pass for decoded spans, then
-    // another decoder that parses only the header and tail projections.
     let mut raw = open_raw(path)?;
-    let spans = match format {
-        BackupFormat::RawJsonl => scan_record_spans(&mut raw, path, format)?,
-        BackupFormat::Zstd => scan_record_spans(open_zstd(&mut raw, path)?, path, format)?,
-    };
+    if format == BackupFormat::Zstd {
+        return scan_zstd_projection(&mut raw, path);
+    }
+    let spans = scan_record_spans(&mut raw, path, format)?;
     let Some(first_span) = spans.first else {
         return Ok(FileProjection {
             line_count: 0,
@@ -304,19 +302,145 @@ fn scan_file_blocking(path: &Path, format: BackupFormat) -> Result<FileProjectio
         });
     };
     let last_span = spans.last.expect("a nonempty scan has a last record");
-    let (header, tail) = match format {
-        BackupFormat::RawJsonl => {
-            let header = read_header(raw_record(&mut raw, path, first_span)?, path)?;
-            let tail = if first_span == last_span {
-                TailProjection::default()
-            } else {
-                read_tail(raw_record(&mut raw, path, last_span)?, path)?
-            };
-            (header, tail)
-        }
-        BackupFormat::Zstd => read_zstd_records(&mut raw, path, first_span, last_span)?,
+    let header = read_header(raw_record(&mut raw, path, first_span)?, path)?;
+    let tail = if first_span == last_span {
+        TailProjection::default()
+    } else {
+        read_tail(raw_record(&mut raw, path, last_span)?, path)?
     };
 
+    Ok(FileProjection {
+        line_count: spans.line_count,
+        header,
+        tail,
+    })
+}
+
+const MAX_SINGLE_PASS_ZSTD_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Single-pass streaming Zstd scan: decompresses once while keeping only the first
+/// and latest non-empty record bytes (falling back to two-pass if a single record
+/// exceeds 16 MiB).
+fn scan_zstd_projection(file: &mut File, path: &Path) -> Result<FileProjection, DomainError> {
+    let decoder = open_zstd(file, path)?;
+    let mut reader = BufReader::with_capacity(BUFFER_BYTES, decoder);
+    let _preamble_len = skip_preamble(&mut reader)?;
+    let mut reader = Utf8Reader::new(reader);
+    let mut buffer = vec![0; BUFFER_BYTES];
+
+    let mut line_count = 0usize;
+    let mut first_record: Option<Vec<u8>> = None;
+    let mut last_record = Vec::new();
+    let mut current_record = Vec::new();
+    let mut has_content = false;
+    let mut overflowed = false;
+
+    let flush_line = |line_count: &mut usize,
+                      first_record: &mut Option<Vec<u8>>,
+                      last_record: &mut Vec<u8>,
+                      current_record: &mut Vec<u8>,
+                      has_content: &mut bool| {
+        if !*has_content {
+            current_record.clear();
+            return;
+        }
+        *line_count += 1;
+        if first_record.is_none() {
+            *first_record = Some(std::mem::take(current_record));
+        } else {
+            std::mem::swap(last_record, current_record);
+            current_record.clear();
+        }
+        *has_content = false;
+    };
+
+    'scan: loop {
+        let bytes_read = reader
+            .read(&mut buffer)
+            .map_err(|error| read_error(path, BackupFormat::Zstd, error))?;
+        if bytes_read == 0 {
+            break;
+        }
+        let mut slice = &buffer[..bytes_read];
+        while !slice.is_empty() {
+            if let Some(nl) = memchr::memchr(b'\n', slice) {
+                let seg = &slice[..nl];
+                if !has_content && seg.iter().any(|&b| !is_whitespace(b)) {
+                    has_content = true;
+                }
+                if current_record.len().saturating_add(seg.len())
+                    > MAX_SINGLE_PASS_ZSTD_RECORD_BYTES
+                {
+                    overflowed = true;
+                    break 'scan;
+                }
+                current_record.extend_from_slice(seg);
+                flush_line(
+                    &mut line_count,
+                    &mut first_record,
+                    &mut last_record,
+                    &mut current_record,
+                    &mut has_content,
+                );
+                slice = &slice[nl + 1..];
+            } else {
+                if !has_content && slice.iter().any(|&b| !is_whitespace(b)) {
+                    has_content = true;
+                }
+                if current_record.len().saturating_add(slice.len())
+                    > MAX_SINGLE_PASS_ZSTD_RECORD_BYTES
+                {
+                    overflowed = true;
+                    break 'scan;
+                }
+                current_record.extend_from_slice(slice);
+                break;
+            }
+        }
+    }
+    drop(reader);
+
+    if !overflowed {
+        flush_line(
+            &mut line_count,
+            &mut first_record,
+            &mut last_record,
+            &mut current_record,
+            &mut has_content,
+        );
+        let Some(first_bytes) = first_record else {
+            return Ok(FileProjection {
+                line_count: 0,
+                header: HeaderProjection::default(),
+                tail: TailProjection::default(),
+            });
+        };
+        let header = parse_header(&first_bytes, path)?;
+        let tail = if line_count <= 1 {
+            TailProjection::default()
+        } else {
+            parse_tail(&last_record, path)?
+        };
+        return Ok(FileProjection {
+            line_count,
+            header,
+            tail,
+        });
+    }
+
+    // Fallback for extreme >16 MiB single-line records: bounded two-pass streaming.
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| file_io_error("seek", path, error))?;
+    let spans = scan_record_spans(open_zstd(file, path)?, path, BackupFormat::Zstd)?;
+    let Some(first_span) = spans.first else {
+        return Ok(FileProjection {
+            line_count: 0,
+            header: HeaderProjection::default(),
+            tail: TailProjection::default(),
+        });
+    };
+    let last_span = spans.last.expect("a nonempty scan has a last record");
+    let (header, tail) = read_zstd_records(file, path, first_span, last_span)?;
     Ok(FileProjection {
         line_count: spans.line_count,
         header,

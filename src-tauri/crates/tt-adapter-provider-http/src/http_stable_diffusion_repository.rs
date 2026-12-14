@@ -240,28 +240,51 @@ struct ProgressState {
     state: ProgressInner,
 }
 
-async fn webui_ping(
+async fn webui_get_response(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
-) -> Result<SdRouteResponse, DomainError> {
+    endpoint: &str,
+    error_label: &str,
+) -> Result<reqwest::Response, DomainError> {
     let url = require_string(body, "url")?;
     let auth = optional_string(body, "auth");
-    let options_url = append_endpoint_path(&url, "sdapi/v1/options")?;
-
     let client = user_endpoint_client(http_clients, &url)?;
+    let target = append_endpoint_path(&url, endpoint)?;
     let response = client
-        .get(options_url)
+        .get(target)
         .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
         .send()
         .await
         .map_err(upstream::request_failure)?;
-
     if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "SD WebUI returned an error.".to_string(),
-        ));
+        return Err(DomainError::InternalError(format!(
+            "{error_label} returned an error."
+        )));
     }
+    Ok(response)
+}
 
+async fn webui_get_names(
+    http_clients: &Arc<HttpClientPool>,
+    body: &Value,
+    endpoint: &str,
+    error_label: &str,
+) -> Result<Vec<String>, DomainError> {
+    let response = webui_get_response(http_clients, body, endpoint, error_label).await?;
+    Ok(
+        serde_json::from_slice::<Vec<NamedItem>>(&upstream::read_body(response).await?)
+            .map_err(invalid_json)?
+            .into_iter()
+            .map(|item| item.name)
+            .collect(),
+    )
+}
+
+async fn webui_ping(
+    http_clients: &Arc<HttpClientPool>,
+    body: &Value,
+) -> Result<SdRouteResponse, DomainError> {
+    webui_get_response(http_clients, body, "sdapi/v1/options", "SD WebUI").await?;
     Ok(empty(200))
 }
 
@@ -269,83 +292,27 @@ async fn webui_upscalers(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
-    let auth = optional_string(body, "auth");
-    let client = user_endpoint_client(http_clients, &url)?;
-
-    let upscalers_url = append_endpoint_path(&url, "sdapi/v1/upscalers")?;
-    let latent_url = append_endpoint_path(&url, "sdapi/v1/latent-upscale-modes")?;
-
-    let upscalers_fut = client
-        .get(upscalers_url)
-        .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
-        .send();
-
-    let latent_fut = client
-        .get(latent_url)
-        .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
-        .send();
-
-    let (upscalers_res, latent_res) =
-        tokio::try_join!(upscalers_fut, latent_fut).map_err(upstream::request_failure)?;
-
-    if !upscalers_res.status().is_success() || !latent_res.status().is_success() {
-        return Err(DomainError::InternalError(
-            "SD WebUI returned an error.".to_string(),
-        ));
-    }
-
-    let upscalers =
-        serde_json::from_slice::<Vec<NamedItem>>(&upstream::read_body(upscalers_res).await?)
-            .map_err(invalid_json)?
-            .into_iter()
-            .map(|item| item.name)
-            .collect::<Vec<_>>();
-
-    let latent = serde_json::from_slice::<Vec<NamedItem>>(&upstream::read_body(latent_res).await?)
-        .map_err(invalid_json)?
-        .into_iter()
-        .map(|item| item.name)
-        .collect::<Vec<_>>();
-
-    let mut merged = upscalers;
-    let insert_at = merged.len().min(1);
-    merged.splice(insert_at..insert_at, latent);
-
-    Ok(json_response(200, json!(merged)))
+    let (mut upscalers, latent) = tokio::try_join!(
+        webui_get_names(http_clients, body, "sdapi/v1/upscalers", "SD WebUI"),
+        webui_get_names(
+            http_clients,
+            body,
+            "sdapi/v1/latent-upscale-modes",
+            "SD WebUI"
+        ),
+    )?;
+    let insert_at = upscalers.len().min(1);
+    upscalers.splice(insert_at..insert_at, latent);
+    Ok(json_response(200, json!(upscalers)))
 }
 
 async fn webui_sdnext_upscalers(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
-    let auth = optional_string(body, "auth");
-    let client = user_endpoint_client(http_clients, &url)?;
-
-    let upscalers_url = append_endpoint_path(&url, "sdapi/v1/upscalers")?;
-
-    let response = client
-        .get(upscalers_url)
-        .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "SD.Next returned an error.".to_string(),
-        ));
-    }
-
-    let mut names = serde_json::from_slice::<Vec<NamedItem>>(&upstream::read_body(response).await?)
-        .map_err(invalid_json)?
-        .into_iter()
-        .map(|item| item.name)
-        .collect::<Vec<_>>();
-
+    let mut names = webui_get_names(http_clients, body, "sdapi/v1/upscalers", "SD.Next").await?;
     // Vlad doesn't provide latent upscalers through the API (upstream hardcodes them).
-    let latent = vec![
+    let latent = [
         "Latent",
         "Latent (antialiased)",
         "Latent (bicubic)",
@@ -354,12 +321,10 @@ async fn webui_sdnext_upscalers(
         "Latent (nearest-exact)",
     ]
     .into_iter()
-    .map(String::from)
-    .collect::<Vec<_>>();
+    .map(String::from);
 
     let insert_at = names.len().min(1);
     names.splice(insert_at..insert_at, latent);
-
     Ok(json_response(200, json!(names)))
 }
 
@@ -414,31 +379,7 @@ async fn webui_samplers(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
-    let auth = optional_string(body, "auth");
-    let client = user_endpoint_client(http_clients, &url)?;
-
-    let samplers_url = append_endpoint_path(&url, "sdapi/v1/samplers")?;
-
-    let response = client
-        .get(samplers_url)
-        .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "SD WebUI returned an error.".to_string(),
-        ));
-    }
-
-    let names = serde_json::from_slice::<Vec<NamedItem>>(&upstream::read_body(response).await?)
-        .map_err(invalid_json)?
-        .into_iter()
-        .map(|item| item.name)
-        .collect::<Vec<_>>();
-
+    let names = webui_get_names(http_clients, body, "sdapi/v1/samplers", "SD WebUI").await?;
     Ok(json_response(200, json!(names)))
 }
 
@@ -446,31 +387,7 @@ async fn webui_schedulers(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
-    let auth = optional_string(body, "auth");
-    let client = user_endpoint_client(http_clients, &url)?;
-
-    let schedulers_url = append_endpoint_path(&url, "sdapi/v1/schedulers")?;
-
-    let response = client
-        .get(schedulers_url)
-        .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "SD WebUI returned an error.".to_string(),
-        ));
-    }
-
-    let names = serde_json::from_slice::<Vec<NamedItem>>(&upstream::read_body(response).await?)
-        .map_err(invalid_json)?
-        .into_iter()
-        .map(|item| item.name)
-        .collect::<Vec<_>>();
-
+    let names = webui_get_names(http_clients, body, "sdapi/v1/schedulers", "SD WebUI").await?;
     Ok(json_response(200, json!(names)))
 }
 
@@ -478,25 +395,7 @@ async fn webui_models(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
-    let auth = optional_string(body, "auth");
-    let client = user_endpoint_client(http_clients, &url)?;
-
-    let models_url = append_endpoint_path(&url, "sdapi/v1/sd-models")?;
-
-    let response = client
-        .get(models_url)
-        .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "SD WebUI returned an error.".to_string(),
-        ));
-    }
-
+    let response = webui_get_response(http_clients, body, "sdapi/v1/sd-models", "SD WebUI").await?;
     let models = serde_json::from_slice::<Vec<TitleItem>>(&upstream::read_body(response).await?)
         .map_err(invalid_json)?
         .into_iter()

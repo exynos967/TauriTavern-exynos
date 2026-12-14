@@ -73,14 +73,25 @@ pub(super) fn sse_events(raw: &str) -> impl Iterator<Item = Map<String, Value>> 
         .filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
 }
 
-pub(super) async fn persist_raw_files(
+pub(super) async fn persist_request_raw_file(
     log_root: &Path,
     id: u64,
     request_raw: &str,
+) -> Result<(), std::io::Error> {
+    tokio::fs::create_dir_all(log_root).await?;
+    tokio::fs::write(request_raw_path(log_root, id), request_raw).await
+}
+
+pub(super) async fn persist_raw_files(
+    log_root: &Path,
+    id: u64,
+    request_raw: Option<&str>,
     response_json: Option<&str>,
 ) -> Result<(), std::io::Error> {
     tokio::fs::create_dir_all(log_root).await?;
-    tokio::fs::write(request_raw_path(log_root, id), request_raw).await?;
+    if let Some(request_raw) = request_raw {
+        tokio::fs::write(request_raw_path(log_root, id), request_raw).await?;
+    }
     if let Some(content) = response_json {
         tokio::fs::write(response_raw_json_path(log_root, id), content).await?;
     }

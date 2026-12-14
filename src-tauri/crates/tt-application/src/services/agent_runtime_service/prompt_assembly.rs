@@ -1,14 +1,11 @@
 use serde_json::json;
-use tokio::sync::oneshot;
 use tt_ports::workspace_fs::WorkspaceWriteGuard;
 use uuid::Uuid;
 
 use super::prompt_snapshot::{AgentPromptRequest, admit_prompt_snapshot};
 use super::session::session_user_message;
 use super::session_context::{holds_context, session_context, session_history_groups};
-use super::{
-    AgentCancelReceiver, AgentRuntimeService, HostPromptAssemblyResult, PendingHostPromptAssembly,
-};
+use super::{AgentCancelReceiver, AgentRuntimeService, HostPromptAssemblyResult};
 use crate::dto::agent_dto::{
     AgentPreparePromptAssemblyDto, AgentPromptAssemblyBrokerRequestDto,
     AgentPromptAssemblyScopeDto, AgentReadPromptAssemblyRequestDto, AgentResolvePromptAssemblyDto,
@@ -112,84 +109,41 @@ impl AgentRuntimeService {
         &self,
         dto: AgentReadPromptAssemblyRequestDto,
     ) -> Result<Option<AgentPromptAssemblyBrokerRequestDto>, ApplicationError> {
-        let run_id = dto.run_id.trim();
-        let assembly_id = dto.assembly_id.trim();
-        if run_id.is_empty() || assembly_id.is_empty() {
-            return Err(ApplicationError::ValidationError(
-                "agent.prompt_assembly_request_read_invalid: runId and assemblyId are required"
-                    .to_string(),
-            ));
-        }
-
-        let assemblies = self.active_prompt_assemblies.read().await;
-        let Some(pending) = assemblies.get(assembly_id) else {
-            return Ok(None);
-        };
-        if pending.run_id != run_id {
-            return Err(prompt_assembly_run_mismatch_error(assembly_id));
-        }
-
-        Ok(Some(pending.request.clone()))
+        self.active_prompt_assemblies
+            .read_payload(&dto.run_id, &dto.assembly_id)
+            .await
     }
 
     pub async fn resolve_prompt_assembly(
         &self,
         dto: AgentResolvePromptAssemblyDto,
     ) -> Result<(), ApplicationError> {
-        let run_id = dto.run_id.trim();
-        let assembly_id = dto.assembly_id.trim();
-        if run_id.is_empty() || assembly_id.is_empty() {
-            return Err(ApplicationError::ValidationError(
-                "agent.prompt_assembly_resolve_invalid: runId and assemblyId are required"
-                    .to_string(),
-            ));
-        }
-
-        {
-            let assemblies = self.active_prompt_assemblies.read().await;
-            let pending = assemblies
-                .get(assembly_id)
-                .ok_or_else(|| prompt_assembly_not_pending_error(assembly_id))?;
-            if pending.run_id != run_id {
-                return Err(prompt_assembly_run_mismatch_error(assembly_id));
-            }
-        }
-
-        let result = match dto.error.map(|value| value.trim().to_string()) {
-            Some(error) if !error.is_empty() => Err(error),
-            _ => {
-                let prompt_snapshot = dto.prompt_snapshot.ok_or_else(|| {
-                    ApplicationError::ValidationError(
-                        "agent.prompt_assembly_snapshot_required: promptSnapshot is required"
-                            .to_string(),
-                    )
-                })?;
-                Ok(HostPromptAssemblyResult {
-                    prompt_snapshot,
-                    frozen_run_input_snapshot: dto.frozen_run_input_snapshot,
-                    generation_intent: dto.generation_intent,
-                    assembly: dto.assembly,
-                })
-            }
-        };
-
-        let pending = {
-            let mut assemblies = self.active_prompt_assemblies.write().await;
-            let pending = assemblies
-                .remove(assembly_id)
-                .ok_or_else(|| prompt_assembly_not_pending_error(assembly_id))?;
-            if pending.run_id != run_id {
-                assemblies.insert(assembly_id.to_string(), pending);
-                return Err(prompt_assembly_run_mismatch_error(assembly_id));
-            }
-            pending
-        };
-
-        pending.sender.send(result).map_err(|_| {
-            ApplicationError::ValidationError(format!(
-                "agent.prompt_assembly_resolve_failed: run `{run_id}` is no longer waiting for assembly `{assembly_id}`"
-            ))
-        })
+        let error = dto.error;
+        let prompt_snapshot = dto.prompt_snapshot;
+        let frozen_run_input_snapshot = dto.frozen_run_input_snapshot;
+        let generation_intent = dto.generation_intent;
+        let assembly = dto.assembly;
+        self.active_prompt_assemblies
+            .resolve_with(&dto.run_id, &dto.assembly_id, || {
+                match error.map(|value| value.trim().to_string()) {
+                    Some(error) if !error.is_empty() => Ok(Err(error)),
+                    _ => {
+                        let prompt_snapshot = prompt_snapshot.ok_or_else(|| {
+                            ApplicationError::ValidationError(
+                                "agent.prompt_assembly_snapshot_required: promptSnapshot is required"
+                                    .to_string(),
+                            )
+                        })?;
+                        Ok(Ok(HostPromptAssemblyResult {
+                            prompt_snapshot,
+                            frozen_run_input_snapshot,
+                            generation_intent,
+                            assembly,
+                        }))
+                    }
+                }
+            })
+            .await
     }
 
     pub(super) async fn request_host_prompt_assembly(
@@ -225,15 +179,10 @@ impl AgentRuntimeService {
             "requestFingerprint": &request.fingerprint,
         });
 
-        let (sender, receiver) = oneshot::channel();
-        self.active_prompt_assemblies.write().await.insert(
-            assembly_id.clone(),
-            PendingHostPromptAssembly {
-                run_id: run_id.to_string(),
-                request,
-                sender,
-            },
-        );
+        let receiver = self
+            .active_prompt_assemblies
+            .register(&assembly_id, run_id.to_string(), request)
+            .await?;
 
         if let Err(error) = self
             .event(
@@ -244,10 +193,7 @@ impl AgentRuntimeService {
             )
             .await
         {
-            self.active_prompt_assemblies
-                .write()
-                .await
-                .remove(&assembly_id);
+            self.active_prompt_assemblies.remove(&assembly_id).await;
             return Err(error);
         }
 
@@ -259,7 +205,7 @@ impl AgentRuntimeService {
             }
             changed = cancel.changed() => {
                 let _ = changed;
-                self.active_prompt_assemblies.write().await.remove(&assembly_id);
+                self.active_prompt_assemblies.remove(&assembly_id).await;
                 self.ensure_not_cancelled(cancel)?;
                 return Err(ApplicationError::Cancelled(
                     "Agent run cancelled while awaiting host prompt assembly".to_string(),
@@ -364,16 +310,4 @@ impl AgentRuntimeService {
             }
         }
     }
-}
-
-fn prompt_assembly_not_pending_error(assembly_id: &str) -> ApplicationError {
-    ApplicationError::ValidationError(format!(
-        "agent.prompt_assembly_not_pending: assembly `{assembly_id}` is not awaiting host resolution"
-    ))
-}
-
-fn prompt_assembly_run_mismatch_error(assembly_id: &str) -> ApplicationError {
-    ApplicationError::ValidationError(format!(
-        "agent.prompt_assembly_run_mismatch: assembly `{assembly_id}` belongs to another run"
-    ))
 }

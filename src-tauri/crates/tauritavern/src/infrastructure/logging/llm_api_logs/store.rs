@@ -226,7 +226,7 @@ impl LlmApiLogStore {
     pub(super) async fn finalize_entry(
         &self,
         meta: LlmApiLogMeta,
-        request_raw: &str,
+        request_raw: Option<&str>,
         response_json: Option<&str>,
     ) {
         let persisted = async {

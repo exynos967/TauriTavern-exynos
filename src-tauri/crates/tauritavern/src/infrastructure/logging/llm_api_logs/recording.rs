@@ -9,7 +9,10 @@ use tt_contracts::observability::LlmApiRawKindDto;
 use tt_domain::errors::DomainError;
 use tt_ports::generation_stream::GenerationStreamSender;
 
-use super::files::{append_sse_event, create_sse_file, delete_entry_files, response_raw_sse_path};
+use super::files::{
+    append_sse_event, create_sse_file, delete_entry_files, persist_request_raw_file,
+    response_raw_sse_path,
+};
 use super::readable::{pretty_json, wire_log_payload};
 use super::request::LoggedRequest;
 use super::store::LlmApiLogStore;
@@ -54,7 +57,7 @@ impl<'a> GenerationLog<'a> {
         let store = self.store;
         tauri::async_runtime::spawn(async move {
             store
-                .finalize_entry(meta, &request_raw, response_raw.as_deref())
+                .finalize_entry(meta, Some(&request_raw), response_raw.as_deref())
                 .await;
         });
     }
@@ -82,15 +85,24 @@ impl<'a> GenerationLog<'a> {
         let (report, outcome) = tokio::sync::oneshot::channel();
         let (tee, mut events) = tokio::sync::mpsc::unbounded_channel::<String>();
         tauri::async_runtime::spawn(async move {
+            // Persist the potentially large request payload up front and drop it from RAM
+            // rather than pinning it across the entire streaming generation lifetime.
+            let request_persisted =
+                persist_request_raw_file(store.log_root(), id, &request_raw).await;
+            drop(request_raw);
+
             // Holds the file until its first error; events reach `sender` either way.
-            let mut file = create_sse_file(store.log_root(), id).await;
+            let mut file = match request_persisted {
+                Ok(()) => create_sse_file(store.log_root(), id).await,
+                Err(error) => Err(error),
+            };
             while let Some(event) = events.recv().await {
-                let _ = sender.send(event.clone());
                 if let Ok(writer) = &mut file
                     && let Err(error) = append_sse_event(writer, &event).await
                 {
                     file = Err(error);
                 }
+                let _ = sender.send(event);
             }
             // The stream ends for its consumer before the entry is written.
             drop(sender);
@@ -104,7 +116,7 @@ impl<'a> GenerationLog<'a> {
                 ..cancelled
             });
             match recorded {
-                Ok(()) => store.finalize_entry(meta, &request_raw, None).await,
+                Ok(()) => store.finalize_entry(meta, None, None).await,
                 Err(error) => {
                     tracing::error!(
                         "Failed to write LLM API SSE log file {}: {}",

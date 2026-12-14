@@ -1,12 +1,8 @@
 use serde_json::json;
-use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::commit_ledger::RunCommitLedger;
-use super::{
-    AgentCancelReceiver, AgentRuntimeService, HostChatCommitResult, PendingHostChatCommit,
-    PendingPersistentStateMetadataUpdate,
-};
+use super::{AgentCancelReceiver, AgentRuntimeService, HostChatCommitResult};
 use crate::dto::agent_dto::{
     AgentResolveChatCommitDto, AgentResolvePersistentStateMetadataUpdateDto,
 };
@@ -47,83 +43,31 @@ impl AgentRuntimeService {
         &self,
         dto: AgentResolveChatCommitDto,
     ) -> Result<(), ApplicationError> {
-        let run_id = dto.run_id.trim();
-        let commit_id = dto.commit_id.trim();
-        if run_id.is_empty() || commit_id.is_empty() {
-            return Err(ApplicationError::ValidationError(
-                "agent.chat_commit_resolve_invalid: runId and commitId are required".to_string(),
-            ));
-        }
-
-        let pending = {
-            let mut commits = self.active_chat_commits.write().await;
-            let pending = commits.remove(commit_id).ok_or_else(|| {
-                ApplicationError::ValidationError(format!(
-                    "agent.chat_commit_not_pending: commit `{commit_id}` is not awaiting host resolution"
-                ))
-            })?;
-            if pending.run_id != run_id {
-                commits.insert(commit_id.to_string(), pending);
-                return Err(ApplicationError::ValidationError(format!(
-                    "agent.chat_commit_run_mismatch: commit `{commit_id}` belongs to another run"
-                )));
-            }
-            pending
-        };
-
-        let result = match dto.error.map(|value| value.trim().to_string()) {
-            Some(error) if !error.is_empty() => Err(error),
-            _ => Ok(HostChatCommitResult {
-                message_id: dto.message_id,
-            }),
-        };
-
-        pending.sender.send(result).map_err(|_| {
-            ApplicationError::ValidationError(format!(
-                "agent.chat_commit_resolve_failed: run `{run_id}` is no longer waiting for commit `{commit_id}`"
-            ))
-        })
+        let error = dto.error;
+        let message_id = dto.message_id;
+        self.active_chat_commits
+            .resolve_with(&dto.run_id, &dto.commit_id, || {
+                Ok(match error.map(|value| value.trim().to_string()) {
+                    Some(error) if !error.is_empty() => Err(error),
+                    _ => Ok(HostChatCommitResult { message_id }),
+                })
+            })
+            .await
     }
 
     pub async fn resolve_persistent_state_metadata_update(
         &self,
         dto: AgentResolvePersistentStateMetadataUpdateDto,
     ) -> Result<(), ApplicationError> {
-        let run_id = dto.run_id.trim();
-        let update_id = dto.update_id.trim();
-        if run_id.is_empty() || update_id.is_empty() {
-            return Err(ApplicationError::ValidationError(
-                "agent.persistent_state_metadata_update_resolve_invalid: runId and updateId are required"
-                    .to_string(),
-            ));
-        }
-
-        let pending = {
-            let mut updates = self.active_persistent_state_metadata_updates.write().await;
-            let pending = updates.remove(update_id).ok_or_else(|| {
-                ApplicationError::ValidationError(format!(
-                    "agent.persistent_state_metadata_update_not_pending: update `{update_id}` is not awaiting host resolution"
-                ))
-            })?;
-            if pending.run_id != run_id {
-                updates.insert(update_id.to_string(), pending);
-                return Err(ApplicationError::ValidationError(format!(
-                    "agent.persistent_state_metadata_update_run_mismatch: update `{update_id}` belongs to another run"
-                )));
-            }
-            pending
-        };
-
-        let result = match dto.error.map(|value| value.trim().to_string()) {
-            Some(error) if !error.is_empty() => Err(error),
-            _ => Ok(()),
-        };
-
-        pending.sender.send(result).map_err(|_| {
-            ApplicationError::ValidationError(format!(
-                "agent.persistent_state_metadata_update_resolve_failed: run `{run_id}` is no longer waiting for update `{update_id}`"
-            ))
-        })
+        let error = dto.error;
+        self.active_persistent_state_metadata_updates
+            .resolve_with(&dto.run_id, &dto.update_id, || {
+                Ok(match error.map(|value| value.trim().to_string()) {
+                    Some(error) if !error.is_empty() => Err(error),
+                    _ => Ok(()),
+                })
+            })
+            .await
     }
 
     #[expect(
@@ -308,19 +252,10 @@ impl AgentRuntimeService {
         let run = self.run_repository.load_run(run_id).await?;
         let commit_id = format!("commit_{}", Uuid::new_v4().simple());
 
-        let (sender, receiver) = oneshot::channel();
-        let previous = self.active_chat_commits.write().await.insert(
-            commit_id.clone(),
-            PendingHostChatCommit {
-                run_id: run_id.to_string(),
-                sender,
-            },
-        );
-        if previous.is_some() {
-            return Err(ApplicationError::InternalError(format!(
-                "agent.chat_commit_id_collision: duplicate commit id `{commit_id}`"
-            )));
-        }
+        let receiver = self
+            .active_chat_commits
+            .register(&commit_id, run_id.to_string(), ())
+            .await?;
 
         self.transition_status(run_id, AgentRunStatus::AwaitingHostCommit)
             .await?;
@@ -359,7 +294,7 @@ impl AgentRuntimeService {
             }
             changed = cancel.changed() => {
                 let _ = changed;
-                self.active_chat_commits.write().await.remove(&commit_id);
+                self.active_chat_commits.remove(&commit_id).await;
                 self.ensure_not_cancelled(cancel)?;
                 return Err(ApplicationError::Cancelled(
                     "Agent run cancelled while awaiting host chat commit".to_string(),
@@ -526,23 +461,10 @@ impl AgentRuntimeService {
             )
         })?;
         let update_id = format!("persist_update_{}", Uuid::new_v4().simple());
-        let (sender, receiver) = oneshot::channel();
-        let previous = self
+        let receiver = self
             .active_persistent_state_metadata_updates
-            .write()
-            .await
-            .insert(
-                update_id.clone(),
-                PendingPersistentStateMetadataUpdate {
-                    run_id: run.id.clone(),
-                    sender,
-                },
-            );
-        if previous.is_some() {
-            return Err(ApplicationError::InternalError(format!(
-                "agent.persistent_state_metadata_update_id_collision: duplicate update id `{update_id}`"
-            )));
-        }
+            .register(&update_id, run.id.clone(), ())
+            .await?;
 
         self.event(
             run.id.as_str(),
@@ -574,9 +496,8 @@ impl AgentRuntimeService {
             changed = cancel.changed() => {
                 let _ = changed;
                 self.active_persistent_state_metadata_updates
-                    .write()
-                    .await
-                    .remove(&update_id);
+                    .remove(&update_id)
+                    .await;
                 self.ensure_not_cancelled(cancel)?;
                 return Err(ApplicationError::Cancelled(
                     "Agent run cancelled while awaiting persistent state metadata update".to_string(),
@@ -620,18 +541,11 @@ impl AgentRuntimeService {
     }
 
     pub(super) async fn clear_pending_host_requests_for_run(&self, run_id: &str) {
-        self.active_chat_commits
-            .write()
-            .await
-            .retain(|_, pending| pending.run_id != run_id);
-        self.active_prompt_assemblies
-            .write()
-            .await
-            .retain(|_, pending| pending.run_id != run_id);
+        self.active_chat_commits.clear_for_run(run_id).await;
+        self.active_prompt_assemblies.clear_for_run(run_id).await;
         self.active_persistent_state_metadata_updates
-            .write()
-            .await
-            .retain(|_, pending| pending.run_id != run_id);
+            .clear_for_run(run_id)
+            .await;
     }
 }
 

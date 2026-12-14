@@ -1,7 +1,7 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::{dto::mcp_dto::McpCallOutcomeDto, errors::ApplicationError};
-use tt_domain::models::mcp::{McpRegistrationId, McpServerState, validate_native_tool_name};
+use tt_domain::models::mcp::{McpRegistrationId, validate_native_tool_name};
 
 use super::{
     MAX_ARGUMENTS_JSON_BYTES, McpService,
@@ -81,37 +81,8 @@ impl McpService {
             }
         };
 
-        let registration = match self.repository.load(&id).await {
-            Ok(Some(registration)) => registration,
-            Ok(None) => {
-                return Ok(not_sent(
-                    "mcp.call_registration_not_found",
-                    format!("MCP registration not found: {id}"),
-                ));
-            }
-            Err(error) => {
-                return Ok(not_sent(
-                    "mcp.call_registration_unavailable",
-                    error.to_string(),
-                ));
-            }
-        };
-        if registration.state() != McpServerState::Active {
-            return Ok(not_sent(
-                "mcp.call_server_paused",
-                format!("MCP registration `{id}` must be Active before a test call"),
-            ));
-        }
         let outcome = self
-            .gateway
-            .call_tool(
-                registration.endpoint(),
-                registration.request_headers(),
-                registration.protocol_version(),
-                &native_name,
-                arguments,
-                cancel,
-            )
+            .execute_tool_call(&id, &native_name, arguments, false, None, cancel)
             .await?;
         Ok(map_call_outcome(outcome))
     }

@@ -75,19 +75,147 @@ use scheduler::ActiveRunHandle;
 
 pub(super) type AgentCancelReceiver = watch::Receiver<bool>;
 
-pub(super) struct PendingHostChatCommit {
-    pub(super) run_id: String,
-    pub(super) sender: oneshot::Sender<Result<HostChatCommitResult, String>>,
+pub(super) struct PendingHostRequestLabels {
+    pub(super) error_prefix: &'static str,
+    pub(super) id_field: &'static str,
+    pub(super) item_noun: &'static str,
+}
+
+pub(super) struct PendingHostRequest<T, P = ()> {
+    run_id: String,
+    payload: P,
+    sender: oneshot::Sender<Result<T, String>>,
+}
+
+pub(super) struct PendingHostRequestMap<T, P = ()> {
+    labels: PendingHostRequestLabels,
+    entries: RwLock<HashMap<String, PendingHostRequest<T, P>>>,
+}
+
+impl<T, P> PendingHostRequestMap<T, P> {
+    fn new(labels: PendingHostRequestLabels) -> Self {
+        Self {
+            labels,
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(super) async fn register(
+        &self,
+        id: &str,
+        run_id: String,
+        payload: P,
+    ) -> Result<oneshot::Receiver<Result<T, String>>, ApplicationError> {
+        let (sender, receiver) = oneshot::channel();
+        let previous = self.entries.write().await.insert(
+            id.to_string(),
+            PendingHostRequest {
+                run_id,
+                payload,
+                sender,
+            },
+        );
+        if previous.is_some() {
+            return Err(ApplicationError::InternalError(format!(
+                "agent.{}_id_collision: duplicate {} id `{id}`",
+                self.labels.error_prefix, self.labels.item_noun
+            )));
+        }
+        Ok(receiver)
+    }
+
+    pub(super) async fn remove(&self, id: &str) {
+        self.entries.write().await.remove(id);
+    }
+
+    pub(super) async fn clear_for_run(&self, run_id: &str) {
+        self.entries
+            .write()
+            .await
+            .retain(|_, pending| pending.run_id != run_id);
+    }
+
+    pub(super) async fn resolve_with<F>(
+        &self,
+        run_id: &str,
+        id: &str,
+        build_result: F,
+    ) -> Result<(), ApplicationError>
+    where
+        F: FnOnce() -> Result<Result<T, String>, ApplicationError>,
+    {
+        let run_id = run_id.trim();
+        let id = id.trim();
+        if run_id.is_empty() || id.is_empty() {
+            return Err(ApplicationError::ValidationError(format!(
+                "agent.{}_resolve_invalid: runId and {} are required",
+                self.labels.error_prefix, self.labels.id_field
+            )));
+        }
+
+        let pending = {
+            let mut entries = self.entries.write().await;
+            let Some(entry) = entries.get(id) else {
+                return Err(self.not_pending_error(id));
+            };
+            if entry.run_id != run_id {
+                return Err(self.run_mismatch_error(id));
+            }
+            let result = build_result()?;
+            let pending = entries.remove(id).expect("verified pending host request");
+            (pending, result)
+        };
+
+        pending.0.sender.send(pending.1).map_err(|_| {
+            ApplicationError::ValidationError(format!(
+                "agent.{}_resolve_failed: run `{run_id}` is no longer waiting for {} `{id}`",
+                self.labels.error_prefix, self.labels.item_noun
+            ))
+        })
+    }
+
+    fn not_pending_error(&self, id: &str) -> ApplicationError {
+        ApplicationError::ValidationError(format!(
+            "agent.{}_not_pending: {} `{id}` is not awaiting host resolution",
+            self.labels.error_prefix, self.labels.item_noun
+        ))
+    }
+
+    fn run_mismatch_error(&self, id: &str) -> ApplicationError {
+        ApplicationError::ValidationError(format!(
+            "agent.{}_run_mismatch: {} `{id}` belongs to another run",
+            self.labels.error_prefix, self.labels.item_noun
+        ))
+    }
+}
+
+impl<T, P: Clone> PendingHostRequestMap<T, P> {
+    pub(super) async fn read_payload(
+        &self,
+        run_id: &str,
+        id: &str,
+    ) -> Result<Option<P>, ApplicationError> {
+        let run_id = run_id.trim();
+        let id = id.trim();
+        if run_id.is_empty() || id.is_empty() {
+            return Err(ApplicationError::ValidationError(format!(
+                "agent.{}_request_read_invalid: runId and {} are required",
+                self.labels.error_prefix, self.labels.id_field
+            )));
+        }
+        let entries = self.entries.read().await;
+        let Some(pending) = entries.get(id) else {
+            return Ok(None);
+        };
+        if pending.run_id != run_id {
+            return Err(self.run_mismatch_error(id));
+        }
+        Ok(Some(pending.payload.clone()))
+    }
 }
 
 pub(super) struct HostChatCommitResult {
     pub(super) message_id: Option<String>,
-}
-
-pub(super) struct PendingHostPromptAssembly {
-    pub(super) run_id: String,
-    pub(super) request: AgentPromptAssemblyBrokerRequestDto,
-    pub(super) sender: oneshot::Sender<Result<HostPromptAssemblyResult, String>>,
 }
 
 pub(super) struct HostPromptAssemblyResult {
@@ -95,11 +223,6 @@ pub(super) struct HostPromptAssemblyResult {
     pub(super) frozen_run_input_snapshot: Option<serde_json::Value>,
     pub(super) generation_intent: Option<serde_json::Value>,
     pub(super) assembly: Option<serde_json::Value>,
-}
-
-pub(super) struct PendingPersistentStateMetadataUpdate {
-    pub(super) run_id: String,
-    pub(super) sender: oneshot::Sender<Result<(), String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -157,10 +280,10 @@ pub struct AgentRuntimeService {
     tool_dispatcher: AgentToolDispatcher,
     active_runs: RwLock<HashMap<String, Arc<ActiveRunHandle>>>,
     run_lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
-    active_chat_commits: RwLock<HashMap<String, PendingHostChatCommit>>,
-    active_prompt_assemblies: RwLock<HashMap<String, PendingHostPromptAssembly>>,
-    active_persistent_state_metadata_updates:
-        RwLock<HashMap<String, PendingPersistentStateMetadataUpdate>>,
+    active_chat_commits: PendingHostRequestMap<HostChatCommitResult>,
+    active_prompt_assemblies:
+        PendingHostRequestMap<HostPromptAssemblyResult, AgentPromptAssemblyBrokerRequestDto>,
+    active_persistent_state_metadata_updates: PendingHostRequestMap<()>,
 }
 
 impl AgentRuntimeService {
@@ -214,9 +337,23 @@ impl AgentRuntimeService {
             tool_dispatcher,
             active_runs: RwLock::new(HashMap::new()),
             run_lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
-            active_chat_commits: RwLock::new(HashMap::new()),
-            active_prompt_assemblies: RwLock::new(HashMap::new()),
-            active_persistent_state_metadata_updates: RwLock::new(HashMap::new()),
+            active_chat_commits: PendingHostRequestMap::new(PendingHostRequestLabels {
+                error_prefix: "chat_commit",
+                id_field: "commitId",
+                item_noun: "commit",
+            }),
+            active_prompt_assemblies: PendingHostRequestMap::new(PendingHostRequestLabels {
+                error_prefix: "prompt_assembly",
+                id_field: "assemblyId",
+                item_noun: "assembly",
+            }),
+            active_persistent_state_metadata_updates: PendingHostRequestMap::new(
+                PendingHostRequestLabels {
+                    error_prefix: "persistent_state_metadata_update",
+                    id_field: "updateId",
+                    item_noun: "update",
+                },
+            ),
         }
     }
 

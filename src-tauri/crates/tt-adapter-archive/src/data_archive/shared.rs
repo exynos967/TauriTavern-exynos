@@ -70,8 +70,8 @@ pub const MAX_ENTRY_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub const MAX_COMPRESSION_RATIO: u64 = 500;
 pub const COMPRESSION_RATIO_MIN_BYTES: u64 = 1024 * 1024;
 
-pub const COPY_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-pub const FILE_IO_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+pub const COPY_BUFFER_BYTES: usize = 256 * 1024;
+pub const FILE_IO_BUFFER_BYTES: usize = 256 * 1024;
 pub const PROGRESS_REPORT_MIN_DELTA: f32 = 0.5;
 
 #[derive(Debug)]

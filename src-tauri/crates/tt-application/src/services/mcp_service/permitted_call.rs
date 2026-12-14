@@ -10,6 +10,67 @@ use tt_ports::mcp::{McpCallIssue, McpCallOutcome};
 use super::{MAX_ARGUMENTS_JSON_BYTES, McpService};
 
 impl McpService {
+    /// Unified MCP tool execution core shared by permitted agent/legacy calls and test calls.
+    pub(super) async fn execute_tool_call(
+        &self,
+        registration_id: &McpRegistrationId,
+        native_name: &str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+        check_permission: bool,
+        tool_label: Option<&ToolId>,
+        cancel: CancellationToken,
+    ) -> Result<McpCallOutcome, ApplicationError> {
+        if cancel.is_cancelled() {
+            return Ok(not_sent(
+                "mcp.call_cancelled_before_send",
+                "The tool request was cancelled before it started",
+            ));
+        }
+        let registration = match self.repository.load(registration_id).await {
+            Ok(Some(registration)) => registration,
+            Ok(None) => {
+                return Ok(not_sent(
+                    "mcp.call_registration_not_found",
+                    format!("MCP registration not found: {registration_id}"),
+                ));
+            }
+            Err(error) => {
+                return Ok(not_sent(
+                    "mcp.call_registration_unavailable",
+                    error.to_string(),
+                ));
+            }
+        };
+        if registration.state() != McpServerState::Active {
+            let message = if check_permission {
+                format!("MCP server `{}` is paused", registration.display_name())
+            } else {
+                format!("MCP registration `{registration_id}` must be Active before a test call")
+            };
+            return Ok(not_sent("mcp.call_server_paused", message));
+        }
+        if check_permission && registration.permission_for(native_name) == McpToolPermission::Off {
+            let label = tool_label
+                .map(ToString::to_string)
+                .unwrap_or_else(|| native_name.to_string());
+            return Ok(not_sent(
+                "mcp.call_permission_off",
+                format!("MCP tool `{label}` is Off"),
+            ));
+        }
+        Ok(self
+            .gateway
+            .call_tool(
+                registration.endpoint(),
+                registration.request_headers(),
+                registration.protocol_version(),
+                native_name,
+                arguments,
+                cancel,
+            )
+            .await?)
+    }
+
     pub(crate) async fn call_permitted_tool(
         &self,
         tool_id: &ToolId,
@@ -39,44 +100,15 @@ impl McpService {
                 "Arguments must be a JSON object",
             ));
         };
-        let registration = match self.repository.load(&registration_id).await {
-            Ok(Some(registration)) => registration,
-            Ok(None) => {
-                return Ok(not_sent(
-                    "mcp.call_registration_not_found",
-                    format!("MCP registration not found: {registration_id}"),
-                ));
-            }
-            Err(error) => {
-                return Ok(not_sent(
-                    "mcp.call_registration_unavailable",
-                    error.to_string(),
-                ));
-            }
-        };
-        if registration.state() != McpServerState::Active {
-            return Ok(not_sent(
-                "mcp.call_server_paused",
-                format!("MCP server `{}` is paused", registration.display_name()),
-            ));
-        }
-        if registration.permission_for(tool_id.native_name()) == McpToolPermission::Off {
-            return Ok(not_sent(
-                "mcp.call_permission_off",
-                format!("MCP tool `{tool_id}` is Off"),
-            ));
-        }
-        Ok(self
-            .gateway
-            .call_tool(
-                registration.endpoint(),
-                registration.request_headers(),
-                registration.protocol_version(),
-                tool_id.native_name(),
-                arguments,
-                cancel,
-            )
-            .await?)
+        self.execute_tool_call(
+            &registration_id,
+            tool_id.native_name(),
+            arguments,
+            true,
+            Some(tool_id),
+            cancel,
+        )
+        .await
     }
 }
 

@@ -33,9 +33,12 @@ fn is_js_truthy(value: Option<&Value>) -> bool {
     }
 }
 
-fn flatten_chub_line(line: &str) -> Result<(String, bool), DomainError> {
+fn flatten_chub_line(line: &str) -> Result<(std::borrow::Cow<'_, str>, bool), DomainError> {
+    if !line.contains("\"message\"") {
+        return Ok((std::borrow::Cow::Borrowed(line), false));
+    }
     let Ok(mut value) = serde_json::from_str::<Value>(line) else {
-        return Ok((line.to_string(), false));
+        return Ok((std::borrow::Cow::Borrowed(line), false));
     };
 
     if value.is_null() {
@@ -75,13 +78,20 @@ fn flatten_chub_line(line: &str) -> Result<(String, bool), DomainError> {
         }
     }
 
+    if !changed {
+        return Ok((std::borrow::Cow::Borrowed(line), false));
+    }
+
     let serialized = serde_json::to_string(&value).map_err(|e| {
         DomainError::InternalError(format!("Failed to serialize flattened chat line: {}", e))
     })?;
-    Ok((serialized, changed))
+    Ok((std::borrow::Cow::Owned(serialized), true))
 }
 
 fn flatten_chub_jsonl(data: &str) -> Result<(String, bool), DomainError> {
+    if memchr::memmem::find(data.as_bytes(), b"\"message\"").is_none() {
+        return Ok((String::new(), false));
+    }
     let mut changed = false;
     let mut lines = Vec::new();
 
@@ -91,7 +101,10 @@ fn flatten_chub_jsonl(data: &str) -> Result<(String, bool), DomainError> {
         lines.push(flattened);
     }
 
-    Ok((lines.join("\n"), changed))
+    if !changed {
+        return Ok((String::new(), false));
+    }
+    Ok((lines.join("\n"), true))
 }
 
 fn import_ooba_payload(

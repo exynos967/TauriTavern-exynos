@@ -48,14 +48,12 @@ pub async fn get_chat_backup_storage_stats(
         .map_err(map_command_error("Failed to get chat backup storage stats"))
 }
 
-#[cfg(target_os = "windows")]
-#[tauri::command]
-pub async fn update_tauritavern_settings(
+async fn apply_tauritavern_settings_update(
     dto: UpdateTauriTavernSettingsDto,
-    app_state: State<'_, Arc<AppState>>,
-    observability: State<'_, Arc<DevObservabilityHub>>,
-    host_resources: State<'_, Arc<HostResourceService>>,
-    tray_state: State<'_, Arc<crate::presentation::windows_tray::WindowsTrayState>>,
+    app_state: &Arc<AppState>,
+    observability: &Arc<DevObservabilityHub>,
+    host_resources: &Arc<HostResourceService>,
+    on_updated: impl FnOnce(&TauriTavernSettingsDto),
 ) -> Result<TauriTavernSettingsDto, CommandError> {
     log_command("update_tauritavern_settings");
 
@@ -68,11 +66,10 @@ pub async fn update_tauritavern_settings(
         .await
         .map_err(map_command_error("Failed to update TauriTavern settings"))?;
 
-    tray_state.set_close_to_tray_on_close(settings.close_to_tray_on_close);
+    on_updated(&settings);
     host_resources.set_avatar_persona_original_images_enabled(
         settings.avatar_persona_original_images_enabled,
     );
-
     observability.apply_llm_api_log_retention(settings.dev.llm_api_keep);
 
     if agent_retention_settings_updated {
@@ -85,6 +82,25 @@ pub async fn update_tauritavern_settings(
     Ok(settings)
 }
 
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub async fn update_tauritavern_settings(
+    dto: UpdateTauriTavernSettingsDto,
+    app_state: State<'_, Arc<AppState>>,
+    observability: State<'_, Arc<DevObservabilityHub>>,
+    host_resources: State<'_, Arc<HostResourceService>>,
+    tray_state: State<'_, Arc<crate::presentation::windows_tray::WindowsTrayState>>,
+) -> Result<TauriTavernSettingsDto, CommandError> {
+    apply_tauritavern_settings_update(
+        dto,
+        &app_state,
+        &observability,
+        &host_resources,
+        |settings| tray_state.set_close_to_tray_on_close(settings.close_to_tray_on_close),
+    )
+    .await
+}
+
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
 pub async fn update_tauritavern_settings(
@@ -93,31 +109,8 @@ pub async fn update_tauritavern_settings(
     observability: State<'_, Arc<DevObservabilityHub>>,
     host_resources: State<'_, Arc<HostResourceService>>,
 ) -> Result<TauriTavernSettingsDto, CommandError> {
-    log_command("update_tauritavern_settings");
-
-    let agent_retention_settings_updated = has_agent_retention_settings_update(&dto);
-
-    let settings = app_state
-        .services
-        .settings_service
-        .update_tauritavern_settings(dto)
+    apply_tauritavern_settings_update(dto, &app_state, &observability, &host_resources, |_| {})
         .await
-        .map_err(map_command_error("Failed to update TauriTavern settings"))?;
-
-    host_resources.set_avatar_persona_original_images_enabled(
-        settings.avatar_persona_original_images_enabled,
-    );
-
-    observability.apply_llm_api_log_retention(settings.dev.llm_api_keep);
-
-    if agent_retention_settings_updated {
-        app_state
-            .services
-            .agent_run_retention_automation_service
-            .notify_settings_changed();
-    }
-
-    Ok(settings)
 }
 
 #[tauri::command]
