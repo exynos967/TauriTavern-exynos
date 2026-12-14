@@ -73,6 +73,12 @@ export function createHostInvokePolicies() {
             cacheTtlMs: 5_000,
             cacheLimit: 1,
         },
+        get_tauritavern_settings: {
+            kind: 'dedupe',
+            key: () => 'singleton',
+            cacheTtlMs: 5_000,
+            cacheLimit: 1,
+        },
         count_openai_token_prefixes: {
             kind: 'dedupe',
             maxConcurrent: 1,

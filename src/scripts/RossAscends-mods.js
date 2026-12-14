@@ -50,7 +50,7 @@ import {
 } from './secrets.js';
 import { debounce, getStringHash, isValidUrl } from './utils.js';
 import { chat_completion_sources, oai_settings, POLLINATIONS_ENDPOINT } from './openai.js';
-import { getTokenCountAsync } from './tokenizers.js';
+import { getTokenCountAsync, getTokenCountsAsync } from './tokenizers.js';
 import { textgen_types, textgenerationwebui_settings as textgen_settings, getTextGenServer } from './textgen-settings.js';
 import { debounce_timeout, SWIPE_SOURCE } from './constants.js';
 
@@ -227,6 +227,9 @@ export async function RA_CountCharTokens() {
     let permanent_tokens = 0;
 
     const tokenCounters = document.querySelectorAll('[data-token-counter]');
+    /** @type {Array<{ counter: JQuery<Element>; input: JQuery<HTMLElement>; isPermanent: boolean; valueHash: number; valueToCount: string }>} */
+    const pendingItems = [];
+
     for (const tokenCounter of tokenCounters) {
         if (counterNonceLocal !== counterNonce) {
             return;
@@ -256,16 +259,22 @@ export async function RA_CountCharTokens() {
         } else {
             // We substitute macro for existing characters, but not for the character being created
             const valueToCount = menu_type === 'create' ? value : substituteParams(value);
-            const tokens = await getTokenCountAsync(valueToCount);
+            pendingItems.push({ counter, input, isPermanent, valueHash, valueToCount });
+        }
+    }
 
-            if (counterNonceLocal !== counterNonce) {
-                return;
-            }
-
-            counter.text(tokens);
+    if (pendingItems.length > 0) {
+        const tokenCounts = await getTokenCountsAsync(pendingItems.map(item => item.valueToCount));
+        if (counterNonceLocal !== counterNonce) {
+            return;
+        }
+        for (let i = 0; i < pendingItems.length; i += 1) {
+            const item = pendingItems[i];
+            const tokens = tokenCounts[i] ?? 0;
+            item.counter.text(tokens);
             total_tokens += tokens;
-            permanent_tokens += isPermanent ? tokens : 0;
-            input.data('last-value-hash', valueHash);
+            permanent_tokens += item.isPermanent ? tokens : 0;
+            item.input.data('last-value-hash', item.valueHash);
         }
     }
 

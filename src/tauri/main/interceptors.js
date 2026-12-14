@@ -1,5 +1,5 @@
 import { createAbortError, isAbortError } from './kernel/abort-error.js';
-import { streamResponse } from './http-utils.js';
+import { attachAbortSignalToResponse } from './http-utils.js';
 
 export function createInterceptors({
     originalFetch,
@@ -63,7 +63,7 @@ export function createInterceptors({
                         void result.body?.cancel().catch(error => console.warn('Failed to close aborted response', error));
                         throw createAbortError();
                     }
-                    return signal && result.body ? streamResponse(result.body, result, signal) : result;
+                    return attachAbortSignalToResponse(result, signal);
                 });
             return await (abortRace ? Promise.race([pending, abortRace.promise]) : pending);
         } finally {

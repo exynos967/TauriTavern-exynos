@@ -1,4 +1,4 @@
-import { chat, chat_metadata, eventSource, event_types, getCurrentChatId, getRequestHeaders, this_chid, characters } from '../../../script.js';
+import { chat, chat_metadata, consumeStartupQuickReplyPresets, eventSource, event_types, getCurrentChatId, getRequestHeaders, this_chid, characters } from '../../../script.js';
 import { extension_settings } from '../../extensions.js';
 import { QuickReplyApi } from './api/QuickReplyApi.js';
 import { AutoExecuteHandler } from './src/AutoExecuteHandler.js';
@@ -57,14 +57,21 @@ export let quickReplyApi;
 
 
 const loadSets = async () => {
-    const response = await fetch('/api/settings/get', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({}),
-    });
+    const startupPresets = consumeStartupQuickReplyPresets();
+    let setList = startupPresets;
+    if (!Array.isArray(setList)) {
+        const response = await fetch('/api/settings/get', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({}),
+        });
+        if (!response.ok) {
+            return;
+        }
+        setList = (await response.json()).quickReplyPresets ?? [];
+    }
 
-    if (response.ok) {
-        const setList = (await response.json()).quickReplyPresets ?? [];
+    {
         for (const set of setList) {
             if (set.version !== 2) {
                 // migrate old QR set

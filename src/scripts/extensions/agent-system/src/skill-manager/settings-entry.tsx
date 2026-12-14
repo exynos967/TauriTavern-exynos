@@ -80,6 +80,26 @@ export function mountSkillManagerSettingsPanel(): void {
     mount.id = SKILL_MANAGER_MOUNT_ID;
     ensureSkillManagerContainer().appendChild(mount);
     const controller = createSkillManagerController(createDeps());
+    let initialized = false;
+    const ensureInitialized = () => {
+        if (initialized) return;
+        initialized = true;
+        mount.removeEventListener('click', onDrawerInteract, true);
+        mount.removeEventListener('keydown', onDrawerKeyDown, true);
+        void controller.init().catch(error => queueMicrotask(() => { throw error; }));
+    };
+    const onDrawerInteract = (event: Event) => {
+        if (event.target instanceof Element && event.target.closest('.inline-drawer-toggle')) {
+            ensureInitialized();
+        }
+    };
+    const onDrawerKeyDown = (event: KeyboardEvent) => {
+        if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof Element && event.target.closest('.inline-drawer-toggle')) {
+            ensureInitialized();
+        }
+    };
+    mount.addEventListener('click', onDrawerInteract, true);
+    mount.addEventListener('keydown', onDrawerKeyDown, true);
     createRoot(mount).render(
         <StrictMode>
             <div id="skill_manager_settings" className="ttas-root ttas-skill-manager-settings">
@@ -93,5 +113,4 @@ export function mountSkillManagerSettingsPanel(): void {
             </div>
         </StrictMode>,
     );
-    void controller.init().catch(error => queueMicrotask(() => { throw error; }));
 }

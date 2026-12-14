@@ -12,7 +12,7 @@ import { isInlineDrawerOpen } from './drawers.js';
 import { selected_group } from './group-chats.js';
 import { extension_settings, getContext, saveMetadataDebounced } from './extensions.js';
 import { getCharaFilename, debounce, delay, toggleDrawer } from './utils.js';
-import { getTokenCountAsync } from './tokenizers.js';
+import { getTokenCountAsync, getTokenCountsAsync } from './tokenizers.js';
 import { debounce_timeout } from './constants.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
@@ -442,22 +442,22 @@ async function onChatChanged() {
     // Disable the chara note if in a group
     $('#extension_floating_chara').prop('disabled', !!context.groupId);
 
-    const tokenCounter1 = chat_metadata[metadata_keys.prompt] ? await getTokenCountAsync(chat_metadata[metadata_keys.prompt]) : 0;
-    $('#extension_floating_prompt_token_counter').text(tokenCounter1);
+    const mainPrompt = chat_metadata[metadata_keys.prompt] || '';
+    const charaNote = (extension_settings.note.chara && context.characterId !== undefined)
+        ? extension_settings.note.chara.find((e) => e.name === getCharaFilename())
+        : null;
+    const charaPrompt = charaNote?.prompt || '';
+    const defaultPrompt = extension_settings.note.default || '';
 
-    let tokenCounter2;
-    if (extension_settings.note.chara && context.characterId !== undefined) {
-        const charaNote = extension_settings.note.chara.find((e) => e.name === getCharaFilename());
+    const toCount = [];
+    const mainIdx = mainPrompt ? (toCount.push(mainPrompt) - 1) : -1;
+    const charaIdx = charaPrompt ? (toCount.push(charaPrompt) - 1) : -1;
+    const defaultIdx = defaultPrompt ? (toCount.push(defaultPrompt) - 1) : -1;
+    const counts = toCount.length > 0 ? await getTokenCountsAsync(toCount) : [];
 
-        if (charaNote) {
-            tokenCounter2 = await getTokenCountAsync(charaNote.prompt);
-        }
-    }
-
-    $('#extension_floating_chara_token_counter').text(tokenCounter2 || 0);
-
-    const tokenCounter3 = extension_settings.note.default ? await getTokenCountAsync(extension_settings.note.default) : 0;
-    $('#extension_floating_default_token_counter').text(tokenCounter3);
+    $('#extension_floating_prompt_token_counter').text(mainIdx >= 0 ? counts[mainIdx] : 0);
+    $('#extension_floating_chara_token_counter').text(charaIdx >= 0 ? counts[charaIdx] : 0);
+    $('#extension_floating_default_token_counter').text(defaultIdx >= 0 ? counts[defaultIdx] : 0);
 }
 
 function onAllowWIScanCheckboxChanged() {

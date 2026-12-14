@@ -70,6 +70,11 @@ function emitSettingsChanged(settings) {
     }));
 }
 
+/** @type {unknown} */
+let inFlightStoreRef = null;
+/** @type {Promise<AgentSystemSettings> | null} */
+let inFlightSettingsLoad = null;
+
 /** @returns {Promise<AgentSystemSettings>} */
 export async function loadAgentSystemSettings() {
     const store = requireExtensionStore();
@@ -77,20 +82,35 @@ export async function loadAgentSystemSettings() {
         throw new Error('TauriTavern extension store tryGetJson API is unavailable');
     }
 
-    const result = await store.tryGetJson({
-        namespace: AGENT_SYSTEM_MODULE_NAME,
-        key: AGENT_SYSTEM_SETTINGS_KEY,
+    if (inFlightSettingsLoad && inFlightStoreRef === store) {
+        const shared = await inFlightSettingsLoad;
+        return { ...shared };
+    }
+
+    const request = (async () => {
+        const result = await store.tryGetJson({
+            namespace: AGENT_SYSTEM_MODULE_NAME,
+            key: AGENT_SYSTEM_SETTINGS_KEY,
+        });
+
+        if (typeof result?.found !== 'boolean') {
+            throw new Error('TauriTavern extension store tryGetJson returned an invalid response');
+        }
+
+        return result.found
+            ? mergeSettings(result.value)
+            : { ...DEFAULT_AGENT_SYSTEM_SETTINGS };
+    })().finally(() => {
+        if (inFlightSettingsLoad === request) {
+            inFlightSettingsLoad = null;
+            inFlightStoreRef = null;
+        }
     });
 
-    if (typeof result?.found !== 'boolean') {
-        throw new Error('TauriTavern extension store tryGetJson returned an invalid response');
-    }
-
-    if (!result.found) {
-        return { ...DEFAULT_AGENT_SYSTEM_SETTINGS };
-    }
-
-    return mergeSettings(result.value);
+    inFlightStoreRef = store;
+    inFlightSettingsLoad = request;
+    const loaded = await request;
+    return { ...loaded };
 }
 
 /**
@@ -98,12 +118,15 @@ export async function loadAgentSystemSettings() {
  * @returns {Promise<AgentSystemSettings>}
  */
 export async function saveAgentSystemSettings(settings) {
+    const store = requireExtensionStore();
     const next = mergeSettings(settings);
-    await requireExtensionStore().setJson({
+    await store.setJson({
         namespace: AGENT_SYSTEM_MODULE_NAME,
         key: AGENT_SYSTEM_SETTINGS_KEY,
         value: next,
     });
+    inFlightSettingsLoad = null;
+    inFlightStoreRef = null;
     emitSettingsChanged(next);
     return next;
 }

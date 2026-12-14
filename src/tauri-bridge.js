@@ -16,24 +16,25 @@ function isPlainObject(value) {
     return prototype === null || prototype === Object.prototype;
 }
 
-function withTauriArgumentAliases(args) {
+export function withTauriArgumentAliases(args) {
     if (!isPlainObject(args)) {
         return args;
     }
 
-    const aliased = { ...args };
+    let aliased = null;
     for (const [key, value] of Object.entries(args)) {
         if (!key.includes('_')) {
             continue;
         }
 
+        const target = aliased ?? (aliased = { ...args });
         const camelCaseKey = key.replace(/_+([a-zA-Z0-9])/g, (_, char) => char.toUpperCase());
-        if (!Object.prototype.hasOwnProperty.call(aliased, camelCaseKey)) {
-            aliased[camelCaseKey] = value;
+        if (!Object.prototype.hasOwnProperty.call(target, camelCaseKey)) {
+            target[camelCaseKey] = value;
         }
     }
 
-    return aliased;
+    return aliased || args;
 }
 
 export const invoke = (...args) => {
@@ -106,7 +107,7 @@ export const convertFileSrc = (path, protocol) => {
 };
 
 export async function getClientVersion() {
-    return invoke('get_client_version');
+    return invokeWithHostNormalization('get_client_version');
 }
 
 export async function checkForUpdate(channel) {
@@ -114,15 +115,15 @@ export async function checkForUpdate(channel) {
 }
 
 export async function getTauriTavernSettings() {
-    return invoke('get_tauritavern_settings');
+    return invokeWithHostNormalization('get_tauritavern_settings');
 }
 
 export async function getGenerationNotificationState() {
-    return invoke('get_generation_notification_state');
+    return invokeWithHostNormalization('get_generation_notification_state');
 }
 
 export async function getChatBackupStorageStats() {
-    return invoke('get_chat_backup_storage_stats');
+    return invokeWithHostNormalization('get_chat_backup_storage_stats');
 }
 
 export async function updateTauriTavernSettings(dto) {
@@ -152,7 +153,7 @@ export async function getNanoGptModelProviders(model) {
 }
 
 export async function getRuntimePaths() {
-    return invoke('get_runtime_paths');
+    return invokeWithHostNormalization('get_runtime_paths');
 }
 
 /** Saves the folder the user picks as the next data root; `null` when they cancel. */

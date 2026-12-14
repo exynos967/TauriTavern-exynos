@@ -9596,7 +9596,24 @@ function reloadLoop() {
     }
 }
 
+/** @type {any[] | null} */
+let startupQuickReplyPresets = null;
+
+/**
+ * Returns quick reply presets captured during startup settings load once,
+ * avoiding a redundant startup `/api/settings/get` round-trip.
+ * @returns {any[] | null}
+ */
+export function consumeStartupQuickReplyPresets() {
+    const presets = startupQuickReplyPresets;
+    startupQuickReplyPresets = null;
+    return presets;
+}
+
 async function applySettingsSnapshot(data, initLoaderHandle = null) {
+    if (Array.isArray(data?.quickReplyPresets)) {
+        startupQuickReplyPresets = data.quickReplyPresets;
+    }
     const adjustments = [];
     if (data.result != 'file not find' && data.settings) {
         settings = JSON.parse(data.settings);

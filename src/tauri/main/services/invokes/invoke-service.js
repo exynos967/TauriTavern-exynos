@@ -1,6 +1,7 @@
 // @ts-check
 
 import { extractErrorText } from '../../../../scripts/util/command-error-utils.js';
+import { withTauriArgumentAliases } from '../../../../tauri-bridge.js';
 import { createInvokeBroker } from '../../brokers/invoke-broker.js';
 import { findUpstreamFailureDetails } from '../../kernel/upstream-failure.js';
 
@@ -16,32 +17,6 @@ import { findUpstreamFailureDetails } from '../../kernel/upstream-failure.js';
  * }} deps
  */
 export function createInvokeService({ invoke, policies }) {
-    /** @param {Record<string, any> | null | undefined} args */
-    function withTauriArgumentAliases(args) {
-        if (!args || typeof args !== 'object' || Array.isArray(args)
-            || ArrayBuffer.isView(args) || args instanceof ArrayBuffer) {
-            return args;
-        }
-
-        /** @type {Record<string, any> | null} */
-        let aliased = null;
-
-        for (const [key, value] of Object.entries(args)) {
-            if (!key.includes('_')) {
-                continue;
-            }
-
-            const target = aliased ?? (aliased = { ...args });
-
-            const camelCaseKey = key.replace(/_+([a-zA-Z0-9])/g, (_, char) => char.toUpperCase());
-            if (!Object.prototype.hasOwnProperty.call(target, camelCaseKey)) {
-                target[camelCaseKey] = value;
-            }
-        }
-
-        return aliased || args;
-    }
-
     /**
      * @param {TauriInvokeCommand} command
      * @param {any} args
@@ -60,6 +35,10 @@ export function createInvokeService({ invoke, policies }) {
                 raised.details = details;
             }
             throw raised;
+        } finally {
+            if (command === 'update_tauritavern_settings') {
+                invokeBroker.invalidateAll('get_tauritavern_settings');
+            }
         }
     }
 

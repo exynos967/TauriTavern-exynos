@@ -75,7 +75,7 @@ export async function saveModelTargetAsLlmConnection(
 export async function syncSavedModelTargetLlmConnections(): Promise<void> {
     const targets = listSavedModelTargets();
 
-    for (const target of targets) {
+    await Promise.all(targets.map(async (target) => {
         try {
             await saveModelTargetAsLlmConnection(target);
         } catch (error) {
@@ -85,7 +85,7 @@ export async function syncSavedModelTargetLlmConnections(): Promise<void> {
                 reportModelTargetInvalidationFailure(target, invalidation);
             }
         }
-    }
+    }));
 }
 
 export function startModelTargetLlmConnectionSync(): () => void {

@@ -1,3 +1,8 @@
+import { createAbortError } from './kernel/abort-error.js';
+
+const RESPONSE_KIND = Symbol('tt.responseKind');
+const STREAM_BOUND_SIGNAL = Symbol('tt.streamBoundSignal');
+
 function getTypeTag(value) {
     return Object.prototype.toString.call(value);
 }
@@ -172,7 +177,53 @@ export function parseMaybeJson(value) {
 }
 
 export function jsonResponse(data, status = 200, statusText) {
-    return new Response(JSON.stringify(data), responseInit(status, 'application/json', statusText));
+    const response = new Response(JSON.stringify(data), responseInit(status, 'application/json', statusText));
+    response[RESPONSE_KIND] = 'materialized';
+    return response;
+}
+
+/**
+ * Attaches an AbortSignal to an already-materialized or owned-JSON Response
+ * without allocating a TransformStream or forcing JSON re-serialization.
+ *
+ * @param {Response} response
+ * @param {AbortSignal | null | undefined} signal
+ * @returns {Response}
+ */
+export function attachAbortSignalToResponse(response, signal) {
+    if (!signal || !response?.body) {
+        return response;
+    }
+
+    // Already wrapped by streamResponse with the same signal: avoid double TransformStream nesting.
+    if (response[STREAM_BOUND_SIGNAL] === signal) {
+        return response;
+    }
+
+    const kind = response[RESPONSE_KIND];
+    if (kind === 'materialized' || kind === 'owned-json') {
+        for (const method of ['arrayBuffer', 'blob', 'bytes', 'formData', 'json', 'text']) {
+            const read = response[method];
+            if (typeof read !== 'function') continue;
+            Object.defineProperty(response, method, {
+                configurable: true,
+                value: async () => {
+                    if (signal.aborted) {
+                        throw createAbortError();
+                    }
+                    const value = await read.call(response);
+                    if (signal.aborted) {
+                        throw createAbortError();
+                    }
+                    return value;
+                },
+            });
+        }
+        response[STREAM_BOUND_SIGNAL] = signal;
+        return response;
+    }
+
+    return streamResponse(response.body, response, signal);
 }
 
 /**
@@ -187,6 +238,9 @@ export function streamResponse(stream, init, signal) {
     const { readable, writable } = new TransformStream();
     const failure = stream.pipeTo(writable, { signal }).then(() => null, error => error);
     const response = new Response(readable, init);
+    if (signal) {
+        response[STREAM_BOUND_SIGNAL] = signal;
+    }
     for (const method of ['arrayBuffer', 'blob', 'bytes', 'formData', 'json', 'text']) {
         const read = method === 'blob' ? blobFromChunks : response[method];
         if (typeof read !== 'function') continue;
@@ -243,6 +297,7 @@ export function ownedJsonResponse(data, status = 200, statusText) {
         value = undefined;
         return result;
     };
+    response[RESPONSE_KIND] = 'owned-json';
     return response;
 }
 
@@ -252,7 +307,9 @@ export function safeResponseStatusText(value) {
 }
 
 export function textResponse(text, status = 200, statusText) {
-    return new Response(String(text), responseInit(status, 'text/plain; charset=utf-8', statusText));
+    const response = new Response(String(text), responseInit(status, 'text/plain; charset=utf-8', statusText));
+    response[RESPONSE_KIND] = 'materialized';
+    return response;
 }
 
 function responseInit(status, contentType, statusText) {

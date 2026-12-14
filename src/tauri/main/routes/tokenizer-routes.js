@@ -156,10 +156,10 @@ export function registerTokenizerRoutes(router, context, { jsonResponse }) {
         const model = String(url?.searchParams?.get('model') || '');
         if (!Array.isArray(body)) return jsonResponse({ error: 'OpenAI token count batch body must be an array' }, 400);
 
-        const dto = { model, requests: body.map(message => ({ messages: [message] })) };
+        const requests = body.map(message => ({ messages: [message] }));
 
         try {
-            return jsonResponse(await context.safeInvoke('count_openai_tokens_batch', { dto }));
+            return jsonResponse(await tokenCountBroker.countBatch({ model, requests }));
         } catch (error) {
             console.warn('OpenAI token count batch failed:', error);
             return jsonResponse({ error: extractErrorText(error) }, 500);

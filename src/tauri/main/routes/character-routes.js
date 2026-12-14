@@ -55,7 +55,7 @@ function createCharacterResponse(outcome, textResponse) {
 export function registerCharacterRoutes(router, context, { jsonResponse, ownedJsonResponse, textResponse }) {
     router.post('/api/characters/all', async () => {
         const characters = await context.getAllCharacters();
-        return jsonResponse(characters);
+        return (ownedJsonResponse ?? jsonResponse)(characters);
     });
 
     router.post('/api/characters/get', async ({ body }) => {

@@ -1,4 +1,4 @@
-const DEFAULT_FLUSH_INTERVAL_MS = 25;
+const DEFAULT_FLUSH_INTERVAL_MS = 0;
 const DEFAULT_MAX_BATCH_REQUESTS = 50;
 
 function normalizeModel(model) {
@@ -47,6 +47,7 @@ export function createTokenCountBroker(options) {
             model: key,
             queue: [],
             timer: null,
+            microtaskScheduled: false,
             inFlight: Promise.resolve(),
         };
         states.set(key, state);
@@ -54,6 +55,18 @@ export function createTokenCountBroker(options) {
     }
 
     function scheduleFlush(state) {
+        if (flushIntervalMs === 0) {
+            if (state.microtaskScheduled) {
+                return;
+            }
+            state.microtaskScheduled = true;
+            queueMicrotask(() => {
+                state.microtaskScheduled = false;
+                void flush(state);
+            });
+            return;
+        }
+
         if (state.timer) {
             return;
         }
@@ -64,16 +77,35 @@ export function createTokenCountBroker(options) {
     }
 
     async function runBatch(state, items) {
+        const requests = [];
+        for (const item of items) {
+            for (const request of item.requests) {
+                requests.push(request);
+            }
+        }
         const dto = {
             model: state.model,
-            requests: items.map((item) => ({ messages: item.messages })),
+            requests,
         };
 
         const result = await context.safeInvoke('count_openai_tokens_batch', { dto });
-        const tokenCounts = result.token_counts;
+        const tokenCounts = Array.isArray(result?.token_counts) ? result.token_counts : [];
+        const hasFallback = Object.prototype.hasOwnProperty.call(result || {}, 'fallback');
 
-        for (let i = 0; i < items.length; i += 1) {
-            items[i].resolve(tokenCounts[i]);
+        let offset = 0;
+        for (const item of items) {
+            const length = item.requests.length;
+            const slice = tokenCounts.slice(offset, offset + length);
+            offset += length;
+            if (item.mode === 'single') {
+                item.resolve(slice[0]);
+            } else {
+                const response = { token_counts: slice };
+                if (hasFallback) {
+                    response.fallback = result.fallback;
+                }
+                item.resolve(response);
+            }
         }
     }
 
@@ -87,8 +119,21 @@ export function createTokenCountBroker(options) {
             return;
         }
 
-        const items = state.queue.splice(0, maxBatchRequests);
-        if (state.queue.length) {
+        const items = [];
+        let requestCount = 0;
+        while (state.queue.length > 0) {
+            const next = state.queue[0];
+            if (items.length > 0 && requestCount + next.requests.length > maxBatchRequests) {
+                break;
+            }
+            items.push(state.queue.shift());
+            requestCount += next.requests.length;
+            if (requestCount >= maxBatchRequests) {
+                break;
+            }
+        }
+
+        if (state.queue.length > 0) {
             scheduleFlush(state);
         }
 
@@ -105,15 +150,45 @@ export function createTokenCountBroker(options) {
         await state.inFlight;
     }
 
+    function queuedRequestCount(state) {
+        let total = 0;
+        for (const item of state.queue) {
+            total += item.requests.length;
+        }
+        return total;
+    }
+
     return {
         async count({ model, messages }) {
             const state = getState(model);
 
             const promise = new Promise((resolve, reject) => {
-                state.queue.push({ messages, resolve, reject });
+                state.queue.push({ mode: 'single', requests: [{ messages }], resolve, reject });
             });
 
-            if (state.queue.length >= maxBatchRequests) {
+            if (queuedRequestCount(state) >= maxBatchRequests) {
+                void flush(state);
+                return promise;
+            }
+
+            scheduleFlush(state);
+            return promise;
+        },
+
+        async countBatch({ model, requests }) {
+            if (!Array.isArray(requests) || requests.length === 0) {
+                return context.safeInvoke('count_openai_tokens_batch', {
+                    dto: { model: normalizeModel(model), requests: [] },
+                });
+            }
+
+            const state = getState(model);
+
+            const promise = new Promise((resolve, reject) => {
+                state.queue.push({ mode: 'batch', requests, resolve, reject });
+            });
+
+            if (queuedRequestCount(state) >= maxBatchRequests) {
                 void flush(state);
                 return promise;
             }
