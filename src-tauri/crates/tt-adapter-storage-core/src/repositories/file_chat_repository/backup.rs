@@ -34,20 +34,36 @@ struct BackupConvergenceOutcome {
     first_error: Option<DomainError>,
 }
 
+const INITIAL_BACKUP_CHUNK_BYTES: usize = 64 * 1024;
+
 struct FileChatBackupReader {
     source_path: PathBuf,
     reader: super::backup_codec::DecodedBackupReader,
+    next_chunk_bytes: usize,
+    eof: bool,
 }
 
 #[async_trait]
 impl ByteReader for FileChatBackupReader {
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, DomainError> {
-        self.reader.read(buffer).await.map_err(|error| {
+    async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
+        if self.eof || max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let target_len = self.next_chunk_bytes.min(max_bytes);
+        let mut buffer = vec![0; target_len];
+        let count = self.reader.read(&mut buffer).await.map_err(|error| {
             DomainError::InternalError(format!(
                 "Failed to decode chat backup {}: {error}",
                 self.source_path.display()
             ))
-        })
+        })?;
+        buffer.truncate(count);
+        if count == 0 {
+            self.eof = true;
+        } else if count == target_len {
+            self.next_chunk_bytes = self.next_chunk_bytes.saturating_mul(2).min(max_bytes);
+        }
+        Ok(buffer)
     }
 }
 
@@ -71,6 +87,8 @@ impl FileChatRepository {
         Ok(Box::new(FileChatBackupReader {
             source_path,
             reader,
+            next_chunk_bytes: INITIAL_BACKUP_CHUNK_BYTES,
+            eof: false,
         }))
     }
 

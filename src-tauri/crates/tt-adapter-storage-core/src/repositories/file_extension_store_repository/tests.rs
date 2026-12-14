@@ -40,13 +40,12 @@ async fn write(
 
 async fn read(mut reader: Box<dyn ByteReader>) -> Vec<u8> {
     let mut bytes = Vec::new();
-    let mut buffer = [0; 7];
     loop {
-        let count = reader.read(&mut buffer).await.unwrap();
-        if count == 0 {
+        let chunk = reader.read_chunk(7).await.unwrap();
+        if chunk.is_empty() {
             return bytes;
         }
-        bytes.extend_from_slice(&buffer[..count]);
+        bytes.extend_from_slice(&chunk);
     }
 }
 

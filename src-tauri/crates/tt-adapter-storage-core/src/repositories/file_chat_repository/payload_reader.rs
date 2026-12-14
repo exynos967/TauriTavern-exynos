@@ -11,15 +11,24 @@ use tt_ports::byte_reader::ByteReader;
 
 use crate::chat_jsonl::{RecordPrefix, parse_header_integrity};
 
-struct BlockingReader<R>(Arc<Mutex<R>>);
+const INITIAL_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+struct BlockingReader<R> {
+    reader: Arc<Mutex<R>>,
+    next_chunk_bytes: usize,
+    eof: bool,
+}
 
 #[async_trait]
 impl<R: Read + Send + 'static> ByteReader for BlockingReader<R> {
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, DomainError> {
-        let reader = self.0.clone();
-        let len = buffer.len();
+    async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
+        if self.eof || max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let target_len = self.next_chunk_bytes.min(max_bytes);
+        let reader = self.reader.clone();
         let bytes = tokio::task::spawn_blocking(move || {
-            let mut bytes = vec![0; len];
+            let mut bytes = vec![0; target_len];
             let n = reader.lock().unwrap().read(&mut bytes)?;
             bytes.truncate(n);
             Ok::<_, io::Error>(bytes)
@@ -27,13 +36,73 @@ impl<R: Read + Send + 'static> ByteReader for BlockingReader<R> {
         .await
         .map_err(read_error)?
         .map_err(io_error)?;
-        buffer[..bytes.len()].copy_from_slice(&bytes);
-        Ok(bytes.len())
+        if bytes.is_empty() {
+            self.eof = true;
+        } else if bytes.len() == target_len {
+            self.next_chunk_bytes = self.next_chunk_bytes.saturating_mul(2).min(max_bytes);
+        }
+        Ok(bytes)
     }
 }
 
 pub(super) fn blocking_reader(reader: impl Read + Send + 'static) -> Box<dyn ByteReader> {
-    Box::new(BlockingReader(Arc::new(Mutex::new(reader))))
+    Box::new(BlockingReader {
+        reader: Arc::new(Mutex::new(reader)),
+        next_chunk_bytes: INITIAL_STREAM_CHUNK_BYTES,
+        eof: false,
+    })
+}
+
+struct SourceRangeReader {
+    source: Arc<OpenedChatFile>,
+    position: u64,
+    end: u64,
+}
+
+#[async_trait]
+impl ByteReader for SourceRangeReader {
+    async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
+        let remaining = self.end.saturating_sub(self.position);
+        if remaining == 0 || max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let len = remaining.min(max_bytes as u64) as usize;
+        let source = Arc::clone(&self.source);
+        let start = self.position;
+        let bytes = tokio::task::spawn_blocking(move || {
+            let mut bytes = vec![0; len];
+            let mut file = source.file.lock().unwrap();
+            file.seek(SeekFrom::Start(start))?;
+            let mut filled = 0;
+            while filled < len {
+                match file.read(&mut bytes[filled..]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "Chat file ended before its declared size",
+                        ));
+                    }
+                    Ok(n) => filled += n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok::<_, io::Error>(bytes)
+        })
+        .await
+        .map_err(read_error)?
+        .map_err(io_error)?;
+        self.position += bytes.len() as u64;
+        Ok(bytes)
+    }
+}
+
+pub(super) fn source_range_reader(range: SourceRange) -> Box<dyn ByteReader> {
+    Box::new(SourceRangeReader {
+        source: range.source,
+        position: range.position,
+        end: range.end,
+    })
 }
 
 /// The opened file is the source of truth even after its path is replaced.
@@ -167,7 +236,7 @@ impl<R: Read> Records<R> {
 }
 
 pub(super) async fn open_jsonl(path: &Path) -> Result<Box<dyn ByteReader>, DomainError> {
-    Ok(blocking_reader(
+    Ok(source_range_reader(
         OpenedChatFile::open(path).await?.full_range(),
     ))
 }
@@ -264,4 +333,56 @@ pub(super) fn io_error(error: io::Error) -> DomainError {
 
 fn read_error(error: impl std::fmt::Display) -> DomainError {
     DomainError::InternalError(format!("Failed to read chat bytes: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn source_range_reader_allocates_bounded_to_remaining_bytes_and_eof_is_idempotent() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let path = temp.path().join("chat.jsonl");
+        let payload = b"{\"chat_metadata\":{}}\n{\"mes\":\"hello\"}\n";
+        std::fs::write(&path, payload).expect("write chat");
+
+        let mut reader = open_jsonl(&path).await.expect("open jsonl");
+        let chunk = reader
+            .read_chunk(4 * 1024 * 1024)
+            .await
+            .expect("read chunk");
+        assert_eq!(chunk, payload);
+        assert_eq!(chunk.capacity(), payload.len());
+
+        // Subsequent EOF probes return empty without over-allocating.
+        let eof1 = reader.read_chunk(4 * 1024 * 1024).await.expect("eof 1");
+        let eof2 = reader.read_chunk(4 * 1024 * 1024).await.expect("eof 2");
+        assert!(eof1.is_empty() && eof1.capacity() == 0);
+        assert!(eof2.is_empty() && eof2.capacity() == 0);
+    }
+
+    #[tokio::test]
+    async fn source_range_reader_handles_empty_and_multi_chunk_reads() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let empty_path = temp.path().join("empty.jsonl");
+        std::fs::write(&empty_path, b"").expect("write empty");
+        let mut empty_reader = open_jsonl(&empty_path).await.expect("open empty");
+        let empty = empty_reader.read_chunk(1024).await.expect("read empty");
+        assert!(empty.is_empty() && empty.capacity() == 0);
+
+        let multi_path = temp.path().join("multi.jsonl");
+        let data = b"0123456789abcdef";
+        std::fs::write(&multi_path, data).expect("write multi");
+        let mut multi_reader = open_jsonl(&multi_path).await.expect("open multi");
+        let mut collected = Vec::new();
+        loop {
+            let chunk = multi_reader.read_chunk(5).await.expect("read part");
+            if chunk.is_empty() {
+                break;
+            }
+            assert!(chunk.len() <= 5);
+            collected.extend_from_slice(&chunk);
+        }
+        assert_eq!(collected, data);
+    }
 }

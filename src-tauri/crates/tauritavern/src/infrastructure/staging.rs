@@ -11,7 +11,6 @@ use std::path::{Component, Path, PathBuf};
 use async_trait::async_trait;
 use tauri::{AppHandle, Manager};
 use tokio::fs;
-use tokio::io::AsyncReadExt;
 use tt_domain::errors::DomainError;
 use tt_ports::byte_reader::ByteReader;
 
@@ -159,23 +158,76 @@ pub async fn open_staged_file(
     file_path: &str,
 ) -> Result<Box<dyn ByteReader>, DomainError> {
     let path = validate_staged_path(app, file_path).await?;
-    let file = fs::File::open(&path).await.map_err(|error| {
-        DomainError::file_io("Open staged file", path.display().to_string(), error)
-    })?;
-    Ok(Box::new(StagedFileReader { file, path }))
+    let reader = tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path).map_err(|error| {
+            DomainError::file_io("Open staged file", path.display().to_string(), error)
+        })?;
+        let remaining = file
+            .metadata()
+            .map_err(|error| {
+                DomainError::file_io("Stat staged file", path.display().to_string(), error)
+            })?
+            .len();
+        Ok::<_, DomainError>(StagedFileReader {
+            file: std::sync::Arc::new(std::sync::Mutex::new(file)),
+            remaining,
+            path,
+        })
+    })
+    .await
+    .map_err(|error| {
+        DomainError::InternalError(format!("Open staged file task failed: {error}"))
+    })??;
+    Ok(Box::new(reader))
 }
 
 struct StagedFileReader {
-    file: fs::File,
+    file: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
+    remaining: u64,
     path: PathBuf,
 }
 
 #[async_trait]
 impl ByteReader for StagedFileReader {
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, DomainError> {
-        self.file.read(buffer).await.map_err(|error| {
-            DomainError::file_io("Read staged file", self.path.display().to_string(), error)
+    async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
+        if self.remaining == 0 || max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let len = self.remaining.min(max_bytes as u64) as usize;
+        let file = std::sync::Arc::clone(&self.file);
+        let path = self.path.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut bytes = vec![0; len];
+            let mut guard = file.lock().unwrap();
+            let mut filled = 0;
+            while filled < len {
+                match guard.read(&mut bytes[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        return Err(DomainError::file_io(
+                            "Read staged file",
+                            path.display().to_string(),
+                            error,
+                        ));
+                    }
+                }
+            }
+            bytes.truncate(filled);
+            Ok(bytes)
         })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Read staged file task failed: {error}"))
+        })??;
+        if bytes.is_empty() {
+            self.remaining = 0;
+        } else {
+            self.remaining = self.remaining.saturating_sub(bytes.len() as u64);
+        }
+        Ok(bytes)
     }
 }
 

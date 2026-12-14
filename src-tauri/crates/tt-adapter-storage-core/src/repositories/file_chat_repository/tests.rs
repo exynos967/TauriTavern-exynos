@@ -50,14 +50,13 @@ async fn read_backup_payload(
     chunk_bytes: usize,
 ) -> Result<Vec<u8>, DomainError> {
     let mut reader = repository.open_chat_backup_download(name).await?;
-    let mut chunk = vec![0; chunk_bytes];
     let mut payload = Vec::new();
     loop {
-        let bytes_read = reader.read(&mut chunk).await?;
-        if bytes_read == 0 {
+        let chunk = reader.read_chunk(chunk_bytes).await?;
+        if chunk.is_empty() {
             return Ok(payload);
         }
-        payload.extend_from_slice(&chunk[..bytes_read]);
+        payload.extend_from_slice(&chunk);
     }
 }
 
@@ -2949,13 +2948,12 @@ async fn read_chat_stream_bytes(
     mut reader: Box<dyn tt_ports::byte_reader::ByteReader>,
 ) -> Result<Vec<u8>, DomainError> {
     let mut bytes = Vec::new();
-    let mut buffer = [0; 37];
     loop {
-        let n = reader.read(&mut buffer).await?;
-        if n == 0 {
+        let chunk = reader.read_chunk(37).await?;
+        if chunk.is_empty() {
             break;
         }
-        bytes.extend_from_slice(&buffer[..n]);
+        bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
 }

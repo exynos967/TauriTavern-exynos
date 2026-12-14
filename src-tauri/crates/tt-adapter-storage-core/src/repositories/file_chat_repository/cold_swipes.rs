@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use super::payload_reader::{
     OpenedChatFile, RecordSpan, Records, SourceRange, blocking_reader, invalid_data, io_error,
+    source_range_reader,
 };
 use crate::chat_jsonl::parse_header_integrity;
 use async_trait::async_trait;
@@ -255,7 +256,7 @@ impl ChatSwipeSource for FileSwipeSource {
         tokio::task::spawn_blocking(move || {
             self.file.check_unchanged().map_err(io_error)?;
             let span = self.record_span(record).map_err(io_error)?;
-            Ok(blocking_reader(self.file.range(span)))
+            Ok(source_range_reader(self.file.range(span)))
         })
         .await
         .map_err(failure)?

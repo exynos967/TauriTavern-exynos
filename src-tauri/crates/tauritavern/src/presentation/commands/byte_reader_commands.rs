@@ -26,15 +26,12 @@ impl ByteResource {
     }
 
     async fn read(&self) -> Result<Vec<u8>, DomainError> {
-        let mut buffer = vec![0; self.chunk_bytes];
-        let bytes_read = tokio::select! {
-            read = async { self.reader.lock().await.read(&mut buffer).await } => read?,
+        tokio::select! {
+            read = async { self.reader.lock().await.read_chunk(self.chunk_bytes).await } => read,
             () = self.closed.cancelled() => {
-                return Err(DomainError::Cancelled("Byte reader closed".to_string()));
+                Err(DomainError::Cancelled("Byte reader closed".to_string()))
             }
-        };
-        buffer.truncate(bytes_read);
-        Ok(buffer)
+        }
     }
 }
 
@@ -77,7 +74,7 @@ mod tests {
 
     #[async_trait]
     impl ByteReader for StalledReader {
-        async fn read(&mut self, _buffer: &mut [u8]) -> Result<usize, DomainError> {
+        async fn read_chunk(&mut self, _max_bytes: usize) -> Result<Vec<u8>, DomainError> {
             let _ = self.reading.take().unwrap().send(());
             std::future::pending().await
         }

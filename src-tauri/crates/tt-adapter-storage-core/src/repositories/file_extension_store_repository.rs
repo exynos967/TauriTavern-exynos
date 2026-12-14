@@ -2,13 +2,12 @@ mod json;
 #[cfg(test)]
 mod tests;
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use tokio::fs;
-use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tt_contracts::byte_commit::CommitBegin;
 use tt_contracts::extension_store::{EntryKind, WriteOperation};
@@ -32,17 +31,45 @@ struct WriteTarget {
 }
 
 struct EntryReader {
-    file: fs::File,
+    file: Arc<StdMutex<std::fs::File>>,
+    remaining: u64,
     path: PathBuf,
 }
 
 #[async_trait]
 impl ByteReader for EntryReader {
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, DomainError> {
-        self.file
-            .read(buffer)
-            .await
-            .map_err(|error| io_error("read", &self.path, error))
+    async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
+        if self.remaining == 0 || max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let len = self.remaining.min(max_bytes as u64) as usize;
+        let file = Arc::clone(&self.file);
+        let path = self.path.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            let mut bytes = vec![0; len];
+            let mut guard = file.lock().unwrap();
+            let mut filled = 0;
+            while filled < len {
+                match guard.read(&mut bytes[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(io_error("read", &path, error)),
+                }
+            }
+            bytes.truncate(filled);
+            Ok(bytes)
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Extension store read task failed: {error}"))
+        })??;
+        if bytes.is_empty() {
+            self.remaining = 0;
+        } else {
+            self.remaining = self.remaining.saturating_sub(bytes.len() as u64);
+        }
+        Ok(bytes)
     }
 }
 
@@ -165,12 +192,27 @@ impl ExtensionStoreRepository for FileExtensionStoreRepository {
         kind: EntryKind,
     ) -> Result<Option<Box<dyn ByteReader>>, DomainError> {
         let path = self.entry_path(namespace, table, key, kind)?;
-        let file = match fs::File::open(&path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(io_error("open", &path, error)),
-        };
-        Ok(Some(Box::new(EntryReader { file, path })))
+        let opened = tokio::task::spawn_blocking(move || {
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(io_error("open", &path, error)),
+            };
+            let remaining = file
+                .metadata()
+                .map_err(|error| io_error("stat", &path, error))?
+                .len();
+            Ok(Some(EntryReader {
+                file: Arc::new(StdMutex::new(file)),
+                remaining,
+                path,
+            }))
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Extension store open task failed: {error}"))
+        })??;
+        Ok(opened.map(|reader| Box::new(reader) as Box<dyn ByteReader>))
     }
 
     async fn begin_commit(

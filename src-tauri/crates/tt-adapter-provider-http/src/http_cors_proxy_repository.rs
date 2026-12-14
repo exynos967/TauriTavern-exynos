@@ -103,7 +103,10 @@ impl ResponseBody {
 
 #[async_trait]
 impl ByteReader for ResponseBody {
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, DomainError> {
+    async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
+        if max_bytes == 0 {
+            return Ok(Vec::new());
+        }
         while self.pending.is_empty() {
             match self
                 .response
@@ -112,12 +115,15 @@ impl ByteReader for ResponseBody {
                 .map_err(|error| upstream::body_failure(error, &self.endpoint))?
             {
                 Some(chunk) => self.pending = chunk,
-                None => return Ok(0),
+                None => return Ok(Vec::new()),
             }
         }
-        let count = self.pending.len().min(buffer.len());
-        buffer[..count].copy_from_slice(&self.pending.split_to(count));
-        Ok(count)
+        let chunk = if self.pending.len() <= max_bytes {
+            std::mem::take(&mut self.pending)
+        } else {
+            self.pending.split_to(max_bytes)
+        };
+        Ok(chunk.to_vec())
     }
 }
 
@@ -206,13 +212,12 @@ mod tests {
 
     async fn read_bytes(body: &mut Box<dyn ByteReader>, limit: usize) -> Vec<u8> {
         let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 64];
         while bytes.len() < limit {
-            let read = body.read(&mut buffer).await.unwrap();
-            if read == 0 {
+            let chunk = body.read_chunk(64).await.unwrap();
+            if chunk.is_empty() {
                 break;
             }
-            bytes.extend_from_slice(&buffer[..read]);
+            bytes.extend_from_slice(&chunk);
         }
         bytes
     }
