@@ -527,9 +527,42 @@ impl SqliteCharacterRepository {
         }
     }
 
-    fn resolve_renamed_file_stem(&self, requested_name: &str) -> Result<String, DomainError> {
+    async fn resolve_renamed_file_stem_safe(
+        &self,
+        requested_name: &str,
+    ) -> Result<String, DomainError> {
         let base = normalize_character_file_stem(requested_name)?;
-        Ok(self.ensure_unique_file_stem(&base))
+        let occupied_owners: HashSet<String> = self
+            .library
+            .read_async(|conn| {
+                let mut set = HashSet::new();
+                for sql in [
+                    "SELECT DISTINCT owner_key FROM chats WHERE kind = 'character'",
+                    "SELECT DISTINCT owner_key FROM chat_store_kv WHERE scope_kind = 'character'",
+                ] {
+                    let mut stmt = conn
+                        .prepare(sql)
+                        .map_err(|e| map_sqlite_error("Prepare occupied owners query", e))?;
+                    let rows = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(|e| map_sqlite_error("Query occupied owners", e))?;
+                    for row in rows {
+                        set.insert(row.map_err(|e| map_sqlite_error("Read occupied owner", e))?);
+                    }
+                }
+                Ok(set)
+            })
+            .await?;
+
+        let mut candidate = base.clone();
+        let mut suffix = 1usize;
+        while self.get_character_path(&candidate).exists()
+            || occupied_owners.contains(&Self::owner_key(&candidate))
+        {
+            candidate = format!("{base}{suffix}");
+            suffix += 1;
+        }
+        Ok(candidate)
     }
 
     async fn default_create_avatar_carrier(&self) -> Result<CreateAvatarCarrier, DomainError> {
@@ -996,13 +1029,16 @@ impl CharacterRepository for SqliteCharacterRepository {
             )));
         }
 
-        fs::remove_file(&file_path).await.map_err(|e| {
-            DomainError::InternalError(format!("Failed to delete character file: {e}"))
+        // Stage the PNG removal aside so a failed SQL transaction restores the file intact.
+        let staged_path = unique_temp_path(&file_path);
+        fs::rename(&file_path, &staged_path).await.map_err(|e| {
+            DomainError::InternalError(format!("Failed to stage character file deletion: {e}"))
         })?;
 
         let avatar = format!("{name}.png");
         let owner_key = Self::owner_key(name);
-        self.library
+        let sql_result = self
+            .library
             .tx_async(move |tx| {
                 tx.execute("DELETE FROM characters WHERE avatar = ?1", [&avatar])
                     .map_err(|e| map_sqlite_error("Delete character row", e))?;
@@ -1020,8 +1056,14 @@ impl CharacterRepository for SqliteCharacterRepository {
                 }
                 Ok(())
             })
-            .await?;
+            .await;
 
+        if let Err(error) = sql_result {
+            let _ = fs::rename(&staged_path, &file_path).await;
+            return Err(error);
+        }
+
+        let _ = fs::remove_file(&staged_path).await;
         self.hot_cache.lock().await.remove(name);
         Ok(())
     }
@@ -1076,7 +1118,7 @@ impl CharacterRepository for SqliteCharacterRepository {
         }
 
         let new_name = new_name.trim();
-        let target_file_stem = self.resolve_renamed_file_stem(new_name)?;
+        let target_file_stem = self.resolve_renamed_file_stem_safe(new_name).await?;
         let new_path = self.get_character_path(&target_file_stem);
 
         let old_image_data = fs::read(&old_path).await.map_err(|e| {
@@ -1098,29 +1140,41 @@ impl CharacterRepository for SqliteCharacterRepository {
         let new_image_data = write_character_data_to_png(&old_image_data, &updated_card_json)?;
         let decoded = decode_character_png(&new_image_data)?;
 
+        // Publish the new PNG while keeping the original `old_path` intact on disk until the
+        // single SQLite transaction succeeds, so any failure restores the original file cleanly.
         Self::replace_character_png_file(&new_path, &new_image_data).await?;
-        if old_path != new_path {
-            fs::remove_file(&old_path).await.map_err(|e| {
-                DomainError::InternalError(format!("Failed to delete old character file: {e}"))
-            })?;
-        }
+        let (png_size, png_mtime_ms, png_ctime_ms) = match Self::stat_png(&new_path).await {
+            Ok(stat) => stat,
+            Err(error) => {
+                if old_path != new_path {
+                    let _ = fs::remove_file(&new_path).await;
+                } else {
+                    let _ = Self::replace_character_png_file(&old_path, &old_image_data).await;
+                }
+                return Err(error);
+            }
+        };
 
         let old_avatar = format!("{old_name}.png");
         let new_avatar = format!("{target_file_stem}.png");
         let old_owner = Self::owner_key(old_name);
         let new_owner = Self::owner_key(&target_file_stem);
 
-        self.library
+        let tx_old_avatar = old_avatar.clone();
+        let tx_new_avatar = new_avatar.clone();
+        let tx_old_owner = old_owner.clone();
+        let tx_new_owner = new_owner.clone();
+        let tx_target_stem = target_file_stem.clone();
+        let tx_card_json = updated_card_json.clone();
+
+        let sql_result = self
+            .library
             .tx_async(move |tx| {
-                if old_avatar != new_avatar {
-                    tx.execute("DELETE FROM characters WHERE avatar = ?1", [&old_avatar])
-                        .map_err(|e| map_sqlite_error("Delete old character row on rename", e))?;
-                }
-                if old_owner != new_owner {
+                if tx_old_owner != tx_new_owner {
                     let target_count: i64 = tx
                         .query_row(
                             "SELECT COUNT(*) FROM chats WHERE kind = 'character' AND owner_key = ?1",
-                            [&new_owner],
+                            [&tx_new_owner],
                             |r| r.get(0),
                         )
                         .map_err(|e| map_sqlite_error("Check target chats on rename", e))?;
@@ -1128,32 +1182,131 @@ impl CharacterRepository for SqliteCharacterRepository {
                         .query_row(
                             "SELECT COUNT(*) FROM chat_store_kv
                              WHERE scope_kind = 'character' AND owner_key = ?1",
-                            [&new_owner],
+                            [&tx_new_owner],
                             |r| r.get(0),
                         )
                         .map_err(|e| map_sqlite_error("Check target chat_store_kv on rename", e))?;
-                    if target_count == 0 && target_store_count == 0 {
+                    if target_count > 0 || target_store_count > 0 {
+                        return Err(DomainError::InvalidData(format!(
+                            "Cannot rename character to '{}': target chat scope already has retained chats or store data",
+                            tx_new_owner
+                        )));
+                    }
+                    tx.execute(
+                        "UPDATE chats SET owner_key = ?1 WHERE kind = 'character' AND owner_key = ?2",
+                        params![tx_new_owner, tx_old_owner],
+                    )
+                    .map_err(|e| map_sqlite_error("Move character chats on rename", e))?;
+                    tx.execute(
+                        "UPDATE chat_store_kv
+                         SET owner_key = ?1
+                         WHERE scope_kind = 'character' AND owner_key = ?2",
+                        params![tx_new_owner, tx_old_owner],
+                    )
+                    .map_err(|e| map_sqlite_error("Move character chat_store_kv on rename", e))?;
+                }
+                if tx_old_avatar != tx_new_avatar {
+                    tx.execute(
+                        "DELETE FROM characters WHERE avatar = ?1",
+                        [&tx_old_avatar],
+                    )
+                    .map_err(|e| map_sqlite_error("Delete old character row on rename", e))?;
+                }
+
+                let (chat_size, date_last_chat) =
+                    Self::query_owner_chat_stats(tx, &tx_new_owner)?;
+                let character = Self::apply_file_and_chat_facts(
+                    decoded,
+                    &tx_target_stem,
+                    &tx_new_avatar,
+                    png_ctime_ms,
+                    png_mtime_ms,
+                    chat_size,
+                    date_last_chat,
+                );
+                let db_row = Self::build_db_row(
+                    &character,
+                    &tx_card_json,
+                    &tx_new_avatar,
+                    png_size,
+                    png_mtime_ms,
+                    png_ctime_ms,
+                )?;
+                Self::upsert_row_in_conn(tx, &db_row)?;
+                Ok((character, chat_size, date_last_chat))
+            })
+            .await;
+
+        let (character, chat_size, date_last_chat) = match sql_result {
+            Ok(res) => res,
+            Err(error) => {
+                if old_path != new_path {
+                    let _ = fs::remove_file(&new_path).await;
+                } else {
+                    let _ = Self::replace_character_png_file(&old_path, &old_image_data).await;
+                }
+                return Err(error);
+            }
+        };
+
+        if old_path != new_path
+            && let Err(remove_err) = fs::remove_file(&old_path).await
+        {
+            // Roll back both the newly created PNG and SQL state so rename stays atomic.
+            let _ = fs::remove_file(&new_path).await;
+            let restore_old_stat = Self::stat_png(&old_path).await.ok();
+            let restore_decoded = decode_character_png(&old_image_data).ok();
+            let restore_old_name = old_name.to_owned();
+            let _ = self
+                .library
+                .tx_async(move |tx| {
+                    if old_owner != new_owner {
                         tx.execute(
                             "UPDATE chats SET owner_key = ?1 WHERE kind = 'character' AND owner_key = ?2",
-                            params![new_owner, old_owner],
+                            params![old_owner, new_owner],
                         )
-                        .map_err(|e| map_sqlite_error("Move character chats on rename", e))?;
+                        .map_err(|e| map_sqlite_error("Rollback character chats on rename", e))?;
                         tx.execute(
-                            "UPDATE chat_store_kv
-                             SET owner_key = ?1
-                             WHERE scope_kind = 'character' AND owner_key = ?2",
-                            params![new_owner, old_owner],
+                            "UPDATE chat_store_kv SET owner_key = ?1 WHERE scope_kind = 'character' AND owner_key = ?2",
+                            params![old_owner, new_owner],
                         )
-                        .map_err(|e| map_sqlite_error("Move character chat_store_kv on rename", e))?;
+                        .map_err(|e| map_sqlite_error("Rollback character chat_store_kv on rename", e))?;
                     }
-                }
-                Ok(())
-            })
-            .await?;
+                    tx.execute("DELETE FROM characters WHERE avatar = ?1", [&new_avatar])
+                        .map_err(|e| map_sqlite_error("Rollback new character row on rename", e))?;
+                    if let (Some((sz, mt, ct)), Some(dec)) = (restore_old_stat, restore_decoded) {
+                        let (cs, dl) = Self::query_owner_chat_stats(tx, &old_owner)?;
+                        let ch = Self::apply_file_and_chat_facts(
+                            dec,
+                            &restore_old_name,
+                            &old_avatar,
+                            ct,
+                            mt,
+                            cs,
+                            dl,
+                        );
+                        let row = Self::build_db_row(&ch, &card_json, &old_avatar, sz, mt, ct)?;
+                        Self::upsert_row_in_conn(tx, &row)?;
+                    }
+                    Ok(())
+                })
+                .await;
+            return Err(DomainError::InternalError(format!(
+                "Failed to delete old character file during rename: {remove_err}"
+            )));
+        }
 
-        self.hot_cache.lock().await.remove(old_name);
-        self.upsert_character_after_disk_write(&target_file_stem, decoded, updated_card_json)
-            .await
+        let mut cache = self.hot_cache.lock().await;
+        cache.remove(old_name);
+        cache.insert(
+            target_file_stem,
+            png_size,
+            png_mtime_ms,
+            chat_size,
+            date_last_chat,
+            Arc::new(character.clone()),
+        );
+        Ok(character)
     }
 
     async fn duplicate(&self, name: &str) -> Result<Character, DomainError> {

@@ -4,6 +4,8 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tt_domain::errors::DomainError;
 
+use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
+
 use super::map_sqlite_error;
 
 pub const SCHEMA_VERSION: i64 = 2;
@@ -466,6 +468,12 @@ fn recover_character_store_from_backup_in_tx(
     tx: &Transaction<'_>,
     backup_chats_dir: &Path,
 ) -> Result<(), DomainError> {
+    let dir_owner_map = backup_chats_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|backup_root| resolve_legacy_chat_dir_owner_map(backup_root).ok())
+        .map(|(map, _)| map)
+        .unwrap_or_default();
     let entries = fs::read_dir(backup_chats_dir).map_err(|error| {
         DomainError::InternalError(format!(
             "Failed to read backup chats directory {}: {}",
@@ -481,9 +489,13 @@ fn recover_character_store_from_backup_in_tx(
         if !char_dir.is_dir() {
             continue;
         }
-        let Some(owner_key) = char_dir.file_name().and_then(|n| n.to_str()) else {
+        let Some(raw_dir_name) = char_dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        let owner_key = dir_owner_map
+            .get(raw_dir_name)
+            .map(String::as_str)
+            .unwrap_or(raw_dir_name);
         let store_root = char_dir.join(".tauritavern");
         if !store_root.is_dir() {
             continue;

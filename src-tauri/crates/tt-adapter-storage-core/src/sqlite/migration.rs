@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use crate::chat_jsonl::{
     HeaderMetadata, RecordPrefix, parse_header_integrity, parse_header_metadata,
 };
@@ -843,7 +844,9 @@ pub fn migrate_core_flat_data_in_tx_with_options(
     let mut chat_backup_keys = BTreeSet::<String>::new();
     let mut settings_snapshot_keys = BTreeSet::<String>::new();
 
-    // 1. Character chats + per-chat extension store
+    // 1. Character chats + per-chat extension store (consuming legacy chat_aliases_v1.json)
+    let (legacy_dir_owner_map, aliases_consumed) = resolve_legacy_chat_dir_owner_map(source_root)?;
+    let mut seen_character_chats = BTreeSet::<(String, String)>::new();
     let chats_dir = default_user.join("chats");
     if existing_dir(&chats_dir)? {
         for char_dir in read_dir_entries_sorted(&chats_dir)? {
@@ -853,12 +856,16 @@ pub fn migrate_core_flat_data_in_tx_with_options(
             if !meta.is_dir() {
                 continue;
             }
-            let Some(owner_key) = char_dir.file_name().and_then(|n| n.to_str()) else {
+            let Some(raw_dir_name) = char_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if owner_key.starts_with('.') {
+            if raw_dir_name.starts_with('.') {
                 continue;
             }
+            let owner_key = legacy_dir_owner_map
+                .get(raw_dir_name)
+                .map(String::as_str)
+                .unwrap_or(raw_dir_name);
             for file_path in read_dir_entries_sorted(&char_dir)? {
                 let Some(entry_meta) = probe_path_metadata(&file_path)? else {
                     continue;
@@ -871,6 +878,13 @@ pub fn migrate_core_flat_data_in_tx_with_options(
                 let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
+                if mode == MigrationMode::StartupAutoMigrate
+                    && !seen_character_chats.insert((owner_key.to_string(), stem.to_string()))
+                {
+                    return Err(DomainError::InvalidData(format!(
+                        "Conflicting character chat '{owner_key}/{stem}' across canonical and aliased directories during migration"
+                    )));
+                }
                 let bytes = fs::read(&file_path).map_err(|e| {
                     DomainError::InternalError(format!(
                         "Failed to read chat file {}: {e}",
@@ -1203,12 +1217,18 @@ pub fn migrate_core_flat_data_in_tx_with_options(
         for cache_name in [
             "character_shallow_index_v1.json",
             "chat_summary_index_v1.json",
-            "chat_aliases_v1.json",
         ] {
             let cache_path = cache_dir.join(cache_name);
             if existing_file(&cache_path)? {
                 record_migrated_file(&mut migrated_files, source_root, &cache_path)?;
             }
+        }
+        if aliases_consumed {
+            record_migrated_file(
+                &mut migrated_files,
+                source_root,
+                &cache_dir.join("chat_aliases_v1.json"),
+            )?;
         }
     }
 
@@ -2061,5 +2081,86 @@ mod tests {
         let upgraded = SqliteLibrary::open(root).expect("reopen and upgrade v1->v2");
         assert_eq!(read_kv(&upgraded, "Alice"), r#"{"from":"alice"}"#);
         assert_eq!(read_kv(&upgraded, "Bob"), r#"{"from":"bob"}"#);
+    }
+
+    #[test]
+    fn migration_consumes_chat_aliases_and_validates_ownership_conflicts() {
+        // 1. Alice#1 -> Alice alias migrates chats and .tauritavern store under canonical `Alice#1`.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let user = root.join("default-user");
+        fs::create_dir_all(user.join("characters")).unwrap();
+        fs::create_dir_all(user.join("chats/Alice/.tauritavern/integ-hash/ext")).unwrap();
+        fs::create_dir_all(user.join("user/cache")).unwrap();
+
+        fs::write(user.join("characters/Alice#1.png"), b"placeholder-png").unwrap();
+        fs::write(
+            user.join("user/cache/chat_aliases_v1.json"),
+            r#"{"version":1,"aliases":{"Alice#1":{"dir":"Alice","reason":"legacy-avatar-url-normalizer","created_at":"2026-06-06T00:00:00Z"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            user.join("chats/Alice/history.jsonl"),
+            "{\"chat_metadata\":{\"integrity\":\"integ-hash\"}}\n{\"name\":\"Alice\",\"mes\":\"Remember me\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            user.join("chats/Alice/.tauritavern/integ-hash/ext/memo.json"),
+            r#"{"kept":true}"#,
+        )
+        .unwrap();
+
+        let library = SqliteLibrary::open(root).expect("open library");
+        let (_, summary) = migrate_core_only_if_needed(&library)
+            .expect("migrate with alias")
+            .expect("ran");
+        assert_eq!(summary.counts.character_chats, 1);
+        assert_eq!(summary.counts.chat_store_entries, 1);
+
+        let (chat_owner, store_owner): (String, String) = library
+            .with_read(|conn| {
+                let c = conn
+                    .query_row(
+                        "SELECT owner_key FROM chats WHERE kind = 'character' AND file_name = 'history'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read aliased chat owner", e))?;
+                let s = conn
+                    .query_row(
+                        "SELECT owner_key FROM chat_store_kv WHERE scope_kind = 'character' AND owner_identity = 'integ-hash'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read aliased store owner", e))?;
+                Ok((c, s))
+            })
+            .unwrap();
+        assert_eq!(chat_owner, "Alice#1");
+        assert_eq!(store_owner, "Alice#1");
+
+        // 2. Ownership conflict: if `characters/Alice.png` also exists, aliasing `Alice#1 -> Alice` must fail fast.
+        let conflict_temp = tempfile::tempdir().expect("tempdir");
+        let conflict_root = conflict_temp.path();
+        let conflict_user = conflict_root.join("default-user");
+        fs::create_dir_all(conflict_user.join("characters")).unwrap();
+        fs::create_dir_all(conflict_user.join("chats/Alice")).unwrap();
+        fs::create_dir_all(conflict_user.join("user/cache")).unwrap();
+        fs::write(conflict_user.join("characters/Alice#1.png"), b"p1").unwrap();
+        fs::write(conflict_user.join("characters/Alice.png"), b"p2").unwrap();
+        fs::write(
+            conflict_user.join("user/cache/chat_aliases_v1.json"),
+            r#"{"version":1,"aliases":{"Alice#1":{"dir":"Alice"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            conflict_user.join("chats/Alice/c1.jsonl"),
+            "{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"hi\"}\n",
+        )
+        .unwrap();
+
+        let conflict_lib = SqliteLibrary::open(conflict_root).expect("open conflict lib");
+        let err = migrate_core_only_if_needed(&conflict_lib).unwrap_err();
+        assert!(matches!(err, DomainError::InvalidData(_)));
     }
 }

@@ -300,6 +300,153 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
 }
 
 #[tokio::test]
+async fn sqlite_character_rename_avoids_retained_chat_collision_and_rolls_back_png_on_sql_failure()
+{
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = open_test_library(temp.path());
+    let chars_dir = temp.path().join("default-user").join("characters");
+    let repo = SqliteCharacterRepository::new(
+        Arc::clone(&lib),
+        chars_dir.clone(),
+        temp.path().join("missing-default.png"),
+        Arc::new(PassThroughAvatarProcessor),
+    );
+
+    let alice_card = serde_json::to_string(&json!({
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "name": "Alice",
+        "data": { "name": "Alice" }
+    }))
+    .unwrap();
+    let bob_card = serde_json::to_string(&json!({
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "name": "Bob",
+        "data": { "name": "Bob" }
+    }))
+    .unwrap();
+    repo.create_with_avatar("Alice", &alice_card, None, None)
+        .await
+        .expect("create Alice");
+    repo.create_with_avatar("Bob", &bob_card, None, None)
+        .await
+        .expect("create Bob");
+
+    // Seed chats + chat_store_kv for both Alice and Bob.
+    lib.write_async(|conn| {
+        conn.execute(
+            "INSERT INTO chats (kind, owner_key, file_name, header_raw, integrity, message_count, byte_size, last_message_preview, last_message_full, last_message_date, last_message_epoch_ms, revision, created_at_ms, updated_at_ms)
+             VALUES
+               ('character', 'Alice', 'alice_chat', '{}', 'integ-a', 1, 100, 'a', 'a', '2026-01-01', 1000, 1, 1000, 1000),
+               ('character', 'Bob', 'bob_chat', '{}', 'integ-b', 1, 200, 'b', 'b', '2026-01-02', 2000, 1, 2000, 2000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_store_kv (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+             VALUES
+               ('character', 'Alice', 'integ-a', 'ext', 'k', '{\"owner\":\"alice\"}', 1000),
+               ('character', 'Bob', 'integ-b', 'ext', 'k', '{\"owner\":\"bob\"}', 2000)",
+            [],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 1. Delete Bob with `delete_chats = false` so `Bob.png` is gone while Bob's chats are retained.
+    repo.delete("Bob", false)
+        .await
+        .expect("delete Bob keeping chats");
+    assert!(!chars_dir.join("Bob.png").exists());
+
+    // 2. Rename Alice -> Bob must detect Bob's retained chats and allocate a safe unique stem `Bob1`
+    //    instead of silently skipping Alice's chat migration or hijacking Bob's retained chats.
+    let renamed = repo
+        .rename("Alice", "Bob")
+        .await
+        .expect("rename avoiding retained chat collision");
+    assert_eq!(renamed.avatar, "Bob1.png");
+    assert!(!chars_dir.join("Alice.png").exists());
+    assert!(chars_dir.join("Bob1.png").is_file());
+    assert_eq!(
+        repo.get_character_chats("Alice", false)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        repo.get_character_chats("Bob1", false).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        repo.get_character_chats("Bob", false).await.unwrap().len(),
+        1
+    );
+
+    let (bob1_kv, bob_kv): (String, String) = lib
+        .read_async(|conn| {
+            let a = conn
+                .query_row(
+                    "SELECT raw_json FROM chat_store_kv WHERE scope_kind = 'character' AND owner_key = 'Bob1' AND owner_identity = 'integ-a'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let b = conn
+                .query_row(
+                    "SELECT raw_json FROM chat_store_kv WHERE scope_kind = 'character' AND owner_key = 'Bob' AND owner_identity = 'integ-b'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            Ok((a, b))
+        })
+        .await
+        .unwrap();
+    assert_eq!(bob1_kv, r#"{"owner":"alice"}"#);
+    assert_eq!(bob_kv, r#"{"owner":"bob"}"#);
+
+    // 3. Simulated SQL failure during rename must roll back the new PNG and keep the source PNG byte-for-byte intact.
+    let before_bytes = std::fs::read(chars_dir.join("Bob1.png")).unwrap();
+    lib.write_async(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER abort_chat_rename BEFORE UPDATE ON chats
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected sql rename failure');
+             END;",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let err = repo
+        .rename("Bob1", "Charlie")
+        .await
+        .expect_err("injected SQL error must fail rename");
+    assert!(err.to_string().contains("injected sql rename failure"));
+
+    assert_eq!(
+        std::fs::read(chars_dir.join("Bob1.png")).unwrap(),
+        before_bytes,
+        "source PNG must remain byte-for-byte intact after SQL failure"
+    );
+    assert!(
+        !chars_dir.join("Charlie.png").exists(),
+        "new target PNG must be rolled back on SQL failure"
+    );
+    assert_eq!(
+        repo.get_character_chats("Bob1", false).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn sqlite_agent_profile_scans_issues_and_repairs_identity() {
     let temp = tempfile::tempdir().expect("tempdir");
     let lib = open_test_library(temp.path());
