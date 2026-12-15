@@ -87,27 +87,47 @@ export function createWorldInfoVirtualList({
     /** @type {(() => void) | null} */
     let unsubscribeVirtualizer = null;
     /** @type {ResizeObserver | null} */
-    let rowResizeObserver = null;
-    /** @type {ResizeObserver | null} */
     let marginResizeObserver = null;
     let isReconciling = false;
     let pendingReconcile = false;
     /** @type {number | null} */
     let cachedRowMargin = null;
-    /** @type {WeakMap<HTMLElement, number>} */
-    const observedBlockSizes = new WeakMap();
+    let pendingMarginRefresh = false;
+    /** @type {number | null} */
+    let marginFlushRafId = null;
+
+    function flushMarginRefresh() {
+        marginFlushRafId = null;
+        if (!virtualizer || !virtualize || !pendingMarginRefresh) {
+            pendingMarginRefresh = false;
+            return;
+        }
+        pendingMarginRefresh = false;
+        refreshScrollMargin();
+    }
+
+    function scheduleMarginRefresh() {
+        pendingMarginRefresh = true;
+        if (marginFlushRafId !== null) return;
+        if (typeof requestAnimationFrame === 'function') {
+            marginFlushRafId = requestAnimationFrame(flushMarginRefresh);
+        } else {
+            flushMarginRefresh();
+        }
+    }
 
     /**
      * Measures a row's block size including vertical margins, preferring ResizeObserver borderBoxSize
      * and cached vertical margin to avoid repeated getBoundingClientRect/getComputedStyle thrashing.
      * @param {HTMLElement} element
+     * @param {ResizeObserverEntry | undefined} entry
      * @param {number} fallback
      */
-    function measureRowHeight(element, fallback) {
-        let rectHeight = observedBlockSizes.get(element);
-        if (rectHeight === undefined) {
-            rectHeight = element.getBoundingClientRect().height;
-        }
+    function measureRowHeight(element, entry, fallback) {
+        const borderBox = entry?.borderBoxSize?.[0];
+        let rectHeight = borderBox && Number.isFinite(borderBox.blockSize) && borderBox.blockSize > 0
+            ? borderBox.blockSize
+            : element.getBoundingClientRect().height;
         if (!Number.isFinite(rectHeight) || rectHeight <= 0) {
             return fallback;
         }
@@ -174,27 +194,6 @@ export function createWorldInfoVirtualList({
         return typeof idx === 'number' ? idx : null;
     }
 
-    function ensureRowResizeObserver() {
-        if (rowResizeObserver || typeof ResizeObserver !== 'function') {
-            return rowResizeObserver;
-        }
-        rowResizeObserver = new ResizeObserver((entries) => {
-            if (!virtualizer || !virtualize) return;
-            for (const entry of entries) {
-                const target = entry.target;
-                if (target instanceof HTMLElement && target.isConnected) {
-                    const borderBox = entry.borderBoxSize?.[0];
-                    if (borderBox && Number.isFinite(borderBox.blockSize) && borderBox.blockSize > 0) {
-                        observedBlockSizes.set(target, borderBox.blockSize);
-                    }
-                    virtualizer.measureElement(target);
-                    observedBlockSizes.delete(target);
-                }
-            }
-        });
-        return rowResizeObserver;
-    }
-
     function refreshScrollMargin() {
         if (!virtualizer || !virtualize) return;
         const nextMargin = computeScrollMargin();
@@ -222,16 +221,20 @@ export function createWorldInfoVirtualList({
             const desiredIndices = new Set(virtualItems.map(/** @param {any} v */ v => v.index));
 
             // 1. Unmount rows that left the virtual window (and are not pinned).
+            let didUnmount = false;
             for (const [index, el] of [...mountedByIndex.entries()]) {
                 if (!desiredIndices.has(index)) {
-                    rowResizeObserver?.unobserve(el);
                     mountedByIndex.delete(index);
                     indexByElement.delete(el);
                     onUnmountRowFn?.(el, index);
                     if (el.parentNode === listElement) {
                         el.remove();
                     }
+                    didUnmount = true;
                 }
+            }
+            if (didUnmount) {
+                virtualizer.measureElement(null);
             }
 
             // 2. Remove stale gap spacers before reconciling rows + any non-contiguous gaps.
@@ -293,9 +296,8 @@ export function createWorldInfoVirtualList({
             }
 
             // 4. Observe & notify newly mounted rows after DOM attachment.
-            const observer = ensureRowResizeObserver();
             for (const { rowEl, idx } of newlyMounted) {
-                observer?.observe(rowEl);
+                virtualizer.measureElement(rowEl);
                 onRowMountedFn?.(rowEl, idx);
             }
         } finally {
@@ -312,8 +314,12 @@ export function createWorldInfoVirtualList({
         unsubscribeVirtualizer = null;
         virtualizer = null;
 
-        rowResizeObserver?.disconnect();
-        rowResizeObserver = null;
+        if (marginFlushRafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(marginFlushRafId);
+        }
+        marginFlushRafId = null;
+        pendingMarginRefresh = false;
+
         marginResizeObserver?.disconnect();
         marginResizeObserver = null;
 
@@ -458,6 +464,7 @@ export function createWorldInfoVirtualList({
             estimateSize: () => estimateSize,
             overscan,
             scrollMargin: initialScrollMargin,
+            useAnimationFrameWithResizeObserver: true,
             rangeExtractor,
             observeElementRect: (/** @type {any} */ instance, /** @type {(rect: { width: number; height: number }) => void} */ cb) => {
                 let firstReport = true;
@@ -487,7 +494,7 @@ export function createWorldInfoVirtualList({
                     el.scrollTop = Math.max(0, offset);
                 }
             },
-            measureElement: (/** @type {HTMLElement} */ element) => measureRowHeight(element, estimateSize),
+            measureElement: (/** @type {HTMLElement} */ element, /** @type {ResizeObserverEntry | undefined} */ entry) => measureRowHeight(element, entry, estimateSize),
             onChange: () => {
                 reconcileVirtualRows();
             },
@@ -499,7 +506,7 @@ export function createWorldInfoVirtualList({
 
         if (typeof ResizeObserver === 'function') {
             marginResizeObserver = new ResizeObserver(() => {
-                refreshScrollMargin();
+                scheduleMarginRefresh();
             });
             marginResizeObserver.observe(effectiveScrollEl);
             if (headerAnchor) {
