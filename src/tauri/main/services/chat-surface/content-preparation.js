@@ -1,11 +1,16 @@
 // @ts-check
 
-/** @param {any} message */
-function contentVersion(message) {
-    return JSON.stringify([
-        message.mes, message.swipe_id ?? 0, message.extra?.display_text,
-        message.name, message.is_user, message.is_system, message.role,
-    ]);
+/**
+ * Display inputs are scalar. Retain the strings themselves, not a second serialized copy.
+ * @param {any} message
+ */
+function captureContentVersion(message) {
+    const { mes, name, is_user, is_system, role } = message;
+    const swipe = message.swipe_id ?? 0;
+    const display = message.extra?.display_text;
+    return () => mes === message.mes && swipe === (message.swipe_id ?? 0)
+        && display === message.extra?.display_text && name === message.name
+        && is_user === message.is_user && is_system === message.is_system && role === message.role;
 }
 
 /**
@@ -74,7 +79,7 @@ export function createContentPreparation({ getMessages, formatMessage, commit, r
     /** @param {any} message @param {number} messageId @param {string} source */
     function start(message, messageId, source) {
         invalidate(message);
-        const entry = { message, messageId, version: contentVersion(message), source, html: /** @type {string | null} */ (null), abort: new AbortController(), promise: queue };
+        const entry = { message, messageId, unchanged: captureContentVersion(message), source, html: /** @type {string | null} */ (null), abort: new AbortController(), promise: queue };
         results.set(message, entry);
         pending.add(entry);
         const current = () => !entry.abort.signal.aborted
@@ -90,11 +95,11 @@ export function createContentPreparation({ getMessages, formatMessage, commit, r
             async function render(index) {
                 const processor = processors[index];
                 if (!processor) {
-                    if (entry.version !== contentVersion(message)) {
+                    if (!entry.unchanged()) {
                         const base = document.createElement('div');
                         base.innerHTML = formatMessage(message, messageId);
                         entry.source = base.innerHTML;
-                        entry.version = contentVersion(message);
+                        entry.unchanged = captureContentVersion(message);
                     }
                     return entry.source;
                 }
@@ -115,7 +120,7 @@ export function createContentPreparation({ getMessages, formatMessage, commit, r
                 }
             }
             const html = await render(0);
-            if (current() && entry.version === contentVersion(message)) {
+            if (current() && entry.unchanged()) {
                 entry.html = html;
                 commit(messageId, html);
             }
@@ -144,9 +149,10 @@ export function createContentPreparation({ getMessages, formatMessage, commit, r
             return true;
         }
         let entry = results.get(message);
-        if (!entry || entry.abort.signal.aborted || entry.version !== contentVersion(message) || entry.source !== content.innerHTML
+        const source = content.innerHTML;
+        if (!entry || entry.abort.signal.aborted || !entry.unchanged() || entry.source !== source
             || (entry.html === null && entry.messageId !== messageId)) {
-            entry = start(message, messageId, content.innerHTML);
+            entry = start(message, messageId, source);
         }
         if (entry.html !== null) {
             content.innerHTML = entry.html;
