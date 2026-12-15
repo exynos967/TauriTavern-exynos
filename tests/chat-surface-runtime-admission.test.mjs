@@ -119,6 +119,30 @@ test('managed RuntimeAdmission swaps at most one registered runtime per frame', 
     admission.dispose();
 });
 
+test('a failed activation keeps its cause and cleanup error through the epoch fault', () => {
+    const record = createRecord('fault', 0);
+    const activation = new Error('renderer failed');
+    const cleanup = new Error('close failed');
+    const faults = [];
+    const admission = createRuntimeAdmission({
+        assertCandidate() {},
+        activate(_record, _candidate, lease) {
+            lease.add(() => { throw cleanup; });
+            throw activation;
+        },
+        runScheduled: operation => operation(),
+        onFault: error => faults.push(error),
+    });
+    assert.throws(() => admission.register([{ record, candidate: { participantId: 'test/runtime' } }]),
+        error => error === faults[0] && error.cause === activation && error.cleanupCause === cleanup);
+    assert.throws(() => admission.register([]), error => error.cause === faults[0]);
+    assert.equal(faults.length, 1);
+    record.contentLease.close();
+    record.mountLease.close();
+    admission.resetEpoch();
+    admission.dispose();
+});
+
 test('managed RuntimeAdmission suspends new grants without parking active runtimes', () => {
     const scheduler = createScheduler();
     const record = createRecord('only', 0);

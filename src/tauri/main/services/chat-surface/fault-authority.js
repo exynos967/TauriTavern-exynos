@@ -1,7 +1,7 @@
 // @ts-check
 
 /** @param {unknown} value */
-function toError(value) {
+export function toError(value) {
     return value instanceof Error ? value : new Error(String(value));
 }
 

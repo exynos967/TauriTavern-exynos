@@ -1,5 +1,7 @@
 // @ts-check
 
+import { errorWithCause, toError } from './fault-authority.js';
+
 export const CHAT_SURFACE_PROTOCOL_VERSION = 1;
 
 const HOOK_NAMES = Object.freeze([
@@ -9,11 +11,6 @@ const HOOK_NAMES = Object.freeze([
 ]);
 
 const PARTICIPANT_KEYS = new Set(['id', 'protocolVersion', ...HOOK_NAMES]);
-
-/** @param {unknown} value */
-function toError(value) {
-    return value instanceof Error ? value : new Error(String(value));
-}
 
 /** @param {any} input */
 export function normalizeChatSurfaceParticipant(input) {
@@ -88,12 +85,8 @@ export function createChatSurfaceParticipantRegistry() {
             if (fault) {
                 return;
             }
-            const failure = /** @type {Error & { cause?: unknown }} */ (
-                new Error(`ChatSurface participant ${participant.id} is faulted`)
-            );
-            failure.cause = toError(error);
-            fault = failure;
-            onFault?.(failure);
+            fault = errorWithCause(`ChatSurface participant ${participant.id} is faulted`, toError(error));
+            onFault?.(fault);
         };
 
         return Object.freeze({ fault: reportFault });

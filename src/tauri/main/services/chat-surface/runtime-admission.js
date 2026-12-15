@@ -1,13 +1,9 @@
 // @ts-check
 
 import { createResourceLease } from './resource-lease.js';
+import { errorWithCause, toError } from './fault-authority.js';
 
 const DEFAULT_RUNTIME_LIMIT = 8;
-
-/** @param {unknown} value */
-function toError(value) {
-    return value instanceof Error ? value : new Error(String(value));
-}
 
 /**
  * Owns runtime grants independently from message content lifetimes. Candidate
@@ -67,9 +63,7 @@ export function createRuntimeAdmission({
             throw new Error('RuntimeAdmission is disposed');
         }
         if (fault) {
-            const error = /** @type {Error & { cause?: unknown }} */ (new Error('RuntimeAdmission is faulted'));
-            error.cause = fault;
-            throw error;
+            throw errorWithCause('RuntimeAdmission is faulted', fault);
         }
     }
 
@@ -117,12 +111,8 @@ export function createRuntimeAdmission({
             try {
                 runtimeLease.close('activation-failed');
             } catch (cleanupError) {
-                const failure = /** @type {Error & { cause?: unknown; cleanupCause?: unknown }} */ (
-                    new Error(`RuntimeAdmission failed to activate ${entry.id}`)
-                );
-                failure.cause = error;
-                failure.cleanupCause = cleanupError;
-                throw failure;
+                const failure = errorWithCause(`RuntimeAdmission failed to activate ${entry.id}`, error);
+                throw Object.assign(failure, { cleanupCause: cleanupError });
             }
             throw error;
         }

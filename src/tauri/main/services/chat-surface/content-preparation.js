@@ -1,5 +1,7 @@
 // @ts-check
 
+import { errorWithCause } from './fault-authority.js';
+
 /**
  * Display inputs are scalar. Retain the strings themselves, not a second serialized copy.
  * @param {any} message
@@ -140,11 +142,7 @@ export function createContentPreparation({ getMessages, formatMessage, commit, r
                     }
                     return html;
                 } catch (cause) {
-                    const error = /** @type {Error & { cause?: unknown }} */ (
-                        new Error(`ChatSurface content processor ${processor.id} failed for message ${messageId}`)
-                    );
-                    error.cause = cause;
-                    throw error;
+                    throw errorWithCause(`ChatSurface content processor ${processor.id} failed for message ${messageId}`, cause);
                 }
             }
             const html = await render(0);

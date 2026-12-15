@@ -1,6 +1,7 @@
 // @ts-check
 
 import { createResourceLease } from './resource-lease.js';
+import { errorWithCause } from './fault-authority.js';
 
 /** @param {HTMLElement} element */
 export function requireMessageContent(element) {
@@ -24,11 +25,7 @@ export function assertResidencyContents(entries, connected) {
                 throw new Error('content root changed');
             }
         } catch (cause) {
-            const error = /** @type {Error & { cause?: unknown }} */ (
-                new Error(`ChatSurface message ${record.messageId} content ownership diverged`)
-            );
-            error.cause = cause;
-            throw error;
+            throw errorWithCause(`ChatSurface message ${record.messageId} content ownership diverged`, cause);
         }
     }
 }

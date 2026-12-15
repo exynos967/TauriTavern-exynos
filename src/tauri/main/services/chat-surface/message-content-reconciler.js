@@ -6,6 +6,7 @@ import {
     requireMessageContent,
 } from './message-residency.js';
 import { createDetachedParticipantContext } from './participant-lifecycle.js';
+import { errorWithCause } from './fault-authority.js';
 
 /**
  * Owns the content-version transaction for one already-mounted message.
@@ -48,11 +49,9 @@ export function createMessageContentReconciler({
                 throw new Error(`ChatSurface message ${record.messageId} DOM identity changed during content reconciliation`);
             }
         } catch (error) {
-            const failure = /** @type {Error & { cause?: unknown }} */ (
-                new Error(`ChatSurface message ${record.messageId} DOM identity changed during content reconciliation`)
-            );
-            failure.cause = error;
-            throw setFault(failure);
+            throw setFault(errorWithCause(
+                `ChatSurface message ${record.messageId} DOM identity changed during content reconciliation`, error,
+            ));
         }
         assertHealthy();
     }

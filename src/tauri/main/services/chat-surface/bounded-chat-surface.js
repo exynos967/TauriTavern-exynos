@@ -2,6 +2,7 @@
 
 import { createBoundedProjectionLayout } from '../../kernel/chat-surface/projection-layout.js';
 import { CHAT_VIRTUAL_MAX_VIEWPORT_ITEMS } from '../../kernel/chat-surface/virtualization-config.js';
+import { errorWithCause } from './fault-authority.js';
 
 /**
  * Policy service for a `V ∪ T` chat. TanStack supplies geometry; the core
@@ -73,9 +74,7 @@ export function createBoundedChatSurface({
         }
         const fault = controller.getFault();
         if (fault) {
-            const error = /** @type {Error & { cause?: unknown }} */ (new Error('Bounded ChatSurface is faulted'));
-            error.cause = fault;
-            throw error;
+            throw errorWithCause('Bounded ChatSurface is faulted', fault);
         }
     }
 
