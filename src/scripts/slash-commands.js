@@ -171,16 +171,8 @@ function setupConnectAPIMap() {
     /** @type {Record<string, ConnectAPIMap>} */
     const result = {
         // Default APIs not contained inside text gen / chat gen
-        'kobold': {
-            selected: 'kobold',
-            button: '#api_button',
-        },
         'horde': {
             selected: 'koboldhorde',
-        },
-        'novel': {
-            selected: 'novel',
-            button: '#api_button_novel',
         },
         'koboldcpp': {
             selected: 'textgenerationwebui',
@@ -3207,7 +3199,6 @@ export function initDefaultSlashCommands() {
                     new SlashCommandEnumValue('minimax', 'MiniMax', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'minimax')), 'M'),
                     new SlashCommandEnumValue('moonshot', 'Moonshot AI', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'moonshot')), 'M'),
                     new SlashCommandEnumValue('pollinations', 'Pollinations', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'pollinations')), 'P'),
-                    new SlashCommandEnumValue('kobold', 'KoboldAI Classic', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'kobold')), 'K'),
                     ...Object.values(textgen_types).map(api => new SlashCommandEnumValue(api, null, enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'textgenerationwebui')), 'T')),
                 ],
             }),
@@ -6378,7 +6369,6 @@ function getModelOptions(quiet) {
         { id: 'tabby_model', api: 'textgenerationwebui', type: textgen_types.TABBY },
         { id: 'llamacpp_model', api: 'textgenerationwebui', type: textgen_types.LLAMACPP },
         { id: 'featherless_model', api: 'textgenerationwebui', type: textgen_types.FEATHERLESS },
-        { id: 'model_novel_select', api: 'novel', type: null },
         { id: 'horde_model', api: 'koboldhorde', type: null },
     ];
 
@@ -6951,41 +6941,6 @@ async function setApiUrlCallback({ api = null, connect = 'true', quiet = 'false'
         }
 
         return oai_settings.pollinations_endpoint || POLLINATIONS_ENDPOINT.AUTHENTICATED;
-    }
-
-    // Special handling for Kobold Classic API
-    const isCurrentlyKoboldClassic = main_api === 'kobold';
-    if (api === 'kobold' || (!api && isCurrentlyKoboldClassic)) {
-        if (isClear) {
-            $('#api_url_text').val('').trigger('input');
-            // trigger blur debounced, so we hide the autocomplete menu
-            setTimeout(() => $('#api_url_text').trigger('blur'), 1);
-
-            if (autoConnect) {
-                triggerApiConnectionButton('#api_button');
-            }
-
-            return '';
-        }
-
-        if (!url) {
-            return kai_settings.api_server ?? '';
-        }
-
-        if (!isCurrentlyKoboldClassic && autoConnect) {
-            toastr.warning(t`Kobold Classic API is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#api_url_text').val(url).trigger('input');
-        // trigger blur debounced, so we hide the autocomplete menu
-        setTimeout(() => $('#api_url_text').trigger('blur'), 1);
-
-        if (autoConnect) {
-            triggerApiConnectionButton('#api_button');
-        }
-
-        return kai_settings.api_server ?? '';
     }
 
     // Do some checks and get the api type we are targeting with this command

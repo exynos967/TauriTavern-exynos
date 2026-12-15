@@ -113,11 +113,9 @@ import {
 import { humanizedDateTime, favsToHotswap, getMessageTimeStamp, dragElement, isMobile, initRossMods, autoloadLastChat } from './scripts/RossAscends-mods.js';
 import { userStatsHandler, statMesProcess, initStats } from './scripts/stats.js';
 import {
-    generateKoboldWithStreaming,
     kai_settings,
     loadKoboldSettings,
     getKoboldGenerationData,
-    kai_flags,
     koboldai_settings,
     koboldai_setting_names,
     initKoboldSettings,
@@ -226,19 +224,6 @@ import {
     selected_proxy,
     initOpenAI,
 } from './scripts/openai.js';
-
-import {
-    generateNovelWithStreaming,
-    getNovelGenerationData,
-    getKayraMaxContextTokens,
-    loadNovelSettings,
-    nai_settings,
-    adjustNovelInstructionPrompt,
-    parseNovelAILogprobs,
-    novelai_settings,
-    novelai_setting_names,
-    initNovelAISettings,
-} from './scripts/nai-settings.js';
 
 import {
     initBookmarks,
@@ -368,10 +353,8 @@ import {
     registerHtmlCodePreviewParticipant,
 } from './scripts/html-code-preview.js';
 import { getPresetManager, initPresetManager } from './scripts/preset-manager.js';
-import {
-    getLastMessageId,
-    initMacros,
-} from './scripts/macros.js';
+import { getLastMessageId, getFirstDisplayedMessageId } from './scripts/macros/chat-helpers.js';
+import { initRegisterMacros } from './scripts/macros/macro-system.js';
 import { currentUser, setUserControls } from './scripts/user.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup, fixToastrForDialogs } from './scripts/popup.js';
 import { cloneTemplateElement, getRowTemplate, renderTemplate, renderTemplateAsync } from './scripts/templates.js';
@@ -423,7 +406,6 @@ import {
 import { MacroEnvBuilder } from './scripts/macros/engine/MacroEnvBuilder.js';
 import { MessageFormatter } from './scripts/message-formatter.js';
 import { addChatBackupsBrowser, releaseChatBackups } from './scripts/chat-backups.js';
-import { onboardingExperimentalMacroEngine } from './scripts/macros/engine/MacroDiagnostics.js';
 import { createStartupStatusOverlay, showStartupFailure } from './scripts/tauri/startup/startup-status-overlay.js';
 import { loadUserStylesheet, settleSafeModePrompt } from './scripts/tauri/startup/safe-mode.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
@@ -443,7 +425,6 @@ export {
     setUserAvatar,
     getUserAvatars,
     getUserAvatar,
-    nai_settings,
     isOdd,
     countOccurrences,
     renderTemplate,
@@ -458,8 +439,6 @@ export {
     findItemizedPromptSet,
     koboldai_settings,
     koboldai_setting_names,
-    novelai_settings,
-    novelai_setting_names,
     UNIQUE_APIS,
     CONNECT_API_MAP,
     system_messages,
@@ -4020,28 +3999,10 @@ export function substituteParamsLegacy(content, _name1, _name2, _original, _grou
     });
 }
 
-function suggestExperimentalMacroEngine(content) {
-    // Try to roughly detect experimental macro features to show the onboarding if needed.
-    // This does not have to be 100% accurate, only best effort what we can quickly check.
-    // Only do this if the warning wasn't shown yet, to prevent needless regex checks.
-    if (accountStorage.getItem('slash_command_experimental_engine_warning_shown') !== 'true') {
-        let feature = /** @type {string|null} */ (null);
-        if (/{{\s*if/.test(content)) feature = '{{if}} macro';
-        else if (/{{\s*\//.test(content)) feature = 'scoped macro';
-        else if (/{{\s*[!?~#/]/.test(content)) feature = 'macro flags';
-        else if (/{{\s*[.$]/.test(content)) feature = 'variable shorthands';
-        else if (/\{\{(?:(?!\}\}).)*\{\{(?=[\s\S]*?\}\}[\s\S]*?\}\})/.test(content)) feature = 'nested macro';
-        else if (/{{(?:greeting|charFirstMessage)(?:::\d+)?}}/i.test(content)) feature = 'greeting macro';
-
-        if (feature) void onboardingExperimentalMacroEngine(feature);
-    }
-
-}
-
 /** @typedef {import('./scripts/macros/engine/MacroRegistry.js').MacroHandler} MacroHandler */
 
 /**
- * Substitutes {{macros}} in a string using the new macro engine.
+ * Substitutes {{macros}} in a string using the macro engine.
  *
  * This will replace all registered macros and dynamic additional macros as environment context.
  *
@@ -4067,14 +4028,12 @@ export function substituteParams(content, options = {}) {
     if (!isOptionsObject || (arguments.length > 2 && arguments[1] === undefined)) {
         return substituteParamsLegacy.call(this, ...arguments);
     }
-    const engine = power_user.experimental_macro_engine ? 'new' : 'legacy';
-    if (!hasPotentialMacroSyntax(content, engine)) {
+    if (!hasPotentialMacroSyntax(content)) {
         return content;
     }
     const env = MacroEnvBuilder.buildFromRawEnv({
         ...options, content, replaceCharacterCard: options.replaceCharacterCard ?? true,
-    }, engine);
-    if (env.engine === 'legacy') suggestExperimentalMacroEngine(content);
+    });
     return evaluateMacroEnv(content, env);
 }
 
@@ -4614,8 +4573,6 @@ export function isStreamingEnabled() {
             oai_settings.stream_openai &&
             !(oai_settings.chat_completion_source == chat_completion_sources.OPENAI && ['o1-2024-12-17', 'o1'].includes(oai_settings.openai_model))
         )
-        || (main_api == 'kobold' && kai_settings.streaming_kobold && kai_flags.can_use_streaming)
-        || (main_api == 'novel' && nai_settings.streaming_novel)
         || (main_api == 'textgenerationwebui' && textgen_settings.streaming));
 }
 
@@ -5115,7 +5072,6 @@ export function createRawPrompt(prompt, api, instructOverride, quietToLoud, syst
     if (api !== 'openai') {
         const joiner = isInstruct ? '' : '\n';
         prompt = prompt.map(message => message.content).join(joiner);
-        prompt = api === 'novel' ? adjustNovelInstructionPrompt(prompt) : prompt;
         prompt = prompt + (isInstruct ? formatInstructModePrompt(name2, false, prefill, name1, name2, true, quietToLoud) : `\n${prefill}`);  // add last line
     }
 
@@ -5186,23 +5142,15 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
         eventAbortController.signal.throwIfAborted();
 
         switch (api) {
-            case 'kobold':
             case 'koboldhorde':
                 if (kai_settings.preset_settings === 'gui') {
                     generateData = { prompt: prompt, type: 'quiet', gui_settings: true, max_length: amount_gen, max_context_length: max_context, api_server: kai_settings.api_server };
                 } else {
-                    const isHorde = api === 'koboldhorde';
                     const koboldSettings = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
-                    generateData = getKoboldGenerationData(prompt.toString(), koboldSettings, amount_gen, max_context, isHorde, 'quiet');
+                    generateData = getKoboldGenerationData(prompt.toString(), koboldSettings, amount_gen, max_context, true, 'quiet');
                 }
                 TempResponseLength.restore(api);
                 break;
-            case 'novel': {
-                const novelSettings = novelai_settings[novelai_setting_names[nai_settings.preset_settings_novel]];
-                generateData = getNovelGenerationData(prompt, novelSettings, amount_gen, false, false, null, 'quiet');
-                TempResponseLength.restore(api);
-                break;
-            }
             case 'textgenerationwebui':
                 generateData = await getTextGenGenerationData(prompt, amount_gen, false, false, null, 'quiet');
                 TempResponseLength.restore(api);
@@ -5599,12 +5547,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     // Occurs only if the generation is not aborted due to slash commands execution
     await eventSource.emit(event_types.GENERATION_AFTER_COMMANDS, type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage }, dryRun);
 
-    if (main_api == 'kobold' && kai_settings.streaming_kobold && !kai_flags.can_use_streaming) {
-        toastr.error(t`Streaming is enabled, but the version of Kobold used does not support token streaming.`, undefined, { timeOut: 10000, preventDuplicates: true });
-        unblockGeneration(type);
-        return Promise.resolve();
-    }
-
     if (isHordeGenerationNotAllowed()) {
         unblockGeneration(type);
         return Promise.resolve();
@@ -5656,11 +5598,8 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         }
     }
 
-    //#########QUIET PROMPT STUFF##############
-    //this function just gives special care to novel quiet instruction prompts
     if (quiet_prompt) {
         quiet_prompt = substituteParams(quiet_prompt);
-        quiet_prompt = main_api == 'novel' && !quietToLoud ? adjustNovelInstructionPrompt(quiet_prompt) : quiet_prompt;
     }
 
     const hasBackendConnection = online_status !== 'no_connection';
@@ -5924,7 +5863,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
     console.log(`Core/all messages: ${coreChat.length}/${chat.length}`);
 
-    if ((promptBias && !isUserPromptBias) || power_user.always_force_name2 || main_api == 'novel') {
+    if ((promptBias && !isUserPromptBias) || power_user.always_force_name2) {
         force_name2 = true;
     }
 
@@ -6572,7 +6511,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             generatedPromptCache,
             main: system,
             jailbreak,
-            naiPreamble: nai_settings.preamble,
         };
 
         // Before returning the combined prompt, give available context related information to all subscribers.
@@ -6596,8 +6534,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     let agentPromptInputs;
     switch (main_api) {
         case 'koboldhorde':
-        case 'kobold':
-            if (main_api == 'koboldhorde' && horde_settings.auto_adjust_response_length) {
+            if (horde_settings.auto_adjust_response_length) {
                 maxLength = Math.min(maxLength, adjustedParams.maxLength);
                 maxLength = Math.max(maxLength, MIN_LENGTH); // prevent validation errors
             }
@@ -6611,21 +6548,14 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             };
 
             if (kai_settings.preset_settings != 'gui') {
-                const isHorde = main_api == 'koboldhorde';
                 const presetSettings = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
                 const maxContext = (adjustedParams && horde_settings.auto_adjust_context_length) ? adjustedParams.maxContextLength : max_context;
-                generate_data = getKoboldGenerationData(finalPrompt, presetSettings, maxLength, maxContext, isHorde, type);
+                generate_data = getKoboldGenerationData(finalPrompt, presetSettings, maxLength, maxContext, true, type);
             }
             break;
         case 'textgenerationwebui': {
             const cfgValues = useCfgPrompt ? { guidanceScale: cfgGuidanceScale, negativePrompt: await getCombinedPrompt(true) } : null;
             generate_data = await getTextGenGenerationData(finalPrompt, maxLength, isImpersonate, isContinue, cfgValues, type);
-            break;
-        }
-        case 'novel': {
-            const cfgValues = useCfgPrompt ? { guidanceScale: cfgGuidanceScale } : null;
-            const presetSettings = novelai_settings[novelai_setting_names[nai_settings.preset_settings_novel]];
-            generate_data = getNovelGenerationData(finalPrompt, presetSettings, maxLength, isImpersonate, isContinue, cfgValues, type);
             break;
         }
         case 'openai': {
@@ -7654,31 +7584,8 @@ export function sendMessageAsUserAtProviderBarrier(messageText, messageBias) {
  * @returns {number} The maximum context token limit for the current API.
  */
 export function getMaxContextTokens() {
-    if (main_api == 'kobold' || main_api == 'koboldhorde' || main_api == 'textgenerationwebui') {
+    if (main_api == 'koboldhorde' || main_api == 'textgenerationwebui') {
         return max_context;
-    }
-    if (main_api == 'novel') {
-        let this_max_context = Number(max_context);
-        if (nai_settings.model_novel.includes('clio')) {
-            this_max_context = Math.min(max_context, 8192);
-        }
-        if (nai_settings.model_novel.includes('kayra')) {
-            this_max_context = Math.min(max_context, 8192);
-
-            const subscriptionLimit = getKayraMaxContextTokens();
-            if (typeof subscriptionLimit === 'number' && this_max_context > subscriptionLimit) {
-                this_max_context = subscriptionLimit;
-                console.log(`NovelAI subscription limit reached. Max context size is now ${this_max_context}`);
-            }
-        }
-        if (nai_settings.model_novel.includes('erato')) {
-            // subscriber limits coming soon
-            this_max_context = Math.min(max_context, 8192);
-
-            // Added special tokens and whatnot
-            this_max_context -= 10;
-        }
-        return this_max_context;
     }
     if (main_api == 'openai') {
         return oai_settings.openai_max_context;
@@ -7691,7 +7598,7 @@ export function getMaxContextTokens() {
  * @returns {number} The maximum response token limit for the current API.
  */
 export function getMaxResponseTokens() {
-    if (main_api == 'kobold' || main_api == 'koboldhorde' || main_api == 'textgenerationwebui' || main_api == 'novel') {
+    if (main_api == 'koboldhorde' || main_api == 'textgenerationwebui') {
         return amount_gen;
     }
     if (main_api == 'openai') {
@@ -7738,9 +7645,7 @@ function parseTokenCounts(counts, thisPromptBits) {
 }
 
 function addChatsPreamble(mesSendString) {
-    return main_api === 'novel'
-        ? substituteParams(nai_settings.preamble) + '\n' + mesSendString
-        : mesSendString;
+    return mesSendString;
 }
 
 function addChatsSeparator(mesSendString) {
@@ -7888,10 +7793,6 @@ export async function sendStreamingRequest(type, data, options = {}) {
             return await sendOpenAIRequest(type, data.prompt, streamingProcessor.abortController.signal, { ...options, toolData: data.toolData });
         case 'textgenerationwebui':
             return await generateTextGenWithStreaming(data, streamingProcessor.abortController.signal);
-        case 'novel':
-            return await generateNovelWithStreaming(data, streamingProcessor.abortController.signal);
-        case 'kobold':
-            return await generateKoboldWithStreaming(data, streamingProcessor.abortController.signal);
         default:
             throw new Error('Streaming is enabled, but the current API does not support streaming.');
     }
@@ -7905,14 +7806,10 @@ export async function sendStreamingRequest(type, data, options = {}) {
  */
 export function getGenerateUrl(api) {
     switch (api) {
-        case 'kobold':
-            return '/api/backends/kobold/generate';
         case 'koboldhorde':
             return '/api/backends/koboldhorde/generate';
         case 'textgenerationwebui':
             return '/api/backends/text-completions/generate';
-        case 'novel':
-            return '/api/novelai/generate';
         default:
             throw new Error(`Unknown API: ${api}`);
     }
@@ -7971,10 +7868,6 @@ function parseAndSaveLogprobs(data, continueFrom) {
     let logprobs = null;
 
     switch (main_api) {
-        case 'novel':
-            // parser only handles one token/logprob pair at a time
-            logprobs = data.logprobs?.map(parseNovelAILogprobs) || null;
-            break;
         case 'openai':
             // OAI and other chat completion APIs must handle this earlier in
             // `sendOpenAIRequest`. `data` for these APIs is just a string with
@@ -8014,14 +7907,10 @@ export function extractMessageFromData(data, activeApi = null) {
         }
 
         switch (activeApi ?? main_api) {
-            case 'kobold':
-                return data.results[0].text;
             case 'koboldhorde':
                 return data.text;
             case 'textgenerationwebui':
                 return data.choices?.[0]?.text ?? data.choices?.[0]?.message?.content ?? data.content ?? data.response ?? data[0]?.content ?? '';
-            case 'novel':
-                return data.output;
             case 'openai':
                 return data?.content?.filter(p => p.type === 'text')?.map(p => p.text)?.join('\n\n') ?? data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.text ?? data?.message?.content?.[0]?.text ?? data?.message?.tool_plan ?? '';
             default:
@@ -8824,12 +8713,6 @@ export function getGeneratingApi() {
 export function getGeneratingModel(mes) {
     let model = '';
     switch (main_api) {
-        case 'kobold':
-            model = online_status;
-            break;
-        case 'novel':
-            model = nai_settings.model_novel;
-            break;
         case 'openai':
             model = getChatCompletionModel();
             break;
@@ -9638,16 +9521,9 @@ function syncMainApiPanelsDom(selectedVal) {
         activeItem.apiPresets.css('display', 'flex');
     }
 
-    if (selectedVal === 'textgenerationwebui' || selectedVal === 'novel') {
-        console.debug('enabling amount_gen for ooba/novel');
+    if (selectedVal === 'textgenerationwebui') {
         activeItem.amountGenElem.find('input').prop('disabled', false);
         activeItem.amountGenElem.css('opacity', 1.0);
-    }
-
-    if (selectedVal === 'novel') {
-        $('#ai_module_block_novel').css('display', 'block');
-    } else {
-        $('#ai_module_block_novel').css('display', 'none');
     }
 
     $('#prompt_cost_block').toggle(selectedVal === 'textgenerationwebui' && textgen_settings.type === textgen_types.OPENROUTER);
@@ -9791,11 +9667,7 @@ async function applySettingsSnapshot(data, initLoaderHandle = null) {
         await eventSource.emit(event_types.SETTINGS_LOADED_AFTER, settings);
 
         //Load which API we are using
-        if (settings.main_api == undefined) {
-            settings.main_api = 'kobold';
-        }
-
-        if (settings.main_api == 'poe') {
+        if (settings.main_api == undefined || settings.main_api == 'poe') {
             settings.main_api = 'openai';
         }
 
@@ -9816,9 +9688,7 @@ async function applySettingsSnapshot(data, initLoaderHandle = null) {
 
         selected_button = settings.selected_button;
 
-        // TODO: Move me into firstLoadInit when experimental toggle is removed
-        // power_user.experimental_macro_engine
-        initMacros();
+        initRegisterMacros();
 
         if (data.enable_extensions) {
             applyExtensionSettings(settings);
@@ -9923,7 +9793,6 @@ async function saveSettingsNow(loopCounter = 0) {
         extension_settings: extension_settings,
         tags: tags,
         tag_map: tag_map,
-        nai_settings: nai_settings,
         kai_settings: kai_settings,
         oai_settings: oai_settings,
         background: background_settings,

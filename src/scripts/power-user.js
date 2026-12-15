@@ -338,7 +338,7 @@ export const power_user = {
     custom_stopping_strings_macro: true,
     fuzzy_search: false,
     encode_tags: false,
-    experimental_macro_engine: false,
+    experimental_macro_engine: true,
     servers: [],
     bogus_folders: false,
     zoomed_avatar_magnification: false,
@@ -1769,7 +1769,6 @@ function syncPowerUserDomInScope(scopeEl) {
     $s('#persona_allow_multi_connections').prop('checked', power_user.persona_allow_multi_connections);
     $s('#persona_auto_lock').prop('checked', power_user.persona_auto_lock);
     $s('#encode_tags').prop('checked', power_user.encode_tags);
-    $s('#experimental_macro_engine').prop('checked', power_user.experimental_macro_engine);
     $s('#example_messages_behavior').val(getExampleMessagesBehavior());
     $s(`#example_messages_behavior option[value="${getExampleMessagesBehavior()}"]`).prop('selected', true);
     $s('#instruct_derived').parent().find('i').toggleClass('toggleEnabled', !!power_user.instruct_derived);
@@ -4150,28 +4149,6 @@ jQuery(() => {
             power_user.encode_tags = !!$(this).prop('checked');
             await reloadCurrentChat();
             saveSettingsDebounced();
-        });
-
-    $q('#experimental_macro_engine').on('input', function () {
-            power_user.experimental_macro_engine = !!$(this).prop('checked');
-            saveSettingsDebounced();
-
-            // Check if the app is ready before showing the toast
-            if (!settingsReady) {
-                return;
-            }
-
-            eventSource.once(event_types.SETTINGS_UPDATED, function() {
-                toastr.warning(
-                    t`Click here to reload.`,
-                    t`Toggling the Experimental Macro Engine requires a reload.`,
-                    {
-                        onclick: () => window.location.reload(),
-                        timeOut: 10000,
-                        preventDuplicates: true,
-                    },
-                );
-            });
         });
 
     $q('#disable_group_trimming').on('input', function () {

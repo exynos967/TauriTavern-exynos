@@ -29,7 +29,6 @@ import { macros, MacroCategory } from '../../macros/macro-system.js';
 import { countWebLlmTokens, generateWebLlmChatPrompt, getWebLlmContextSize, isWebLlmSupported } from '../shared.js';
 import { commonEnumProviders } from '../../slash-commands/SlashCommandCommonEnumsProvider.js';
 import { removeReasoningFromString } from '../../reasoning.js';
-import { MacrosParser } from '/scripts/macros.js';
 export { MODULE_NAME };
 
 const MODULE_NAME = '1_memory';
@@ -1113,16 +1112,9 @@ export async function init() {
     macros.envBuilder.registerProvider(env => {
         env.extra.memory = macroData;
     });
-    if (power_user.experimental_macro_engine) {
-        macros.register('summary', {
-            category: MacroCategory.CHAT,
-            description: 'Returns the latest memory/summary from the current chat.',
-            handler: ({ env }) => env.extra.memory?.summary ?? '',
-        });
-    } else {
-        // TODO: Remove this when the experimental macro engine is replacing the old macro engine
-        MacrosParser.registerMacro('summary',
-            (_nonce, env) => env.extra.memory?.summary ?? '',
-            'Returns the latest memory/summary from the current chat.');
-    }
+    macros.register('summary', {
+        category: MacroCategory.CHAT,
+        description: 'Returns the latest memory/summary from the current chat.',
+        handler: ({ env }) => env.extra.memory?.summary ?? '',
+    });
 }

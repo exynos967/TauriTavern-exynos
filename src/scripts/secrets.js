@@ -218,10 +218,6 @@ export function resolveSecretKey() {
         return SECRET_KEYS.HORDE;
     }
 
-    if (mainApi === 'novel') {
-        return SECRET_KEYS.NOVEL;
-    }
-
     if (mainApi === 'textgenerationwebui') {
         const [key] = Object.entries(textgen_types).find(([, value]) => value === textCompletionType) ?? [null];
         if (key && SECRET_KEYS[key]) {

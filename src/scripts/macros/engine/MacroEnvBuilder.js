@@ -12,7 +12,7 @@ import {
     getLastMessage, getLastUserMessage, getLastCharMessage, getLastMessageId,
     getLastSwipeId, getCurrentSwipeId, getFirstIncludedMessageId, getFirstDisplayedMessageId,
     getTimeSinceLastMessage, getChatIdHash,
-} from '../../macros.js';
+} from '../chat-helpers.js';
 import { liveVariables, createMacroVariables } from '../../variables/scopes.js';
 import { getLastGenerationType } from '../definitions/state-macros.js';
 import { evaluateWithContext } from '../macro-system.js';
@@ -75,13 +75,10 @@ function readExtensions() {
     return extensionNames.map(name => ({ name, enabled: !extension_settings.disabledExtensions.includes(name) }));
 }
 
-function readNames(settings, engine) {
+function readNames(settings) {
     const user = name1 ?? '';
     const char = name2 ?? '';
-    // Legacy includes muted members and the user; the new engine excludes both.
-    const others = (engine === 'legacy' ? settings.groupNames : settings.groupNamesNotMuted)
-        .filter(name => name !== char);
-    if (engine === 'legacy') others.push(user);
+    const others = settings.groupNamesNotMuted.filter(name => name !== char);
     return {
         user, char,
         group: settings.isGroup ? settings.groupNames.join(', ') : char,
@@ -114,11 +111,11 @@ const liveState = Object.freeze({
     get ephemeralStoppingStrings() { return EPHEMERAL_STOPPING_STRINGS; },
 });
 
-function readLiveContext(engine) {
+function readLiveContext() {
     const settings = readSettings();
     return {
-        engine,
-        names: readNames(settings, engine),
+        engine: 'new',
+        names: readNames(settings),
         get character() { return readCharacter(); },
         system: {
             model: getGeneratingModel(),
@@ -148,12 +145,11 @@ class EnvBuilder {
     }
 
     /**
-     * Existing low-level entry defaults to the new engine; wrappers select their own engine.
+     * Builds a macro evaluation environment from live state.
      * @param {MacroEnvRawContext} ctx
-     * @param {'new'|'legacy'} [engine='new']
      */
-    buildFromRawEnv(ctx, engine = 'new') {
-        const context = readLiveContext(engine);
+    buildFromRawEnv(ctx) {
+        const context = readLiveContext();
         const env = this.#build({ ...ctx, replaceCharacterCard: ctx.replaceCharacterCard ?? false },
             context, liveVariables, substituteParams, getCharacterCardFieldsLazy);
         env.bannedWords = textgenerationwebui_banned_in_macros;
@@ -169,8 +165,7 @@ class EnvBuilder {
 
     /** Capture facts, never the interpreted lazy character fields or macro handlers. */
     captureContext() {
-        const env = this.buildFromRawEnv({ content: '', replaceCharacterCard: false },
-            power_user.experimental_macro_engine ? 'new' : 'legacy');
+        const env = this.buildFromRawEnv({ content: '', replaceCharacterCard: false });
         return structuredClone({
             ...env.context,
             names: env.names,
@@ -208,18 +203,15 @@ class EnvBuilder {
             names.group = names.groupNotMuted = names.char;
             names.notChar = names.user;
         } else if (ctx.name1Override != null || ctx.name2Override != null) {
-            const members = context.engine === 'legacy' ? context.settings.groupNames : context.settings.groupNamesNotMuted;
-            const others = members.filter(name => name !== names.char);
-            if (context.engine === 'legacy') others.push(names.user);
+            const others = context.settings.groupNamesNotMuted.filter(name => name !== names.char);
             names.notChar = others.join(', ');
         }
         if (ctx.groupOverride != null) {
-            names.group = names.groupNotMuted = ctx.groupOverride;
-            if (context.engine === 'new') names.notChar = ctx.groupOverride;
+            names.group = names.groupNotMuted = names.notChar = ctx.groupOverride;
         }
         const env = {
             context,
-            engine: context.engine,
+            engine: 'new',
             system: context.system,
             chat: context.chat,
             settings: context.settings,
@@ -262,7 +254,7 @@ class EnvBuilder {
         settings.groupNamesNotMuted = [];
         settings.prefer_character_prompt = false;
         return {
-            engine: power_user.experimental_macro_engine ? 'new' : 'legacy',
+            engine: 'new',
             names: { user: '', char: '', group: '', groupNotMuted: '', notChar: '' },
             character: { ...Object.fromEntries(characterFields.map(([key]) => [key, key === 'alternateGreetings' ? [] : ''])), groupCards: null, personaPosition: 0 },
             system: { model: '', api: 'openai', maxPrompt: 0, maxContext: 0, maxResponse: 0 },

@@ -131,16 +131,13 @@ test('empty explicit parameter templates do not execute character write macros',
     const settings = openai.normalizeChatCompletionSettingsForPromptAssembly({
         chat_completion_source: 'custom', custom_model: 'test-model',
     });
-    for (const engine of ['legacy', 'new']) {
-        const context = macros.captureContext();
-        context.engine = engine;
-        context.character.persona = '{{incvar::emptyReads}}';
-        context.variables.local.emptyReads = 0;
-        const request = {};
-        openai.applyAdditionalParametersToRequest(request, settings, { macroContext: context });
-        expect(context.variables.local.emptyReads).toBe(0);
-        expect(macros.evaluateWithContext('{{persona}}', context)).toBe('1');
-    }
+    const context = macros.captureContext();
+    context.character.persona = '{{incvar::emptyReads}}';
+    context.variables.local.emptyReads = 0;
+    const request = {};
+    openai.applyAdditionalParametersToRequest(request, settings, { macroContext: context });
+    expect(context.variables.local.emptyReads).toBe(0);
+    expect(macros.evaluateWithContext('{{persona}}', context)).toBe('1');
 });
 
 test('stream errors propagate provider text without rejecting Claude message events', () => {

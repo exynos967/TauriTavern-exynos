@@ -11,9 +11,6 @@ import {
     koboldai_settings,
     main_api,
     max_context,
-    nai_settings,
-    novelai_setting_names,
-    novelai_settings,
     online_status,
     saveSettings,
     saveSettingsDebounced,
@@ -23,7 +20,6 @@ import { groups, selected_group } from './group-chats.js';
 import { t } from './i18n.js';
 import { instruct_presets } from './instruct-mode.js';
 import { kai_settings } from './kai-settings.js';
-import { convertNovelPreset } from './nai-settings.js';
 import { getPresetApplicationPromise, oai_settings, openai_setting_names, openai_settings } from './openai.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup } from './popup.js';
 import { context_presets, getContextSettings, power_user } from './power-user.js';
@@ -569,10 +565,6 @@ class PresetManager {
             await checkForSystemPromptInInstructTemplate(name, settings);
         }
 
-        if (this.apiId === 'novel' && settings) {
-            settings = convertNovelPreset(settings);
-        }
-
         const preset = settings ?? this.getPresetSettings(name);
 
         const response = await fetch('/api/presets/save', {
@@ -649,11 +641,6 @@ class PresetManager {
                 presets = koboldai_settings;
                 preset_names = koboldai_setting_names;
                 settings = kai_settings;
-                break;
-            case 'novel':
-                presets = novelai_settings;
-                preset_names = novelai_setting_names;
-                settings = nai_settings;
                 break;
             case 'textgenerationwebui':
                 presets = textgenerationwebui_presets;
@@ -757,8 +744,6 @@ class PresetManager {
                 case 'koboldhorde':
                 case 'kobold':
                     return kai_settings;
-                case 'novel':
-                    return nai_settings;
                 case 'textgenerationwebui':
                     return textgen_settings;
                 case 'context': {

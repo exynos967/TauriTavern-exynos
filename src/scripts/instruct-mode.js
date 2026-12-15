@@ -817,23 +817,6 @@ export function getInstructMacroValues(env, settings = power_user) {
     ));
 }
 
-/**
- * @param {Object<string, *>} env Macro environment.
- * @param {object} [settings] Effective instruct, system prompt and context settings.
- * @returns {import('./macros.js').Macro[]}
- */
-export function getInstructMacros(env, settings = power_user) {
-    const macros = [];
-
-    for (const { key, value, enabled } of getInstructMacroEntries(env, settings)) {
-        const regex = new RegExp(`{{(${key})}}`, 'gi');
-        const replace = () => enabled ? value : '';
-        macros.push({ regex, replace });
-    }
-
-    return macros;
-}
-
 jQuery(() => {
     onDrawerHydrated('AdvancedFormatting', () => {
         $('#instruct_system_same_as_user').on('input', function () {

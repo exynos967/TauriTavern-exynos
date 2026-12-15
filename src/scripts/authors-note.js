@@ -20,7 +20,6 @@ import { ARGUMENT_TYPE, SlashCommandArgument } from './slash-commands/SlashComma
 export { MODULE_NAME as NOTE_MODULE_NAME };
 import { t } from './i18n.js';
 import { macros, MacroCategory } from './macros/macro-system.js';
-import { MacrosParser } from './macros.js';
 import { power_user } from './power-user.js';
 import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
@@ -635,35 +634,19 @@ function registerAuthorsNoteMacros() {
     macros.envBuilder.registerProvider(env => {
         env.extra.authorsNote = data;
     });
-    if (power_user.experimental_macro_engine) {
-        macros.register('authorsNote', {
-            category: MacroCategory.PROMPTS,
-            description: t`The contents of the Author's Note`,
-            handler: ({ env }) => env.extra.authorsNote?.current ?? '',
-        });
-        macros.register('charAuthorsNote', {
-            category: MacroCategory.PROMPTS,
-            description: t`The contents of the Character Author's Note`,
-            handler: ({ env }) => env.extra.authorsNote?.character ?? '',
-        });
-        macros.register('defaultAuthorsNote', {
-            category: MacroCategory.PROMPTS,
-            description: t`The contents of the Default Author's Note`,
-            handler: ({ env }) => env.extra.authorsNote?.default ?? '',
-        });
-    } else {
-        // TODO: Remove this when the experimental macro engine is replacing the old macro engine
-        MacrosParser.registerMacro('authorsNote',
-            (_nonce, env) => env.extra.authorsNote?.current ?? '',
-            t`The contents of the Author's Note`,
-        );
-        MacrosParser.registerMacro('charAuthorsNote',
-            (_nonce, env) => env.extra.authorsNote?.character ?? '',
-            t`The contents of the Character Author's Note`,
-        );
-        MacrosParser.registerMacro('defaultAuthorsNote',
-            (_nonce, env) => env.extra.authorsNote?.default ?? '',
-            t`The contents of the Default Author's Note`,
-        );
-    }
+    macros.register('authorsNote', {
+        category: MacroCategory.PROMPTS,
+        description: t`The contents of the Author's Note`,
+        handler: ({ env }) => env.extra.authorsNote?.current ?? '',
+    });
+    macros.register('charAuthorsNote', {
+        category: MacroCategory.PROMPTS,
+        description: t`The contents of the Character Author's Note`,
+        handler: ({ env }) => env.extra.authorsNote?.character ?? '',
+    });
+    macros.register('defaultAuthorsNote', {
+        category: MacroCategory.PROMPTS,
+        description: t`The contents of the Default Author's Note`,
+        handler: ({ env }) => env.extra.authorsNote?.default ?? '',
+    });
 }

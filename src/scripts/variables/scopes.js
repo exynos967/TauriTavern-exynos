@@ -92,32 +92,3 @@ export function createMacroVariables(values) {
         global: createVariableScope(() => values.global, null, 'global'),
     };
 }
-
-/**
- * Returns built-in variable macros.
- * @returns {import('../macros.js').Macro[]}
- */
-export function getVariableMacros(variables = liveVariables) {
-    return [
-        // Replace {{setvar::name::value}} with empty string and set the variable name to value
-        { regex: /{{setvar::([^:]+)::([^}]*)}}/gi, replace: (_, name, value) => { variables.local.set(name.trim(), value); return ''; } },
-        // Replace {{addvar::name::value}} with empty string and add value to the variable value
-        { regex: /{{addvar::([^:]+)::([^}]+)}}/gi, replace: (_, name, value) => { variables.local.add(name.trim(), value); return ''; } },
-        // Replace {{incvar::name}} with empty string and increment the variable name by 1
-        { regex: /{{incvar::([^}]+)}}/gi, replace: (_, name) => variables.local.inc(name.trim()) },
-        // Replace {{decvar::name}} with empty string and decrement the variable name by 1
-        { regex: /{{decvar::([^}]+)}}/gi, replace: (_, name) => variables.local.dec(name.trim()) },
-        // Replace {{getvar::name}} with the value of the variable name
-        { regex: /{{getvar::([^}]+)}}/gi, replace: (_, name) => variables.local.get(name.trim()) },
-        // Replace {{setglobalvar::name::value}} with empty string and set the global variable name to value
-        { regex: /{{setglobalvar::([^:]+)::([^}]*)}}/gi, replace: (_, name, value) => { variables.global.set(name.trim(), value); return ''; } },
-        // Replace {{addglobalvar::name::value}} with empty string and add value to the global variable value
-        { regex: /{{addglobalvar::([^:]+)::([^}]+)}}/gi, replace: (_, name, value) => { variables.global.add(name.trim(), value); return ''; } },
-        // Replace {{incglobalvar::name}} with empty string and increment the global variable name by 1
-        { regex: /{{incglobalvar::([^}]+)}}/gi, replace: (_, name) => variables.global.inc(name.trim()) },
-        // Replace {{decglobalvar::name}} with empty string and decrement the global variable name by 1
-        { regex: /{{decglobalvar::([^}]+)}}/gi, replace: (_, name) => variables.global.dec(name.trim()) },
-        // Replace {{getglobalvar::name}} with the value of the global variable name
-        { regex: /{{getglobalvar::([^}]+)}}/gi, replace: (_, name) => variables.global.get(name.trim()) },
-    ];
-}

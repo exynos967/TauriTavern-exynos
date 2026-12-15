@@ -14,7 +14,7 @@ import { slashCommandReturnHelper } from './slash-commands/SlashCommandReturnHel
 import { SlashCommandScope } from './slash-commands/SlashCommandScope.js';
 import { isFalseBoolean, convertValueType, isTrueBoolean } from './utils.js';
 import { liveVariables } from './variables/scopes.js';
-export { liveVariables, createMacroVariables, getVariableMacros } from './variables/scopes.js';
+export { liveVariables, createMacroVariables } from './variables/scopes.js';
 
 /** @typedef {import('./slash-commands/SlashCommandParser.js').NamedArguments} NamedArguments */
 /** @typedef {import('./slash-commands/SlashCommand.js').UnnamedArguments} UnnamedArguments */

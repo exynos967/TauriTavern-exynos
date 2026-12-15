@@ -19,7 +19,6 @@ import { Popup, POPUP_RESULT } from '../../popup.js';
 import { t } from '../../i18n.js';
 import { removeReasoningFromString } from '../../reasoning.js';
 import { macros } from '../../macros/macro-system.js';
-import { MacrosParser } from '../../macros.js';
 export { MODULE_NAME };
 
 /**
@@ -2656,39 +2655,33 @@ export async function init() {
     macros.envBuilder.registerProvider(env => {
         env.extra.expressions = expressionMacroData;
     });
-    if (power_user.experimental_macro_engine) {
-        macros.register('defaultExpression', {
-            handler: ({ env }) => env.extra.expressions?.fallback ?? '',
-            category: macros.category.MISC,
-            description: 'Returns the global fallback expression.',
-            returns: 'Expression label, #none, or #emoji',
-            exampleUsage: '{{defaultExpression}}',
-        });
-        macros.register('lastExpression', {
-            handler: ({ args: [name = '{{char}}'], resolve, env }) => getLastExpression({ characterName: resolve(name || ''), data: env.extra.expressions ?? null }),
-            unnamedArgs: [{
-                name: 'name',
-                description: 'Character name or avatar key',
-                defaultValue: '{{char}}',
-                optional: true,
-                type: macros.valueType.STRING,
-            }],
-            delayArgResolution: true,
-            category: macros.category.MISC,
-            description: 'Returns the last expression requested for the selected character.',
-            returns: 'Expression label',
-            exampleUsage: ['{{lastExpression}}', '{{lastExpression::John}}', '{{lastExpression::{{char}}}}'],
-        });
-        macros.register('availableExpressions', {
-            handler: ({ env }) => env.extra.expressions?.labels.join(', ') ?? '',
-            category: macros.category.MISC,
-            description: 'Returns the cached expression labels, including custom expressions.',
-            returns: 'Expression label list',
-            exampleUsage: '{{availableExpressions}}',
-        });
-    } else {
-        MacrosParser.registerMacro('defaultExpression', (_nonce, env) => env.extra.expressions?.fallback ?? '', t`Returns the global fallback expression.`);
-        MacrosParser.registerMacro('lastExpression', (_nonce, env) => getLastExpression({ data: env.extra.expressions ?? null }), t`Returns the last expression used.`);
-        MacrosParser.registerMacro('availableExpressions', (_nonce, env) => env.extra.expressions?.labels.join(', ') ?? '', t`Returns the available expression labels.`);
-    }
+    macros.register('defaultExpression', {
+        handler: ({ env }) => env.extra.expressions?.fallback ?? '',
+        category: macros.category.MISC,
+        description: 'Returns the global fallback expression.',
+        returns: 'Expression label, #none, or #emoji',
+        exampleUsage: '{{defaultExpression}}',
+    });
+    macros.register('lastExpression', {
+        handler: ({ args: [name = '{{char}}'], resolve, env }) => getLastExpression({ characterName: resolve(name || ''), data: env.extra.expressions ?? null }),
+        unnamedArgs: [{
+            name: 'name',
+            description: 'Character name or avatar key',
+            defaultValue: '{{char}}',
+            optional: true,
+            type: macros.valueType.STRING,
+        }],
+        delayArgResolution: true,
+        category: macros.category.MISC,
+        description: 'Returns the last expression requested for the selected character.',
+        returns: 'Expression label',
+        exampleUsage: ['{{lastExpression}}', '{{lastExpression::John}}', '{{lastExpression::{{char}}}}'],
+    });
+    macros.register('availableExpressions', {
+        handler: ({ env }) => env.extra.expressions?.labels.join(', ') ?? '',
+        category: macros.category.MISC,
+        description: 'Returns the cached expression labels, including custom expressions.',
+        returns: 'Expression label list',
+        exampleUsage: '{{availableExpressions}}',
+    });
 }

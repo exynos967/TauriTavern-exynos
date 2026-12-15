@@ -53,14 +53,6 @@ test('preset selection preserves legal context ranges and reports adjusted value
     expect($('.toast-warning').text()).toMatch(/2 → 1/);
 });
 
-test('NovelAI settings saved before SillyTavern 1.13.2 restore their numeric strings as numbers', async () => {
-    const nai = (await load('scripts/nai-settings.js'));
-    nai.loadNovelSettings({ novelai_setting_names: [], novelai_settings: [] },
-        { ...nai.nai_settings, top_k: '25', banned_tokens: '123' });
-    expect(nai.nai_settings.top_k).toBe(25);
-    expect(nai.nai_settings.banned_tokens).toBe('123');
-});
-
 test('Select2 keeps the field name and accepts native, generic and jQuery activation', () => {
     const source = $('#model_openrouter_select').empty().append('<option value="a">A</option><option value="b">B</option>');
     const name = computeAccessibleName(source[0], { hidden: true });

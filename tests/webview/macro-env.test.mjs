@@ -46,25 +46,9 @@ test('dynamic definitions govern delayed arguments and scoped arity before evalu
     }
 });
 
-test('legacy card fields retain their eager variable evaluation order', () => {
-    const context = macros.captureContext();
-    context.engine = 'legacy';
-    context.variables = { local: { value: 'before', greetings: 0 }, global: {} };
-    context.character.persona = '{{setvar::value::from-persona}}';
-    context.character.scenario = '{{getvar::value}}';
-    context.character.firstMessage = '{{incvar::greetings}}';
-    context.character.alternateGreetings = ['{{incvar::greetings}}'];
-    expect(macros.evaluateWithContext('{{scenario}}', context)).toBe('from-persona');
-    expect(context.variables.local.greetings).toBe(2);
-});
-
-test('legacy phases keep their ordering and pass the explicit environment after nonce', () => {
-    power_user.experimental_macro_engine = false;
+test('MacrosParser compatibility bridge registers and passes explicit environment after nonce', () => {
     const context = macros.captureContext();
     context.names.char = 'Frozen';
-    context.variables.local.value = 'before';
-    context.character.charPrompt = 'card';
-    const text = '{{legacyenvprobe}} {{legacyenvprobe}} {{getvar::value}}{{setvar::value::after}} {{charPrompt}}';
     const nonces = [];
     const callback = (nonce, suppliedEnv) => {
         nonces.push(nonce);
@@ -72,46 +56,22 @@ test('legacy phases keep their ordering and pass the explicit environment after 
     };
     MacrosParser.registerMacro('legacyenvprobe', callback);
     try {
-        expect(macros.evaluateWithContext(text, context, { dynamicMacros: { CHARPROMPT: 'override' } })).toBe('Frozen Frozen after override');
-        expect(typeof nonces[0]).toBe('string');
-        expect(nonces[0]).toBe(nonces[1]);
-        MacrosParser.unregisterMacro('legacyenvprobe');
-        power_user.experimental_macro_engine = true;
-        MacrosParser.registerMacro('legacyenvprobe', callback);
-        context.engine = 'new';
         expect(macros.evaluateWithContext('{{legacyenvprobe}}', context)).toBe('Frozen');
+        expect(typeof nonces[0]).toBe('string');
     } finally {
         MacrosParser.unregisterMacro('legacyenvprobe');
-        power_user.experimental_macro_engine = true;
     }
 });
-test("group name overrides retain each engine's participant rules", () => {
+
+test('group name overrides retain participant rules', () => {
     const context = macros.captureContext();
     context.names.user = 'User';
     context.settings.isGroup = true;
     context.settings.groupNames = ['Alice', 'Bob', 'Muted'];
     context.settings.groupNamesNotMuted = ['Alice', 'Bob'];
-    context.engine = 'new';
     expect(macros.evaluateWithContext('{{notChar}}', context, { name2Override: 'Bob' })).toBe('Alice');
-    context.engine = 'legacy';
     expect(macros.evaluateWithContext('{{notChar}}|{{group}}', context,
-        { name2Override: 'Bob', groupOverride: 'Explicit group' })).toBe('Alice, Muted, User|Explicit group');
-});
-
-test('direct new-engine callers keep their engine when the UI uses legacy', () => {
-    const previous = power_user.experimental_macro_engine;
-    power_user.experimental_macro_engine = false;
-    try {
-        const text = '{{notChar}}';
-        const options = { name1Override: 'User', name2Override: 'Char', groupOverride: 'Group', replaceCharacterCard: false };
-        expect(app.substituteParams(text, options)).toBe('User');
-        const env = macros.envBuilder.buildFromRawEnv({ content: text, ...options });
-        expect(macros.engine.evaluate(text, env)).toBe('Group');
-        const captured = macros.captureContext();
-        expect(macros.evaluateWithContext(text, captured, options)).toBe('User');
-    } finally {
-        power_user.experimental_macro_engine = previous;
-    }
+        { name2Override: 'Bob', groupOverride: 'Explicit group' })).toBe('Explicit group|Explicit group');
 });
 
 test('explicit evaluations retain captured names and reset per-text fields', () => {

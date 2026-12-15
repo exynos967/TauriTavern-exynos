@@ -78,7 +78,7 @@
  * Plain captured inputs. Callers own this data; evaluation writes only its variable maps
  * and bannedWords. Clone once when starting an independent assembly.
  * @typedef {Object} MacroContext
- * @property {'new'|'legacy'} engine
+ * @property {'new'} engine
  * @property {MacroEnvNames} names
  * @property {MacroEnvCharacter & {
  *   groupCards: ReturnType<typeof import('../../../script.js').getCharacterCardFieldsSource>['groupCards'],

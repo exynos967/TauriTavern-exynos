@@ -19,11 +19,8 @@ import {
     withChatSurfaceStructureMutation,
 } from '../../../script.js';
 import {
-    doExtrasFetch,
     extension_settings,
-    getApiUrl,
     getContext,
-    modules,
     renderExtensionTemplateAsync,
     writeExtensionField,
 } from '../../extensions.js';
@@ -44,7 +41,6 @@ import {
 } from '../../utils.js';
 import { getMessageTimeStamp, humanizedDateTime } from '../../RossAscends-mods.js';
 import { SECRET_KEYS, secret_state } from '../../secrets.js';
-import { getNovelAnlas, getNovelUnlimitedImageGeneration, loadNovelSubscriptionData } from '../../nai-settings.js';
 import { getMultimodalCaption } from '../shared.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
@@ -61,8 +57,6 @@ import { ToolManager } from '../../tool-calling.js';
 import { macros, MacroCategory } from '../../macros/macro-system.js';
 import { t, translate } from '../../i18n.js';
 import { oai_settings } from '../../openai.js';
-import { power_user } from '/scripts/power-user.js';
-import { MacrosParser } from '/scripts/macros.js';
 import { ActionLoaderHandle, loader } from '/scripts/action-loader.js';
 
 export { MODULE_NAME };
@@ -72,34 +66,12 @@ const MODULE_NAME = 'sd';
 const PNG_PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
 const sources = {
-    extras: 'extras',
-    horde: 'horde',
     auto: 'auto',
     sdcpp: 'sdcpp',
-    novel: 'novel',
     vlad: 'vlad',
-    openai: 'openai',
-    aimlapi: 'aimlapi',
     comfy: 'comfy',
-    togetherai: 'togetherai',
     drawthings: 'drawthings',
-    pollinations: 'pollinations',
-    stability: 'stability',
-    huggingface: 'huggingface',
-    chutes: 'chutes',
-    electronhub: 'electronhub',
-    nanogpt: 'nanogpt',
-    bfl: 'bfl',
-    falai: 'falai',
-    xai: 'xai',
-    google: 'google',
-    zai: 'zai',
-    openrouter: 'openrouter',
     workersai: 'workersai',
-};
-const comfyTypes = {
-    standard: 'standard',
-    runpod_serverless: 'runpod_serverless',
 };
 
 const initiators = {
@@ -232,7 +204,7 @@ const defaultStyles = [
 const placeholderVae = 'Automatic';
 
 const defaultSettings = {
-    source: sources.extras,
+    source: sources.auto,
 
     // CFG Scale
     scale_min: 1,
@@ -263,16 +235,10 @@ const defaultSettings = {
     vae: '',
     seed: -1,
 
-    // Automatic1111/Horde exclusives
+    // Automatic1111/SD.Next/DrawThings exclusives
     restore_faces: false,
     enable_hr: false,
     adetailer_face: false,
-
-    // Horde settings
-    horde: false,
-    horde_nsfw: false,
-    horde_karras: true,
-    horde_sanitize: true,
 
     // Refine mode
     refine_mode: false,
@@ -318,49 +284,18 @@ const defaultSettings = {
     clip_skip_step: 1,
     clip_skip: 1,
 
-    // NovelAI settings
-    novel_anlas_guard: false,
-    novel_sm: false,
-    novel_sm_dyn: false,
-    novel_decrisper: false,
-    novel_variety_boost: false,
-
-    // OpenAI settings
-    openai_style: 'vivid',
-    openai_quality: 'standard',
-    openai_quality_gpt: 'auto',
-    openai_duration: '8',
-
     style: 'Default',
     styles: defaultStyles,
 
-    // ComyUI settings
-    comfy_type: 'standard',
-
+    // ComfyUI settings
     comfy_url: 'http://127.0.0.1:8188',
     comfy_workflow: 'Default_Comfy_Workflow.json',
-
-    comfy_runpod_url: '',
-
-    // Pollinations settings
-    pollinations_enhance: false,
 
     // Visibility toggles
     wand_visible: false,
     command_visible: false,
     interactive_visible: false,
     tool_visible: false,
-
-    // Stability AI settings
-    stability_style_preset: 'anime',
-
-    // BFL API settings
-    bfl_upsampling: false,
-
-    // Google settings
-    google_api: 'makersuite',
-    google_enhance: true,
-    google_duration: 6,
 };
 
 const writePromptFieldsDebounced = debounce(writePromptFields, debounce_timeout.relaxed);
@@ -454,10 +389,6 @@ function toggleSourceControls() {
         const source = $(this).data('sd-source').split(',');
         $(this).toggle(source.includes(extension_settings.sd.source));
     });
-    $('.sd_settings [data-sd-comfy-type]').each(function () {
-        const source = $(this).data('sd-comfy-type').split(',');
-        $(this).toggle(source.includes(extension_settings.sd.comfy_type));
-    });
 }
 
 async function loadSettings() {
@@ -502,6 +433,12 @@ async function loadSettings() {
         delete extension_settings.sd.original_seed;
     }
 
+    if (!Object.values(sources).includes(extension_settings.sd.source)) {
+        const removedSource = extension_settings.sd.source;
+        extension_settings.sd.source = sources.auto;
+        toastr.warning(t`Image Generation source "${removedSource}" is not supported in this build and was reset to ${sources.auto}.`, t`Image Generation`);
+    }
+
     $('#sd_source').val(extension_settings.sd.source);
     $('#sd_scale').val(extension_settings.sd.scale).trigger('input');
     $('#sd_steps').val(extension_settings.sd.steps).trigger('input');
@@ -512,17 +449,6 @@ async function loadSettings() {
     $('#sd_hr_scale').val(extension_settings.sd.hr_scale).trigger('input');
     $('#sd_denoising_strength').val(extension_settings.sd.denoising_strength).trigger('input');
     $('#sd_hr_second_pass_steps').val(extension_settings.sd.hr_second_pass_steps).trigger('input');
-    $('#sd_novel_anlas_guard').prop('checked', extension_settings.sd.novel_anlas_guard);
-    $('#sd_novel_sm').prop('checked', extension_settings.sd.novel_sm);
-    $('#sd_novel_sm_dyn').prop('checked', extension_settings.sd.novel_sm_dyn);
-    $('#sd_novel_sm_dyn').prop('disabled', !extension_settings.sd.novel_sm);
-    $('#sd_novel_decrisper').prop('checked', extension_settings.sd.novel_decrisper);
-    $('#sd_novel_variety_boost').prop('checked', extension_settings.sd.novel_variety_boost);
-    $('#sd_pollinations_enhance').prop('checked', extension_settings.sd.pollinations_enhance);
-    $('#sd_horde').prop('checked', extension_settings.sd.horde);
-    $('#sd_horde_nsfw').prop('checked', extension_settings.sd.horde_nsfw);
-    $('#sd_horde_karras').prop('checked', extension_settings.sd.horde_karras);
-    $('#sd_horde_sanitize').prop('checked', extension_settings.sd.horde_sanitize);
     $('#sd_restore_faces').prop('checked', extension_settings.sd.restore_faces);
     $('#sd_enable_hr').prop('checked', extension_settings.sd.enable_hr);
     $('#sd_adetailer_face').prop('checked', extension_settings.sd.adetailer_face);
@@ -536,14 +462,8 @@ async function loadSettings() {
     $('#sd_drawthings_url').val(extension_settings.sd.drawthings_url);
     $('#sd_drawthings_auth').val(extension_settings.sd.drawthings_auth);
     $('#sd_interactive_mode').prop('checked', extension_settings.sd.interactive_mode);
-    $('#sd_openai_style').val(extension_settings.sd.openai_style);
-    $('#sd_openai_quality').val(extension_settings.sd.openai_quality);
-    $('#sd_openai_quality_gpt').val(extension_settings.sd.openai_quality_gpt);
-    $('#sd_openai_duration').val(extension_settings.sd.openai_duration);
-    $('#sd_comfy_type').val(extension_settings.sd.comfy_type);
     $('#sd_comfy_url').val(extension_settings.sd.comfy_url);
     $('#sd_comfy_prompt').val(extension_settings.sd.comfy_prompt);
-    $('#sd_comfy_runpod_url').val(extension_settings.sd.comfy_runpod_url);
     $('#sd_snap').prop('checked', extension_settings.sd.snap);
     $('#sd_minimal_prompt_processing').prop('checked', extension_settings.sd.minimal_prompt_processing);
     $('#sd_clip_skip').val(extension_settings.sd.clip_skip);
@@ -554,13 +474,7 @@ async function loadSettings() {
     $('#sd_command_visible').prop('checked', extension_settings.sd.command_visible);
     $('#sd_interactive_visible').prop('checked', extension_settings.sd.interactive_visible);
     $('#sd_tool_visible').prop('checked', extension_settings.sd.tool_visible);
-    $('#sd_stability_style_preset').val(extension_settings.sd.stability_style_preset);
-    $('#sd_huggingface_model_id').val(extension_settings.sd.huggingface_model_id);
     $('#sd_function_tool').prop('checked', extension_settings.sd.function_tool);
-    $('#sd_bfl_upsampling').prop('checked', extension_settings.sd.bfl_upsampling);
-    $('#sd_google_api').val(extension_settings.sd.google_api);
-    $('#sd_google_enhance').prop('checked', extension_settings.sd.google_enhance);
-    $('#sd_google_duration').val(extension_settings.sd.google_duration);
 
     for (const style of extension_settings.sd.styles) {
         const option = document.createElement('option');
@@ -1144,95 +1058,10 @@ async function onSourceChange() {
     await loadSettingOptions();
 }
 
-async function onComfyTypeChange() {
-    extension_settings.sd.comfy_type = $('#sd_comfy_type').find(':selected').val();
-    await onSourceChange();
-}
-
 function onFunctionToolInput() {
     extension_settings.sd.function_tool = !!$(this).prop('checked');
     saveSettingsDebounced();
     registerFunctionTool();
-}
-
-async function onOpenAiStyleSelect() {
-    extension_settings.sd.openai_style = String($('#sd_openai_style').find(':selected').val());
-    saveSettingsDebounced();
-}
-
-async function onOpenAiQualitySelect() {
-    extension_settings.sd.openai_quality = String($('#sd_openai_quality').find(':selected').val());
-    saveSettingsDebounced();
-}
-
-async function onOpenAiDurationSelect() {
-    extension_settings.sd.openai_duration = String($('#sd_openai_duration').find(':selected').val());
-    saveSettingsDebounced();
-}
-
-async function onViewAnlasClick() {
-    const result = await loadNovelSubscriptionData();
-
-    if (!result) {
-        toastr.warning('Are you subscribed?', 'Could not load NovelAI subscription data');
-        return;
-    }
-
-    const anlas = getNovelAnlas();
-    const unlimitedGeneration = getNovelUnlimitedImageGeneration();
-
-    toastr.info(`Free image generation: ${unlimitedGeneration ? 'Yes' : 'No'}`, `Anlas: ${anlas}`);
-}
-
-function onNovelAnlasGuardInput() {
-    extension_settings.sd.novel_anlas_guard = !!$('#sd_novel_anlas_guard').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onNovelSmInput() {
-    extension_settings.sd.novel_sm = !!$('#sd_novel_sm').prop('checked');
-    saveSettingsDebounced();
-
-    if (!extension_settings.sd.novel_sm) {
-        $('#sd_novel_sm_dyn').prop('checked', false).prop('disabled', true).trigger('input');
-    } else {
-        $('#sd_novel_sm_dyn').prop('disabled', false);
-    }
-}
-
-function onNovelSmDynInput() {
-    extension_settings.sd.novel_sm_dyn = !!$('#sd_novel_sm_dyn').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onNovelDecrisperInput() {
-    extension_settings.sd.novel_decrisper = !!$('#sd_novel_decrisper').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onNovelVarietyBoostInput() {
-    extension_settings.sd.novel_variety_boost = !!$('#sd_novel_variety_boost').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onPollinationsEnhanceInput() {
-    extension_settings.sd.pollinations_enhance = !!$('#sd_pollinations_enhance').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onHordeNsfwInput() {
-    extension_settings.sd.horde_nsfw = !!$(this).prop('checked');
-    saveSettingsDebounced();
-}
-
-function onHordeKarrasInput() {
-    extension_settings.sd.horde_karras = !!$(this).prop('checked');
-    saveSettingsDebounced();
-}
-
-function onHordeSanitizeInput() {
-    extension_settings.sd.horde_sanitize = !!$(this).prop('checked');
-    saveSettingsDebounced();
 }
 
 function onRestoreFacesInput() {
@@ -1308,28 +1137,8 @@ function onComfyUrlInput() {
     saveSettingsDebounced();
 }
 
-function onComfyRunPodUrlInput() {
-    extension_settings.sd.comfy_runpod_url = String($('#sd_comfy_runpod_url').val());
-    saveSettingsDebounced();
-}
-
-function onHFModelInput() {
-    extension_settings.sd.huggingface_model_id = $('#sd_huggingface_model_id').val();
-    saveSettingsDebounced();
-}
-
 function onComfyWorkflowChange() {
     extension_settings.sd.comfy_workflow = $('#sd_comfy_workflow').find(':selected').val();
-    saveSettingsDebounced();
-}
-
-function onBflUpsamplingInput() {
-    extension_settings.sd.bfl_upsampling = !!$('#sd_bfl_upsampling').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onStabilityStylePresetChange() {
-    extension_settings.sd.stability_style_preset = String($('#sd_stability_style_preset').val());
     saveSettingsDebounced();
 }
 
@@ -1461,60 +1270,17 @@ async function validateComfyUrl() {
     }
 }
 
-async function validateComfyRunPodUrl() {
-    try {
-        if (!extension_settings.sd.comfy_runpod_url) {
-            throw new Error('URL is not set.');
-        }
-
-        const result = await fetch('/api/sd/comfyrunpod/ping', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                url: extension_settings.sd.comfy_runpod_url,
-            }),
-        });
-        if (!result.ok) {
-            throw new Error('ComfyUI RunPod returned an error.');
-        }
-
-        await loadSettingOptions();
-        toastr.success('ComfyUI RunPod API connected.');
-    } catch (error) {
-        toastr.error(`Could not validate ComfyUI RunPod API: ${error.message}`);
-    }
-}
-
 async function onModelChange() {
     const selectedModel = $('#sd_model').find(':selected');
     extension_settings.sd.model = selectedModel.val();
     saveSettingsDebounced();
 
-    if (extension_settings.sd.model && extension_settings.sd.source === sources.electronhub) {
-        const cachedModel = selectedModel.data('model');
-        const models = cachedModel ? [cachedModel] : await loadElectronHubModels();
-        ensureElectronHubQualitySelect(models);
-    }
-
-    switchModelSpecificControls(extension_settings.sd.model);
-
-    const updateRemoteModelSources = [
-        sources.auto,
-        sources.vlad,
-        sources.extras,
-    ];
-
-    if (!updateRemoteModelSources.includes(extension_settings.sd.source)) {
+    if (extension_settings.sd.source !== sources.auto && extension_settings.sd.source !== sources.vlad) {
         return;
     }
 
     toastr.info('Updating remote model...', 'Please wait');
-    if (extension_settings.sd.source === sources.extras) {
-        await updateExtrasRemoteModel();
-    }
-    if (extension_settings.sd.source === sources.auto || extension_settings.sd.source === sources.vlad) {
-        await updateAutoRemoteModel();
-    }
+    await updateAutoRemoteModel();
     toastr.success('Model successfully loaded!', 'Image Generation');
 }
 
@@ -1657,30 +1423,11 @@ async function updateAutoRemoteModel() {
     }
 }
 
-async function updateExtrasRemoteModel() {
-    const url = new URL(getApiUrl());
-    url.pathname = '/api/image/model';
-    const getCurrentModelResult = await doExtrasFetch(url, {
-        method: 'POST',
-        body: JSON.stringify({ model: extension_settings.sd.model }),
-    });
-
-    if (getCurrentModelResult.ok) {
-        console.log('Model successfully updated on SD remote.');
-    }
-}
-
 async function loadSamplers() {
     $('#sd_sampler').empty();
     let samplers = [];
 
     switch (extension_settings.sd.source) {
-        case sources.extras:
-            samplers = await loadExtrasSamplers();
-            break;
-        case sources.horde:
-            samplers = await loadHordeSamplers();
-            break;
         case sources.auto:
             samplers = await loadAutoSamplers();
             break;
@@ -1690,59 +1437,11 @@ async function loadSamplers() {
         case sources.drawthings:
             samplers = await loadDrawthingsSamplers();
             break;
-        case sources.novel:
-            samplers = await loadNovelSamplers();
-            break;
         case sources.vlad:
             samplers = await loadVladSamplers();
             break;
-        case sources.openai:
-            samplers = ['N/A'];
-            break;
-        case sources.aimlapi:
-            samplers = ['N/A'];
-            break;
         case sources.comfy:
             samplers = await loadComfySamplers();
-            break;
-        case sources.togetherai:
-            samplers = ['N/A'];
-            break;
-        case sources.pollinations:
-            samplers = ['N/A'];
-            break;
-        case sources.stability:
-            samplers = ['N/A'];
-            break;
-        case sources.huggingface:
-            samplers = ['N/A'];
-            break;
-        case sources.chutes:
-            samplers = ['N/A'];
-            break;
-        case sources.electronhub:
-            samplers = ['N/A'];
-            break;
-        case sources.nanogpt:
-            samplers = ['N/A'];
-            break;
-        case sources.bfl:
-            samplers = ['N/A'];
-            break;
-        case sources.falai:
-            samplers = ['N/A'];
-            break;
-        case sources.xai:
-            samplers = ['N/A'];
-            break;
-        case sources.google:
-            samplers = ['N/A'];
-            break;
-        case sources.zai:
-            samplers = ['N/A'];
-            break;
-        case sources.openrouter:
-            samplers = ['N/A'];
             break;
         case sources.workersai:
             samplers = ['N/A'];
@@ -1761,36 +1460,6 @@ async function loadSamplers() {
         extension_settings.sd.sampler = samplers[0];
         $('#sd_sampler').val(extension_settings.sd.sampler).trigger('change');
     }
-}
-
-async function loadHordeSamplers() {
-    const result = await fetch('/api/horde/sd-samplers', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (result.ok) {
-        return await result.json();
-    }
-
-    return [];
-}
-
-async function loadExtrasSamplers() {
-    if (!modules.includes('sd')) {
-        return [];
-    }
-
-    const url = new URL(getApiUrl());
-    url.pathname = '/api/image/samplers';
-    const result = await doExtrasFetch(url);
-
-    if (result.ok) {
-        const data = await result.json();
-        return data.samplers;
-    }
-
-    return [];
 }
 
 async function loadAutoSamplers() {
@@ -1907,22 +1576,7 @@ async function loadVladSamplers() {
     }
 }
 
-async function loadNovelSamplers() {
-    return [
-        'k_euler_ancestral',
-        'k_euler',
-        'k_dpmpp_2m',
-        'k_dpmpp_sde',
-        'k_dpmpp_2s_ancestral',
-        'k_dpm_fast',
-        'ddim',
-    ];
-}
-
 async function loadComfySamplers() {
-    if (extension_settings.sd.comfy_type === comfyTypes.runpod_serverless) {
-        return ['N/A'];
-    }
     if (!extension_settings.sd.comfy_url) {
         return [];
     }
@@ -1949,12 +1603,6 @@ async function loadModels() {
     let models = [];
 
     switch (extension_settings.sd.source) {
-        case sources.extras:
-            models = await loadExtrasModels();
-            break;
-        case sources.horde:
-            models = await loadHordeModels();
-            break;
         case sources.auto:
             models = await loadAutoModels();
             break;
@@ -1964,70 +1612,16 @@ async function loadModels() {
         case sources.drawthings:
             models = await loadDrawthingsModels();
             break;
-        case sources.novel:
-            models = await loadNovelModels();
-            break;
         case sources.vlad:
             models = await loadVladModels();
             break;
-        case sources.openai:
-            models = await loadOpenAiModels();
-            break;
-        case sources.aimlapi:
-            models = await loadAimlapiModels();
-            break;
         case sources.comfy:
             models = await loadComfyModels();
-            break;
-        case sources.togetherai:
-            models = await loadTogetherAIModels();
-            break;
-        case sources.pollinations:
-            models = await loadPollinationsModels();
-            break;
-        case sources.stability:
-            models = await loadStabilityModels();
-            break;
-        case sources.huggingface:
-            models = [{ value: '', text: t`<Enter Model ID above>` }];
-            break;
-        case sources.chutes:
-            models = await loadChutesModels();
-            break;
-        case sources.electronhub:
-            models = await loadElectronHubModels();
-            break;
-        case sources.nanogpt:
-            models = await loadNanoGPTModels();
-            break;
-        case sources.bfl:
-            models = await loadBflModels();
-            break;
-        case sources.falai:
-            models = await loadFalaiModels();
-            break;
-        case sources.xai:
-            models = await loadXAIModels();
-            break;
-        case sources.google:
-            models = await loadGoogleModels();
-            break;
-        case sources.zai:
-            models = await loadZaiModels();
-            break;
-        case sources.openrouter:
-            models = await loadOpenRouterModels();
             break;
         case sources.workersai:
             models = await loadWorkersAIImageModels();
             break;
     }
-
-    if (extension_settings.sd.source === sources.electronhub) {
-        ensureElectronHubQualitySelect(models);
-    }
-
-    switchModelSpecificControls(extension_settings.sd.model);
 
     for (const model of models) {
         const option = document.createElement('option');
@@ -2042,109 +1636,6 @@ async function loadModels() {
         extension_settings.sd.model = models[0].value;
         $('#sd_model').val(extension_settings.sd.model).trigger('change');
     }
-}
-
-/**
- * Show or hide model-specific controls based on the selected model.
- * @param {string} modelId Model ID
- */
-function switchModelSpecificControls(modelId) {
-    const modelControls = $('.sd_settings [data-sd-model]');
-    modelControls.hide();
-
-    if (!modelId) {
-        return;
-    }
-
-    modelControls.each(function () {
-        const models = String($(this).attr('data-sd-model') || '').split(',').map(m => m.trim());
-        $(this).toggle(models.some(m => modelId.includes(m)));
-    });
-}
-
-/**
- * Ensure the Electron Hub quality select is populated based on the selected model.
- * @param {any[]} models Array of models
- */
-function ensureElectronHubQualitySelect(models) {
-    try {
-        const modelId = String(extension_settings.sd.model || '');
-        if (!modelId) return;
-
-        const model = Array.isArray(models) ? models.find(m => String(m?.id) === modelId) : undefined;
-        const qualities = Array.isArray(model?.qualities) ? model.qualities : undefined;
-
-        const $qualityRow = $('#sd_electronhub_quality_row');
-        const $select = $('#sd_electronhub_quality');
-
-        $qualityRow.toggle(!!qualities && qualities.length > 0);
-        $select.empty();
-
-        if (!qualities || qualities.length === 0) {
-            extension_settings.sd.electronhub_quality = undefined;
-            saveSettingsDebounced();
-            return;
-        }
-
-        for (const q of qualities) {
-            const opt = document.createElement('option');
-            opt.value = String(q);
-            opt.textContent = String(q);
-            opt.selected = String(q) === String(extension_settings.sd.electronhub_quality || '');
-            $select.append(opt);
-        }
-
-        if (!$select.val()) {
-            const first = String(qualities[0]);
-            extension_settings.sd.electronhub_quality = first;
-            $select.val(first);
-            saveSettingsDebounced();
-        }
-    } catch (e) {
-        console.error(e);
-    }
-}
-
-async function loadStabilityModels() {
-    $('#sd_stability_key').toggleClass('success', !!secret_state[SECRET_KEYS.STABILITY]);
-
-    return [
-        { value: 'stable-image-ultra', text: 'Stable Image Ultra' },
-        { value: 'stable-image-core', text: 'Stable Image Core' },
-        { value: 'stable-diffusion-3', text: 'Stable Diffusion 3' },
-    ];
-}
-
-async function loadBflModels() {
-    $('#sd_bfl_key').toggleClass('success', !!secret_state[SECRET_KEYS.BFL]);
-
-    return [
-        { value: 'flux-pro-1.1-ultra', text: 'flux-pro-1.1-ultra' },
-        { value: 'flux-pro-1.1', text: 'flux-pro-1.1' },
-        { value: 'flux-pro', text: 'flux-pro' },
-        { value: 'flux-dev', text: 'flux-dev' },
-    ];
-}
-
-async function loadFalaiModels() {
-    $('#sd_falai_key').toggleClass('success', !!secret_state[SECRET_KEYS.FALAI]);
-
-    const result = await fetch('/api/sd/falai/models', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (result.ok) {
-        return await result.json();
-    }
-
-    return [];
-}
-
-async function loadXAIModels() {
-    return [
-        { value: 'grok-2-image-1212', text: 'grok-2-image-1212' },
-    ];
 }
 
 async function loadWorkersAIImageModels() {
@@ -2182,155 +1673,6 @@ async function loadWorkersAIImageModels() {
         reportModelLoadError('Cloudflare Workers AI', error);
         return [];
     }
-}
-
-async function loadPollinationsModels() {
-    $('#sd_pollinations_key').toggleClass('success', !!secret_state[SECRET_KEYS.POLLINATIONS]);
-
-    const result = await fetch('/api/sd/pollinations/models', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (result.ok) {
-        return await result.json();
-    }
-
-    return [];
-}
-
-async function loadTogetherAIModels() {
-    if (!secret_state[SECRET_KEYS.TOGETHERAI]) {
-        console.debug('TogetherAI API key is not set.');
-        return [];
-    }
-
-    const result = await fetch('/api/sd/together/models', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (result.ok) {
-        return await result.json();
-    }
-
-    return [];
-}
-
-async function loadChutesModels() {
-    if (!secret_state[SECRET_KEYS.CHUTES]) {
-        console.debug('Chutes API key is not set.');
-        return [];
-    }
-
-    const result = await fetch('/api/sd/chutes/models', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (result.ok) {
-        const models = await result.json();
-        console.debug('Loaded Chutes image models:', models);
-        return models;
-    }
-
-    console.warn('Failed to load Chutes models:', result.status);
-    return [];
-}
-
-async function loadElectronHubModels() {
-    if (!secret_state[SECRET_KEYS.ELECTRONHUB]) {
-        console.debug('Electron Hub API key is not set.');
-        return [];
-    }
-
-    const result = await fetch('/api/sd/electronhub/models', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    function getModelName(model) {
-        const name = String(model?.name || model?.id || '');
-        const premium = model?.premium_model ? ' | Premium' : '';
-        let price = 'Unknown';
-        if (model?.pricing?.type === 'per_image') {
-            const coeff = Number(model.pricing.coefficient);
-            if (!isNaN(coeff)) {
-                price = `$${coeff}/image`;
-            }
-        }
-        return `${name} | ${price}${premium}`;
-    }
-
-    if (result.ok) {
-        /** @type {any[]} */
-        const data = await result.json();
-        return Array.isArray(data) ? data.map(m => ({ ...m, text: getModelName(m) })) : [];
-    }
-
-    return [];
-}
-
-async function loadNanoGPTModels() {
-    if (!secret_state[SECRET_KEYS.NANOGPT]) {
-        console.debug('NanoGPT API key is not set.');
-        return [];
-    }
-
-    const result = await fetch('/api/sd/nanogpt/models', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (result.ok) {
-        return await result.json();
-    }
-
-    return [];
-}
-
-async function loadHordeModels() {
-    const result = await fetch('/api/horde/sd-models', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-
-    if (result.ok) {
-        const data = await result.json();
-        data.sort((a, b) => b.count - a.count);
-        return data.map(x => ({
-            value: x.name,
-            text: `${x.name} (ETA: ${x.eta}s, Queue: ${x.queued}, Workers: ${x.count})`,
-        }));
-    }
-
-    return [];
-}
-
-async function loadExtrasModels() {
-    if (!modules.includes('sd')) {
-        return [];
-    }
-
-    const url = new URL(getApiUrl());
-    url.pathname = '/api/image/model';
-    const getCurrentModelResult = await doExtrasFetch(url);
-
-    if (getCurrentModelResult.ok) {
-        const data = await getCurrentModelResult.json();
-        extension_settings.sd.model = data.model;
-    }
-
-    url.pathname = '/api/image/models';
-    const getModelsResult = await doExtrasFetch(url);
-
-    if (getModelsResult.ok) {
-        const data = await getModelsResult.json();
-        return data.models.map(x => ({ value: x, text: x }));
-    }
-
-    return [];
 }
 
 async function loadAutoModels() {
@@ -2411,36 +1753,6 @@ async function loadDrawthingsModels() {
     }
 }
 
-async function loadOpenAiModels() {
-    return [
-        { value: 'gpt-image-1.5', text: 'gpt-image-1.5' },
-        { value: 'gpt-image-1-mini', text: 'gpt-image-1-mini' },
-        { value: 'gpt-image-1', text: 'gpt-image-1' },
-        { value: 'chatgpt-image-latest', text: 'chatgpt-image-latest' },
-        { value: 'dall-e-3', text: 'dall-e-3' },
-        { value: 'dall-e-2', text: 'dall-e-2' },
-        { value: 'sora-2', text: 'sora-2' },
-        { value: 'sora-2-pro', text: 'sora-2-pro' },
-    ];
-}
-
-async function loadAimlapiModels() {
-    $('#sd_aimlapi_key').toggleClass('success', !!secret_state[SECRET_KEYS.AIMLAPI]);
-
-    const result = await fetch('/api/sd/aimlapi/models', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (!result.ok) {
-        return [];
-    }
-
-    const json = await result.json();
-
-    return (json.data || []);
-}
-
 async function loadVladModels() {
     if (!extension_settings.sd.vlad_url) {
         return [];
@@ -2483,97 +1795,7 @@ async function loadVladModels() {
     }
 }
 
-async function loadNovelModels() {
-    return [
-        {
-            value: 'nai-diffusion-4-5-full',
-            text: 'NAI Diffusion Anime V4.5 (Full)',
-        },
-        {
-            value: 'nai-diffusion-4-5-curated',
-            text: 'NAI Diffusion Anime V4.5 (Curated)',
-        },
-        {
-            value: 'nai-diffusion-4-full',
-            text: 'NAI Diffusion Anime V4 (Full)',
-        },
-        {
-            value: 'nai-diffusion-4-curated-preview',
-            text: 'NAI Diffusion Anime V4 (Curated)',
-        },
-        {
-            value: 'nai-diffusion-3',
-            text: 'NAI Diffusion Anime V3',
-        },
-        {
-            value: 'nai-diffusion-2',
-            text: 'NAI Diffusion Anime V2',
-        },
-        {
-            value: 'nai-diffusion-furry-3',
-            text: 'NAI Diffusion Furry V3',
-        },
-    ];
-}
-
-async function loadGoogleModels() {
-    return [
-        'imagen-4.0-generate-001',
-        'imagen-4.0-ultra-generate-001',
-        'imagen-4.0-fast-generate-001',
-        'imagen-4.0-generate-preview-06-06',
-        'imagen-4.0-fast-generate-preview-06-06',
-        'imagen-4.0-ultra-generate-preview-06-06',
-        'imagen-3.0-generate-002',
-        'imagen-3.0-generate-001',
-        'imagen-3.0-fast-generate-001',
-        'imagen-3.0-capability-001',
-        'imagegeneration@006',
-        'imagegeneration@005',
-        'imagegeneration@002',
-        'veo-3.1-generate-preview',
-        'veo-3.1-fast-generate-preview',
-        'veo-3.0-generate-001',
-        'veo-3.0-fast-generate-001',
-        'veo-2.0-generate-001',
-        'veo-2.0-generate-exp',
-        'veo-2.0-generate-preview',
-    ].map(name => ({ value: name, text: name }));
-}
-
-async function loadZaiModels() {
-    return [
-        { value: 'glm-image', text: 'GLM-Image' },
-        { value: 'cogview-4-250304', text: 'CogView-4' },
-        { value: 'cogvideox-3', text: 'CogVideoX-3' },
-        { value: 'viduq1-text', text: 'Viduq1-Text' },
-    ];
-}
-
-async function loadOpenRouterModels() {
-    const result = await fetch('/api/openrouter/models/image', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (result.ok) {
-        return await result.json();
-    }
-
-    return [];
-}
-
-function loadNovelSchedulers() {
-    return ['karras', 'native', 'exponential', 'polyexponential'];
-}
-
 async function loadComfyModels() {
-    if (extension_settings.sd.comfy_type === comfyTypes.runpod_serverless) {
-        $('#sd_runpod_key').toggleClass('success', !!secret_state[SECRET_KEYS.COMFY_RUNPOD]);
-        return [
-            { value: '', text: 'N/A' },
-        ];
-    }
     if (!extension_settings.sd.comfy_url) {
         return [];
     }
@@ -2600,76 +1822,16 @@ async function loadSchedulers() {
     let schedulers = [];
 
     switch (extension_settings.sd.source) {
-        case sources.extras:
-            schedulers = ['N/A'];
-            break;
-        case sources.horde:
-            schedulers = ['N/A'];
-            break;
         case sources.auto:
             schedulers = await getAutoRemoteSchedulers();
             break;
         case sources.sdcpp:
             schedulers = await loadSdcppSchedulers();
             break;
-        case sources.novel:
-            schedulers = loadNovelSchedulers();
-            break;
-        case sources.vlad:
-            schedulers = ['N/A'];
-            break;
-        case sources.drawthings:
-            schedulers = ['N/A'];
-            break;
-        case sources.openai:
-            schedulers = ['N/A'];
-            break;
-        case sources.aimlapi:
-            schedulers = ['N/A'];
-            break;
-        case sources.togetherai:
-            schedulers = ['N/A'];
-            break;
-        case sources.pollinations:
-            schedulers = ['N/A'];
-            break;
         case sources.comfy:
             schedulers = await loadComfySchedulers();
             break;
-        case sources.stability:
-            schedulers = ['N/A'];
-            break;
-        case sources.huggingface:
-            schedulers = ['N/A'];
-            break;
-        case sources.chutes:
-            schedulers = ['N/A'];
-            break;
-        case sources.electronhub:
-            schedulers = ['N/A'];
-            break;
-        case sources.nanogpt:
-            schedulers = ['N/A'];
-            break;
-        case sources.bfl:
-            schedulers = ['N/A'];
-            break;
-        case sources.falai:
-            schedulers = ['N/A'];
-            break;
-        case sources.xai:
-            schedulers = ['N/A'];
-            break;
-        case sources.google:
-            schedulers = ['N/A'];
-            break;
-        case sources.zai:
-            schedulers = ['N/A'];
-            break;
-        case sources.openrouter:
-            schedulers = ['N/A'];
-            break;
-        case sources.workersai:
+        default:
             schedulers = ['N/A'];
             break;
     }
@@ -2689,9 +1851,6 @@ async function loadSchedulers() {
 }
 
 async function loadComfySchedulers() {
-    if (extension_settings.sd.comfy_type === comfyTypes.runpod_serverless) {
-        return ['N/A'];
-    }
     if (!extension_settings.sd.comfy_url) {
         return [];
     }
@@ -2723,76 +1882,13 @@ async function loadVaes() {
     let vaes = [];
 
     switch (extension_settings.sd.source) {
-        case sources.extras:
-            vaes = ['N/A'];
-            break;
-        case sources.horde:
-            vaes = ['N/A'];
-            break;
         case sources.auto:
             vaes = await loadAutoVaes();
-            break;
-        case sources.sdcpp:
-            vaes = ['N/A'];
-            break;
-        case sources.novel:
-            vaes = ['N/A'];
-            break;
-        case sources.vlad:
-            vaes = ['N/A'];
-            break;
-        case sources.drawthings:
-            vaes = ['N/A'];
-            break;
-        case sources.openai:
-            vaes = ['N/A'];
-            break;
-        case sources.aimlapi:
-            vaes = ['N/A'];
-            break;
-        case sources.togetherai:
-            vaes = ['N/A'];
-            break;
-        case sources.pollinations:
-            vaes = ['N/A'];
             break;
         case sources.comfy:
             vaes = await loadComfyVaes();
             break;
-        case sources.stability:
-            vaes = ['N/A'];
-            break;
-        case sources.huggingface:
-            vaes = ['N/A'];
-            break;
-        case sources.chutes:
-            vaes = ['N/A'];
-            break;
-        case sources.electronhub:
-            vaes = ['N/A'];
-            break;
-        case sources.nanogpt:
-            vaes = ['N/A'];
-            break;
-        case sources.bfl:
-            vaes = ['N/A'];
-            break;
-        case sources.falai:
-            vaes = ['N/A'];
-            break;
-        case sources.xai:
-            vaes = ['N/A'];
-            break;
-        case sources.google:
-            vaes = ['N/A'];
-            break;
-        case sources.zai:
-            vaes = ['N/A'];
-            break;
-        case sources.openrouter:
-            vaes = ['N/A'];
-            break;
-        case sources.workersai:
+        default:
             vaes = ['N/A'];
             break;
     }
@@ -2836,9 +1932,6 @@ async function loadAutoVaes() {
 }
 
 async function loadComfyVaes() {
-    if (extension_settings.sd.comfy_type === comfyTypes.runpod_serverless) {
-        return ['N/A'];
-    }
     if (!extension_settings.sd.comfy_url) {
         return [];
     }
@@ -3370,83 +2463,18 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
 
     try {
         switch (extension_settings.sd.source) {
-            case sources.extras:
-                result = await generateExtrasImage(prefixedPrompt, negativePrompt, signal);
-                break;
-            case sources.horde:
-                result = await generateHordeImage(prefixedPrompt, negativePrompt, signal);
-                break;
             case sources.vlad:
+            case sources.auto:
                 result = await generateAutoImage(prefixedPrompt, negativePrompt, signal);
                 break;
             case sources.drawthings:
                 result = await generateDrawthingsImage(prefixedPrompt, negativePrompt, signal);
                 break;
-            case sources.auto:
-                result = await generateAutoImage(prefixedPrompt, negativePrompt, signal);
-                break;
             case sources.sdcpp:
                 result = await generateSdcppImage(prefixedPrompt, negativePrompt, signal);
                 break;
-            case sources.novel:
-                result = await generateNovelImage(prefixedPrompt, negativePrompt, signal);
-                break;
-            case sources.openai:
-                result = await generateOpenAiImage(prefixedPrompt, signal);
-                break;
-            case sources.aimlapi:
-                result = await generateAimlapiImage(prefixedPrompt, signal);
-                break;
             case sources.comfy:
-                switch (extension_settings.sd.comfy_type) {
-                    case comfyTypes.runpod_serverless:
-                        result = await generateComfyRunPodImage(prefixedPrompt, negativePrompt, signal);
-                        break;
-                    case comfyTypes.standard:
-                        result = await generateComfyImage(prefixedPrompt, negativePrompt, signal);
-                        break;
-                    default:
-                        throw new Error('Unknown comfyUI server type.');
-                }
-                break;
-            case sources.togetherai:
-                result = await generateTogetherAIImage(prefixedPrompt, negativePrompt, signal);
-                break;
-            case sources.pollinations:
-                result = await generatePollinationsImage(prefixedPrompt, negativePrompt, signal);
-                break;
-            case sources.stability:
-                result = await generateStabilityImage(prefixedPrompt, negativePrompt, signal);
-                break;
-            case sources.huggingface:
-                result = await generateHuggingFaceImage(prefixedPrompt, signal);
-                break;
-            case sources.chutes:
-                result = await generateChutesImage(prefixedPrompt, negativePrompt, signal);
-                break;
-            case sources.electronhub:
-                result = await generateElectronHubImage(prefixedPrompt, signal);
-                break;
-            case sources.nanogpt:
-                result = await generateNanoGPTImage(prefixedPrompt, negativePrompt, signal);
-                break;
-            case sources.bfl:
-                result = await generateBflImage(prefixedPrompt, signal);
-                break;
-            case sources.falai:
-                result = await generateFalaiImage(prefixedPrompt, negativePrompt, signal);
-                break;
-            case sources.xai:
-                result = await generateXAIImage(prefixedPrompt, negativePrompt, signal);
-                break;
-            case sources.google:
-                result = await generateGoogleImage(prefixedPrompt, negativePrompt, signal);
-                break;
-            case sources.zai:
-                result = await generateZaiImage(prefixedPrompt, signal);
-                break;
-            case sources.openrouter:
-                result = await generateOpenRouterImage(prefixedPrompt, signal);
+                result = await generateComfyImage(prefixedPrompt, negativePrompt, signal);
                 break;
             case sources.workersai:
                 result = await generateWorkersAIImage(prefixedPrompt, negativePrompt, signal);
@@ -3481,326 +2509,6 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
         ? await callback(prompt, base64Image, generationType, additionalNegativePrefix, initiator, prefixedPrompt, result.format)
         : await sendMessage(prompt, base64Image, generationType, additionalNegativePrefix, initiator, prefixedPrompt, result.format);
     return base64Image;
-}
-
-/**
- * Generates an image using the TogetherAI API.
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {string} negativePrompt - The instruction used to restrict the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateTogetherAIImage(prompt, negativePrompt, signal) {
-    const result = await fetch('/api/sd/together/generate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            prompt: prompt,
-            negative_prompt: negativePrompt,
-            model: extension_settings.sd.model,
-            steps: extension_settings.sd.steps,
-            width: extension_settings.sd.width,
-            height: extension_settings.sd.height,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-        }),
-    });
-
-    if (result.ok) {
-        return await result.json();
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an image using the Pollinations API.
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {string} negativePrompt - The instruction used to restrict the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generatePollinationsImage(prompt, negativePrompt, signal) {
-    const result = await fetch('/api/sd/pollinations/generate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            prompt: prompt,
-            negative_prompt: negativePrompt,
-            model: extension_settings.sd.model,
-            width: extension_settings.sd.width,
-            height: extension_settings.sd.height,
-            enhance: extension_settings.sd.pollinations_enhance,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: data?.format, data: data?.image };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an "extras" image using a provided prompt and other settings.
- *
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {string} negativePrompt - The instruction used to restrict the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateExtrasImage(prompt, negativePrompt, signal) {
-    const url = new URL(getApiUrl());
-    url.pathname = '/api/image';
-    const result = await doExtrasFetch(url, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        signal: signal,
-        body: JSON.stringify({
-            prompt: prompt,
-            sampler: extension_settings.sd.sampler,
-            steps: extension_settings.sd.steps,
-            scale: extension_settings.sd.scale,
-            width: extension_settings.sd.width,
-            height: extension_settings.sd.height,
-            negative_prompt: negativePrompt,
-            restore_faces: !!extension_settings.sd.restore_faces,
-            enable_hr: !!extension_settings.sd.enable_hr,
-            karras: !!extension_settings.sd.horde_karras,
-            hr_upscaler: extension_settings.sd.hr_upscaler,
-            hr_scale: extension_settings.sd.hr_scale,
-            denoising_strength: extension_settings.sd.denoising_strength,
-            hr_second_pass_steps: extension_settings.sd.hr_second_pass_steps,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'jpg', data: data.image };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Gets an aspect ratio for Stability that is the closest to the given width and height.
- * @param {number} width Target width
- * @param {number} height Target height
- * @param {'google'|'stability'|'zai'} source Source of the request, used to determine aspect ratio
- * @returns {string} Closest aspect ratio as a string
- */
-function getClosestAspectRatio(width, height, source) {
-    function getAspectRatios() {
-        switch (source) {
-            case 'stability':
-                return {
-                    '16:9': 16 / 9,
-                    '1:1': 1,
-                    '21:9': 21 / 9,
-                    '2:3': 2 / 3,
-                    '3:2': 3 / 2,
-                    '4:5': 4 / 5,
-                    '5:4': 5 / 4,
-                    '9:16': 9 / 16,
-                    '9:21': 9 / 21,
-                };
-            case 'google':
-                return {
-                    '1:1': 1,
-                    '16:9': 16 / 9,
-                    '9:16': 9 / 16,
-                    '4:3': 4 / 3,
-                    '3:4': 3 / 4,
-                };
-            case 'zai':
-                return {
-                    '1:1': 1,
-                    '16:9': 16 / 9,
-                    '9:16': 9 / 16,
-                };
-            default:
-                console.warn(`Unknown source "${source}" for aspect ratio calculation.`);
-                return null;
-        }
-    }
-
-    const aspectRatios = getAspectRatios() || { '1:1': 1 };
-
-    const aspectRatio = width / height;
-
-    let closestAspectRatio = Object.keys(aspectRatios)[0];
-    let minDiff = Math.abs(aspectRatio - aspectRatios[closestAspectRatio]);
-
-    for (const key in aspectRatios) {
-        const diff = Math.abs(aspectRatio - aspectRatios[key]);
-        if (diff < minDiff) {
-            minDiff = diff;
-            closestAspectRatio = key;
-        }
-    }
-
-    return closestAspectRatio;
-}
-
-/**
- * Get closest size for Electron Hub
- * @param {number} width - The width of the image
- * @param {number} height - The height of the image
- * @param {string[]} sizes - Available sizes
- * @returns {Promise<string>} - The closest size
- */
-async function getClosestSize(width, height, sizes = []) {
-    const sizesData = [];
-
-    if (Array.isArray(sizes) && sizes.length > 0) {
-        sizesData.push(...sizes);
-    } else if (extension_settings.sd.source === sources.electronhub) {
-        const response = await fetch('/api/sd/electronhub/sizes', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                model: extension_settings.sd.model,
-            }),
-        });
-        if (!response.ok) {
-            const text = await response.text();
-            throw new Error(text);
-        }
-        const result = await response.json();
-        sizesData.push(...result.sizes);
-    } else {
-        return null;
-    }
-
-    const targetWidth = Number(width);
-    const targetHeight = Number(height);
-
-    if (isNaN(targetWidth) || isNaN(targetHeight)) {
-        return null;
-    }
-
-    const targetAspect = targetWidth / targetHeight;
-    const targetResolution = targetWidth * targetHeight;
-
-    const closestSize = sizesData.reduce((closest, size) => {
-        if (!size || typeof size !== 'string') {
-            return closest;
-        }
-        const sizeParts = size.split('x');
-        if (sizeParts.length !== 2) {
-            return closest;
-        }
-
-        const sizeWidth = Number(sizeParts[0]);
-        const sizeHeight = Number(sizeParts[1]);
-
-        if (isNaN(sizeWidth) || isNaN(sizeHeight)) {
-            return closest;
-        }
-
-        const aspectDiff = Math.abs((sizeWidth / sizeHeight) - targetAspect) / targetAspect;
-        const resolutionDiff = Math.abs(sizeWidth * sizeHeight - targetResolution) / targetResolution;
-        const diff = aspectDiff + resolutionDiff;
-
-        return diff < closest.diff ? { size, diff } : closest;
-    }, { size: null, diff: Infinity });
-
-    const size = closestSize.size;
-    return size;
-}
-
-/**
- * Generates an image using Stability AI.
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {string} negativePrompt - The instruction used to restrict the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateStabilityImage(prompt, negativePrompt, signal) {
-    const IMAGE_FORMAT = 'png';
-    const PROMPT_LIMIT = 10000;
-
-    try {
-        const response = await fetch('/api/sd/stability/generate', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            signal: signal,
-            body: JSON.stringify({
-                model: extension_settings.sd.model,
-                payload: {
-                    prompt: prompt.slice(0, PROMPT_LIMIT),
-                    negative_prompt: negativePrompt.slice(0, PROMPT_LIMIT),
-                    aspect_ratio: getClosestAspectRatio(extension_settings.sd.width, extension_settings.sd.height, 'stability'),
-                    seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-                    style_preset: extension_settings.sd.stability_style_preset,
-                    output_format: IMAGE_FORMAT,
-                },
-            }),
-        });
-
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-        }
-
-        const base64Image = await response.text();
-
-        return {
-            format: IMAGE_FORMAT,
-            data: base64Image,
-        };
-    } catch (error) {
-        console.error('Error generating image with Stability AI:', error);
-        throw error;
-    }
-}
-
-/**
- * Generates a "horde" image using the provided prompt and configuration settings.
- *
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {string} negativePrompt - The instruction used to restrict the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateHordeImage(prompt, negativePrompt, signal) {
-    const result = await fetch('/api/horde/generate-image', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            prompt: prompt,
-            sampler: extension_settings.sd.sampler,
-            steps: extension_settings.sd.steps,
-            scale: extension_settings.sd.scale,
-            width: extension_settings.sd.width,
-            height: extension_settings.sd.height,
-            negative_prompt: negativePrompt,
-            model: extension_settings.sd.model,
-            nsfw: extension_settings.sd.horde_nsfw,
-            restore_faces: !!extension_settings.sd.restore_faces,
-            enable_hr: !!extension_settings.sd.enable_hr,
-            sanitize: !!extension_settings.sd.horde_sanitize,
-            clip_skip: extension_settings.sd.clip_skip,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.text();
-        return { format: 'webp', data: data };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
 }
 
 /**
@@ -3970,267 +2678,12 @@ async function generateDrawthingsImage(prompt, negativePrompt, signal) {
 }
 
 /**
- * Generates an image in NovelAI API using the provided prompt and configuration settings.
+ * Generates an image in local ComfyUI using the provided prompt and configuration settings.
  *
  * @param {string} prompt - The main instruction used to guide the image generation.
  * @param {string} negativePrompt - The instruction used to restrict the image generation.
  * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateNovelImage(prompt, negativePrompt, signal) {
-    const { steps, width, height, sm, sm_dyn } = getNovelParams();
-
-    const result = await fetch('/api/novelai/generate-image', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            prompt: prompt,
-            model: extension_settings.sd.model,
-            sampler: extension_settings.sd.sampler,
-            scheduler: extension_settings.sd.scheduler,
-            steps: steps,
-            scale: extension_settings.sd.scale,
-            width: width,
-            height: height,
-            negative_prompt: negativePrompt,
-            upscale_ratio: extension_settings.sd.hr_scale,
-            decrisper: extension_settings.sd.novel_decrisper,
-            variety_boost: extension_settings.sd.novel_variety_boost,
-            sm: sm,
-            sm_dyn: sm_dyn,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.text();
-        return { format: 'png', data: data };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Adjusts extension parameters for NovelAI. Applies Anlas guard if needed.
- * @returns {{steps: number, width: number, height: number, sm: boolean, sm_dyn: boolean}} - A tuple of parameters for NovelAI API.
- */
-function getNovelParams() {
-    let steps = Math.min(extension_settings.sd.steps, 50);
-    let width = extension_settings.sd.width;
-    let height = extension_settings.sd.height;
-    let sm = extension_settings.sd.novel_sm;
-    let sm_dyn = extension_settings.sd.novel_sm_dyn;
-
-    // If a source was never changed after the scheduler setting was added, we need to set it to 'karras' for compatibility.
-    const schedulers = loadNovelSchedulers();
-    if (!schedulers.includes(extension_settings.sd.scheduler)) {
-        extension_settings.sd.scheduler = 'karras';
-    }
-
-    if (extension_settings.sd.sampler === 'ddim' ||
-        ['nai-diffusion-4-curated-preview', 'nai-diffusion-4-full'].includes(extension_settings.sd.model)) {
-        sm = false;
-        sm_dyn = false;
-    }
-
-    // Don't apply Anlas guard if it's disabled.
-    if (!extension_settings.sd.novel_anlas_guard) {
-        return { steps, width, height, sm, sm_dyn };
-    }
-
-    const MAX_STEPS = 28;
-    const MAX_PIXELS = 1024 * 1024;
-
-    if (width * height > MAX_PIXELS) {
-        const ratio = Math.sqrt(MAX_PIXELS / (width * height));
-
-        // Calculate new width and height while maintaining aspect ratio.
-        let newWidth = Math.round(width * ratio);
-        let newHeight = Math.round(height * ratio);
-
-        // Ensure new dimensions are multiples of 64. If not, reduce accordingly.
-        if (newWidth % 64 !== 0) {
-            newWidth = newWidth - newWidth % 64;
-        }
-
-        if (newHeight % 64 !== 0) {
-            newHeight = newHeight - newHeight % 64;
-        }
-
-        // If total pixel count after rounding still exceeds MAX_PIXELS, decrease dimension size by 64 accordingly.
-        while (newWidth * newHeight > MAX_PIXELS) {
-            if (newWidth > newHeight) {
-                newWidth -= 64;
-            } else {
-                newHeight -= 64;
-            }
-        }
-
-        console.log(`Anlas Guard: Image size (${width}x${height}) > ${MAX_PIXELS}, reducing size to ${newWidth}x${newHeight}`);
-        width = newWidth;
-        height = newHeight;
-    }
-
-    if (steps > MAX_STEPS) {
-        console.log(`Anlas Guard: Steps (${steps}) > ${MAX_STEPS}, reducing steps to ${MAX_STEPS}`);
-        steps = MAX_STEPS;
-    }
-
-    return { steps, width, height, sm, sm_dyn };
-}
-
-/**
- * Generates an image in OpenAI API using the provided prompt and configuration settings.
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateOpenAiImage(prompt, signal) {
-    const dalle2PromptLimit = 1000;
-    const dalle3PromptLimit = 4000;
-    const gptImgPromptLimit = 32000;
-
-    const isDalle2 = /dall-e-2/.test(extension_settings.sd.model);
-    const isDalle3 = /dall-e-3/.test(extension_settings.sd.model);
-    const isGptImg = /gpt-image-(1|latest)/.test(extension_settings.sd.model);
-    const isSora2 = /sora-2/.test(extension_settings.sd.model);
-
-    if (isDalle2 && prompt.length > dalle2PromptLimit) {
-        prompt = prompt.substring(0, dalle2PromptLimit);
-    }
-
-    if (isDalle3 && prompt.length > dalle3PromptLimit) {
-        prompt = prompt.substring(0, dalle3PromptLimit);
-    }
-
-    if (isGptImg && prompt.length > gptImgPromptLimit) {
-        prompt = prompt.substring(0, gptImgPromptLimit);
-    }
-
-    let width = 1024;
-    let height = 1024;
-    let aspectRatio = extension_settings.sd.width / extension_settings.sd.height;
-
-    if (isDalle3 && aspectRatio < 1) {
-        height = 1792;
-    }
-
-    if (isDalle3 && aspectRatio > 1) {
-        width = 1792;
-    }
-
-    if (isGptImg && aspectRatio < 1) {
-        height = 1536;
-    }
-
-    if (isGptImg && aspectRatio > 1) {
-        width = 1536;
-    }
-
-    if (isDalle2 && (extension_settings.sd.width <= 512 && extension_settings.sd.height <= 512)) {
-        width = 512;
-        height = 512;
-    }
-
-    if (isSora2) {
-        width = aspectRatio >= 1 ? 1280 : 720;
-        height = aspectRatio >= 1 ? 720 : 1280;
-
-        const videoResult = await fetch('/api/openai/generate-video', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            signal: signal,
-            body: JSON.stringify({
-                prompt: prompt,
-                model: extension_settings.sd.model,
-                size: `${width}x${height}`,
-                seconds: extension_settings.sd.openai_duration,
-            }),
-        });
-
-        if (!videoResult.ok) {
-            throw new Error(await videoResult.text());
-        }
-
-        const { format, data } = await videoResult.json();
-        return { format, data };
-    }
-
-    const result = await fetch('/api/openai/generate-image', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            prompt: prompt,
-            model: extension_settings.sd.model,
-            size: `${width}x${height}`,
-            n: 1,
-            quality: isDalle3 ? extension_settings.sd.openai_quality : (isGptImg ? extension_settings.sd.openai_quality_gpt : undefined),
-            style: isDalle3 ? extension_settings.sd.openai_style : undefined,
-            response_format: isDalle2 || isDalle3 ? 'b64_json' : undefined,
-            moderation: isGptImg ? 'low' : undefined,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'png', data: data?.data[0]?.b64_json };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Universal image generation via AIMLAPI:
- * - Builds the right request body for any model (OpenAI vs SD/Flux/Recraft).
- * - Extracts the URL or base64 response.
- * - If it’s a URL, fetches the image and converts to base64.
- * - Returns { format: 'png', data: '<base64 string>' }, ready for saveBase64AsFile().
- */
-async function generateAimlapiImage(prompt, signal) {
-    const model = extension_settings.sd.model.toLowerCase();
-    const isSdLike =
-        model.startsWith('flux/') ||
-        model.startsWith('stable') ||
-        model === 'recraft-v3' ||
-        model === 'triposr';
-
-    const body = { prompt, model };
-    if (isSdLike) {
-        body.steps = clamp(extension_settings.sd.steps, 1, 50);
-        body.guidance = clamp(extension_settings.sd.scale, 1.5, 5);
-        body.width = clamp(extension_settings.sd.width, 256, 1440);
-        body.height = clamp(extension_settings.sd.height, 256, 1440);
-        if (extension_settings.sd.seed >= 0) body.seed = extension_settings.sd.seed;
-    } else {
-        body.n = 1;
-        body.size = `${extension_settings.sd.width}x${extension_settings.sd.height}`;
-        body.quality = extension_settings.sd.openai_quality;
-        body.style = extension_settings.sd.openai_style;
-    }
-
-    const res = await fetch('/api/sd/aimlapi/generate-image', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal,
-        body: JSON.stringify(body),
-    });
-    if (!res.ok) throw new Error(await res.text());
-
-    const { format, data } = await res.json();
-    return { format, data };
-}
-
-/**
- * Generates an image in local ComfyUI or serverless runpod using the provided prompt and configuration settings.
- *
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {string} negativePrompt - The instruction used to restrict the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @param {string} basePath - ST server endpoint for the service. '/api/sd/comfy' for local, '/api/sd/comfyrunpod' for serverless.
+ * @param {string} basePath - ST server endpoint for the service ('/api/sd/comfy').
  * @param {string[]} placeholders - Array of substitutions to apply to the workflow.
  * @param {string} url - The url of the service to call. Passed to ST server.
  * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
@@ -4329,414 +2782,6 @@ async function generateComfyImage(prompt, negativePrompt, signal) {
         'height',
     ];
     return generateComfyImageCommon(prompt, negativePrompt, signal, '/api/sd/comfy', placeholders, extension_settings.sd.comfy_url);
-}
-
-/**
- * Generates an image using ComfyUI through serverless runpod endpoint using the provided prompt and configuration settings.
- *
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {string} negativePrompt - The instruction used to restrict the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateComfyRunPodImage(prompt, negativePrompt, signal) {
-    const placeholders = [
-        'steps',
-        'scale',
-        'width',
-        'height',
-    ];
-
-    return generateComfyImageCommon(prompt, negativePrompt, signal, '/api/sd/comfyrunpod', placeholders, extension_settings.sd.comfy_runpod_url);
-}
-
-/**
- * Generates an image in Hugging Face Inference API using the provided prompt and configuration settings (model selected).
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateHuggingFaceImage(prompt, signal) {
-    const result = await fetch('/api/sd/huggingface/generate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            model: extension_settings.sd.huggingface_model_id,
-            prompt: prompt,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'jpg', data: data.image };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an image using the Chutes API.
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {string} negativePrompt - The instruction used to restrict the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateChutesImage(prompt, negativePrompt, signal) {
-    const result = await fetch('/api/sd/chutes/generate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            model: extension_settings.sd.model,
-            prompt: prompt,
-            negative_prompt: negativePrompt,
-            width: extension_settings.sd.width,
-            height: extension_settings.sd.height,
-            steps: extension_settings.sd.steps,
-            guidance_scale: extension_settings.sd.scale,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'jpg', data: data.image };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an image using the Electron Hub API.
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateElectronHubImage(prompt, signal) {
-    const size = await getClosestSize(extension_settings.sd.width, extension_settings.sd.height);
-
-    const result = await fetch('/api/sd/electronhub/generate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            model: extension_settings.sd.model,
-            prompt: prompt,
-            size: size,
-            quality: String(extension_settings.sd.electronhub_quality || '').trim() || undefined,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'jpg', data: data.image };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an image using the NanoGPT API.
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {string} negativePrompt - The instruction used to restrict the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateNanoGPTImage(prompt, negativePrompt, signal) {
-    const result = await fetch('/api/sd/nanogpt/generate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            model: extension_settings.sd.model,
-            prompt: prompt,
-            negative_prompt: negativePrompt,
-            num_steps: parseInt(extension_settings.sd.steps),
-            scale: parseFloat(extension_settings.sd.scale),
-            width: parseInt(extension_settings.sd.width),
-            height: parseInt(extension_settings.sd.height),
-            resolution: `${extension_settings.sd.width}x${extension_settings.sd.height}`,
-            showExplicitContent: true,
-            nImages: 1,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'jpg', data: data.image };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an image using the BFL API.
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateBflImage(prompt, signal) {
-    const result = await fetch('/api/sd/bfl/generate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            prompt: prompt,
-            model: extension_settings.sd.model,
-            steps: clamp(extension_settings.sd.steps, 1, 50),
-            guidance: clamp(extension_settings.sd.scale, 1.5, 5),
-            width: clamp(extension_settings.sd.width, 256, 1440),
-            height: clamp(extension_settings.sd.height, 256, 1440),
-            prompt_upsampling: !!extension_settings.sd.bfl_upsampling,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'jpg', data: data.image };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an image using the xAI API.
- * @param {string} prompt The main instruction used to guide the image generation.
- * @param {string} _negativePrompt Negative prompt is not used in this API
- * @param {AbortSignal} signal An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} A promise that resolves when the image generation and processing are complete.
- */
-async function generateXAIImage(prompt, _negativePrompt, signal) {
-    const result = await fetch('/api/sd/xai/generate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            prompt: prompt,
-            model: extension_settings.sd.model,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'jpg', data: data.image };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an image using the FAL.AI API.
- * @param {string} prompt - The main instruction used to guide the image generation.
- * @param {string} negativePrompt - The negative prompt used to guide the image generation.
- * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
- */
-async function generateFalaiImage(prompt, negativePrompt, signal) {
-    const result = await fetch('/api/sd/falai/generate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            prompt: prompt,
-            negative_prompt: negativePrompt,
-            model: extension_settings.sd.model,
-            steps: clamp(extension_settings.sd.steps, 1, 50),
-            guidance: clamp(extension_settings.sd.scale, 1.5, 5),
-            width: clamp(extension_settings.sd.width, 256, 1440),
-            height: clamp(extension_settings.sd.height, 256, 1440),
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'jpg', data: data.image };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an image using the Google Vertex AI API.
- * @param {string} prompt The main instruction used to guide the image generation.
- * @param {string} negativePrompt The instruction used to restrict the image generation.
- * @param {AbortSignal} signal An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} A promise that resolves when the image generation and processing are complete.
- */
-async function generateGoogleImage(prompt, negativePrompt, signal) {
-    const isVeo = /^veo-/.test(extension_settings.sd.model);
-
-    if (isVeo) {
-        const aspectRatio = extension_settings.sd.width / extension_settings.sd.height;
-        const maxPromptLength = 3000; // 1024 tokens approx.
-        const videoResult = await fetch('/api/google/generate-video', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            signal: signal,
-            body: JSON.stringify({
-                prompt: prompt.slice(0, maxPromptLength),
-                aspect_ratio: aspectRatio >= 1 ? '16:9' : '9:16',
-                seconds: extension_settings.sd.google_duration,
-                negative_prompt: negativePrompt,
-                model: extension_settings.sd.model,
-                api: extension_settings.sd.google_api || 'makersuite',
-                seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-                vertexai_auth_mode: oai_settings.vertexai_auth_mode,
-                vertexai_region: oai_settings.vertexai_region,
-                vertexai_express_project_id: oai_settings.vertexai_express_project_id,
-            }),
-        });
-
-        if (!videoResult.ok) {
-            const text = await videoResult.text();
-            throw new Error(text);
-        }
-
-        const data = await videoResult.json();
-        return { format: 'mp4', data: data.video };
-    }
-
-    const result = await fetch('/api/google/generate-image', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            prompt: prompt,
-            aspect_ratio: getClosestAspectRatio(extension_settings.sd.width, extension_settings.sd.height, 'google'),
-            negative_prompt: negativePrompt,
-            model: extension_settings.sd.model,
-            enhance: extension_settings.sd.google_enhance,
-            api: extension_settings.sd.google_api || 'makersuite',
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-            vertexai_auth_mode: oai_settings.vertexai_auth_mode,
-            vertexai_region: oai_settings.vertexai_region,
-            vertexai_express_project_id: oai_settings.vertexai_express_project_id,
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'jpg', data: data.image };
-    } else {
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an image using the Z.AI API.
- * @param {string} prompt The main instruction used to guide the image generation.
- * @param {AbortSignal} signal An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>} A promise that resolves when the image generation and processing are complete.
- */
-async function generateZaiImage(prompt, signal) {
-    // Video generation models (CogVideoX, Viduq1)
-    if (/(cogvideox|vidu)/.test(extension_settings.sd.model)) {
-        const videoParams = {};
-        if (/cogvideox/.test(extension_settings.sd.model)) {
-            const cogVideoSizes = ['1280x720', '720x1280', '1024x1024', '1080x1920', '2048x1080', '3840x2160'];
-            videoParams.quality = extension_settings.sd.openai_quality === 'hd' ? 'quality' : 'speed';
-            videoParams.size = await getClosestSize(extension_settings.sd.width, extension_settings.sd.height, cogVideoSizes);
-        }
-        if (/vidu/.test(extension_settings.sd.model)) {
-            videoParams.aspect_ratio = getClosestAspectRatio(extension_settings.sd.width, extension_settings.sd.height, 'zai');
-        }
-
-        const videoResult = await fetch('/api/sd/zai/generate-video', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            signal: signal,
-            body: JSON.stringify({
-                prompt: prompt,
-                model: extension_settings.sd.model,
-                ...videoParams,
-            }),
-        });
-
-        if (videoResult.ok) {
-            const data = await videoResult.json();
-            return { format: data.format, data: data.video };
-        }
-
-        const text = await videoResult.text();
-        throw new Error(text);
-    } else {
-        // Image generation models (GLM-Image, CogView)
-        // GLM-Image requires multiples of 32, CogView requires multiples of 16
-        const isGlmImage = /glm-image/.test(extension_settings.sd.model);
-        const multiple = isGlmImage ? 32 : 16;
-
-        // Round width and height to nearest multiple and clamp to 512-2048 range
-        let width = clamp(Math.round(extension_settings.sd.width / multiple) * multiple, 512, 2048);
-        let height = clamp(Math.round(extension_settings.sd.height / multiple) * multiple, 512, 2048);
-
-        // CogView has a 2^21px pixel count limit, GLM-Image does not
-        if (!isGlmImage) {
-            while ((width * height) > Math.pow(2, 21)) {
-                if (width >= height) {
-                    width -= multiple;
-                } else {
-                    height -= multiple;
-                }
-            }
-        }
-
-        const result = await fetch('/api/sd/zai/generate', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            signal: signal,
-            body: JSON.stringify({
-                prompt: prompt,
-                model: extension_settings.sd.model,
-                quality: extension_settings.sd.openai_quality,
-                size: `${width}x${height}`,
-            }),
-        });
-
-        if (result.ok) {
-            const data = await result.json();
-            return { format: data.format, data: data.image };
-        }
-
-        const text = await result.text();
-        throw new Error(text);
-    }
-}
-
-/**
- * Generates an image using the OpenRouter API.
- * @param {string} prompt The main instruction used to guide the image generation.
- * @param {AbortSignal} signal An AbortSignal object that can be used to cancel the request.
- * @returns {Promise<{format: string, data: string}>}
- */
-async function generateOpenRouterImage(prompt, signal) {
-    const result = await fetch('/api/openrouter/image/generate', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        signal: signal,
-        body: JSON.stringify({
-            model: extension_settings.sd.model,
-            prompt: prompt,
-            aspect_ratio: getClosestAspectRatio(extension_settings.sd.width, extension_settings.sd.height, 'stability'),
-        }),
-    });
-
-    if (result.ok) {
-        const data = await result.json();
-        return { format: 'jpg', data: data.image };
-    }
-
-    const text = await result.text();
-    throw new Error(text);
 }
 
 async function generateWorkersAIImage(prompt, negativePrompt, signal) {
@@ -5102,10 +3147,6 @@ function hasSelectedModelOption() {
 
 function isValidState() {
     switch (extension_settings.sd.source) {
-        case sources.extras:
-            return modules.includes('sd');
-        case sources.horde:
-            return true;
         case sources.auto:
             return !!extension_settings.sd.auto_url;
         case sources.sdcpp:
@@ -5114,48 +3155,8 @@ function isValidState() {
             return !!extension_settings.sd.drawthings_url;
         case sources.vlad:
             return !!extension_settings.sd.vlad_url;
-        case sources.novel:
-            return secret_state[SECRET_KEYS.NOVEL];
-        case sources.openai:
-            return secret_state[SECRET_KEYS.OPENAI];
-        case sources.aimlapi:
-            return secret_state[SECRET_KEYS.AIMLAPI];
         case sources.comfy:
-            switch (extension_settings.sd.comfy_type) {
-                case comfyTypes.runpod_serverless:
-                    return !!extension_settings.sd.comfy_runpod_url &&
-                        secret_state[SECRET_KEYS.COMFY_RUNPOD];
-                case comfyTypes.standard:
-                    return !!extension_settings.sd.comfy_url;
-                default:
-                    return false;
-            }
-        case sources.togetherai:
-            return secret_state[SECRET_KEYS.TOGETHERAI];
-        case sources.pollinations:
-            return secret_state[SECRET_KEYS.POLLINATIONS];
-        case sources.stability:
-            return secret_state[SECRET_KEYS.STABILITY];
-        case sources.huggingface:
-            return secret_state[SECRET_KEYS.HUGGINGFACE];
-        case sources.chutes:
-            return secret_state[SECRET_KEYS.CHUTES];
-        case sources.electronhub:
-            return secret_state[SECRET_KEYS.ELECTRONHUB];
-        case sources.nanogpt:
-            return secret_state[SECRET_KEYS.NANOGPT];
-        case sources.bfl:
-            return secret_state[SECRET_KEYS.BFL];
-        case sources.falai:
-            return secret_state[SECRET_KEYS.FALAI];
-        case sources.xai:
-            return secret_state[SECRET_KEYS.XAI];
-        case sources.google:
-            return secret_state[SECRET_KEYS.MAKERSUITE] || secret_state[SECRET_KEYS.VERTEXAI] || secret_state[SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT];
-        case sources.zai:
-            return secret_state[SECRET_KEYS.ZAI];
-        case sources.openrouter:
-            return secret_state[SECRET_KEYS.OPENROUTER];
+            return !!extension_settings.sd.comfy_url;
         case sources.workersai:
             return !!oai_settings.workers_ai_account_id && !!secret_state[SECRET_KEYS.WORKERS_AI] && hasSelectedModelOption();
         default:
@@ -5842,9 +3843,6 @@ export async function init() {
     $('#sd_negative_prompt').on('input', onNegativePromptInput);
     $('#sd_width').on('input', onWidthInput);
     $('#sd_height').on('input', onHeightInput);
-    $('#sd_horde_nsfw').on('input', onHordeNsfwInput);
-    $('#sd_horde_karras').on('input', onHordeKarrasInput);
-    $('#sd_horde_sanitize').on('input', onHordeSanitizeInput);
     $('#sd_restore_faces').on('input', onRestoreFacesInput);
     $('#sd_enable_hr').on('input', onHighResFixInput);
     $('#sd_adetailer_face').on('change', onADetailerFaceChange);
@@ -5866,18 +3864,8 @@ export async function init() {
     $('#sd_hr_scale').on('input', onHrScaleInput);
     $('#sd_denoising_strength').on('input', onDenoisingStrengthInput);
     $('#sd_hr_second_pass_steps').on('input', onHrSecondPassStepsInput);
-    $('#sd_novel_anlas_guard').on('input', onNovelAnlasGuardInput);
-    $('#sd_novel_view_anlas').on('click', onViewAnlasClick);
-    $('#sd_novel_sm').on('input', onNovelSmInput);
-    $('#sd_novel_sm_dyn').on('input', onNovelSmDynInput);
-    $('#sd_novel_decrisper').on('input', onNovelDecrisperInput);
-    $('#sd_novel_variety_boost').on('input', onNovelVarietyBoostInput);
-    $('#sd_pollinations_enhance').on('input', onPollinationsEnhanceInput);
-    $('#sd_comfy_type').on('change', onComfyTypeChange);
     $('#sd_comfy_validate').on('click', validateComfyUrl);
-    $('#sd_comfy_runpod_validate').on('click', validateComfyRunPodUrl);
     $('#sd_comfy_url').on('input', onComfyUrlInput);
-    $('#sd_comfy_runpod_url').on('input', onComfyRunPodUrlInput);
     $('#sd_comfy_workflow').on('change', onComfyWorkflowChange);
     $('#sd_comfy_open_workflow_editor').on('click', onComfyOpenWorkflowEditorClick);
     $('#sd_comfy_new_workflow').on('click', onComfyNewWorkflowClick);
@@ -5889,9 +3877,6 @@ export async function init() {
     $('#sd_delete_style').on('click', onDeleteStyleClick);
     $('#sd_character_prompt_block').hide();
     $('#sd_interactive_mode').on('input', onInteractiveModeInput);
-    $('#sd_openai_style').on('change', onOpenAiStyleSelect);
-    $('#sd_openai_quality').on('change', onOpenAiQualitySelect);
-    $('#sd_openai_duration').on('input', onOpenAiDurationSelect);
     $('#sd_multimodal_captioning').on('input', onMultimodalCaptioningInput);
     $('#sd_snap').on('input', onSnapInput);
     $('#sd_minimal_prompt_processing').on('input', onMinimalPromptProcessing);
@@ -5904,33 +3889,9 @@ export async function init() {
     $('#sd_interactive_visible').on('input', onInteractiveVisibleInput);
     $('#sd_tool_visible').on('input', onToolVisibleInput);
     $('#sd_swap_dimensions').on('click', onSwapDimensionsClick);
-    $('#sd_stability_style_preset').on('change', onStabilityStylePresetChange);
-    $('#sd_huggingface_model_id').on('input', onHFModelInput);
     $('#sd_function_tool').on('input', onFunctionToolInput);
-    $('#sd_bfl_upsampling').on('input', onBflUpsamplingInput);
-
-    $('#sd_google_api').on('input', function () {
-        extension_settings.sd.google_api = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#sd_google_enhance').on('input', function () {
-        extension_settings.sd.google_enhance = $(this).prop('checked');
-        saveSettingsDebounced();
-    });
-    $('#sd_google_duration').on('input', function () {
-        extension_settings.sd.google_duration = Number($(this).val());
-        saveSettingsDebounced();
-    });
     $('#sd_models_refresh').on('click', async () => {
         await loadModels();
-    });
-    $('#sd_electronhub_quality').on('change', function () {
-        extension_settings.sd.electronhub_quality = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#sd_openai_quality_gpt').on('input', function () {
-        extension_settings.sd.openai_quality_gpt = String($(this).val());
-        saveSettingsDebounced();
     });
 
     if (!CSS.supports('field-sizing', 'content')) {
@@ -5949,28 +3910,12 @@ export async function init() {
         $('#sd_resolution').append(option);
     }
 
-    eventSource.on(event_types.EXTRAS_CONNECTED, async () => {
-        if (extension_settings.sd.source === sources.extras) {
-            await loadSettingOptions();
-        }
-    });
-
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.on(event_types.IMAGE_SWIPED, onImageSwiped);
 
     [event_types.SECRET_WRITTEN, event_types.SECRET_DELETED, event_types.SECRET_ROTATED].forEach(event => {
         eventSource.on(event, async (/** @type {string} */ key) => {
-            const keySourceMap = {
-                [sources.bfl]: SECRET_KEYS.BFL,
-                [sources.falai]: SECRET_KEYS.FALAI,
-                [sources.stability]: SECRET_KEYS.STABILITY,
-                [sources.aimlapi]: SECRET_KEYS.AIMLAPI,
-                [sources.comfy]: SECRET_KEYS.COMFY_RUNPOD,
-                [sources.pollinations]: SECRET_KEYS.POLLINATIONS,
-                [sources.workersai]: SECRET_KEYS.WORKERS_AI,
-            };
-            const shouldReloadOptions = Object.entries(keySourceMap).some(([k, v]) => k === extension_settings.sd.source && v === key);
-            if (!shouldReloadOptions) {
+            if (extension_settings.sd.source !== sources.workersai || key !== SECRET_KEYS.WORKERS_AI) {
                 return;
             }
             await loadSettingOptions();
@@ -6009,25 +3954,15 @@ export async function init() {
     macros.envBuilder.registerProvider(env => {
         env.extra.stableDiffusion = macroData;
     });
-    if (power_user.experimental_macro_engine) {
-        macros.register('charPrefix', {
-            category: MacroCategory.PROMPTS,
-            description: t`Character's positive Image Generation prompt prefix`,
-            handler: ({ env }) => env.extra.stableDiffusion?.positive ?? '',
-        });
-        macros.register('charNegativePrefix', {
-            category: MacroCategory.PROMPTS,
-            description: t`Character's negative Image Generation prompt prefix`,
-            handler: ({ env }) => env.extra.stableDiffusion?.negative ?? '',
-        });
-    } else {
-        MacrosParser.registerMacro('charPrefix',
-            (_nonce, env) => env.extra.stableDiffusion?.positive ?? '',
-            t`Character's positive Image Generation prompt prefix`,
-        );
-        MacrosParser.registerMacro('charNegativePrefix',
-            (_nonce, env) => env.extra.stableDiffusion?.negative ?? '',
-            t`Character's negative Image Generation prompt prefix`,
-        );
-    }
+    macros.register('charPrefix', {
+        category: MacroCategory.PROMPTS,
+        description: t`Character's positive Image Generation prompt prefix`,
+        handler: ({ env }) => env.extra.stableDiffusion?.positive ?? '',
+    });
+    macros.register('charNegativePrefix', {
+        category: MacroCategory.PROMPTS,
+        description: t`Character's negative Image Generation prompt prefix`,
+        handler: ({ env }) => env.extra.stableDiffusion?.negative ?? '',
+    });
 }
+
