@@ -265,8 +265,9 @@ pub(super) async fn build(
     );
     prepare_user_data(&settings_repository).await?;
 
-    let prompt_cache_repository: Arc<dyn PromptCacheRepository> =
-        Arc::new(SqlitePromptCacheRepository::new(Arc::clone(&sqlite_library)));
+    let prompt_cache_repository: Arc<dyn PromptCacheRepository> = Arc::new(
+        SqlitePromptCacheRepository::new(Arc::clone(&sqlite_library)),
+    );
 
     let secret_repository: Arc<dyn SecretRepository> =
         Arc::new(SqliteSecretRepository::new(Arc::clone(&sqlite_library)));
@@ -330,13 +331,13 @@ pub(super) async fn build(
     let quick_reply_repository: Arc<dyn QuickReplyRepository> =
         Arc::new(SqliteQuickReplyRepository::new(Arc::clone(&sqlite_library)));
 
-    let agent_profile_repository: Arc<dyn AgentProfileRepository> =
-        Arc::new(SqliteAgentProfileRepository::new(Arc::clone(&sqlite_library)));
+    let agent_profile_repository: Arc<dyn AgentProfileRepository> = Arc::new(
+        SqliteAgentProfileRepository::new(Arc::clone(&sqlite_library)),
+    );
 
-    let llm_connection_repository: Arc<dyn LlmConnectionRepository> =
-        Arc::new(SqliteLlmConnectionRepository::new(Arc::clone(
-            &sqlite_library,
-        )));
+    let llm_connection_repository: Arc<dyn LlmConnectionRepository> = Arc::new(
+        SqliteLlmConnectionRepository::new(Arc::clone(&sqlite_library)),
+    );
     let user_endpoint_grant_repository: Arc<dyn GrantRepository> = Arc::new(
         FileGrantRepository::new(app_root.join("security").join("user-endpoint-grants.json")),
     );
@@ -351,8 +352,7 @@ pub(super) async fn build(
         data_root.join("_tauritavern").join("agent-workspaces"),
     ));
     let agent_run_repository: Arc<dyn AgentRunRepository> = sqlite_agent_repository.clone();
-    let agent_session_repository: Arc<dyn AgentSessionRepository> =
-        sqlite_agent_repository.clone();
+    let agent_session_repository: Arc<dyn AgentSessionRepository> = sqlite_agent_repository.clone();
     let workspace_repository: Arc<dyn WorkspaceRepository> = sqlite_agent_repository.clone();
     let agent_workspace_lifecycle_repository: Arc<dyn AgentWorkspaceLifecycleRepository> =
         sqlite_agent_repository;

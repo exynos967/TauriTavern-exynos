@@ -75,19 +75,31 @@ async fn sqlite_world_info_preserves_bytes_sorts_entries_and_supports_single_ent
     repo.write_world_info_json("Lore", raw_lore.to_vec())
         .await
         .expect("write Lore");
-    repo.write_world_info_json("Lore - 2", br#"{"entries":{},"name":"","extensions":42}"#.to_vec())
-        .await
-        .expect("write Lore - 2");
-    repo.write_world_info_json(" Lore", br#"{"entries":{"0":{"uid":0,"content":"leading"}}}"#.to_vec())
-        .await
-        .expect("write leading space");
+    repo.write_world_info_json(
+        "Lore - 2",
+        br#"{"entries":{},"name":"","extensions":42}"#.to_vec(),
+    )
+    .await
+    .expect("write Lore - 2");
+    repo.write_world_info_json(
+        " Lore",
+        br#"{"entries":{"0":{"uid":0,"content":"leading"}}}"#.to_vec(),
+    )
+    .await
+    .expect("write leading space");
 
     assert_eq!(
-        repo.read_world_info_json("Lore").await.expect("read Lore").as_deref(),
+        repo.read_world_info_json("Lore")
+            .await
+            .expect("read Lore")
+            .as_deref(),
         Some(raw_lore.as_slice())
     );
     assert_eq!(
-        repo.read_world_info_json(" Lore").await.expect("read spaced").as_deref(),
+        repo.read_world_info_json(" Lore")
+            .await
+            .expect("read spaced")
+            .as_deref(),
         Some(br#"{"entries":{"0":{"uid":0,"content":"leading"}}}"#.as_slice())
     );
 
@@ -134,8 +146,18 @@ async fn sqlite_world_info_preserves_bytes_sorts_entries_and_supports_single_ent
     assert_eq!(short_hits[0].world_name, "Lore");
 
     repo.delete_world_info("Lore").await.expect("delete Lore");
-    assert!(repo.read_world_info_json("Lore").await.expect("read deleted").is_none());
-    assert!(repo.read_world_info_json(" Lore").await.expect("read spaced still exists").is_some());
+    assert!(
+        repo.read_world_info_json("Lore")
+            .await
+            .expect("read deleted")
+            .is_none()
+    );
+    assert!(
+        repo.read_world_info_json(" Lore")
+            .await
+            .expect("read spaced still exists")
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -215,20 +237,36 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
         .find_shared_with_cached_json("Alice")
         .await
         .expect("find shared hit");
-    assert_eq!(cached_hit.as_deref().map(String::as_str), Some("{\"cached\":true}"));
+    assert_eq!(
+        cached_hit.as_deref().map(String::as_str),
+        Some("{\"cached\":true}")
+    );
 
     // Rename moves chats to new owner_key atomically.
     let renamed = repo.rename("Alice", "Bob").await.expect("rename");
     assert_eq!(renamed.avatar, "Bob.png");
     assert_eq!(renamed.chat_size, 2048);
-    assert!(repo.get_character_chats("Alice", false).await.unwrap().is_empty());
-    assert_eq!(repo.get_character_chats("Bob", false).await.unwrap().len(), 1);
+    assert!(
+        repo.get_character_chats("Alice", false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        repo.get_character_chats("Bob", false).await.unwrap().len(),
+        1
+    );
 
     // Duplicate & delete with cascade chats.
     let dup = repo.duplicate("Bob").await.expect("duplicate");
     assert_eq!(dup.avatar, "Bob_1.png");
     repo.delete("Bob", true).await.expect("delete with chats");
-    assert!(repo.get_character_chats("Bob", false).await.unwrap().is_empty());
+    assert!(
+        repo.get_character_chats("Bob", false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -263,7 +301,10 @@ async fn sqlite_agent_profile_scans_issues_and_repairs_identity() {
     let scan = repo.scan_profiles().await.expect("scan");
     assert_eq!(scan.profiles.len(), 1);
     assert_eq!(scan.issues.len(), 2);
-    assert_eq!(scan.issues[0].kind, AgentProfileStorageIssueKind::InvalidJson);
+    assert_eq!(
+        scan.issues[0].kind,
+        AgentProfileStorageIssueKind::InvalidJson
+    );
     assert_eq!(
         scan.issues[1].recommended_action,
         Some(AgentProfileStorageRepairAction::NormalizeIdentity)
@@ -309,7 +350,9 @@ async fn sqlite_agent_repository_handles_sessions_runs_events_and_persistent_wor
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
-    repo.create_run(&sess_run).await.expect("create session run");
+    repo.create_run(&sess_run)
+        .await
+        .expect("create session run");
     for i in 0..3 {
         repo.append_session_message(
             "sess_1",
@@ -527,7 +570,9 @@ async fn sqlite_agent_repository_handles_sessions_runs_events_and_persistent_wor
         .await
         .expect("save ckpt");
     assert_eq!(
-        repo.load_run_checkpoint(&chat_run.id).await.expect("load ckpt"),
+        repo.load_run_checkpoint(&chat_run.id)
+            .await
+            .expect("load ckpt"),
         Some(br#"{"round":2}"#.to_vec())
     );
 

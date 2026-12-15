@@ -142,7 +142,9 @@ impl AgentSessionRepository for SqliteAgentRepository {
         profile: &AgentProfileDefinition,
     ) -> Result<(), DomainError> {
         let raw_json = serde_json::to_string_pretty(profile).map_err(|error| {
-            DomainError::InvalidData(format!("Failed to serialize Agent session profile: {error}"))
+            DomainError::InvalidData(format!(
+                "Failed to serialize Agent session profile: {error}"
+            ))
         })?;
         let now = now_epoch_ms();
         self.library

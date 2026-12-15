@@ -7,7 +7,6 @@ publish = false
 
 [dependencies]
 async-trait = "0.1"
-async-compression = { version = "0.4", default-features = false, features = ["tokio", "zstd"] }
 crc32fast = "1"
 flate2 = { workspace = true }
 chrono = { workspace = true }
@@ -15,7 +14,6 @@ icu_collator = "2.3"
 icu_locale_core = "2.3"
 indexmap = { version = "2", features = ["serde"] }
 memchr = "2"
-percent-encoding = "2"
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }

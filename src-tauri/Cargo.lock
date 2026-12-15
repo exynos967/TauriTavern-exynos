@@ -9301,7 +9301,6 @@ dependencies = [
 name = "tt-adapter-storage-core"
 version = "0.1.0"
 dependencies = [
- "async-compression",
  "async-trait",
  "chrono",
  "crc32fast",
@@ -9310,7 +9309,6 @@ dependencies = [
  "icu_locale_core",
  "indexmap 2.14.2",
  "memchr",
- "percent-encoding",
  "rusqlite",
  "serde",
  "serde_json",
@@ -9335,7 +9333,6 @@ dependencies = [
  "chrono",
  "flate2",
  "image",
- "memchr",
  "mime_guess",
  "serde",
  "serde_json",

@@ -21,12 +21,12 @@ use tt_adapter_storage_core::{
     SqliteChatRepository, SqliteLlmConnectionRepository, SqliteMcpServerRepository,
     SqliteSettingsRepository,
 };
+use tt_adapter_storage_userdata::png_card_metadata::{
+    read_character_data_from_png, read_text_chunks_from_png, write_character_data_to_png,
+};
 use tt_adapter_storage_userdata::{
     FileSkillRepository, SqliteAgentProfileRepository, SqliteAgentRepository,
     SqliteCharacterRepository, SqliteWorldInfoRepository,
-};
-use tt_adapter_storage_userdata::png_card_metadata::{
-    read_character_data_from_png, read_text_chunks_from_png, write_character_data_to_png,
 };
 use tt_adapter_tokenization::MiktikTokenizerRepository;
 use tt_adapter_workspace_shell::WorkspaceShellEngine;
@@ -859,7 +859,11 @@ async fn read_agent_events(
         .expect("read events")
 }
 
-async fn read_workspace_json(repository: &SqliteAgentRepository, run_id: &str, path: &str) -> Value {
+async fn read_workspace_json(
+    repository: &SqliteAgentRepository,
+    run_id: &str,
+    path: &str,
+) -> Value {
     let file = repository
         .open_filesystem(run_id)
         .await

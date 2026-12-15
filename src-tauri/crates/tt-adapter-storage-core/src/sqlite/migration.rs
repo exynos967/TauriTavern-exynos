@@ -1299,7 +1299,16 @@ pub fn cleanup_migrated_flat_structured_files(data_root: &Path) {
     };
 
     // Structured user directories & files migrated into SQLite
-    for dir_name in ["chats", "group chats", "worlds", "groups", "themes", "QuickReplies", "backups", "settings"] {
+    for dir_name in [
+        "chats",
+        "group chats",
+        "worlds",
+        "groups",
+        "themes",
+        "QuickReplies",
+        "backups",
+        "settings",
+    ] {
         remove_dir(default_user.join(dir_name));
     }
     for file_name in [

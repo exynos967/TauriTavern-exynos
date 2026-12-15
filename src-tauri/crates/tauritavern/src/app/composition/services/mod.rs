@@ -14,7 +14,6 @@ use tt_adapter_storage_core::file_system::DataDirectory;
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_userdata::PngCharacterCardEmbedder;
 use tt_adapter_triviumdb::TriviumDatabaseBackend;
-use tt_ports::database::PrimaryStorageMaintenance;
 use tt_adapter_workspace_shell::WorkspaceShellEngine;
 use tt_application::services::asset_service::AssetService;
 use tt_application::services::avatar_service::AvatarService;
@@ -57,6 +56,7 @@ use tt_application::services::user_endpoint_access_service::UserEndpointAccessSe
 use tt_application::services::vector_service::VectorService;
 use tt_application::services::world_info_service::WorldInfoService;
 use tt_domain::errors::DomainError;
+use tt_ports::database::PrimaryStorageMaintenance;
 
 use super::{HostEnvironment, adapters, repositories};
 

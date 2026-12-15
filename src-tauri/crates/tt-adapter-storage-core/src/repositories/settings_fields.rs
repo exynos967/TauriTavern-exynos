@@ -1,10 +1,14 @@
-use tt_domain::json_document::JsonDocument;
+use std::fs;
+use std::path::Path;
 
-pub(super) use tt_contracts::settings::{
-    APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
-};
-pub(super) const NATIVE_FILE: &str = "tauritavern-settings.json";
-pub(super) const DYNAMIC_THEME_FILE: &str = "settings/dynamic-theme.json";
+use serde_json::Value;
+use tt_contracts::settings::CORE_FILE;
+use tt_domain::errors::DomainError;
+use tt_domain::json_document::JsonDocument;
+use tt_domain::models::settings::{DynamicThemeSettings, TauriTavernSettings};
+
+const NATIVE_FILE: &str = "tauritavern-settings.json";
+const DYNAMIC_THEME_FILE: &str = "settings/dynamic-theme.json";
 
 type FieldGroup = (&'static [&'static str], &'static [&'static str]);
 
@@ -63,8 +67,6 @@ const APPEARANCE_FIELDS: &[FieldGroup] = &[
 ];
 
 const PRESET_FIELDS: &[FieldGroup] = &[
-    // These are the active preset snapshots, not the named preset libraries.
-    // Keeping only their names would pair local names with another device's parameters.
     (
         &[],
         &[
@@ -138,7 +140,6 @@ const LAYOUT_FIELDS: &[FieldGroup] = &[
             "aux_field",
         ],
     ),
-    // AccountStorage also contains extension data; only known UI state belongs here.
     (
         &["accountStorage"],
         &[
@@ -162,15 +163,6 @@ const LAYOUT_FIELDS: &[FieldGroup] = &[
             "DataBank_sortOrder",
         ],
     ),
-];
-
-/// Section files in revision order; the core goes last, after the sections split from it.
-pub(super) const SECTION_FILES: [&str; 5] = [
-    APPEARANCE_FILE,
-    PRESETS_FILE,
-    LAYOUT_FILE,
-    PERSONA_STATE_FILE,
-    CORE_FILE,
 ];
 
 pub(crate) struct UserSettingsSections {
@@ -201,7 +193,6 @@ impl UserSettingsSections {
     }
 
     pub(crate) fn into_settings(mut self) -> serde_json::Result<JsonDocument> {
-        // A selected section cannot overwrite fields owned by another section.
         move_fields(&mut self.appearance, &mut self.core, APPEARANCE_FIELDS)?;
         move_fields(&mut self.presets, &mut self.core, PRESET_FIELDS)?;
         move_fields(&mut self.layout, &mut self.core, LAYOUT_FIELDS)?;
@@ -253,4 +244,80 @@ fn move_fields(
         }
     }
     Ok(())
+}
+
+/// Validates a staged legacy flat `settings.json` before archive import applies it.
+pub fn validate_user_settings_blocking(settings_dir: &Path) -> Result<(), DomainError> {
+    let path = settings_dir.join(CORE_FILE);
+    let text = match fs::read(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(DomainError::InternalError(format!(
+                "Failed to read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    JsonDocument::parse(&text)
+        .and_then(UserSettingsSections::split)
+        .map(drop)
+        .map_err(|error| {
+            DomainError::InvalidData(format!("Invalid settings {}: {error}", path.display()))
+        })
+}
+
+/// Read-only loader for pre-migration legacy flat `default-user/tauritavern-settings.json`
+/// before startup migration converts the data directory into SQLite.
+pub(crate) fn read_legacy_flat_tauritavern_settings(
+    settings_dir: &Path,
+    initial_settings: &TauriTavernSettings,
+) -> Result<TauriTavernSettings, DomainError> {
+    let path = settings_dir.join(NATIVE_FILE);
+    let mut defaults = serde_json::to_value(initial_settings)
+        .map_err(|e| DomainError::InvalidData(format!("Invalid default settings: {e}")))?;
+    defaults
+        .as_object_mut()
+        .expect("settings object")
+        .remove("dynamic_theme");
+
+    let stored = match fs::read_to_string(&path) {
+        Ok(text) => Some(serde_json::from_str::<Value>(&text).map_err(|e| {
+            DomainError::InvalidData(format!("Invalid settings {}: {e}", path.display()))
+        })?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(DomainError::InternalError(format!(
+                "Failed to read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+
+    let mut value = stored.unwrap_or(defaults);
+    let legacy_theme = value
+        .as_object_mut()
+        .and_then(|map| map.remove("dynamic_theme"));
+    let mut settings = TauriTavernSettings::from_json_value_with_compat(value).map_err(|e| {
+        DomainError::InvalidData(format!("Invalid settings {}: {e}", path.display()))
+    })?;
+
+    let theme_path = settings_dir.join(DYNAMIC_THEME_FILE);
+    settings.dynamic_theme = match fs::read_to_string(&theme_path) {
+        Ok(text) => serde_json::from_str::<DynamicThemeSettings>(&text).map_err(|e| {
+            DomainError::InvalidData(format!("Invalid {}: {e}", theme_path.display()))
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match legacy_theme {
+            Some(legacy) => serde_json::from_value(legacy).unwrap_or_default(),
+            None => DynamicThemeSettings::default(),
+        },
+        Err(error) => {
+            return Err(DomainError::InternalError(format!(
+                "Failed to read {}: {error}",
+                theme_path.display()
+            )));
+        }
+    };
+
+    Ok(settings)
 }

@@ -106,9 +106,7 @@ impl WorkspaceRepository for SqliteAgentRepository {
                     )
                     .map_err(|e| map_sqlite_error("Initialize agent_run metadata", e))?;
                 if updated == 0 {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
                 Ok(())
             })
@@ -169,17 +167,13 @@ impl WorkspaceRepository for SqliteAgentRepository {
         self.library
             .write_async(move |conn| {
                 let exists: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1 FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
+                        r.get(0)
+                    })
                     .optional()
                     .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
                 if exists.is_none() {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
                 conn.execute(
                     "INSERT OR REPLACE INTO agent_run_invocations (run_id, invocation_id, raw_json)
@@ -218,17 +212,13 @@ impl WorkspaceRepository for SqliteAgentRepository {
         self.library
             .read_async(move |conn| {
                 let exists: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1 FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
+                        r.get(0)
+                    })
                     .optional()
                     .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
                 if exists.is_none() {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
                 let raw: Option<String> = conn
                     .query_row(
@@ -257,22 +247,16 @@ impl WorkspaceRepository for SqliteAgentRepository {
         self.library
             .read_async(move |conn| {
                 let exists: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1 FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
+                        r.get(0)
+                    })
                     .optional()
                     .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
                 if exists.is_none() {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT raw_json FROM agent_run_invocations WHERE run_id = ?1",
-                    )
+                    .prepare_cached("SELECT raw_json FROM agent_run_invocations WHERE run_id = ?1")
                     .map_err(|e| map_sqlite_error("Prepare list agent_run_invocations", e))?;
                 let rows = stmt
                     .query_map([&rid], |r| r.get::<_, String>(0))
@@ -308,17 +292,13 @@ impl WorkspaceRepository for SqliteAgentRepository {
         self.library
             .write_async(move |conn| {
                 let exists: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1 FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
+                        r.get(0)
+                    })
                     .optional()
                     .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
                 if exists.is_none() {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
                 conn.execute(
                     "INSERT OR REPLACE INTO agent_run_tasks (run_id, task_id, raw_json)
@@ -339,17 +319,13 @@ impl WorkspaceRepository for SqliteAgentRepository {
         self.library
             .read_async(move |conn| {
                 let exists: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1 FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
+                        r.get(0)
+                    })
                     .optional()
                     .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
                 if exists.is_none() {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
                 let raw: Option<String> = conn
                     .query_row(
@@ -378,17 +354,13 @@ impl WorkspaceRepository for SqliteAgentRepository {
         self.library
             .read_async(move |conn| {
                 let exists: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1 FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
+                        r.get(0)
+                    })
                     .optional()
                     .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
                 if exists.is_none() {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
                 let mut stmt = conn
                     .prepare_cached("SELECT raw_json FROM agent_run_tasks WHERE run_id = ?1")

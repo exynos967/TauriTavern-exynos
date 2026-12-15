@@ -110,7 +110,8 @@ impl AgentProfileRepository for SqliteAgentProfileRepository {
                 for row in rows {
                     let (raw_id, content) =
                         row.map_err(|e| map_sqlite_error("Read agent_profile row", e))?;
-                    let file_id = AgentProfileId::parse(&raw_id).map_err(DomainError::InvalidData)?;
+                    let file_id =
+                        AgentProfileId::parse(&raw_id).map_err(DomainError::InvalidData)?;
                     let file_name = format!("{}.json", file_id.as_str());
                     match scan_profile_content(&file_id, file_name, &content) {
                         ProfileScanOutcome::Profile(summary) => scan.profiles.push(summary),
@@ -193,7 +194,10 @@ fn scan_profile_content(
                 file_id.clone(),
                 file_name,
                 AgentProfileStorageIssueKind::InvalidJson,
-                format!("Invalid Agent profile JSON in {}: {error}", file_id.as_str()),
+                format!(
+                    "Invalid Agent profile JSON in {}: {error}",
+                    file_id.as_str()
+                ),
             ));
         }
     };
@@ -283,7 +287,10 @@ fn profile_from_value(
     file_id: &AgentProfileId,
 ) -> Result<AgentProfileDefinition, DomainError> {
     let profile = deserialize_profile_definition(value).map_err(|error| {
-        DomainError::InvalidData(format!("Invalid Agent profile {}: {error}", file_id.as_str()))
+        DomainError::InvalidData(format!(
+            "Invalid Agent profile {}: {error}",
+            file_id.as_str()
+        ))
     })?;
     validate_profile_identity(&profile, file_id)?;
     Ok(profile)

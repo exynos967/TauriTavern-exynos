@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 use crate::commit_stage::{CommitSessions, PageGeneration};
 use crate::file_system::list_files_with_extension_blocking;
 use crate::preset_file_naming::load_named_preset_files;
-use crate::repositories::file_settings_repository::fields::UserSettingsSections;
+use crate::repositories::settings_fields::{
+    UserSettingsSections, read_legacy_flat_tauritavern_settings,
+};
 use crate::sillytavern_sorting::{
     compare_js_default, sort_paths_by_file_name_js_default, sort_strings_sillytavern_name,
 };
@@ -348,7 +350,7 @@ pub fn load_tauritavern_settings_for_data_root(
         .join("tauritavern-settings.json");
 
     if !db_path.is_file() && legacy_flat.is_file() {
-        return crate::repositories::file_settings_repository::load_tauritavern_settings_blocking(
+        return read_legacy_flat_tauritavern_settings(
             &data_root.join("default-user"),
             initial_settings,
         );
@@ -367,7 +369,7 @@ pub fn load_tauritavern_settings_for_data_root(
     })?;
 
     if !has_native_row && legacy_flat.is_file() {
-        return crate::repositories::file_settings_repository::load_tauritavern_settings_blocking(
+        return read_legacy_flat_tauritavern_settings(
             &data_root.join("default-user"),
             initial_settings,
         );
@@ -547,11 +549,14 @@ impl SettingsRepository for SqliteSettingsRepository {
                         |r| r.get(0),
                     )
                     .optional()
-                    .map_err(|e| map_sqlite_error("Read existing native settings for safe-mode backup", e))?;
+                    .map_err(|e| {
+                        map_sqlite_error("Read existing native settings for safe-mode backup", e)
+                    })?;
                 if let Some(raw) = existing {
                     let _ = std::fs::create_dir_all(&user_dir);
                     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-                    let backup_path = user_dir.join(format!("tauritavern-settings.json.safe-mode-{stamp}"));
+                    let backup_path =
+                        user_dir.join(format!("tauritavern-settings.json.safe-mode-{stamp}"));
                     let _ = std::fs::write(&backup_path, raw.as_bytes());
                 }
                 save_native_in_tx(tx, &settings)

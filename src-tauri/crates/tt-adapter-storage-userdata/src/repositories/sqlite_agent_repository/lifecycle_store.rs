@@ -23,8 +23,12 @@ impl AgentWorkspaceLifecycleRepository for SqliteAgentRepository {
         target_workspace_id: &str,
     ) -> Result<(), DomainError> {
         let _guard = self.persist_lock.lock().await;
-        let src_dir = self.chat_dir(source_workspace_id)?.join("persistent-states");
-        let dst_dir = self.chat_dir(target_workspace_id)?.join("persistent-states");
+        let src_dir = self
+            .chat_dir(source_workspace_id)?
+            .join("persistent-states");
+        let dst_dir = self
+            .chat_dir(target_workspace_id)?
+            .join("persistent-states");
         copy_directory_contents(&src_dir, &dst_dir).await?;
 
         let src_key = source_workspace_id.to_owned();

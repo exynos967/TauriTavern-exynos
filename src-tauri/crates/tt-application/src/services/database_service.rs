@@ -3,9 +3,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tt_contracts::database::{DatabaseRequest, DatabaseResponse};
 use tt_domain::errors::DomainError;
-use tt_ports::database::{
-    DatabaseBackend, DatabaseMaintenanceGuard, PrimaryStorageMaintenance,
-};
+use tt_ports::database::{DatabaseBackend, DatabaseMaintenanceGuard, PrimaryStorageMaintenance};
 
 pub struct DatabaseService {
     backend: Arc<dyn DatabaseBackend>,

@@ -105,10 +105,7 @@ fn apply_directory_recursive(
         // Never import stale SQLite sidecar files; when replacing `library.db`, strip
         // any existing sidecars on the destination so WAL recovery cannot corrupt it.
         if let Some(name) = entry.file_name().to_str()
-            && target_directory
-                .file_name()
-                .and_then(|n| n.to_str())
-                == Some("_tauritavern")
+            && target_directory.file_name().and_then(|n| n.to_str()) == Some("_tauritavern")
         {
             if matches!(
                 name,

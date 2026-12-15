@@ -8,7 +8,7 @@ use serde_json::value::RawValue;
 use tokio::fs;
 
 use crate::png_card_metadata::read_text_chunks_from_png;
-use crate::repositories::file_world_info_repository::{
+use crate::repositories::world_info_doc::{
     extract_world_info_entry, replacement_world_info_document,
 };
 use crate::sqlite_migration::upsert_world_info_in_tx;
@@ -154,9 +154,8 @@ impl SqliteWorldInfoRepository {
     ) -> Result<(), DomainError> {
         let db_name = Self::normalize_world_db_name(world_name)?;
         let uid_owned = uid.to_owned();
-        let entry_val: serde_json::Value = serde_json::from_slice(entry_json).map_err(|e| {
-            DomainError::InvalidData(format!("Invalid world info entry JSON: {e}"))
-        })?;
+        let entry_val: serde_json::Value = serde_json::from_slice(entry_json)
+            .map_err(|e| DomainError::InvalidData(format!("Invalid world info entry JSON: {e}")))?;
         if !entry_val.is_object() {
             return Err(DomainError::InvalidData(
                 "World info entry must be a JSON object".to_string(),
@@ -355,18 +354,14 @@ impl SqliteWorldInfoRepository {
                             .query_map(params![needle, wf, limit_i64], map_row)
                             .map_err(|e| map_sqlite_error("Query world_info short search", e))?;
                         for row in rows {
-                            hits.push(
-                                row.map_err(|e| map_sqlite_error("Read world_info row", e))?,
-                            );
+                            hits.push(row.map_err(|e| map_sqlite_error("Read world_info row", e))?);
                         }
                     } else {
                         let rows = stmt
                             .query_map(params![needle, limit_i64], map_row)
                             .map_err(|e| map_sqlite_error("Query world_info short search", e))?;
                         for row in rows {
-                            hits.push(
-                                row.map_err(|e| map_sqlite_error("Read world_info row", e))?,
-                            );
+                            hits.push(row.map_err(|e| map_sqlite_error("Read world_info row", e))?);
                         }
                     }
                 }
@@ -439,7 +434,9 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
                 let bytes = tokio::task::spawn_blocking(move || stage.take_bytes_blocking())
                     .await
                     .map_err(|error| {
-                        DomainError::InternalError(format!("World info commit task failed: {error}"))
+                        DomainError::InternalError(format!(
+                            "World info commit task failed: {error}"
+                        ))
                     })??;
 
                 library
@@ -510,9 +507,7 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
         self.library
             .read_async(|conn| {
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT name, display_name, extensions_raw FROM world_infos",
-                    )
+                    .prepare_cached("SELECT name, display_name, extensions_raw FROM world_infos")
                     .map_err(|e| map_sqlite_error("Prepare list world_info", e))?;
                 let mut rows: Vec<(String, WorldInfoListItem)> = stmt
                     .query_map([], |row| {
@@ -530,9 +525,10 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
                         } else {
                             display_name
                         };
-                        let extensions = RawValue::from_string(extensions_raw).unwrap_or_else(|_| {
-                            RawValue::from_string("{}".to_owned()).expect("`{}` is JSON")
-                        });
+                        let extensions =
+                            RawValue::from_string(extensions_raw).unwrap_or_else(|_| {
+                                RawValue::from_string("{}".to_owned()).expect("`{}` is JSON")
+                            });
                         let sort_key = format!("{file_id}.json");
                         Ok((
                             sort_key,

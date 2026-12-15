@@ -129,9 +129,7 @@ impl AgentRunRepository for SqliteAgentRepository {
                     .optional()
                     .map_err(|e| map_sqlite_error("Load agent_run", e))?;
                 let Some((scope_kind, raw_json)) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 };
                 let run = parse_run_json(&rid, &raw_json)?;
                 let is_session = scope_kind == "session";
@@ -250,8 +248,11 @@ impl AgentRunRepository for SqliteAgentRepository {
                     [&rid],
                 )
                 .map_err(|e| map_sqlite_error("Slim agent_run heavy columns", e))?;
-                tx.execute("DELETE FROM agent_run_invocations WHERE run_id = ?1", [&rid])
-                    .map_err(|e| map_sqlite_error("Slim agent_run_invocations", e))?;
+                tx.execute(
+                    "DELETE FROM agent_run_invocations WHERE run_id = ?1",
+                    [&rid],
+                )
+                .map_err(|e| map_sqlite_error("Slim agent_run_invocations", e))?;
                 tx.execute("DELETE FROM agent_run_tasks WHERE run_id = ?1", [&rid])
                     .map_err(|e| map_sqlite_error("Slim agent_run_tasks", e))?;
                 Ok(db_stats.heavy_artifacts)
@@ -345,9 +346,7 @@ impl AgentRunRepository for SqliteAgentRepository {
                     )
                     .map_err(|e| map_sqlite_error("Save agent_run summary_json", e))?;
                 if updated == 0 {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
                 Ok(())
             })
@@ -418,9 +417,7 @@ impl AgentRunRepository for SqliteAgentRepository {
                         .map_err(|e| map_sqlite_error("Save agent_run checkpoint blob", e))?,
                 };
                 if updated == 0 {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
                 Ok(())
             })
@@ -447,9 +444,7 @@ impl AgentRunRepository for SqliteAgentRepository {
                     .optional()
                     .map_err(|e| map_sqlite_error("Load agent_run checkpoint", e))?;
                 match result {
-                    None => Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    ))),
+                    None => Err(DomainError::NotFound(format!("Agent run not found: {rid}"))),
                     Some(opt) => Ok(opt),
                 }
             })
@@ -477,17 +472,13 @@ impl AgentRunRepository for SqliteAgentRepository {
         self.library
             .tx_async(move |tx| {
                 let exists: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
+                        r.get(0)
+                    })
                     .optional()
                     .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
                 if exists.is_none() {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
 
                 let last_seq: i64 = tx
@@ -539,17 +530,13 @@ impl AgentRunRepository for SqliteAgentRepository {
         self.library
             .read_async(move |conn| {
                 let exists: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1 FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
+                        r.get(0)
+                    })
                     .optional()
                     .map_err(|e| map_sqlite_error("Verify agent_run exists", e))?;
                 if exists.is_none() {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
 
                 let mut events = Vec::with_capacity(limit);
@@ -569,8 +556,7 @@ impl AgentRunRepository for SqliteAgentRepository {
                             })
                             .map_err(|e| map_sqlite_error("Query read_events before", e))?;
                         for row in rows {
-                            let raw =
-                                row.map_err(|e| map_sqlite_error("Read event row", e))?;
+                            let raw = row.map_err(|e| map_sqlite_error("Read event row", e))?;
                             events.push(parse_event(&rid, &raw)?);
                         }
                     } else {
@@ -590,8 +576,7 @@ impl AgentRunRepository for SqliteAgentRepository {
                                 map_sqlite_error("Query read_events before filtered", e)
                             })?;
                         for row in rows {
-                            let raw =
-                                row.map_err(|e| map_sqlite_error("Read event row", e))?;
+                            let raw = row.map_err(|e| map_sqlite_error("Read event row", e))?;
                             let event = parse_event(&rid, &raw)?;
                             if event_belongs_to_invocation(&event, inv_filter) {
                                 events.push(event);
@@ -654,17 +639,13 @@ impl AgentRunRepository for SqliteAgentRepository {
         self.library
             .read_async(move |conn| {
                 let exists: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1 FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
+                        r.get(0)
+                    })
                     .optional()
                     .map_err(|e| map_sqlite_error("Verify agent_run exists", e))?;
                 if exists.is_none() {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent run not found: {rid}"
-                    )));
+                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 }
                 let mut stmt = conn
                     .prepare_cached(
@@ -786,8 +767,10 @@ fn inspect_run_sqlite_stats(
         if cnt > 0 {
             stats.total.file_count = stats.total.file_count.saturating_add(cnt as usize);
             stats.total.byte_count = stats.total.byte_count.saturating_add(bytes.max(0) as u64);
-            stats.heavy_artifacts.file_count =
-                stats.heavy_artifacts.file_count.saturating_add(cnt as usize);
+            stats.heavy_artifacts.file_count = stats
+                .heavy_artifacts
+                .file_count
+                .saturating_add(cnt as usize);
             stats.heavy_artifacts.byte_count = stats
                 .heavy_artifacts
                 .byte_count

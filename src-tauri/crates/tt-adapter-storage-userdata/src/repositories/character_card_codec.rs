@@ -167,8 +167,8 @@ fn parse_card_keeping_raw_book(
 
     for (key, raw) in top_fields {
         if key == "data" && raw.get().starts_with('{') {
-            let data_fields: HashMap<String, &RawValue> = serde_json::from_str(raw.get())
-                .map_err(|e| {
+            let data_fields: HashMap<String, &RawValue> =
+                serde_json::from_str(raw.get()).map_err(|e| {
                     DomainError::InvalidData(format!("Failed to parse character data: {}", e))
                 })?;
             let mut data_map = Map::with_capacity(data_fields.len());
@@ -399,7 +399,10 @@ pub(crate) fn parse_imported_character_json(
 ) -> Result<ImportedCharacterCard, DomainError> {
     let normalized_json = normalize_json_surrogate_escapes(json_data);
     let invalid_json = |error: serde_json::Error| {
-        DomainError::InvalidData(format!("Failed to parse imported character JSON: {}", error))
+        DomainError::InvalidData(format!(
+            "Failed to parse imported character JSON: {}",
+            error
+        ))
     };
 
     let raw_value: Value = serde_json::from_str(&normalized_json).map_err(invalid_json)?;

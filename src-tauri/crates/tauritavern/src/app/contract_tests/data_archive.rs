@@ -160,6 +160,7 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
         !names.contains(&"secrets.json".to_string()),
         "secrets must be excluded when include_secrets=false"
     );
-    let exported_chat = std::io::read_to_string(reader.by_name("chats/Alice/chat1.jsonl").unwrap()).unwrap();
+    let exported_chat =
+        std::io::read_to_string(reader.by_name("chats/Alice/chat1.jsonl").unwrap()).unwrap();
     assert!(exported_chat.contains("Hello from flat backup"));
 }

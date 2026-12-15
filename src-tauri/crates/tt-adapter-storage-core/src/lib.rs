@@ -7,19 +7,15 @@ pub mod file_system;
 pub mod png_metadata;
 pub mod preset_file_naming;
 pub mod repositories;
-pub mod reverse_jsonl;
 pub mod sillytavern_sorting;
 pub mod sqlite;
 
 pub use file_system::DataDirectory;
 pub use repositories::{
-    FileAssetRepository, FileChatRepository, FileExtensionStoreRepository, FileGrantRepository,
-    FileGroupRepository, FileLaunchRecordRepository, FileLlmConnectionRepository,
-    FileMcpServerRepository, FilePromptCacheRepository, FileQuickReplyRepository,
-    FileSecretRepository, FileSettingsRepository, FileThemeRepository, SqliteChatRepository,
+    FileAssetRepository, FileGrantRepository, FileLaunchRecordRepository, SqliteChatRepository,
     SqliteExtensionStoreRepository, SqliteGroupRepository, SqliteLlmConnectionRepository,
     SqliteMcpServerRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
     SqliteSecretRepository, SqliteSettingsRepository, SqliteThemeRepository,
-    load_native_settings_from_sqlite, load_tauritavern_settings_blocking,
-    load_tauritavern_settings_for_data_root, validate_user_settings_blocking,
+    load_native_settings_from_sqlite, load_tauritavern_settings_for_data_root,
+    validate_user_settings_blocking,
 };

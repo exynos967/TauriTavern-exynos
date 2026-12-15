@@ -405,7 +405,10 @@ impl SqliteCharacterRepository {
         Ok(())
     }
 
-    fn query_owner_chat_stats(conn: &Connection, owner_key: &str) -> Result<(u64, i64), DomainError> {
+    fn query_owner_chat_stats(
+        conn: &Connection,
+        owner_key: &str,
+    ) -> Result<(u64, i64), DomainError> {
         conn.query_row(
             "SELECT COALESCE(SUM(byte_size), 0), COALESCE(MAX(last_message_epoch_ms), 0)
              FROM chats
@@ -737,13 +740,12 @@ impl CharacterRepository for SqliteCharacterRepository {
             })
             .await?;
 
-        if let Some(hit) = self.hot_cache.lock().await.get(
-            name,
-            png_size,
-            png_mtime_ms,
-            chat_size,
-            date_last_chat,
-        ) {
+        if let Some(hit) =
+            self.hot_cache
+                .lock()
+                .await
+                .get(name, png_size, png_mtime_ms, chat_size, date_last_chat)
+        {
             return Ok(hit);
         }
 
@@ -879,8 +881,7 @@ impl CharacterRepository for SqliteCharacterRepository {
 
         for entry in disk_entries {
             let owner_key = Self::owner_key(&entry.stem);
-            let (chat_size, date_last_chat) =
-                chat_stats.get(&owner_key).copied().unwrap_or((0, 0));
+            let (chat_size, date_last_chat) = chat_stats.get(&owner_key).copied().unwrap_or((0, 0));
 
             if let Some((shallow_json, full_card_json, db_size, db_mtime)) =
                 db_rows.get(&entry.avatar)

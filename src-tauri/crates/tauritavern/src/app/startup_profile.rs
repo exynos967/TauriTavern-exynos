@@ -79,11 +79,7 @@ mod tests {
 
         let profile = StartupProfile::load(temp.path()).expect("load startup profile");
 
-        assert!(
-            temp.path()
-                .join("_tauritavern/library.db")
-                .is_file()
-        );
+        assert!(temp.path().join("_tauritavern/library.db").is_file());
         assert_eq!(
             profile.tauritavern_settings.ios_policy,
             initial_tauritavern_settings().ios_policy

@@ -6,13 +6,13 @@ use serde_json::value::RawValue;
 use tt_contracts::world_info::WorldInfoListItem;
 use tt_domain::errors::DomainError;
 
-/// A validated document borrowing its original representation.
-pub(super) struct Document<'a> {
+/// A validated world info document borrowing its original UTF-8 representation.
+struct Document<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> Document<'a> {
-    pub(super) fn parse(bytes: &'a [u8]) -> Result<Self, DomainError> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, DomainError> {
         let text = std::str::from_utf8(bytes).map_err(|error| {
             DomainError::InvalidData(format!("Invalid world info UTF-8: {error}"))
         })?;
@@ -23,17 +23,14 @@ impl<'a> Document<'a> {
         Ok(Self { bytes })
     }
 
-    pub(super) fn bytes(&self) -> &'a [u8] {
+    fn bytes(&self) -> &'a [u8] {
         self.bytes
     }
 }
 
-pub(crate) fn replacement_world_info_document(bytes: &[u8]) -> Result<(String, &[u8]), DomainError> {
-    let (name, doc) = replacement(bytes)?;
-    Ok((name, doc.bytes()))
-}
-
-pub(super) fn replacement(bytes: &[u8]) -> Result<(String, Document<'_>), DomainError> {
+pub(crate) fn replacement_world_info_document(
+    bytes: &[u8],
+) -> Result<(String, &[u8]), DomainError> {
     // JSON object semantics: the last occurrence of each field wins, even if an
     // earlier name or data value had the wrong type. Opaque values stay borrowed.
     let fields: HashMap<String, &RawValue> = serde_json::from_slice(bytes).map_err(json_error)?;
@@ -43,11 +40,11 @@ pub(super) fn replacement(bytes: &[u8]) -> Result<(String, Document<'_>), Domain
         .filter(|name| !name.is_empty())
         .ok_or_else(|| DomainError::InvalidData("World file must have a name".into()))?;
     let data = fields.get("data").ok_or_else(invalid_document)?;
-    Ok((name, Document::parse(data.get().as_bytes())?))
+    let doc = Document::parse(data.get().as_bytes())?;
+    Ok((name, doc.bytes()))
 }
 
-pub(super) fn list_item(file_id: &str, bytes: &[u8]) -> WorldInfoListItem {
-    // Capturing only these fields leaves the others, entries included, undecoded.
+fn list_item(file_id: &str, bytes: &[u8]) -> WorldInfoListItem {
     #[derive(Default, Deserialize)]
     struct Fields<'a> {
         #[serde(borrow)]
@@ -127,7 +124,7 @@ pub fn parse_world_info_for_sqlite(
         match entries_val {
             serde_json::Value::Object(map) => {
                 for (idx, (key, entry_val)) in map.iter().enumerate() {
-                    entries.push(extract_entry(key, idx as i64, entry_val));
+                    entries.push(extract_world_info_entry(key, idx as i64, entry_val));
                 }
             }
             serde_json::Value::Array(arr) => {
@@ -136,7 +133,7 @@ pub fn parse_world_info_for_sqlite(
                         .get("uid")
                         .map(value_to_uid_string)
                         .unwrap_or_else(|| idx.to_string());
-                    entries.push(extract_entry(&uid, idx as i64, entry_val));
+                    entries.push(extract_world_info_entry(&uid, idx as i64, entry_val));
                 }
             }
             _ => {}
@@ -172,14 +169,6 @@ fn join_string_array(val: Option<&serde_json::Value>) -> String {
 }
 
 pub(crate) fn extract_world_info_entry(
-    fallback_uid: &str,
-    default_order: i64,
-    entry_val: &serde_json::Value,
-) -> ParsedWorldInfoEntry {
-    extract_entry(fallback_uid, default_order, entry_val)
-}
-
-fn extract_entry(
     fallback_uid: &str,
     default_order: i64,
     entry_val: &serde_json::Value,

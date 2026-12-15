@@ -18,7 +18,7 @@ use crate::png_card_metadata::read_character_data_from_png;
 use crate::repositories::character_card_codec::{
     decode_character, file_ctime_millis, file_modified_millis,
 };
-use crate::repositories::file_world_info_repository::parse_world_info_for_sqlite;
+use crate::repositories::world_info_doc::parse_world_info_for_sqlite;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct UserdataMigrationCounts {
