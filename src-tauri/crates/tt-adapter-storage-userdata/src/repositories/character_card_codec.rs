@@ -1,0 +1,686 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use chrono::{SecondsFormat, Utc};
+use serde::de::IgnoredAny;
+use serde_json::value::RawValue;
+use serde_json::{Map, Value, json};
+
+use crate::png_card_metadata::read_character_data_from_png;
+use tt_contracts::client_asset_paths::validate_path_segment;
+use tt_domain::errors::DomainError;
+use tt_domain::json_document::JsonDocument;
+use tt_domain::models::character::Character;
+use tt_domain::models::chat::{
+    humanized_date as humanized_chat_date,
+    normalize_chat_file_stem as normalize_domain_chat_file_stem, truncate_chat_file_stem_prefix,
+};
+use tt_domain::models::filename::sanitize_filename;
+
+/// 1x1 transparent RGBA PNG used when the configured default avatar file is missing.
+pub(crate) const PLACEHOLDER_AVATAR_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x00, 0x02, 0x00,
+    0x00, 0x05, 0x00, 0x01, 0xe9, 0xfa, 0xdc, 0xd8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+    0xae, 0x42, 0x60, 0x82,
+];
+
+pub(crate) struct ImportedCharacterCard {
+    pub(crate) character: Character,
+    pub(crate) card: JsonDocument,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CharacterImportMode<'a> {
+    New {
+        preserve_file_name: Option<&'a str>,
+    },
+    Replace {
+        file_stem: &'a str,
+        primary_lorebook: &'a str,
+    },
+}
+
+pub(crate) fn file_ctime_millis(metadata: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(metadata.ctime() * 1000 + metadata.ctime_nsec() / 1_000_000)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const WINDOWS_TICKS_TO_UNIX_EPOCH: u64 = 116444736000000000;
+        let unix_ticks = metadata
+            .creation_time()
+            .checked_sub(WINDOWS_TICKS_TO_UNIX_EPOCH)?;
+        Some((unix_ticks / 10_000) as i64)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as i64)
+    }
+}
+
+pub(crate) fn file_modified_millis(metadata: &std::fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn calculate_data_size(data: &Value) -> u64 {
+    fn js_string_len(value: &Value) -> u64 {
+        match value {
+            Value::Null => 4,
+            Value::Bool(value) => value.to_string().encode_utf16().count() as u64,
+            Value::Number(value) => value.to_string().encode_utf16().count() as u64,
+            Value::String(value) => value.encode_utf16().count() as u64,
+            Value::Array(values) => {
+                values
+                    .iter()
+                    .map(|value| {
+                        if value.is_null() {
+                            0
+                        } else {
+                            js_string_len(value)
+                        }
+                    })
+                    .sum::<u64>()
+                    + values.len().saturating_sub(1) as u64
+            }
+            Value::Object(_) => "[object Object]".len() as u64,
+        }
+    }
+
+    data.as_object()
+        .into_iter()
+        .flat_map(|data| data.values())
+        .map(js_string_len)
+        .sum()
+}
+
+pub(crate) fn calculate_character_data_size(card_value: &Value, character: &Character) -> u64 {
+    if let Some(data) = card_value.get("data") {
+        return calculate_data_size(data);
+    }
+
+    let data = serde_json::to_value(&character.to_v2().data)
+        .expect("CharacterData serialization should not fail");
+    calculate_data_size(&data)
+}
+
+pub(crate) fn normalize_character_file_stem(name: &str) -> Result<String, DomainError> {
+    let normalized = sanitize_filename(name)
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .to_string();
+
+    if normalized.is_empty() {
+        return Err(DomainError::InvalidData(
+            "Character name is invalid".to_string(),
+        ));
+    }
+
+    Ok(normalized)
+}
+
+pub(crate) fn decode_character_png(image_data: &[u8]) -> Result<Character, DomainError> {
+    decode_character(read_character_data_from_png(image_data)?)
+}
+
+pub(crate) fn decode_character(json_data: String) -> Result<Character, DomainError> {
+    let (raw_value, raw_character_book) = parse_card_keeping_raw_book(&json_data)?;
+    let mut character = Character::from_card_value(&raw_value).ok_or_else(|| {
+        DomainError::InvalidData("Character payload must be a JSON object".to_string())
+    })?;
+    if let Some(book) = raw_character_book {
+        character.data.character_book = Some(book);
+    }
+    sync_canonical_data_fields(&mut character, &raw_value);
+    normalize_imported_character(&mut character)?;
+    character.data_size = calculate_character_data_size(&raw_value, &character);
+    character.json_data = Some(json_data);
+
+    Ok(character)
+}
+
+fn parse_card_keeping_raw_book(
+    json_data: &str,
+) -> Result<(Value, Option<Box<RawValue>>), DomainError> {
+    let top_fields: HashMap<String, &RawValue> = serde_json::from_str(json_data)
+        .map_err(|e| DomainError::InvalidData(format!("Failed to parse character data: {}", e)))?;
+
+    let mut root_map = Map::with_capacity(top_fields.len());
+    let mut raw_book: Option<Box<RawValue>> = None;
+
+    for (key, raw) in top_fields {
+        if key == "data" && raw.get().starts_with('{') {
+            let data_fields: HashMap<String, &RawValue> = serde_json::from_str(raw.get())
+                .map_err(|e| {
+                    DomainError::InvalidData(format!("Failed to parse character data: {}", e))
+                })?;
+            let mut data_map = Map::with_capacity(data_fields.len());
+            for (data_key, data_raw) in data_fields {
+                if data_key == "character_book" {
+                    let text = data_raw.get();
+                    if text == "null" {
+                        data_map.insert(data_key, Value::Null);
+                    } else if text.starts_with('{') {
+                        raw_book = Some(data_raw.to_owned());
+                        data_map.insert(data_key, Value::Object(Map::new()));
+                    } else {
+                        let parsed: Value = serde_json::from_str(text).map_err(|e| {
+                            DomainError::InvalidData(format!(
+                                "Failed to parse character data: {}",
+                                e
+                            ))
+                        })?;
+                        raw_book = Some(data_raw.to_owned());
+                        data_map.insert(data_key, parsed);
+                    }
+                } else {
+                    let parsed: Value = serde_json::from_str(data_raw.get()).map_err(|e| {
+                        DomainError::InvalidData(format!("Failed to parse character data: {}", e))
+                    })?;
+                    data_map.insert(data_key, parsed);
+                }
+            }
+            root_map.insert(key, Value::Object(data_map));
+        } else {
+            let parsed: Value = serde_json::from_str(raw.get()).map_err(|e| {
+                DomainError::InvalidData(format!("Failed to parse character data: {}", e))
+            })?;
+            root_map.insert(key, parsed);
+        }
+    }
+
+    Ok((Value::Object(root_map), raw_book))
+}
+
+fn parse_hex_escape(digits: &[u8]) -> Option<u16> {
+    if digits.len() != 4 {
+        return None;
+    }
+
+    let mut value = 0u16;
+    for digit in digits {
+        let nibble = match digit {
+            b'0'..=b'9' => digit - b'0',
+            b'a'..=b'f' => digit - b'a' + 10,
+            b'A'..=b'F' => digit - b'A' + 10,
+            _ => return None,
+        };
+        value = (value << 4) | nibble as u16;
+    }
+
+    Some(value)
+}
+
+fn is_unescaped_backslash(bytes: &[u8], index: usize) -> bool {
+    let mut preceding = 0usize;
+    let mut cursor = index;
+
+    while cursor > 0 {
+        cursor -= 1;
+        if bytes[cursor] != b'\\' {
+            break;
+        }
+        preceding += 1;
+    }
+
+    preceding.is_multiple_of(2)
+}
+
+pub(crate) fn normalize_json_surrogate_escapes(json_data: &str) -> Cow<'_, str> {
+    let bytes = json_data.as_bytes();
+    let mut output: Option<String> = None;
+    let mut copy_start = 0usize;
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        if index + 6 <= bytes.len()
+            && bytes[index] == b'\\'
+            && bytes[index + 1] == b'u'
+            && is_unescaped_backslash(bytes, index)
+            && let Some(code) = parse_hex_escape(&bytes[index + 2..index + 6])
+        {
+            let is_high_surrogate = (0xD800..=0xDBFF).contains(&code);
+            let is_low_surrogate = (0xDC00..=0xDFFF).contains(&code);
+
+            if is_high_surrogate {
+                let has_valid_low_pair = if index + 12 <= bytes.len()
+                    && bytes[index + 6] == b'\\'
+                    && bytes[index + 7] == b'u'
+                {
+                    match parse_hex_escape(&bytes[index + 8..index + 12]) {
+                        Some(next) => (0xDC00..=0xDFFF).contains(&next),
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+
+                if has_valid_low_pair {
+                    index += 12;
+                    continue;
+                }
+
+                let out = output.get_or_insert_with(|| String::with_capacity(json_data.len()));
+                out.push_str(&json_data[copy_start..index]);
+                out.push_str("\\uFFFD");
+                index += 6;
+                copy_start = index;
+                continue;
+            }
+
+            if is_low_surrogate {
+                let out = output.get_or_insert_with(|| String::with_capacity(json_data.len()));
+                out.push_str(&json_data[copy_start..index]);
+                out.push_str("\\uFFFD");
+                index += 6;
+                copy_start = index;
+                continue;
+            }
+        }
+
+        index += 1;
+    }
+
+    if let Some(mut out) = output {
+        out.push_str(&json_data[copy_start..]);
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(json_data)
+    }
+}
+
+fn has_canonical_data_payload(raw_value: &Value) -> bool {
+    matches!(
+        raw_value.get("spec").and_then(Value::as_str),
+        Some("chara_card_v2" | "chara_card_v3")
+    ) && raw_value.get("data").is_some_and(Value::is_object)
+}
+
+pub(crate) fn sync_canonical_data_fields(character: &mut Character, raw_value: &Value) {
+    if !has_canonical_data_payload(raw_value) {
+        return;
+    }
+
+    if raw_value
+        .pointer("/data/name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        character.name = character.data.name.clone();
+    }
+    if raw_value
+        .pointer("/data/description")
+        .is_some_and(Value::is_string)
+    {
+        character.description = character.data.description.clone();
+    }
+    if raw_value
+        .pointer("/data/personality")
+        .is_some_and(Value::is_string)
+    {
+        character.personality = character.data.personality.clone();
+    }
+    if raw_value
+        .pointer("/data/scenario")
+        .is_some_and(Value::is_string)
+    {
+        character.scenario = character.data.scenario.clone();
+    }
+    if raw_value
+        .pointer("/data/first_mes")
+        .is_some_and(Value::is_string)
+    {
+        character.first_mes = character.data.first_mes.clone();
+    }
+    if raw_value
+        .pointer("/data/mes_example")
+        .is_some_and(Value::is_string)
+    {
+        character.mes_example = character.data.mes_example.clone();
+    }
+    if raw_value
+        .pointer("/data/tags")
+        .is_some_and(|value| value.is_array() || value.is_string())
+    {
+        character.tags = character.data.tags.clone();
+    }
+
+    character.talkativeness = raw_value
+        .pointer("/data/extensions/talkativeness")
+        .map(|_| character.data.extensions.talkativeness())
+        .unwrap_or(0.5);
+
+    character.fav = raw_value
+        .pointer("/data/extensions/fav")
+        .map(|_| character.data.extensions.fav())
+        .unwrap_or(false);
+
+    if raw_value
+        .pointer("/data/creator")
+        .is_some_and(Value::is_string)
+    {
+        character.creator = character.data.creator.clone();
+    }
+
+    if raw_value
+        .pointer("/data/creator_notes")
+        .is_some_and(Value::is_string)
+    {
+        character.creator_notes = character.data.creator_notes.clone();
+    }
+
+    if raw_value
+        .pointer("/data/character_version")
+        .is_some_and(Value::is_string)
+    {
+        character.character_version = character.data.character_version.clone();
+    }
+}
+
+pub(crate) fn parse_imported_character_json(
+    json_data: &str,
+) -> Result<ImportedCharacterCard, DomainError> {
+    let normalized_json = normalize_json_surrogate_escapes(json_data);
+    let invalid_json = |error: serde_json::Error| {
+        DomainError::InvalidData(format!("Failed to parse imported character JSON: {}", error))
+    };
+
+    let raw_value: Value = serde_json::from_str(&normalized_json).map_err(invalid_json)?;
+    let has_talkativeness = raw_value.get("talkativeness").is_some()
+        || raw_value
+            .pointer("/data/extensions/talkativeness")
+            .is_some();
+
+    let mut character = Character::from_card_value(&raw_value).ok_or_else(|| {
+        DomainError::InvalidData("Imported character payload must be a JSON object".to_string())
+    })?;
+
+    apply_legacy_aliases(&mut character, &raw_value);
+    sync_canonical_data_fields(&mut character, &raw_value);
+    normalize_imported_character(&mut character)?;
+    if !has_talkativeness
+        && character.talkativeness == 0.0
+        && character.data.extensions.talkativeness() == 0.0
+    {
+        character.talkativeness = 0.5;
+        character.data.extensions.set_talkativeness(0.5);
+    }
+
+    Ok(ImportedCharacterCard {
+        character,
+        card: JsonDocument::parse(normalized_json.as_bytes()).map_err(invalid_json)?,
+    })
+}
+
+fn apply_legacy_aliases(character: &mut Character, raw_value: &Value) {
+    if character.creator_notes.trim().is_empty()
+        && let Some(value) = raw_value.get("creatorcomment").and_then(Value::as_str)
+    {
+        character.creator_notes = value.to_string();
+    }
+    if character.name.trim().is_empty()
+        && let Some(value) = raw_value.get("char_name").and_then(Value::as_str)
+    {
+        character.name = value.to_string();
+    }
+    if character.description.trim().is_empty()
+        && let Some(value) = raw_value.get("char_persona").and_then(Value::as_str)
+    {
+        character.description = value.to_string();
+    }
+    if character.first_mes.trim().is_empty()
+        && let Some(value) = raw_value.get("char_greeting").and_then(Value::as_str)
+    {
+        character.first_mes = value.to_string();
+    }
+    if character.mes_example.trim().is_empty()
+        && let Some(value) = raw_value.get("example_dialogue").and_then(Value::as_str)
+    {
+        character.mes_example = value.to_string();
+    }
+    if character.scenario.trim().is_empty()
+        && let Some(value) = raw_value.get("world_scenario").and_then(Value::as_str)
+    {
+        character.scenario = value.to_string();
+    }
+}
+
+fn sync_string_field(primary: &mut String, secondary: &mut String) {
+    if primary.trim().is_empty() && !secondary.trim().is_empty() {
+        *primary = secondary.clone();
+    } else if secondary.trim().is_empty() && !primary.trim().is_empty() {
+        *secondary = primary.clone();
+    }
+}
+
+pub(crate) fn normalize_imported_character(character: &mut Character) -> Result<(), DomainError> {
+    sync_string_field(&mut character.name, &mut character.data.name);
+    sync_string_field(&mut character.description, &mut character.data.description);
+    sync_string_field(&mut character.personality, &mut character.data.personality);
+    sync_string_field(&mut character.scenario, &mut character.data.scenario);
+    sync_string_field(&mut character.first_mes, &mut character.data.first_mes);
+    sync_string_field(&mut character.mes_example, &mut character.data.mes_example);
+    sync_string_field(&mut character.creator, &mut character.data.creator);
+    sync_string_field(
+        &mut character.creator_notes,
+        &mut character.data.creator_notes,
+    );
+    sync_string_field(
+        &mut character.character_version,
+        &mut character.data.character_version,
+    );
+    character.name = character.name.trim().to_string();
+    if character.name.is_empty() {
+        return Err(DomainError::InvalidData(
+            "Character name is missing".to_string(),
+        ));
+    }
+    character.data.name = character.name.clone();
+
+    if character.tags.is_empty() && !character.data.tags.is_empty() {
+        character.tags = character.data.tags.clone();
+    } else if character.data.tags.is_empty() && !character.tags.is_empty() {
+        character.data.tags = character.tags.clone();
+    }
+
+    let top_talkativeness = character.talkativeness;
+    let data_talkativeness = character.data.extensions.talkativeness();
+    if top_talkativeness == 0.0 && data_talkativeness != 0.0 {
+        character.talkativeness = data_talkativeness;
+    } else if character.data.extensions.get("talkativeness").is_none() {
+        character
+            .data
+            .extensions
+            .set_talkativeness(top_talkativeness);
+    }
+
+    let fav = character.fav || character.data.extensions.fav();
+    character.fav = fav;
+    if character.data.extensions.get("fav").is_none() {
+        character.data.extensions.set_fav(fav);
+    }
+
+    if character.spec.trim().is_empty() {
+        character.spec = "chara_card_v2".to_string();
+    }
+    if character.spec_version.trim().is_empty() {
+        character.spec_version = "2.0".to_string();
+    }
+
+    character.chat = normalize_chat_file_stem(&character.chat, &character.name);
+    Ok(())
+}
+
+pub(crate) fn normalize_preserved_file_stem(raw_name: &str) -> Result<String, DomainError> {
+    let Some(stem) = raw_name.strip_suffix(".png") else {
+        return Err(DomainError::InvalidData(
+            "Preserved file name is invalid".to_string(),
+        ));
+    };
+    if stem.is_empty() || !validate_path_segment(raw_name) {
+        return Err(DomainError::InvalidData(
+            "Preserved file name is invalid".to_string(),
+        ));
+    }
+    Ok(stem.to_string())
+}
+
+pub(crate) fn resolve_import_base_stem(
+    character: &Character,
+    source_path: &Path,
+) -> Result<String, DomainError> {
+    let mut base = sanitize_filename(&character.name);
+    if base.is_empty() {
+        base = source_path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .map(sanitize_filename)
+            .unwrap_or_default();
+    }
+    if base.is_empty() {
+        return Err(DomainError::InvalidData(
+            "Unable to determine character file name".to_string(),
+        ));
+    }
+    Ok(base)
+}
+
+fn chat_file_stem(name: &str, suffix: &str) -> String {
+    let sanitized_name = sanitize_filename(name);
+    let suffix = format!(" - {suffix}");
+    let prefix = truncate_chat_file_stem_prefix(&sanitized_name, &suffix);
+    let stem = format!("{prefix}{suffix}");
+    normalize_domain_chat_file_stem(&stem).unwrap_or_else(|| "chat".to_string())
+}
+
+pub(crate) fn normalize_chat_file_stem(chat_name: &str, character_name: &str) -> String {
+    if !chat_name.trim().is_empty()
+        && let Some(normalized) = normalize_domain_chat_file_stem(chat_name)
+    {
+        return normalized;
+    }
+    chat_file_stem(character_name, "chat")
+}
+
+pub(crate) fn prepare_imported_character_for_storage(character: &mut Character, file_stem: &str) {
+    let now = Utc::now();
+    character.create_date = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+    character.file_name = Some(file_stem.to_string());
+    character.avatar = format!("{}.png", file_stem);
+    character.chat = chat_file_stem(&character.name, &humanized_chat_date(now));
+    character.fav = false;
+}
+
+fn apply_spec_card_import_state(
+    card: &mut JsonDocument,
+    character: &Character,
+    primary_lorebook: Option<&str>,
+) -> serde_json::Result<()> {
+    let name = Value::from(character.name.as_str());
+    card.set("name", &name);
+    card.set("chat", &Value::from(character.chat.as_str()));
+    card.set("create_date", &Value::from(character.create_date.as_str()));
+    card.set("fav", &Value::Bool(false));
+
+    let Some(data) = card.object_mut(&["data"])? else {
+        return Ok(());
+    };
+    data.set("name", &name);
+
+    match data.object_mut(&["extensions"])? {
+        Some(extensions) => {
+            extensions.set("fav", &Value::Bool(false));
+            if let Some(primary_lorebook) = primary_lorebook {
+                extensions.set("world", &Value::from(primary_lorebook));
+            }
+        }
+        None => {
+            if let Some(primary_lorebook) = primary_lorebook {
+                data.set(
+                    "extensions",
+                    &json!({ "fav": false, "world": primary_lorebook }),
+                );
+            }
+        }
+    }
+
+    for (field, path) in [
+        ("description", &["data", "description"][..]),
+        ("personality", &["data", "personality"]),
+        ("scenario", &["data", "scenario"]),
+        ("first_mes", &["data", "first_mes"]),
+        ("mes_example", &["data", "mes_example"]),
+        ("tags", &["data", "tags"]),
+        ("talkativeness", &["data", "extensions", "talkativeness"]),
+    ] {
+        if let Some(text) = card.get::<Box<RawValue>>(path)? {
+            card.set(field, text);
+        }
+    }
+
+    Ok(())
+}
+
+fn convert_legacy_card(
+    card: &mut JsonDocument,
+    character: &Character,
+    primary_lorebook: Option<&str>,
+) -> serde_json::Result<()> {
+    let mut projection = JsonDocument::from_serialize(&character.to_v2())?;
+    let data = projection.object_entry(&["data"])?;
+    data.remove("extensions");
+    data.remove("character_book");
+    card.merge(projection)?;
+
+    let extensions = card.object_entry(&["data", "extensions"])?;
+    extensions.set("talkativeness", &json!(character.talkativeness));
+    extensions.set("fav", &Value::Bool(false));
+    if let Some(primary_lorebook) = primary_lorebook {
+        extensions.set("world", &Value::from(primary_lorebook));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn prepare_imported_card(
+    card: &mut JsonDocument,
+    character: &Character,
+    mode: CharacterImportMode<'_>,
+) -> Result<(), DomainError> {
+    let primary_lorebook = match mode {
+        CharacterImportMode::Replace {
+            primary_lorebook, ..
+        } => Some(primary_lorebook),
+        CharacterImportMode::New { .. } => None,
+    };
+
+    card.remove("json_data");
+    card.get::<IgnoredAny>(&["spec"])
+        .and_then(|spec| match spec {
+            Some(_) => apply_spec_card_import_state(card, character, primary_lorebook),
+            None => convert_legacy_card(card, character, primary_lorebook),
+        })
+        .map_err(|error| {
+            DomainError::InvalidData(format!(
+                "Failed to prepare imported character card: {}",
+                error
+            ))
+        })
+}

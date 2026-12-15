@@ -1235,7 +1235,7 @@ pub fn is_flat_migration_completed(library: &SqliteLibrary) -> Result<bool, Doma
 }
 
 /// Standalone core-only startup migration helper (for tests and core tools; full
-/// runtime composition uses `tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed`).
+/// runtime composition uses the full userdata+core migration orchestrator).
 pub fn migrate_core_only_if_needed(
     library: &SqliteLibrary,
 ) -> Result<Option<(PathBuf, CoreMigrationSummary)>, DomainError> {

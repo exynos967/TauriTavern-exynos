@@ -1,0 +1,647 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::json;
+
+use crate::repositories::{
+    SqliteAgentProfileRepository, SqliteAgentRepository, SqliteCharacterRepository,
+    SqliteWorldInfoRepository,
+};
+use tt_adapter_storage_core::sqlite::SqliteLibrary;
+use tt_adapter_storage_core::sqlite::rusqlite::params;
+use tt_domain::errors::DomainError;
+use tt_domain::models::agent::plan::{AgentPlanMode, AgentPlanPolicy};
+use tt_domain::models::agent::profile::{
+    AGENT_PROFILE_KIND, AGENT_PROFILE_SCHEMA_VERSION, AgentContextPolicy, AgentDelegationPolicy,
+    AgentModelBinding, AgentModelBindingMode, AgentOutputArtifact, AgentOutputArtifactTarget,
+    AgentOutputPolicy, AgentPresetBinding, AgentPresetBindingMode, AgentProfileDefinition,
+    AgentProfileId, AgentProfileInstructions, AgentProfileSourceTrace, AgentRunPolicy,
+    AgentSkillPolicy, AgentToolPolicy, AgentWorkspacePolicy, ResolvedAgentOutputPolicy,
+    ResolvedAgentProfile,
+};
+use tt_domain::models::agent::session::{AgentSession, NewAgentSessionMessage};
+use tt_domain::models::agent::{
+    AgentChatRef, AgentChatRunTarget, AgentModelContentPart, AgentModelMessage, AgentModelRole,
+    AgentRun, AgentRunEventLevel, AgentRunPresentation, AgentRunStatus, AgentRunTarget,
+    ArtifactSpec, ArtifactTarget, CommitPolicy, WorkspaceInputManifest, WorkspaceManifest,
+    WorkspacePath, WorkspaceRootCommit, WorkspaceRootLifecycle, WorkspaceRootMount,
+    WorkspaceRootScope, WorkspaceRootSpec,
+};
+use tt_ports::avatar_images::{AvatarImageProcessor, ImageCrop};
+use tt_ports::repositories::agent_profile_repository::{
+    AgentProfileRepository, AgentProfileStorageIssueKind, AgentProfileStorageRepairAction,
+};
+use tt_ports::repositories::agent_run_repository::{
+    AgentRunEventReadQuery, AgentRunListQuery, AgentRunRepository,
+};
+use tt_ports::repositories::agent_session_repository::{
+    AgentSessionMessageReadQuery, AgentSessionRepository,
+};
+use tt_ports::repositories::agent_workspace_lifecycle_repository::{
+    AgentPersistentStatePruneRequest, AgentWorkspaceLifecycleRepository,
+};
+use tt_ports::repositories::character_repository::CharacterRepository;
+use tt_ports::repositories::workspace_repository::WorkspaceRepository;
+use tt_ports::repositories::world_info_repository::WorldInfoRepository;
+use tt_ports::workspace_fs::WorkspaceWriteGuard;
+
+struct PassThroughAvatarProcessor;
+
+#[async_trait]
+impl AvatarImageProcessor for PassThroughAvatarProcessor {
+    async fn process(
+        &self,
+        bytes: Vec<u8>,
+        _crop: Option<ImageCrop>,
+    ) -> Result<Vec<u8>, DomainError> {
+        Ok(bytes)
+    }
+}
+
+fn open_test_library(root: &std::path::Path) -> Arc<SqliteLibrary> {
+    SqliteLibrary::open(root).expect("open test sqlite library")
+}
+
+#[tokio::test]
+async fn sqlite_world_info_preserves_bytes_sorts_entries_and_supports_single_entry_fts() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = open_test_library(temp.path());
+    let repo = SqliteWorldInfoRepository::new(lib, Arc::default(), 4 * 1024 * 1024);
+
+    // Byte-exact preservation including lone surrogate escape, >2^53 int, and key order.
+    let raw_lore = br#"{"entries":{"0":{"uid":0,"comment":"Dragon Cave","key":["dragon","wyrm"],"content":"\ud800 ancient fire","order":9007199254740993}},"name":"Display","extensions": {"z": 1, "a": 2}}"#;
+    repo.write_world_info_json("Lore", raw_lore.to_vec())
+        .await
+        .expect("write Lore");
+    repo.write_world_info_json("Lore - 2", br#"{"entries":{},"name":"","extensions":42}"#.to_vec())
+        .await
+        .expect("write Lore - 2");
+    repo.write_world_info_json(" Lore", br#"{"entries":{"0":{"uid":0,"content":"leading"}}}"#.to_vec())
+        .await
+        .expect("write leading space");
+
+    assert_eq!(
+        repo.read_world_info_json("Lore").await.expect("read Lore").as_deref(),
+        Some(raw_lore.as_slice())
+    );
+    assert_eq!(
+        repo.read_world_info_json(" Lore").await.expect("read spaced").as_deref(),
+        Some(br#"{"entries":{"0":{"uid":0,"content":"leading"}}}"#.as_slice())
+    );
+
+    // `Lore - 2.json` sorts before `Lore.json` under SillyTavern ICU file-name order.
+    let list = repo.list_world_info().await.expect("list world info");
+    let ids: Vec<&str> = list.iter().map(|i| i.file_id.as_str()).collect();
+    assert_eq!(ids, vec![" Lore", "Lore - 2", "Lore"]);
+    assert_eq!(list[2].name, "Display");
+    assert_eq!(list[2].extensions.get(), r#"{"z": 1, "a": 2}"#);
+
+    // Commit session round-trip.
+    let commit = repo.begin_commit().await.expect("begin commit");
+    let body = br#"{"name":"Committed","data":{"entries":{"1":{"uid":1,"comment":"Alchemy","key":["potion"],"content":"brewing elixir"}}}}"#;
+    let next = repo
+        .append_commit(&commit.session_id, 0, body)
+        .await
+        .expect("append commit");
+    assert_eq!(next, body.len() as u64);
+    repo.finish_commit(&commit.session_id, body.len() as u64)
+        .await
+        .expect("finish commit");
+
+    // Surgical single-entry update + FTS5 trigram & short-query search.
+    repo.upsert_world_info_entry(
+        "Committed",
+        "2",
+        br#"{"uid":2,"comment":"Starlight","key":["astronomy"],"content":"celestial observatory map"}"#,
+    )
+    .await
+    .expect("upsert single entry");
+
+    let fts_hits = repo
+        .search_world_info_entries(Some("Committed"), "observatory", 10)
+        .await
+        .expect("fts search");
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].uid, "2");
+
+    let short_hits = repo
+        .search_world_info_entries(None, "wy", 10)
+        .await
+        .expect("short search");
+    assert_eq!(short_hits.len(), 1);
+    assert_eq!(short_hits[0].world_name, "Lore");
+
+    repo.delete_world_info("Lore").await.expect("delete Lore");
+    assert!(repo.read_world_info_json("Lore").await.expect("read deleted").is_none());
+    assert!(repo.read_world_info_json(" Lore").await.expect("read spaced still exists").is_some());
+}
+
+#[tokio::test]
+async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_delete() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = open_test_library(temp.path());
+    let chars_dir = temp.path().join("default-user/characters");
+    let repo = SqliteCharacterRepository::new(
+        Arc::clone(&lib),
+        chars_dir.clone(),
+        temp.path().join("missing-default.png"),
+        Arc::new(PassThroughAvatarProcessor),
+    );
+
+    let card_json = serde_json::to_string(&json!({
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "name": "Alice",
+        "data": {
+            "name": "Alice",
+            "description": "Curious explorer",
+            "first_mes": "Hello!"
+        }
+    }))
+    .expect("card json");
+
+    let created = repo
+        .create_with_avatar("Alice", &card_json, None, None)
+        .await
+        .expect("create character");
+    assert_eq!(created.character.avatar, "Alice.png");
+
+    // Seed a chat row directly in SQLite for Alice and verify SQL aggregation works with zero ChatRepository coupling.
+    lib.write_async(|conn| {
+        conn.execute(
+            "INSERT INTO chats (
+                kind, owner_key, file_name, header_raw, message_count,
+                last_message_preview, last_message_full, last_message_date,
+                last_message_epoch_ms, byte_size, revision, created_at_ms, updated_at_ms
+             ) VALUES ('character', 'Alice', 'chat_1', '{}', 5, 'preview', 'Full last line', '2026-01-01', 1700000000000, 2048, 1, 1700000000000, 1700000000000)",
+            [],
+        )
+        .expect("insert test chat");
+        Ok(())
+    })
+    .await
+    .expect("seed chat");
+
+    let chats = repo
+        .get_character_chats("Alice", false)
+        .await
+        .expect("get chats");
+    assert_eq!(chats.len(), 1);
+    assert_eq!(chats[0].file_name, "chat_1.jsonl");
+    assert_eq!(chats[0].file_size, "2.00kb");
+    assert_eq!(chats[0].chat_items, 5);
+    assert_eq!(chats[0].last_message, "Full last line");
+
+    let shallow_list = repo.find_all(true).await.expect("find all shallow");
+    assert_eq!(shallow_list.len(), 1);
+    assert!(shallow_list[0].shallow);
+    assert_eq!(shallow_list[0].chat_size, 2048);
+    assert_eq!(shallow_list[0].date_last_chat, 1_700_000_000_000);
+
+    // Cache serialized JSON pointer identity check.
+    let (shared, cached) = repo
+        .find_shared_with_cached_json("Alice")
+        .await
+        .expect("find shared");
+    assert!(cached.is_none());
+    let json_arc = Arc::new("{\"cached\":true}".to_string());
+    assert!(
+        repo.cache_serialized_json("Alice", &shared, Arc::clone(&json_arc))
+            .await
+    );
+    let (_, cached_hit) = repo
+        .find_shared_with_cached_json("Alice")
+        .await
+        .expect("find shared hit");
+    assert_eq!(cached_hit.as_deref().map(String::as_str), Some("{\"cached\":true}"));
+
+    // Rename moves chats to new owner_key atomically.
+    let renamed = repo.rename("Alice", "Bob").await.expect("rename");
+    assert_eq!(renamed.avatar, "Bob.png");
+    assert_eq!(renamed.chat_size, 2048);
+    assert!(repo.get_character_chats("Alice", false).await.unwrap().is_empty());
+    assert_eq!(repo.get_character_chats("Bob", false).await.unwrap().len(), 1);
+
+    // Duplicate & delete with cascade chats.
+    let dup = repo.duplicate("Bob").await.expect("duplicate");
+    assert_eq!(dup.avatar, "Bob_1.png");
+    repo.delete("Bob", true).await.expect("delete with chats");
+    assert!(repo.get_character_chats("Bob", false).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sqlite_agent_profile_scans_issues_and_repairs_identity() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = open_test_library(temp.path());
+    let repo = SqliteAgentProfileRepository::new(Arc::clone(&lib));
+
+    let profile = sample_profile("writer");
+    repo.save_profile(&profile).await.expect("save profile");
+
+    let mut mismatched = sample_profile("other");
+    mismatched.schema_version = 99;
+    mismatched.kind = "wrong.kind".to_string();
+    let mismatched_json = serde_json::to_string_pretty(&mismatched).unwrap();
+    lib.write_async(move |conn| {
+        conn.execute(
+            "INSERT INTO agent_profiles (id, raw_json, updated_at_ms) VALUES (?1, ?2, 1)",
+            params!["broken-json", "{"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_profiles (id, raw_json, updated_at_ms) VALUES (?1, ?2, 1)",
+            params!["mismatched", mismatched_json],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let scan = repo.scan_profiles().await.expect("scan");
+    assert_eq!(scan.profiles.len(), 1);
+    assert_eq!(scan.issues.len(), 2);
+    assert_eq!(scan.issues[0].kind, AgentProfileStorageIssueKind::InvalidJson);
+    assert_eq!(
+        scan.issues[1].recommended_action,
+        Some(AgentProfileStorageRepairAction::NormalizeIdentity)
+    );
+
+    let mismatched_id = AgentProfileId::parse("mismatched").unwrap();
+    repo.normalize_profile_file_identity(&mismatched_id)
+        .await
+        .expect("repair identity");
+    let repaired = repo
+        .load_profile(&mismatched_id)
+        .await
+        .expect("load repaired")
+        .expect("exists");
+    assert_eq!(repaired.id.as_str(), "mismatched");
+    assert_eq!(repaired.schema_version, AGENT_PROFILE_SCHEMA_VERSION);
+    assert_eq!(repaired.kind, AGENT_PROFILE_KIND);
+}
+
+#[tokio::test]
+async fn sqlite_agent_repository_handles_sessions_runs_events_and_persistent_workspaces() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = open_test_library(temp.path());
+    let ws_root = temp.path().join("_tauritavern/agent-workspaces");
+    let repo = SqliteAgentRepository::new(lib, ws_root);
+
+    // 1. Session + message history pagination.
+    let session = AgentSession {
+        id: "sess_1".to_string(),
+        title: None,
+        created_at: Utc::now(),
+        last_used_at: None,
+    };
+    repo.create_session(&session).await.expect("create session");
+    let sess_run = AgentRun {
+        id: "run_sess_1".to_string(),
+        workspace_id: "sess_1".to_string(),
+        target: AgentRunTarget::Session {
+            session_id: "sess_1".to_string(),
+        },
+        profile_id: None,
+        status: AgentRunStatus::Created,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    repo.create_run(&sess_run).await.expect("create session run");
+    for i in 0..3 {
+        repo.append_session_message(
+            "sess_1",
+            NewAgentSessionMessage {
+                run_id: "run_sess_1".to_string(),
+                message: AgentModelMessage {
+                    role: AgentModelRole::User,
+                    parts: vec![AgentModelContentPart::Text {
+                        text: format!("msg {i}"),
+                    }],
+                    provider_metadata: serde_json::Value::Null,
+                },
+                origin: None,
+                compaction: None,
+            },
+        )
+        .await
+        .expect("append session msg");
+    }
+    let page = repo
+        .read_session_page(
+            "sess_1",
+            AgentSessionMessageReadQuery {
+                before_seq: Some(3),
+                limit: 2,
+            },
+        )
+        .await
+        .expect("read session page");
+    assert_eq!(page.last_seq, 3);
+    assert_eq!(page.messages.len(), 2);
+    assert_eq!(page.messages[0].seq, 1);
+    assert_eq!(page.messages[1].seq, 2);
+
+    // 2. Chat run + events + checkpoint + persistent workspace commit/copy/prune/slim.
+    let chat_run = AgentRun {
+        id: "run_chat_1".to_string(),
+        workspace_id: "ws_chat_1".to_string(),
+        target: AgentRunTarget::Chat(AgentChatRunTarget {
+            chat_ref: AgentChatRef::Character {
+                character_id: "Alice".to_string(),
+                file_name: "chat_1.jsonl".to_string(),
+            },
+            stable_chat_id: "stable_1".to_string(),
+            generation_type: "normal".to_string(),
+            skill_scope_refs: Default::default(),
+            persist_base_state_id: None,
+            input_message_count: None,
+            presentation: AgentRunPresentation::Background,
+        }),
+        profile_id: Some("writer".to_string()),
+        status: AgentRunStatus::Created,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    repo.create_run(&chat_run).await.expect("create chat run");
+    let manifest = WorkspaceManifest {
+        workspace_version: 1,
+        run_id: chat_run.id.clone(),
+        created_at: Utc::now(),
+        input: WorkspaceInputManifest {
+            mode: "prompt_snapshot".to_string(),
+            prompt_snapshot_path: "input/prompt_snapshot.json".to_string(),
+            resolved_profile_path: "input/resolved_profile.json".to_string(),
+        },
+        roots: vec![
+            WorkspaceRootSpec {
+                path: "output".to_string(),
+                lifecycle: WorkspaceRootLifecycle::Run,
+                scope: WorkspaceRootScope::Run,
+                mount: WorkspaceRootMount::Materialized,
+                visible: true,
+                writable: true,
+                commit: WorkspaceRootCommit::Never,
+            },
+            WorkspaceRootSpec {
+                path: "persist".to_string(),
+                lifecycle: WorkspaceRootLifecycle::Persistent,
+                scope: WorkspaceRootScope::Chat,
+                mount: WorkspaceRootMount::ProjectedOverlay,
+                visible: true,
+                writable: true,
+                commit: WorkspaceRootCommit::OnRunCompleted,
+            },
+        ],
+        artifacts: vec![ArtifactSpec {
+            id: "main".to_string(),
+            path: "output/main.md".to_string(),
+            kind: "markdown".to_string(),
+            target: ArtifactTarget::MessageBody,
+            required: true,
+            assembly_order: 0,
+        }],
+        commit_policy: CommitPolicy {
+            default_target: ArtifactTarget::MessageBody,
+            combine_template: None,
+            store_artifacts_in_extra: true,
+        },
+    };
+    let resolved = ResolvedAgentProfile {
+        schema_version: AGENT_PROFILE_SCHEMA_VERSION,
+        kind: AGENT_PROFILE_KIND.to_string(),
+        id: AgentProfileId::parse("writer").unwrap(),
+        display_name: "Writer".to_string(),
+        description: None,
+        preset: AgentPresetBinding {
+            mode: AgentPresetBindingMode::CurrentPromptSnapshot,
+            ref_: None,
+            required: false,
+            reasoning_effort: None,
+        },
+        model: AgentModelBinding {
+            mode: AgentModelBindingMode::CurrentPromptSnapshot,
+            connection_ref: None,
+            model_id: None,
+        },
+        run: AgentRunPolicy {
+            presentation: AgentRunPresentation::Background,
+            stream: false,
+            direct_runnable: true,
+            model_retry: Default::default(),
+        },
+        context: AgentContextPolicy::default(),
+        delegation: AgentDelegationPolicy::default(),
+        instructions: AgentProfileInstructions {
+            agent_system_prompt: None,
+        },
+        tools: AgentToolPolicy {
+            allow: Vec::new(),
+            deny: Vec::new(),
+            tool_descriptions: BTreeMap::new(),
+            external_result_inline_char_limit: 50_000,
+        },
+        skills: AgentSkillPolicy {
+            visible: vec!["*".to_string()],
+            deny: Vec::new(),
+        },
+        workspace: AgentWorkspacePolicy {
+            visible_roots: vec!["output".to_string(), "persist".to_string()],
+            writable_roots: vec!["output".to_string(), "persist".to_string()],
+        },
+        plan: AgentPlanPolicy {
+            mode: AgentPlanMode::None,
+            beta: true,
+            nodes: Vec::new(),
+        },
+        output: Some(ResolvedAgentOutputPolicy {
+            artifacts: manifest.artifacts.clone(),
+            message_body_artifact_id: "main".to_string(),
+            message_body_path: "output/main.md".to_string(),
+        }),
+        source_trace: AgentProfileSourceTrace {
+            profile_source: "test".to_string(),
+        },
+    };
+    repo.initialize_run(&chat_run, &manifest, &json!({"prompt": "hi"}), &resolved)
+        .await
+        .expect("init run");
+
+    let fs_handle = repo
+        .open_filesystem(&chat_run.id)
+        .await
+        .expect("open workspace fs");
+    fs_handle
+        .write_file(
+            &WorkspacePath::parse("persist/notes.md").unwrap(),
+            b"hello world",
+            WorkspaceWriteGuard::Unchecked,
+        )
+        .await
+        .expect("write persist file");
+
+    let committed = repo
+        .commit_persistent_changes(&chat_run.id, None)
+        .await
+        .expect("commit persistent changes");
+    assert_eq!(committed.changes.len(), 1);
+    repo.validate_persistent_state("ws_chat_1", &committed.state_id)
+        .await
+        .expect("validate persistent state");
+
+    // Events + checkpoint.
+    repo.append_event(
+        &chat_run.id,
+        AgentRunEventLevel::Info,
+        "run_started",
+        json!({"eventScope": {"invocationId": "inv_root"}}),
+    )
+    .await
+    .expect("append evt 1");
+    repo.append_event(
+        &chat_run.id,
+        AgentRunEventLevel::Info,
+        "tool_called",
+        json!({"eventScope": {"invocationId": "inv_child"}}),
+    )
+    .await
+    .expect("append evt 2");
+    let filtered = repo
+        .read_events(
+            &chat_run.id,
+            AgentRunEventReadQuery {
+                after_seq: None,
+                before_seq: None,
+                limit: 10,
+                invocation_id: Some("inv_child".to_string()),
+            },
+        )
+        .await
+        .expect("filtered events");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].seq, 2);
+
+    repo.save_run_checkpoint(&chat_run.id, br#"{"round":2}"#)
+        .await
+        .expect("save ckpt");
+    assert_eq!(
+        repo.load_run_checkpoint(&chat_run.id).await.expect("load ckpt"),
+        Some(br#"{"round":2}"#.to_vec())
+    );
+
+    // Copy + prune persistent states + slim heavy artifacts + delete workspace.
+    repo.copy_persistent_states("ws_chat_1", "ws_chat_2")
+        .await
+        .expect("copy persistent states");
+    repo.validate_persistent_state("ws_chat_2", &committed.state_id)
+        .await
+        .expect("validate copied state");
+
+    let pruned = repo
+        .prune_persistent_states(
+            "ws_chat_2",
+            AgentPersistentStatePruneRequest {
+                retained_state_ids: Vec::new(),
+                candidate_state_ids: vec![committed.state_id.clone()],
+            },
+        )
+        .await
+        .expect("prune state");
+    assert_eq!(pruned.removed_state_ids, vec![committed.state_id]);
+
+    let before_slim = repo.inspect_run_storage(&chat_run).await.expect("inspect");
+    assert!(before_slim.heavy_artifacts.byte_count > 0);
+    let slimmed = repo
+        .slim_run_heavy_artifacts(&chat_run)
+        .await
+        .expect("slim");
+    assert!(slimmed.byte_count > 0);
+    // Core event history remains intact after slimming!
+    assert_eq!(repo.read_all_events(&chat_run.id).await.unwrap().len(), 2);
+
+    let listed = repo
+        .list_runs(AgentRunListQuery {
+            chat_ref: None,
+            stable_chat_id: Some("stable_1".to_string()),
+            statuses: None,
+            before: None,
+            limit: 10,
+        })
+        .await
+        .expect("list runs");
+    assert_eq!(listed.len(), 1);
+
+    let deleted = repo
+        .delete_chat_workspace("ws_chat_1")
+        .await
+        .expect("delete chat workspace");
+    assert!(deleted.removed);
+    assert_eq!(deleted.run_ids, vec!["run_chat_1".to_string()]);
+    assert!(repo.list_all_runs().await.unwrap().is_empty());
+
+    repo.delete_session("sess_1").await.expect("delete session");
+    assert!(repo.list_sessions().await.unwrap().is_empty());
+}
+
+fn sample_profile(id: &str) -> AgentProfileDefinition {
+    AgentProfileDefinition {
+        schema_version: AGENT_PROFILE_SCHEMA_VERSION,
+        kind: AGENT_PROFILE_KIND.to_string(),
+        id: AgentProfileId::parse(id).expect("profile id"),
+        display_name: "Writer".to_string(),
+        description: None,
+        preset: AgentPresetBinding {
+            mode: AgentPresetBindingMode::CurrentPromptSnapshot,
+            ref_: None,
+            required: false,
+            reasoning_effort: None,
+        },
+        model: AgentModelBinding {
+            mode: AgentModelBindingMode::CurrentPromptSnapshot,
+            connection_ref: None,
+            model_id: None,
+        },
+        run: AgentRunPolicy {
+            presentation: AgentRunPresentation::Background,
+            stream: false,
+            direct_runnable: true,
+            model_retry: Default::default(),
+        },
+        context: AgentContextPolicy::default(),
+        delegation: AgentDelegationPolicy::default(),
+        instructions: AgentProfileInstructions {
+            agent_system_prompt: None,
+        },
+        tools: AgentToolPolicy {
+            allow: Vec::new(),
+            deny: Vec::new(),
+            tool_descriptions: BTreeMap::new(),
+            external_result_inline_char_limit: 50_000,
+        },
+        skills: AgentSkillPolicy {
+            visible: vec!["*".to_string()],
+            deny: Vec::new(),
+        },
+        workspace: AgentWorkspacePolicy {
+            visible_roots: vec!["output".to_string()],
+            writable_roots: vec!["output".to_string()],
+        },
+        plan: AgentPlanPolicy {
+            mode: AgentPlanMode::None,
+            beta: true,
+            nodes: Vec::new(),
+        },
+        output: AgentOutputPolicy {
+            artifacts: vec![AgentOutputArtifact {
+                id: "main".to_string(),
+                path: "output/main.md".to_string(),
+                kind: "markdown".to_string(),
+                target: AgentOutputArtifactTarget::MessageBody,
+                required: true,
+                assembly_order: 0,
+            }],
+        },
+    }
+}

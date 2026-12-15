@@ -22,7 +22,9 @@ use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
 mod commit;
 mod document;
-pub(crate) use document::parse_world_info_for_sqlite;
+pub(crate) use document::{
+    extract_world_info_entry, parse_world_info_for_sqlite, replacement_world_info_document,
+};
 
 pub struct FileWorldInfoRepository {
     worlds_dir: PathBuf,

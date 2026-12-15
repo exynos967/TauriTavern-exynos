@@ -191,7 +191,7 @@ pub fn new_shared_chat_alias_store_for_user_dir(default_user_dir: &Path) -> Shar
     new_shared_chat_alias_store(chat_alias_path_for_user_dir(default_user_dir))
 }
 
-pub(crate) fn sanitize_chat_dir_key(value: &str, fallback: &str) -> String {
+pub fn sanitize_chat_dir_key(value: &str, fallback: &str) -> String {
     let sanitized = sanitize_filename(value);
     if sanitized.is_empty() {
         fallback.to_string()

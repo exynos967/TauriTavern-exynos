@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +15,9 @@ use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
 use tt_domain::errors::DomainError;
 
 use crate::png_card_metadata::read_character_data_from_png;
+use crate::repositories::character_card_codec::{
+    decode_character, file_ctime_millis, file_modified_millis,
+};
 use crate::repositories::file_world_info_repository::parse_world_info_for_sqlite;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
@@ -275,24 +277,41 @@ pub fn migrate_userdata_flat_data_in_tx(
                 .map(ToOwned::to_owned);
             let meta = fs::metadata(&png_path).ok();
             let png_size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
-            let png_mtime_ms = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+            let png_mtime_ms = meta.as_ref().map(file_modified_millis).unwrap_or(0);
             let png_ctime_ms = meta
                 .as_ref()
-                .and_then(|m| m.created().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
+                .and_then(file_ctime_millis)
                 .unwrap_or(png_mtime_ms);
-            let shallow_json = serde_json::json!({
-                "name": char_name,
-                "avatar": avatar,
-                "chat": chat_stem,
-            })
-            .to_string();
+            let stem = png_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_else(|| avatar.strip_suffix(".png").unwrap_or(avatar));
+            let shallow_json = match decode_character(card_json.clone()) {
+                Ok(mut decoded) => {
+                    if png_ctime_ms > 0 {
+                        decoded.date_added = png_ctime_ms;
+                    } else if png_mtime_ms > 0 {
+                        decoded.date_added = png_mtime_ms;
+                    }
+                    decoded.avatar = avatar.to_owned();
+                    decoded.file_name = Some(stem.to_owned());
+                    let shallow = decoded.into_shallow();
+                    serde_json::to_string(&shallow).unwrap_or_else(|_| {
+                        serde_json::json!({
+                            "name": char_name,
+                            "avatar": avatar,
+                            "chat": chat_stem,
+                        })
+                        .to_string()
+                    })
+                }
+                Err(_) => serde_json::json!({
+                    "name": char_name,
+                    "avatar": avatar,
+                    "chat": chat_stem,
+                })
+                .to_string(),
+            };
 
             tx.execute(
                 "INSERT OR REPLACE INTO characters (

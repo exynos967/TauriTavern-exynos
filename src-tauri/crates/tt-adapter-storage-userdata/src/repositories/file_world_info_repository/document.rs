@@ -28,6 +28,11 @@ impl<'a> Document<'a> {
     }
 }
 
+pub(crate) fn replacement_world_info_document(bytes: &[u8]) -> Result<(String, &[u8]), DomainError> {
+    let (name, doc) = replacement(bytes)?;
+    Ok((name, doc.bytes()))
+}
+
 pub(super) fn replacement(bytes: &[u8]) -> Result<(String, Document<'_>), DomainError> {
     // JSON object semantics: the last occurrence of each field wins, even if an
     // earlier name or data value had the wrong type. Opaque values stay borrowed.
@@ -111,7 +116,12 @@ pub fn parse_world_info_for_sqlite(
     let item = list_item(file_id, doc.bytes());
 
     let mut entries = Vec::new();
-    if let Ok(root) = serde_json::from_slice::<serde_json::Value>(doc.bytes())
+    let parsed_root = serde_json::from_slice::<serde_json::Value>(doc.bytes()).or_else(|_| {
+        let normalized =
+            crate::repositories::character_card_codec::normalize_json_surrogate_escapes(&raw_json);
+        serde_json::from_str::<serde_json::Value>(&normalized)
+    });
+    if let Ok(root) = parsed_root
         && let Some(entries_val) = root.get("entries")
     {
         match entries_val {
@@ -159,6 +169,14 @@ fn join_string_array(val: Option<&serde_json::Value>) -> String {
         Some(serde_json::Value::String(s)) => s.clone(),
         _ => String::new(),
     }
+}
+
+pub(crate) fn extract_world_info_entry(
+    fallback_uid: &str,
+    default_order: i64,
+    entry_val: &serde_json::Value,
+) -> ParsedWorldInfoEntry {
+    extract_entry(fallback_uid, default_order, entry_val)
 }
 
 fn extract_entry(
