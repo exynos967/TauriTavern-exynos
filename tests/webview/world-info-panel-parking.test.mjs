@@ -344,9 +344,11 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
     };
 
     const staleSwitchA = worldInfo.showWorldEditor(bookA);
+    const staleEntryA = worldInfo.openWorldInfoEntry(bookA, 0);
     await waitForPagination(() => worldInfo.showWorldEditor(bookB));
     delayedSwitchA.resolve();
     await staleSwitchA;
+    expect(await staleEntryA).toBe(false);
     await new Promise(resolve => window.queueMicrotask(resolve));
 
     const renderedTitles = Array.from(
@@ -354,6 +356,12 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
     ).map(el => el.value);
     expect(renderedTitles.length).toBe(4);
     expect(renderedTitles.every(title => title.startsWith('Beta '))).toBe(true);
+
+    await waitForPagination(async () => {
+        expect(await worldInfo.openWorldInfoEntry(bookA, 1, { flash: false })).toBe(true);
+    });
+    expect($('#world_editor_select').val()).toBe('0');
+    expect($('#world_popup_entries_list [uid="1"] textarea[name="comment"]').val()).toBe('Alpha Entry 1');
 });
 
 test('pending debounced search is cancelled on drawer close and slow book switch so stale book never remounts or hijacks edits', async () => {

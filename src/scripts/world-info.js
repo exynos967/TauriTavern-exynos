@@ -2175,6 +2175,8 @@ function registerWorldInfoSlashCommands() {
 
 /** Monotonic session token identifying the active WorldInfo editor target; invalidated on close, hide, or book switch. */
 let worldEditorSessionGeneration = 0;
+// Validating a deep link must not disable the current editor until its target exists.
+let entryNavigationGeneration = 0;
 /** Monotonic display token identifying the active pagination binding within the current session. */
 let worldEditorDisplayGeneration = 0;
 /** Monotonic render token cancelling stale async template/entry commits on page change, close, or switch. */
@@ -2199,6 +2201,7 @@ function cancelPendingWorldInfoSearch() {
 function advanceWorldEditorSession() {
     cancelPendingWorldInfoSearch();
     worldEditorSessionGeneration += 1;
+    entryNavigationGeneration += 1;
     worldEditorDisplayGeneration += 1;
     worldEditorRenderGeneration += 1;
     updateEditor = noopUpdateEditor;
@@ -2275,116 +2278,51 @@ function handleWorldEditorLoadFailure(name, error) {
     toastr?.error?.(error?.message || `Failed to load World Info: "${name}"`, 'World Info');
 }
 
-/**
- * @param {string} name
- * @param {{ navigation?: number | string; flashOnNav?: boolean; wiData?: any; syncSelection?: boolean }} [options]
- */
-async function renderWorldInfoEditor(name, options = {}) {
-    const worldName = String(name ?? '');
-    if (worldName === '') {
-        await hideWorldEditor();
-        return false;
-    }
-
-    const index = world_names.indexOf(worldName);
-    if (index === -1) {
-        return false;
-    }
-
-    const {
-        navigation = navigation_option.none,
-        flashOnNav = true,
-        wiData = null,
-        syncSelection = false,
-    } = options;
-    const previousName = worldEditorActiveRequest?.name ?? null;
-    // Synchronously flush active editors and end the previous book's editable lifetime before awaiting the next load.
-    teardownWorldEditorSurface({ bindNullHandlers: false, hideList: false });
-    const sessionGeneration = advanceWorldEditorSession();
-    if (previousName && previousName !== worldName) {
-        flushPreviousWorldInfo(previousName);
-    }
-    worldEditorActiveRequest = { name: worldName, page: 1 };
-
-    let data;
-    try {
-        data = wiData ?? await loadWorldInfo(worldName);
-    } catch (error) {
-        if (sessionGeneration === worldEditorSessionGeneration) {
-            handleWorldEditorLoadFailure(worldName, error);
-        }
-        return false;
-    }
-    if (sessionGeneration !== worldEditorSessionGeneration) {
-        return false;
-    }
-    if (!data || !('entries' in data)) {
-        handleWorldEditorLoadFailure(worldName, new Error(`World info "${worldName}" is missing entries`));
-        return false;
-    }
-
-    if (!$('#WorldInfo').is(':visible')) {
-        $('#WIDrawerIcon').trigger('click');
-    }
-
-    resetWorldInfoEditorSearch();
-    if (syncSelection) {
-        $('#world_editor_select').val(index).trigger('change.select2');
-    }
-    try {
-        await displayWorldEntries(worldName, data, navigation, flashOnNav, { sessionGeneration });
-    } catch (error) {
-        if (sessionGeneration === worldEditorSessionGeneration) {
-            handleWorldEditorLoadFailure(worldName, error);
-        }
-        return false;
-    }
-    return true;
-}
-
 export async function showWorldEditor(name, options = {}) {
     name = String(name ?? '');
-    if (name === '') {
+    if (!name) {
         await hideWorldEditor();
         return;
     }
+    await renderWorldInfoEditor(name, { pageNumber: options?.pageNumber });
+}
 
-    const previousName = worldEditorActiveRequest?.name ?? null;
-    // Synchronously flush active editors and end the previous book's editable lifetime before awaiting the next load.
-    teardownWorldEditorSurface({ bindNullHandlers: false, hideList: false });
-    const sessionGeneration = advanceWorldEditorSession();
-    syncWorldInfoSearchFilterFromInput();
-    if (previousName && previousName !== name) {
-        flushPreviousWorldInfo(previousName);
-    }
-    const requestedPage = typeof options?.pageNumber === 'number' && Number.isFinite(options.pageNumber) && options.pageNumber >= 1
-        ? Math.floor(options.pageNumber)
-        : 1;
-    worldEditorActiveRequest = { name, page: requestedPage };
+/**
+ * @param {string} name
+ * @param {{ pageNumber?: number; entry?: { uid: number; data: object; flash: boolean } }} options
+ */
+async function renderWorldInfoEditor(name, { pageNumber, entry }) {
     const index = world_names?.indexOf(name) ?? -1;
+    if (entry && index < 0) return false;
+
+    const previousName = worldEditorActiveRequest?.name;
+    // Flush edits before the first await so a slow load cannot leave the previous book writable.
+    teardownWorldEditorSurface();
+    const sessionGeneration = advanceWorldEditorSession();
+    if (previousName !== name) flushPreviousWorldInfo(previousName);
+    const page = Number.isFinite(pageNumber) && pageNumber >= 1 ? Math.floor(pageNumber) : 1;
+    worldEditorActiveRequest = { name, page };
+    if (entry) {
+        if (!$('#WorldInfo').is(':visible')) $('#WIDrawerIcon').trigger('click');
+        resetWorldInfoEditorSearch();
+    } else {
+        syncWorldInfoSearchFilterFromInput();
+    }
     const selection = index < 0 ? '' : String(index);
     if ($('#world_editor_select').val() !== selection) {
         $('#world_editor_select').val(selection).trigger('change.select2');
     }
 
-    let wiData;
     try {
-        wiData = await loadWorldInfo(name);
+        const data = entry?.data ?? await loadWorldInfo(name);
+        if (sessionGeneration !== worldEditorSessionGeneration) return false;
+        await displayWorldEntries(name, data, entry?.uid ?? navigation_option.none, entry?.flash ?? true, { pageNumber, sessionGeneration });
+        return sessionGeneration === worldEditorSessionGeneration;
     } catch (error) {
         if (sessionGeneration === worldEditorSessionGeneration) {
             handleWorldEditorLoadFailure(name, error);
         }
-        return;
-    }
-    if (sessionGeneration !== worldEditorSessionGeneration) {
-        return;
-    }
-    try {
-        await displayWorldEntries(name, wiData, navigation_option.none, true, { ...options, sessionGeneration });
-    } catch (error) {
-        if (sessionGeneration === worldEditorSessionGeneration) {
-            handleWorldEditorLoadFailure(name, error);
-        }
+        return false;
     }
 }
 
@@ -6302,16 +6240,15 @@ export async function openWorldInfoEntry(worldName, uid, options = {}) {
         return false;
     }
 
+    const generation = ++entryNavigationGeneration;
     const wiData = await loadWorldInfo(normalizedWorldName);
+    if (generation !== entryNavigationGeneration) return false;
     if (!wiData || !('entries' in wiData) || !Object.hasOwn(wiData.entries, String(normalizedUid))) {
         return false;
     }
 
     return renderWorldInfoEditor(normalizedWorldName, {
-        navigation: normalizedUid,
-        flashOnNav: options.flash !== false,
-        wiData,
-        syncSelection: true,
+        entry: { uid: normalizedUid, data: wiData, flash: options.flash !== false },
     });
 }
 
