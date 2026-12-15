@@ -42,10 +42,21 @@ class MacroEngine {
     #preProcessors = [];
     /** @type {RegisteredProcessor[]} */
     #postProcessors = [];
+    /** @type {number} */
+    #customProcessorCount = 0;
 
     constructor() {
         this.#registerCorePreProcessors();
         this.#registerCorePostProcessors();
+        this.#customProcessorCount = 0;
+    }
+
+    /**
+     * Returns true when any non-core pre/post processor is registered.
+     * @returns {boolean}
+     */
+    hasCustomProcessors() {
+        return this.#customProcessorCount > 0;
     }
 
     /**
@@ -59,6 +70,9 @@ class MacroEngine {
     addPreProcessor(handler, { priority = 100, source = 'unknown' } = {}) {
         this.#preProcessors.push({ handler, priority, source });
         this.#preProcessors.sort((a, b) => a.priority - b.priority);
+        if (!source.startsWith('core:')) {
+            this.#customProcessorCount += 1;
+        }
     }
 
     /**
@@ -70,7 +84,10 @@ class MacroEngine {
     removePreProcessor(handler) {
         const index = this.#preProcessors.findIndex(p => p.handler === handler);
         if (index !== -1) {
-            this.#preProcessors.splice(index, 1);
+            const [removed] = this.#preProcessors.splice(index, 1);
+            if (removed && !removed.source.startsWith('core:')) {
+                this.#customProcessorCount = Math.max(0, this.#customProcessorCount - 1);
+            }
             return true;
         }
         return false;
@@ -87,6 +104,9 @@ class MacroEngine {
     addPostProcessor(handler, { priority = 100, source = 'unknown' } = {}) {
         this.#postProcessors.push({ handler, priority, source });
         this.#postProcessors.sort((a, b) => a.priority - b.priority);
+        if (!source.startsWith('core:')) {
+            this.#customProcessorCount += 1;
+        }
     }
 
     /**
@@ -98,7 +118,10 @@ class MacroEngine {
     removePostProcessor(handler) {
         const index = this.#postProcessors.findIndex(p => p.handler === handler);
         if (index !== -1) {
-            this.#postProcessors.splice(index, 1);
+            const [removed] = this.#postProcessors.splice(index, 1);
+            if (removed && !removed.source.startsWith('core:')) {
+                this.#customProcessorCount = Math.max(0, this.#customProcessorCount - 1);
+            }
             return true;
         }
         return false;

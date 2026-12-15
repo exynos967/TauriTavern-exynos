@@ -1967,45 +1967,113 @@ export function addDOMPurifyHooks() {
         }
     });
 
+    /**
+     * Trims leading and trailing whitespace text nodes without serializing/re-parsing `innerHTML`.
+     * @param {Element} element
+     */
+    const trimElementEdgeTextNodes = (element) => {
+        let first = element.firstChild;
+        while (first && first.nodeType === Node.TEXT_NODE) {
+            const textNode = /** @type {Text} */ (first);
+            const trimmed = textNode.data.trimStart();
+            if (trimmed.length === 0) {
+                const next = textNode.nextSibling;
+                textNode.remove();
+                first = next;
+                continue;
+            }
+            if (trimmed !== textNode.data) {
+                textNode.data = trimmed;
+            }
+            break;
+        }
+
+        let last = element.lastChild;
+        while (last && last.nodeType === Node.TEXT_NODE) {
+            const textNode = /** @type {Text} */ (last);
+            const trimmed = textNode.data.trimEnd();
+            if (trimmed.length === 0) {
+                const prev = textNode.previousSibling;
+                textNode.remove();
+                last = prev;
+                continue;
+            }
+            if (trimmed !== textNode.data) {
+                textNode.data = trimmed;
+            }
+            break;
+        }
+    };
+
+    /**
+     * Checks whether any ancestor of `element` is already an `HTMLUnknownElement` whose subtree
+     * newlines were converted earlier in pre-order traversal.
+     * @param {Element} element
+     * @returns {boolean}
+     */
+    const hasUnknownElementAncestor = (element) => {
+        let parent = element.parentElement;
+        while (parent) {
+            if (parent instanceof HTMLUnknownElement) {
+                return true;
+            }
+            parent = parent.parentElement;
+        }
+        return false;
+    };
+
+    /**
+     * Replaces line breaks with `<br>` in non-`<pre>` descendant text nodes in a single linear pass.
+     * @param {Element} root
+     */
+    const replaceNewlinesWithBrLinear = (root) => {
+        const ownerDoc = root.ownerDocument || document;
+        /** @type {Element[]} */
+        const stack = [root];
+        while (stack.length > 0) {
+            const current = stack.pop();
+            let child = current.firstChild;
+            while (child) {
+                const next = child.nextSibling;
+                if (child.nodeType === Node.TEXT_NODE) {
+                    const textNode = /** @type {Text} */ (child);
+                    if (textNode.data.includes('\n')) {
+                        const parts = textNode.data.split('\n');
+                        const frag = ownerDoc.createDocumentFragment();
+                        for (let idx = 0; idx < parts.length; idx += 1) {
+                            if (parts[idx].length > 0) {
+                                frag.appendChild(ownerDoc.createTextNode(parts[idx]));
+                            }
+                            if (idx < parts.length - 1) {
+                                frag.appendChild(ownerDoc.createElement('br'));
+                            }
+                        }
+                        textNode.replaceWith(frag);
+                    }
+                } else if (child.nodeType === Node.ELEMENT_NODE) {
+                    const el = /** @type {Element} */ (child);
+                    if (el.tagName !== 'PRE') {
+                        stack.push(el);
+                    }
+                }
+                child = next;
+            }
+        }
+    };
+
+    const isExternalUrl = (url) => (url.indexOf('://') > 0 || url.indexOf('//') === 0) && !url.startsWith(window.location.origin);
+
     DOMPurify.addHook('uponSanitizeElement', (node, _, config) => {
         if (!config.MESSAGE_SANITIZE) {
             return;
         }
 
-        // Replace line breaks with <br> in unknown elements
+        // Replace line breaks with <br> in unknown elements without re-parsing innerHTML.
         if (node instanceof HTMLUnknownElement) {
-            node.innerHTML = node.innerHTML.trim();
-
-            /** @type {Text[]} */
-            const candidates = [];
-            const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-            while (walker.nextNode()) {
-                const textNode = /** @type {Text} */ (walker.currentNode);
-                if (!textNode.data.includes('\n')) continue;
-
-                // Skip if this text node is within a <pre> (any ancestor)
-                if (textNode.parentElement && textNode.parentElement.closest('pre')) continue;
-
-                candidates.push(textNode);
+            trimElementEdgeTextNodes(node);
+            if (!hasUnknownElementAncestor(node) && node.textContent && node.textContent.includes('\n')) {
+                replaceNewlinesWithBrLinear(node);
             }
-
-            for (const textNode of candidates) {
-                const parts = textNode.data.split('\n');
-                const frag = document.createDocumentFragment();
-                parts.forEach((part, idx) => {
-                    if (part.length) {
-                        frag.appendChild(document.createTextNode(part));
-                    }
-                    if (idx < parts.length - 1) {
-                        frag.appendChild(document.createElement('br'));
-                    }
-                });
-                textNode.replaceWith(frag);
-            }
-        }
-
-        const isMediaAllowed = isExternalMediaAllowed();
-        if (isMediaAllowed) {
             return;
         }
 
@@ -2023,7 +2091,9 @@ export function addDOMPurifyHooks() {
             case 'EMBED':
             case 'OBJECT':
             case 'IMG': {
-                const isExternalUrl = (url) => (url.indexOf('://') > 0 || url.indexOf('//') === 0) && !url.startsWith(window.location.origin);
+                if (isExternalMediaAllowed()) {
+                    return;
+                }
                 const src = node.getAttribute('src');
                 const data = node.getAttribute('data');
                 const srcset = node.getAttribute('srcset');

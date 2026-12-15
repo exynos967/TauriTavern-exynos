@@ -92,6 +92,54 @@ function getMessageFromJquery(element) {
     return { messageId: messageId, message, messageBlock };
 }
 
+const REASONING_LAZY_PREVIEW_LIMIT = 160;
+let reasoningToggleListenerInstalled = false;
+
+/**
+ * Hydrates a lazily deferred `<details class="mes_reasoning_details">` when it becomes open.
+ * @param {Element | null | undefined} details
+ * @returns {boolean}
+ */
+export function hydrateReasoningDetails(details) {
+    if (!(details instanceof HTMLDetailsElement) || !details.open) {
+        return false;
+    }
+    if (details.dataset.ttReasoningLazy !== 'true') {
+        return false;
+    }
+    const messageDom = details.closest('.mes');
+    if (!(messageDom instanceof HTMLElement)) {
+        return false;
+    }
+    const messageId = Number(messageDom.getAttribute('mesid'));
+    const message = Number.isInteger(messageId) ? chat[messageId] : null;
+    if (!message) {
+        return false;
+    }
+    const contentDom = details.querySelector('.mes_reasoning');
+    if (!(contentDom instanceof HTMLElement)) {
+        return false;
+    }
+    const rawReasoning = message.extra?.reasoning_display_text ?? message.extra?.reasoning ?? '';
+    const reasoningText = trimSpaces(rawReasoning);
+    delete details.dataset.ttReasoningLazy;
+    contentDom.innerHTML = reasoningText ? formatReasoningHtml(reasoningText, messageId) : '';
+    return true;
+}
+
+function ensureReasoningLazyToggleListener() {
+    if (reasoningToggleListenerInstalled || typeof document === 'undefined') {
+        return;
+    }
+    reasoningToggleListenerInstalled = true;
+    document.addEventListener('toggle', (event) => {
+        const target = event.target;
+        if (target instanceof HTMLDetailsElement && target.classList.contains('mes_reasoning_details') && target.open) {
+            hydrateReasoningDetails(target);
+        }
+    }, true);
+}
+
 /**
  * Toggles the auto-expand state of reasoning blocks.
  */
@@ -99,7 +147,11 @@ function toggleReasoningAutoExpand() {
     const reasoningBlocks = document.querySelectorAll('details.mes_reasoning_details');
     reasoningBlocks.forEach((block) => {
         if (block instanceof HTMLDetailsElement) {
-            block.open = power_user.reasoning.auto_expand && block.dataset.hasContent === 'true';
+            const shouldOpen = power_user.reasoning.auto_expand && block.dataset.hasContent === 'true';
+            block.open = shouldOpen;
+            if (shouldOpen) {
+                hydrateReasoningDetails(block);
+            }
         }
     });
 }
@@ -270,7 +322,13 @@ function formatReasoningHtml(text, messageId) {
 /** Prepare only for the current batch, never for a subsequent edit or remount. */
 export function prepareReasoningDisplay(message, messageId) {
     const text = trimSpaces(message?.extra?.reasoning_display_text ?? message?.extra?.reasoning);
-    return text ? { message, text, html: formatReasoningHtml(text, messageId) } : null;
+    if (!text) {
+        return null;
+    }
+    if (!power_user.reasoning.auto_expand) {
+        return { message, text, html: null, lazy: true };
+    }
+    return { message, text, html: formatReasoningHtml(text, messageId), lazy: false };
 }
 
 /**
@@ -608,22 +666,49 @@ export class ReasoningHandler {
         const hasContent = Boolean(String(rawReasoning).trim());
         const hadContent = this.messageReasoningDetailsDom.dataset.hasContent === 'true';
         setDatasetPropertyIfChanged(this.messageReasoningDetailsDom, 'hasContent', hasContent ? 'true' : null);
+        // Apply the default when content first appears; later stream frames respect a manual collapse.
+        const hasEditTextarea = Boolean(this.messageReasoningDetailsDom.querySelector('.reasoning_edit_textarea'));
+        if (!hasEditTextarea) {
+            if (!hasContent) this.messageReasoningDetailsDom.open = false;
+            else if (!hadContent && power_user.reasoning.auto_expand) this.messageReasoningDetailsDom.open = true;
+        }
+
         const reasoningText = trimSpaces(rawReasoning);
-        if (this.state === ReasoningState.Thinking && !final) {
-            this.#stream ??= { format: createStreamingMessageFormatter(), content: createBlockContent() };
-            const blocks = this.#stream.format(reasoningText, '', false, false, messageId, {}, true);
-            this.#stream.content.prepare(this.messageReasoningContentDom, blocks, { fadeIn: power_user.stream_fade_in })?.commit();
-            this.#writtenText = null;
-        } else if (final || reasoningText !== this.#writtenText) {
-            const displayReasoning = preparedReasoning && preparedReasoning.message === chat[messageId] && preparedReasoning.text === reasoningText
-                ? preparedReasoning.html
-                : formatReasoningHtml(reasoningText, messageId);
-            if (power_user.stream_fade_in) {
-                applyStreamFadeIn(this.messageReasoningContentDom, displayReasoning);
-            } else {
-                this.messageReasoningContentDom.innerHTML = displayReasoning;
+        const shouldDeferClosed = hasContent && !this.messageReasoningDetailsDom.open;
+        if (shouldDeferClosed) {
+            ensureReasoningLazyToggleListener();
+            setDatasetPropertyIfChanged(this.messageReasoningDetailsDom, 'ttReasoningLazy', 'true');
+            const preview = reasoningText.length > REASONING_LAZY_PREVIEW_LIMIT
+                ? reasoningText.slice(0, REASONING_LAZY_PREVIEW_LIMIT)
+                : reasoningText;
+            const contentDom = this.messageReasoningContentDom;
+            if (contentDom.childNodes.length !== 1 || contentDom.firstChild?.nodeType !== Node.TEXT_NODE || contentDom.textContent !== preview) {
+                contentDom.textContent = preview;
             }
-            this.#writtenText = reasoningText;
+            this.#writtenText = null;
+        } else {
+            const wasLazy = this.messageReasoningDetailsDom.dataset.ttReasoningLazy === 'true';
+            setDatasetPropertyIfChanged(this.messageReasoningDetailsDom, 'ttReasoningLazy', null);
+            if (this.state === ReasoningState.Thinking && !final) {
+                this.#stream ??= { format: createStreamingMessageFormatter(), content: createBlockContent() };
+                const blocks = this.#stream.format(reasoningText, '', false, false, messageId, {}, true);
+                this.#stream.content.prepare(this.messageReasoningContentDom, blocks, { fadeIn: power_user.stream_fade_in })?.commit();
+                this.#writtenText = null;
+            } else if (final || wasLazy || reasoningText !== this.#writtenText) {
+                const displayReasoning = preparedReasoning
+                    && !preparedReasoning.lazy
+                    && preparedReasoning.html !== null
+                    && preparedReasoning.message === chat[messageId]
+                    && preparedReasoning.text === reasoningText
+                    ? preparedReasoning.html
+                    : formatReasoningHtml(reasoningText, messageId);
+                if (power_user.stream_fade_in) {
+                    applyStreamFadeIn(this.messageReasoningContentDom, displayReasoning);
+                } else {
+                    this.messageReasoningContentDom.innerHTML = displayReasoning;
+                }
+                this.#writtenText = reasoningText;
+            }
         }
 
         // Update tooltip for hidden reasoning edit
@@ -633,12 +718,6 @@ export class ReasoningHandler {
         const buttonTitle = hiddenLike ? t`Hidden reasoning - Add reasoning block` : t`Add reasoning block`;
         if (button.title !== buttonTitle) {
             button.title = buttonTitle;
-        }
-
-        // Apply the default when content first appears; later stream frames respect a manual collapse.
-        if (!this.messageReasoningDetailsDom.querySelector('.reasoning_edit_textarea')) {
-            if (!hasContent) this.messageReasoningDetailsDom.open = false;
-            else if (!hadContent && power_user.reasoning.auto_expand) this.messageReasoningDetailsDom.open = true;
         }
 
         // Update the reasoning duration in the UI
@@ -1033,7 +1112,14 @@ function registerReasoningSlashCommands() {
 
             const details = $(`#chat [mesid="${messageId}"] .mes_reasoning_details`);
             if (isTrueBoolean(String(args.collapse))) details.removeAttr('open');
-            if (isFalseBoolean(String(args.collapse))) details.filter('[data-has-content="true"]').attr('open', '');
+            if (isFalseBoolean(String(args.collapse))) {
+                details.filter('[data-has-content="true"]').each(function () {
+                    if (this instanceof HTMLDetailsElement) {
+                        this.open = true;
+                        hydrateReasoningDetails(this);
+                    }
+                });
+            }
             return message.extra.reasoning;
         },
     }));
@@ -1232,7 +1318,14 @@ function registerReasoningSlashCommands() {
         unnamedArgumentList: reasoningVisibilityArgs,
         callback: (_args, value) => {
             const details = getReasoningDetailsElements(value.toString());
-            if (details) details.filter('[data-has-content="true"]').attr('open', '');
+            if (details) {
+                details.filter('[data-has-content="true"]').each(function () {
+                    if (this instanceof HTMLDetailsElement) {
+                        this.open = true;
+                        hydrateReasoningDetails(this);
+                    }
+                });
+            }
             return '';
         },
     }));
@@ -1250,7 +1343,12 @@ function registerReasoningSlashCommands() {
                 if ($el.attr('open') !== undefined) {
                     $el.removeAttr('open');
                 } else if ($el.attr('data-has-content') === 'true') {
-                    $el.attr('open', '');
+                    if (this instanceof HTMLDetailsElement) {
+                        this.open = true;
+                        hydrateReasoningDetails(this);
+                    } else {
+                        $el.attr('open', '');
+                    }
                 }
             });
             return '';
@@ -1798,6 +1896,7 @@ export async function loadReasoningTemplates(data) {
  * Initializes reasoning settings and event handlers.
  */
 export function initReasoning() {
+    ensureReasoningLazyToggleListener();
     toggleReasoningAutoExpand();
     $('#chat').attr('data-show-hidden-reasoning', power_user.reasoning.show_hidden ? 'true' : null);
     onDrawerHydrated('AdvancedFormatting', () => {

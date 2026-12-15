@@ -467,16 +467,22 @@ export const MARKDOWN_FIX_PAIRS = /([*_]{1,2})([\s\S]*?)\1/gm;
  * // and you HAVE to handle the cases where multiple pairs of asterisks exist in the same line
  * "^example * text* * harder problem *\n" // "^example *text* *harder problem*\n"
  */
-export function fixMarkdown(text, forDisplay) {
-    const matches = [...text.matchAll(MARKDOWN_FIX_PAIRS)];
+const MARKDOWN_FIX_SPACES_RE = /(\*|_)([\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]+)|([\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]+)(\*|_)/g;
 
-    // Iterate through the matches and replace adjacent spaces immediately beside formatting characters
-    let newText = text;
-    for (let i = matches.length - 1; i >= 0; i--) {
-        let matchText = matches[i][0];
-        let replacementText = matchText.replace(/(\*|_)([\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]+)|([\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]+)(\*|_)/g, '$1$4');
-        newText = newText.slice(0, matches[i].index) + replacementText + newText.slice(matches[i].index + matchText.length);
+export function fixMarkdown(text, forDisplay) {
+    if (!text) {
+        return text;
     }
+
+    const hasEmphasisChars = text.includes('*') || text.includes('_');
+    if (!hasEmphasisChars && (!forDisplay || !text.includes('"'))) {
+        return text;
+    }
+
+    // Single linear pass replaces adjacent spaces immediately beside formatting characters.
+    let newText = hasEmphasisChars
+        ? text.replace(MARKDOWN_FIX_PAIRS, (matchText) => matchText.replace(MARKDOWN_FIX_SPACES_RE, '$1$4'))
+        : text;
 
     // Don't auto-fix asterisks if this is a message clean-up procedure.
     // It botches the continue function. Apply this to display only.
@@ -484,22 +490,30 @@ export function fixMarkdown(text, forDisplay) {
         return newText;
     }
 
-    const splitText = newText.split('\n');
-
-    // Fix asterisks, and quotes that are not paired
-    for (let index = 0; index < splitText.length; index++) {
-        const line = splitText[index];
-        const charsToCheck = ['*', '"'];
-        for (const char of charsToCheck) {
-            if (line.includes(char) && isOdd(countOccurrences(line, char))) {
-                splitText[index] = line.trimEnd() + char;
-            }
-        }
+    const hasStar = newText.includes('*');
+    const hasQuote = newText.includes('"');
+    if (!hasStar && !hasQuote) {
+        return newText;
     }
 
-    newText = splitText.join('\n');
+    const splitText = newText.split('\n');
+    let changed = false;
 
-    return newText;
+    // Fix asterisks and quotes that are not paired on each line.
+    for (let index = 0; index < splitText.length; index++) {
+        let line = splitText[index];
+        if (hasStar && line.includes('*') && isOdd(countOccurrences(line, '*'))) {
+            line = line.trimEnd() + '*';
+            changed = true;
+        }
+        if (hasQuote && line.includes('"') && isOdd(countOccurrences(line, '"'))) {
+            line = line.trimEnd() + '"';
+            changed = true;
+        }
+        splitText[index] = line;
+    }
+
+    return changed ? splitText.join('\n') : newText;
 }
 
 function switchHotswap() {

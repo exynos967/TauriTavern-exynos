@@ -172,6 +172,7 @@ async function installTailRegex(extension_settings, load) {
 test('a late thought translation refreshes an early-mounted row without replacing its body or another active draft', async () => {
     const { window, script, power_user, load } = await openFrontend();
     (await load('scripts/reasoning.js')).initReasoning();
+    power_user.reasoning.auto_expand = true;
     power_user.chat_truncation = 2;
     const item = message('**Original body**', { reasoning: 'Untranslated' });
     const earlier = message('**Earlier**', { reasoning: 'History thought' });
@@ -206,6 +207,7 @@ test('a late thought translation refreshes an early-mounted row without replacin
 test('a reply during first-page expansion updates the old tail in place without replacing the new one', async () => {
     const { window, script, power_user, extension_settings, load } = await openFrontend();
     await installTailRegex(extension_settings, load);
+    power_user.reasoning.auto_expand = true;
     power_user.chat_truncation = 2;
     script.chat.push(message('First'), message('Second'), message('Third'), message('TOKEN body', { reasoning: 'TOKEN thought' }));
     const opening = script.printMessages();
@@ -234,7 +236,8 @@ test('a reply during first-page expansion updates the old tail in place without 
 });
 
 test('a reply arriving during redraw changes the regex depth for both body and reasoning', async () => {
-    const { window, script, extension_settings, load } = await openFrontend();
+    const { window, script, power_user, extension_settings, load } = await openFrontend();
+    power_user.reasoning.auto_expand = true;
     await installTailRegex(extension_settings, load);
     const first = message('TOKEN body', { reasoning: 'TOKEN thought' });
     script.chat.push(first);
@@ -334,7 +337,8 @@ test('streaming writes keep unchanged blocks and restore content someone else ch
 });
 
 test('refresh applies a late formatter hook to already displayed body and reasoning', async () => {
-    const { window, script, formatter } = await openFrontend();
+    const { window, script, power_user, formatter } = await openFrontend();
+    power_user.reasoning.auto_expand = true;
     script.chat.push(message('Answer', { reasoning: 'Thought' }));
     await script.printMessages();
     formatter.addHook(html => html + '<b>late hook</b>');
@@ -344,7 +348,8 @@ test('refresh applies a late formatter hook to already displayed body and reason
 });
 
 test('a translation arriving during batch preparation replaces both the old body and thought', async () => {
-    const { window, script, formatter } = await openFrontend();
+    const { window, script, power_user, formatter } = await openFrontend();
+    power_user.reasoning.auto_expand = true;
     const item = message('Answer', { reasoning: 'Original' });
     script.chat.push(item);
     formatter.addHook((html, context) => {
@@ -413,6 +418,45 @@ test('message context stays distinct across clones and follows message renumberi
     const editor = remaining.querySelector('#curEditTextarea');
     expect(computeAccessibleDescription(editor)).toBe('Alice #0');
     expect(editor.value).toBe('Second');
+});
+
+test('closed reasoning blocks stay lazily deferred until expanded and re-hydrate fresh after updates', async () => {
+    const { window, script, power_user, formatter } = await openFrontend();
+    power_user.reasoning.auto_expand = false;
+    let reasoningHookCalls = 0;
+    formatter.addHook((html, context) => {
+        if (context.isReasoning) {
+            reasoningHookCalls += 1;
+            return html + '<em>hooked</em><script>bad()</script>';
+        }
+        return html;
+    });
+    const item = message('Answer', { reasoning: '1. **First step**\n\n2. **Second step**' });
+    script.chat.push(item);
+    await script.printMessages();
+
+    const details = window.document.querySelector('#chat .mes_reasoning_details');
+    const content = details.querySelector('.mes_reasoning');
+    expect(details.open).toBe(false);
+    expect(details.dataset.ttReasoningLazy).toBe('true');
+    expect(reasoningHookCalls).toBe(0);
+    expect(content.children).toHaveLength(0);
+    expect(content.textContent.trim().length).toBeGreaterThan(0);
+
+    // Updating while still closed keeps the block deferred until opened.
+    item.extra.reasoning_display_text = '1. **Updated thought**';
+    await script.refreshChatContent();
+    expect(details.dataset.ttReasoningLazy).toBe('true');
+    expect(reasoningHookCalls).toBe(0);
+
+    // Expanding triggers lazy hydration via the native toggle event with sanitized HTML and hooks.
+    details.open = true;
+    await new Promise(resolve => window.setTimeout(resolve, 20));
+    expect(details.dataset.ttReasoningLazy).toBeUndefined();
+    expect(reasoningHookCalls).toBe(1);
+    expect(content.querySelector('strong')?.textContent).toBe('Updated thought');
+    expect(content.querySelector('em')?.textContent).toBe('hooked');
+    expect(content.querySelector('script')).toBeNull();
 });
 
 test('code copying uses the shared click activation once for keyboard and direct clicks', async () => {

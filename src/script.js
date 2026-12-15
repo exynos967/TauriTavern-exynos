@@ -414,7 +414,13 @@ import { initPopupMenu } from './scripts/popup-menu.js';
 import { createGenerationIdleGate } from './scripts/util/generation-idle-gate.js';
 import { shouldEmitCharacterMessageEvents, shouldUnblockGenerationAfterUnhandledError } from './scripts/util/generation-lifecycle.js';
 import { AudioPlayer } from './scripts/audio-player.js';
-import { evaluateMacroEnv, captureContext as captureMacroContext } from './scripts/macros/macro-system.js';
+import { evaluateMacroEnv, captureContext as captureMacroContext, hasPotentialMacroSyntax } from './scripts/macros/macro-system.js';
+import {
+    extractTopLevelFencedCodeBlocks,
+    restoreFencedCodePlaceholders,
+    sanitizeMessageHtml,
+    wrapDialogueQuotesLinear,
+} from './scripts/tauri/message/linear-pipeline.js';
 import { MacroEnvBuilder } from './scripts/macros/engine/MacroEnvBuilder.js';
 import { MessageFormatter } from './scripts/message-formatter.js';
 import { addChatBackupsBrowser, releaseChatBackups } from './scripts/chat-backups.js';
@@ -2721,8 +2727,27 @@ function finishMessageFormatting(input, mes = input?.text) {
     if (!input) return '';
     const { ch_name, isSystem, isUser } = input.context;
     const { sanitizerOverrides } = input;
+    const hasOverrides = hasOwnKeys(sanitizerOverrides);
     mesForShowdownParse = input.sourceText;
     if (!isSystem) mes = MessageFormatter.runStage(MessageFormatter.stage.AFTER_REGEX, mes, input.context);
+
+    // Make sure reasoning strings are always shown, even if they include "<" or ">"
+    const reasoningPrefix = power_user.reasoning.prefix;
+    if (reasoningPrefix && reasoningPrefix.trim().length && mes.includes(reasoningPrefix)) {
+        mes = mes.replace(reasoningPrefix, escapeHtml(reasoningPrefix));
+    }
+    const reasoningSuffix = power_user.reasoning.suffix;
+    if (reasoningSuffix && reasoningSuffix.trim().length && mes.includes(reasoningSuffix)) {
+        mes = mes.replace(reasoningSuffix, escapeHtml(reasoningSuffix));
+    }
+
+    /** @type {Array<{ language: string; code: string }>} */
+    let shieldedCodeBlocks = [];
+    if (!isSystem && !power_user.encode_tags && !hasOverrides) {
+        const extracted = extractTopLevelFencedCodeBlocks(mes);
+        mes = extracted.text;
+        shieldedCodeBlocks = extracted.blocks;
+    }
 
     if (power_user.auto_fix_generated_markdown) {
         mes = fixMarkdown(mes, true);
@@ -2738,60 +2763,15 @@ function finishMessageFormatting(input, mes = input?.text) {
         }
     }
 
-    // Make sure reasoning strings are always shown, even if they include "<" or ">"
-    [power_user.reasoning.prefix, power_user.reasoning.suffix].forEach((reasoningString) => {
-        if (!reasoningString || !reasoningString.trim().length) {
-            return;
-        }
-        // Only replace the first occurrence of the reasoning string
-        if (mes.includes(reasoningString)) {
-            mes = mes.replace(reasoningString, escapeHtml(reasoningString));
-        }
-    });
-
     if (!isSystem) {
-        // Save double quotes in tags as a special character to prevent them from being encoded
-        if (!power_user.encode_tags) {
-            mes = mes.replace(MESSAGE_TAG_QUOTES, function (_, contents) {
-                return '<' + contents.replace(/"/g, '\ufffe') + '>';
-            });
+        mes = wrapDialogueQuotesLinear(mes, { protectHtmlTags: !power_user.encode_tags });
+
+        if (mes.includes('\\begin{align*}')) {
+            mes = mes.replaceAll('\\begin{align*}', '$$');
         }
-
-        mes = mes.replace(
-            MESSAGE_QUOTES,
-            function (match, p1, p2, p3, p4, p5, p6) {
-                if (p1) {
-                    // English double quotes
-                    return `<q>"${p1.slice(1, -1)}"</q>`;
-                } else if (p2) {
-                    // Curly double quotes “ ”
-                    return `<q>“${p2.slice(1, -1)}”</q>`;
-                } else if (p3) {
-                    // Guillemets « »
-                    return `<q>«${p3.slice(1, -1)}»</q>`;
-                } else if (p4) {
-                    // Corner brackets 「 」
-                    return `<q>「${p4.slice(1, -1)}」</q>`;
-                } else if (p5) {
-                    // White corner brackets 『 』
-                    return `<q>『${p5.slice(1, -1)}』</q>`;
-                } else if (p6) {
-                    // Fullwidth quotes ＂ ＂
-                    return `<q>＂${p6.slice(1, -1)}＂</q>`;
-                } else {
-                    // Return the original match if no quotes are found
-                    return match;
-                }
-            },
-        );
-
-        // Restore double quotes in tags
-        if (!power_user.encode_tags) {
-            mes = mes.replace(/\ufffe/g, '"');
+        if (mes.includes('\\end{align*}')) {
+            mes = mes.replaceAll('\\end{align*}', '$$');
         }
-
-        mes = mes.replaceAll('\\begin{align*}', '$$');
-        mes = mes.replaceAll('\\end{align*}', '$$');
         mes = converter.makeHtml(mes);
         if (mes.includes('\u0000')) {
             mes = mes.replaceAll('\u0000', '\n');
@@ -2805,6 +2785,11 @@ function finishMessageFormatting(input, mes = input?.text) {
             });
         }
 
+        if (shieldedCodeBlocks.length > 0 && MessageFormatter.hasHooks(MessageFormatter.stage.AFTER_MARKDOWN)) {
+            mes = restoreFencedCodePlaceholders(mes, shieldedCodeBlocks, { prefixClasses: false });
+            shieldedCodeBlocks = [];
+        }
+
         mes = MessageFormatter.runStage(MessageFormatter.stage.AFTER_MARKDOWN, mes, input.context);
     }
 
@@ -2814,12 +2799,16 @@ function finishMessageFormatting(input, mes = input?.text) {
         mes = mes.replace(nameRegex, '$1');
     }
 
-    const config = hasOwnKeys(sanitizerOverrides)
+    const config = hasOverrides
         ? { ...DEFAULT_MESSAGE_SANITIZE_CONFIG, ...sanitizerOverrides }
         : DEFAULT_MESSAGE_SANITIZE_CONFIG;
     mes = encodeStyleTags(mes);
-    mes = DOMPurify.sanitize(mes, config);
+    mes = sanitizeMessageHtml(mes, config);
     mes = decodeStyleTags(mes, { prefix: '.mes_text ' });
+
+    if (shieldedCodeBlocks.length > 0) {
+        mes = restoreFencedCodePlaceholders(mes, shieldedCodeBlocks, { prefixClasses: true });
+    }
 
     return mes;
 }
@@ -3943,9 +3932,13 @@ export function substituteParams(content, options = {}) {
     if (!isOptionsObject || (arguments.length > 2 && arguments[1] === undefined)) {
         return substituteParamsLegacy.call(this, ...arguments);
     }
+    const engine = power_user.experimental_macro_engine ? 'new' : 'legacy';
+    if (!hasPotentialMacroSyntax(content, engine)) {
+        return content;
+    }
     const env = MacroEnvBuilder.buildFromRawEnv({
         ...options, content, replaceCharacterCard: options.replaceCharacterCard ?? true,
-    }, power_user.experimental_macro_engine ? 'new' : 'legacy');
+    }, engine);
     if (env.engine === 'legacy') suggestExperimentalMacroEngine(content);
     return evaluateMacroEnv(content, env);
 }

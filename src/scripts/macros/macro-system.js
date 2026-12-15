@@ -16,7 +16,7 @@ import { MacroEnvBuilder } from './engine/MacroEnvBuilder.js';
 import { evaluateLegacyWithEnv } from '../macros.js';
 
 // Macro definition groups
-import { registerCoreMacros } from './definitions/core-macros.js';
+import { ELSE_MARKER, registerCoreMacros } from './definitions/core-macros.js';
 import { registerEnvMacros } from './definitions/env-macros.js';
 import { registerStateMacros } from './definitions/state-macros.js';
 import { registerChatMacros } from './definitions/chat-macros.js';
@@ -50,6 +50,35 @@ export function captureContext() {
     return MacroEnvBuilder.captureContext();
 }
 
+const LEGACY_ANGLE_MACRO_RE = /<(?:user|bot|char|group|charifnotgroup)>/i;
+
+/**
+ * O(1) fast-path check for whether `content` may contain any macro syntax or pre/post-processor target.
+ * @param {string} content
+ * @param {'new'|'legacy'} engine
+ * @returns {boolean}
+ */
+export function hasPotentialMacroSyntax(content, engine) {
+    if (!content) {
+        return false;
+    }
+    if (content.includes('{{')) {
+        return true;
+    }
+    if (content.includes('<') && LEGACY_ANGLE_MACRO_RE.test(content)) {
+        return true;
+    }
+    if (engine === 'new') {
+        if (MacroEngine.hasCustomProcessors()) {
+            return true;
+        }
+        if (content.includes('\\{') || content.includes('\\}') || content.includes(ELSE_MARKER)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /**
  * Evaluate one top-level text; repeated calls share the caller's variable data.
  * @param {string} content
@@ -60,6 +89,12 @@ export function captureContext() {
 export function evaluateWithContext(content, context, options = {}) {
     if (typeof content !== 'string') throw new TypeError('Macro input must be a string');
     if (!content) return '';
+    if (!context?.character || !context.names || !context.variables || !context.settings || !context.chat) {
+        throw new Error('macro.context_required: Explicit evaluation requires a complete macro context');
+    }
+    if (!hasPotentialMacroSyntax(content, context.engine)) {
+        return content;
+    }
     const env = MacroEnvBuilder.buildFromContext({ ...options, content }, context);
     return evaluateMacroEnv(content, env);
 }
