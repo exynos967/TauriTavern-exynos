@@ -81,6 +81,19 @@ test('media auto-scroll counts each attachment once and stops at a chat reset', 
     expect(root.scrollTop).toBe(0);
 });
 
+test('a pending batch cannot mount old content after the chat is reset', async () => {
+    const { window, script } = await openFrontend();
+    script.chat.push(message('Old body', { reasoning: 'Old thought' }));
+    const pending = script.printMessages();
+    script.resetChatSurfaceView({ includeAuxiliary: true });
+    script.chat.splice(0, 1, message('New body', { reasoning: 'New thought' }));
+    await pending;
+    expect(window.document.querySelector('#chat > .mes')).toBeNull();
+    await script.printMessages();
+    expect(window.document.querySelector('#chat .mes_text').textContent).toBe('New body');
+    expect(window.document.querySelector('#chat .mes_reasoning').textContent).toBe('New thought');
+});
+
 test('sync and batch formatting produce the same sanitized HTML, including empty regex results', async () => {
     const { window, script, extension_settings, formatter, load } = await openFrontend();
     const { regex_placement } = (await load('scripts/extensions/regex/engine.js'));

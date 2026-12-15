@@ -579,6 +579,8 @@ for (const kind of ['character', 'group']) {
 
     test(`${kind}: recent does not reclaim a later selection from CHAT_CHANGED`, async () => {
         await reset(kind);
+        const loaded = [];
+        const onLoaded = () => loaded.push(main.getCurrentChatId());
         const redirect = async (chatId) => {
             if (chatId === 'target-chat') {
                 if (kind === 'group') {
@@ -589,10 +591,12 @@ for (const kind of ['character', 'group']) {
             }
         };
         main.eventSource.on(main.event_types.CHAT_CHANGED, redirect);
+        main.eventSource.on(main.event_types.CHAT_LOADED, onLoaded);
         try {
             await clickRecent();
             expect(loads.map(entry => entry.fileName)).toEqual(['target-chat', 'later-chat']);
             expect(changed).toEqual(['target-chat', 'later-chat']);
+            if (kind === 'character') expect(loaded).toEqual(['later-chat']);
             expect(writes).toEqual(['later-chat']);
             expect(main.getCurrentChatId()).toBe('later-chat');
             expect(storedChat).toBe('later-chat');
@@ -600,6 +604,7 @@ for (const kind of ['character', 'group']) {
             expect(errors).toEqual([]);
         } finally {
             main.eventSource.removeListener(main.event_types.CHAT_CHANGED, redirect);
+            main.eventSource.removeListener(main.event_types.CHAT_LOADED, onLoaded);
         }
     });
 

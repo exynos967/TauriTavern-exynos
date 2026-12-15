@@ -2182,6 +2182,7 @@ export async function showMoreMessages(messagesToLoad = null) {
  * @param {{ frontendSourceHandoffEvent?: string | null }} [options]
  */
 export async function printMessages({ frontendSourceHandoffEvent = null } = {}) {
+    const isCurrent = chatSurface.captureEpoch();
     const effectiveHandoffEvent = frontendSourceHandoffEvent !== null && isCodeRenderDelegatedToThirdPartyRenderer()
         ? frontendSourceHandoffEvent
         : null;
@@ -2197,6 +2198,7 @@ export async function printMessages({ frontendSourceHandoffEvent = null } = {}) 
     }
 
     await redisplayChat({ startIndex, fade: false, frontendSourceHandoffEvent: effectiveHandoffEvent });
+    if (!isCurrent()) return;
 
     scrollChatToBottom({ waitForFrame: true });
     scrollOnMediaLoad({ defer: true });
@@ -2220,6 +2222,7 @@ export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = 
         startIndex,
         frontendSourceHandoffEvent,
     });
+    if (!result) return;
     if (result.bounded) {
         if (!fade) {
             refreshSwipeButtons(false, false);
@@ -3501,10 +3504,10 @@ function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
 /**
  * Batch formatting uses the same preparation and completion as messageFormatting.
  * Only regex execution is asynchronous; no partial formatting state escapes.
- * @param {{ messages: ChatMessage[]; messageIds: number[] }} input
+ * @param {{ messages: ChatMessage[]; messageIds: number[]; isCurrent: () => boolean }} input
  * @returns {Promise<Map<number, { messageHtml: string }>>}
  */
-async function prepareMessageContent({ messages, messageIds }) {
+async function prepareMessageContent({ messages, messageIds, isCurrent }) {
     const entries = messageIds.map(messageId => {
         const message = messages[messageId];
         const html = getToolMessageHTML(message, messageId);
@@ -3518,6 +3521,7 @@ async function prepareMessageContent({ messages, messageIds }) {
     let regexIndex = 0;
     let start = performance.now();
     for (const { messageId, html, input } of entries) {
+        if (!isCurrent()) break;
         results.set(messageId, {
             messageHtml: html ?? finishMessageFormatting(input, input?.regex ? texts[regexIndex++] : input?.text),
         });
@@ -9294,12 +9298,14 @@ export async function unshallowCharacter(characterId) {
 }
 
 export async function getChat({ allowNewChat = false } = {}) {
+    const inCurrentEpoch = chatSurface.captureEpoch();
     const startedChid = this_chid;
     const startedSelectedGroup = selected_group;
-    const isStillSelected = () => startedSelectedGroup === selected_group && startedChid === this_chid;
     let startedCharacter;
     let startedChatFile;
     let data;
+    const isStillSelected = () => inCurrentEpoch() && startedSelectedGroup === selected_group && startedChid === this_chid
+        && (startedCharacter === undefined || characters[startedChid]?.chat === startedChatFile);
 
     try {
         await unshallowCharacter(startedChid);
@@ -9317,11 +9323,7 @@ export async function getChat({ allowNewChat = false } = {}) {
             allowNotFound: allowNewChat,
         });
 
-        const currentCharacter = startedChid !== undefined ? characters[startedChid] : null;
-        const stillActive = isStillSelected() && currentCharacter?.chat === startedChatFile;
-        if (!stillActive) {
-            return;
-        }
+        if (!isStillSelected()) return;
 
         /** @type {ChatHeader} */
         const chatHeader = data.shift();
@@ -9332,16 +9334,12 @@ export async function getChat({ allowNewChat = false } = {}) {
         if (!chat_metadata.integrity) {
             chat_metadata.integrity = uuidv4();
         }
-        await getChatResult({ allowNewChat });
+        await getChatResult(allowNewChat, isStillSelected);
+        if (!isStillSelected()) return;
         eventSource.emit(event_types.CHAT_LOADED, { detail: { id: this_chid, character: characters[this_chid] } });
 
     } catch (error) {
-        const currentCharacter = startedChid !== undefined ? characters[startedChid] : null;
-        const stillActive = isStillSelected()
-            && (startedCharacter === undefined || currentCharacter?.chat === startedChatFile);
-        if (!stillActive) {
-            return;
-        }
+        if (!isStillSelected()) return;
 
         console.error(error);
         toastr.error(t`Chat could not be loaded.`, t`Chat Load Failed`);
@@ -9351,7 +9349,7 @@ export async function getChat({ allowNewChat = false } = {}) {
     }
 }
 
-async function getChatResult({ allowNewChat = false } = {}) {
+async function getChatResult(allowNewChat, isStillSelected) {
     name2 = characters[this_chid].name;
     let freshChat = false;
     if (allowNewChat && chat.length === 0) {
@@ -9362,17 +9360,22 @@ async function getChatResult({ allowNewChat = false } = {}) {
         }
         // Make sure the chat appears on the server
         await saveChatConditional(CHAT_COMMIT_REASON.MAINTENANCE);
+        if (!isStillSelected()) return;
     }
     await loadItemizedPrompts(getCurrentChatId());
+    if (!isStillSelected()) return;
     await printMessages({ frontendSourceHandoffEvent: event_types.CHAT_LOADED });
+    if (!isStillSelected()) return;
     select_selected_character(this_chid);
 
     await eventSource.emit(event_types.CHAT_CHANGED, (getCurrentChatId()));
+    if (!isStillSelected()) return;
     if (freshChat) await eventSource.emit(event_types.CHAT_CREATED);
 
-    if (chat.length === 1) {
+    if (isStillSelected() && chat.length === 1) {
         const chat_id = (chat.length - 1);
         await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, 'first_message');
+        if (!isStillSelected()) return;
         await finalizeMessageContent(chat_id, event_types.CHARACTER_MESSAGE_RENDERED, 'first_message');
     }
 }

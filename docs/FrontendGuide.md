@@ -188,6 +188,7 @@ src/
 - 同步与批量格式化共用一条链路，对外只交付最终 HTML；正文与 reasoning 共用 ChatSurface 内容刷新。核心通过 `finalizeMessageContent()` 等待内容提交后发送消息事件，`commitContent()` 只提交已准备内容。
 - renderer 在入口只调用一次 `isManagedOwnershipRequired()`：`true` 时只启用 participant owner，`false` 时只启用原 static owner；API 是否存在和当前 DOM 形状都不能替代该决策。
 - 结构 reconcile 与纯 range projection 分离：前者只在 canonical `chat[]` 结构改变时 O(N) 执行，后者携带 epoch/revision token 并保持 O(M)。
+- 批量渲染、刷新和聊天加载共用结构快照的 epoch。切换聊天后，即使复用了同一个 `chat[]`，上个 epoch 的格式化结果也不能挂载、滚动新聊天或再次发送加载事件。
 - mount lease 与 content lease 分离；streaming 中间帧只提交内容，最终帧才恢复 decorator/runtime。
 - streaming 中间帧（含思考中的 reasoning）按顶层块格式化和写入：regex 仍作用于整条文本，切块见 [message-blocks.js](../src/scripts/tauri/message/message-blocks.js)；未变的块沿用 HTML 与节点，变化的块原地 morph。最终帧用 `messageFormatting` 整体写入。
 - 聊天中的流式预览只有一条路径：普通流式与 Agent 实时写入共用 `createStreamingMesTextWriter()`、补齐未闭合标记的 `balanceStreamingMarkup()`，停止串每次生成只算一次。刷新不超过 `streaming_fps`；由推送驱动的预览（Agent 实时写入、Agent Timeline）用 `createStreamingRenderScheduler()` 按同一间隔排到下一帧。

@@ -484,6 +484,7 @@ export function createChatSurfaceController({
         updateContent: guardMutation('updateContent', updateContent),
         commitContent: guardMutation('commitContent', commitContent),
         resetEpoch: guardMutation('resetEpoch', resetEpoch),
+        captureEpoch: structures.captureEpoch,
         configureRuntimeAdmission: guardMutation('configureRuntimeAdmission', configureRuntimeAdmission),
         setRuntimeDemand: guardMutation('setRuntimeDemand', setRuntimeDemand),
         getMessageElement: /** @param {number} messageId */ messageId => residencies.getByMessageId(messageId)?.element ?? null,

@@ -62,8 +62,8 @@ export function createStructureSnapshotFactory() {
     }
 
     /**
-     * Starts a new chat epoch. The epoch only namespaces process-local keys;
-     * projection work is synchronous and does not expose a version token.
+     * Starts a new chat epoch. Work prepared asynchronously for the previous
+     * chat cannot commit, even if the caller reuses the same messages array.
      *
      * @param {any[]} [messages]
      * @returns {ChatStructureSnapshot}
@@ -107,8 +107,14 @@ export function createStructureSnapshotFactory() {
         return message && typeof message === 'object' ? keyByMessage.get(message) ?? null : null;
     }
 
+    function captureEpoch() {
+        const epoch = chatEpoch;
+        return () => epoch === chatEpoch;
+    }
+
     return {
         beginEpoch,
+        captureEpoch,
         update,
         keyOf,
     };
