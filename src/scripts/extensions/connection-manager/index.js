@@ -21,6 +21,7 @@ import { StreamingDisplay } from '/scripts/streaming-display.js';
 import { ConnectionManagerRequestService } from '../shared.js';
 import { modelTargetSupportsReverseProxy } from '../../tauritavern/agent/model-target-llm-connection.js';
 import { formatReasoning } from '/scripts/reasoning.js';
+import { ensureDrawerHydrated, onDrawerHydrated } from '../../../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const MODULE_NAME = 'connection-manager';
 const NONE = '<None>';
@@ -1341,23 +1342,27 @@ export async function init() {
     }
     normalizeConnectionManagerSettings();
 
-    const container = document.getElementById('rm_api_block');
-    const settings = await renderExtensionTemplateAsync(MODULE_NAME, 'settings');
-    container.insertAdjacentHTML('afterbegin', settings);
-
-    /** @type {HTMLSelectElement} */
-    // @ts-ignore
-    const profiles = document.getElementById('connection_profiles');
-    renderConnectionProfiles(profiles);
+    /** @type {HTMLSelectElement | null} */
+    let profiles = null;
+    /** @type {HTMLElement | null} */
+    let detailsContent = null;
+    let selectionApplication = Promise.resolve();
+    /** @type {Promise<void> | null} */
+    let uiMountPromise = null;
 
     function toggleProfileSpecificButtons() {
+        if (!profiles) {
+            return;
+        }
         const hasSelection = Boolean(getSelectedItem());
         const profileSpecificButtons = ['update_connection_profile', 'edit_connection_profile', 'reload_connection_profile', 'delete_connection_profile'];
-        profileSpecificButtons.forEach(id => document.getElementById(id).classList.toggle('disabled', !hasSelection));
+        profileSpecificButtons.forEach(id => document.getElementById(id)?.classList.toggle('disabled', !hasSelection));
     }
-    toggleProfileSpecificButtons();
 
     async function applyDropdownSelection() {
+        if (!profiles) {
+            return;
+        }
         const selectedOption = profiles.selectedOptions[0];
         if (!selectedOption) {
             await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
@@ -1367,7 +1372,9 @@ export async function init() {
         const selectedRef = parseItemOptionValue(selectedOption.value);
         setSelectedItemRef(selectedRef);
         saveSettingsDebounced();
-        await renderDetailsContent(detailsContent);
+        if (detailsContent) {
+            await renderDetailsContent(detailsContent);
+        }
 
         toggleProfileSpecificButtons();
 
@@ -1392,192 +1399,237 @@ export async function init() {
         }
     }
 
-    let selectionApplication = Promise.resolve();
-    profiles.addEventListener('change', () => {
-        selectionApplication = applyDropdownSelection();
-        selectionApplication.catch(error => console.error('Connection Manager: failed to apply the selection', error));
-    });
-
-    const reloadButton = document.getElementById('reload_connection_profile');
-    reloadButton.addEventListener('click', async () => {
-        const selected = getSelectedItem();
-        if (!selected) {
-            console.log('No profile selected');
-            return;
+    function mountUi(container) {
+        if (uiMountPromise) {
+            return uiMountPromise;
         }
-        if (selected.kind === CONNECTION_ITEM_KIND.PROFILE) {
-            await applyConnectionProfile(selected.item);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, selected.item.name);
-            toastr.success(t`Connection profile reloaded`, '', { timeOut: 1500 });
-        } else if (selected.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
-            await applyModelTarget(selected.item);
-            await eventSource.emit(event_types.MODEL_TARGET_LOADED, selected.item.name);
-            toastr.success(t`Model reloaded`, '', { timeOut: 1500 });
-        }
-        await renderDetailsContent(detailsContent);
-    });
-
-    const createButton = document.getElementById('create_connection_profile');
-    createButton.addEventListener('click', async () => {
-        const created = await createConnectionItem();
-        if (!created) {
-            return;
-        }
-
-        if (created.kind === CONNECTION_ITEM_KIND.PROFILE) {
-            extension_settings.connectionManager.profiles.push(created.item);
-            setSelectedItemRef({ kind: CONNECTION_ITEM_KIND.PROFILE, id: created.item.id });
-            await eventSource.emit(event_types.CONNECTION_PROFILE_CREATED, created.item);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, created.item.name);
-        } else if (created.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
-            extension_settings.connectionManager.modelTargets.push(created.item);
-            setSelectedItemRef({ kind: CONNECTION_ITEM_KIND.MODEL_TARGET, id: created.item.id });
-            await eventSource.emit(event_types.MODEL_TARGET_CREATED, created.item);
-            await eventSource.emit(event_types.MODEL_TARGET_LOADED, created.item.name);
-        }
-
-        saveSettingsDebounced();
-        renderConnectionProfiles(profiles);
-        await renderDetailsContent(detailsContent);
-        toggleProfileSpecificButtons();
-    });
-
-    const updateButton = document.getElementById('update_connection_profile');
-    updateButton.addEventListener('click', async () => {
-        const selected = getSelectedItem();
-        if (!selected) {
-            console.log('No profile selected');
-            return;
-        }
-        const oldItem = structuredClone(selected.item);
-        if (selected.kind === CONNECTION_ITEM_KIND.PROFILE) {
-            await updateConnectionProfile(selected.item);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldItem, selected.item);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, selected.item.name);
-            toastr.success(t`Connection profile updated`, '', { timeOut: 1500 });
-        } else if (selected.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
-            await updateModelTarget(selected.item);
-            await eventSource.emit(event_types.MODEL_TARGET_UPDATED, oldItem, selected.item);
-            await eventSource.emit(event_types.MODEL_TARGET_LOADED, selected.item.name);
-            toastr.success(t`Model updated`, '', { timeOut: 1500 });
-        }
-        await renderDetailsContent(detailsContent);
-        saveSettingsDebounced();
-    });
-
-    const deleteButton = document.getElementById('delete_connection_profile');
-    deleteButton.addEventListener('click', async () => {
-        const selected = getSelectedItem();
-        let deleted = false;
-        if (selected?.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
-            deleted = await deleteModelTarget();
-            if (deleted) {
-                await eventSource.emit(event_types.MODEL_TARGET_LOADED, NONE);
-            }
-        } else {
-            deleted = await deleteConnectionProfile();
-            if (deleted) {
-                await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
-            }
-        }
-        if (!deleted) {
-            return;
-        }
-        renderConnectionProfiles(profiles);
-        await renderDetailsContent(detailsContent);
-        toggleProfileSpecificButtons();
-    });
-
-    const editButton = document.getElementById('edit_connection_profile');
-    editButton.addEventListener('click', async () => {
-        const selected = getSelectedItem();
-        if (!selected) {
-            console.log('No profile selected');
-            return;
-        }
-        if (selected.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
-            const oldTarget = await editModelTarget(selected.item);
-            if (!oldTarget) {
+        uiMountPromise = (async () => {
+            if (!container || document.getElementById('connection_profiles')) {
+                profiles = /** @type {HTMLSelectElement | null} */ (document.getElementById('connection_profiles'));
+                detailsContent = document.getElementById('connection_profile_details_content');
                 return;
             }
-            saveSettingsDebounced();
-            await eventSource.emit(event_types.MODEL_TARGET_UPDATED, oldTarget, selected.item);
+            const settings = await renderExtensionTemplateAsync(MODULE_NAME, 'settings');
+            container.insertAdjacentHTML('afterbegin', settings);
+
+            /** @type {HTMLSelectElement} */
+            // @ts-ignore
+            profiles = document.getElementById('connection_profiles');
             renderConnectionProfiles(profiles);
-            await renderDetailsContent(detailsContent);
-            return;
+            toggleProfileSpecificButtons();
+
+            profiles.addEventListener('change', () => {
+                selectionApplication = applyDropdownSelection();
+                selectionApplication.catch(error => console.error('Connection Manager: failed to apply the selection', error));
+            });
+
+            const reloadButton = document.getElementById('reload_connection_profile');
+            reloadButton.addEventListener('click', async () => {
+                const selected = getSelectedItem();
+                if (!selected) {
+                    console.log('No profile selected');
+                    return;
+                }
+                if (selected.kind === CONNECTION_ITEM_KIND.PROFILE) {
+                    await applyConnectionProfile(selected.item);
+                    await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, selected.item.name);
+                    toastr.success(t`Connection profile reloaded`, '', { timeOut: 1500 });
+                } else if (selected.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
+                    await applyModelTarget(selected.item);
+                    await eventSource.emit(event_types.MODEL_TARGET_LOADED, selected.item.name);
+                    toastr.success(t`Model reloaded`, '', { timeOut: 1500 });
+                }
+                if (detailsContent) {
+                    await renderDetailsContent(detailsContent);
+                }
+            });
+
+            const createButton = document.getElementById('create_connection_profile');
+            createButton.addEventListener('click', async () => {
+                const created = await createConnectionItem();
+                if (!created) {
+                    return;
+                }
+
+                if (created.kind === CONNECTION_ITEM_KIND.PROFILE) {
+                    extension_settings.connectionManager.profiles.push(created.item);
+                    setSelectedItemRef({ kind: CONNECTION_ITEM_KIND.PROFILE, id: created.item.id });
+                    await eventSource.emit(event_types.CONNECTION_PROFILE_CREATED, created.item);
+                    await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, created.item.name);
+                } else if (created.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
+                    extension_settings.connectionManager.modelTargets.push(created.item);
+                    setSelectedItemRef({ kind: CONNECTION_ITEM_KIND.MODEL_TARGET, id: created.item.id });
+                    await eventSource.emit(event_types.MODEL_TARGET_CREATED, created.item);
+                    await eventSource.emit(event_types.MODEL_TARGET_LOADED, created.item.name);
+                }
+
+                saveSettingsDebounced();
+                renderConnectionProfiles(profiles);
+                if (detailsContent) {
+                    await renderDetailsContent(detailsContent);
+                }
+                toggleProfileSpecificButtons();
+            });
+
+            const updateButton = document.getElementById('update_connection_profile');
+            updateButton.addEventListener('click', async () => {
+                const selected = getSelectedItem();
+                if (!selected) {
+                    console.log('No profile selected');
+                    return;
+                }
+                const oldItem = structuredClone(selected.item);
+                if (selected.kind === CONNECTION_ITEM_KIND.PROFILE) {
+                    await updateConnectionProfile(selected.item);
+                    await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldItem, selected.item);
+                    await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, selected.item.name);
+                    toastr.success(t`Connection profile updated`, '', { timeOut: 1500 });
+                } else if (selected.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
+                    await updateModelTarget(selected.item);
+                    await eventSource.emit(event_types.MODEL_TARGET_UPDATED, oldItem, selected.item);
+                    await eventSource.emit(event_types.MODEL_TARGET_LOADED, selected.item.name);
+                    toastr.success(t`Model updated`, '', { timeOut: 1500 });
+                }
+                if (detailsContent) {
+                    await renderDetailsContent(detailsContent);
+                }
+                saveSettingsDebounced();
+            });
+
+            const deleteButton = document.getElementById('delete_connection_profile');
+            deleteButton.addEventListener('click', async () => {
+                const selected = getSelectedItem();
+                let deleted = false;
+                if (selected?.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
+                    deleted = await deleteModelTarget();
+                    if (deleted) {
+                        await eventSource.emit(event_types.MODEL_TARGET_LOADED, NONE);
+                    }
+                } else {
+                    deleted = await deleteConnectionProfile();
+                    if (deleted) {
+                        await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
+                    }
+                }
+                if (!deleted) {
+                    return;
+                }
+                renderConnectionProfiles(profiles);
+                if (detailsContent) {
+                    await renderDetailsContent(detailsContent);
+                }
+                toggleProfileSpecificButtons();
+            });
+
+            const editButton = document.getElementById('edit_connection_profile');
+            editButton.addEventListener('click', async () => {
+                const selected = getSelectedItem();
+                if (!selected) {
+                    console.log('No profile selected');
+                    return;
+                }
+                if (selected.kind === CONNECTION_ITEM_KIND.MODEL_TARGET) {
+                    const oldTarget = await editModelTarget(selected.item);
+                    if (!oldTarget) {
+                        return;
+                    }
+                    saveSettingsDebounced();
+                    await eventSource.emit(event_types.MODEL_TARGET_UPDATED, oldTarget, selected.item);
+                    renderConnectionProfiles(profiles);
+                    if (detailsContent) {
+                        await renderDetailsContent(detailsContent);
+                    }
+                    return;
+                }
+
+                const profile = selected.item;
+                if (!Array.isArray(profile.exclude)) {
+                    profile.exclude = [];
+                }
+
+                const sortByViewOrder = (a, b) => Object.keys(FANCY_NAMES).indexOf(a) - Object.keys(FANCY_NAMES).indexOf(b);
+                const commands = profile.mode === 'cc' ? CC_COMMANDS : TC_COMMANDS;
+                const settings = commands.slice().sort(sortByViewOrder).reduce((acc, command) => {
+                    const fancyName = FANCY_NAMES[command];
+                    acc[fancyName] = !profile.exclude.includes(command);
+                    return acc;
+                }, {});
+                const template = $(await renderExtensionTemplateAsync(MODULE_NAME, 'edit', { name: profile.name, settings }));
+                const popup = new Popup(template, POPUP_TYPE.INPUT, profile.name, {
+                    customButtons: [{
+                        text: t`Save and Update`,
+                        classes: ['popup-button-ok'],
+                        result: POPUP_RESULT.CUSTOM1,
+                    }],
+                });
+
+                let newName = await popup.show();
+                if (!newName) {
+                    return;
+                }
+                newName = DOMPurify.sanitize(String(newName));
+                if (!newName) {
+                    toastr.error(t`Name cannot be empty.`);
+                    return;
+                }
+
+                if (profile.name !== newName && extension_settings.connectionManager.profiles.some(p => p.name === newName)) {
+                    toastr.error(t`A profile with the same name already exists.`);
+                    return;
+                }
+
+                const newExcludeList = template.find('input[name="exclude"]:not(:checked)').map(function () {
+                    return Object.entries(FANCY_NAMES).find(x => x[1] === String($(this).val()))?.[0];
+                }).get();
+
+                const oldProfile = structuredClone(profile);
+                if (newExcludeList.length !== profile.exclude.length || !newExcludeList.every(e => profile.exclude.includes(e))) {
+                    profile.exclude = newExcludeList;
+                    for (const command of newExcludeList) {
+                        delete profile[command];
+                    }
+                    if (popup.result === POPUP_RESULT.CUSTOM1) {
+                        await updateConnectionProfile(profile);
+                    } else {
+                        toastr.info(t`Press "Update" to record them into the profile.`, t`Included settings list updated`);
+                    }
+                }
+
+                if (profile.name !== newName) {
+                    toastr.success(t`Connection profile renamed.`);
+                    profile.name = newName;
+                }
+
+                saveSettingsDebounced();
+                await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
+                renderConnectionProfiles(profiles);
+                if (detailsContent) {
+                    await renderDetailsContent(detailsContent);
+                }
+            });
+
+            /** @type {HTMLElement} */
+            const viewDetails = document.getElementById('view_connection_profile');
+            detailsContent = document.getElementById('connection_profile_details_content');
+            viewDetails.addEventListener('click', async () => {
+                viewDetails.classList.toggle('active');
+                detailsContent.classList.toggle('hidden');
+                await renderDetailsContent(detailsContent);
+            });
+        })();
+        return uiMountPromise;
+    }
+
+    async function ensureUiMounted() {
+        ensureDrawerHydrated('rm_api_block');
+        const container = document.getElementById('rm_api_block');
+        if (container) {
+            await mountUi(container);
         }
+    }
 
-        const profile = selected.item;
-        if (!Array.isArray(profile.exclude)) {
-            profile.exclude = [];
-        }
-
-        const sortByViewOrder = (a, b) => Object.keys(FANCY_NAMES).indexOf(a) - Object.keys(FANCY_NAMES).indexOf(b);
-        const commands = profile.mode === 'cc' ? CC_COMMANDS : TC_COMMANDS;
-        const settings = commands.slice().sort(sortByViewOrder).reduce((acc, command) => {
-            const fancyName = FANCY_NAMES[command];
-            acc[fancyName] = !profile.exclude.includes(command);
-            return acc;
-        }, {});
-        const template = $(await renderExtensionTemplateAsync(MODULE_NAME, 'edit', { name: profile.name, settings }));
-        const popup = new Popup(template, POPUP_TYPE.INPUT, profile.name, {
-            customButtons: [{
-                text: t`Save and Update`,
-                classes: ['popup-button-ok'],
-                result: POPUP_RESULT.CUSTOM1,
-            }],
-        });
-
-        let newName = await popup.show();
-        if (!newName) {
-            return;
-        }
-        newName = DOMPurify.sanitize(String(newName));
-        if (!newName) {
-            toastr.error(t`Name cannot be empty.`);
-            return;
-        }
-
-        if (profile.name !== newName && extension_settings.connectionManager.profiles.some(p => p.name === newName)) {
-            toastr.error(t`A profile with the same name already exists.`);
-            return;
-        }
-
-        const newExcludeList = template.find('input[name="exclude"]:not(:checked)').map(function () {
-            return Object.entries(FANCY_NAMES).find(x => x[1] === String($(this).val()))?.[0];
-        }).get();
-
-        const oldProfile = structuredClone(profile);
-        if (newExcludeList.length !== profile.exclude.length || !newExcludeList.every(e => profile.exclude.includes(e))) {
-            profile.exclude = newExcludeList;
-            for (const command of newExcludeList) {
-                delete profile[command];
-            }
-            if (popup.result === POPUP_RESULT.CUSTOM1) {
-                await updateConnectionProfile(profile);
-            } else {
-                toastr.info(t`Press "Update" to record them into the profile.`, t`Included settings list updated`);
-            }
-        }
-
-        if (profile.name !== newName) {
-            toastr.success(t`Connection profile renamed.`);
-            profile.name = newName;
-        }
-
-        saveSettingsDebounced();
-        await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
-        renderConnectionProfiles(profiles);
-        await renderDetailsContent(detailsContent);
-    });
-
-    /** @type {HTMLElement} */
-    const viewDetails = document.getElementById('view_connection_profile');
-    const detailsContent = document.getElementById('connection_profile_details_content');
-    viewDetails.addEventListener('click', async () => {
-        viewDetails.classList.toggle('active');
-        detailsContent.classList.toggle('hidden');
-        await renderDetailsContent(detailsContent);
+    onDrawerHydrated('rm_api_block', (panel) => {
+        void mountUi(panel).catch(error => console.error('Connection Manager: failed to mount UI', error));
     });
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
@@ -1619,6 +1671,7 @@ export async function init() {
             }
 
             if (value === NONE) {
+                await ensureUiMounted();
                 profiles.selectedIndex = 0;
                 profiles.dispatchEvent(new Event('change'));
                 return NONE;
@@ -1630,6 +1683,7 @@ export async function init() {
                 return '';
             }
 
+            await ensureUiMounted();
             profiles.selectedIndex = Array.from(profiles.options).findIndex(o => o.value === makeItemOptionValue(CONNECTION_ITEM_KIND.PROFILE, profile.id));
             profiles.dispatchEvent(new Event('change'));
 
@@ -1678,8 +1732,12 @@ export async function init() {
             extension_settings.connectionManager.profiles.push(profile);
             setSelectedItemRef({ kind: CONNECTION_ITEM_KIND.PROFILE, id: profile.id });
             saveSettingsDebounced();
-            renderConnectionProfiles(profiles);
-            await renderDetailsContent(detailsContent);
+            if (profiles) {
+                renderConnectionProfiles(profiles);
+            }
+            if (detailsContent) {
+                await renderDetailsContent(detailsContent);
+            }
             await eventSource.emit(event_types.CONNECTION_PROFILE_CREATED, profile);
             return profile.name;
         },
@@ -1697,7 +1755,9 @@ export async function init() {
             }
             const oldProfile = structuredClone(profile);
             await updateConnectionProfile(profile);
-            await renderDetailsContent(detailsContent);
+            if (detailsContent) {
+                await renderDetailsContent(detailsContent);
+            }
             saveSettingsDebounced();
             await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
             return profile.name;

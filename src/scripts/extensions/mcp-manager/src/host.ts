@@ -1,7 +1,3 @@
-import type { ReactNode } from 'react';
-import { flushSync } from 'react-dom';
-import { createRoot } from 'react-dom/client';
-
 import {
     errorText as sharedErrorText,
     formatTemplate,
@@ -122,7 +118,7 @@ export type McpMessageKey = keyof typeof DEFAULT_MESSAGES;
 export type McpMessageParams = Readonly<Record<string, string | number>>;
 export type McpTranslator = (key: McpMessageKey, params?: McpMessageParams) => string;
 
-type PopupInstance = {
+export type PopupInstance = {
     result: unknown;
     show: () => Promise<unknown>;
 };
@@ -200,18 +196,6 @@ export function createTextPopup(content: Element, options: PopupOptions): PopupI
 
 export function createConfirmPopup(content: Element, options: PopupOptions): PopupInstance {
     return createTypedPopup(content, options, context()?.POPUP_TYPE?.CONFIRM);
-}
-
-/** The content commits before the popup opens: the popup may run onOpen while it shows. */
-export async function showReactPopup(content: ReactNode, createPopup: (mount: HTMLElement) => PopupInstance): Promise<void> {
-    const mount = document.createElement('div');
-    const root = createRoot(mount);
-    try {
-        flushSync(() => root.render(content));
-        await createPopup(mount).show();
-    } finally {
-        root.unmount();
-    }
 }
 
 export function isPopupAffirmative(result: unknown): boolean {

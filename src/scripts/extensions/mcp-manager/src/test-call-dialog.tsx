@@ -1,13 +1,7 @@
-import {
-    useEffect,
-    useImperativeHandle,
-    useRef,
-    useState,
-    type ReactNode,
-    type Ref,
-} from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react';
 
-import { createTextPopup, errorText, showReactPopup, tr, type McpMessageKey, type McpTranslator } from './host';
+import { createTextPopup, errorText, tr, type McpMessageKey, type McpTranslator } from './host';
+import { showReactPopup } from './react-popup';
 import { OutcomeView } from './OutcomeView';
 import {
     buildArgumentFields,

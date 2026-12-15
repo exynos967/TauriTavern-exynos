@@ -39,11 +39,13 @@ const modes = Object.freeze({
     var_value: 'var_value_mode',
 });
 
-/**
- * All lexer tokens used by the macro parser.
- * @readonly
- */
-const Tokens = Object.freeze({
+/** @type {ReturnType<typeof createTokens> | null} */
+let cachedTokens = null;
+/** @type {ReturnType<typeof createDef> | null} */
+let cachedDef = null;
+
+function createTokens() {
+    return Object.freeze({
 /** General capture-all plaintext without macros. Consumes any character that is not the first '{' of a macro opener '{{'. */
     Plaintext: createToken({ name: 'Plaintext', pattern: /(?:[^{]|\{(?!\{))+/u, line_breaks: true }),
     /** Single literal '{' that appears immediately before a macro opener '{{' */
@@ -161,18 +163,15 @@ const Tokens = Object.freeze({
      * Can be used in modes that don't have a "defined" end really, like when capturing a single argument, argument list, etc.
      * Has to ALWAYS be the last token.
      */
-    ModePopper: createToken({ name: 'ModePopper', pattern: () => [''], line_breaks: false, group: Lexer.SKIPPED }),
-});
+        ModePopper: createToken({ name: 'ModePopper', pattern: () => [''], line_breaks: false, group: Lexer.SKIPPED }),
+    });
+}
 
 /** @type {Map<string,string>} Saves all token definitions that are marked as entering modes */
 const enterModesMap = new Map();
 
-/**
- * Lexer definition object that maps states/modes to their token rules.
- * Each mode defines which tokens are valid in that context and how to transition between modes.
- * @readonly
- */
-const Def = {
+function createDef(Tokens) {
+    return {
     modes: {
         [modes.plaintext]: [
             using(Tokens.Plaintext),
@@ -287,29 +286,35 @@ const Def = {
         ],
     },
     defaultMode: modes.plaintext,
-};
+    };
+}
 
-/**
- * The singleton instance of the MacroLexer.
- *
- * @type {MacroLexer}
- */
-let instance;
-export { instance as MacroLexer };
+function getTokens() {
+    if (!cachedTokens) {
+        cachedTokens = createTokens();
+    }
+    return cachedTokens;
+}
 
-class MacroLexer extends Lexer {
-    /** @type {MacroLexer} */ static #instance;
-    /** @type {MacroLexer} */ static get instance() { return MacroLexer.#instance ?? (MacroLexer.#instance = new MacroLexer()); }
+function getDef() {
+    if (!cachedDef) {
+        cachedDef = createDef(getTokens());
+    }
+    return cachedDef;
+}
 
-    // Define the tokens
-    /** @readonly */ static tokens = Tokens;
-    /** @readonly */ static def = Def;
-    /** @readonly */ tokens = Tokens;
-    /** @readonly */ def = MacroLexer.def;
+class MacroLexerImpl extends Lexer {
+    /** @type {MacroLexerImpl} */ static #instance;
+    /** @type {MacroLexerImpl} */ static get instance() { return MacroLexerImpl.#instance ?? (MacroLexerImpl.#instance = new MacroLexerImpl()); }
+
+    /** @readonly */ static get tokens() { return getTokens(); }
+    /** @readonly */ static get def() { return getDef(); }
+    /** @readonly */ get tokens() { return getTokens(); }
+    /** @readonly */ get def() { return getDef(); }
 
     /** @private */
     constructor() {
-        super(MacroLexer.def, {
+        super(getDef(), {
             traceInitPerf: false,
         });
     }
@@ -324,7 +329,33 @@ class MacroLexer extends Lexer {
     }
 }
 
-instance = MacroLexer.instance;
+/**
+ * Lazy singleton proxy for MacroLexer so Chevrotain token/lexer construction
+ * does not run during cold startup unless a macro is actually tokenized.
+ *
+ * @type {MacroLexerImpl}
+ */
+export const MacroLexer = /** @type {MacroLexerImpl} */ (new Proxy(Object.create(null), {
+    get(_target, prop) {
+        if (prop === 'tokens') return getTokens();
+        if (prop === 'def') return getDef();
+        const target = MacroLexerImpl.instance;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+    },
+    set(_target, prop, value) {
+        return Reflect.set(MacroLexerImpl.instance, prop, value);
+    },
+    has(_target, prop) {
+        return prop === 'tokens' || prop === 'def' || prop in MacroLexerImpl.instance;
+    },
+    ownKeys() {
+        return Reflect.ownKeys(MacroLexerImpl.instance);
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+        return Reflect.getOwnPropertyDescriptor(MacroLexerImpl.instance, prop);
+    },
+}));
 
 /**
  * [Utility]

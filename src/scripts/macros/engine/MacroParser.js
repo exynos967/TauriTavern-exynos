@@ -8,17 +8,9 @@ const { CstParser } = chevrotain;
 /** @typedef {import('chevrotain').ILexingError} ILexingError */
 /** @typedef {import('chevrotain').IRecognitionException} IRecognitionException */
 
-/**
- * The singleton instance of the MacroParser.
- *
- * @type {MacroParser}
- */
-let instance;
-export { instance as MacroParser };
-
-class MacroParser extends CstParser {
-    /** @type {MacroParser} */ static #instance;
-    /** @type {MacroParser} */ static get instance() { return MacroParser.#instance ?? (MacroParser.#instance = new MacroParser()); }
+class MacroParserImpl extends CstParser {
+    /** @type {MacroParserImpl} */ static #instance;
+    /** @type {MacroParserImpl} */ static get instance() { return MacroParserImpl.#instance ?? (MacroParserImpl.#instance = new MacroParserImpl()); }
 
     /** @private */
     constructor() {
@@ -224,4 +216,28 @@ class MacroParser extends CstParser {
     }
 }
 
-instance = MacroParser.instance;
+/**
+ * Lazy singleton proxy for MacroParser so Chevrotain `performSelfAnalysis()`
+ * is deferred until the first actual macro parse instead of blocking startup.
+ *
+ * @type {MacroParserImpl}
+ */
+export const MacroParser = /** @type {MacroParserImpl} */ (new Proxy(Object.create(null), {
+    get(_target, prop) {
+        const target = MacroParserImpl.instance;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+    },
+    set(_target, prop, value) {
+        return Reflect.set(MacroParserImpl.instance, prop, value);
+    },
+    has(_target, prop) {
+        return prop in MacroParserImpl.instance;
+    },
+    ownKeys() {
+        return Reflect.ownKeys(MacroParserImpl.instance);
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+        return Reflect.getOwnPropertyDescriptor(MacroParserImpl.instance, prop);
+    },
+}));

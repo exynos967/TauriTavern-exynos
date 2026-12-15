@@ -4,12 +4,21 @@ import { applyLocale, applyLocaleToContainer, onLocaleApplied } from './i18n.js'
 import { invoke } from '../tauri-bridge.js';
 
 /**
- * @type {Map<string, function>}
- * @description Cache for Handlebars templates.
+ * @type {Map<string, { render: (data?: Record<string, any>) => string, isStatic: boolean }>}
+ * @description Cache for compiled or static templates.
  */
 const TEMPLATE_CACHE = new Map();
-/** @type {Map<string, Promise<function>>} */
+/** @type {Map<string, Promise<{ render: (data?: Record<string, any>) => string, isStatic: boolean }>>} */
 const INFLIGHT_TEMPLATES = new Map();
+/** @type {Map<string, string>} */
+const STATIC_RENDER_CACHE = new Map();
+
+function compileTemplateEntry(templateContent) {
+    if (!templateContent.includes('{{')) {
+        return { render: () => templateContent, isStatic: true };
+    }
+    return { render: Handlebars.compile(templateContent), isStatic: false };
+}
 
 /**
  * Sanitizes and optionally localizes rendered HTML in a single DOM parse pass.
@@ -283,8 +292,8 @@ async function getTemplateContent(templateId, fullPath) {
  * @returns {Promise<string>} Rendered template
  */
 export async function renderTemplateAsync(templateId, templateData = {}, sanitize = true, localize = true, fullPath = false) {
+    const cacheKey = fullPath ? templateId : `tauri:${templateId}`;
     async function fetchTemplateAsync(pathOrId) {
-        const cacheKey = fullPath ? pathOrId : `tauri:${pathOrId}`;
         const cached = TEMPLATE_CACHE.get(cacheKey);
         if (cached) {
             return cached;
@@ -293,9 +302,9 @@ export async function renderTemplateAsync(templateId, templateData = {}, sanitiz
         if (!inflight) {
             inflight = getTemplateContent(pathOrId, fullPath)
                 .then((templateContent) => {
-                    const compiled = Handlebars.compile(templateContent);
-                    TEMPLATE_CACHE.set(cacheKey, compiled);
-                    return compiled;
+                    const entry = compileTemplateEntry(templateContent);
+                    TEMPLATE_CACHE.set(cacheKey, entry);
+                    return entry;
                 })
                 .finally(() => {
                     INFLIGHT_TEMPLATES.delete(cacheKey);
@@ -306,8 +315,19 @@ export async function renderTemplateAsync(templateId, templateData = {}, sanitiz
     }
 
     try {
-        const template = await fetchTemplateAsync(templateId);
-        return finalizeRenderedTemplate(template(templateData), sanitize, localize);
+        const entry = await fetchTemplateAsync(templateId);
+        if (entry.isStatic) {
+            const lang = localize ? (document.documentElement.lang || '') : '';
+            const renderKey = `${cacheKey}|${lang}|${sanitize ? 1 : 0}|${localize ? 1 : 0}`;
+            const cachedHtml = STATIC_RENDER_CACHE.get(renderKey);
+            if (cachedHtml !== undefined) {
+                return cachedHtml;
+            }
+            const rendered = finalizeRenderedTemplate(entry.render(templateData), sanitize, localize);
+            STATIC_RENDER_CACHE.set(renderKey, rendered);
+            return rendered;
+        }
+        return finalizeRenderedTemplate(entry.render(templateData), sanitize, localize);
     } catch (err) {
         console.error('Error rendering template', templateId, templateData, err);
         toastr.error('Check the DevTools console for more information.', 'Error rendering template');
@@ -327,31 +347,32 @@ export async function renderTemplateAsync(templateId, templateData = {}, sanitiz
  */
 export function renderTemplate(templateId, templateData = {}, sanitize = true, localize = true, fullPath = false) {
     function fetchTemplateSync(pathToTemplate) {
-        let template = TEMPLATE_CACHE.get(pathToTemplate);
-        if (!template) {
+        let entry = TEMPLATE_CACHE.get(pathToTemplate);
+        if (!entry) {
             const templateContent = getUrlSync(pathToTemplate);
-            template = Handlebars.compile(templateContent);
-            TEMPLATE_CACHE.set(pathToTemplate, template);
+            entry = compileTemplateEntry(templateContent);
+            TEMPLATE_CACHE.set(pathToTemplate, entry);
         }
-        return template;
+        return entry;
     }
 
     try {
         const pathToTemplate = fullPath
             ? normalizeTemplateFetchPath(templateId)
             : `/scripts/templates/${templateId}.html`;
-        const template = fetchTemplateSync(pathToTemplate);
-        let result = template(templateData);
-
-        if (sanitize) {
-            result = DOMPurify.sanitize(result);
+        const entry = fetchTemplateSync(pathToTemplate);
+        if (entry.isStatic) {
+            const lang = localize ? (document.documentElement.lang || '') : '';
+            const renderKey = `${pathToTemplate}|${lang}|${sanitize ? 1 : 0}|${localize ? 1 : 0}`;
+            const cachedHtml = STATIC_RENDER_CACHE.get(renderKey);
+            if (cachedHtml !== undefined) {
+                return cachedHtml;
+            }
+            const rendered = finalizeRenderedTemplate(entry.render(templateData), sanitize, localize);
+            STATIC_RENDER_CACHE.set(renderKey, rendered);
+            return rendered;
         }
-
-        if (localize) {
-            result = applyLocale(result);
-        }
-
-        return result;
+        return finalizeRenderedTemplate(entry.render(templateData), sanitize, localize);
     } catch (err) {
         console.error('Error rendering template', templateId, templateData, err);
         toastr.error('Check the DevTools console for more information.', 'Error rendering template');

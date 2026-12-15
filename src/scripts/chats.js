@@ -34,6 +34,7 @@ import {
     chatElement,
 } from '../script.js';
 import { selected_group } from './group-chats.js';
+import { ensureSystemMessageLoaded } from './system-messages.js';
 import { power_user } from './power-user.js';
 import {
     extractTextFromHTML,
@@ -2265,6 +2266,7 @@ export function initChatUtilities() {
                 const lines = text.split('\n').filter(line => line.trim() !== '');
                 const messages = lines.map(line => JSON.parse(line));
                 const metadata = messages.shift()?.chat_metadata || {};
+                await ensureSystemMessageLoaded(system_message_types.ASSISTANT_NOTE);
                 messages.unshift(getSystemMessageByType(system_message_types.ASSISTANT_NOTE));
                 await clearChat();
                 replaceChatContents(messages);

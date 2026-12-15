@@ -1,8 +1,5 @@
 import { createInAppAgentController } from './controller';
 import { registerAssistantTools } from './tools';
-import { createElement } from 'react';
-import { createRoot } from 'react-dom/client';
-import { AssistantApp } from './AssistantApp';
 import { installAssistantDrawer, type DrawerState } from './drawer';
 import { assistantSelection, createAssistantActions, requireContext } from './host';
 import { createInteractionCursor } from '@tauritavern/app-use';
@@ -44,6 +41,7 @@ context.eventSource.once(context.eventTypes.APP_READY, () => {
         window.toastr?.error?.(error instanceof Error ? error.message : String(error));
     });
 });
+
 async function mount() {
     // Reuse the page's drawer runtime instead of bundling another state owner.
     const drawerUrl = '/scripts/drawers.js';
@@ -52,10 +50,53 @@ async function mount() {
         import(drawerUrl /* webpackIgnore: true */) as Promise<DrawerState>,
     ]);
     const drawer = installAssistantDrawer(drawers);
-    const root = createRoot(drawer.mount);
-    root.render(createElement(AssistantApp, { controller, actions, drawer }));
+
+    let mountedRoot: { unmount(): void } | null = null;
+    let mountingUi: Promise<void> | null = null;
+    let disposed = false;
+
+    const ensureUiMounted = () => {
+        if (mountedRoot || mountingUi || disposed) {
+            return;
+        }
+        mountingUi = import('./mount-entry')
+            .then(({ mountAssistantUi }) => {
+                if (disposed) {
+                    return;
+                }
+                mountedRoot = mountAssistantUi(drawer.mount, { controller, actions, drawer });
+            })
+            .catch(error => {
+                mountingUi = null;
+                console.error('[InAppAssistant] Failed to mount assistant UI', error);
+                window.toastr?.error?.(error instanceof Error ? error.message : String(error));
+            });
+    };
+
+    const unsubscribeDrawer = drawer.subscribe(() => {
+        if (drawer.getSnapshot().open) {
+            ensureUiMounted();
+        }
+    });
+    const unsubscribeController = controller.subscribe(() => {
+        const { activeRun, startingSessionId } = controller.getSnapshot();
+        if (activeRun || startingSessionId !== undefined) {
+            ensureUiMounted();
+        }
+    });
+
+    if (drawer.getSnapshot().open) {
+        ensureUiMounted();
+    }
+
     window.addEventListener('pagehide', () => {
-        unsubscribeCursor(); cursor.clear();
-        root.unmount(); controller.dispose(); drawer.dispose();
+        disposed = true;
+        unsubscribeDrawer();
+        unsubscribeController();
+        unsubscribeCursor();
+        cursor.clear();
+        mountedRoot?.unmount();
+        controller.dispose();
+        drawer.dispose();
     }, { once: true });
 }

@@ -33,6 +33,7 @@ import {
     unshallowCharacter,
 } from '../script.js';
 import { getListThumbnailUrl } from './tauri/list-thumbnails.js';
+import { ensureSystemMessageLoaded } from './system-messages.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { ChatInputFocusIntent, focusChatInput } from './chat-input-focus.js';
 import { deleteGroupChat, getGroupAvatar, groups, is_group_generating, openGroupById } from './group-chats.js';
@@ -251,7 +252,10 @@ export async function openWelcomeScreen({ force = false, expand = false } = {}) 
     }
 
     const recentChats = await getRecentChats();
-    const panel = await createWelcomePanel(recentChats, expand);
+    const [panel] = await Promise.all([
+        createWelcomePanel(recentChats, expand),
+        ensureSystemMessageLoaded(system_message_types.WELCOME_PROMPT),
+    ]);
     await unshallowPermanentAssistant();
     if (getCurrentChatId() !== currentChatId) {
         console.debug('Chat changed while preparing the welcome screen.');

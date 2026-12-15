@@ -240,23 +240,22 @@ export function createBoundedChatSurface({
             pendingGeometry = null;
             return;
         }
-        virtual.force(anchor.messageId);
-        commitCurrentGeometry();
-        if (anchor.atEnd) {
-            virtual.scrollToEnd();
+        const restore = () => (anchor.atEnd ? virtual.scrollToEnd() : virtual.scrollToAnchor(anchor.messageId, anchor.offset));
+        const inPlace = virtual.measure(domAdapter.directMessages());
+        if (inPlace.projectedItems.some(item => item.index === anchor.messageId)) {
+            restore();
+            const before = layout;
+            const next = commitCurrentGeometry({ skipUnchanged: true, onlyUnmeasured: true });
+            if (!hasSameDomLayout(before, next)) restore();
         } else {
-            virtual.scrollToAnchor(anchor.messageId, anchor.offset);
-        }
-        virtual.setMode('normal');
-        commitCurrentGeometry();
-        if (anchor.atEnd) {
-            virtual.scrollToEnd();
-        } else {
-            virtual.scrollToAnchor(anchor.messageId, anchor.offset);
+            virtual.force(anchor.messageId);
+            commitCurrentGeometry();
+            restore();
+            virtual.setMode('normal');
+            commitCurrentGeometry({ skipUnchanged: true, onlyUnmeasured: true });
+            restore();
         }
         followingTail = anchor.atEnd;
-        // All notifications above were caused by this synchronous reflow.
-        // The next real scroll callback remains authoritative.
         pendingGeometry = null;
     }
 

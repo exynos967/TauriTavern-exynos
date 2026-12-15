@@ -138,5 +138,26 @@ export function bundleStylesheets(entryRelPaths, srcRoot) {
   combined.walkComments((comment) => {
     comment.remove();
   });
+  combined.walkRules((rule) => {
+    rule.raws.before = '';
+    rule.raws.between = '';
+    rule.raws.after = '';
+    rule.raws.semicolon = false;
+    rule.selector = rule.selector.replace(/\s*,\s*/g, ',').replace(/\s+/g, ' ').trim();
+  });
+  combined.walkAtRules((atRule) => {
+    atRule.raws.before = '';
+    atRule.raws.between = '';
+    atRule.raws.after = '';
+    if (atRule.params) {
+      atRule.raws.afterName = ' ';
+      atRule.params = atRule.params.replace(/\s+/g, ' ').trim();
+    }
+  });
+  combined.walkDecls((decl) => {
+    decl.raws.before = '';
+    decl.raws.between = ':';
+    decl.raws.important = decl.important ? '!important' : undefined;
+  });
   return `@charset "UTF-8";\n${combined.toString()}\n`;
 }

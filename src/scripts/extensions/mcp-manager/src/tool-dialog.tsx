@@ -9,10 +9,10 @@ import {
     createConfirmPopup,
     errorText,
     isPopupAffirmative,
-    showReactPopup,
     tr,
     type McpTranslator,
 } from './host';
+import { showReactPopup } from './react-popup';
 import type { ToolDescriptionDialogInput } from './McpManagerApp';
 
 // Popup assigns string custom buttons result values starting at 2.

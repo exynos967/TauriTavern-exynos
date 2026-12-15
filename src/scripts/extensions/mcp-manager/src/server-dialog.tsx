@@ -8,7 +8,8 @@ import {
     type Ref,
 } from 'react';
 
-import { createConfirmPopup, errorText, isPopupAffirmative, showReactPopup, tr } from './host';
+import { createConfirmPopup, errorText, isPopupAffirmative, tr } from './host';
+import { showReactPopup } from './react-popup';
 
 function isHttpUrl(value: string): boolean {
     try {
