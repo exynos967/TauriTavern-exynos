@@ -21,22 +21,22 @@ use tt_adapter_provider_http::{
     HttpStableDiffusionRepository, HttpTextCompletionRepository, HttpTranslateRepository,
     HttpTtsRepository,
 };
+use tt_adapter_storage_core::sqlite::SqliteLibrary;
+use tt_adapter_storage_core::sqlite::migration::cleanup_migrated_flat_structured_files;
 use tt_adapter_storage_core::{
-    DataDirectory, FileAssetRepository, FileChatRepository, FileExtensionStoreRepository,
-    FileGrantRepository, FileGroupRepository, FileLlmConnectionRepository, FileMcpServerRepository,
-    FilePromptCacheRepository, FileQuickReplyRepository, FileSecretRepository,
-    FileSettingsRepository, FileThemeRepository,
-    chat_directory_identity::new_shared_chat_alias_store_for_user_dir,
+    DataDirectory, FileAssetRepository, FileGrantRepository, SqliteChatRepository,
+    SqliteExtensionStoreRepository, SqliteGroupRepository, SqliteLlmConnectionRepository,
+    SqliteMcpServerRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
+    SqliteSecretRepository, SqliteSettingsRepository, SqliteThemeRepository,
 };
-use tt_adapter_storage_userdata::FileAgentProfileRepository;
-use tt_adapter_storage_userdata::FileAgentRepository;
-use tt_adapter_storage_userdata::FileCharacterRepository;
-use tt_adapter_storage_userdata::FileWorldInfoRepository;
-use tt_adapter_storage_userdata::{FileSkillRepository, FileSpriteRepository};
+use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed;
+use tt_adapter_storage_userdata::{
+    FileSkillRepository, FileSpriteRepository, SqliteAgentProfileRepository, SqliteAgentRepository,
+    SqliteCharacterRepository, SqliteWorldInfoRepository,
+};
 use tt_adapter_tokenization::MiktikTokenizerRepository;
 use tt_adapter_vector::{CandleLocalEmbeddingRepository, RedbVectorRepository};
 use tt_domain::errors::DomainError;
-use tt_domain::models::persona::has_legacy_personas;
 use tt_domain::models::settings::{ChatBackupSettings, TauriTavernSettings};
 use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
 use tt_ports::repositories::agent_run_repository::AgentRunRepository;
@@ -86,6 +86,7 @@ use tt_ports::settings::ChatBackupRuntime;
 use super::HostEnvironment;
 
 pub(in crate::app::composition) struct AppRepositories {
+    pub(in crate::app::composition) sqlite_library: Arc<SqliteLibrary>,
     pub(in crate::app::composition) character_repository: Arc<dyn CharacterRepository>,
     pub(in crate::app::composition) chat_repository: Arc<dyn ChatRepository>,
     pub(in crate::app::composition) group_chat_repository: Arc<dyn GroupChatRepository>,
@@ -135,14 +136,51 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) local_embedding_repository: Arc<dyn LocalEmbeddingRepository>,
 }
 
+/// Opens the primary SQLite WAL library and, on first upgrade from a legacy flat
+/// directory, migrates legacy personas into PNG chunks, backs up legacy files,
+/// runs the single-transaction flat→SQLite migration, and cleans migrated shadow files.
+pub(in crate::app::composition) async fn open_and_migrate_sqlite_library(
+    data_directory: &DataDirectory,
+) -> Result<Arc<SqliteLibrary>, DomainError> {
+    let data_root = data_directory.root().to_path_buf();
+    let user_root = data_directory.default_user().to_path_buf();
+
+    tokio::task::spawn_blocking(move || -> Result<Arc<SqliteLibrary>, DomainError> {
+        let library = SqliteLibrary::open(&data_root)?;
+        if !tt_adapter_storage_core::sqlite::migration::is_flat_migration_completed(&library)? {
+            // Migrate legacy personas out of flat settings.json into User Avatars PNG chunks
+            // before flat settings.json is migrated into SQLite and removed.
+            if user_root.join("settings.json").is_file() {
+                tt_adapter_media::persona_cards::migrate_personas(&user_root, &user_root)?;
+            }
+            if let Some(report) = run_full_flat_migration_if_needed(&library)? {
+                tracing::info!(
+                    chats = report.core.counts.character_chats + report.core.counts.group_chats,
+                    messages = report.core.counts.chat_messages,
+                    worlds = report.userdata.world_infos,
+                    characters = report.userdata.characters,
+                    backup_dir = report.backup_dir.as_deref().unwrap_or(""),
+                    "Completed lossless flat-to-SQLite primary storage migration"
+                );
+                cleanup_migrated_flat_structured_files(&data_root);
+            }
+        }
+        Ok(library)
+    })
+    .await
+    .map_err(|error| DomainError::InternalError(format!("SQLite startup task failed: {error}")))?
+}
+
 pub(in crate::app::composition) fn settings_repository(
+    sqlite_library: Arc<SqliteLibrary>,
     environment: &HostEnvironment,
     data_directory: &DataDirectory,
-    initial_loaded_settings: Option<&TauriTavernSettings>,
-) -> Arc<FileSettingsRepository> {
+    _initial_loaded_settings: Option<&TauriTavernSettings>,
+) -> Arc<SqliteSettingsRepository> {
     let bundled_resources = environment.bundled_resources.clone();
-    let repository = FileSettingsRepository::with_default_loader(
-        data_directory.settings().to_path_buf(),
+    let repository = SqliteSettingsRepository::with_default_loader(
+        sqlite_library,
+        data_directory.default_user().to_path_buf(),
         Arc::new(move || {
             read_resource_document(bundled_resources.as_ref(), "default/content/settings.json")
         }),
@@ -150,30 +188,16 @@ pub(in crate::app::composition) fn settings_repository(
         environment.page_generation.clone(),
         crate::platform::ipc::COMMIT_FRAME_BYTES,
     );
-    if let Some(settings) = initial_loaded_settings {
-        repository.seed_tauritavern_settings_cache(settings.clone());
-    }
     Arc::new(repository)
 }
 
-/// Brings the user data to the current formats; whatever reads it runs this first.
+/// Brings SQLite settings sections to the current materialized form before reading.
 pub(in crate::app::composition) async fn prepare_user_data(
-    settings_repository: &FileSettingsRepository,
-    data_directory: &DataDirectory,
+    settings_repository: &SqliteSettingsRepository,
 ) -> Result<(), DomainError> {
     settings_repository.cleanup_orphaned_commit_staging().await;
-    settings_repository.migrate_legacy_snapshots().await;
-    // Materialize settings sections before background sync can scan the data directory.
-    let stored = settings_repository.load_user_settings().await?;
-    if !has_legacy_personas(&stored.settings)? {
-        return Ok(());
-    }
-    let user_root = data_directory.default_user().to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        tt_adapter_media::persona_cards::migrate_personas(&user_root, &user_root)
-    })
-    .await
-    .map_err(|error| DomainError::InternalError(error.to_string()))?
+    let _ = settings_repository.load_user_settings().await?;
+    Ok(())
 }
 
 pub(in crate::app::composition) fn avatar_repository(
@@ -207,48 +231,45 @@ pub(super) async fn build(
     let page_generation = environment.page_generation.clone();
     let data_root = data_directory.root().to_path_buf();
     let default_user_dir = data_directory.default_user().to_path_buf();
-    let chat_aliases = new_shared_chat_alias_store_for_user_dir(data_directory.default_user());
 
-    let file_chat_repository = Arc::new(FileChatRepository::with_chat_aliases_and_backup_settings(
-        data_directory.characters().to_path_buf(),
-        data_directory.chats().to_path_buf(),
-        data_directory.group_chats().to_path_buf(),
-        data_directory.backups().to_path_buf(),
-        chat_aliases.clone(),
+    let sqlite_library = open_and_migrate_sqlite_library(data_directory).await?;
+
+    let sqlite_chat_repository = Arc::new(SqliteChatRepository::new(
+        Arc::clone(&sqlite_library),
         chat_backup_settings,
         page_generation.clone(),
         crate::platform::ipc::COMMIT_FRAME_BYTES,
     ));
-    file_chat_repository
+    sqlite_chat_repository
         .cleanup_orphaned_chat_commit_staging()
         .await;
     let character_repository: Arc<dyn CharacterRepository> =
-        Arc::new(FileCharacterRepository::with_chat_repository(
+        Arc::new(SqliteCharacterRepository::new(
+            Arc::clone(&sqlite_library),
             data_directory.characters().to_path_buf(),
-            data_directory.chats().to_path_buf(),
             data_directory.default_avatar().to_path_buf(),
             Arc::new(MediaAvatarImageProcessor),
-            chat_aliases,
-            file_chat_repository.clone(),
         ));
-    let chat_repository: Arc<dyn ChatRepository> = file_chat_repository.clone();
-    let chat_commit_repository: Arc<dyn ChatCommitRepository> = file_chat_repository.clone();
-    let chat_backup_runtime: Arc<dyn ChatBackupRuntime> = file_chat_repository.clone();
-    let group_chat_repository: Arc<dyn GroupChatRepository> = file_chat_repository;
+    let chat_repository: Arc<dyn ChatRepository> = sqlite_chat_repository.clone();
+    let chat_commit_repository: Arc<dyn ChatCommitRepository> = sqlite_chat_repository.clone();
+    let chat_backup_runtime: Arc<dyn ChatBackupRuntime> = sqlite_chat_repository.clone();
+    let group_chat_repository: Arc<dyn GroupChatRepository> = sqlite_chat_repository;
 
     let avatar_repository: Arc<dyn AvatarRepository> = avatar_repository(data_directory);
 
-    let settings_repository =
-        settings_repository(environment, data_directory, Some(tauritavern_settings));
-    prepare_user_data(&settings_repository, data_directory).await?;
-
-    let prompt_cache_repository: Arc<dyn PromptCacheRepository> = Arc::new(
-        FilePromptCacheRepository::new(data_root.join("_tauritavern").join("prompt-cache")),
+    let settings_repository = settings_repository(
+        Arc::clone(&sqlite_library),
+        environment,
+        data_directory,
+        Some(tauritavern_settings),
     );
+    prepare_user_data(&settings_repository).await?;
 
-    let secret_repository: Arc<dyn SecretRepository> = Arc::new(FileSecretRepository::new(
-        default_user_dir.join("secrets.json"),
-    ));
+    let prompt_cache_repository: Arc<dyn PromptCacheRepository> =
+        Arc::new(SqlitePromptCacheRepository::new(Arc::clone(&sqlite_library)));
+
+    let secret_repository: Arc<dyn SecretRepository> =
+        Arc::new(SqliteSecretRepository::new(Arc::clone(&sqlite_library)));
     let skill_repository: Arc<dyn SkillRepository> = Arc::new(FileSkillRepository::new(
         data_root.join("_tauritavern").join("skills"),
         materialize_builtin_skills(environment.bundled_resources.as_ref(), &data_root).await?,
@@ -272,9 +293,13 @@ pub(super) async fn build(
     let extension_repository: Arc<dyn ExtensionRepository> =
         extension_repository(environment, data_directory);
 
-    let extension_store_repository = Arc::new(FileExtensionStoreRepository::new(
+    let extension_store_repository = Arc::new(SqliteExtensionStoreRepository::new(
+        Arc::clone(&sqlite_library),
         data_root.join("_tauritavern").join("extension-store"),
-        data_root.join(".staging").join("extension-store"),
+        data_root
+            .join("_tauritavern")
+            .join(".staging")
+            .join("extension-store"),
         page_generation.clone(),
         crate::platform::ipc::COMMIT_FRAME_BYTES,
     ));
@@ -282,10 +307,8 @@ pub(super) async fn build(
         .cleanup_orphaned_commit_staging()
         .await;
 
-    let group_repository: Arc<dyn GroupRepository> = Arc::new(FileGroupRepository::new(
-        data_directory.groups().to_path_buf(),
-        data_directory.group_chats().to_path_buf(),
-    ));
+    let group_repository: Arc<dyn GroupRepository> =
+        Arc::new(SqliteGroupRepository::new(Arc::clone(&sqlite_library)));
 
     let background_repository: Arc<dyn BackgroundRepository> = Arc::new(
         FileBackgroundRepository::new(data_directory.default_user().join("backgrounds")),
@@ -297,42 +320,42 @@ pub(super) async fn build(
         ));
 
     let theme_repository: Arc<dyn ThemeRepository> =
-        Arc::new(FileThemeRepository::new(default_user_dir.join("themes")));
+        Arc::new(SqliteThemeRepository::new(Arc::clone(&sqlite_library)));
 
     let preset_repository: Arc<dyn PresetRepository> = Arc::new(FilePresetRepository::new(
         environment.bundled_resources.clone(),
         default_user_dir.clone(),
         content_repository.clone(),
     ));
-    let quick_reply_repository: Arc<dyn QuickReplyRepository> = Arc::new(
-        FileQuickReplyRepository::new(data_directory.default_user().join("QuickReplies")),
-    );
+    let quick_reply_repository: Arc<dyn QuickReplyRepository> =
+        Arc::new(SqliteQuickReplyRepository::new(Arc::clone(&sqlite_library)));
 
-    let agent_profile_repository: Arc<dyn AgentProfileRepository> = Arc::new(
-        FileAgentProfileRepository::new(data_root.join("_tauritavern").join("agent-profiles")),
-    );
+    let agent_profile_repository: Arc<dyn AgentProfileRepository> =
+        Arc::new(SqliteAgentProfileRepository::new(Arc::clone(&sqlite_library)));
 
-    let llm_connection_repository: Arc<dyn LlmConnectionRepository> = Arc::new(
-        FileLlmConnectionRepository::new(data_root.join("_tauritavern").join("llm-connections")),
-    );
+    let llm_connection_repository: Arc<dyn LlmConnectionRepository> =
+        Arc::new(SqliteLlmConnectionRepository::new(Arc::clone(
+            &sqlite_library,
+        )));
     let user_endpoint_grant_repository: Arc<dyn GrantRepository> = Arc::new(
         FileGrantRepository::new(app_root.join("security").join("user-endpoint-grants.json")),
     );
     let import_source_grant_repository: Arc<dyn GrantRepository> = Arc::new(
         FileGrantRepository::new(app_root.join("security").join("import-source-grants.json")),
     );
-    let mcp_server_repository: Arc<dyn McpServerRepository> = Arc::new(
-        FileMcpServerRepository::new(data_root.join("_tauritavern").join("mcp")),
-    );
+    let mcp_server_repository: Arc<dyn McpServerRepository> =
+        Arc::new(SqliteMcpServerRepository::new(Arc::clone(&sqlite_library)));
 
-    let file_agent_repository = Arc::new(FileAgentRepository::new(
+    let sqlite_agent_repository = Arc::new(SqliteAgentRepository::new(
+        Arc::clone(&sqlite_library),
         data_root.join("_tauritavern").join("agent-workspaces"),
     ));
-    let agent_run_repository: Arc<dyn AgentRunRepository> = file_agent_repository.clone();
-    let agent_session_repository: Arc<dyn AgentSessionRepository> = file_agent_repository.clone();
-    let workspace_repository: Arc<dyn WorkspaceRepository> = file_agent_repository.clone();
+    let agent_run_repository: Arc<dyn AgentRunRepository> = sqlite_agent_repository.clone();
+    let agent_session_repository: Arc<dyn AgentSessionRepository> =
+        sqlite_agent_repository.clone();
+    let workspace_repository: Arc<dyn WorkspaceRepository> = sqlite_agent_repository.clone();
     let agent_workspace_lifecycle_repository: Arc<dyn AgentWorkspaceLifecycleRepository> =
-        file_agent_repository;
+        sqlite_agent_repository;
 
     let chat_completion_repository: Arc<dyn ChatCompletionRepository> =
         Arc::new(LoggingChatCompletionRepository::new(
@@ -372,8 +395,8 @@ pub(super) async fn build(
     let tts_repository: Arc<dyn TtsRepository> =
         Arc::new(HttpTtsRepository::new(http_client_pool.clone()));
 
-    let world_info_repository = Arc::new(FileWorldInfoRepository::new(
-        data_directory.default_user().join("worlds"),
+    let world_info_repository = Arc::new(SqliteWorldInfoRepository::new(
+        Arc::clone(&sqlite_library),
         page_generation,
         crate::platform::ipc::COMMIT_FRAME_BYTES,
     ));
@@ -409,6 +432,7 @@ pub(super) async fn build(
         ));
 
     Ok(AppRepositories {
+        sqlite_library,
         character_repository,
         chat_repository,
         group_chat_repository,

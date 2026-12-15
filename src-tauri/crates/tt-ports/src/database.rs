@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use tokio::sync::OwnedRwLockWriteGuard;
 use tt_contracts::database::{DatabaseRequest, DatabaseResponse};
 use tt_domain::errors::DomainError;
 
@@ -7,11 +8,34 @@ pub trait DatabaseBackend: Send + Sync {
     async fn execute(&self, request: DatabaseRequest) -> Result<DatabaseResponse, DomainError>;
 }
 
+/// Exclusive maintenance lease held across Archive/Sync file operations.
+///
+/// Holds both TriviumDB's maintenance lock and (when wired) the primary SQLite
+/// library's maintenance lock so no concurrent query can reopen database files
+/// while maintenance is active.
+pub struct DatabaseMaintenanceGuard {
+    _guards: Vec<OwnedRwLockWriteGuard<()>>,
+}
+
+impl DatabaseMaintenanceGuard {
+    pub fn new(guards: Vec<OwnedRwLockWriteGuard<()>>) -> Self {
+        Self { _guards: guards }
+    }
+}
+
+/// Lifecycle hook executed under `DatabaseService` maintenance coordination so
+/// primary SQLite storage checkpoints or closes atomically alongside TriviumDB.
+#[async_trait]
+pub trait PrimaryStorageMaintenance: Send + Sync {
+    async fn prepare_maintenance(
+        &self,
+        close_connections: bool,
+        non_blocking: bool,
+    ) -> Result<OwnedRwLockWriteGuard<()>, DomainError>;
+}
+
 /// Hold exclusive database access while Sync reads or replaces native files.
 #[async_trait]
 pub trait DatabaseFileAccess: Send + Sync {
-    async fn prepare_sync(
-        &self,
-        receiving: bool,
-    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError>;
+    async fn prepare_sync(&self, receiving: bool) -> Result<DatabaseMaintenanceGuard, DomainError>;
 }

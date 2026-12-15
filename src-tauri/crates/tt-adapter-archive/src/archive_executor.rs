@@ -1,3 +1,6 @@
+use std::path::Path;
+use std::sync::Arc;
+
 use tt_domain::errors::DomainError;
 use tt_domain::models::data_archive::DataArchiveImportFailure;
 use tt_ports::data_archive::{
@@ -10,11 +13,23 @@ use crate::data_archive::{
     run_export_data_archive, run_export_user_backup_archive, run_import_data_archive,
 };
 
+pub type StructuredUserBackupExporter =
+    Arc<dyn Fn(&Path, bool) -> Result<Vec<(String, Vec<u8>)>, DomainError> + Send + Sync>;
+pub type ImportedStorageFinalizer =
+    Arc<dyn Fn(&Path, bool) -> Result<(), DomainError> + Send + Sync>;
+
 pub struct FileDataArchiveExecutor {
     /// Runs on the staged user files and the target's; an error stops the import before the target changes.
-    pub prepare_user_data: fn(&std::path::Path, &std::path::Path) -> Result<(), DomainError>,
-    pub read_personas:
-        fn(&std::path::Path) -> Result<tt_domain::models::persona::Personas, DomainError>,
+    pub prepare_user_data: fn(&Path, &Path) -> Result<(), DomainError>,
+    pub read_personas: fn(&Path) -> Result<tt_domain::models::persona::Personas, DomainError>,
+    /// Optional thin export codec materializing SQLite-backed structured user files
+    /// (`settings.json`, `chats/*.jsonl`, `group chats/*.jsonl`, `worlds/*.json`, etc.)
+    /// into SillyTavern-compatible user backup archives.
+    pub export_user_structured_files: Option<StructuredUserBackupExporter>,
+    /// Optional post-overlay storage hook called while the maintenance lock is held:
+    /// verifies replaced `library.db` (`has_sqlite_db == true`) or atomically imports
+    /// legacy flat files into SQLite and removes shadow copies (`has_sqlite_db == false`).
+    pub finalize_imported_storage: Option<ImportedStorageFinalizer>,
 }
 
 impl DataArchiveExecutor for FileDataArchiveExecutor {
@@ -31,6 +46,7 @@ impl DataArchiveExecutor for FileDataArchiveExecutor {
             report_progress,
             is_cancelled,
             self.prepare_user_data,
+            self.finalize_imported_storage.as_deref(),
         )?;
 
         Ok(ArchiveImportExecutionReport {
@@ -67,10 +83,15 @@ impl DataArchiveExecutor for FileDataArchiveExecutor {
         report_progress: &mut dyn FnMut(&str, f32, &str),
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), DomainError> {
+        let structured_files = match &self.export_user_structured_files {
+            Some(exporter) => Some(exporter(&request.user_root, request.include_secrets)?),
+            None => None,
+        };
         run_export_user_backup_archive(
             &request.user_root,
             &request.output_path,
             request.include_secrets,
+            structured_files,
             report_progress,
             is_cancelled,
             self.read_personas,

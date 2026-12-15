@@ -16,14 +16,15 @@ use tokio::sync::{Mutex, Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use tt_adapter_http::HttpClientPool;
-use tt_adapter_storage_core::chat_directory_identity::new_shared_chat_alias_store_for_user_dir;
-use tt_adapter_storage_core::{FileChatRepository, FileSettingsRepository};
-use tt_adapter_storage_core::{FileLlmConnectionRepository, FileMcpServerRepository};
-use tt_adapter_storage_userdata::FileAgentProfileRepository;
-use tt_adapter_storage_userdata::FileAgentRepository;
-use tt_adapter_storage_userdata::FileCharacterRepository;
-use tt_adapter_storage_userdata::FileSkillRepository;
-use tt_adapter_storage_userdata::FileWorldInfoRepository;
+use tt_adapter_storage_core::sqlite::SqliteLibrary;
+use tt_adapter_storage_core::{
+    SqliteChatRepository, SqliteLlmConnectionRepository, SqliteMcpServerRepository,
+    SqliteSettingsRepository,
+};
+use tt_adapter_storage_userdata::{
+    FileSkillRepository, SqliteAgentProfileRepository, SqliteAgentRepository,
+    SqliteCharacterRepository, SqliteWorldInfoRepository,
+};
 use tt_adapter_storage_userdata::png_card_metadata::{
     read_character_data_from_png, read_text_chunks_from_png, write_character_data_to_png,
 };
@@ -98,12 +99,12 @@ mod settings;
 mod world_info;
 
 struct NotifyingAgentRunRepository {
-    inner: Arc<FileAgentRepository>,
+    inner: Arc<SqliteAgentRepository>,
     notify: Arc<Notify>,
 }
 
 impl NotifyingAgentRunRepository {
-    fn new(inner: Arc<FileAgentRepository>) -> Self {
+    fn new(inner: Arc<SqliteAgentRepository>) -> Self {
         Self {
             inner,
             notify: Arc::new(Notify::new()),
@@ -112,7 +113,7 @@ impl NotifyingAgentRunRepository {
 }
 
 impl Deref for NotifyingAgentRunRepository {
-    type Target = FileAgentRepository;
+    type Target = SqliteAgentRepository;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -244,9 +245,10 @@ impl AgentRunRepository for NotifyingAgentRunRepository {
 }
 
 struct AgentRuntimeFixture {
+    sqlite_library: Arc<SqliteLibrary>,
     service: Arc<AgentRuntimeService>,
     agent_repository: Arc<NotifyingAgentRunRepository>,
-    chat_repository: Arc<FileChatRepository>,
+    chat_repository: Arc<SqliteChatRepository>,
     profile_service: Arc<AgentProfileService>,
     preset_repository: Arc<TestPresetRepository>,
     model_gateway: Arc<MockAgentModelGateway>,
@@ -261,7 +263,7 @@ async fn character_service(root: &Path) -> CharacterService {
 
 async fn character_service_with_world_repository(
     root: &Path,
-) -> (CharacterService, Arc<FileWorldInfoRepository>) {
+) -> (CharacterService, Arc<SqliteWorldInfoRepository>) {
     let (service, world_repository, _) = character_service_with_repositories(root, None).await;
     (service, world_repository)
 }
@@ -271,56 +273,52 @@ async fn character_service_with_repositories(
     max_cache_bytes: Option<usize>,
 ) -> (
     CharacterService,
-    Arc<FileWorldInfoRepository>,
-    Arc<FileCharacterRepository>,
+    Arc<SqliteWorldInfoRepository>,
+    Arc<SqliteCharacterRepository>,
 ) {
     let default_user = root.join("default-user");
     let characters = default_user.join("characters");
-    let chats = default_user.join("chats");
     let default_avatar = default_user.join("default.png");
     fs::create_dir_all(&characters)
         .await
         .expect("create characters dir");
-    fs::create_dir_all(&chats).await.expect("create chats dir");
     fs::write(&default_avatar, minimal_png())
         .await
         .expect("write default avatar");
 
-    let aliases = new_shared_chat_alias_store_for_user_dir(&default_user);
-    let file_chat_repository = Arc::new(FileChatRepository::with_chat_aliases(
-        characters,
-        chats,
-        default_user.join("group chats"),
-        default_user.join("backups"),
-        aliases.clone(),
+    let library = SqliteLibrary::open(root).expect("open sqlite library");
+    let sqlite_chat_repository = Arc::new(SqliteChatRepository::new(
+        Arc::clone(&library),
+        Default::default(),
+        Arc::default(),
+        4 * 1024 * 1024,
     ));
-    let mut file_character_repository = FileCharacterRepository::with_chat_repository(
-        default_user.join("characters"),
-        default_user.join("chats"),
+    let mut sqlite_character_repository = SqliteCharacterRepository::new(
+        Arc::clone(&library),
+        characters,
         default_avatar,
         Arc::new(tt_adapter_media::MediaAvatarImageProcessor),
-        aliases,
-        file_chat_repository.clone(),
     );
     if let Some(max_bytes) = max_cache_bytes {
-        file_character_repository = file_character_repository.with_max_cache_bytes(max_bytes);
+        sqlite_character_repository = sqlite_character_repository.with_max_cache_bytes(max_bytes);
     }
-    let file_character_repository = Arc::new(file_character_repository);
+    let sqlite_character_repository = Arc::new(sqlite_character_repository);
     let character_repository: Arc<
         dyn tt_ports::repositories::character_repository::CharacterRepository,
-    > = file_character_repository.clone();
-    let chat_repository: Arc<dyn ChatRepository> = file_chat_repository.clone();
-    let group_chat_repository: Arc<dyn GroupChatRepository> = file_chat_repository;
+    > = sqlite_character_repository.clone();
+    let chat_repository: Arc<dyn ChatRepository> = sqlite_chat_repository.clone();
+    let group_chat_repository: Arc<dyn GroupChatRepository> = sqlite_chat_repository;
     let chat_history_coordinator = Arc::new(ChatHistoryCoordinator::new(
         chat_repository.clone(),
         group_chat_repository,
     ));
-    let world_repository = Arc::new(FileWorldInfoRepository::new(
-        default_user.join("worlds"),
+    let world_repository = Arc::new(SqliteWorldInfoRepository::new(
+        Arc::clone(&library),
         Arc::default(),
         4 * 1024 * 1024,
     ));
-    let agent_repository = Arc::new(FileAgentRepository::new(
+    let agent_repository = Arc::new(SqliteAgentRepository::new(
+        library,
         root.join("_tauritavern/agent-workspaces"),
     ));
     let lifecycle_repository: Arc<dyn AgentWorkspaceLifecycleRepository> = agent_repository;
@@ -339,7 +337,7 @@ async fn character_service_with_repositories(
             chat_history_coordinator,
         ),
         world_repository,
-        file_character_repository,
+        sqlite_character_repository,
     )
 }
 
@@ -365,38 +363,36 @@ fn agent_runtime_fixture_with_shell(
 ) -> AgentRuntimeFixture {
     std::fs::create_dir_all(root.join("builtin-skills")).unwrap();
     let default_user = root.join("default-user");
-    let aliases = new_shared_chat_alias_store_for_user_dir(&default_user);
-    let file_agent_repository = Arc::new(FileAgentRepository::new(
+    let library = SqliteLibrary::open(root).expect("open sqlite library");
+    let sqlite_agent_repository = Arc::new(SqliteAgentRepository::new(
+        Arc::clone(&library),
         root.join("_tauritavern/agent-workspaces"),
     ));
     let agent_repository = Arc::new(NotifyingAgentRunRepository::new(
-        file_agent_repository.clone(),
+        sqlite_agent_repository.clone(),
     ));
-    let chat_file_repository = Arc::new(FileChatRepository::with_chat_aliases(
-        default_user.join("characters"),
-        default_user.join("chats"),
-        default_user.join("group chats"),
-        default_user.join("backups"),
-        aliases,
+    let chat_sqlite_repository = Arc::new(SqliteChatRepository::new(
+        Arc::clone(&library),
+        Default::default(),
+        Arc::default(),
+        4 * 1024 * 1024,
     ));
-    let profile_repository: Arc<dyn AgentProfileRepository> = Arc::new(
-        FileAgentProfileRepository::new(root.join("_tauritavern/agent-profiles")),
-    );
+    let profile_repository: Arc<dyn AgentProfileRepository> =
+        Arc::new(SqliteAgentProfileRepository::new(Arc::clone(&library)));
     let preset_repository = Arc::new(TestPresetRepository::default());
     let profile_service = Arc::new(AgentProfileService::new(
         profile_repository,
         preset_repository.clone(),
-        file_agent_repository.clone(),
+        sqlite_agent_repository.clone(),
     ));
     let skill_service = Arc::new(SkillService::new(Arc::new(FileSkillRepository::new(
         root.join("_tauritavern/skills"),
         root.join("builtin-skills"),
     ))));
     let llm_connection_service = Arc::new(LlmConnectionService::new(
-        Arc::new(FileLlmConnectionRepository::new(
-            root.join("_tauritavern/llm-connections"),
-        )),
-        Arc::new(FileSettingsRepository::new(
+        Arc::new(SqliteLlmConnectionRepository::new(Arc::clone(&library))),
+        Arc::new(SqliteSettingsRepository::new(
+            Arc::clone(&library),
             default_user.clone(),
             JsonDocument::default(),
             Default::default(),
@@ -412,7 +408,7 @@ fn agent_runtime_fixture_with_shell(
     let model_gateway = Arc::new(MockAgentModelGateway::with_results(responses));
     let mcp_gateway = Arc::new(ContractMcpGateway::default());
     let mcp_service = Arc::new(McpService::new(
-        Arc::new(FileMcpServerRepository::new(root.join("_tauritavern/mcp"))),
+        Arc::new(SqliteMcpServerRepository::new(Arc::clone(&library))),
         mcp_gateway.clone(),
         false,
     ));
@@ -420,11 +416,11 @@ fn agent_runtime_fixture_with_shell(
         Arc::new(crate::infrastructure::agent_extension_tools::AgentExtensionTools::default());
     let service = Arc::new(AgentRuntimeService::new(
         agent_repository.clone() as Arc<dyn AgentRunRepository>,
-        file_agent_repository.clone()
+        sqlite_agent_repository.clone()
             as Arc<dyn tt_ports::repositories::agent_session_repository::AgentSessionRepository>,
-        file_agent_repository.clone() as Arc<dyn WorkspaceRepository>,
-        chat_file_repository.clone() as Arc<dyn ChatRepository>,
-        chat_file_repository.clone() as Arc<dyn GroupChatRepository>,
+        sqlite_agent_repository.clone() as Arc<dyn WorkspaceRepository>,
+        chat_sqlite_repository.clone() as Arc<dyn ChatRepository>,
+        chat_sqlite_repository.clone() as Arc<dyn GroupChatRepository>,
         skill_service,
         model_gateway.clone(),
         profile_service.clone(),
@@ -443,9 +439,10 @@ fn agent_runtime_fixture_with_shell(
     ));
 
     AgentRuntimeFixture {
+        sqlite_library: library,
         service,
         agent_repository,
-        chat_repository: chat_file_repository,
+        chat_repository: chat_sqlite_repository,
         profile_service,
         preset_repository,
         model_gateway,
@@ -845,7 +842,7 @@ async fn wait_for_event_type(
 }
 
 async fn read_agent_events(
-    repository: &FileAgentRepository,
+    repository: &SqliteAgentRepository,
     run_id: &str,
 ) -> Vec<tt_domain::models::agent::AgentRunEvent> {
     repository
@@ -862,7 +859,7 @@ async fn read_agent_events(
         .expect("read events")
 }
 
-async fn read_workspace_json(repository: &FileAgentRepository, run_id: &str, path: &str) -> Value {
+async fn read_workspace_json(repository: &SqliteAgentRepository, run_id: &str, path: &str) -> Value {
     let file = repository
         .open_filesystem(run_id)
         .await

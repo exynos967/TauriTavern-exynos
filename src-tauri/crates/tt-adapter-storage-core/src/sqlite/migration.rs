@@ -1275,6 +1275,132 @@ pub fn migrate_core_only_if_needed(
     Ok(Some((backup_dir, summary)))
 }
 
+/// Removes migrated structured flat files after a verified flat→SQLite migration
+/// or legacy flat archive overlay import so `library.db` remains the single source
+/// of truth (zero second-truth shadow files).
+///
+/// Physical media (`characters/*.png`, `User Avatars/`, `backgrounds/`, `assets/`,
+/// `user/`, presets, `extensions/`, `vectors/`, `databases/`, `skills/`,
+/// `extension-store/blobs/`, physical agent `workspace/` & `persistent-states/`,
+/// and `_tauritavern/legacy-flat-backup-*`) are NEVER touched.
+pub fn cleanup_migrated_flat_structured_files(data_root: &Path) {
+    let default_user = data_root.join("default-user");
+    let private_root = data_root.join("_tauritavern");
+
+    let remove_file = |p: PathBuf| {
+        if p.is_file() {
+            let _ = fs::remove_file(&p);
+        }
+    };
+    let remove_dir = |p: PathBuf| {
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        }
+    };
+
+    // Structured user directories & files migrated into SQLite
+    for dir_name in ["chats", "group chats", "worlds", "groups", "themes", "QuickReplies", "backups", "settings"] {
+        remove_dir(default_user.join(dir_name));
+    }
+    for file_name in [
+        "settings.json",
+        "tauritavern-settings.json",
+        "dynamic-theme.json",
+        "secrets.json",
+    ] {
+        remove_file(default_user.join(file_name));
+    }
+
+    // Legacy runtime cache files replaced by SQLite indexes
+    let cache_dir = default_user.join("user").join("cache");
+    for cache_file in [
+        "character_shallow_index_v1.json",
+        "chat_summary_index_v1.json",
+        "chat_aliases_v1.json",
+    ] {
+        remove_file(cache_dir.join(cache_file));
+    }
+
+    // Structured `_tauritavern/` directories migrated into SQLite (blobs & physical workspaces preserved)
+    for dir_name in ["prompt-cache", "llm-connections", "mcp", "agent-profiles"] {
+        remove_dir(private_root.join(dir_name));
+    }
+    // Remove only JSON KV subdirectories in `extension-store/<ns>/kv/` while preserving `blobs/`.
+    let ext_store = private_root.join("extension-store");
+    if ext_store.is_dir()
+        && let Ok(namespaces) = fs::read_dir(&ext_store)
+    {
+        for ns_entry in namespaces.flatten() {
+            let ns_path = ns_entry.path();
+            if ns_path.is_dir() {
+                remove_dir(ns_path.join("kv"));
+                remove_dir(ns_path.join("json"));
+            }
+        }
+    }
+
+    // Clean structured JSON/JSONL records in `agent-workspaces/` while preserving physical `workspace/` and `persistent-states/` files.
+    let ws_root = private_root.join("agent-workspaces");
+    if ws_root.is_dir() {
+        remove_dir(ws_root.join("index"));
+        let sessions_dir = ws_root.join("sessions");
+        if sessions_dir.is_dir() {
+            remove_file(sessions_dir.join("profile.json"));
+            if let Ok(entries) = fs::read_dir(&sessions_dir) {
+                for entry in entries.flatten() {
+                    let sdir = entry.path();
+                    if sdir.is_dir() {
+                        remove_file(sdir.join("session.json"));
+                        remove_file(sdir.join("history.jsonl"));
+                        cleanup_migrated_run_records(&sdir.join("runs"));
+                    }
+                }
+            }
+        }
+        let chats_dir = ws_root.join("chats");
+        if chats_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&chats_dir)
+        {
+            for entry in entries.flatten() {
+                let cdir = entry.path();
+                if cdir.is_dir() {
+                    cleanup_migrated_run_records(&cdir.join("runs"));
+                }
+            }
+        }
+    }
+}
+
+fn cleanup_migrated_run_records(runs_dir: &Path) {
+    if !runs_dir.is_dir() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(runs_dir) {
+        for entry in entries.flatten() {
+            let rdir = entry.path();
+            if !rdir.is_dir() {
+                continue;
+            }
+            for f in ["run.json", "events.jsonl", "manifest.json"] {
+                let p = rdir.join(f);
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+            for d in ["invocations", "tasks", "checkpoints"] {
+                let p = rdir.join(d);
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+            let persist_snap = rdir.join("input").join("persist_snapshot.json");
+            if persist_snap.is_file() {
+                let _ = fs::remove_file(persist_snap);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -102,6 +102,30 @@ fn apply_directory_recursive(
             continue;
         }
 
+        // Never import stale SQLite sidecar files; when replacing `library.db`, strip
+        // any existing sidecars on the destination so WAL recovery cannot corrupt it.
+        if let Some(name) = entry.file_name().to_str()
+            && target_directory
+                .file_name()
+                .and_then(|n| n.to_str())
+                == Some("_tauritavern")
+        {
+            if matches!(
+                name,
+                "library.db-wal" | "library.db-shm" | "library.db-journal"
+            ) {
+                continue;
+            }
+            if name == "library.db" {
+                for sidecar in ["library.db-wal", "library.db-shm", "library.db-journal"] {
+                    let p = target_directory.join(sidecar);
+                    if p.exists() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+
         if let Some(parent) = target_path.parent()
             && !parent.exists()
         {

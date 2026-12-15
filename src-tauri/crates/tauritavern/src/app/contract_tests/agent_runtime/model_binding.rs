@@ -4,8 +4,10 @@ use tt_ports::repositories::settings_repository::SettingsRepository;
 
 fn connection_service(
     root: &std::path::Path,
-) -> (Arc<FileSettingsRepository>, LlmConnectionService) {
-    let settings = Arc::new(FileSettingsRepository::new(
+) -> (Arc<SqliteSettingsRepository>, LlmConnectionService) {
+    let library = SqliteLibrary::open(root).expect("open sqlite library");
+    let settings = Arc::new(SqliteSettingsRepository::new(
+        Arc::clone(&library),
         root.join("default-user"),
         JsonDocument::default(),
         Default::default(),
@@ -13,9 +15,7 @@ fn connection_service(
         4 * 1024 * 1024,
     ));
     let service = LlmConnectionService::new(
-        Arc::new(FileLlmConnectionRepository::new(
-            root.join("llm-connections"),
-        )),
+        Arc::new(SqliteLlmConnectionRepository::new(library)),
         settings.clone(),
     );
     (settings, service)

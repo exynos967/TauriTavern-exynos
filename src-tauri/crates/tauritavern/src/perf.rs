@@ -116,9 +116,12 @@ fn read_trace(path: &str) -> Result<Trace, String> {
 /// Every data file first takes the same modification time, so what the launch derives from file times is the same
 /// on every machine.
 async fn prepare(root: &Path, trace: &Trace, repo: &Path) -> Result<(), String> {
+    let data_dir = root.join("data");
+    if data_dir.is_dir() {
+        set_file_times(&data_dir)?;
+    }
     let (app, window) = environment::mock_app(repo)?;
     environment::start_backend(&app, root).await?;
-    set_file_times(&root.join("data"))?;
     let plan = Plan::new(&trace.previous_launch)?;
     replay(&window, &trace.previous_launch, &plan, None)
         .await
@@ -214,6 +217,11 @@ fn set_file_times(dir: &Path) -> Result<(), String> {
         if path.is_dir() {
             set_file_times(&path)?;
         } else {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.starts_with("library.db")
+            {
+                continue;
+            }
             std::fs::File::options()
                 .write(true)
                 .open(&path)

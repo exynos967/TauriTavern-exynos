@@ -2,6 +2,10 @@ use std::sync::Arc;
 
 use crate::infrastructure::persistence::data_archive_adapters::prepare_imported_user_data;
 use tt_adapter_archive::FileDataArchiveExecutor;
+use tt_adapter_storage_core::sqlite::SqliteLibrary;
+use tt_adapter_storage_core::sqlite::export::export_user_structured_files;
+use tt_adapter_storage_core::sqlite::migration::cleanup_migrated_flat_structured_files;
+use tt_adapter_storage_userdata::sqlite_migration::import_flat_directory_overlay;
 use tt_application::services::data_archive_service::{DataArchiveJobRegistry, DataArchiveService};
 use tt_application::services::database_service::DatabaseService;
 use tt_ports::sync::DataChangeReconciler;
@@ -10,9 +14,13 @@ use super::super::HostEnvironment;
 
 pub(super) fn build(
     environment: &HostEnvironment,
+    sqlite_library: Arc<SqliteLibrary>,
     data_change_reconciler: Arc<dyn DataChangeReconciler>,
     database_service: Arc<DatabaseService>,
 ) -> Arc<DataArchiveService> {
+    let export_lib = Arc::clone(&sqlite_library);
+    let import_lib = Arc::clone(&sqlite_library);
+
     Arc::new(DataArchiveService::new(
         database_service,
         Arc::new(DataArchiveJobRegistry::new()),
@@ -20,6 +28,24 @@ pub(super) fn build(
         Arc::new(FileDataArchiveExecutor {
             prepare_user_data: prepare_imported_user_data,
             read_personas: tt_adapter_media::persona_cards::read_personas,
+            export_user_structured_files: Some(Arc::new(move |user_root, include_secrets| {
+                export_user_structured_files(
+                    &export_lib,
+                    user_root,
+                    include_secrets,
+                    tt_adapter_media::persona_cards::read_personas,
+                )
+            })),
+            finalize_imported_storage: Some(Arc::new(move |data_root, has_sqlite_db| {
+                if has_sqlite_db {
+                    import_lib.reopen_and_verify()
+                } else {
+                    import_lib.reopen_and_verify()?;
+                    import_flat_directory_overlay(&import_lib, data_root)?;
+                    cleanup_migrated_flat_structured_files(data_root);
+                    Ok(())
+                }
+            })),
         }),
         environment.data_archive_file_gateway.clone(),
         data_change_reconciler,

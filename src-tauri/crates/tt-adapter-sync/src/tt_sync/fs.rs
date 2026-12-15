@@ -126,6 +126,14 @@ fn scan_dir_recursive(
 
 fn is_tauritavern_runtime_cache(relative: &str) -> bool {
     relative.starts_with("default-user/user/cache/")
+        || relative.starts_with("_tauritavern/.staging/")
+        || relative.starts_with("_tauritavern/legacy-flat-backup-")
+        || matches!(
+            relative,
+            "_tauritavern/library.db-wal"
+                | "_tauritavern/library.db-shm"
+                | "_tauritavern/library.db-journal"
+        )
 }
 
 fn make_entry(sync_root: &Path, file_path: &Path) -> Result<ManifestEntryV2, DomainError> {

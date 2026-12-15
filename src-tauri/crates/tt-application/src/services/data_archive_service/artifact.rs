@@ -57,6 +57,7 @@ impl DataArchiveService {
         handle: String,
         include_secrets: bool,
     ) -> Result<UserBackupArchiveResult, DomainError> {
+        let guard = self.database.prepare_archive(false).await?;
         let executor = self.executor.clone();
         let files = self.files.clone();
         let protected_paths = self.jobs.protected_export_artifact_paths()?;
@@ -64,6 +65,7 @@ impl DataArchiveService {
             self.runtime.clone(),
             "User backup export task join error",
             move || {
+                let _guard = guard;
                 let target = files.prepare_user_backup_archive(
                     &handle,
                     include_secrets,

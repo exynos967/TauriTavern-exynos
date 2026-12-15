@@ -872,7 +872,7 @@ async fn session_resolves_builtin_skills_before_profile_skills_verbatim() {
 
 pub(super) async fn configure_session_profile(
     fixture: &AgentRuntimeFixture,
-    root: &Path,
+    _root: &Path,
 ) -> AgentProfileDefinition {
     fixture
         .preset_repository
@@ -887,7 +887,7 @@ pub(super) async fn configure_session_profile(
         "schemaVersion":1,"kind":"tauritavern.llmConnection","id":"session-model","displayName":"Session model",
         "provider":{"chatCompletionSource":"openai"},"auth":{"secretRef":{"key":"api_key_openai","id":"session-test-secret"}},
     })).unwrap();
-    FileLlmConnectionRepository::new(root.join("_tauritavern/llm-connections"))
+    SqliteLlmConnectionRepository::new(Arc::clone(&fixture.sqlite_library))
         .save_connection(&connection)
         .await
         .unwrap();

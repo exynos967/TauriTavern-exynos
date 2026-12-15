@@ -332,6 +332,50 @@ impl SqliteSettingsRepository {
 }
 
 /// Loads `TauriTavernSettings` synchronously from `SqliteLibrary` (used by `StartupProfile::load`).
+/// Startup helper that reads `TauriTavernSettings` before full composition starts:
+/// - If `_tauritavern/library.db` already exists, loads from SQLite `native_settings`
+///   (falling back to flat `default-user/tauritavern-settings.json` only if not yet migrated).
+/// - If `library.db` does not exist yet and a legacy flat `default-user/tauritavern-settings.json`
+///   exists, reads the flat file without creating `library.db` so startup migration backs it up cleanly.
+/// - On a brand-new empty data root, initializes `library.db` and persists default native settings.
+pub fn load_tauritavern_settings_for_data_root(
+    data_root: &Path,
+    initial_settings: &TauriTavernSettings,
+) -> Result<TauriTavernSettings, DomainError> {
+    let db_path = crate::sqlite::library_db_path(data_root);
+    let legacy_flat = data_root
+        .join("default-user")
+        .join("tauritavern-settings.json");
+
+    if !db_path.is_file() && legacy_flat.is_file() {
+        return crate::repositories::file_settings_repository::load_tauritavern_settings_blocking(
+            &data_root.join("default-user"),
+            initial_settings,
+        );
+    }
+
+    let library = SqliteLibrary::open(data_root)?;
+    let has_native_row: bool = library.with_read(|conn| {
+        conn.query_row(
+            "SELECT 1 FROM native_settings WHERE key = 'tauritavern'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map(|opt| opt.unwrap_or(false))
+        .map_err(|e| map_sqlite_error("Check native tauritavern settings row", e))
+    })?;
+
+    if !has_native_row && legacy_flat.is_file() {
+        return crate::repositories::file_settings_repository::load_tauritavern_settings_blocking(
+            &data_root.join("default-user"),
+            initial_settings,
+        );
+    }
+
+    load_native_settings_from_sqlite(&library, initial_settings)
+}
+
 pub fn load_native_settings_from_sqlite(
     library: &SqliteLibrary,
     initial_settings: &TauriTavernSettings,
@@ -493,8 +537,25 @@ impl SettingsRepository for SqliteSettingsRepository {
             chat_backups,
             ..self.initial_settings.clone()
         };
+        let user_dir = self.user_dir.clone();
         self.library
-            .tx_async(move |tx| save_native_in_tx(tx, &settings))
+            .tx_async(move |tx| {
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT raw_json FROM native_settings WHERE key = 'tauritavern'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Read existing native settings for safe-mode backup", e))?;
+                if let Some(raw) = existing {
+                    let _ = std::fs::create_dir_all(&user_dir);
+                    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+                    let backup_path = user_dir.join(format!("tauritavern-settings.json.safe-mode-{stamp}"));
+                    let _ = std::fs::write(&backup_path, raw.as_bytes());
+                }
+                save_native_in_tx(tx, &settings)
+            })
             .await
     }
 

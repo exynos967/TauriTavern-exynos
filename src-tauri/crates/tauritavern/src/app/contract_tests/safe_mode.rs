@@ -4,7 +4,6 @@ use tt_adapter_media::{FileAvatarRepository, FilesystemHostResourceStore};
 use tt_adapter_storage_core::DataDirectory;
 use tt_adapter_sync::SyncAutomationStore;
 use tt_application::services::safe_mode_service::SafeModeService;
-use tt_contracts::settings::PERSONA_STATE_FILE;
 use tt_domain::models::settings::{ChatBackupSettings, TauriTavernSettings};
 use tt_ports::repositories::settings_repository::SettingsRepository;
 
@@ -12,15 +11,18 @@ const FACTORY_USER_CSS: &[u8] = b"/* Put custom styles here. */\n";
 
 struct Fixture {
     data: DataDirectory,
-    settings: Arc<FileSettingsRepository>,
+    library: Arc<SqliteLibrary>,
+    settings: Arc<SqliteSettingsRepository>,
     sync_rules: Arc<SyncAutomationStore>,
     service: SafeModeService,
 }
 
 fn fixture(root: &Path) -> Fixture {
     let data = DataDirectory::new(root.to_path_buf());
-    let settings = Arc::new(FileSettingsRepository::new(
-        data.settings().to_path_buf(),
+    let library = SqliteLibrary::open(root).expect("open sqlite library");
+    let settings = Arc::new(SqliteSettingsRepository::new(
+        Arc::clone(&library),
+        data.default_user().to_path_buf(),
         user_settings(json!({
             "firstRun": true,
             "extension_settings": { "disabledExtensions": ["memory"] },
@@ -48,6 +50,7 @@ fn fixture(root: &Path) -> Fixture {
     );
     Fixture {
         data,
+        library,
         settings,
         sync_rules,
         service,
@@ -64,11 +67,26 @@ fn has_safe_mode_copy(dir: &Path, name: &str) -> bool {
     })
 }
 
+async fn read_persona_state_section(library: &Arc<SqliteLibrary>) -> String {
+    library
+        .read_async(|conn| {
+            conn.query_row(
+                "SELECT raw_json FROM settings_sections WHERE section = 'persona_state'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|e| DomainError::InternalError(e.to_string()))
+        })
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn safe_mode_resets_the_customization_layer_and_keeps_content() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let Fixture {
         data,
+        library,
         settings,
         sync_rules,
         service,
@@ -84,7 +102,7 @@ async fn safe_mode_resets_the_customization_layer_and_keeps_content() {
         })))
         .await
         .unwrap();
-    let persona_state = std::fs::read(data.settings().join(PERSONA_STATE_FILE)).unwrap();
+    let persona_state = read_persona_state_section(&library).await;
     for extension in [
         data.default_user().join("extensions").join("Foo"),
         data.global_extensions().join("Bar"),
@@ -134,10 +152,7 @@ async fn safe_mode_resets_the_customization_layer_and_keeps_content() {
     assert!(reset["power_user"].get("custom_css").is_none());
     assert!(reset.get("active_character").is_none());
     assert_eq!(reset["username"], "Alice");
-    assert_eq!(
-        std::fs::read(data.settings().join(PERSONA_STATE_FILE)).unwrap(),
-        persona_state
-    );
+    assert_eq!(read_persona_state_section(&library).await, persona_state);
 
     let native = settings.load_tauritavern_settings().await.unwrap();
     assert_eq!(native.chat_backups, chat_backups);

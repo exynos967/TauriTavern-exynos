@@ -594,7 +594,7 @@ async fn configure_distinct_root_binding(
         "schemaVersion": 1, "kind": "tauritavern.llmConnection", "id": "root-connection", "displayName": "Root connection",
         "provider": { "chatCompletionSource": "openai" }, "auth": { "secretRef": { "key": "api_key_openai", "id": "root-secret" } }
     })).unwrap();
-    FileLlmConnectionRepository::new(root.join("_tauritavern/llm-connections"))
+    SqliteLlmConnectionRepository::new(Arc::clone(&fixture.sqlite_library))
         .save_connection(&connection)
         .await
         .unwrap();

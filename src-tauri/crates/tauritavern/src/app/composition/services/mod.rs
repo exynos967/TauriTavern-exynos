@@ -11,8 +11,10 @@ use crate::app::{AppServices, StartupProfile};
 use tt_adapter_external_import::{HttpExternalImportDownloader, SiteImportContentResolver};
 use tt_adapter_mcp::RmcpMcpGateway;
 use tt_adapter_storage_core::file_system::DataDirectory;
+use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_userdata::PngCharacterCardEmbedder;
 use tt_adapter_triviumdb::TriviumDatabaseBackend;
+use tt_ports::database::PrimaryStorageMaintenance;
 use tt_adapter_workspace_shell::WorkspaceShellEngine;
 use tt_application::services::asset_service::AssetService;
 use tt_application::services::avatar_service::AvatarService;
@@ -257,6 +259,7 @@ pub(super) async fn build(
         generation_runtime.clone(),
     ));
     let data_change_reconciler = Arc::new(adapters::ServiceCacheReconciler {
+        sqlite_library: Arc::clone(&repositories.sqlite_library),
         character_service: character_service.clone(),
         chat_service: chat_service.clone(),
         group_chat_service: group_chat_service.clone(),
@@ -266,11 +269,38 @@ pub(super) async fn build(
         mcp_service: mcp_service.clone(),
         chat_history_coordinator: chat_history_coordinator.clone(),
     });
-    let database_service = Arc::new(DatabaseService::new(Arc::new(TriviumDatabaseBackend::new(
-        data_directory.root().join("_tauritavern").join("databases"),
-    ))));
+    struct SqlitePrimaryStorageMaintenance {
+        library: Arc<SqliteLibrary>,
+    }
+    #[async_trait::async_trait]
+    impl PrimaryStorageMaintenance for SqlitePrimaryStorageMaintenance {
+        async fn prepare_maintenance(
+            &self,
+            close_connections: bool,
+            non_blocking: bool,
+        ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError> {
+            if non_blocking {
+                self.library
+                    .try_prepare_maintenance_async(close_connections, true)
+                    .await
+            } else {
+                self.library
+                    .prepare_maintenance_async(close_connections, true)
+                    .await
+            }
+        }
+    }
+    let database_service = Arc::new(DatabaseService::with_primary_storage(
+        Arc::new(TriviumDatabaseBackend::new(
+            data_directory.root().join("_tauritavern").join("databases"),
+        )),
+        Arc::new(SqlitePrimaryStorageMaintenance {
+            library: Arc::clone(&repositories.sqlite_library),
+        }),
+    ));
     let data_archive_service = archive::build(
         environment,
+        Arc::clone(&repositories.sqlite_library),
         data_change_reconciler.clone(),
         database_service.clone(),
     );

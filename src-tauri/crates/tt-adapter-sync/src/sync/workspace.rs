@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::OwnedRwLockWriteGuard;
-use tt_ports::database::DatabaseFileAccess;
+use tt_ports::database::{DatabaseFileAccess, DatabaseMaintenanceGuard};
 use ttsync_core::database::namespace_directory;
 use ttsync_fs::databases::DatabaseTransfer;
 
@@ -20,7 +19,7 @@ pub struct TauriTavernSyncWorkspace {
     sync_root: PathBuf,
     database: Arc<dyn DatabaseFileAccess>,
     transfer: Option<DatabaseTransfer>,
-    _guard: Option<OwnedRwLockWriteGuard<()>>,
+    _guard: Option<DatabaseMaintenanceGuard>,
 }
 
 impl TauriTavernSyncWorkspace {
@@ -44,14 +43,11 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
         policy: ResolvedDatasetPolicy,
         receiving: bool,
     ) -> Result<Arc<Self>, SyncError> {
-        if !policy
+        let includes_trivium = policy
             .selection()
             .dataset_ids
             .iter()
-            .any(|id| id == ttsync_core::database::DATASET_ID)
-        {
-            return Ok(self);
-        }
+            .any(|id| id == ttsync_core::database::DATASET_ID);
         let guard = self
             .database
             .prepare_sync(receiving)
@@ -60,7 +56,8 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
         Ok(Arc::new(Self {
             sync_root: self.sync_root.clone(),
             database: self.database.clone(),
-            transfer: receiving.then(|| DatabaseTransfer::new(&self.sync_root)),
+            transfer: (receiving && includes_trivium)
+                .then(|| DatabaseTransfer::new(&self.sync_root)),
             _guard: Some(guard),
         }))
     }
@@ -192,8 +189,10 @@ pub(crate) fn empty_database_access() -> Arc<dyn DatabaseFileAccess> {
         async fn prepare_sync(
             &self,
             _: bool,
-        ) -> Result<OwnedRwLockWriteGuard<()>, tt_domain::errors::DomainError> {
-            Ok(Arc::new(tokio::sync::RwLock::new(())).write_owned().await)
+        ) -> Result<DatabaseMaintenanceGuard, tt_domain::errors::DomainError> {
+            Ok(DatabaseMaintenanceGuard::new(vec![
+                Arc::new(tokio::sync::RwLock::new(())).write_owned().await,
+            ]))
         }
     }
     Arc::new(NoOpenDatabases)

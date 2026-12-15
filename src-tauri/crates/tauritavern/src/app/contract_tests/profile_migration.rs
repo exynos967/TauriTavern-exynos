@@ -1,18 +1,22 @@
 use super::*;
+use tt_adapter_storage_core::sqlite::rusqlite::params;
 use tt_application::dto::agent_dto::AgentSaveProfileDto;
 
 #[tokio::test]
 async fn legacy_profiles_load_import_and_persist_without_changing_remaining_choices() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let root = temp.path();
-    let repository = Arc::new(FileAgentProfileRepository::new(root.to_path_buf()));
+    let library = SqliteLibrary::open(root).expect("open sqlite library");
+    let repository = Arc::new(SqliteAgentProfileRepository::new(Arc::clone(&library)));
     let service = AgentProfileService::new(
         repository.clone(),
         Arc::new(TestPresetRepository::default()),
-        Arc::new(FileAgentRepository::new(root.join("session-workspace"))),
+        Arc::new(SqliteAgentRepository::new(
+            Arc::clone(&library),
+            root.join("session-workspace"),
+        )),
     );
     let registry = BuiltinAgentToolRegistry::all();
-    fs::create_dir_all(root.join("profiles")).await.unwrap();
 
     for version in [1, 2, 3, 4] {
         let id = format!("legacy-{version}");
@@ -87,8 +91,18 @@ async fn legacy_profiles_load_import_and_persist_without_changing_remaining_choi
                 .map(|(id, value)| (id.strip_prefix("builtin:").unwrap().to_string(), value))
                 .collect();
         }
-        let path = root.join("profiles").join(format!("{id}.json"));
-        fs::write(&path, serde_json::to_vec(&legacy).unwrap())
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        let id_insert = id.clone();
+        let raw_insert = legacy_json.clone();
+        library
+            .write_async(move |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO agent_profiles (id, raw_json, updated_at_ms) VALUES (?1, ?2, 1)",
+                    params![id_insert, raw_insert],
+                )
+                .unwrap();
+                Ok(())
+            })
             .await
             .unwrap();
         let scan = repository.scan_profiles().await.unwrap();
@@ -101,7 +115,19 @@ async fn legacy_profiles_load_import_and_persist_without_changing_remaining_choi
 
         let loaded = service.load_profile(&id).await.unwrap().unwrap();
         assert_eq!(serde_json::to_value(&loaded).unwrap(), expected);
-        let saved: Value = serde_json::from_slice(&fs::read(&path).await.unwrap()).unwrap();
+        let id_read = id.clone();
+        let saved_raw: String = library
+            .read_async(move |conn| {
+                conn.query_row(
+                    "SELECT raw_json FROM agent_profiles WHERE id = ?1",
+                    [&id_read],
+                    |r| r.get(0),
+                )
+                .map_err(|e| DomainError::InternalError(e.to_string()))
+            })
+            .await
+            .unwrap();
+        let saved: Value = serde_json::from_str(&saved_raw).unwrap();
         assert_eq!(saved, expected);
 
         // Direct API saves and portable imports deserialize the same DTO.
@@ -111,21 +137,48 @@ async fn legacy_profiles_load_import_and_persist_without_changing_remaining_choi
             .save_profile(imported.profile, registry.catalog())
             .await
             .unwrap();
-        let saved: Value = serde_json::from_slice(&fs::read(&path).await.unwrap()).unwrap();
+        let id_read2 = id.clone();
+        let saved_raw2: String = library
+            .read_async(move |conn| {
+                conn.query_row(
+                    "SELECT raw_json FROM agent_profiles WHERE id = ?1",
+                    [&id_read2],
+                    |r| r.get(0),
+                )
+                .map_err(|e| DomainError::InternalError(e.to_string()))
+            })
+            .await
+            .unwrap();
+        let saved: Value = serde_json::from_str(&saved_raw2).unwrap();
         assert_eq!(saved, expected);
 
         if version == 4 {
-            let session_path = root.join("session-workspace/sessions/profile.json");
-            fs::create_dir_all(session_path.parent().unwrap())
-                .await
-                .unwrap();
-            fs::write(&session_path, serde_json::to_vec(&legacy).unwrap())
+            let sess_raw = legacy_json.clone();
+            library
+                .write_async(move |conn| {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO agent_session_meta (key, raw_json, updated_at_ms) VALUES ('profile', ?1, 1)",
+                        params![sess_raw],
+                    )
+                    .unwrap();
+                    Ok(())
+                })
                 .await
                 .unwrap();
             let loaded = service.load_session_profile().await.unwrap().unwrap();
             assert_eq!(serde_json::to_value(&loaded).unwrap(), expected);
-            let saved: Value =
-                serde_json::from_slice(&fs::read(&session_path).await.unwrap()).unwrap();
+            let saved_sess: String = library
+                .read_async(|conn| {
+                    conn.query_row(
+                        "SELECT raw_json FROM agent_session_meta WHERE key = 'profile'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| DomainError::InternalError(e.to_string()))
+                })
+                .await
+                .unwrap();
+            let saved: Value = serde_json::from_str(&saved_sess).unwrap();
             assert_eq!(saved, expected);
         }
 

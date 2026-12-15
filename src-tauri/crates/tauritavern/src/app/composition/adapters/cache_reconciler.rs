@@ -2,6 +2,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use tt_adapter_storage_core::sqlite::SqliteLibrary;
+use tt_adapter_storage_core::sqlite::migration::{
+    cleanup_migrated_flat_structured_files, has_legacy_flat_data,
+};
+use tt_adapter_storage_userdata::sqlite_migration::import_flat_directory_overlay;
 use tt_application::services::character_service::CharacterService;
 use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
 use tt_application::services::chat_service::ChatService;
@@ -14,6 +19,7 @@ use tt_domain::errors::DomainError;
 use tt_ports::sync::DataChangeReconciler;
 
 pub(in crate::app::composition) struct ServiceCacheReconciler {
+    pub(in crate::app::composition) sqlite_library: Arc<SqliteLibrary>,
     pub(in crate::app::composition) character_service: Arc<CharacterService>,
     pub(in crate::app::composition) chat_service: Arc<ChatService>,
     pub(in crate::app::composition) group_chat_service: Arc<GroupChatService>,
@@ -29,8 +35,24 @@ impl DataChangeReconciler for ServiceCacheReconciler {
     async fn reconcile(&self, reason: &str) -> Result<(), DomainError> {
         tracing::info!(
             reason = reason,
-            "Refreshing runtime caches after external data change"
+            "Refreshing SQLite state and runtime caches after external data change"
         );
+
+        let library = Arc::clone(&self.sqlite_library);
+        tokio::task::spawn_blocking(move || -> Result<(), DomainError> {
+            library.reopen_and_verify()?;
+            let data_root = library.data_root().to_path_buf();
+            // If an external peer synced legacy flat files alongside SQLite, absorb them atomically.
+            if has_legacy_flat_data(&data_root) {
+                import_flat_directory_overlay(&library, &data_root)?;
+                cleanup_migrated_flat_structured_files(&data_root);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("SQLite reconcile task failed: {error}"))
+        })??;
 
         self.chat_history_coordinator.invalidate_all_pending().await;
         self.mcp_service.clear_catalog_memory();

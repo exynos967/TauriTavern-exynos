@@ -36,4 +36,7 @@ pub use sqlite_config_repositories::{
     SqliteMcpServerRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
     SqliteSecretRepository, SqliteThemeRepository,
 };
-pub use sqlite_settings_repository::{SqliteSettingsRepository, load_native_settings_from_sqlite};
+pub use sqlite_settings_repository::{
+    SqliteSettingsRepository, load_native_settings_from_sqlite,
+    load_tauritavern_settings_for_data_root,
+};

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Seek, Write};
 use std::path::Path;
@@ -32,6 +33,7 @@ pub(crate) fn run_export_data_archive(
         output_path,
         "data",
         &|relative_path| !is_transient_entry(relative_path),
+        None,
         report_progress,
         is_cancelled,
         read_personas,
@@ -42,6 +44,7 @@ pub(crate) fn run_export_user_backup_archive(
     user_root: &Path,
     output_path: &Path,
     include_secrets: bool,
+    structured_files: Option<Vec<(String, Vec<u8>)>>,
     report_progress: &mut dyn FnMut(&str, f32, &str),
     is_cancelled: &dyn Fn() -> bool,
     read_personas: ReadPersonas,
@@ -51,17 +54,20 @@ pub(crate) fn run_export_user_backup_archive(
         output_path,
         "",
         &|relative_path| should_include_user_backup_entry(relative_path, include_secrets),
+        structured_files,
         report_progress,
         is_cancelled,
         read_personas,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_export_archive(
     source_root: &Path,
     output_path: &Path,
     archive_root_prefix: &str,
     include_entry: &dyn Fn(&Path) -> bool,
+    structured_files: Option<Vec<(String, Vec<u8>)>>,
     report_progress: &mut dyn FnMut(&str, f32, &str),
     is_cancelled: &dyn Fn() -> bool,
     read_personas: ReadPersonas,
@@ -82,8 +88,18 @@ fn run_export_archive(
     }
 
     let normalized_archive_root_prefix = archive_root_prefix.trim_matches('/');
-    let total_bytes = total_export_bytes(source_root, source_root, include_entry, is_cancelled)?;
-    let mut progress = ByteProgress::new(total_bytes, 3.0, 96.0);
+    let structured_list = structured_files.unwrap_or_default();
+    let structured_bytes: u64 = structured_list
+        .iter()
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum();
+    let structured_paths: HashSet<String> = structured_list
+        .iter()
+        .map(|(rel, _)| rel.trim_start_matches('/').to_owned())
+        .collect();
+
+    let fs_bytes = total_export_bytes(source_root, source_root, include_entry, is_cancelled)?;
+    let mut progress = ByteProgress::new(fs_bytes.saturating_add(structured_bytes), 3.0, 96.0);
     report_progress("zipping", 3.0, "Writing archive data");
 
     let dir_options = FileOptions::default()
@@ -104,6 +120,44 @@ fn run_export_archive(
             .map_err(|error| internal_error("Failed to add archive root directory", error))?;
     }
 
+    // Write SQLite-materialized structured files first (SillyTavern user backup compat).
+    let mut emitted_dirs = HashSet::<String>::new();
+    for (rel_path, bytes) in &structured_list {
+        ensure_not_cancelled(is_cancelled)?;
+        let clean_rel = rel_path.trim_start_matches('/');
+        if let Some((parent, _)) = clean_rel.rsplit_once('/') {
+            let mut prefix = String::new();
+            for segment in parent.split('/') {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(segment);
+                let dir_entry = archive_entry_path(normalized_archive_root_prefix, &prefix);
+                if emitted_dirs.insert(dir_entry.clone()) {
+                    writer
+                        .add_directory(format!("{dir_entry}/"), dir_options)
+                        .map_err(|error| {
+                            internal_error("Failed to add structured directory to archive", error)
+                        })?;
+                }
+            }
+        }
+        let entry_path = archive_entry_path(normalized_archive_root_prefix, clean_rel);
+        let file_options = export_file_options(Path::new(clean_rel));
+        writer
+            .start_file(&entry_path, file_options)
+            .map_err(|error| internal_error("Failed to add structured file to archive", error))?;
+        writer
+            .write_all(bytes)
+            .map_err(|error| internal_error("Failed to write structured file to archive", error))?;
+        progress.advance(
+            bytes.len() as u64,
+            "zipping",
+            "Writing archive data",
+            report_progress,
+        );
+    }
+
     let mut copy_buffer = vec![0u8; COPY_BUFFER_BYTES];
     write_export_entries(
         &mut writer,
@@ -111,6 +165,8 @@ fn run_export_archive(
         source_root,
         normalized_archive_root_prefix,
         include_entry,
+        &structured_paths,
+        &mut emitted_dirs,
         dir_options,
         &mut progress,
         &mut copy_buffer,
@@ -186,6 +242,8 @@ fn write_export_entries(
     current: &Path,
     archive_root_prefix: &str,
     include_entry: &dyn Fn(&Path) -> bool,
+    emitted_files: &HashSet<String>,
+    emitted_dirs: &mut HashSet<String>,
     dir_options: FileOptions,
     progress: &mut ByteProgress,
     copy_buffer: &mut [u8],
@@ -211,9 +269,11 @@ fn write_export_entries(
         let entry_path = archive_entry_path(archive_root_prefix, &archive_relative_path);
 
         if file_type.is_dir() {
-            writer
-                .add_directory(format!("{}/", entry_path), dir_options)
-                .map_err(|error| internal_error("Failed to add directory to archive", error))?;
+            if emitted_dirs.insert(entry_path.clone()) {
+                writer
+                    .add_directory(format!("{}/", entry_path), dir_options)
+                    .map_err(|error| internal_error("Failed to add directory to archive", error))?;
+            }
 
             write_export_entries(
                 writer,
@@ -221,6 +281,8 @@ fn write_export_entries(
                 &path,
                 archive_root_prefix,
                 include_entry,
+                emitted_files,
+                emitted_dirs,
                 dir_options,
                 progress,
                 copy_buffer,
@@ -231,7 +293,7 @@ fn write_export_entries(
             continue;
         }
 
-        if !file_type.is_file() {
+        if !file_type.is_file() || emitted_files.contains(&archive_relative_path) {
             continue;
         }
 
@@ -369,8 +431,23 @@ fn is_document_staging_entry(relative_path: &Path) -> bool {
     ) || matches!(components.as_slice(), [staging, ..] if staging == ".staging")
 }
 
+fn is_sqlite_transient_or_backup_entry(relative_path: &Path) -> bool {
+    let components = path_components(relative_path);
+    match components.as_slice() {
+        [private, entry, ..] if private == "_tauritavern" => {
+            matches!(
+                entry.as_str(),
+                "library.db-wal" | "library.db-shm" | "library.db-journal" | ".staging"
+            ) || entry.starts_with("legacy-flat-backup-")
+        }
+        _ => false,
+    }
+}
+
 fn is_transient_entry(relative_path: &Path) -> bool {
-    is_chat_backup_staging_entry(relative_path) || is_document_staging_entry(relative_path)
+    is_chat_backup_staging_entry(relative_path)
+        || is_document_staging_entry(relative_path)
+        || is_sqlite_transient_or_backup_entry(relative_path)
 }
 
 #[cfg(test)]
@@ -403,6 +480,7 @@ mod tests {
                     &user_root,
                     &output_path,
                     include_secrets,
+                    None,
                     &mut |_, _, _| {},
                     &|| false,
                     |_| Ok(Personas::new()),
@@ -476,6 +554,7 @@ mod tests {
             &source_root,
             &output_path,
             false,
+            None,
             &mut |_, _, _| {},
             &|| false,
             |_| Ok(Personas::new()),

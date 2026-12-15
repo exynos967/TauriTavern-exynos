@@ -39,6 +39,14 @@ impl WorkspaceRepository for SqliteAgentRepository {
     ) -> Result<(), DomainError> {
         let run_dir = self.run_dir(run)?;
         let files = self.open_run_files(&run.id).await?;
+        let input_dir = run_dir.join("input");
+        fs::create_dir_all(&input_dir).await.map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to create agent run input directory {}: {}",
+                input_dir.display(),
+                error
+            ))
+        })?;
 
         for root in &manifest.roots {
             let root_path = validate_workspace_root_path(&root.path)?;
@@ -61,14 +69,21 @@ impl WorkspaceRepository for SqliteAgentRepository {
             None
         };
 
+        // `input/prompt_snapshot.json` and `input/resolved_profile.json` are part of the
+        // run's physical `WorkspaceFs` contract (read by resume, delegation, and tools).
+        tt_adapter_storage_core::file_system::persist_json_file(
+            &input_dir.join("prompt_snapshot.json"),
+            prompt_snapshot,
+        )
+        .await?;
+        tt_adapter_storage_core::file_system::persist_json_file(
+            &input_dir.join("resolved_profile.json"),
+            resolved_profile,
+        )
+        .await?;
+
         let manifest_json = serde_json::to_string(manifest).map_err(|e| {
             DomainError::InvalidData(format!("Failed to serialize workspace manifest: {e}"))
-        })?;
-        let prompt_json = serde_json::to_string(prompt_snapshot).map_err(|e| {
-            DomainError::InvalidData(format!("Failed to serialize prompt snapshot: {e}"))
-        })?;
-        let profile_json = serde_json::to_string(resolved_profile).map_err(|e| {
-            DomainError::InvalidData(format!("Failed to serialize resolved profile: {e}"))
         })?;
         let persist_json = persistent_snapshot
             .as_ref()
@@ -85,11 +100,9 @@ impl WorkspaceRepository for SqliteAgentRepository {
                     .execute(
                         "UPDATE agent_runs
                          SET manifest_json = ?1,
-                             input_prompt_json = ?2,
-                             input_profile_json = ?3,
-                             input_persist_json = ?4
-                         WHERE run_id = ?5",
-                        params![manifest_json, prompt_json, profile_json, persist_json, rid],
+                             input_persist_json = ?2
+                         WHERE run_id = ?3",
+                        params![manifest_json, persist_json, rid],
                     )
                     .map_err(|e| map_sqlite_error("Initialize agent_run metadata", e))?;
                 if updated == 0 {

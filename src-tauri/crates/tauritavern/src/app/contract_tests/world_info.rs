@@ -5,9 +5,9 @@ use tt_application::services::world_info_service::WorldInfoService;
 async fn world_info_document_replacement_preserves_text_and_rejects_invalid_updates() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let root = temp.path();
-    let user = root.join("default-user");
-    let service = WorldInfoService::new(Arc::new(FileWorldInfoRepository::new(
-        user.join("worlds"),
+    let library = SqliteLibrary::open(root).expect("open sqlite library");
+    let service = WorldInfoService::new(Arc::new(SqliteWorldInfoRepository::new(
+        library,
         Arc::default(),
         4 * 1024 * 1024,
     )));
@@ -46,13 +46,11 @@ async fn world_info_document_replacement_preserves_text_and_rejects_invalid_upda
             .is_err()
     );
     assert_eq!(
-        fs::read(user.join("worlds/ 世界 .json")).await.unwrap(),
+        service.get_world_info(" 世界 ").await.unwrap().bytes,
         json.as_bytes()
     );
-    assert_eq!(
-        std::fs::read_dir(user.join(".staging/world-info"))
-            .unwrap()
-            .count(),
-        0
-    );
+    let staging = root.join("_tauritavern/.staging/world-info");
+    if staging.exists() {
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
 }

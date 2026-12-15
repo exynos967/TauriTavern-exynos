@@ -4,7 +4,7 @@ use serde::{Deserialize, de::value::StrDeserializer};
 
 use crate::infrastructure::ios_policy_cache::resolve_effective_raw_policy_sync;
 use crate::platform::identity::HOST_IDENTITY;
-use tt_adapter_storage_core::load_tauritavern_settings_blocking;
+use tt_adapter_storage_core::load_tauritavern_settings_for_data_root;
 use tt_contracts::host::HostPlatform;
 use tt_domain::errors::DomainError;
 use tt_domain::ios_policy::{
@@ -21,10 +21,8 @@ pub(crate) struct StartupProfile {
 
 impl StartupProfile {
     pub(crate) fn load(data_root: &Path) -> Result<Self, DomainError> {
-        let tauritavern_settings = load_tauritavern_settings_blocking(
-            &data_root.join("default-user"),
-            &initial_tauritavern_settings(),
-        )?;
+        let tauritavern_settings =
+            load_tauritavern_settings_for_data_root(data_root, &initial_tauritavern_settings())?;
         tauritavern_settings
             .chat_backups
             .validate()
@@ -83,7 +81,7 @@ mod tests {
 
         assert!(
             temp.path()
-                .join("default-user/tauritavern-settings.json")
+                .join("_tauritavern/library.db")
                 .is_file()
         );
         assert_eq!(

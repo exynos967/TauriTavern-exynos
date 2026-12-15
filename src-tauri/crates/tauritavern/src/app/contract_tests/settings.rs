@@ -1,28 +1,33 @@
 use super::*;
 use tt_adapter_media::FileAvatarRepository;
+use tt_adapter_storage_core::sqlite::rusqlite::params;
 use tt_application::services::generation_runtime::GenerationRuntime;
 use tt_application::services::settings_service::SettingsService;
 
-fn settings_service(root: &Path) -> SettingsService {
-    SettingsService::new(
-        Arc::new(FileAvatarRepository::new(root.join("User Avatars"))),
-        Arc::new(FileSettingsRepository::new(
-            root.to_path_buf(),
+fn settings_service(root: &Path) -> (Arc<SqliteLibrary>, SettingsService) {
+    let library = SqliteLibrary::open(root).expect("open sqlite library");
+    let service = SettingsService::new(
+        Arc::new(FileAvatarRepository::new(
+            root.join("default-user/User Avatars"),
+        )),
+        Arc::new(SqliteSettingsRepository::new(
+            Arc::clone(&library),
+            root.join("default-user"),
             JsonDocument::default(),
             Default::default(),
             Arc::default(),
             4 * 1024 * 1024,
         )),
         Arc::new(HttpClientPool::new("TauriTavern contract tests")),
-        Arc::new(FileChatRepository::with_chat_aliases(
-            root.join("characters"),
-            root.join("chats"),
-            root.join("group chats"),
-            root.join("backups"),
-            tt_adapter_storage_core::chat_directory_identity::new_shared_chat_alias_store_for_user_dir(root),
+        Arc::new(SqliteChatRepository::new(
+            Arc::clone(&library),
+            Default::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
         )),
         Arc::new(GenerationRuntime::new(None, true)),
-    )
+    );
+    (library, service)
 }
 
 async fn commit(service: &SettingsService, settings: &str) {
@@ -46,7 +51,7 @@ async fn read_settings(service: &SettingsService) -> String {
 #[tokio::test]
 async fn committed_settings_read_back_as_the_text_that_was_committed() {
     let temp = tempfile::tempdir().expect("create temp dir");
-    let service = settings_service(temp.path());
+    let (_library, service) = settings_service(temp.path());
     // Rust strings cannot hold the lone surrogate that JavaScript writes as this escape.
     let extension_settings = r#"{"zeta":1,"alpha":{"b":"\ud83d","a":2},"mid":[3]}"#;
     commit(
@@ -62,21 +67,34 @@ async fn committed_settings_read_back_as_the_text_that_was_committed() {
 #[tokio::test]
 async fn restoring_a_snapshot_that_cannot_be_split_changes_nothing() {
     let temp = tempfile::tempdir().expect("create temp dir");
-    let service = settings_service(temp.path());
+    let (library, service) = settings_service(temp.path());
     commit(&service, r#"{"marker":"old"}"#).await;
     // Splitting opens accountStorage, whose key Rust cannot decode.
     let snapshot = "settings_default-user_20260101-000000.json";
-    let backups = temp.path().join("backups");
-    std::fs::create_dir_all(&backups).unwrap();
-    std::fs::write(
-        backups.join(snapshot),
-        br#"{"power_user":{"personas":{"review.png":"Alice"}},"accountStorage":{"\ud800":1}}"#,
-    )
-    .unwrap();
+    library
+        .write_async(move |conn| {
+            conn.execute(
+                "INSERT INTO settings_snapshots (id, created_at_ms, raw_json) VALUES (?1, ?2, ?3)",
+                params![
+                    snapshot,
+                    1_767_225_600_000_i64,
+                    r#"{"power_user":{"personas":{"review.png":"Alice"}},"accountStorage":{"\ud800":1}}"#,
+                ],
+            )
+            .expect("insert corrupt snapshot");
+            Ok(())
+        })
+        .await
+        .unwrap();
 
     assert!(service.restore_snapshot(snapshot).await.is_err());
 
-    assert!(!temp.path().join("User Avatars/review.png").exists());
+    assert!(
+        !temp
+            .path()
+            .join("default-user/User Avatars/review.png")
+            .exists()
+    );
     let settings = read_settings(&service).await;
     assert!(settings.contains(r#""marker":"old""#), "{settings}");
 }

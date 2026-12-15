@@ -1,12 +1,15 @@
 use std::sync::Arc;
 
-use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::RwLock;
 use tt_contracts::database::{DatabaseRequest, DatabaseResponse};
 use tt_domain::errors::DomainError;
-use tt_ports::database::DatabaseBackend;
+use tt_ports::database::{
+    DatabaseBackend, DatabaseMaintenanceGuard, PrimaryStorageMaintenance,
+};
 
 pub struct DatabaseService {
     backend: Arc<dyn DatabaseBackend>,
+    primary_storage: Option<Arc<dyn PrimaryStorageMaintenance>>,
     maintenance: Arc<RwLock<()>>,
 }
 
@@ -14,6 +17,18 @@ impl DatabaseService {
     pub fn new(backend: Arc<dyn DatabaseBackend>) -> Self {
         Self {
             backend,
+            primary_storage: None,
+            maintenance: Arc::new(RwLock::new(())),
+        }
+    }
+
+    pub fn with_primary_storage(
+        backend: Arc<dyn DatabaseBackend>,
+        primary_storage: Arc<dyn PrimaryStorageMaintenance>,
+    ) -> Self {
+        Self {
+            backend,
+            primary_storage: Some(primary_storage),
             maintenance: Arc::new(RwLock::new(())),
         }
     }
@@ -35,31 +50,34 @@ impl DatabaseService {
     pub async fn prepare_archive(
         &self,
         importing: bool,
-    ) -> Result<OwnedRwLockWriteGuard<()>, DomainError> {
-        let guard = self.maintenance.clone().write_owned().await;
+    ) -> Result<DatabaseMaintenanceGuard, DomainError> {
+        let mut guards = Vec::with_capacity(2);
+        guards.push(self.maintenance.clone().write_owned().await);
         let request = if importing {
             DatabaseRequest::CloseAll
         } else {
             DatabaseRequest::FlushAll
         };
         self.backend.execute(request).await?;
-        Ok(guard)
+        if let Some(primary) = &self.primary_storage {
+            guards.push(primary.prepare_maintenance(importing, false).await?);
+        }
+        Ok(DatabaseMaintenanceGuard::new(guards))
     }
 }
 
 #[async_trait::async_trait]
 impl tt_ports::database::DatabaseFileAccess for DatabaseService {
-    async fn prepare_sync(
-        &self,
-        receiving: bool,
-    ) -> Result<OwnedRwLockWriteGuard<()>, DomainError> {
+    async fn prepare_sync(&self, receiving: bool) -> Result<DatabaseMaintenanceGuard, DomainError> {
         // Concurrent transfers in opposite directions must not wait on each other's lock.
+        let mut guards = Vec::with_capacity(2);
         let guard = self.maintenance.clone().try_write_owned().map_err(|_| {
             DomainError::InvalidData(
                 "Database is busy; retry synchronization when the current operation finishes"
                     .into(),
             )
         })?;
+        guards.push(guard);
         self.backend
             .execute(if receiving {
                 DatabaseRequest::CloseAll
@@ -67,7 +85,10 @@ impl tt_ports::database::DatabaseFileAccess for DatabaseService {
                 DatabaseRequest::FlushAll
             })
             .await?;
-        Ok(guard)
+        if let Some(primary) = &self.primary_storage {
+            guards.push(primary.prepare_maintenance(receiving, true).await?);
+        }
+        Ok(DatabaseMaintenanceGuard::new(guards))
     }
 }
 
