@@ -33,6 +33,24 @@ const message = (mes, extra = {}) => ({
     send_date: '2026-01-01T12:00:00Z', extra,
 });
 
+test('legacy attachment aliases follow each message without duplicating saved data or overriding extensions', async () => {
+    const { script } = await openFrontend();
+    const first = message('A', { image: 'one.png', file: { name: 'file.txt' }, video: 'one.webm' });
+    const second = message('B', { media: [{ type: 'image', url: 'two.png' }] });
+    Object.defineProperty(second.extra, 'video', { get: () => 'extension.webm' });
+    for (const item of [first, second, first]) script.ensureMessageMediaIsArray(item);
+    expect(first.extra.file.name).toBe('file.txt');
+    expect(first.extra.video).toBe('one.webm');
+    expect(second.extra.video).toBe('extension.webm');
+    first.extra.media = [{ type: 'image', url: 'replacement.png' }];
+    first.extra.image = 'ignored.png';
+    expect(first.extra.image).toBe('replacement.png');
+    expect(second.extra.image).toBe('two.png');
+    expect(JSON.parse(JSON.stringify(first.extra))).toEqual({
+        files: [{ name: 'file.txt' }], media: [{ type: 'image', url: 'replacement.png' }],
+    });
+});
+
 test('sync and batch formatting produce the same sanitized HTML, including empty regex results', async () => {
     const { window, script, extension_settings, formatter, load } = await openFrontend();
     const { regex_placement } = (await load('scripts/extensions/regex/engine.js'));
