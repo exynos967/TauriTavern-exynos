@@ -9,7 +9,7 @@ import { DYNAMIC_THEME_CHANGED_EVENT } from '../dynamic-theme/constants.js';
 import { createBoundedChatSurface } from './bounded-chat-surface.js';
 import { createChatSurfaceController } from './chat-surface-controller.js';
 import { isChatVirtualizationEnabled } from './chat-virtualization-state.js';
-import { createContentPreparation } from './content-preparation.js';
+import { captureBatchSources, createContentPreparation } from './content-preparation.js';
 import {
     getChatSurfaceParticipantRegistry,
     installChatSurfaceController,
@@ -120,14 +120,17 @@ export function installChatSurfaceRuntime({
             .map(messageId => ({ messageId, message: messages[messageId] }))
             .filter(({ messageId, message }) => canRefresh(message, activeController.getMessageElement(messageId)));
         const messageIds = entries.map(entry => entry.messageId);
+        const discardChanged = captureBatchSources(messages, messageIds);
         const contents = await prepareMaterializeOptions({ messages, messageIds, isCurrent });
         if (!isCurrent()) return;
+        discardChanged(contents);
         for (const { messageId, message } of entries) {
             const element = activeController.getMessageElement(messageId);
             // A display refresh never replaces an editor or a superseded message.
             if (getMessages()[messageId] !== message || !canRefresh(message, element)) continue;
             const options = contents.get(messageId);
-            activeController.updateContent(element, prepareContentTransaction(element, options.messageHtml));
+            const html = options?.messageHtml ?? formatMessageContent(message, messageId);
+            activeController.updateContent(element, prepareContentTransaction(element, html));
             refreshMessageDetails(element, options);
         }
         await contentPreparation.ready(messageIds);
@@ -198,9 +201,11 @@ export function installChatSurfaceRuntime({
         const messageIds = managed
             ? [...new Set([...replaceMessageIds, ...bounded.materializationCandidates(messages.length)])]
             : replaceMessageIds;
+        const discardChanged = captureBatchSources(messages, messageIds);
         // Bounded geometry can discard speculative tail candidates. Only prepare details for known replacements.
         const materializeOptionsByMessageId = await prepareMaterializeOptions({ messages, messageIds, detailIds: replaceMessageIds, isCurrent });
         if (!isCurrent()) return null;
+        discardChanged(materializeOptionsByMessageId);
 
         prepareRuntimeAdmission(managed);
         if (!managed) {

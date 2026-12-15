@@ -175,18 +175,22 @@ test('refresh applies a late formatter hook to already displayed body and reason
     expect(window.document.querySelector('#chat .mes_reasoning').textContent).toMatch(/late hook/);
 });
 
-test('a translation arriving during batch preparation replaces the old sanitized thought', async () => {
+test('a translation arriving during batch preparation replaces both the old body and thought', async () => {
     const { window, script, formatter } = await openFrontend();
     const item = message('Answer', { reasoning: 'Original' });
     script.chat.push(item);
     formatter.addHook((html, context) => {
         if (context.isReasoning && html.includes('Original')) {
-            window.queueMicrotask(() => { item.extra.reasoning_display_text = '**Translated**'; });
+            window.queueMicrotask(() => {
+                item.extra.display_text = '**Translated answer**';
+                item.extra.reasoning_display_text = '**Translated**';
+            });
         }
         return html + '<script>bad()</script>';
     });
     await script.printMessages();
     const thought = window.document.querySelector('#chat .mes_reasoning');
+    expect(window.document.querySelector('#chat .mes_text strong')?.textContent).toBe('Translated answer');
     expect(thought.querySelector('strong')?.textContent).toBe('Translated');
     expect(thought.querySelector('script')).toBeNull();
     expect(item.extra.reasoning).toBe('Original');

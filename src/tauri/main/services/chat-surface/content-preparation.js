@@ -8,9 +8,29 @@ function captureContentVersion(message) {
     const { mes, name, is_user, is_system, role } = message;
     const swipe = message.swipe_id ?? 0;
     const display = message.extra?.display_text;
+    const type = message.extra?.type;
+    const systemUi = message.extra?.uses_system_ui;
     return () => mes === message.mes && swipe === (message.swipe_id ?? 0)
-        && display === message.extra?.display_text && name === message.name
+        && display === message.extra?.display_text && type === message.extra?.type
+        && systemUi === message.extra?.uses_system_ui && name === message.name
         && is_user === message.is_user && is_system === message.is_system && role === message.role;
+}
+
+/**
+ * A translation or swipe may change the source while a batch yields. Let
+ * the regular synchronous materializer format only those messages again.
+ * @param {any[]} messages
+ * @param {number[]} messageIds
+ */
+export function captureBatchSources(messages, messageIds) {
+    const sources = messageIds.map(id => ({
+        id, message: messages[id], unchanged: captureContentVersion(messages[id]),
+    }));
+    return (/** @type {Map<number, any>} */ options) => {
+        for (const { id, message, unchanged } of sources) {
+            if (messages[id] !== message || !unchanged()) options.delete(id);
+        }
+    };
 }
 
 /**
