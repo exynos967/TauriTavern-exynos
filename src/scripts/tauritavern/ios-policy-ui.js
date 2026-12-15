@@ -1,5 +1,5 @@
 import { getActiveIosPolicyActivationReport } from './ios-policy.js';
-import { syncMainApiOptionParking } from '../../tauri/main/adapters/st/main-api-selector-option-parking.js';
+import { syncMainApiOptionParking } from '../../tauri/main/adapters/st/host-availability.js';
 import { resolveTemplateContainer } from '../templates.js';
 import { onDrawerHydrated } from '../../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 

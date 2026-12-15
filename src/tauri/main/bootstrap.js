@@ -18,8 +18,7 @@ import { installDialogPolyfillCoverage } from './compat/dialog/dialog-polyfill-c
 import { createTraceIdFactory, DEFAULT_TRACE_HEADER } from './kernel/tracing/trace.js';
 import { commandErrorResponse } from '../../scripts/util/command-error-utils.js';
 import { isAbortError } from './kernel/abort-error.js';
-import { installMainApiOptionParking } from './adapters/st/main-api-selector-option-parking.js';
-import { installWorldInfoGlobalSelectorSelect2Enforcer } from './adapters/st/world-info-global-selector-select2-enforcer.js';
+import { installMainApiOptionParking } from './adapters/st/host-availability.js';
 import { confirmImageDownload } from './adapters/st/image-download-popup.js';
 import {
     installDesktopFullscreenShortcut,
@@ -272,7 +271,6 @@ export function bootstrapTauriMain() {
     const restoreAgentAssemblyBridges = installAgentApi(api, context);
     installLlmConnectionsApi(api, context); installMcpApi(api, context); installSkillApi(api, context); installDevApi(api, context); installExtensionStoreApi(api, context); installDbApi(api, context); installWorldInfoApi(api);
     installMainApiOptionParking();
-    installWorldInfoGlobalSelectorSelect2Enforcer();
     if (perfEnabled) {
         perfReadyPromise = import('./perf/perf-hud.js')
             .then(({ installPerfHud }) => installPerfHud({ context }))

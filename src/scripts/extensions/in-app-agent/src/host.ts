@@ -1,5 +1,6 @@
 import { listSavedModelTargets, modelTargetSource } from '../../../tauritavern/agent/model-target-llm-connection.js';
 import { getOmittedParams } from '../../../tauri/generation-params/omission.js';
+import { getSillyTavernContext } from '../../../tauri/ui/host';
 import { isMobileHost } from '../../../util/host-identity.js';
 import type { createInAppAgentController } from './controller';
 import { tr } from './i18n';
@@ -68,7 +69,7 @@ export type AssistantContext = {
     POPUP_RESULT: { AFFIRMATIVE: unknown };
 };
 export function requireContext(): AssistantContext {
-    const context = (window as Window & { SillyTavern?: { getContext: () => AssistantContext } }).SillyTavern?.getContext();
+    const context = getSillyTavernContext<AssistantContext>();
     if (!context?.eventSource?.on || !context.eventSource.removeListener || !context.eventTypes.APP_READY
         || MODEL_TARGET_EVENTS.some(name => !context.eventTypes[name]) || !context.shouldSendOnEnter || !context.getPresetManager) {
         throw new Error('in-app-agent: SillyTavern context is unavailable');
@@ -126,12 +127,10 @@ export async function createAssistantActions(api: TauriTavernHostApi, context: A
     // Its own DOMPurify instance, so hooks the page adds do not apply.
     const purify = lib.DOMPurify(window);
     purify.setConfig({ USE_PROFILES: { html: true }, FORBID_TAGS: ['img', 'video', 'audio', 'iframe', 'style', 'form', 'input', 'button'] });
-    // SillyTavern's preset panel declares which sources accept a reasoning effort; fall back to the same list while #left-nav-panel is lazy-unhydrated.
-    const effortSources = document.getElementById('openai_reasoning_effort_block')?.dataset.source?.split(',') ?? DEFAULT_REASONING_EFFORT_SOURCES;
     return {
         skill,
         models: createModelTargets(context),
-        supportsReasoningEffort: (target: ModelTarget) => effortSources.includes(modelTargetSource(target)),
+        supportsReasoningEffort: (target: ModelTarget) => DEFAULT_REASONING_EFFORT_SOURCES.includes(modelTargetSource(target)),
         presetReasoningEffort(name: string): string | null {
             const manager = context.getPresetManager('openai');
             // Checked first because SillyTavern logs an error for unknown names.
@@ -149,7 +148,6 @@ export async function createAssistantActions(api: TauriTavernHostApi, context: A
             }
             return { context: size as number, reply: reply as number };
         },
-        // The selected preset is also live in the connection panel, so its slider takes the value the way user input does.
         async setPresetContext(name: string, tokens: number): Promise<void> {
             const manager = context.getPresetManager('openai');
             const preset = manager.getCompletionPresetByName(name);
@@ -157,16 +155,18 @@ export async function createAssistantActions(api: TauriTavernHostApi, context: A
             await manager.savePreset(name, { ...preset, openai_max_context: tokens }, { skipUpdate: true });
             preset.openai_max_context = tokens;
             if (manager.getSelectedPresetName() !== name) return;
+            const openaiUrl = '/scripts/openai.js';
+            const openaiModule = await import(openaiUrl /* webpackIgnore: true */) as { oai_settings?: { openai_max_context?: number } };
+            if (openaiModule?.oai_settings) {
+                openaiModule.oai_settings.openai_max_context = tokens;
+            }
             const slider = document.getElementById('openai_max_context');
             if (slider instanceof HTMLInputElement) {
                 slider.value = String(tokens);
-                slider.dispatchEvent(new Event('input', { bubbles: true }));
-            } else {
-                const openaiUrl = '/scripts/openai.js';
-                const openaiModule = await import(openaiUrl /* webpackIgnore: true */) as { oai_settings?: { openai_max_context?: number } };
-                if (openaiModule?.oai_settings) {
-                    openaiModule.oai_settings.openai_max_context = tokens;
-                }
+            }
+            const counter = document.getElementById('openai_max_context_counter');
+            if (counter instanceof HTMLInputElement) {
+                counter.value = String(tokens);
             }
         },
         contentWidthPercent,

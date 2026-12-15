@@ -37,8 +37,10 @@ import {
     textgenerationwebui_presets,
 } from './textgen-settings.js';
 import { sanitizePortableAgentProfilePackage } from './tauritavern/agent/agent-profile-portable.js';
-import { retargetAgentProfilesAfterPresetRename } from './tauritavern/agent/profile-preset-sync.js';
-import { retargetPresetSkillsAfterRename } from './tauritavern/agent/skill-scope-sync.js';
+import {
+    retargetAgentProfilesAfterPresetRename,
+    retargetPresetSkillsAfterRename,
+} from './tauritavern/agent/profile-preset-sync.js';
 import { download, ensurePlainObject, equalsIgnoreCaseAndAccents, getSanitizedFilename, parseJsonFile, waitUntilCondition } from './utils.js';
 import { ensureDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 

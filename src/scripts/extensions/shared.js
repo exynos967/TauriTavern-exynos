@@ -1,5 +1,5 @@
 import { chatCompletionSources, textCompletionTypes } from '../../tauri/main/adapters/st/host-availability.js';
-import { isMainApiAvailable } from '../../tauri/main/adapters/st/main-api-selector-option-parking.js';
+import { isMainApiAvailable } from '../../tauri/main/adapters/st/host-availability.js';
 import { CONNECT_API_MAP, createModelIcon, getRequestHeaders } from '../../script.js';
 import { extension_settings, openThirdPartyExtensionMenu } from '../extensions.js';
 import { t } from '../i18n.js';

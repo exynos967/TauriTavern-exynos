@@ -208,9 +208,6 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         sessions: createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssemblyBridge }),
         tools: createAgentToolsApi({ safeInvoke }),
         promptAssembly,
-        approveToolCall() {
-            throw new Error('approveToolCall is not implemented');
-        },
         listRuns: runtime.listRuns,
     };
     return { api, restoreAssemblyBridges };

@@ -831,7 +831,6 @@ type TauriTavernAgentApi = {
     tools: TauriTavernAgentToolsApi;
     promptAssembly: TauriTavernAgentPromptAssemblyApi;
     retention: TauriTavernAgentRetentionApi;
-    approveToolCall: () => never;
     listRuns: (input?: {
         chatRef?: TauriTavernChatRef;
         stableChatId?: string;

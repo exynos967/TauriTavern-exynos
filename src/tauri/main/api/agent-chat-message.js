@@ -78,8 +78,7 @@ export function captureMessageTarget(state, chat, messageId, lengthBefore) {
     state.messageRef = message;
     state.swipeId = swipeId;
     // saveReply for type='swipe' / 'regenerate' against an existing
-    // assistant message appends a new swipe in-place instead of pushing a new
-    // chat entry. Rollback needs to distinguish those two cases.
+    // assistant message appends a new swipe in-place instead of pushing a new entry.
     state.createdMessage = chat.length > lengthBefore;
     if (!state.createdMessage) {
         restoreAgentExtra(message, null);
@@ -109,7 +108,7 @@ export async function finalizeGeneratedMessage(script, messageId, generationType
     await script.finalizeMessageContent(messageId, script.event_types.CHARACTER_MESSAGE_RENDERED, type);
 }
 
-export function mergeAgentCommitExtraIntoMessage(chat, messageId, payload, file, commitSeq, runState = {}) {
+export function mergeAgentCommitExtraIntoMessage(chat, messageId, payload, file, commitSeq) {
     if (!Array.isArray(chat) || chat.length <= messageId) {
         throw new Error('agent.chat_commit_message_missing: active chat message is missing');
     }
@@ -133,11 +132,6 @@ export function mergeAgentCommitExtraIntoMessage(chat, messageId, payload, file,
         words,
         sha256: file.sha256,
     };
-    const createdMessage = runState.createdMessage !== false;
-    const swipeId = Number(runState.swipeId);
-    const rollback = createdMessage || !Number.isInteger(swipeId) || swipeId < 0
-        ? { strategy: 'deleteMessage' }
-        : { strategy: 'deleteSwipe', swipeId };
     mergeAgentExtra(message, {
         version: 2,
         runId: payload.runId,
@@ -149,7 +143,6 @@ export function mergeAgentCommitExtraIntoMessage(chat, messageId, payload, file,
         commitId: payload.commitId,
         commitSeq,
         commits: [...previousCommits, commit],
-        rollback,
         artifacts: [{
             path: file.path,
             target: 'message_body',

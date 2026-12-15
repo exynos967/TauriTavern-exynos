@@ -60,11 +60,8 @@ export function attachHostCommitBridge({
         messageId: null,
         messageRef: null,
         swipeId: null,
-        // `createdMessage` is captured when this run first owns a target so
-        // a later `run_rollback_targets` can tell whether deleting the run means
-        // removing the whole chat entry or only popping the swipe this run added
-        // to a pre-existing assistant message (regenerate / swipe generation
-        // types). See agent-run-message-rollback.js for the consumer.
+        // `createdMessage` tracks whether this run pushed a new chat entry or
+        // appended a swipe onto a pre-existing assistant message (regenerate / swipe).
         createdMessage: null,
         // Keep the raw chat target for this run. `append` adds the selected
         // file text as the next raw contribution, then cleanup runs on the
@@ -234,10 +231,7 @@ async function handleChatCommitRequested({ state, event, safeInvoke, readWorkspa
         const message = script.chat[messageId];
         const previousAgentExtra = snapshotAgentExtra(message);
         const nextCommitSeq = state.commitSeq + 1;
-        mergeAgentCommitExtraIntoMessage(script.chat, messageId, payload, file, nextCommitSeq, {
-            createdMessage: state.createdMessage,
-            swipeId: state.swipeId,
-        });
+        mergeAgentCommitExtraIntoMessage(script.chat, messageId, payload, file, nextCommitSeq);
         try {
             await state.persistChat(script, CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
         } catch (error) {

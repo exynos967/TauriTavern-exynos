@@ -1,5 +1,5 @@
 import { Fuse, DOMPurify } from '../lib.js';
-import { isMainApiAvailable } from '../tauri/main/adapters/st/main-api-selector-option-parking.js';
+import { isMainApiAvailable } from '../tauri/main/adapters/st/host-availability.js';
 import { chatCompletionSources, textCompletionTypes } from '../tauri/main/adapters/st/host-availability.js';
 import { canUseNegativeLookbehind, copyText, findPersona, flashHighlight, resolveAvatarData } from './utils.js';
 

@@ -44,3 +44,33 @@ test('preset rename retargets Agent Profile preset refs through Host API', async
     }]);
     assert.deepEqual(result, { updated: 2, profileIds: ['writer'], sessionProfileUpdated: true });
 });
+
+test('preset rename retargets preset Skill scope through Host API', async () => {
+    const calls = [];
+    globalThis.window = {
+        __TAURITAVERN__: {
+            api: {
+                skill: {
+                    async retargetScope(request) {
+                        calls.push(request);
+                    },
+                },
+            },
+        },
+    };
+
+    const { retargetPresetSkillsAfterRename } = await importFresh(
+        'src/scripts/tauritavern/agent/profile-preset-sync.js',
+    );
+
+    await retargetPresetSkillsAfterRename({
+        apiId: 'openai',
+        oldName: 'Old Preset',
+        newName: 'New Preset',
+    });
+
+    assert.deepEqual(calls, [{
+        fromScope: { kind: 'preset', apiId: 'openai', name: 'Old Preset' },
+        toScope: { kind: 'preset', apiId: 'openai', name: 'New Preset' },
+    }]);
+});

@@ -636,7 +636,7 @@ for (const kind of ['character', 'group']) {
         }
     });
 
-    test(`${kind}: cold deletion stays synchronous, appended swipes save, and historical rollback hydrates on demand`, async () => {
+    test(`${kind}: cold deletion stays synchronous and appended swipes save on demand`, async () => {
         await reset(kind);
         const original = [
             { chat_metadata: { integrity: ' cold identity\n ' } },
@@ -684,23 +684,6 @@ for (const kind of ['character', 'group']) {
         expect(Array.from(message.swipes)).toEqual(['older','active']);
         expect(message.tt_swipe_cold).toBeUndefined();
         expect(swipeReads).toEqual([1]);
-
-        // The existing rollback delegates to the same deleteSwipe boundary on a historical message.
-        payloads.set('target-chat', original.map(message => JSON.stringify(message)).join('\n'));
-        await main.reloadCurrentChat();
-        const historical = main.chat[0];
-        historical.extra = {tauritavern:{agent:{runId:'cold-run',rollback:{strategy:'deleteSwipe',swipeId:2}}}};
-        historical.swipes.push('agent reply');
-        historical.swipe_info.push({extra:historical.extra});
-        historical.swipe_id = 2;
-        historical.mes = 'agent reply';
-        const rollback = (await load('scripts/tauritavern/agent/agent-run-message-rollback.js'));
-        const result = await rollback.rollbackAgentRunDriftMessages({ runId:'cold-run', targets:[{messageId:'0'}], script:main });
-        expect(result.swipesRemoved).toBe(1);
-        expect(main.chat.length).toBe(2);
-        expect(historical.mes).toBe('active');
-        expect(Array.from(historical.swipes)).toEqual(['older','active']);
-        expect(historical.tt_swipe_cold).toBeUndefined();
 
         if (kind === 'character') {
             // Ancillary cleanup can outlive deletion and navigation, but must retain its original target.
