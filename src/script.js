@@ -372,7 +372,7 @@ import {
 } from './scripts/macros.js';
 import { currentUser, setUserControls } from './scripts/user.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup, fixToastrForDialogs } from './scripts/popup.js';
-import { renderTemplate, renderTemplateAsync } from './scripts/templates.js';
+import { getRowTemplate, renderTemplate, renderTemplateAsync } from './scripts/templates.js';
 import { initScrapers } from './scripts/scrapers.js';
 import { initCustomSelectedSamplers, validateDisabledSamplers } from './scripts/samplerSelect.js';
 import { DragAndDropHandler } from './scripts/dragdrop.js';
@@ -696,7 +696,7 @@ let exportPopper = Popper.createPopper(document.getElementById('export_button'),
 });
 
 // Saved here for performance reasons
-const messageTemplate = $('#message_template .mes');
+const messageTemplate = getRowTemplate('#message_template .mes', '.mes, .flex-container, .mes_buttons, .extraMesButtons, .mes_edit_buttons');
 export const chatElement = $('#chat');
 
 /** @type {Promise<boolean> | null} */

@@ -10,6 +10,20 @@ import { invoke } from '../tauri-bridge.js';
 const TEMPLATE_CACHE = new Map();
 
 /**
+ * Drop source indentation once in known flex and select containers before cloning many rows.
+ * Keep the live template so translations and extension changes still reach later clones.
+ * @param {string} selector
+ * @param {string} containers
+ */
+export function getRowTemplate(selector, containers) {
+    const template = $(selector);
+    template.find(containers).addBack(containers).contents().filter(function () {
+        return this.nodeType === Node.TEXT_NODE && /^[ \t\r]*\n[ \t\r\n]*$/.test(this.nodeValue);
+    }).remove();
+    return template;
+}
+
+/**
  * Loads a URL content using XMLHttpRequest synchronously.
  * @param {string} url URL to load synchronously
  * @returns {string} Response text
