@@ -114,8 +114,8 @@ function outsideHtml(text, starts, fences) {
         TAG.lastIndex = from;
         for (let tag; (tag = TAG.exec(text));) {
             const at = tag.index;
-            while (fenceIndex < fences.length && fences[fenceIndex][1] <= at) fenceIndex++;
-            const fence = fences[fenceIndex];
+            let fence = fences[fenceIndex];
+            while (fence && fence[1] <= at) fence = fences[++fenceIndex];
             if (!fence || at < fence[0]) return tag;
             TAG.lastIndex = fence[1];
         }
