@@ -60,17 +60,42 @@ impl ChatRepository for SqliteChatRepository {
         let owner_key = Self::owner_key_for_character(character_name);
         let stem = Self::normalize_stem(file_name)?;
         self.library
-            .write_async(move |conn| {
-                let deleted = conn
-                    .execute(
-                        "DELETE FROM chats WHERE kind = 'character' AND owner_key = ?1 AND file_name = ?2",
+            .tx_async(move |tx| {
+                let integrity: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT integrity FROM chats WHERE kind = 'character' AND owner_key = ?1 AND file_name = ?2",
                         params![owner_key, stem],
+                        |r| r.get(0),
                     )
-                    .map_err(|e| map_sqlite_error("Delete character chat", e))?;
-                if deleted == 0 {
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Lookup character chat before delete", e))?;
+                let Some(integrity) = integrity else {
                     return Err(DomainError::NotFound(format!(
                         "Chat not found: {owner_key}/{stem}"
                     )));
+                };
+                tx.execute(
+                    "DELETE FROM chats WHERE kind = 'character' AND owner_key = ?1 AND file_name = ?2",
+                    params![owner_key, stem],
+                )
+                .map_err(|e| map_sqlite_error("Delete character chat", e))?;
+                if let Some(integrity) = integrity.filter(|v| !v.is_empty()) {
+                    let remaining: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM chats
+                             WHERE kind = 'character' AND owner_key = ?1 AND integrity = ?2",
+                            params![owner_key, integrity],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| map_sqlite_error("Count remaining chats by integrity", e))?;
+                    if remaining == 0 {
+                        tx.execute(
+                            "DELETE FROM chat_store_kv
+                             WHERE scope_kind = 'character' AND owner_key = ?1 AND owner_identity = ?2",
+                            params![owner_key, integrity],
+                        )
+                        .map_err(|e| map_sqlite_error("Delete orphaned character chat_store_kv", e))?;
+                    }
                 }
                 Ok(())
             })
@@ -695,8 +720,8 @@ impl GroupChatRepository for SqliteChatRepository {
     async fn delete_group_chat_payload(&self, chat_id: &str) -> Result<(), DomainError> {
         let stem = Self::normalize_stem(chat_id)?;
         self.library
-            .write_async(move |conn| {
-                let deleted = conn
+            .tx_async(move |tx| {
+                let deleted = tx
                     .execute(
                         "DELETE FROM chats WHERE kind = 'group' AND owner_key = '' AND file_name = ?1",
                         [&stem],
@@ -707,6 +732,12 @@ impl GroupChatRepository for SqliteChatRepository {
                         "Group chat not found: {stem}"
                     )));
                 }
+                tx.execute(
+                    "DELETE FROM chat_store_kv
+                     WHERE scope_kind = 'group' AND owner_key = '' AND owner_identity = ?1",
+                    [&stem],
+                )
+                .map_err(|e| map_sqlite_error("Delete group chat_store_kv", e))?;
                 Ok(())
             })
             .await
@@ -739,6 +770,22 @@ impl GroupChatRepository for SqliteChatRepository {
                         "Group chat already exists: {new_stem}"
                     )));
                 }
+                let store_conflict: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM chat_store_kv
+                         WHERE scope_kind = 'group' AND owner_key = '' AND owner_identity = ?1
+                         LIMIT 1",
+                        [&new_stem],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Check group store rename target", e))?
+                    .is_some();
+                if store_conflict {
+                    return Err(DomainError::InvalidData(format!(
+                        "Group chat store already exists for target: {new_stem}"
+                    )));
+                }
                 let updated = tx
                     .execute(
                         "UPDATE chats SET file_name = ?1, updated_at_ms = ?2
@@ -751,6 +798,12 @@ impl GroupChatRepository for SqliteChatRepository {
                         "Group chat not found: {old_stem}"
                     )));
                 }
+                tx.execute(
+                    "UPDATE chat_store_kv SET owner_identity = ?1, updated_at_ms = ?2
+                     WHERE scope_kind = 'group' AND owner_key = '' AND owner_identity = ?3",
+                    params![new_stem, now_epoch_ms(), old_stem],
+                )
+                .map_err(|e| map_sqlite_error("Rename group chat_store_kv", e))?;
                 Ok(())
             })
             .await?;
@@ -1291,5 +1344,159 @@ mod tests {
         .unwrap();
         assert!(restored.contains("m1-cold-secret"));
         assert!(!restored.contains("m1-other"));
+    }
+
+    #[tokio::test]
+    async fn chat_store_isolates_same_integrity_across_characters_and_tracks_group_renames() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+
+        let shared_payload = concat!(
+            r#"{"user_name":"User","character_name":"Shared","chat_metadata":{"integrity":"shared-uuid-1"}}"#,
+            "\n",
+            r#"{"name":"User","is_user":true,"mes":"hi","send_date":"2026-01-01"}"#,
+            "\n"
+        );
+        commit_bytes(
+            &repo,
+            ChatTarget::Character {
+                character_id: "Alice".to_string(),
+                file_name: "c1".to_string(),
+            },
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            shared_payload.as_bytes(),
+        )
+        .await
+        .unwrap();
+        commit_bytes(
+            &repo,
+            ChatTarget::Character {
+                character_id: "Bob".to_string(),
+                file_name: "c1".to_string(),
+            },
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            shared_payload.as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        // Both Alice and Bob store the same namespace/key under the same integrity UUID.
+        repo.set_character_chat_store_json("Alice", "c1", "ext", "state", r#"{"owner":"alice"}"#)
+            .await
+            .unwrap();
+        repo.set_character_chat_store_json("Bob", "c1", "ext", "state", r#"{"owner":"bob"}"#)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            repo.get_character_chat_store_json("Alice", "c1", "ext", "state")
+                .await
+                .unwrap()
+                .get(),
+            r#"{"owner":"alice"}"#
+        );
+        assert_eq!(
+            repo.get_character_chat_store_json("Bob", "c1", "ext", "state")
+                .await
+                .unwrap()
+                .get(),
+            r#"{"owner":"bob"}"#
+        );
+
+        // Deleting Alice's chat leaves Bob's store completely intact.
+        repo.delete_chat("Alice", "c1").await.unwrap();
+        assert_eq!(
+            repo.get_character_chat_store_json("Bob", "c1", "ext", "state")
+                .await
+                .unwrap()
+                .get(),
+            r#"{"owner":"bob"}"#
+        );
+
+        // Group chat rename moves its chat_store_kv and frees the old name cleanly.
+        let group_payload = concat!(
+            r#"{"chat_metadata":{"integrity":"grp-1"}}"#,
+            "\n",
+            r#"{"name":"User","is_user":true,"mes":"hello group","send_date":"2026-01-01"}"#,
+            "\n"
+        );
+        commit_bytes(
+            &repo,
+            ChatTarget::Group {
+                chat_id: "grp-old".to_string(),
+            },
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            group_payload.as_bytes(),
+        )
+        .await
+        .unwrap();
+        repo.set_group_chat_store_json("grp-old", "ext", "memo", r#"{"v":1}"#)
+            .await
+            .unwrap();
+        repo.rename_group_chat_payload("grp-old", "grp-new")
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_group_chat_store_json("grp-new", "ext", "memo")
+                .await
+                .unwrap()
+                .get(),
+            r#"{"v":1}"#
+        );
+
+        // Reusing the old group chat name MUST NOT inherit orphaned store entries.
+        commit_bytes(
+            &repo,
+            ChatTarget::Group {
+                chat_id: "grp-old".to_string(),
+            },
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            group_payload.as_bytes(),
+        )
+        .await
+        .unwrap();
+        let old_lookup = repo
+            .get_group_chat_store_json("grp-old", "ext", "memo")
+            .await;
+        assert!(matches!(old_lookup, Err(DomainError::NotFound(_))));
+
+        // Deleting grp-new also clears its store so reusing grp-new starts clean.
+        repo.delete_group_chat_payload("grp-new").await.unwrap();
+        commit_bytes(
+            &repo,
+            ChatTarget::Group {
+                chat_id: "grp-new".to_string(),
+            },
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            group_payload.as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            repo.get_group_chat_store_json("grp-new", "ext", "memo")
+                .await,
+            Err(DomainError::NotFound(_))
+        ));
     }
 }

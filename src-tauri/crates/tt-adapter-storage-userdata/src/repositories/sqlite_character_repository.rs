@@ -1013,7 +1013,7 @@ impl CharacterRepository for SqliteCharacterRepository {
                     )
                     .map_err(|e| map_sqlite_error("Delete character chats", e))?;
                     tx.execute(
-                        "DELETE FROM chat_store_kv WHERE scope_kind = 'character' AND owner_identity = ?1",
+                        "DELETE FROM chat_store_kv WHERE scope_kind = 'character' AND owner_key = ?1",
                         [&owner_key],
                     )
                     .map_err(|e| map_sqlite_error("Delete character chat_store_kv", e))?;
@@ -1124,16 +1124,24 @@ impl CharacterRepository for SqliteCharacterRepository {
                             |r| r.get(0),
                         )
                         .map_err(|e| map_sqlite_error("Check target chats on rename", e))?;
-                    if target_count == 0 {
+                    let target_store_count: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM chat_store_kv
+                             WHERE scope_kind = 'character' AND owner_key = ?1",
+                            [&new_owner],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| map_sqlite_error("Check target chat_store_kv on rename", e))?;
+                    if target_count == 0 && target_store_count == 0 {
                         tx.execute(
                             "UPDATE chats SET owner_key = ?1 WHERE kind = 'character' AND owner_key = ?2",
                             params![new_owner, old_owner],
                         )
                         .map_err(|e| map_sqlite_error("Move character chats on rename", e))?;
                         tx.execute(
-                            "UPDATE OR REPLACE chat_store_kv
-                             SET owner_identity = ?1
-                             WHERE scope_kind = 'character' AND owner_identity = ?2",
+                            "UPDATE chat_store_kv
+                             SET owner_key = ?1
+                             WHERE scope_kind = 'character' AND owner_key = ?2",
                             params![new_owner, old_owner],
                         )
                         .map_err(|e| map_sqlite_error("Move character chat_store_kv on rename", e))?;

@@ -744,7 +744,7 @@ pub fn migrate_core_flat_data_in_tx(
             let store_root = char_dir.join(".tauritavern");
             if store_root.is_dir() {
                 counts.chat_store_entries +=
-                    import_chat_store_tree_in_tx(tx, "character", &store_root)?;
+                    import_chat_store_tree_in_tx(tx, "character", owner_key, &store_root, mode)?;
             }
         }
     }
@@ -794,7 +794,8 @@ pub fn migrate_core_flat_data_in_tx(
 
         let store_root = group_chats_dir.join(".tauritavern");
         if store_root.is_dir() {
-            counts.chat_store_entries += import_chat_store_tree_in_tx(tx, "group", &store_root)?;
+            counts.chat_store_entries +=
+                import_chat_store_tree_in_tx(tx, "group", "", &store_root, mode)?;
         }
     }
 
@@ -1116,25 +1117,59 @@ fn verify_core_migration_in_tx(
 fn import_chat_store_tree_in_tx(
     tx: &Transaction<'_>,
     scope_kind: &str,
+    owner_key: &str,
     store_root: &Path,
+    mode: MigrationMode,
 ) -> Result<usize, DomainError> {
     let mut inserted = 0usize;
-    let Ok(owners) = fs::read_dir(store_root) else {
-        return Ok(0);
-    };
-    for owner_entry in owners.flatten() {
-        let owner_path = owner_entry.path();
+    let owners = fs::read_dir(store_root).map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to read chat store directory {}: {}",
+            store_root.display(),
+            error
+        ))
+    })?;
+    let mut owner_paths = Vec::new();
+    for entry in owners {
+        let entry = entry.map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to enumerate chat store directory {}: {}",
+                store_root.display(),
+                error
+            ))
+        })?;
+        owner_paths.push(entry.path());
+    }
+    owner_paths.sort();
+
+    for owner_path in owner_paths {
         if !owner_path.is_dir() {
             continue;
         }
         let Some(owner_identity) = owner_path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Ok(namespaces) = fs::read_dir(&owner_path) else {
-            continue;
-        };
-        for ns_entry in namespaces.flatten() {
-            let ns_path = ns_entry.path();
+        let namespaces = fs::read_dir(&owner_path).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to read chat store namespace dir {}: {}",
+                owner_path.display(),
+                error
+            ))
+        })?;
+        let mut ns_paths = Vec::new();
+        for entry in namespaces {
+            let entry = entry.map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to enumerate chat store namespace dir {}: {}",
+                    owner_path.display(),
+                    error
+                ))
+            })?;
+            ns_paths.push(entry.path());
+        }
+        ns_paths.sort();
+
+        for ns_path in ns_paths {
             if !ns_path.is_dir() {
                 continue;
             }
@@ -1147,12 +1182,23 @@ fn import_chat_store_tree_in_tx(
                 };
                 let raw = read_utf8_json_file(&file_path)?;
                 let mtime_ms = file_mtime_ms(&file_path);
+                let sql = match mode {
+                    MigrationMode::StartupAutoMigrate => {
+                        "INSERT INTO chat_store_kv
+                            (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                    }
+                    MigrationMode::ArchiveOverlayImport => {
+                        "INSERT OR REPLACE INTO chat_store_kv
+                            (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                    }
+                };
                 tx.execute(
-                    "INSERT OR REPLACE INTO chat_store_kv
-                        (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    sql,
                     params![
                         scope_kind,
+                        owner_key,
                         owner_identity,
                         namespace,
                         entry_key,
@@ -1160,7 +1206,16 @@ fn import_chat_store_tree_in_tx(
                         mtime_ms
                     ],
                 )
-                .map_err(|e| map_sqlite_error("Failed to insert chat_store_kv", e))?;
+                .map_err(|error| match error {
+                    rusqlite::Error::SqliteFailure(err, _)
+                        if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+                    {
+                        DomainError::InvalidData(format!(
+                            "Conflicting chat_store_kv entry during migration: {scope_kind}/{owner_key}/{owner_identity}/{namespace}/{entry_key}"
+                        ))
+                    }
+                    other => map_sqlite_error("Failed to insert chat_store_kv", other),
+                })?;
                 inserted += 1;
             }
         }
@@ -1678,5 +1733,90 @@ mod tests {
             })
             .unwrap();
         assert_eq!(chat_rows, 0);
+    }
+
+    #[test]
+    fn migrates_same_integrity_across_characters_and_recovers_v1_collision_from_backup() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let user = root.join("default-user");
+        fs::create_dir_all(user.join("chats/Alice/.tauritavern/dup-id/ext")).unwrap();
+        fs::create_dir_all(user.join("chats/Bob/.tauritavern/dup-id/ext")).unwrap();
+
+        let shared_chat = concat!(
+            r#"{"user_name":"User","character_name":"X","chat_metadata":{"integrity":"dup-id"}}"#,
+            "\n",
+            r#"{"name":"User","is_user":true,"mes":"hello"}"#,
+            "\n"
+        );
+        fs::write(user.join("chats/Alice/c1.jsonl"), shared_chat).unwrap();
+        fs::write(user.join("chats/Bob/c1.jsonl"), shared_chat).unwrap();
+        fs::write(
+            user.join("chats/Alice/.tauritavern/dup-id/ext/state.json"),
+            r#"{"from":"alice"}"#,
+        )
+        .unwrap();
+        fs::write(
+            user.join("chats/Bob/.tauritavern/dup-id/ext/state.json"),
+            r#"{"from":"bob"}"#,
+        )
+        .unwrap();
+
+        // 1. Direct v2 migration keeps both characters' store entries isolated.
+        let library = SqliteLibrary::open(root).expect("open library");
+        let (backup_dir, summary) = migrate_core_only_if_needed(&library)
+            .expect("migrate")
+            .expect("ran");
+        assert_eq!(summary.counts.chat_store_entries, 2);
+
+        let read_kv = |lib: &SqliteLibrary, owner: &str| -> String {
+            lib.with_read(|conn| {
+                conn.query_row(
+                    "SELECT raw_json FROM chat_store_kv
+                     WHERE scope_kind = 'character' AND owner_key = ?1 AND owner_identity = 'dup-id' AND namespace = 'ext' AND entry_key = 'state'",
+                    [owner],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("read kv", e))
+            })
+            .expect("read kv")
+        };
+        assert_eq!(read_kv(&library, "Alice"), r#"{"from":"alice"}"#);
+        assert_eq!(read_kv(&library, "Bob"), r#"{"from":"bob"}"#);
+
+        // 2. Simulate an already-migrated v1 DB where Bob overwrote Alice's KV entry,
+        // then reopen with v2 and verify backup recovery restores Alice's exact value.
+        library
+            .with_write(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE chat_store_kv;
+                     CREATE TABLE chat_store_kv (
+                         scope_kind TEXT NOT NULL CHECK(scope_kind IN ('character', 'group')),
+                         owner_identity TEXT NOT NULL,
+                         namespace TEXT NOT NULL,
+                         entry_key TEXT NOT NULL,
+                         raw_json TEXT NOT NULL,
+                         updated_at_ms INTEGER NOT NULL,
+                         PRIMARY KEY (scope_kind, owner_identity, namespace, entry_key)
+                     );
+                     INSERT INTO chat_store_kv
+                         (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                     VALUES ('character', 'dup-id', 'ext', 'state', '{\"from\":\"bob\"}', 1);
+                     PRAGMA user_version = 1;",
+                )
+                .map_err(|e| map_sqlite_error("downgrade to v1", e))?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('flat_migration_backup_dir', ?1)",
+                    [backup_dir.display().to_string()],
+                )
+                .map_err(|e| map_sqlite_error("set backup dir", e))?;
+                Ok(())
+            })
+            .expect("simulate v1 collision");
+        library.close_all_connections().expect("close");
+
+        let upgraded = SqliteLibrary::open(root).expect("reopen and upgrade v1->v2");
+        assert_eq!(read_kv(&upgraded, "Alice"), r#"{"from":"alice"}"#);
+        assert_eq!(read_kv(&upgraded, "Bob"), r#"{"from":"bob"}"#);
     }
 }

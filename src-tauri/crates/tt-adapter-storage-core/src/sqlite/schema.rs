@@ -1,9 +1,12 @@
-use rusqlite::Connection;
+use std::fs;
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tt_domain::errors::DomainError;
 
 use super::map_sqlite_error;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -83,13 +86,17 @@ END;
 
 CREATE TABLE IF NOT EXISTS chat_store_kv (
     scope_kind TEXT NOT NULL CHECK(scope_kind IN ('character', 'group')),
+    owner_key TEXT NOT NULL DEFAULT '',
     owner_identity TEXT NOT NULL,
     namespace TEXT NOT NULL,
     entry_key TEXT NOT NULL,
     raw_json TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (scope_kind, owner_identity, namespace, entry_key)
+    PRIMARY KEY (scope_kind, owner_key, owner_identity, namespace, entry_key)
 );
+
+CREATE INDEX IF NOT EXISTS idx_chat_store_kv_owner
+    ON chat_store_kv(scope_kind, owner_key, owner_identity);
 
 CREATE TABLE IF NOT EXISTS chat_backups (
     file_name TEXT PRIMARY KEY,
@@ -363,18 +370,206 @@ pub(super) fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError>
 
     if current_version < 1 {
         tx.execute_batch(SCHEMA_V1_SQL)
-            .map_err(|error| map_sqlite_error("Failed to apply SQLite schema v1", error))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
-            [SCHEMA_VERSION.to_string()],
-        )
-        .map_err(|error| map_sqlite_error("Failed to record SQLite schema_version", error))?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(|error| map_sqlite_error("Failed to update SQLite user_version", error))?;
+            .map_err(|error| map_sqlite_error("Failed to apply SQLite schema", error))?;
+    } else if current_version < 2 {
+        migrate_v1_to_v2_in_tx(&tx)?;
     }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
+        [SCHEMA_VERSION.to_string()],
+    )
+    .map_err(|error| map_sqlite_error("Failed to record SQLite schema_version", error))?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|error| map_sqlite_error("Failed to update SQLite user_version", error))?;
 
     tx.commit()
         .map_err(|error| map_sqlite_error("Failed to commit SQLite schema migration", error))?;
 
+    Ok(())
+}
+
+/// Upgrades a v1 database to v2:
+/// - Adds `owner_key` to `chat_store_kv` primary key so character chat stores
+///   are strictly isolated by `(owner_key, integrity)` and never collide across
+///   characters that imported chats sharing an integrity UUID.
+/// - If a pre-migration flat backup directory is recorded in `schema_meta` and
+///   still exists on disk, restores exact per-character `.tauritavern` store
+///   values from the backup to heal any cross-character overwrites from v1.
+fn migrate_v1_to_v2_in_tx(tx: &Transaction<'_>) -> Result<(), DomainError> {
+    tx.execute_batch(
+        "CREATE TABLE chat_store_kv_v2 (
+             scope_kind TEXT NOT NULL CHECK(scope_kind IN ('character', 'group')),
+             owner_key TEXT NOT NULL DEFAULT '',
+             owner_identity TEXT NOT NULL,
+             namespace TEXT NOT NULL,
+             entry_key TEXT NOT NULL,
+             raw_json TEXT NOT NULL,
+             updated_at_ms INTEGER NOT NULL,
+             PRIMARY KEY (scope_kind, owner_key, owner_identity, namespace, entry_key)
+         );
+         INSERT INTO chat_store_kv_v2
+             (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+         SELECT scope_kind, '', owner_identity, namespace, entry_key, raw_json, updated_at_ms
+         FROM chat_store_kv
+         WHERE scope_kind = 'group';
+         INSERT OR IGNORE INTO chat_store_kv_v2
+             (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+         SELECT kv.scope_kind, c.owner_key, kv.owner_identity, kv.namespace, kv.entry_key, kv.raw_json, kv.updated_at_ms
+         FROM chat_store_kv kv
+         JOIN (
+             SELECT DISTINCT owner_key, integrity
+             FROM chats
+             WHERE kind = 'character' AND integrity IS NOT NULL AND integrity != ''
+         ) c ON c.integrity = kv.owner_identity
+         WHERE kv.scope_kind = 'character';
+         INSERT OR IGNORE INTO chat_store_kv_v2
+             (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+         SELECT kv.scope_kind, '', kv.owner_identity, kv.namespace, kv.entry_key, kv.raw_json, kv.updated_at_ms
+         FROM chat_store_kv kv
+         WHERE kv.scope_kind = 'character'
+           AND NOT EXISTS (
+               SELECT 1 FROM chats c
+               WHERE c.kind = 'character' AND c.integrity = kv.owner_identity
+           );",
+    )
+    .map_err(|error| map_sqlite_error("Failed to upgrade chat_store_kv to v2", error))?;
+
+    // Recover any cross-character colliding values from the legacy flat backup if available.
+    let backup_dir: Option<String> = tx
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'flat_migration_backup_dir'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| map_sqlite_error("Failed to read migration backup dir", error))?;
+    if let Some(dir) = backup_dir {
+        let backup_chats = Path::new(&dir).join("default-user").join("chats");
+        if backup_chats.is_dir() {
+            recover_character_store_from_backup_in_tx(tx, &backup_chats)?;
+        }
+    }
+
+    tx.execute_batch(
+        "DROP TABLE chat_store_kv;
+         ALTER TABLE chat_store_kv_v2 RENAME TO chat_store_kv;
+         CREATE INDEX IF NOT EXISTS idx_chat_store_kv_owner
+             ON chat_store_kv(scope_kind, owner_key, owner_identity);",
+    )
+    .map_err(|error| map_sqlite_error("Failed to finalize chat_store_kv v2 table", error))?;
+
+    Ok(())
+}
+
+fn recover_character_store_from_backup_in_tx(
+    tx: &Transaction<'_>,
+    backup_chats_dir: &Path,
+) -> Result<(), DomainError> {
+    let entries = fs::read_dir(backup_chats_dir).map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to read backup chats directory {}: {}",
+            backup_chats_dir.display(),
+            error
+        ))
+    })?;
+    for char_entry in entries {
+        let char_entry = char_entry.map_err(|error| {
+            DomainError::InternalError(format!("Failed to enumerate backup chat entry: {error}"))
+        })?;
+        let char_dir = char_entry.path();
+        if !char_dir.is_dir() {
+            continue;
+        }
+        let Some(owner_key) = char_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let store_root = char_dir.join(".tauritavern");
+        if !store_root.is_dir() {
+            continue;
+        }
+        let identities = fs::read_dir(&store_root).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to read backup chat store {}: {}",
+                store_root.display(),
+                error
+            ))
+        })?;
+        for id_entry in identities {
+            let id_entry = id_entry.map_err(|error| {
+                DomainError::InternalError(format!("Failed to read backup store id: {error}"))
+            })?;
+            let id_path = id_entry.path();
+            if !id_path.is_dir() {
+                continue;
+            }
+            let Some(owner_identity) = id_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let namespaces = fs::read_dir(&id_path).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to read backup store namespace dir {}: {}",
+                    id_path.display(),
+                    error
+                ))
+            })?;
+            for ns_entry in namespaces {
+                let ns_entry = ns_entry.map_err(|error| {
+                    DomainError::InternalError(format!("Failed to read backup store ns: {error}"))
+                })?;
+                let ns_path = ns_entry.path();
+                if !ns_path.is_dir() {
+                    continue;
+                }
+                let Some(namespace) = ns_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let kv_files = fs::read_dir(&ns_path).map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to read backup store kv dir {}: {}",
+                        ns_path.display(),
+                        error
+                    ))
+                })?;
+                for kv_entry in kv_files {
+                    let kv_entry = kv_entry.map_err(|error| {
+                        DomainError::InternalError(format!(
+                            "Failed to read backup store file entry: {error}"
+                        ))
+                    })?;
+                    let kv_path = kv_entry.path();
+                    if !kv_path.is_file()
+                        || kv_path.extension().and_then(|e| e.to_str()) != Some("json")
+                    {
+                        continue;
+                    }
+                    let Some(entry_key) = kv_path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let Ok(raw) = fs::read_to_string(&kv_path) else {
+                        continue;
+                    };
+                    if serde_json::from_str::<serde_json::Value>(&raw).is_err() {
+                        continue;
+                    }
+                    let mtime_ms = fs::metadata(&kv_path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    tx.execute(
+                        "INSERT OR REPLACE INTO chat_store_kv_v2
+                            (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                         VALUES ('character', ?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![owner_key, owner_identity, namespace, entry_key, raw, mtime_ms],
+                    )
+                    .map_err(|error| {
+                        map_sqlite_error("Failed to recover backup chat_store_kv row", error)
+                    })?;
+                }
+            }
+        }
+    }
     Ok(())
 }

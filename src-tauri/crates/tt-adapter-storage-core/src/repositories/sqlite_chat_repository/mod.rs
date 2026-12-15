@@ -1097,7 +1097,7 @@ impl SqliteChatRepository {
         kind: &str,
         owner_key: &str,
         stem: &str,
-    ) -> Result<String, DomainError> {
+    ) -> Result<(String, String), DomainError> {
         if kind == "group" {
             let exists: Option<i64> = conn
                 .query_row(
@@ -1112,7 +1112,7 @@ impl SqliteChatRepository {
                     "Group chat not found: {stem}"
                 )));
             }
-            return Ok(stem.to_owned());
+            return Ok((String::new(), stem.to_owned()));
         }
 
         let integrity: Option<Option<String>> = conn
@@ -1127,7 +1127,14 @@ impl SqliteChatRepository {
             None => Err(DomainError::NotFound(format!(
                 "Character chat not found: {owner_key}/{stem}"
             ))),
-            Some(Some(val)) if !val.is_empty() => Ok(val),
+            Some(Some(val)) if !val.is_empty() => {
+                if tt_domain::models::filename::sanitize_filename(&val) != val {
+                    return Err(DomainError::InvalidData(
+                        "Chat metadata integrity is not a valid store identity".to_string(),
+                    ));
+                }
+                Ok((owner_key.to_owned(), val))
+            }
             Some(_) => Err(DomainError::InvalidData(
                 "Character chat has no integrity identity for extension store".to_string(),
             )),
@@ -1146,12 +1153,13 @@ impl SqliteChatRepository {
         let k = validate_chat_store_part(key, "key")?.to_owned();
         self.library
             .read_async(move |conn| {
-                let owner_id = Self::resolve_store_owner_in_conn(conn, kind, &owner_key, &stem)?;
+                let (store_owner_key, owner_id) =
+                    Self::resolve_store_owner_in_conn(conn, kind, &owner_key, &stem)?;
                 let raw: Option<String> = conn
                     .query_row(
                         "SELECT raw_json FROM chat_store_kv
-                         WHERE scope_kind = ?1 AND owner_identity = ?2 AND namespace = ?3 AND entry_key = ?4",
-                        params![kind, owner_id, ns, k],
+                         WHERE scope_kind = ?1 AND owner_key = ?2 AND owner_identity = ?3 AND namespace = ?4 AND entry_key = ?5",
+                        params![kind, store_owner_key, owner_id, ns, k],
                         |r| r.get(0),
                     )
                     .optional()
@@ -1184,12 +1192,13 @@ impl SqliteChatRepository {
         let val = value_json.to_owned();
         self.library
             .tx_async(move |tx| {
-                let owner_id = Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
+                let (store_owner_key, owner_id) =
+                    Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
                 tx.execute(
                     "INSERT OR REPLACE INTO chat_store_kv
-                        (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![kind, owner_id, ns, k, val, now_epoch_ms()],
+                        (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![kind, store_owner_key, owner_id, ns, k, val, now_epoch_ms()],
                 )
                 .map_err(|e| map_sqlite_error("Write chat_store_kv", e))?;
                 Ok(())
@@ -1213,12 +1222,13 @@ impl SqliteChatRepository {
         let patch = value_json.to_owned();
         self.library
             .tx_async(move |tx| {
-                let owner_id = Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
+                let (store_owner_key, owner_id) =
+                    Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
                 let existing: Option<String> = tx
                     .query_row(
                         "SELECT raw_json FROM chat_store_kv
-                         WHERE scope_kind = ?1 AND owner_identity = ?2 AND namespace = ?3 AND entry_key = ?4",
-                        params![kind, owner_id, ns, k],
+                         WHERE scope_kind = ?1 AND owner_key = ?2 AND owner_identity = ?3 AND namespace = ?4 AND entry_key = ?5",
+                        params![kind, store_owner_key, owner_id, ns, k],
                         |r| r.get(0),
                     )
                     .optional()
@@ -1232,9 +1242,9 @@ impl SqliteChatRepository {
                     .map_err(|e| DomainError::InvalidData(format!("Merged UTF-8 error: {e}")))?;
                 tx.execute(
                     "INSERT OR REPLACE INTO chat_store_kv
-                        (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![kind, owner_id, ns, k, merged_str, now_epoch_ms()],
+                        (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![kind, store_owner_key, owner_id, ns, k, merged_str, now_epoch_ms()],
                 )
                 .map_err(|e| map_sqlite_error("Persist updated chat_store_kv", e))?;
                 Ok(())
@@ -1259,12 +1269,13 @@ impl SqliteChatRepository {
         }
         self.library
             .tx_async(move |tx| {
-                let owner_id = Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
+                let (store_owner_key, owner_id) =
+                    Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
                 let exists: bool = tx
                     .query_row(
                         "SELECT 1 FROM chat_store_kv
-                         WHERE scope_kind = ?1 AND owner_identity = ?2 AND namespace = ?3 AND entry_key = ?4",
-                        params![kind, owner_id, ns, to],
+                         WHERE scope_kind = ?1 AND owner_key = ?2 AND owner_identity = ?3 AND namespace = ?4 AND entry_key = ?5",
+                        params![kind, store_owner_key, owner_id, ns, to],
                         |_| Ok(()),
                     )
                     .optional()
@@ -1278,8 +1289,8 @@ impl SqliteChatRepository {
                 let updated = tx
                     .execute(
                         "UPDATE chat_store_kv SET entry_key = ?1, updated_at_ms = ?2
-                         WHERE scope_kind = ?3 AND owner_identity = ?4 AND namespace = ?5 AND entry_key = ?6",
-                        params![to, now_epoch_ms(), kind, owner_id, ns, from],
+                         WHERE scope_kind = ?3 AND owner_key = ?4 AND owner_identity = ?5 AND namespace = ?6 AND entry_key = ?7",
+                        params![to, now_epoch_ms(), kind, store_owner_key, owner_id, ns, from],
                     )
                     .map_err(|e| map_sqlite_error("Rename chat_store_kv", e))?;
                 if updated == 0 {
@@ -1304,12 +1315,13 @@ impl SqliteChatRepository {
         let k = validate_chat_store_part(key, "key")?.to_owned();
         self.library
             .tx_async(move |tx| {
-                let owner_id = Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
+                let (store_owner_key, owner_id) =
+                    Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
                 let deleted = tx
                     .execute(
                         "DELETE FROM chat_store_kv
-                         WHERE scope_kind = ?1 AND owner_identity = ?2 AND namespace = ?3 AND entry_key = ?4",
-                        params![kind, owner_id, ns, k],
+                         WHERE scope_kind = ?1 AND owner_key = ?2 AND owner_identity = ?3 AND namespace = ?4 AND entry_key = ?5",
+                        params![kind, store_owner_key, owner_id, ns, k],
                     )
                     .map_err(|e| map_sqlite_error("Delete chat_store_kv", e))?;
                 if deleted == 0 {
@@ -1332,16 +1344,19 @@ impl SqliteChatRepository {
         let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
         self.library
             .read_async(move |conn| {
-                let owner_id = Self::resolve_store_owner_in_conn(conn, kind, &owner_key, &stem)?;
+                let (store_owner_key, owner_id) =
+                    Self::resolve_store_owner_in_conn(conn, kind, &owner_key, &stem)?;
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT entry_key FROM chat_store_kv
-                         WHERE scope_kind = ?1 AND owner_identity = ?2 AND namespace = ?3
+                         WHERE scope_kind = ?1 AND owner_key = ?2 AND owner_identity = ?3 AND namespace = ?4
                          ORDER BY entry_key ASC",
                     )
                     .map_err(|e| map_sqlite_error("Prepare chat_store_kv list", e))?;
                 let rows = stmt
-                    .query_map(params![kind, owner_id, ns], |r| r.get::<_, String>(0))
+                    .query_map(params![kind, store_owner_key, owner_id, ns], |r| {
+                        r.get::<_, String>(0)
+                    })
                     .map_err(|e| map_sqlite_error("Query chat_store_kv list", e))?;
                 rows.collect::<Result<Vec<_>, _>>()
                     .map_err(|e| map_sqlite_error("Collect chat_store_kv list", e))
