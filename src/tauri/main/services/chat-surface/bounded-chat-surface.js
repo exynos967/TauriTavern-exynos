@@ -287,6 +287,7 @@ export function createBoundedChatSurface({
                     commitMeasurementRefresh();
                 } else {
                     commitCurrentGeometry({ skipUnchanged: true });
+                    if (followingTail) virtual.scrollToEnd();
                 }
                 state = 'settled';
             } catch (error) {
@@ -347,6 +348,7 @@ export function createBoundedChatSurface({
             committing = true;
             virtual.setMode('normal');
             commitStructure(options, wasGestureScrolling);
+            if (followingTail && !wasGestureScrolling) virtual.scrollToEnd();
             if (wasGestureScrolling) {
                 pendingGeometry = pendingBeforeStructure;
             }

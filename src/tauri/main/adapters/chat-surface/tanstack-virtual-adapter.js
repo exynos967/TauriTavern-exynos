@@ -351,6 +351,10 @@ export function createTanStackVirtualAdapter({
 
     function scrollToEnd() {
         virtualizer.scrollToEnd({ behavior: 'auto' });
+        const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
+        if (maxTop - root.scrollTop > 0) {
+            scrollToFn(maxTop, { behavior: 'auto' }, virtualizer);
+        }
         virtualizer.scrollOffset = root.scrollTop;
     }
 

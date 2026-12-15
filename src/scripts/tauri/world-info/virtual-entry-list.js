@@ -98,6 +98,7 @@ export function createWorldInfoVirtualList({
     let isReconciling = false;
     let pendingReconcile = false;
 
+    /** @param {'top' | 'bottom' | 'gap'} kind */
     function createSpacer(kind) {
         const el = document.createElement('div');
         el.className = 'tt-wi-spacer';
@@ -194,7 +195,7 @@ export function createWorldInfoVirtualList({
         isReconciling = true;
         try {
             const virtualItems = virtualizer.getVirtualItems();
-            const desiredIndices = new Set(virtualItems.map(v => v.index));
+            const desiredIndices = new Set(virtualItems.map(/** @param {any} v */ v => v.index));
 
             // 1. Unmount rows that left the virtual window (and are not pinned).
             for (const [index, el] of [...mountedByIndex.entries()]) {
@@ -426,7 +427,8 @@ export function createWorldInfoVirtualList({
             overscan,
             scrollMargin: initialScrollMargin,
             rangeExtractor,
-            observeElementRect: (instance, cb) => {
+            observeElementRect: (/** @type {any} */ instance, /** @type {(rect: { width: number; height: number }) => void} */ cb) => {
+                /** @param {{ width?: number; height?: number } | null | undefined} rect */
                 const reportRect = (rect) => {
                     const margin = computeScrollMargin();
                     const rawHeight = rect?.height ?? 0;
@@ -437,19 +439,22 @@ export function createWorldInfoVirtualList({
                 reportRect({ width: initialRect.width, height: initialRect.height });
                 return observeElementRect(instance, reportRect);
             },
-            observeElementOffset: (instance, cb) => observeElementOffset(instance, (offset, isScrolling) => {
-                if (isScrolling && pinnedJumpIndex !== null) {
-                    pinnedJumpIndex = null;
-                }
-                cb(offset, isScrolling);
-            }),
-            scrollToFn: (offset, _options, instance) => {
+            observeElementOffset: (/** @type {any} */ instance, /** @type {(offset: number, isScrolling: boolean) => void} */ cb) => observeElementOffset(
+                instance,
+                (/** @type {number} */ offset, /** @type {boolean} */ isScrolling) => {
+                    if (isScrolling && pinnedJumpIndex !== null) {
+                        pinnedJumpIndex = null;
+                    }
+                    cb(offset, isScrolling);
+                },
+            ),
+            scrollToFn: (/** @type {number} */ offset, /** @type {any} */ _options, /** @type {any} */ instance) => {
                 const el = instance.scrollElement;
                 if (el) {
                     el.scrollTop = Math.max(0, offset);
                 }
             },
-            measureElement: (element) => measureRowHeight(element, estimateSize),
+            measureElement: (/** @type {HTMLElement} */ element) => measureRowHeight(element, estimateSize),
             onChange: () => {
                 reconcileVirtualRows();
             },
