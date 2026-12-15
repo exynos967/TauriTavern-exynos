@@ -49,6 +49,7 @@ url = "2.5.8"
 # Keep bundled libzstd target SIMD/assembly auto-detection; `no_asm` and `thin` disable fast paths.
 zstd = { version = "0.14", default-features = false }
 triviumdb = "0.8.8"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 
 [profile.dev]
 debug = "line-tables-only"

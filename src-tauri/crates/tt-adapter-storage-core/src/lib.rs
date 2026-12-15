@@ -9,6 +9,7 @@ pub mod preset_file_naming;
 pub mod repositories;
 pub mod reverse_jsonl;
 pub mod sillytavern_sorting;
+pub mod sqlite;
 
 pub use file_system::DataDirectory;
 pub use repositories::{
