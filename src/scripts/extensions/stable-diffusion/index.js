@@ -5005,7 +5005,9 @@ async function sendMessage(prompt, image, generationType, additionalNegativePref
     });
     await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, messageId, 'extension');
     await context.saveChat();
-    context.scrollOnMediaLoad({ defer: true });
+    if (context.chat[messageId] === message) {
+        context.scrollOnMediaLoad({ defer: true });
+    }
 }
 
 /**

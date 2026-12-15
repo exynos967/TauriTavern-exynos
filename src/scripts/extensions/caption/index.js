@@ -224,7 +224,9 @@ async function sendCaptionedMessage(caption, image, mimeType) {
     });
     await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId);
     await context.saveChat();
-    context.scrollOnMediaLoad({ defer: true });
+    if (context.chat[messageId] === message) {
+        context.scrollOnMediaLoad({ defer: true });
+    }
 }
 
 /**
