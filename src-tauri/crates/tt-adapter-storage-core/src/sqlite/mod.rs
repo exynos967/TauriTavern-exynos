@@ -107,17 +107,114 @@ fn open_reader_connection(db_path: &Path) -> Result<Connection, DomainError> {
     Ok(conn)
 }
 
-fn checkpoint_connection_truncate(conn: &Connection) -> Result<(), DomainError> {
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-        .map_err(|error| map_sqlite_error("Failed to checkpoint SQLite WAL", error))
-}
+/// Validates that an on-disk SQLite file (e.g. a staged snapshot or archive
+/// candidate) has a valid SQLite header, passes `PRAGMA quick_check`, and has a
+/// compatible `user_version` (`<= SCHEMA_VERSION`).
+pub fn verify_sqlite_file_integrity(db_path: &Path) -> Result<(), DomainError> {
+    let mut header = [0u8; 16];
+    let mut file = fs::File::open(db_path).map_err(|error| {
+        DomainError::InvalidData(format!(
+            "Failed to open SQLite file {}: {}",
+            db_path.display(),
+            error
+        ))
+    })?;
+    use std::io::Read as _;
+    file.read_exact(&mut header).map_err(|error| {
+        DomainError::InvalidData(format!(
+            "Invalid or truncated SQLite file {}: {}",
+            db_path.display(),
+            error
+        ))
+    })?;
+    if &header != b"SQLite format 3\0" {
+        return Err(DomainError::InvalidData(format!(
+            "File is not a valid SQLite 3 database: {}",
+            db_path.display()
+        )));
+    }
+    drop(file);
 
-fn remove_sidecar_files(db_path: &Path) {
-    for sidecar in sqlite_sidecar_paths(db_path) {
-        if sidecar.exists() {
-            let _ = fs::remove_file(&sidecar);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags)
+        .map_err(|error| map_sqlite_error("Failed to open staged SQLite file", error))?;
+    let user_version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| map_sqlite_error("Failed to read staged SQLite user_version", error))?;
+    if user_version > schema::SCHEMA_VERSION {
+        return Err(DomainError::InvalidData(format!(
+            "Unsupported SQLite schema version {} (max supported: {})",
+            user_version,
+            schema::SCHEMA_VERSION
+        )));
+    }
+    let status: String = conn
+        .pragma_query_value(None, "quick_check", |row| row.get(0))
+        .map_err(|error| map_sqlite_error("Failed to run staged SQLite quick_check", error))?;
+    if !status.eq_ignore_ascii_case("ok") {
+        return Err(DomainError::InvalidData(format!(
+            "SQLite integrity check failed: {}",
+            status
+        )));
+    }
+    // Ensure required core tables exist when schema has been initialized.
+    if user_version > 0 {
+        for required_table in ["schema_meta", "chats", "chat_messages", "settings_sections"] {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [required_table],
+                    |row| row.get(0),
+                )
+                .map(Some)
+                .or_else(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })
+                .map_err(|error| {
+                    map_sqlite_error("Failed to inspect staged SQLite schema", error)
+                })?;
+            if exists.is_none() {
+                return Err(DomainError::InvalidData(format!(
+                    "Staged SQLite database is missing required table '{}'",
+                    required_table
+                )));
+            }
         }
     }
+    Ok(())
+}
+
+fn checkpoint_connection_truncate(conn: &Connection) -> Result<(), DomainError> {
+    let (busy, log, checkpointed): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|error| map_sqlite_error("Failed to checkpoint SQLite WAL", error))?;
+    // `log == -1` indicates WAL mode is not active (nothing to checkpoint).
+    if busy != 0 || (log > 0 && checkpointed != log) {
+        return Err(DomainError::InvalidData(format!(
+            "SQLite WAL checkpoint did not complete (busy={busy}, log={log}, checkpointed={checkpointed})"
+        )));
+    }
+    Ok(())
+}
+
+fn remove_sidecar_files(db_path: &Path) -> Result<(), DomainError> {
+    for sidecar in sqlite_sidecar_paths(db_path) {
+        match fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(DomainError::InternalError(format!(
+                    "Failed to remove SQLite sidecar {}: {}",
+                    sidecar.display(),
+                    error
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Primary SQLite WAL storage engine shared by `tt-adapter-storage-core` and
@@ -262,13 +359,16 @@ impl SqliteLibrary {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, DomainError> + Send + 'static,
     {
-        let _guard = self.maintenance.clone().read_owned().await;
+        let guard = self.maintenance.clone().read_owned().await;
         let this = Arc::clone(self);
-        tokio::task::spawn_blocking(move || this.with_read(f))
-            .await
-            .map_err(|error| {
-                DomainError::InternalError(format!("SQLite read task failed: {}", error))
-            })?
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            this.with_read(f)
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("SQLite read task failed: {}", error))
+        })?
     }
 
     pub async fn write_async<T, F>(self: &Arc<Self>, f: F) -> Result<T, DomainError>
@@ -276,13 +376,16 @@ impl SqliteLibrary {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, DomainError> + Send + 'static,
     {
-        let _guard = self.maintenance.clone().read_owned().await;
+        let guard = self.maintenance.clone().read_owned().await;
         let this = Arc::clone(self);
-        tokio::task::spawn_blocking(move || this.with_write(f))
-            .await
-            .map_err(|error| {
-                DomainError::InternalError(format!("SQLite write task failed: {}", error))
-            })?
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            this.with_write(f)
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("SQLite write task failed: {}", error))
+        })?
     }
 
     pub async fn tx_async<T, F>(self: &Arc<Self>, f: F) -> Result<T, DomainError>
@@ -290,13 +393,14 @@ impl SqliteLibrary {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T, DomainError> + Send + 'static,
     {
-        let _guard = self.maintenance.clone().read_owned().await;
+        let guard = self.maintenance.clone().read_owned().await;
         let this = Arc::clone(self);
-        tokio::task::spawn_blocking(move || this.with_tx(f))
-            .await
-            .map_err(|error| {
-                DomainError::InternalError(format!("SQLite tx task failed: {}", error))
-            })?
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            this.with_tx(f)
+        })
+        .await
+        .map_err(|error| DomainError::InternalError(format!("SQLite tx task failed: {}", error)))?
     }
 
     /// Reads a value from `schema_meta`.
@@ -348,7 +452,7 @@ impl SqliteLibrary {
     }
 
     /// Produces a standalone, consistent, compacted SQLite snapshot at `dest_path`
-    /// via `VACUUM INTO`.
+    /// via staged `VACUUM INTO`, verifying integrity before publishing.
     pub fn vacuum_into_snapshot(&self, dest_path: &Path) -> Result<(), DomainError> {
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent).map_err(|error| {
@@ -359,8 +463,29 @@ impl SqliteLibrary {
                 ))
             })?;
         }
+        let staged_path = crate::file_system::unique_temp_path(dest_path);
+        let staged_str = staged_path.to_str().ok_or_else(|| {
+            DomainError::InvalidData(format!(
+                "Snapshot destination path is not valid UTF-8: {}",
+                staged_path.display()
+            ))
+        })?;
+        let build_result = self.with_write(|conn| {
+            conn.execute("VACUUM INTO ?1", [staged_str])
+                .map_err(|error| map_sqlite_error("Failed to run VACUUM INTO snapshot", error))?;
+            Ok(())
+        });
+        if let Err(error) = build_result {
+            let _ = fs::remove_file(&staged_path);
+            return Err(error);
+        }
+        if let Err(error) = verify_sqlite_file_integrity(&staged_path) {
+            let _ = fs::remove_file(&staged_path);
+            return Err(error);
+        }
         if dest_path.exists() {
             fs::remove_file(dest_path).map_err(|error| {
+                let _ = fs::remove_file(&staged_path);
                 DomainError::InternalError(format!(
                     "Failed to clear existing snapshot file {}: {}",
                     dest_path.display(),
@@ -368,22 +493,23 @@ impl SqliteLibrary {
                 ))
             })?;
         }
-        let dest_str = dest_path.to_str().ok_or_else(|| {
-            DomainError::InvalidData(format!(
-                "Snapshot destination path is not valid UTF-8: {}",
-                dest_path.display()
+        fs::rename(&staged_path, dest_path).map_err(|error| {
+            let _ = fs::remove_file(&staged_path);
+            DomainError::InternalError(format!(
+                "Failed to publish snapshot {}: {}",
+                dest_path.display(),
+                error
             ))
-        })?;
-        self.with_write(|conn| {
-            conn.execute("VACUUM INTO ?1", [dest_str])
-                .map_err(|error| map_sqlite_error("Failed to run VACUUM INTO snapshot", error))?;
-            Ok(())
         })
     }
 
     /// Closes all pooled readers and the writer connection, checkpointing WAL
     /// and removing sidecar files so external maintenance (Archive/Sync) can
     /// safely replace `library.db` even on Windows.
+    ///
+    /// Fails fast if `PRAGMA wal_checkpoint(TRUNCATE)` reports `busy != 0` or
+    /// incomplete checkpointing; sidecar files are never removed unless
+    /// checkpointing succeeded.
     pub fn close_all_connections(&self) -> Result<(), DomainError> {
         {
             let mut pool = self.readers.lock().map_err(|_| {
@@ -395,12 +521,14 @@ impl SqliteLibrary {
             let mut writer = self.writer.lock().map_err(|_| {
                 DomainError::InternalError("SQLite writer mutex poisoned".to_string())
             })?;
+            if let Some(conn) = writer.as_ref() {
+                checkpoint_connection_truncate(conn)?;
+            }
             if let Some(conn) = writer.take() {
-                let _ = checkpoint_connection_truncate(&conn);
                 drop(conn);
             }
         }
-        remove_sidecar_files(&self.db_path);
+        remove_sidecar_files(&self.db_path)?;
         self.reopen_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -425,7 +553,8 @@ impl SqliteLibrary {
 
     /// Acquires the exclusive maintenance write lock (waiting for in-flight
     /// reads/writes) and either closes all connections (`close = true`) or
-    /// truncates the WAL (`close = false`).
+    /// truncates the WAL (`close = false`). The lock is held by the blocking
+    /// task until completion and returned to the caller only on success.
     pub async fn prepare_maintenance_async(
         self: &Arc<Self>,
         close: bool,
@@ -434,17 +563,17 @@ impl SqliteLibrary {
         let guard = self.maintenance.clone().write_owned().await;
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            if close {
+            let outcome = if close {
                 this.close_all_connections()
             } else {
                 this.checkpoint_truncate(preserve_mtime)
-            }
+            };
+            outcome.map(|()| guard)
         })
         .await
         .map_err(|error| {
             DomainError::InternalError(format!("SQLite maintenance task failed: {}", error))
-        })??;
-        Ok(guard)
+        })?
     }
 
     /// Non-blocking maintenance lock acquisition for Sync (fail-fast if busy).
@@ -460,17 +589,17 @@ impl SqliteLibrary {
         })?;
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            if close {
+            let outcome = if close {
                 this.close_all_connections()
             } else {
                 this.checkpoint_truncate(preserve_mtime)
-            }
+            };
+            outcome.map(|()| guard)
         })
         .await
         .map_err(|error| {
             DomainError::InternalError(format!("SQLite maintenance task failed: {}", error))
-        })??;
-        Ok(guard)
+        })?
     }
 }
 
@@ -588,6 +717,109 @@ mod tests {
         assert_eq!(
             library.get_meta("probe").expect("read meta"),
             Some("ok".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_async_read_holds_maintenance_lock_until_blocking_task_exits() {
+        use std::sync::Barrier;
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open library");
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let entered_bg = Arc::clone(&entered);
+        let release_bg = Arc::clone(&release);
+
+        let lib_read = Arc::clone(&library);
+        let read_handle = tokio::spawn(async move {
+            lib_read
+                .read_async(move |_conn| {
+                    entered_bg.wait();
+                    release_bg.wait();
+                    Ok(())
+                })
+                .await
+        });
+
+        // Wait deterministically until the blocking thread is inside `with_read`.
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("join entered barrier");
+
+        // Cancel the outer future while the blocking task is still mid-flight.
+        read_handle.abort();
+        let _ = read_handle.await;
+
+        // Maintenance must STILL see the read lock held by the blocking task.
+        let busy = library.try_prepare_maintenance_async(true, false).await;
+        assert!(
+            matches!(busy, Err(DomainError::InvalidData(_))),
+            "maintenance must be blocked until cancelled blocking task actually exits"
+        );
+
+        // Release the blocking task and verify maintenance can now acquire cleanly.
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("join release barrier");
+
+        let guard = library
+            .prepare_maintenance_async(true, false)
+            .await
+            .expect("maintenance succeeds after blocking read exits");
+        drop(guard);
+        library.reopen_and_verify().expect("reopen succeeds");
+    }
+
+    #[test]
+    fn busy_reader_blocks_checkpoint_and_close_without_removing_wal() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open library");
+        library.set_meta("k1", "v1").expect("write k1");
+        library
+            .checkpoint_truncate(false)
+            .expect("initial checkpoint");
+
+        // Hold an active WAL read snapshot on an external reader connection.
+        let external_reader =
+            open_reader_connection(library.db_path()).expect("open external reader");
+        external_reader
+            .execute_batch("BEGIN DEFERRED; SELECT value FROM schema_meta WHERE key = 'k1';")
+            .expect("pin WAL snapshot");
+
+        // Commit a new write into the WAL while the old snapshot is pinned.
+        library.set_meta("k2", "v2_in_wal").expect("write k2");
+        let wal_path = sqlite_sidecar_paths(library.db_path())[0].clone();
+        assert!(
+            wal_path.exists() && fs::metadata(&wal_path).expect("wal stat").len() > 0,
+            "WAL must contain uncheckpointed frames"
+        );
+
+        // Both checkpoint_truncate and close_all_connections MUST fail fast
+        // and MUST NOT delete the WAL sidecar.
+        let cp_err = library.checkpoint_truncate(false);
+        assert!(matches!(cp_err, Err(DomainError::InvalidData(_))));
+        let close_err = library.close_all_connections();
+        assert!(matches!(close_err, Err(DomainError::InvalidData(_))));
+        assert!(
+            wal_path.exists() && fs::metadata(&wal_path).expect("wal stat").len() > 0,
+            "WAL sidecar must remain intact after failed checkpoint"
+        );
+
+        // Release the external reader and verify checkpoint + close + reopen preserve k2.
+        external_reader
+            .execute_batch("ROLLBACK;")
+            .expect("release snapshot");
+        drop(external_reader);
+
+        library
+            .close_all_connections()
+            .expect("close succeeds once reader releases");
+        library.reopen_and_verify().expect("reopen succeeds");
+        assert_eq!(
+            library.get_meta("k2").expect("read k2"),
+            Some("v2_in_wal".to_string())
         );
     }
 }
