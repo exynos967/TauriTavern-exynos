@@ -23,13 +23,12 @@ LAN Sync 与远端 TT-Sync 共用 v2 的数据集、计划、传输和提交语�
 - 每个文件原子发布并保留修改时间；增量判断依赖文件大小和修改时间。失败后已完成的文件保留，重试重新扫描并计算计划，不提供 bundle 字节级断点续传。
 - 成功或部分失败导致本地数据变化时，必须刷新相关运行时缓存。能力、权限或数据集版本不满足要求时，在用户数据写入前失败；Sync Panel 要求 bundle 与 zstd 支持。
 
-## TriviumDB数据库
+## 主存储与 TriviumDB 维护锁
 
-`extensions.databases` 以 namespace 为同步和提交单位，整体保留或替换数据库，不合并记录。默认范围不包含，Full 包含；两端均需支持此 scope。
+同步与 Data Archive 共用统一数据库维护锁（`DatabaseMaintenanceGuard`），覆盖扫描到发布的整个窗口，同时协调 SQLite 主存储（`_tauritavern/library.db`）与 TriviumDB：
 
-`Exact` 以源端为准；`PreferNewer` 比较维护前文件组的最大修改时间，仅在目标严格较新时保留目标。Incremental 保留目标独有的 namespace，Mirror 删除它们。
-
-同步和归档共用数据库维护锁，覆盖扫描到发布。发送端 flush 后读取原文件，接收端关闭实例并收齐文件后整体发布。调用方的句柄生命周期见 [Database API](../API/Database.md#维护错误与数据迁移)。
+- SQLite 维护锁在导出/发送前执行 WAL checkpoint 并生成一致快照，自动排除 `-wal`/`-shm`/`-journal` sidecar、`legacy-flat-backup-*` 与 `.staging` 目录；接收替换或导入后经 `ServiceCacheReconciler` 原子 `reopen_and_verify()` 校验完整性，并对外部导入的旧平面数据执行原子叠加导入与清理。
+- `extensions.databases`（TriviumDB）以 namespace 为同步和提交单位，整体保留或替换数据库，不合并记录。默认范围不包含，Full 包含；两端均需支持此 scope。`Exact` 以源端为准；`PreferNewer` 比较维护前文件组的最大修改时间，仅在目标严格较新时保留目标。Incremental 保留目标独有的 namespace，Mirror 删除它们。调用方的句柄生命周期见 [Database API](../API/Database.md#维护错误与数据迁移)。
 
 ## 独立设置范围
 

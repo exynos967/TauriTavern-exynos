@@ -441,6 +441,9 @@ TauriTavern 第一方功能在所有平台直接使用同一个原生剪贴板�
    - 没有 CORS 的跨域图片也能保存；地址没有扩展名时，按响应类型补上扩展名。
    - 同源 iframe（包括 srcdoc）中的图片和 `a[download]` 都能保存。
    - 页面对该次 `contextmenu` 调用 `preventDefault()` 时，不出现确认框。
+6. **第三方扩展薄兼容壳自动化冒烟**（`tests/webview/third-party-compat.test.mjs`）
+   - 覆盖 `window.__TAURITAVERN__` ABI v2、全局 shim（`window.$` / `window.jQuery` / `window._` / `window.toastr` / `window.Handlebars` / 按需 `window.hljs`）、`SillyTavern.getContext()`、`eventSource`、`$.ajax` 以及冷路径 `/api/*` 与 `/proxy/*` 懒路由组（经 `router.lazy(...)` 首次命中按需加载，不拉入冷启主包）。
+   - 三大内置第一方 React 扩展（`mcp-manager`、`agent-system`、`in-app-agent`）在冷启主壳中采用零 React 静态导入的纯 DOM 壳，展开抽屉/开启助手/启用 Agent 模式时动态加载 React 与 UI chunk。
 
 任何涉及第 3/4 节契约的改动，都必须至少跑通以上 smoke tests。
 
