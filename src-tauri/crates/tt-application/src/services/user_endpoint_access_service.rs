@@ -2,19 +2,19 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tt_ports::repositories::grant_repository::GrantRepository;
-use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
+use tt_ports::settings::HttpClientPoolRuntime;
 
 use crate::services::user_grants::{GrantList, UserGrants};
 
 pub struct UserEndpointAccessService {
     grants: GrantList,
-    runtime: Arc<dyn UserEndpointGrantRuntime>,
+    runtime: Arc<dyn HttpClientPoolRuntime>,
 }
 
 impl UserEndpointAccessService {
     pub async fn initialize(
         repository: Arc<dyn GrantRepository>,
-        runtime: Arc<dyn UserEndpointGrantRuntime>,
+        runtime: Arc<dyn HttpClientPoolRuntime>,
     ) -> Self {
         let grants = GrantList::load("user endpoint", repository).await;
         runtime.allow_user_endpoints(&grants.all().await);
@@ -46,7 +46,21 @@ mod tests {
     #[derive(Default)]
     struct RecordingRuntime(Mutex<HashSet<String>>);
 
-    impl UserEndpointGrantRuntime for RecordingRuntime {
+    impl HttpClientPoolRuntime for RecordingRuntime {
+        fn validate_request_proxy_settings(
+            &self,
+            _settings: &tt_domain::models::settings::RequestProxySettings,
+        ) -> Result<(), tt_domain::errors::DomainError> {
+            Ok(())
+        }
+
+        fn apply_request_proxy_settings(
+            &self,
+            _settings: &tt_domain::models::settings::RequestProxySettings,
+        ) -> Result<(), tt_domain::errors::DomainError> {
+            Ok(())
+        }
+
         fn allow_user_endpoints(&self, endpoints: &[String]) {
             self.0.lock().unwrap().extend(endpoints.iter().cloned());
         }

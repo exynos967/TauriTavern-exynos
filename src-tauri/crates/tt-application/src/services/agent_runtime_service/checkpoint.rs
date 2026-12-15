@@ -391,7 +391,7 @@ impl AgentRuntimeService {
         let invocation = &mut frame.prepared.invocation;
         invocation.status = AgentInvocationStatus::Running;
         invocation.updated_at = Utc::now();
-        self.invocation_repository
+        self.workspace_repository
             .save_invocation(invocation)
             .await?;
         self.event(
@@ -408,13 +408,13 @@ impl AgentRuntimeService {
         .await?;
         if let Some(task_id) = &frame.prepared.delegation_task_id {
             let mut task = self
-                .invocation_repository
+                .workspace_repository
                 .load_task(&invocation.run_id, task_id)
                 .await?;
             task.status = AgentTaskStatus::Running;
             task.error = None;
             task.updated_at = Utc::now();
-            self.invocation_repository.save_task(&task).await?;
+            self.workspace_repository.save_task(&task).await?;
         }
         Ok(())
     }

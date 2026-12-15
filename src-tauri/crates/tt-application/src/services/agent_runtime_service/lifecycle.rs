@@ -323,10 +323,10 @@ impl AgentRuntimeService {
             .await?;
         let timeline_projection = if dto.include_timeline_projection {
             let invocations = self
-                .invocation_repository
+                .workspace_repository
                 .list_invocations(&dto.run_id)
                 .await?;
-            let tasks = self.invocation_repository.list_tasks(&dto.run_id).await?;
+            let tasks = self.workspace_repository.list_tasks(&dto.run_id).await?;
             Some(build_run_timeline_projection(&invocations, &tasks)?)
         } else {
             None

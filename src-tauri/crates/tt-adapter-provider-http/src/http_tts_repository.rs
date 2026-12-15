@@ -251,7 +251,7 @@ mod tests {
     use tt_ports::repositories::tts_repository::{
         GoogleGeminiTtsRequest, OpenAiTtsRequest, TtsRepository, TtsRequest, VolcengineTtsRequest,
     };
-    use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
+    use tt_ports::settings::HttpClientPoolRuntime;
 
     #[tokio::test]
     async fn addresses_the_page_chose_need_approval() {

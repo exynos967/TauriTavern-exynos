@@ -20,7 +20,6 @@ use tt_domain::models::agent::{
     WorkspaceInputManifest, WorkspaceManifest, WorkspacePath, WorkspaceRootCommit,
     WorkspaceRootLifecycle, WorkspaceRootMount, WorkspaceRootScope, WorkspaceRootSpec,
 };
-use tt_ports::repositories::agent_invocation_repository::AgentInvocationRepository;
 use tt_ports::repositories::agent_run_repository::{
     AgentRunEventReadQuery, AgentRunListCursor, AgentRunListQuery, AgentRunRepository,
 };

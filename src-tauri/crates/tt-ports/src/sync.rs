@@ -1,5 +1,7 @@
 use async_trait::async_trait;
+use tt_contracts::lan_discovery::LanDiscoveredDevice;
 use tt_contracts::sync::{SyncExecutionFailure, SyncExecutionReport, SyncJob, SyncJobEvent};
+use tt_contracts::sync_automation::{SyncAutomationStatus, SyncAutomationToastEvent};
 use tt_domain::errors::DomainError;
 use tt_domain::models::tt_sync::{TtSyncIdentity, TtSyncPairedServer};
 use ttsync_contract::pair::{PairCompleteRequest, PairCompleteResponse, PairUri};
@@ -15,8 +17,16 @@ pub trait SyncJobExecutor: Send + Sync {
     async fn execute(&self, job: SyncJob) -> Result<SyncExecutionReport, SyncExecutionFailure>;
 }
 
-pub trait SyncJobEventPublisher: Send + Sync {
+#[async_trait]
+pub trait SyncHostEvents: Send + Sync {
     fn publish_sync_job(&self, event: SyncJobEvent);
+    fn publish_automation_status(&self, status: SyncAutomationStatus);
+    fn publish_automation_toast(&self, event: SyncAutomationToastEvent);
+    fn report_lan_server_error(&self, message: String);
+    fn pairing_completed(&self);
+    /// Acquire or release host resources required for multicast reception.
+    async fn set_lan_discovery_enabled(&self, enabled: bool) -> Result<(), DomainError>;
+    fn publish_lan_devices_changed(&self, devices: Vec<LanDiscoveredDevice>);
 }
 
 #[async_trait]

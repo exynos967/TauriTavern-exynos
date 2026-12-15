@@ -12,8 +12,8 @@ use tt_adapter_storage_core::file_system::DataDirectory;
 use tt_adapter_storage_core::validate_user_settings_blocking;
 use tt_domain::errors::DomainError;
 use tt_ports::data_archive::{
-    DataArchiveFileGateway, DataRootInitializer, ExportArchiveExecutionRequest,
-    ImportArchiveExecutionRequest, UserBackupArchiveExecutionRequest, UserBackupArchiveTarget,
+    DataArchiveFileGateway, ExportArchiveExecutionRequest, ImportArchiveExecutionRequest,
+    UserBackupArchiveExecutionRequest, UserBackupArchiveTarget,
 };
 
 const EXPORT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
@@ -37,6 +37,7 @@ impl TauriDataArchiveFileGateway {
     }
 }
 
+#[async_trait]
 impl DataArchiveFileGateway for TauriDataArchiveFileGateway {
     fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
         let incoming_dir = self
@@ -172,12 +173,7 @@ impl DataArchiveFileGateway for TauriDataArchiveFileGateway {
             }
         })
     }
-}
 
-pub(crate) struct DataDirectoryDataRootInitializer;
-
-#[async_trait]
-impl DataRootInitializer for DataDirectoryDataRootInitializer {
     async fn initialize_data_root(&self, data_root: &Path) -> Result<(), DomainError> {
         DataDirectory::new(data_root.to_path_buf())
             .initialize()

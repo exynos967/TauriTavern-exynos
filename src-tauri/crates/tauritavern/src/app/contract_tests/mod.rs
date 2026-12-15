@@ -77,9 +77,7 @@ use tt_ports::mcp::{
     McpCallIssue, McpCallOutcome, McpDiscoveredTool, McpDiscoveryResult, McpGateway,
     McpKnownResponse, McpTextContent, McpToolCallResult,
 };
-use tt_ports::repositories::agent_invocation_repository::AgentInvocationRepository;
 use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
-use tt_ports::repositories::agent_profile_storage_health_repository::AgentProfileStorageHealthRepository;
 use tt_ports::repositories::agent_run_repository::{AgentRunEventReadQuery, AgentRunRepository};
 use tt_ports::repositories::agent_workspace_lifecycle_repository::AgentWorkspaceLifecycleRepository;
 use tt_ports::repositories::chat_repository::ChatRepository;
@@ -381,16 +379,12 @@ fn agent_runtime_fixture_with_shell(
         default_user.join("backups"),
         aliases,
     ));
-    let profile_file_repository = Arc::new(FileAgentProfileRepository::new(
-        root.join("_tauritavern/agent-profiles"),
-    ));
-    let profile_repository: Arc<dyn AgentProfileRepository> = profile_file_repository.clone();
-    let profile_health_repository: Arc<dyn AgentProfileStorageHealthRepository> =
-        profile_file_repository;
+    let profile_repository: Arc<dyn AgentProfileRepository> = Arc::new(
+        FileAgentProfileRepository::new(root.join("_tauritavern/agent-profiles")),
+    );
     let preset_repository = Arc::new(TestPresetRepository::default());
     let profile_service = Arc::new(AgentProfileService::new(
         profile_repository,
-        profile_health_repository,
         preset_repository.clone(),
         file_agent_repository.clone(),
     ));
@@ -428,7 +422,6 @@ fn agent_runtime_fixture_with_shell(
         agent_repository.clone() as Arc<dyn AgentRunRepository>,
         file_agent_repository.clone()
             as Arc<dyn tt_ports::repositories::agent_session_repository::AgentSessionRepository>,
-        file_agent_repository.clone() as Arc<dyn AgentInvocationRepository>,
         file_agent_repository.clone() as Arc<dyn WorkspaceRepository>,
         chat_file_repository.clone() as Arc<dyn ChatRepository>,
         chat_file_repository.clone() as Arc<dyn GroupChatRepository>,

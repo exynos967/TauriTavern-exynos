@@ -14,15 +14,6 @@ use tt_domain::models::data_archive::{DataArchiveImportFailure, DataArchiveLocal
 
 use super::*;
 
-struct UnusedInitializer;
-
-#[async_trait]
-impl DataRootInitializer for UnusedInitializer {
-    async fn initialize_data_root(&self, _data_root: &Path) -> Result<(), DomainError> {
-        unreachable!()
-    }
-}
-
 use crate::test_support::TestReconciler;
 
 #[derive(Default)]
@@ -119,6 +110,7 @@ impl DataArchiveExecutor for RecordingExecutor {
 struct RecordingFiles {
     import_request: Mutex<Option<ImportArchiveExecutionRequest>>,
     export_request: Mutex<Option<ExportArchiveExecutionRequest>>,
+    data_roots: Mutex<Vec<PathBuf>>,
     cleaned_directories: Mutex<Vec<PathBuf>>,
     cleaned_exports: Mutex<Vec<PathBuf>>,
     cleanup_finished: tokio::sync::Notify,
@@ -140,6 +132,7 @@ impl RecordingFiles {
     }
 }
 
+#[async_trait]
 impl DataArchiveFileGateway for RecordingFiles {
     fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
         unreachable!()
@@ -195,15 +188,7 @@ impl DataArchiveFileGateway for RecordingFiles {
         self.cleanup_finished.notify_one();
         Ok(())
     }
-}
 
-#[derive(Default)]
-struct RecordingInitializer {
-    data_roots: Mutex<Vec<PathBuf>>,
-}
-
-#[async_trait]
-impl DataRootInitializer for RecordingInitializer {
     async fn initialize_data_root(&self, data_root: &Path) -> Result<(), DomainError> {
         self.data_roots
             .lock()
@@ -261,7 +246,6 @@ async fn start_import_runs_executor_initializer_reconciler_and_cleanup() {
         archive_path: PathBuf::from("/tmp/import.archive"),
         workspace_root: workspace_root.clone(),
     }));
-    let initializer = Arc::new(RecordingInitializer::default());
     let reconciler = Arc::new(RecordingReconciler::default());
     let service = DataArchiveService::new(
         test_database_service(),
@@ -272,7 +256,6 @@ async fn start_import_runs_executor_initializer_reconciler_and_cleanup() {
             "alice",
         )),
         files.clone(),
-        initializer.clone(),
         reconciler.clone(),
     );
 
@@ -294,7 +277,7 @@ async fn start_import_runs_executor_initializer_reconciler_and_cleanup() {
         vec![workspace_root]
     );
     assert_eq!(
-        *initializer
+        *files
             .data_roots
             .lock()
             .expect("lock initialized data roots"),
@@ -316,7 +299,6 @@ async fn start_import_with_no_local_mutation_skips_initializer_and_reconciler() 
         archive_path: PathBuf::from("/tmp/import.archive"),
         workspace_root,
     }));
-    let initializer = Arc::new(RecordingInitializer::default());
     let reconciler = Arc::new(RecordingReconciler::default());
     let service = DataArchiveService::new(
         test_database_service(),
@@ -327,7 +309,6 @@ async fn start_import_with_no_local_mutation_skips_initializer_and_reconciler() 
             "alice",
         )),
         files.clone(),
-        initializer.clone(),
         reconciler.clone(),
     );
 
@@ -339,7 +320,7 @@ async fn start_import_with_no_local_mutation_skips_initializer_and_reconciler() 
         wait_for_job_cleanup(&service, &files, &job_id, DATA_ARCHIVE_STATE_COMPLETED).await;
     assert_eq!(status.local_applied, None);
     assert!(
-        initializer
+        files
             .data_roots
             .lock()
             .expect("lock initialized data roots")
@@ -364,7 +345,6 @@ async fn partial_import_failure_initializes_reconciles_and_reports_local_mutatio
         archive_path: PathBuf::from("/tmp/import.archive"),
         workspace_root,
     }));
-    let initializer = Arc::new(RecordingInitializer::default());
     let reconciler = Arc::new(RecordingReconciler::default());
     let local_applied = import_local_applied();
     let service = DataArchiveService::new(
@@ -376,7 +356,6 @@ async fn partial_import_failure_initializes_reconciles_and_reports_local_mutatio
             local_applied,
         )),
         files.clone(),
-        initializer.clone(),
         reconciler.clone(),
     );
 
@@ -410,7 +389,7 @@ async fn partial_import_failure_initializes_reconciles_and_reports_local_mutatio
         "absent reconcile_error must be omitted from status JSON"
     );
     assert_eq!(
-        *initializer
+        *files
             .data_roots
             .lock()
             .expect("lock initialized data roots"),
@@ -431,7 +410,6 @@ async fn partial_import_cancel_initializes_reconciles_and_reports_local_mutation
         archive_path: PathBuf::from("/tmp/import.archive"),
         workspace_root: PathBuf::from("/tmp/tauritavern-partial-cancel-workspace"),
     }));
-    let initializer = Arc::new(RecordingInitializer::default());
     let reconciler = Arc::new(RecordingReconciler::default());
     let local_applied = import_local_applied();
     let service = DataArchiveService::new(
@@ -443,7 +421,6 @@ async fn partial_import_cancel_initializes_reconciles_and_reports_local_mutation
             local_applied,
         )),
         files.clone(),
-        initializer.clone(),
         reconciler.clone(),
     );
 
@@ -455,7 +432,7 @@ async fn partial_import_cancel_initializes_reconciles_and_reports_local_mutation
         wait_for_job_cleanup(&service, &files, &job_id, DATA_ARCHIVE_STATE_CANCELLED).await;
     assert_eq!(status.local_applied, Some(local_applied.into()));
     assert_eq!(
-        *initializer
+        *files
             .data_roots
             .lock()
             .expect("lock initialized data roots"),
@@ -486,7 +463,6 @@ async fn partial_import_failure_reports_reconcile_error() {
             local_applied,
         )),
         files.clone(),
-        Arc::new(RecordingInitializer::default()),
         TestReconciler::failing("cache stale"),
     );
 
@@ -541,7 +517,6 @@ async fn start_export_cleans_partial_archive_on_failure() {
             "boom".to_string(),
         ))),
         files.clone(),
-        Arc::new(UnusedInitializer),
         TestReconciler::unused(),
     );
 
@@ -569,7 +544,6 @@ async fn export_artifact_is_claimed_once_and_disposed_when_delivery_ends() {
         tokio::runtime::Handle::current(),
         Arc::new(RecordingExecutor::default()),
         Arc::new(RecordingFiles::default()),
-        Arc::new(UnusedInitializer),
         TestReconciler::unused(),
     );
     let completed_status = service.get_status("job-1").expect("completed status");

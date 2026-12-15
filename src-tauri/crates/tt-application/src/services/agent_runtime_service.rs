@@ -22,7 +22,6 @@ use tt_domain::models::agent::{
 };
 use tt_domain::models::skill::SkillIndexEntry;
 use tt_domain::models::tool::{InvocationToolSnapshot, ToolCatalog, ToolTurnContract};
-use tt_ports::repositories::agent_invocation_repository::AgentInvocationRepository;
 use tt_ports::repositories::agent_run_repository::AgentRunRepository;
 use tt_ports::repositories::agent_session_repository::AgentSessionRepository;
 use tt_ports::repositories::chat_repository::ChatRepository;
@@ -263,7 +262,6 @@ struct PreparedInvocationTools {
 pub struct AgentRuntimeService {
     run_repository: Arc<dyn AgentRunRepository>,
     session_repository: Arc<dyn AgentSessionRepository>,
-    invocation_repository: Arc<dyn AgentInvocationRepository>,
     workspace_repository: Arc<dyn WorkspaceRepository>,
     chat_repository: Arc<dyn ChatRepository>,
     group_chat_repository: Arc<dyn GroupChatRepository>,
@@ -294,7 +292,6 @@ impl AgentRuntimeService {
     pub fn new(
         run_repository: Arc<dyn AgentRunRepository>,
         session_repository: Arc<dyn AgentSessionRepository>,
-        invocation_repository: Arc<dyn AgentInvocationRepository>,
         workspace_repository: Arc<dyn WorkspaceRepository>,
         chat_repository: Arc<dyn ChatRepository>,
         group_chat_repository: Arc<dyn GroupChatRepository>,
@@ -320,7 +317,6 @@ impl AgentRuntimeService {
         Self {
             run_repository,
             session_repository,
-            invocation_repository,
             workspace_repository,
             chat_repository,
             group_chat_repository,

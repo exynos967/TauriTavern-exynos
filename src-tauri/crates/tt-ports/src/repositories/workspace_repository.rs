@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use tt_domain::errors::DomainError;
 use tt_domain::models::agent::profile::ResolvedAgentProfile;
-use tt_domain::models::agent::{AgentRun, WorkspaceManifest, WorkspacePersistentChangeSet};
+use tt_domain::models::agent::{
+    AgentInvocation, AgentRun, AgentTaskRecord, WorkspaceManifest, WorkspacePersistentChangeSet,
+};
 
 #[async_trait]
 pub trait WorkspaceRepository: Send + Sync {
@@ -33,4 +35,28 @@ pub trait WorkspaceRepository: Send + Sync {
         run_id: &str,
         previous_state_id: Option<&str>,
     ) -> Result<WorkspacePersistentChangeSet, DomainError>;
+
+    async fn save_invocation(&self, invocation: &AgentInvocation) -> Result<(), DomainError>;
+
+    /// Load an invocation that must already exist.
+    async fn load_invocation(
+        &self,
+        run_id: &str,
+        invocation_id: &str,
+    ) -> Result<AgentInvocation, DomainError>;
+
+    /// Load an invocation when absence is an expected control-flow branch.
+    async fn try_load_invocation(
+        &self,
+        run_id: &str,
+        invocation_id: &str,
+    ) -> Result<Option<AgentInvocation>, DomainError>;
+
+    async fn list_invocations(&self, run_id: &str) -> Result<Vec<AgentInvocation>, DomainError>;
+
+    async fn save_task(&self, task: &AgentTaskRecord) -> Result<(), DomainError>;
+
+    async fn load_task(&self, run_id: &str, task_id: &str) -> Result<AgentTaskRecord, DomainError>;
+
+    async fn list_tasks(&self, run_id: &str) -> Result<Vec<AgentTaskRecord>, DomainError>;
 }

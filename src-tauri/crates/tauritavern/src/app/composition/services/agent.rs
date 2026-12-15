@@ -57,7 +57,6 @@ pub(super) fn build(
     } = dependencies;
     let agent_profile_service = Arc::new(AgentProfileService::new(
         repositories.agent_profile_repository.clone(),
-        repositories.agent_profile_storage_health_repository.clone(),
         repositories.preset_repository.clone(),
         repositories.agent_session_repository.clone(),
     ));
@@ -74,7 +73,6 @@ pub(super) fn build(
     let agent_runtime_service = Arc::new(AgentRuntimeService::new(
         repositories.agent_run_repository.clone(),
         repositories.agent_session_repository.clone(),
-        repositories.agent_invocation_repository.clone(),
         repositories.workspace_repository.clone(),
         repositories.chat_repository.clone(),
         repositories.group_chat_repository.clone(),

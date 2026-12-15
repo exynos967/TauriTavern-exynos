@@ -7,12 +7,30 @@ struct RecordingHost {
 }
 
 #[async_trait]
-impl LanDiscoveryHost for RecordingHost {
-    async fn set_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
+impl SyncHostEvents for RecordingHost {
+    fn publish_sync_job(&self, _event: tt_contracts::sync::SyncJobEvent) {}
+
+    fn publish_automation_status(
+        &self,
+        _status: tt_contracts::sync_automation::SyncAutomationStatus,
+    ) {
+    }
+
+    fn publish_automation_toast(
+        &self,
+        _event: tt_contracts::sync_automation::SyncAutomationToastEvent,
+    ) {
+    }
+
+    fn report_lan_server_error(&self, _message: String) {}
+
+    fn pairing_completed(&self) {}
+
+    async fn set_lan_discovery_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
         Ok(())
     }
 
-    fn publish_changed(&self, devices: Vec<LanDiscoveredDevice>) {
+    fn publish_lan_devices_changed(&self, devices: Vec<LanDiscoveredDevice>) {
         self.snapshots.lock().unwrap().push(devices);
         self.changed.notify_one();
     }

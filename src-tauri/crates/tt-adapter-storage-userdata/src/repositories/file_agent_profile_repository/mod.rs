@@ -14,9 +14,8 @@ use tt_domain::models::agent::profile::{
     AGENT_PROFILE_KIND, AGENT_PROFILE_SCHEMA_VERSION, AgentProfileDefinition, AgentProfileId,
     AgentProfileSummary, deserialize_profile_definition,
 };
-use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
-use tt_ports::repositories::agent_profile_storage_health_repository::{
-    AgentProfileStorageHealthRepository, AgentProfileStorageIssue, AgentProfileStorageIssueKind,
+use tt_ports::repositories::agent_profile_repository::{
+    AgentProfileRepository, AgentProfileStorageIssue, AgentProfileStorageIssueKind,
     AgentProfileStorageRepairAction, AgentProfileStorageScan,
 };
 
@@ -198,10 +197,7 @@ impl AgentProfileRepository for FileAgentProfileRepository {
             }
         })
     }
-}
 
-#[async_trait]
-impl AgentProfileStorageHealthRepository for FileAgentProfileRepository {
     async fn scan_profiles(&self) -> Result<AgentProfileStorageScan, DomainError> {
         let mut files = list_files_with_extension(&self.profiles_dir(), "json").await?;
         files.sort();
@@ -420,10 +416,8 @@ mod tests {
         AgentProfileDefinition, AgentProfileId, AgentProfileInstructions, AgentRunPolicy,
         AgentSkillPolicy, AgentToolPolicy, AgentWorkspacePolicy,
     };
-    use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
-    use tt_ports::repositories::agent_profile_storage_health_repository::{
-        AgentProfileStorageHealthRepository, AgentProfileStorageIssueKind,
-        AgentProfileStorageRepairAction,
+    use tt_ports::repositories::agent_profile_repository::{
+        AgentProfileRepository, AgentProfileStorageIssueKind, AgentProfileStorageRepairAction,
     };
 
     #[tokio::test]

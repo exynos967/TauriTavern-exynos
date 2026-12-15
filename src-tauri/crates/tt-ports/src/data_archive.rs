@@ -61,6 +61,7 @@ pub trait DataArchiveExecutor: Send + Sync {
     ) -> Result<(), DomainError>;
 }
 
+#[async_trait]
 pub trait DataArchiveFileGateway: Send + Sync {
     fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError>;
     fn prepare_import_archive(
@@ -82,9 +83,5 @@ pub trait DataArchiveFileGateway: Send + Sync {
     ) -> Result<UserBackupArchiveTarget, DomainError>;
     fn cleanup_directory(&self, path: &Path);
     fn cleanup_export(&self, archive_path: &Path) -> Result<(), DomainError>;
-}
-
-#[async_trait]
-pub trait DataRootInitializer: Send + Sync {
     async fn initialize_data_root(&self, data_root: &Path) -> Result<(), DomainError>;
 }

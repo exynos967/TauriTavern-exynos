@@ -23,7 +23,7 @@ pub(crate) use ports::{
     ArchiveExportExecutionReport, ArchiveImportExecutionReport, ExportArchiveExecutionRequest,
     ImportArchiveExecutionRequest, UserBackupArchiveExecutionRequest, UserBackupArchiveTarget,
 };
-pub use ports::{DataArchiveExecutor, DataArchiveFileGateway, DataRootInitializer};
+pub use ports::{DataArchiveExecutor, DataArchiveFileGateway};
 
 pub struct CompletedExportArchive {
     pub archive_path: PathBuf,
@@ -36,7 +36,6 @@ pub struct DataArchiveService {
     runtime: TokioRuntimeHandle,
     executor: Arc<dyn DataArchiveExecutor>,
     files: Arc<dyn DataArchiveFileGateway>,
-    data_root_initializer: Arc<dyn DataRootInitializer>,
     reconciler: Arc<dyn DataChangeReconciler>,
 }
 
@@ -47,7 +46,6 @@ impl DataArchiveService {
         runtime: TokioRuntimeHandle,
         executor: Arc<dyn DataArchiveExecutor>,
         files: Arc<dyn DataArchiveFileGateway>,
-        data_root_initializer: Arc<dyn DataRootInitializer>,
         reconciler: Arc<dyn DataChangeReconciler>,
     ) -> Self {
         Self {
@@ -56,7 +54,6 @@ impl DataArchiveService {
             runtime,
             executor,
             files,
-            data_root_initializer,
             reconciler,
         }
     }
@@ -81,7 +78,6 @@ impl DataArchiveService {
         let executor = self.executor.clone();
         let database = self.database.clone();
         let files = self.files.clone();
-        let data_root_initializer = self.data_root_initializer.clone();
         let reconciler = self.reconciler.clone();
         let runtime = self.runtime.clone();
 
@@ -116,12 +112,8 @@ impl DataArchiveService {
             match blocking_result {
                 Ok(Ok(result)) => {
                     if result.local_applied.changed()
-                        && let Err(error) = reconcile_import_data_change(
-                            &data_root_initializer,
-                            &reconciler,
-                            &data_root,
-                        )
-                        .await
+                        && let Err(error) =
+                            reconcile_import_data_change(&files, &reconciler, &data_root).await
                     {
                         let _ = job.mark_failed_after_local_mutation(
                             &format!("Import completed but {}", error),
@@ -135,13 +127,10 @@ impl DataArchiveService {
                 Ok(Err(failure)) => {
                     let cancelled = job.is_cancel_requested() || is_cancelled_error(&failure.error);
                     if failure.local_applied.changed() {
-                        let reconcile_error = reconcile_import_data_change(
-                            &data_root_initializer,
-                            &reconciler,
-                            &data_root,
-                        )
-                        .await
-                        .err();
+                        let reconcile_error =
+                            reconcile_import_data_change(&files, &reconciler, &data_root)
+                                .await
+                                .err();
 
                         if cancelled {
                             let _ = job.mark_cancelled_after_local_mutation(
@@ -263,11 +252,11 @@ fn is_cancelled_error(error: &DomainError) -> bool {
 }
 
 async fn reconcile_import_data_change(
-    data_root_initializer: &Arc<dyn DataRootInitializer>,
+    files: &Arc<dyn DataArchiveFileGateway>,
     reconciler: &Arc<dyn DataChangeReconciler>,
     data_root: &Path,
 ) -> Result<(), String> {
-    data_root_initializer
+    files
         .initialize_data_root(data_root)
         .await
         .map_err(|error| format!("failed to initialize data directory: {}", error))?;

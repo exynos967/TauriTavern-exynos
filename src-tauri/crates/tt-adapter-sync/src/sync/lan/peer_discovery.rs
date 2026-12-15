@@ -9,7 +9,8 @@ use tokio::task::JoinHandle;
 use tt_contracts::lan_discovery::{LanDiscoveredDevice, LanDiscoveryAnnouncement};
 use tt_domain::errors::DomainError;
 use tt_domain::models::lan_sync::validate_device_name;
-use tt_ports::lan_discovery::{LanDeviceDiscovery, LanDiscoveryHost};
+use tt_ports::lan_sync::LanDeviceDiscovery;
+use tt_ports::sync::SyncHostEvents;
 use ttsync_contract::peer::DeviceId;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -33,7 +34,7 @@ struct DiscoveryInner {
     local_device: RwLock<Option<LanDiscoveryAnnouncement>>,
     peers: Mutex<PeerDirectory>,
     runtime: AsyncMutex<Option<DiscoveryRuntime>>,
-    host: Arc<dyn LanDiscoveryHost>,
+    host: Arc<dyn SyncHostEvents>,
 }
 
 struct DiscoveryRuntime {
@@ -61,7 +62,7 @@ impl Drop for DiscoveryRuntime {
 }
 
 impl LanPeerDiscovery {
-    pub fn new(host: Arc<dyn LanDiscoveryHost>) -> Self {
+    pub fn new(host: Arc<dyn SyncHostEvents>) -> Self {
         Self {
             inner: Arc::new(DiscoveryInner {
                 local_device: RwLock::new(None),
@@ -114,7 +115,7 @@ impl LanPeerDiscovery {
             .write()
             .expect("LAN discovery local device lock") = None;
         self.inner.clear_peers();
-        let released = self.inner.host.set_enabled(false).await;
+        let released = self.inner.host.set_lan_discovery_enabled(false).await;
         stopped.and(released)
     }
 
@@ -145,7 +146,7 @@ impl LanPeerDiscovery {
             let (backend, receiver) = backend::start(Arc::downgrade(&self.inner))?;
             *runtime = Some(DiscoveryRuntime { backend, receiver });
         }
-        self.inner.host.set_enabled(true).await?;
+        self.inner.host.set_lan_discovery_enabled(true).await?;
         let local = self
             .inner
             .local_device
@@ -203,7 +204,7 @@ impl LanDeviceDiscovery for LanPeerDiscovery {
                 .stop()
                 .await;
             self.inner.clear_peers();
-            let released = self.inner.host.set_enabled(false).await;
+            let released = self.inner.host.set_lan_discovery_enabled(false).await;
             result.and(released)?;
             return Err(discovery_error(
                 "Device discovery stopped; refresh to try again",
@@ -218,7 +219,7 @@ impl DiscoveryInner {
         let mut peers = self.peers.lock().expect("LAN discovery peer lock");
         if !peers.devices.is_empty() {
             peers.devices.clear();
-            self.host.publish_changed(Vec::new());
+            self.host.publish_lan_devices_changed(Vec::new());
         }
     }
 }
@@ -246,7 +247,7 @@ fn update_peer(
     let devices = peers.snapshot();
     if devices != previous {
         // Serialize publication with mutations, including callbacks from different interfaces.
-        inner.host.publish_changed(devices);
+        inner.host.publish_lan_devices_changed(devices);
     }
 }
 

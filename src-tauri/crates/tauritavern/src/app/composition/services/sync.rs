@@ -45,16 +45,16 @@ pub(super) fn build(
     );
     let lan_settings_repository: Arc<dyn LanSyncSettingsRepository> = lan_settings_store.clone();
     let lan_peer_repository: Arc<dyn LanPeerRepository> = Arc::new(lan_peer_store.clone());
-    let sync_job_events = environment.sync_job_events.clone();
+    let sync_host_events = environment.sync_host_events.clone();
     let pairing_approval = environment.pairing_approval.clone();
-    let lan_discovery = LanPeerDiscovery::new(environment.lan_discovery_host.clone());
+    let lan_discovery = LanPeerDiscovery::new(sync_host_events.clone());
     let tt_runtime = Arc::new(TtSyncRuntime::new(
         data_directory.root().to_path_buf(),
         data_directory.default_user().to_path_buf(),
     ));
     let sync_job_executor = Arc::new(InfrastructureSyncJobExecutor::new(
         data_directory.root().to_path_buf(),
-        sync_job_events.clone(),
+        sync_host_events.clone(),
         lan_peer_store.clone(),
         lan_discovery.clone(),
         tt_runtime.clone(),
@@ -65,7 +65,7 @@ pub(super) fn build(
     let sync_job_coordinator = Arc::new(SyncJobCoordinator::new(
         sync_job_executor,
         data_change_reconciler,
-        sync_job_events,
+        sync_host_events.clone(),
         local_mutation_gate,
     ));
     let lan_inbound_service = Arc::new(LanInboundService::new(
@@ -79,7 +79,7 @@ pub(super) fn build(
         data_directory.root().to_path_buf(),
         lan_peer_store.clone(),
         lan_inbound_service.clone(),
-        environment.lan_server_events.clone(),
+        sync_host_events.clone(),
         lan_discovery.clone(),
         database,
     ));
@@ -101,7 +101,7 @@ pub(super) fn build(
     ));
     let lan_sync_allowed = ios_policy.capabilities.sync.lan;
     let sync_automation_service = Arc::new(SyncAutomationService::new(
-        environment.sync_automation_events.clone(),
+        sync_host_events,
         Arc::new(SyncAutomationStore::new(
             data_directory.default_user().to_path_buf(),
         )),

@@ -20,7 +20,7 @@ use tt_domain::models::settings::{
 use tt_ports::repositories::settings_repository::{
     SettingsAggregateSignature, SettingsRepository, StoredUserSettings,
 };
-pub use tt_ports::settings::{ChatBackupRuntime, ChatBackupStorageStats, RequestProxyRuntime};
+pub use tt_ports::settings::{ChatBackupRuntime, ChatBackupStorageStats, HttpClientPoolRuntime};
 
 #[derive(Clone)]
 struct SettingsAggregateCacheEntry {
@@ -31,7 +31,7 @@ struct SettingsAggregateCacheEntry {
 pub struct SettingsService {
     avatars: Arc<dyn AvatarRepository>,
     settings_repository: Arc<dyn SettingsRepository>,
-    request_proxy_runtime: Arc<dyn RequestProxyRuntime>,
+    request_proxy_runtime: Arc<dyn HttpClientPoolRuntime>,
     chat_backup_runtime: Arc<dyn ChatBackupRuntime>,
     generation_runtime: Arc<GenerationRuntime>,
     sillytavern_settings_cache: Mutex<Option<SettingsAggregateCacheEntry>>,
@@ -44,7 +44,7 @@ impl SettingsService {
     pub fn new(
         avatars: Arc<dyn AvatarRepository>,
         settings_repository: Arc<dyn SettingsRepository>,
-        request_proxy_runtime: Arc<dyn RequestProxyRuntime>,
+        request_proxy_runtime: Arc<dyn HttpClientPoolRuntime>,
         chat_backup_runtime: Arc<dyn ChatBackupRuntime>,
         generation_runtime: Arc<GenerationRuntime>,
     ) -> Self {
@@ -1087,7 +1087,7 @@ mod tests {
         applied: StdMutex<Vec<String>>,
     }
 
-    impl RequestProxyRuntime for TestRequestProxyRuntime {
+    impl HttpClientPoolRuntime for TestRequestProxyRuntime {
         fn validate_request_proxy_settings(
             &self,
             _settings: &RequestProxySettings,
@@ -1102,6 +1102,8 @@ mod tests {
             self.applied.lock().unwrap().push(settings.url.clone());
             Ok(())
         }
+
+        fn allow_user_endpoints(&self, _origins: &[String]) {}
     }
 
     #[derive(Default)]

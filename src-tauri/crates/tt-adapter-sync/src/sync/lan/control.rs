@@ -11,15 +11,14 @@ use crate::sync::lan::server::{LanSyncServerHandle, spawn_lan_sync_server};
 use crate::sync::lan::store::LanPeerStore;
 use tt_contracts::lan_discovery::LanDiscoveryAnnouncement;
 use tt_domain::errors::DomainError;
-use tt_ports::lan_sync::{
-    LanInboundRequestHandler, LanServerControl, LanServerEvents, LanServerInfo,
-};
+use tt_ports::lan_sync::{LanInboundRequestHandler, LanServerControl, LanServerInfo};
+use tt_ports::sync::SyncHostEvents;
 
 pub struct AxumLanServerControl {
     sync_root: PathBuf,
     store: LanPeerStore,
     inbound: Arc<dyn LanInboundRequestHandler>,
-    events: Arc<dyn LanServerEvents>,
+    events: Arc<dyn SyncHostEvents>,
     discovery: LanPeerDiscovery,
     server: Mutex<Option<LanSyncServerHandle>>,
     database: Arc<dyn DatabaseFileAccess>,
@@ -30,7 +29,7 @@ impl AxumLanServerControl {
         sync_root: PathBuf,
         store: LanPeerStore,
         inbound: Arc<dyn LanInboundRequestHandler>,
-        events: Arc<dyn LanServerEvents>,
+        events: Arc<dyn SyncHostEvents>,
         discovery: LanPeerDiscovery,
         database: Arc<dyn DatabaseFileAccess>,
     ) -> Self {

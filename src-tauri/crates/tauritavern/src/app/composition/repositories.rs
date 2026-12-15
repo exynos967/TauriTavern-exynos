@@ -38,9 +38,7 @@ use tt_adapter_vector::{CandleLocalEmbeddingRepository, RedbVectorRepository};
 use tt_domain::errors::DomainError;
 use tt_domain::models::persona::has_legacy_personas;
 use tt_domain::models::settings::{ChatBackupSettings, TauriTavernSettings};
-use tt_ports::repositories::agent_invocation_repository::AgentInvocationRepository;
 use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
-use tt_ports::repositories::agent_profile_storage_health_repository::AgentProfileStorageHealthRepository;
 use tt_ports::repositories::agent_run_repository::AgentRunRepository;
 use tt_ports::repositories::agent_session_repository::AgentSessionRepository;
 use tt_ports::repositories::agent_workspace_lifecycle_repository::AgentWorkspaceLifecycleRepository;
@@ -110,11 +108,8 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) preset_repository: Arc<dyn PresetRepository>,
     pub(in crate::app::composition) quick_reply_repository: Arc<dyn QuickReplyRepository>,
     pub(in crate::app::composition) agent_profile_repository: Arc<dyn AgentProfileRepository>,
-    pub(in crate::app::composition) agent_profile_storage_health_repository:
-        Arc<dyn AgentProfileStorageHealthRepository>,
     pub(in crate::app::composition) agent_run_repository: Arc<dyn AgentRunRepository>,
     pub(in crate::app::composition) agent_session_repository: Arc<dyn AgentSessionRepository>,
-    pub(in crate::app::composition) agent_invocation_repository: Arc<dyn AgentInvocationRepository>,
     pub(in crate::app::composition) agent_workspace_lifecycle_repository:
         Arc<dyn AgentWorkspaceLifecycleRepository>,
     pub(in crate::app::composition) llm_connection_repository: Arc<dyn LlmConnectionRepository>,
@@ -313,13 +308,9 @@ pub(super) async fn build(
         FileQuickReplyRepository::new(data_directory.default_user().join("QuickReplies")),
     );
 
-    let agent_profile_file_repository = Arc::new(FileAgentProfileRepository::new(
-        data_root.join("_tauritavern").join("agent-profiles"),
-    ));
-    let agent_profile_repository: Arc<dyn AgentProfileRepository> =
-        agent_profile_file_repository.clone();
-    let agent_profile_storage_health_repository: Arc<dyn AgentProfileStorageHealthRepository> =
-        agent_profile_file_repository;
+    let agent_profile_repository: Arc<dyn AgentProfileRepository> = Arc::new(
+        FileAgentProfileRepository::new(data_root.join("_tauritavern").join("agent-profiles")),
+    );
 
     let llm_connection_repository: Arc<dyn LlmConnectionRepository> = Arc::new(
         FileLlmConnectionRepository::new(data_root.join("_tauritavern").join("llm-connections")),
@@ -339,8 +330,6 @@ pub(super) async fn build(
     ));
     let agent_run_repository: Arc<dyn AgentRunRepository> = file_agent_repository.clone();
     let agent_session_repository: Arc<dyn AgentSessionRepository> = file_agent_repository.clone();
-    let agent_invocation_repository: Arc<dyn AgentInvocationRepository> =
-        file_agent_repository.clone();
     let workspace_repository: Arc<dyn WorkspaceRepository> = file_agent_repository.clone();
     let agent_workspace_lifecycle_repository: Arc<dyn AgentWorkspaceLifecycleRepository> =
         file_agent_repository;
@@ -442,10 +431,8 @@ pub(super) async fn build(
         preset_repository,
         quick_reply_repository,
         agent_profile_repository,
-        agent_profile_storage_health_repository,
         agent_run_repository,
         agent_session_repository,
-        agent_invocation_repository,
         agent_workspace_lifecycle_repository,
         llm_connection_repository,
         user_endpoint_grant_repository,

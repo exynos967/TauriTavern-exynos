@@ -134,7 +134,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::oneshot;
-    use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
+    use tt_ports::settings::HttpClientPoolRuntime;
 
     use super::*;
 

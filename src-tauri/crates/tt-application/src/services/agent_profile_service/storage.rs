@@ -2,7 +2,7 @@ use crate::errors::ApplicationError;
 use tt_domain::models::agent::profile::{
     AgentProfileDefinition, AgentProfileId, DEFAULT_AGENT_PROFILE_ID,
 };
-use tt_ports::repositories::agent_profile_storage_health_repository::AgentProfileStorageRepairAction;
+use tt_ports::repositories::agent_profile_repository::AgentProfileStorageRepairAction;
 
 use super::defaults::default_writer_profile;
 use super::validation::{migrate_profile_schema, normalize_context_policy};
@@ -11,7 +11,7 @@ use super::{AgentProfileExternalReferencePolicy, AgentProfileList, AgentProfileS
 impl AgentProfileService {
     pub async fn list_profiles(&self) -> Result<AgentProfileList, ApplicationError> {
         let scan = self
-            .profile_storage_health_repository
+            .profile_repository
             .scan_profiles()
             .await
             .map_err(ApplicationError::from)?;
@@ -121,7 +121,7 @@ impl AgentProfileService {
                 .await
                 .map_err(ApplicationError::from),
             AgentProfileStorageRepairAction::NormalizeIdentity => self
-                .profile_storage_health_repository
+                .profile_repository
                 .normalize_profile_file_identity(&id)
                 .await
                 .map_err(ApplicationError::from),

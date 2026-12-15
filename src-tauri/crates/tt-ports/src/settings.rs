@@ -3,7 +3,7 @@ pub use tt_contracts::chat::ChatBackupStorageStats;
 use tt_domain::errors::DomainError;
 use tt_domain::models::settings::{ChatBackupSettings, RequestProxySettings};
 
-pub trait RequestProxyRuntime: Send + Sync {
+pub trait HttpClientPoolRuntime: Send + Sync {
     fn validate_request_proxy_settings(
         &self,
         settings: &RequestProxySettings,
@@ -13,6 +13,9 @@ pub trait RequestProxyRuntime: Send + Sync {
         &self,
         settings: &RequestProxySettings,
     ) -> Result<(), DomainError>;
+
+    /// `origins` are written by `endpoint_url::http_origin`.
+    fn allow_user_endpoints(&self, origins: &[String]);
 }
 
 #[async_trait]

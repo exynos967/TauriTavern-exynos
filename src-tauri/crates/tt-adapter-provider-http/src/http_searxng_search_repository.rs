@@ -89,7 +89,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
+    use tt_ports::settings::HttpClientPoolRuntime;
 
     #[tokio::test]
     async fn search_preserves_the_upstream_http_contract() {

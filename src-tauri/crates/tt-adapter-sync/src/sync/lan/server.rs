@@ -27,7 +27,8 @@ use tt_contracts::sync::SyncOperationOptions;
 use tt_domain::errors::DomainError;
 use tt_domain::models::lan_sync::{LanPairCompleteRequest, LanPairCompleteResponse};
 use tt_ports::database::DatabaseFileAccess;
-use tt_ports::lan_sync::{LanInboundRequestHandler, LanServerEvents, LanServerInfo};
+use tt_ports::lan_sync::{LanInboundRequestHandler, LanServerInfo};
+use tt_ports::sync::SyncHostEvents;
 
 const LAN_HTTPS_FEATURE_V1: &str = "lan_https_v1";
 const LAN_SESSION_FEATURE_V1: &str = "lan_session_v1";
@@ -62,7 +63,7 @@ pub async fn spawn_lan_sync_server(
     sync_root: PathBuf,
     store: LanPeerStore,
     inbound: Arc<dyn LanInboundRequestHandler>,
-    events: Arc<dyn LanServerEvents>,
+    events: Arc<dyn SyncHostEvents>,
     database: Arc<dyn DatabaseFileAccess>,
 ) -> Result<LanSyncServerHandle, DomainError> {
     install_rustls_crypto_provider();
@@ -129,7 +130,7 @@ async fn spawn_router(
     tls: Arc<dyn TlsProvider>,
     spki_sha256: String,
     app: Router,
-    events: Arc<dyn LanServerEvents>,
+    events: Arc<dyn SyncHostEvents>,
 ) -> Result<LanSyncServerHandle, DomainError> {
     let server_config = tls.server_config().map_err(sync_error_to_domain)?;
     let tls_config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(server_config));
@@ -168,7 +169,7 @@ async fn spawn_router(
     })
 }
 
-fn report_server_task_failure(error: impl std::fmt::Display, events: &dyn LanServerEvents) {
+fn report_server_task_failure(error: impl std::fmt::Display, events: &dyn SyncHostEvents) {
     let message = format!("LAN Sync server stopped unexpectedly: {error}");
     tracing::error!("{message}");
     events.report_lan_server_error(message);
@@ -249,7 +250,7 @@ impl PeerStore for LanServerPeerStore {
 struct LanServerState {
     store: LanPeerStore,
     inbound: Arc<dyn LanInboundRequestHandler>,
-    events: Arc<dyn LanServerEvents>,
+    events: Arc<dyn SyncHostEvents>,
     shared: Arc<SharedLanServerState>,
 }
 
@@ -499,7 +500,22 @@ mod tests {
         pairings: AtomicUsize,
     }
 
-    impl LanServerEvents for RecordingServerEvents {
+    #[async_trait::async_trait]
+    impl SyncHostEvents for RecordingServerEvents {
+        fn publish_sync_job(&self, _event: tt_contracts::sync::SyncJobEvent) {}
+
+        fn publish_automation_status(
+            &self,
+            _status: tt_contracts::sync_automation::SyncAutomationStatus,
+        ) {
+        }
+
+        fn publish_automation_toast(
+            &self,
+            _event: tt_contracts::sync_automation::SyncAutomationToastEvent,
+        ) {
+        }
+
         fn report_lan_server_error(&self, message: String) {
             self.messages
                 .lock()
@@ -509,6 +525,16 @@ mod tests {
 
         fn pairing_completed(&self) {
             self.pairings.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn set_lan_discovery_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        fn publish_lan_devices_changed(
+            &self,
+            _devices: Vec<tt_contracts::lan_discovery::LanDiscoveredDevice>,
+        ) {
         }
     }
 

@@ -23,12 +23,12 @@ use tt_contracts::sync::{
     SyncExecutionKind, SyncExecutionReport, SyncJob, SyncJobSummary, SyncOperationOptions,
 };
 use tt_domain::errors::DomainError;
-use tt_ports::sync::{SyncJobEventPublisher, SyncJobExecutor};
+use tt_ports::sync::{SyncHostEvents, SyncJobExecutor};
 
 pub struct InfrastructureSyncJobExecutor {
     host_kind: HostKind,
     lan_sync_root: std::path::PathBuf,
-    events: Arc<dyn SyncJobEventPublisher>,
+    events: Arc<dyn SyncHostEvents>,
     lan_peer_store: LanPeerStore,
     lan_discovery: LanPeerDiscovery,
     tt_runtime: Arc<TtSyncRuntime>,
@@ -42,7 +42,7 @@ impl InfrastructureSyncJobExecutor {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         lan_sync_root: std::path::PathBuf,
-        events: Arc<dyn SyncJobEventPublisher>,
+        events: Arc<dyn SyncHostEvents>,
         lan_peer_store: LanPeerStore,
         lan_discovery: LanPeerDiscovery,
         tt_runtime: Arc<TtSyncRuntime>,

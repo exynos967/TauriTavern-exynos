@@ -8,8 +8,7 @@ use ttsync_contract::sync::{OverwritePolicy, SyncMode};
 use crate::json_file::{read_json_file, write_json_file};
 use tt_domain::errors::DomainError;
 use tt_domain::models::lan_sync::{LanServerSettings, SyncPreferences};
-use tt_ports::lan_sync::LanSyncSettingsRepository;
-use tt_ports::sync_automation::{LoadedLanServerSettings, SyncAutomationLanSettingsRepository};
+use tt_ports::lan_sync::{LanSyncSettingsRepository, LoadedLanServerSettings};
 
 pub struct LanSyncStore {
     lan_sync_dir: PathBuf,
@@ -127,7 +126,7 @@ async fn remove_legacy_config(path: &std::path::Path) -> Result<(), DomainError>
 }
 
 #[async_trait]
-impl SyncAutomationLanSettingsRepository for LanSyncStore {
+impl LanSyncSettingsRepository for LanSyncStore {
     async fn load_or_create_server_settings(&self) -> Result<LoadedLanServerSettings, DomainError> {
         let created = !self.server_settings_path().is_file();
         let settings = LanSyncStore::load_or_create_server_settings(self).await?;
@@ -136,25 +135,6 @@ impl SyncAutomationLanSettingsRepository for LanSyncStore {
 
     async fn save_server_settings(&self, settings: &LanServerSettings) -> Result<(), DomainError> {
         LanSyncStore::save_server_settings(self, settings).await
-    }
-
-    async fn load_manual_default_sync_mode(&self) -> Result<SyncMode, DomainError> {
-        Ok(LanSyncStore::load_or_create_sync_preferences(self)
-            .await?
-            .manual_default_mode)
-    }
-
-    async fn load_overwrite_policy(&self) -> Result<OverwritePolicy, DomainError> {
-        Ok(LanSyncStore::load_or_create_sync_preferences(self)
-            .await?
-            .overwrite_policy)
-    }
-}
-
-#[async_trait]
-impl LanSyncSettingsRepository for LanSyncStore {
-    async fn load_or_create_server_settings(&self) -> Result<LanServerSettings, DomainError> {
-        LanSyncStore::load_or_create_server_settings(self).await
     }
 
     async fn load_or_create_sync_preferences(&self) -> Result<SyncPreferences, DomainError> {

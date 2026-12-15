@@ -29,11 +29,9 @@ use tt_ports::data_archive::{
     DataArchiveFileGateway, ExportArchiveExecutionRequest, ImportArchiveExecutionRequest,
     UserBackupArchiveTarget,
 };
-use tt_ports::lan_discovery::LanDiscoveryHost;
-use tt_ports::lan_sync::{LanPairingApprovalRequest, LanServerEvents, PairingApproval};
+use tt_ports::lan_sync::{LanPairingApprovalRequest, PairingApproval};
 use tt_ports::repositories::vector_repository::LocalModelDownloadEventPublisher;
-use tt_ports::sync::SyncJobEventPublisher;
-use tt_ports::sync_automation::SyncAutomationEventPublisher;
+use tt_ports::sync::SyncHostEvents;
 
 /// `repo` is the checkout whose bundled resources the app ships.
 pub(super) fn mock_app(
@@ -109,11 +107,8 @@ pub(super) async fn start_backend(app: &App<MockRuntime>, root: &Path) -> Result
         bundled_resources: app.state::<Arc<RepositoryResources>>().inner().clone(),
         generation_background_runtime: None,
         data_archive_file_gateway: Arc::new(Detached),
-        sync_job_events: Arc::new(Detached),
+        sync_host_events: Arc::new(Detached),
         pairing_approval: Arc::new(Detached),
-        lan_discovery_host: Arc::new(Detached),
-        lan_server_events: Arc::new(Detached),
-        sync_automation_events: Arc::new(Detached),
         local_model_download_events: Arc::new(Detached),
     };
     let state = AppState::new(environment, runtime_paths, startup_profile)
@@ -183,6 +178,7 @@ fn unreachable_in_replay(what: &str) -> DomainError {
     DomainError::InternalError(format!("{what} is not available in the perf replay"))
 }
 
+#[async_trait]
 impl DataArchiveFileGateway for Detached {
     fn prepare_incoming_import_archive_path(&self) -> Result<PathBuf, DomainError> {
         Err(unreachable_in_replay("Data archive import"))
@@ -219,26 +215,33 @@ impl DataArchiveFileGateway for Detached {
     fn cleanup_export(&self, _archive_path: &Path) -> Result<(), DomainError> {
         Ok(())
     }
+
+    async fn initialize_data_root(&self, _data_root: &Path) -> Result<(), DomainError> {
+        Err(unreachable_in_replay("Data archive import"))
+    }
 }
 
-impl SyncJobEventPublisher for Detached {
+#[async_trait]
+impl SyncHostEvents for Detached {
     fn publish_sync_job(&self, _event: SyncJobEvent) {}
+
+    fn publish_automation_status(&self, _status: SyncAutomationStatus) {}
+
+    fn publish_automation_toast(&self, _event: SyncAutomationToastEvent) {}
+
+    fn report_lan_server_error(&self, _message: String) {}
+
+    fn pairing_completed(&self) {}
+
+    async fn set_lan_discovery_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
+        Err(unreachable_in_replay("LAN discovery"))
+    }
+
+    fn publish_lan_devices_changed(&self, _devices: Vec<LanDiscoveredDevice>) {}
 }
 
 impl LocalModelDownloadEventPublisher for Detached {
     fn publish_local_model_download(&self, _event: LocalModelDownloadEvent) {}
-}
-
-impl SyncAutomationEventPublisher for Detached {
-    fn publish_status(&self, _status: SyncAutomationStatus) {}
-
-    fn publish_toast(&self, _event: SyncAutomationToastEvent) {}
-}
-
-impl LanServerEvents for Detached {
-    fn report_lan_server_error(&self, _message: String) {}
-
-    fn pairing_completed(&self) {}
 }
 
 #[async_trait]
@@ -256,13 +259,4 @@ impl PairingApproval for Detached {
     }
 
     async fn cancel_all(&self) {}
-}
-
-#[async_trait]
-impl LanDiscoveryHost for Detached {
-    async fn set_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
-        Err(unreachable_in_replay("LAN discovery"))
-    }
-
-    fn publish_changed(&self, _devices: Vec<LanDiscoveredDevice>) {}
 }

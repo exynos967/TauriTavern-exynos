@@ -9,13 +9,13 @@ use tt_contracts::sync::{
 };
 use tt_domain::errors::DomainError;
 use tt_ports::sync::DataChangeReconciler;
-pub use tt_ports::sync::{SyncJobEventPublisher, SyncJobExecutor};
+pub use tt_ports::sync::{SyncHostEvents, SyncJobExecutor};
 
 pub struct SyncJobCoordinator {
     gate: Arc<Semaphore>,
     executor: Arc<dyn SyncJobExecutor>,
     reconciler: Arc<dyn DataChangeReconciler>,
-    events: Arc<dyn SyncJobEventPublisher>,
+    events: Arc<dyn SyncHostEvents>,
     active: Arc<Mutex<Option<ActiveSyncJob>>>,
 }
 
@@ -23,7 +23,7 @@ impl SyncJobCoordinator {
     pub fn new(
         executor: Arc<dyn SyncJobExecutor>,
         reconciler: Arc<dyn DataChangeReconciler>,
-        events: Arc<dyn SyncJobEventPublisher>,
+        events: Arc<dyn SyncHostEvents>,
         local_mutation_gate: Arc<Semaphore>,
     ) -> Self {
         Self {
@@ -94,7 +94,7 @@ pub struct StartedSyncJob {
     job: SyncJob,
     executor: Arc<dyn SyncJobExecutor>,
     reconciler: Arc<dyn DataChangeReconciler>,
-    events: Arc<dyn SyncJobEventPublisher>,
+    events: Arc<dyn SyncHostEvents>,
     _permit: Option<OwnedSemaphorePermit>,
     _active_guard: Option<ActiveJobGuard>,
 }
@@ -123,7 +123,7 @@ impl StartedSyncJob {
 #[must_use]
 pub struct ExecutedSyncJob {
     result: SyncJobReportResultWithError,
-    events: Arc<dyn SyncJobEventPublisher>,
+    events: Arc<dyn SyncHostEvents>,
     _permit: Option<OwnedSemaphorePermit>,
     _active_guard: Option<ActiveJobGuard>,
 }
@@ -338,12 +338,39 @@ mod tests {
         released_before_publish: Arc<AtomicBool>,
     }
 
-    impl SyncJobEventPublisher for ReleaseCheckingJobEvents {
+    #[async_trait::async_trait]
+    impl SyncHostEvents for ReleaseCheckingJobEvents {
         fn publish_sync_job(&self, _event: SyncJobEvent) {
             let permit_released = self.gate.clone().try_acquire_owned().is_ok();
             let active_released = self.active.lock().unwrap().is_none();
             self.released_before_publish
                 .store(permit_released && active_released, Ordering::SeqCst);
+        }
+
+        fn publish_automation_status(
+            &self,
+            _status: tt_contracts::sync_automation::SyncAutomationStatus,
+        ) {
+        }
+
+        fn publish_automation_toast(
+            &self,
+            _event: tt_contracts::sync_automation::SyncAutomationToastEvent,
+        ) {
+        }
+
+        fn report_lan_server_error(&self, _message: String) {}
+
+        fn pairing_completed(&self) {}
+
+        async fn set_lan_discovery_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        fn publish_lan_devices_changed(
+            &self,
+            _devices: Vec<tt_contracts::lan_discovery::LanDiscoveredDevice>,
+        ) {
         }
     }
 

@@ -41,7 +41,7 @@ use tt_application::services::provider_metadata_service::ProviderMetadataService
 use tt_application::services::quick_reply_service::QuickReplyService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
-use tt_application::services::settings_service::{RequestProxyRuntime, SettingsService};
+use tt_application::services::settings_service::{HttpClientPoolRuntime, SettingsService};
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
 use tt_application::services::stable_diffusion_service::StableDiffusionService;
@@ -55,7 +55,6 @@ use tt_application::services::user_endpoint_access_service::UserEndpointAccessSe
 use tt_application::services::vector_service::VectorService;
 use tt_application::services::world_info_service::WorldInfoService;
 use tt_domain::errors::DomainError;
-use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
 
 use super::{HostEnvironment, adapters, repositories};
 
@@ -73,7 +72,7 @@ pub(super) async fn build(
     let http_client_pool = environment.http_client_pool.clone();
     let external_import_downloader: Arc<dyn ExternalImportDownloader> =
         Arc::new(HttpExternalImportDownloader::new(http_client_pool.clone()));
-    let request_proxy_runtime: Arc<dyn RequestProxyRuntime> = http_client_pool.clone();
+    let request_proxy_runtime: Arc<dyn HttpClientPoolRuntime> = http_client_pool.clone();
 
     let content_service = Arc::new(ContentService::new(
         repositories.content_repository.clone(),
@@ -119,11 +118,10 @@ pub(super) async fn build(
         repositories.llm_connection_repository.clone(),
         repositories.settings_repository.clone(),
     ));
-    let user_endpoint_runtime: Arc<dyn UserEndpointGrantRuntime> = http_client_pool.clone();
     let user_endpoint_access_service = Arc::new(
         UserEndpointAccessService::initialize(
             repositories.user_endpoint_grant_repository.clone(),
-            user_endpoint_runtime,
+            request_proxy_runtime.clone(),
         )
         .await,
     );

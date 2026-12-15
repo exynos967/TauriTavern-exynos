@@ -23,11 +23,8 @@ pub(crate) fn host_environment(app_handle: &AppHandle) -> HostEnvironment {
         bundled_resources: Arc::new(BundledResourceStore::new(app_handle.clone())),
         generation_background_runtime: crate::platform::generation_background::runtime(app_handle),
         data_archive_file_gateway: Arc::new(TauriDataArchiveFileGateway::new(app_handle.clone())),
-        sync_job_events: sync_host::sync_job_events(app_handle),
+        sync_host_events: sync_host::sync_host_events(app_handle),
         pairing_approval: sync_host::pairing_approval(app_handle),
-        lan_discovery_host: sync_host::lan_discovery_host(app_handle),
-        lan_server_events: sync_host::lan_server_events(app_handle),
-        sync_automation_events: sync_host::sync_automation_events(app_handle),
         local_model_download_events: vector_host::local_model_download_events(app_handle),
     }
 }

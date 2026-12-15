@@ -184,7 +184,7 @@ impl AgentRuntimeService {
         invocation_id: &str,
     ) -> Result<Option<AgentTaskRecord>, ApplicationError> {
         let mut matches = self
-            .invocation_repository
+            .workspace_repository
             .list_tasks(run_id)
             .await?
             .into_iter()

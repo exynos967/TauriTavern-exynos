@@ -16,7 +16,7 @@ use tt_domain::models::lan_sync::{
     LanPairTarget, LanSyncPairedDevice, LanSyncPairedDeviceSummary, LanSyncStatus,
     validate_device_name,
 };
-use tt_ports::lan_discovery::LanDeviceDiscovery;
+use tt_ports::lan_sync::LanDeviceDiscovery;
 
 mod inbound;
 mod pairing_link;
@@ -84,7 +84,8 @@ impl LanSyncService {
         let settings = self
             .settings_repository
             .load_or_create_server_settings()
-            .await?;
+            .await?
+            .settings;
         let (sync_mode, manual_default_mode, sync_mode_overridden, overwrite_policy) =
             self.sync_preference_state().await?;
 
@@ -112,7 +113,8 @@ impl LanSyncService {
         let settings = self
             .settings_repository
             .load_or_create_server_settings()
-            .await?;
+            .await?
+            .settings;
         let _ = self.server.start(settings.port).await?;
         self.get_status().await
     }

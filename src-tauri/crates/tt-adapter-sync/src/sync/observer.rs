@@ -3,15 +3,15 @@ use std::sync::Arc;
 use ttsync_client::{SyncDirection as ClientSyncDirection, SyncObserver, SyncProgress};
 
 use tt_contracts::sync::{SyncJobContext, SyncJobEvent, SyncJobProgress, SyncJobProgressDirection};
-use tt_ports::sync::SyncJobEventPublisher;
+use tt_ports::sync::SyncHostEvents;
 
 pub struct SyncJobProgressObserver {
-    events: Arc<dyn SyncJobEventPublisher>,
+    events: Arc<dyn SyncHostEvents>,
     job: SyncJobContext,
 }
 
 impl SyncJobProgressObserver {
-    pub fn new(events: Arc<dyn SyncJobEventPublisher>, job: SyncJobContext) -> Self {
+    pub fn new(events: Arc<dyn SyncHostEvents>, job: SyncJobContext) -> Self {
         Self { events, job }
     }
 }

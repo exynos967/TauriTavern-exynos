@@ -175,7 +175,7 @@ impl AgentRuntimeService {
         invocation_id: &str,
         profile: &ResolvedAgentProfile,
     ) -> Result<Result<(), String>, ApplicationError> {
-        let tasks = self.invocation_repository.list_tasks(run_id).await?;
+        let tasks = self.workspace_repository.list_tasks(run_id).await?;
         let owned = tasks
             .iter()
             .filter(|task| task.parent_invocation_id == invocation_id)

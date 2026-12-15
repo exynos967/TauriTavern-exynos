@@ -15,10 +15,7 @@ impl AgentRuntimeService {
     ) -> Result<AgentTaskDetailDto, ApplicationError> {
         let run_id = dto.run_id.trim();
         let task_id = dto.task_id.trim();
-        let task = self
-            .invocation_repository
-            .load_task(run_id, task_id)
-            .await?;
+        let task = self.workspace_repository.load_task(run_id, task_id).await?;
         if task.run_id != run_id || task.id != task_id {
             return Err(ApplicationError::ValidationError(format!(
                 "agent.task_detail_identity_mismatch: requested task `{task_id}` in run `{run_id}`, found task `{}` in run `{}`",

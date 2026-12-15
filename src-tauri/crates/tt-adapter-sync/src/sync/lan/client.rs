@@ -24,8 +24,7 @@ use tt_domain::errors::DomainError;
 use tt_domain::models::lan_sync::{
     LanPairCompleteRequest, LanPairCompleteResponse, LanSyncPairedDevice,
 };
-use tt_ports::lan_discovery::LanDeviceDiscovery;
-use tt_ports::lan_sync::LanPairingClient;
+use tt_ports::lan_sync::{LanDeviceDiscovery, LanPairingClient};
 
 #[derive(Clone)]
 pub struct LanSyncClient {

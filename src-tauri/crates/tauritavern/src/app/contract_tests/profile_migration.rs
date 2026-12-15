@@ -8,7 +8,6 @@ async fn legacy_profiles_load_import_and_persist_without_changing_remaining_choi
     let repository = Arc::new(FileAgentProfileRepository::new(root.to_path_buf()));
     let service = AgentProfileService::new(
         repository.clone(),
-        repository.clone(),
         Arc::new(TestPresetRepository::default()),
         Arc::new(FileAgentRepository::new(root.join("session-workspace"))),
     );

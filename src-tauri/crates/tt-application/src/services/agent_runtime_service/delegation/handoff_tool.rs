@@ -208,7 +208,7 @@ impl AgentRuntimeService {
         profile: &ResolvedAgentProfile,
     ) -> Result<Result<(), String>, ApplicationError> {
         let handoff_count = self
-            .invocation_repository
+            .workspace_repository
             .list_tasks(run_id)
             .await?
             .into_iter()

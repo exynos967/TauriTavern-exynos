@@ -364,7 +364,6 @@ mod tests {
         LlmConnectionDefinition, LlmConnectionId, LlmConnectionSummary,
     };
     use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
-    use tt_ports::repositories::agent_profile_storage_health_repository::AgentProfileStorageHealthRepository;
     use tt_ports::repositories::llm_connection_repository::LlmConnectionRepository;
 
     #[tokio::test]
@@ -507,8 +506,6 @@ mod tests {
     ) {
         let profile_repository = Arc::new(TestAgentProfileRepository::default());
         let profile_repository_trait: Arc<dyn AgentProfileRepository> = profile_repository.clone();
-        let profile_health_repository: Arc<dyn AgentProfileStorageHealthRepository> =
-            profile_repository.clone();
         let preset_repository: Arc<dyn PresetRepository> = Arc::new(preset_repository);
         let llm_connection_service = Arc::new(LlmConnectionService::new(
             Arc::new(llm_connection_repository),
@@ -516,7 +513,6 @@ mod tests {
         ));
         let profile_service = Arc::new(AgentProfileService::new(
             profile_repository_trait,
-            profile_health_repository,
             preset_repository.clone(),
             profile_repository,
         ));

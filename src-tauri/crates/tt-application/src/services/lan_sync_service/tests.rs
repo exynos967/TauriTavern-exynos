@@ -8,7 +8,7 @@ use ttsync_contract::sync::{OverwritePolicy, SyncMode};
 use super::pairing_link::{default_lan_permissions, device_pubkey_b64url};
 use super::ports::{LanPairingApprovalRequest, LocalLanAddresses};
 use super::*;
-use crate::services::sync_job_coordinator::{SyncJobEventPublisher, SyncJobExecutor};
+use crate::services::sync_job_coordinator::{SyncHostEvents, SyncJobExecutor};
 use crate::services::sync_policy::default_sync_operation_options;
 use tt_contracts::sync::{
     LocalAppliedChangeSummary, ResolvedSyncPolicy, SyncEndpointRef, SyncExecutionFailure,
@@ -37,11 +37,20 @@ impl MemorySettingsRepository {
 
 #[async_trait]
 impl LanSyncSettingsRepository for MemorySettingsRepository {
-    async fn load_or_create_server_settings(&self) -> Result<LanServerSettings, DomainError> {
-        Ok(LanServerSettings {
-            port: 51_234,
-            auto_start: false,
+    async fn load_or_create_server_settings(
+        &self,
+    ) -> Result<tt_ports::lan_sync::LoadedLanServerSettings, DomainError> {
+        Ok(tt_ports::lan_sync::LoadedLanServerSettings {
+            settings: LanServerSettings {
+                port: 51_234,
+                auto_start: false,
+            },
+            created: false,
         })
+    }
+
+    async fn save_server_settings(&self, _settings: &LanServerSettings) -> Result<(), DomainError> {
+        Ok(())
     }
 
     async fn load_or_create_sync_preferences(&self) -> Result<SyncPreferences, DomainError> {
@@ -140,10 +149,33 @@ struct RecordingEvents {
     events: mpsc::UnboundedSender<SyncJobEvent>,
 }
 
-impl SyncJobEventPublisher for RecordingEvents {
+#[async_trait]
+impl SyncHostEvents for RecordingEvents {
     fn publish_sync_job(&self, event: SyncJobEvent) {
         self.events.send(event).expect("record sync job event");
     }
+
+    fn publish_automation_status(
+        &self,
+        _status: tt_contracts::sync_automation::SyncAutomationStatus,
+    ) {
+    }
+
+    fn publish_automation_toast(
+        &self,
+        _event: tt_contracts::sync_automation::SyncAutomationToastEvent,
+    ) {
+    }
+
+    fn report_lan_server_error(&self, _message: String) {}
+
+    fn pairing_completed(&self) {}
+
+    async fn set_lan_discovery_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    fn publish_lan_devices_changed(&self, _devices: Vec<LanDiscoveredDevice>) {}
 }
 
 struct RecordingExecutor {

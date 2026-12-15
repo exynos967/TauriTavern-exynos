@@ -254,7 +254,7 @@ impl AgentRuntimeService {
     }
 
     async fn close_model_sessions_after_run(&self, run_id: &str) -> Result<(), ApplicationError> {
-        let invocations = self.invocation_repository.list_invocations(run_id).await?;
+        let invocations = self.workspace_repository.list_invocations(run_id).await?;
         for invocation in invocations {
             self.model_gateway
                 .close_session(&model_session_id(run_id, &invocation.id))

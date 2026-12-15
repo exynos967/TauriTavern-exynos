@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use crate::errors::ApplicationError;
 use crate::services::agent_workspace_lifecycle_service::AgentRunActivity;
 use crate::services::data_change_reconciler::DataChangeReconciler;
-use crate::services::sync_job_coordinator::SyncJobEventPublisher;
+use crate::services::sync_job_coordinator::SyncHostEvents;
 use tt_contracts::sync::SyncJobEvent;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
@@ -155,8 +155,35 @@ impl DataChangeReconciler for TestReconciler {
 
 pub(crate) struct NoopSyncJobEvents;
 
-impl SyncJobEventPublisher for NoopSyncJobEvents {
+#[async_trait]
+impl SyncHostEvents for NoopSyncJobEvents {
     fn publish_sync_job(&self, _event: SyncJobEvent) {}
+
+    fn publish_automation_status(
+        &self,
+        _status: tt_contracts::sync_automation::SyncAutomationStatus,
+    ) {
+    }
+
+    fn publish_automation_toast(
+        &self,
+        _event: tt_contracts::sync_automation::SyncAutomationToastEvent,
+    ) {
+    }
+
+    fn report_lan_server_error(&self, _message: String) {}
+
+    fn pairing_completed(&self) {}
+
+    async fn set_lan_discovery_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    fn publish_lan_devices_changed(
+        &self,
+        _devices: Vec<tt_contracts::lan_discovery::LanDiscoveredDevice>,
+    ) {
+    }
 }
 
 pub(crate) struct StaticRunActivity {

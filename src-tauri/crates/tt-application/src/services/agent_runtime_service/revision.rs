@@ -60,7 +60,7 @@ impl AgentRuntimeService {
         frame: &InvocationFrame,
     ) -> Result<(), ApplicationError> {
         let invocation = &frame.prepared.invocation;
-        self.invocation_repository
+        self.workspace_repository
             .save_invocation(invocation)
             .await?;
         self.event(

@@ -21,7 +21,7 @@ use tt_adapter_http::HttpClientPool;
 use tt_domain::models::endpoint_url::http_origin;
 use tt_domain::models::mcp::{McpEndpoint, McpProtocolVersionPreference, McpRequestHeaders};
 use tt_ports::mcp::{McpCallOutcome, McpGateway, McpKnownResponse, McpRejection};
-use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
+use tt_ports::settings::HttpClientPoolRuntime;
 
 use super::{
     RmcpMcpGateway,

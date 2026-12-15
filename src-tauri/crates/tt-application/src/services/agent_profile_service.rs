@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use tt_domain::models::agent::profile::{AgentProfileId, AgentProfileSummary};
 use tt_domain::models::tool::ToolCatalog;
-use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
-use tt_ports::repositories::agent_profile_storage_health_repository::{
-    AgentProfileStorageHealthRepository, AgentProfileStorageIssue,
+use tt_ports::repositories::agent_profile_repository::{
+    AgentProfileRepository, AgentProfileStorageIssue,
 };
 use tt_ports::repositories::agent_session_repository::AgentSessionRepository;
 use tt_ports::repositories::preset_repository::PresetRepository;
@@ -40,7 +39,6 @@ pub use workspace_policy::{commit_policy_from_profile, workspace_roots_from_prof
 
 pub struct AgentProfileService {
     profile_repository: Arc<dyn AgentProfileRepository>,
-    profile_storage_health_repository: Arc<dyn AgentProfileStorageHealthRepository>,
     preset_repository: Arc<dyn PresetRepository>,
     session_repository: Arc<dyn AgentSessionRepository>,
 }
@@ -71,13 +69,11 @@ enum AgentProfileExternalReferencePolicy {
 impl AgentProfileService {
     pub fn new(
         profile_repository: Arc<dyn AgentProfileRepository>,
-        profile_storage_health_repository: Arc<dyn AgentProfileStorageHealthRepository>,
         preset_repository: Arc<dyn PresetRepository>,
         session_repository: Arc<dyn AgentSessionRepository>,
     ) -> Self {
         Self {
             profile_repository,
-            profile_storage_health_repository,
             preset_repository,
             session_repository,
         }

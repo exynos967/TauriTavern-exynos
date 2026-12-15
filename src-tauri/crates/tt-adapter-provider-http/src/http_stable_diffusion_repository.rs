@@ -1599,7 +1599,7 @@ mod tests {
     use tt_ports::repositories::stable_diffusion_repository::{
         SdRouteCredentials, SdRouteRequest, StableDiffusionRepository,
     };
-    use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
+    use tt_ports::settings::HttpClientPoolRuntime;
 
     #[tokio::test]
     async fn servers_the_page_names_need_approval() {

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use ttsync_contract::peer::DeviceId;
 
-use tt_contracts::lan_discovery::LanDiscoveryAnnouncement;
+use tt_contracts::lan_discovery::{LanDiscoveredDevice, LanDiscoveryAnnouncement};
 use tt_contracts::sync::SyncOperationOptions;
 use tt_domain::errors::DomainError;
 use tt_domain::models::lan_sync::{
@@ -24,9 +24,16 @@ pub struct LanPairingApprovalRequest {
     pub expires_at_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct LoadedLanServerSettings {
+    pub settings: LanServerSettings,
+    pub created: bool,
+}
+
 #[async_trait]
 pub trait LanSyncSettingsRepository: Send + Sync {
-    async fn load_or_create_server_settings(&self) -> Result<LanServerSettings, DomainError>;
+    async fn load_or_create_server_settings(&self) -> Result<LoadedLanServerSettings, DomainError>;
+    async fn save_server_settings(&self, settings: &LanServerSettings) -> Result<(), DomainError>;
     async fn load_or_create_sync_preferences(&self) -> Result<SyncPreferences, DomainError>;
     async fn save_sync_preferences(&self, preferences: &SyncPreferences)
     -> Result<(), DomainError>;
@@ -55,9 +62,11 @@ pub trait LanServerControl: Send + Sync {
     async fn running_info(&self) -> Option<LanServerInfo>;
 }
 
-pub trait LanServerEvents: Send + Sync {
-    fn report_lan_server_error(&self, message: String);
-    fn pairing_completed(&self);
+#[async_trait]
+pub trait LanDeviceDiscovery: Send + Sync {
+    async fn discover_devices(&self) -> Result<Vec<LanDiscoveredDevice>, DomainError>;
+    async fn set_device_name(&self, name: &str) -> Result<(), DomainError>;
+    async fn refresh_if_started(&self) -> Result<(), DomainError>;
 }
 
 #[derive(Debug, Clone)]

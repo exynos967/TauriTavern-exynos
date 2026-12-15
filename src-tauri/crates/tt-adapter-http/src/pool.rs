@@ -8,8 +8,7 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, NoProxy, Proxy};
 use tt_domain::errors::DomainError;
 use tt_domain::models::settings::RequestProxySettings;
-use tt_ports::settings::RequestProxyRuntime;
-use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
+use tt_ports::settings::HttpClientPoolRuntime;
 
 use crate::client::{
     build_http_client, configure_blocking_http_client, install_rustls_crypto_provider,
@@ -275,7 +274,7 @@ impl HttpClientPool {
     }
 }
 
-impl RequestProxyRuntime for HttpClientPool {
+impl HttpClientPoolRuntime for HttpClientPool {
     fn validate_request_proxy_settings(
         &self,
         settings: &RequestProxySettings,
@@ -289,9 +288,7 @@ impl RequestProxyRuntime for HttpClientPool {
     ) -> Result<(), DomainError> {
         HttpClientPool::apply_request_proxy_settings(self, settings)
     }
-}
 
-impl UserEndpointGrantRuntime for HttpClientPool {
     fn allow_user_endpoints(&self, origins: &[String]) {
         self.state
             .write()
@@ -408,7 +405,7 @@ mod tests {
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
     use tt_domain::models::endpoint_url::http_origin;
     use tt_domain::models::settings::RequestProxySettings;
-    use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
+    use tt_ports::settings::HttpClientPoolRuntime;
 
     const TEST_USER_AGENT: &str = "TauriTavern/test";
 

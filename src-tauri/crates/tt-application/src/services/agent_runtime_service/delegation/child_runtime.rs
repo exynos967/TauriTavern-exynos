@@ -37,7 +37,7 @@ impl AgentRuntimeService {
         invocation_id: &str,
     ) -> Result<bool, ApplicationError> {
         Ok(self
-            .invocation_repository
+            .workspace_repository
             .list_tasks(run_id)
             .await?
             .into_iter()
@@ -75,10 +75,7 @@ impl AgentRuntimeService {
         clear_live_invocation(&live_projection, invocation_id);
         if let Err(error) = result {
             let was_cancelled = matches!(error, ApplicationError::Cancelled(_));
-            let task = self
-                .invocation_repository
-                .load_task(run_id, task_id)
-                .await?;
+            let task = self.workspace_repository.load_task(run_id, task_id).await?;
             // task.return can complete while the parent requests cancellation.
             if task.result_ref.is_some() {
                 self.finish_child_invocation(
@@ -170,10 +167,7 @@ impl AgentRuntimeService {
             ));
         }
 
-        let task = self
-            .invocation_repository
-            .load_task(run_id, task_id)
-            .await?;
+        let task = self.workspace_repository.load_task(run_id, task_id).await?;
         if !task_is_terminal(task.status) {
             return Err(ApplicationError::ValidationError(format!(
                 "agent.child_invocation_missing_return: child invocation `{invocation_id}` ended without terminal task status"

@@ -20,11 +20,13 @@ use tt_contracts::sync_automation::{
 };
 use tt_domain::errors::DomainError;
 use tt_domain::models::lan_sync::LanServerSettings;
+pub use tt_ports::lan_sync::LanSyncSettingsRepository;
 #[cfg(test)]
-use tt_ports::sync_automation::{LoadedLanServerSettings, LoadedScheduledSyncRule};
-pub use tt_ports::sync_automation::{
-    SyncAutomationEventPublisher, SyncAutomationLanSettingsRepository, SyncAutomationRuleRepository,
-};
+use tt_ports::lan_sync::LoadedLanServerSettings;
+pub use tt_ports::sync::SyncHostEvents;
+#[cfg(test)]
+use tt_ports::sync_automation::LoadedScheduledSyncRule;
+pub use tt_ports::sync_automation::SyncAutomationRuleRepository;
 use ttsync_contract::sync::SyncMode;
 
 enum SyncAutomationPeers {
@@ -132,9 +134,9 @@ impl SyncAutomationPeers {
 }
 
 pub struct SyncAutomationService {
-    events: Arc<dyn SyncAutomationEventPublisher>,
+    events: Arc<dyn SyncHostEvents>,
     rule_repository: Arc<dyn SyncAutomationRuleRepository>,
-    lan_settings_repository: Arc<dyn SyncAutomationLanSettingsRepository>,
+    lan_settings_repository: Arc<dyn LanSyncSettingsRepository>,
     peers: SyncAutomationPeers,
     coordinator: Arc<SyncJobCoordinator>,
     status: Mutex<SyncAutomationStatus>,
@@ -143,9 +145,9 @@ pub struct SyncAutomationService {
 
 impl SyncAutomationService {
     pub fn new(
-        events: Arc<dyn SyncAutomationEventPublisher>,
+        events: Arc<dyn SyncHostEvents>,
         rule_repository: Arc<dyn SyncAutomationRuleRepository>,
-        lan_settings_repository: Arc<dyn SyncAutomationLanSettingsRepository>,
+        lan_settings_repository: Arc<dyn LanSyncSettingsRepository>,
         lan_sync_service: Arc<LanSyncService>,
         tt_sync_service: Arc<TtSyncService>,
         lan_sync_allowed: bool,
@@ -168,9 +170,9 @@ impl SyncAutomationService {
 
     #[cfg(test)]
     fn new_for_test(
-        events: Arc<dyn SyncAutomationEventPublisher>,
+        events: Arc<dyn SyncHostEvents>,
         rule_repository: Arc<dyn SyncAutomationRuleRepository>,
-        lan_settings_repository: Arc<dyn SyncAutomationLanSettingsRepository>,
+        lan_settings_repository: Arc<dyn LanSyncSettingsRepository>,
         coordinator: Arc<SyncJobCoordinator>,
     ) -> Self {
         Self {
@@ -249,8 +251,9 @@ impl SyncAutomationService {
         if loaded.legacy_missing_sync_mode {
             loaded.rule.sync_mode = self
                 .lan_settings_repository
-                .load_manual_default_sync_mode()
-                .await?;
+                .load_or_create_sync_preferences()
+                .await?
+                .manual_default_mode;
         }
 
         validate_scheduled_sync_rule(&loaded.rule)?;
@@ -444,7 +447,11 @@ impl SyncAutomationService {
             .target
             .as_ref()
             .ok_or_else(|| DomainError::InvalidData("Auto sync target is required".to_string()))?;
-        let overwrite_policy = self.lan_settings_repository.load_overwrite_policy().await?;
+        let overwrite_policy = self
+            .lan_settings_repository
+            .load_or_create_sync_preferences()
+            .await?
+            .overwrite_policy;
         let options = SyncOperationOptions {
             selection: rule.selection.clone(),
             overwrite_policy,
@@ -520,7 +527,7 @@ impl SyncAutomationService {
             update(&mut status);
             status.clone()
         };
-        self.events.publish_status(snapshot);
+        self.events.publish_automation_status(snapshot);
     }
 
     async fn emit_toast(&self, level: SyncAutomationToastLevel, message: impl Into<String>) {
@@ -559,7 +566,7 @@ impl SyncAutomationService {
             detail,
             next_run_at_ms,
         };
-        self.events.publish_toast(payload);
+        self.events.publish_automation_toast(payload);
     }
 }
 
@@ -623,13 +630,30 @@ mod tests {
         toasts: StdMutex<Vec<SyncAutomationToastEvent>>,
     }
 
-    impl SyncAutomationEventPublisher for RecordingEvents {
-        fn publish_status(&self, status: SyncAutomationStatus) {
+    #[async_trait]
+    impl SyncHostEvents for RecordingEvents {
+        fn publish_sync_job(&self, _event: tt_contracts::sync::SyncJobEvent) {}
+
+        fn publish_automation_status(&self, status: SyncAutomationStatus) {
             self.statuses.lock().unwrap().push(status);
         }
 
-        fn publish_toast(&self, event: SyncAutomationToastEvent) {
+        fn publish_automation_toast(&self, event: SyncAutomationToastEvent) {
             self.toasts.lock().unwrap().push(event);
+        }
+
+        fn report_lan_server_error(&self, _message: String) {}
+
+        fn pairing_completed(&self) {}
+
+        async fn set_lan_discovery_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        fn publish_lan_devices_changed(
+            &self,
+            _devices: Vec<tt_contracts::lan_discovery::LanDiscoveredDevice>,
+        ) {
         }
     }
 
@@ -651,7 +675,7 @@ mod tests {
     struct NoopLanSettingsRepository(OverwritePolicy);
 
     #[async_trait]
-    impl SyncAutomationLanSettingsRepository for NoopLanSettingsRepository {
+    impl LanSyncSettingsRepository for NoopLanSettingsRepository {
         async fn load_or_create_server_settings(
             &self,
         ) -> Result<LoadedLanServerSettings, DomainError> {
@@ -671,12 +695,20 @@ mod tests {
             Ok(())
         }
 
-        async fn load_manual_default_sync_mode(&self) -> Result<SyncMode, DomainError> {
-            Ok(SyncMode::Incremental)
+        async fn load_or_create_sync_preferences(
+            &self,
+        ) -> Result<tt_domain::models::lan_sync::SyncPreferences, DomainError> {
+            Ok(tt_domain::models::lan_sync::SyncPreferences {
+                manual_default_mode: SyncMode::Incremental,
+                overwrite_policy: self.0,
+            })
         }
 
-        async fn load_overwrite_policy(&self) -> Result<OverwritePolicy, DomainError> {
-            Ok(self.0)
+        async fn save_sync_preferences(
+            &self,
+            _preferences: &tt_domain::models::lan_sync::SyncPreferences,
+        ) -> Result<(), DomainError> {
+            Ok(())
         }
     }
 
@@ -727,7 +759,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl SyncAutomationLanSettingsRepository for MigratingLanSettingsRepository {
+    impl LanSyncSettingsRepository for MigratingLanSettingsRepository {
         async fn load_or_create_server_settings(
             &self,
         ) -> Result<LoadedLanServerSettings, DomainError> {
@@ -748,12 +780,20 @@ mod tests {
             Ok(())
         }
 
-        async fn load_manual_default_sync_mode(&self) -> Result<SyncMode, DomainError> {
-            Ok(SyncMode::Mirror)
+        async fn load_or_create_sync_preferences(
+            &self,
+        ) -> Result<tt_domain::models::lan_sync::SyncPreferences, DomainError> {
+            Ok(tt_domain::models::lan_sync::SyncPreferences {
+                manual_default_mode: SyncMode::Mirror,
+                overwrite_policy: OverwritePolicy::Exact,
+            })
         }
 
-        async fn load_overwrite_policy(&self) -> Result<OverwritePolicy, DomainError> {
-            Ok(OverwritePolicy::Exact)
+        async fn save_sync_preferences(
+            &self,
+            _preferences: &tt_domain::models::lan_sync::SyncPreferences,
+        ) -> Result<(), DomainError> {
+            Ok(())
         }
     }
 
@@ -779,7 +819,7 @@ mod tests {
 
     fn service_with_repositories(
         rule_repository: Arc<dyn SyncAutomationRuleRepository>,
-        lan_settings_repository: Arc<dyn SyncAutomationLanSettingsRepository>,
+        lan_settings_repository: Arc<dyn LanSyncSettingsRepository>,
     ) -> SyncAutomationService {
         SyncAutomationService::new_for_test(
             Arc::new(RecordingEvents::default()),

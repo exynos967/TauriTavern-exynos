@@ -220,7 +220,7 @@ impl AgentRuntimeService {
         invocation_id: &str,
         selected_ids: Option<&Vec<String>>,
     ) -> Result<Vec<AgentTaskRecord>, ApplicationError> {
-        let tasks = self.invocation_repository.list_tasks(run_id).await?;
+        let tasks = self.workspace_repository.list_tasks(run_id).await?;
         let mut owned = tasks
             .into_iter()
             .filter(|task| task.parent_invocation_id == invocation_id)
@@ -288,7 +288,7 @@ impl AgentRuntimeService {
         let profile = &prepared.profile;
         let parent_tools = &prepared.request.tools;
         let tasks = self
-            .invocation_repository
+            .workspace_repository
             .list_tasks(run_id)
             .await?
             .into_iter()

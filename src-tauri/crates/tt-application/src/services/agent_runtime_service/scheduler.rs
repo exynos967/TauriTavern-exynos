@@ -164,7 +164,7 @@ impl AgentTaskScheduler {
     ) -> Result<(), ApplicationError> {
         let service = self.service()?;
         let tasks = service
-            .invocation_repository
+            .workspace_repository
             .list_tasks(&self.run_id)
             .await?;
         for task in tasks

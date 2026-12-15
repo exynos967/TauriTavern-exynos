@@ -7,7 +7,7 @@ use tt_ports::repositories::chat_completion_repository::{
     AnthropicBetaHeaderMode, ChatCompletionApiConfig, ChatCompletionRepository,
     ChatCompletionSource,
 };
-use tt_ports::user_endpoint_access::UserEndpointGrantRuntime;
+use tt_ports::settings::HttpClientPoolRuntime;
 
 use super::HttpChatCompletionRepository;
 use super::test_upstream::upstream;

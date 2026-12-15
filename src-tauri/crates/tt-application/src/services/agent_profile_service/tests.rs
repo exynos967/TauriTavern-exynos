@@ -13,9 +13,8 @@ use tt_domain::models::agent::profile::{
 use tt_domain::models::agent::session::{AgentSession, AgentSessionMessage};
 use tt_domain::models::agent::{AgentInvocationExitPolicy, AgentModelTool};
 use tt_domain::models::tool::ToolId;
-use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
-use tt_ports::repositories::agent_profile_storage_health_repository::{
-    AgentProfileStorageHealthRepository, AgentProfileStorageScan,
+use tt_ports::repositories::agent_profile_repository::{
+    AgentProfileRepository, AgentProfileStorageScan,
 };
 use tt_ports::repositories::agent_session_repository::{
     AgentSessionMessageReadQuery, AgentSessionRepository,
@@ -250,7 +249,6 @@ async fn loading_v2_profile_persists_current_canonical_tool_ids() {
     let repository = Arc::new(TestAgentProfileRepository::default());
     let service = AgentProfileService::new(
         repository.clone(),
-        repository.clone(),
         Arc::new(TestPresetRepository::default()),
         repository.clone(),
     );
@@ -299,7 +297,6 @@ fn test_profile_service_with_presets(
     let profile_repository = Arc::new(TestAgentProfileRepository::default());
     Arc::new(AgentProfileService::new(
         profile_repository.clone(),
-        profile_repository.clone(),
         Arc::new(preset_repository),
         profile_repository,
     ))
@@ -345,10 +342,7 @@ impl AgentProfileRepository for TestAgentProfileRepository {
             .retain(|profile| profile.id != *id);
         Ok(())
     }
-}
 
-#[async_trait]
-impl AgentProfileStorageHealthRepository for TestAgentProfileRepository {
     async fn scan_profiles(&self) -> Result<AgentProfileStorageScan, DomainError> {
         Ok(AgentProfileStorageScan {
             profiles: self

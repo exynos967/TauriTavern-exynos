@@ -1,6 +1,5 @@
 mod event_journal;
 mod fs_tree;
-mod invocation_store;
 mod lifecycle_store;
 mod paths;
 mod persistent_store;

@@ -6,24 +6,16 @@ use async_trait::async_trait;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex, oneshot};
 
+use tt_contracts::lan_discovery::LanDiscoveredDevice;
 use tt_contracts::sync::SyncJobEvent;
 use tt_contracts::sync_automation::{SyncAutomationStatus, SyncAutomationToastEvent};
 use tt_domain::errors::DomainError;
 use tt_domain::models::lan_sync::LanSyncPairingReviewEvent;
-use tt_ports::lan_sync::{LanPairingApprovalRequest, LanServerEvents, PairingApproval};
-use tt_ports::sync::SyncJobEventPublisher;
-use tt_ports::sync_automation::SyncAutomationEventPublisher;
+use tt_ports::lan_sync::{LanPairingApprovalRequest, PairingApproval};
+use tt_ports::sync::SyncHostEvents;
 
-pub(crate) fn sync_automation_events(
-    app_handle: &AppHandle,
-) -> Arc<dyn SyncAutomationEventPublisher> {
-    Arc::new(TauriSyncAutomationEventPublisher {
-        app_handle: app_handle.clone(),
-    })
-}
-
-pub(crate) fn sync_job_events(app_handle: &AppHandle) -> Arc<dyn SyncJobEventPublisher> {
-    Arc::new(TauriSyncJobEventPublisher {
+pub(crate) fn sync_host_events(app_handle: &AppHandle) -> Arc<dyn SyncHostEvents> {
+    Arc::new(TauriSyncHostEvents {
         app_handle: app_handle.clone(),
     })
 }
@@ -32,47 +24,30 @@ pub(crate) fn pairing_approval(app_handle: &AppHandle) -> Arc<dyn PairingApprova
     Arc::new(TauriPairingApproval::new(app_handle.clone()))
 }
 
-pub(crate) fn lan_server_events(app_handle: &AppHandle) -> Arc<dyn LanServerEvents> {
-    Arc::new(TauriLanServerEvents {
-        app_handle: app_handle.clone(),
-    })
-}
-
-struct TauriSyncAutomationEventPublisher {
+struct TauriSyncHostEvents {
     app_handle: AppHandle,
 }
 
-impl SyncAutomationEventPublisher for TauriSyncAutomationEventPublisher {
-    fn publish_status(&self, status: SyncAutomationStatus) {
-        if let Err(error) = self.app_handle.emit("sync_auto:status", status) {
-            tracing::warn!("Failed to emit sync automation status: {}", error);
-        }
-    }
-
-    fn publish_toast(&self, event: SyncAutomationToastEvent) {
-        if let Err(error) = self.app_handle.emit("sync_auto:toast", event) {
-            tracing::warn!("Failed to emit sync automation toast: {}", error);
-        }
-    }
-}
-
-struct TauriSyncJobEventPublisher {
-    app_handle: AppHandle,
-}
-
-impl SyncJobEventPublisher for TauriSyncJobEventPublisher {
+#[async_trait]
+impl SyncHostEvents for TauriSyncHostEvents {
     fn publish_sync_job(&self, event: SyncJobEvent) {
         if let Err(error) = self.app_handle.emit("sync:job", event) {
             tracing::warn!("Failed to emit Sync job event: {}", error);
         }
     }
-}
 
-struct TauriLanServerEvents {
-    app_handle: AppHandle,
-}
+    fn publish_automation_status(&self, status: SyncAutomationStatus) {
+        if let Err(error) = self.app_handle.emit("sync_auto:status", status) {
+            tracing::warn!("Failed to emit sync automation status: {}", error);
+        }
+    }
 
-impl LanServerEvents for TauriLanServerEvents {
+    fn publish_automation_toast(&self, event: SyncAutomationToastEvent) {
+        if let Err(error) = self.app_handle.emit("sync_auto:toast", event) {
+            tracing::warn!("Failed to emit sync automation toast: {}", error);
+        }
+    }
+
     fn report_lan_server_error(&self, message: String) {
         tracing::error!(
             target: crate::observability_targets::USER_VISIBLE_ERROR,
@@ -85,27 +60,12 @@ impl LanServerEvents for TauriLanServerEvents {
             tracing::warn!("Failed to publish completed LAN pairing: {error}");
         }
     }
-}
 
-pub(crate) fn lan_discovery_host(
-    app_handle: &AppHandle,
-) -> Arc<dyn tt_ports::lan_discovery::LanDiscoveryHost> {
-    Arc::new(TauriLanDiscoveryHost {
-        app_handle: app_handle.clone(),
-    })
-}
-
-struct TauriLanDiscoveryHost {
-    app_handle: AppHandle,
-}
-
-#[async_trait]
-impl tt_ports::lan_discovery::LanDiscoveryHost for TauriLanDiscoveryHost {
-    async fn set_enabled(&self, enabled: bool) -> Result<(), DomainError> {
+    async fn set_lan_discovery_enabled(&self, enabled: bool) -> Result<(), DomainError> {
         crate::platform::lan_discovery::set_lan_discovery_enabled(&self.app_handle, enabled).await
     }
 
-    fn publish_changed(&self, devices: Vec<tt_contracts::lan_discovery::LanDiscoveredDevice>) {
+    fn publish_lan_devices_changed(&self, devices: Vec<LanDiscoveredDevice>) {
         if let Err(error) = self.app_handle.emit("lan_sync:devices_changed", devices) {
             tracing::warn!("Failed to publish nearby LAN devices: {error}");
         }

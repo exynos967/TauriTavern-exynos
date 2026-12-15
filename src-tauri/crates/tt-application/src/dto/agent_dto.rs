@@ -13,7 +13,7 @@ use tt_domain::models::agent::{
 };
 use tt_domain::models::mcp::McpToolPermission;
 use tt_domain::models::tool::ToolId;
-use tt_ports::repositories::agent_profile_storage_health_repository::{
+use tt_ports::repositories::agent_profile_repository::{
     AgentProfileStorageIssue, AgentProfileStorageRepairAction,
 };
 

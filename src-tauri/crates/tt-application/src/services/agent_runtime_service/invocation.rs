@@ -29,7 +29,7 @@ impl AgentRuntimeService {
         profile: &ResolvedAgentProfile,
     ) -> Result<AgentInvocation, ApplicationError> {
         if let Some(invocation) = self
-            .invocation_repository
+            .workspace_repository
             .try_load_invocation(run_id, ROOT_AGENT_INVOCATION_ID)
             .await?
         {
@@ -59,7 +59,7 @@ impl AgentRuntimeService {
             created_at: now,
             updated_at: now,
         };
-        self.invocation_repository
+        self.workspace_repository
             .save_invocation(&invocation)
             .await?;
         self.event(
@@ -84,7 +84,7 @@ impl AgentRuntimeService {
         run_id: &str,
     ) -> Result<AgentInvocation, ApplicationError> {
         let mut invocation = self
-            .invocation_repository
+            .workspace_repository
             .load_invocation(run_id, ROOT_AGENT_INVOCATION_ID)
             .await?;
         if invocation.status == AgentInvocationStatus::Running {
@@ -92,7 +92,7 @@ impl AgentRuntimeService {
         }
         invocation.status = AgentInvocationStatus::Running;
         invocation.updated_at = Utc::now();
-        self.invocation_repository
+        self.workspace_repository
             .save_invocation(&invocation)
             .await?;
         self.event(
@@ -204,10 +204,10 @@ impl AgentRuntimeService {
             updated_at: now,
         };
 
-        self.invocation_repository
+        self.workspace_repository
             .save_invocation(&invocation)
             .await?;
-        self.invocation_repository.save_task(&task).await?;
+        self.workspace_repository.save_task(&task).await?;
         self.event(
             run_id,
             AgentRunEventLevel::Info,
@@ -247,7 +247,7 @@ impl AgentRuntimeService {
         run_id: &str,
         target_profile_id: &str,
     ) -> Result<String, ApplicationError> {
-        let tasks = self.invocation_repository.list_tasks(run_id).await?;
+        let tasks = self.workspace_repository.list_tasks(run_id).await?;
         Ok(next_child_workspace_key(
             target_profile_id,
             tasks.iter().map(|task| task.workspace_key.as_str()),
@@ -268,7 +268,7 @@ impl AgentRuntimeService {
         invocation_id: &str,
     ) -> Result<AgentInvocation, ApplicationError> {
         let mut invocation = self
-            .invocation_repository
+            .workspace_repository
             .load_invocation(run_id, invocation_id)
             .await?;
         if invocation_is_terminal(invocation.status) {
@@ -279,7 +279,7 @@ impl AgentRuntimeService {
         }
         invocation.status = AgentInvocationStatus::Running;
         invocation.updated_at = Utc::now();
-        self.invocation_repository
+        self.workspace_repository
             .save_invocation(&invocation)
             .await?;
         self.event(
@@ -321,10 +321,7 @@ impl AgentRuntimeService {
         result_ref: Option<String>,
         error: Option<String>,
     ) -> Result<AgentTaskTransition, ApplicationError> {
-        let mut task = self
-            .invocation_repository
-            .load_task(run_id, task_id)
-            .await?;
+        let mut task = self.workspace_repository.load_task(run_id, task_id).await?;
         if task_is_terminal_status(task.status) {
             return Ok(AgentTaskTransition {
                 task,
@@ -335,7 +332,7 @@ impl AgentRuntimeService {
         task.result_ref = result_ref;
         task.error = error;
         task.updated_at = Utc::now();
-        self.invocation_repository.save_task(&task).await?;
+        self.workspace_repository.save_task(&task).await?;
         self.event(
             run_id,
             task_event_level(status),
@@ -373,7 +370,7 @@ impl AgentRuntimeService {
         status: AgentInvocationStatus,
     ) -> Result<(), ApplicationError> {
         let mut invocation = self
-            .invocation_repository
+            .workspace_repository
             .load_invocation(run_id, invocation_id)
             .await?;
         if invocation_is_terminal(invocation.status) {
@@ -381,7 +378,7 @@ impl AgentRuntimeService {
         }
         invocation.status = status;
         invocation.updated_at = Utc::now();
-        self.invocation_repository
+        self.workspace_repository
             .save_invocation(&invocation)
             .await?;
         self.event(
