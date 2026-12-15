@@ -174,7 +174,8 @@ test('a late thought translation refreshes an early-mounted row without replacin
     (await load('scripts/reasoning.js')).initReasoning();
     power_user.chat_truncation = 2;
     const item = message('**Original body**', { reasoning: 'Untranslated' });
-    script.chat.push(message('Earlier'), message('Editing', { reasoning: 'Keep me' }), item);
+    const earlier = message('**Earlier**', { reasoning: 'History thought' });
+    script.chat.push(earlier, message('Editing', { reasoning: 'Keep me' }), item);
     const opening = script.printMessages();
     const expand = script.showMoreMessages();
     const root = window.document.querySelector('#chat');
@@ -182,13 +183,19 @@ test('a late thought translation refreshes an early-mounted row without replacin
     const body = tail.querySelector('.mes_text strong');
     expect(body.textContent).toBe('Original body');
     expect(tail.querySelector('.mes_reasoning').textContent).toBe('Untranslated');
+    const prefix = root.querySelector('.mes[mesid="0"]');
+    const prefixBody = prefix.querySelector('.mes_text strong');
+    expect(prefix.querySelector('.mes_reasoning').textContent).toBe('History thought');
     const editing = root.querySelector('.mes[mesid="1"]');
     window.jQuery(editing).find('.mes_reasoning_edit').trigger('click');
     const draft = editing.querySelector('.reasoning_edit_textarea');
     draft.value = 'private draft';
 
     item.extra.reasoning_display_text = '**Translated thought**';
+    earlier.extra.reasoning_display_text = '**Translated history**';
     await Promise.all([opening, expand]);
+    expect(prefix.querySelector('.mes_reasoning strong')?.textContent).toBe('Translated history');
+    expect(prefix.querySelector('.mes_text strong')).toBe(prefixBody);
     expect(tail.querySelector('.mes_reasoning strong')?.textContent).toBe('Translated thought');
     expect(root.querySelector('.last_mes')).toBe(tail);
     expect(tail.querySelector('.mes_text strong')).toBe(body);

@@ -237,12 +237,15 @@ export function installChatSurfaceRuntime({
                 // prepared details independently, without replacing an unchanged body or its leases.
                 const outdated = [];
                 for (const id of current) {
-                    const options = materializeOptionsByMessageId.get(id);
-                    if (options) {
-                        const element = activeController.getMessageElement(id);
-                        if (canRefresh(messages[id], element)) refreshMessageDetails(element, options);
-                    } else if (stale.has(id) || (id < startIndex && (stale.size || length !== messages.length))) {
+                    if (id >= length) continue;
+                    if (stale.has(id) || (id < startIndex && (stale.size || length !== messages.length))) {
                         outdated.push(id);
+                        continue;
+                    }
+                    const element = activeController.getMessageElement(id);
+                    if (canRefresh(messages[id], element)) {
+                        refreshMessageDetails(element, materializeOptionsByMessageId.get(id));
+                        if (!isCurrent()) return null;
                     }
                 }
                 if (outdated.length) await refreshRows(outdated);
