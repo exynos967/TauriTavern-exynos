@@ -750,4 +750,64 @@ mod tests {
             .unwrap();
         assert_eq!((chat_count, world_count), (1, 1));
     }
+
+    #[tokio::test]
+    async fn startup_profile_then_migration_succeeds_for_legacy_flat_root_without_native_settings()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = DataDirectory::new(temp.path().to_path_buf());
+        let user_dir = data_dir.default_user();
+        let worlds_dir = user_dir.join("worlds");
+        let chats_dir = user_dir.join("chats").join("Alice");
+        fs::create_dir_all(&worlds_dir).unwrap();
+        fs::create_dir_all(&chats_dir).unwrap();
+
+        // Legacy SillyTavern layout: settings.json + chat + worldbook, NO tauritavern-settings.json.
+        fs::write(user_dir.join("settings.json"), r#"{"theme":"legacy"}"#).unwrap();
+        fs::write(
+            chats_dir.join("first.jsonl"),
+            "{\"user_name\":\"User\",\"character_name\":\"Alice\"}\n{\"name\":\"Alice\",\"is_user\":false,\"mes\":\"Hello\"}\n",
+        )
+        .unwrap();
+        fs::write(worlds_dir.join("Broken.json"), "{invalid json").unwrap();
+
+        // 1. Real startup step 1: StartupProfile::load must NOT pre-seed library.db before migration.
+        let _profile =
+            crate::app::StartupProfile::load(data_dir.root()).expect("load startup profile");
+        assert!(
+            !data_dir.root().join("_tauritavern/library.db").exists(),
+            "StartupProfile::load must not create library.db while legacy flat data awaits migration"
+        );
+
+        // 2. Migration fails fast on bad worldbook and rolls back library.db.
+        let err = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect_err("bad worldbook must fail migration");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+
+        // 3. Retry full startup (StartupProfile::load again with empty rolled-back library.db present)
+        // after fixing the corrupt worldbook must still not pre-seed native_settings and must succeed.
+        fs::write(worlds_dir.join("Broken.json"), r#"{"entries":{}}"#).unwrap();
+        let _profile2 =
+            crate::app::StartupProfile::load(data_dir.root()).expect("reload startup profile");
+        let library = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect("retry startup migration succeeds");
+
+        let (chat_count, world_count, native_count): (i64, i64, i64) = library
+            .with_read(|conn| {
+                let c = conn
+                    .query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("count chats", e))?;
+                let w = conn
+                    .query_row("SELECT COUNT(*) FROM world_infos", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("count worlds", e))?;
+                let n = conn
+                    .query_row("SELECT COUNT(*) FROM native_settings", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("count native_settings", e))?;
+                Ok((c, w, n))
+            })
+            .unwrap();
+        assert_eq!((chat_count, world_count, native_count), (1, 1, 0));
+    }
 }

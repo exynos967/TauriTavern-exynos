@@ -333,42 +333,34 @@ impl SqliteSettingsRepository {
     }
 }
 
-/// Loads `TauriTavernSettings` synchronously from `SqliteLibrary` (used by `StartupProfile::load`).
 /// Startup helper that reads `TauriTavernSettings` before full composition starts:
-/// - If `_tauritavern/library.db` already exists, loads from SQLite `native_settings`
-///   (falling back to flat `default-user/tauritavern-settings.json` only if not yet migrated).
-/// - If `library.db` does not exist yet and a legacy flat `default-user/tauritavern-settings.json`
-///   exists, reads the flat file without creating `library.db` so startup migration backs it up cleanly.
+/// - If `_tauritavern/library.db` already exists and flat migration has finished (or no
+///   legacy flat data exists), loads from SQLite `native_settings`.
+/// - If legacy flat structured data exists and migration has not yet completed, reads flat
+///   `default-user/tauritavern-settings.json` / `settings/dynamic-theme.json` (or defaults)
+///   without creating or mutating `library.db` so startup migration backs up the untouched
+///   flat directory and verifies exact table counts cleanly.
 /// - On a brand-new empty data root, initializes `library.db` and persists default native settings.
 pub fn load_tauritavern_settings_for_data_root(
     data_root: &Path,
     initial_settings: &TauriTavernSettings,
 ) -> Result<TauriTavernSettings, DomainError> {
     let db_path = crate::sqlite::library_db_path(data_root);
-    let legacy_flat = data_root
-        .join("default-user")
-        .join("tauritavern-settings.json");
-
-    if !db_path.is_file() && legacy_flat.is_file() {
-        return read_legacy_flat_tauritavern_settings(
-            &data_root.join("default-user"),
-            initial_settings,
-        );
+    if !db_path.is_file() {
+        if crate::sqlite::migration::has_legacy_flat_data(data_root)? {
+            return read_legacy_flat_tauritavern_settings(
+                &data_root.join("default-user"),
+                initial_settings,
+            );
+        }
+        let library = SqliteLibrary::open(data_root)?;
+        return load_native_settings_from_sqlite(&library, initial_settings);
     }
 
     let library = SqliteLibrary::open(data_root)?;
-    let has_native_row: bool = library.with_read(|conn| {
-        conn.query_row(
-            "SELECT 1 FROM native_settings WHERE key = 'tauritavern'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map(|opt| opt.unwrap_or(false))
-        .map_err(|e| map_sqlite_error("Check native tauritavern settings row", e))
-    })?;
-
-    if !has_native_row && legacy_flat.is_file() {
+    if library.get_meta("flat_migration_done")?.is_none()
+        && crate::sqlite::migration::has_legacy_flat_data(data_root)?
+    {
         return read_legacy_flat_tauritavern_settings(
             &data_root.join("default-user"),
             initial_settings,
