@@ -134,15 +134,15 @@ fn seed_sqlite_node(
     .expect("seed sqlite node");
 }
 
-fn read_node_state(
-    lib: &SqliteLibrary,
-) -> (
-    String,
-    String,
-    String,
-    Vec<(String, String, String)>,
-    Vec<(String, String)>,
-) {
+struct NodeSnapshot {
+    core: String,
+    appearance: String,
+    secrets: String,
+    chats: Vec<(String, String, String)>,
+    kvs: Vec<(String, String)>,
+}
+
+fn read_node_state(lib: &SqliteLibrary) -> NodeSnapshot {
     lib.with_read(|conn| {
         let core: String = conn
             .query_row(
@@ -200,7 +200,13 @@ fn read_node_state(
             kvs.push(row.map_err(|e| map_sqlite_error("read kv", e))?);
         }
 
-        Ok((core, appearance, secrets, chats, kvs))
+        Ok(NodeSnapshot {
+            core,
+            appearance,
+            secrets,
+            chats,
+            kvs,
+        })
     })
     .expect("read node state")
 }
@@ -420,15 +426,15 @@ async fn tt_sync_selective_chats_transfers_chats_without_secrets_and_preserves_r
     ));
 
     // Verify Device B received chats + KV into SQLite while keeping local settings & secrets intact.
-    let (b_core, b_app, b_secrets, b_chats, b_kvs) = read_node_state(&lib_b);
-    assert_eq!(b_core, r#"{"marker":"B-core"}"#);
-    assert_eq!(b_app, r#"{"theme":"B-light"}"#);
+    let b_state = read_node_state(&lib_b);
+    assert_eq!(b_state.core, r#"{"marker":"B-core"}"#);
+    assert_eq!(b_state.appearance, r#"{"theme":"B-light"}"#);
     assert_eq!(
-        b_secrets,
+        b_state.secrets,
         r#"{"api_key_openai":[{"id":"b","value":"sk-LOCAL-B"}]}"#
     );
     assert_eq!(
-        b_chats,
+        b_state.chats,
         vec![(
             "Alice".to_string(),
             "story1".to_string(),
@@ -436,7 +442,7 @@ async fn tt_sync_selective_chats_transfers_chats_without_secrets_and_preserves_r
         )]
     );
     assert_eq!(
-        b_kvs,
+        b_state.kvs,
         vec![("Alice".to_string(), r#"{"from":"A"}"#.to_string())]
     );
     assert!(
@@ -579,15 +585,15 @@ async fn lan_sync_selective_chats_and_independent_settings_preserve_secrets_and_
         SyncJobOutcome::Completed { ref summary } if summary.files_total == 2
     ));
 
-    let (b_core, b_app, b_secrets, b_chats, b_kvs) = read_node_state(&lib_b);
-    assert_eq!(b_core, r#"{"marker":"PeerB-core"}"#);
-    assert_eq!(b_app, r#"{"theme":"PeerB-classic"}"#);
+    let b_state = read_node_state(&lib_b);
+    assert_eq!(b_state.core, r#"{"marker":"PeerB-core"}"#);
+    assert_eq!(b_state.appearance, r#"{"theme":"PeerB-classic"}"#);
     assert_eq!(
-        b_secrets,
+        b_state.secrets,
         r#"{"api_key_openai":[{"id":"b","value":"sk-PEER-B-LOCAL"}]}"#
     );
     assert_eq!(
-        b_chats,
+        b_state.chats,
         vec![(
             "Alice".to_string(),
             "lan_story".to_string(),
@@ -595,7 +601,7 @@ async fn lan_sync_selective_chats_and_independent_settings_preserve_secrets_and_
         )]
     );
     assert_eq!(
-        b_kvs,
+        b_state.kvs,
         vec![("Alice".to_string(), r#"{"from":"PeerA"}"#.to_string())]
     );
 
@@ -628,11 +634,11 @@ async fn lan_sync_selective_chats_and_independent_settings_preserve_secrets_and_
         SyncJobOutcome::Completed { ref summary } if summary.files_total == 1
     ));
 
-    let (b_core2, b_app2, b_secrets2, _, _) = read_node_state(&lib_b);
-    assert_eq!(b_app2, r#"{"theme":"PeerA-neon"}"#);
-    assert_eq!(b_core2, r#"{"marker":"PeerB-core"}"#);
+    let b_state2 = read_node_state(&lib_b);
+    assert_eq!(b_state2.appearance, r#"{"theme":"PeerA-neon"}"#);
+    assert_eq!(b_state2.core, r#"{"marker":"PeerB-core"}"#);
     assert_eq!(
-        b_secrets2,
+        b_state2.secrets,
         r#"{"api_key_openai":[{"id":"b","value":"sk-PEER-B-LOCAL"}]}"#
     );
 

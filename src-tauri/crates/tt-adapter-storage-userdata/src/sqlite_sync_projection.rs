@@ -153,17 +153,18 @@ fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
                     stem,
                 });
             }
-        } else if parts.len() == 5 && !parts[0].starts_with('.') && parts[1] == ".tauritavern" {
-            if let Some(entry_key) = parts[4].strip_suffix(".json")
-                && !entry_key.is_empty()
-            {
-                return Some(SyncTarget::CharacterChatStore {
-                    owner_key: parts[0],
-                    owner_identity: parts[2],
-                    namespace: parts[3],
-                    entry_key,
-                });
-            }
+        } else if parts.len() == 5
+            && !parts[0].starts_with('.')
+            && parts[1] == ".tauritavern"
+            && let Some(entry_key) = parts[4].strip_suffix(".json")
+            && !entry_key.is_empty()
+        {
+            return Some(SyncTarget::CharacterChatStore {
+                owner_key: parts[0],
+                owner_identity: parts[2],
+                namespace: parts[3],
+                entry_key,
+            });
         }
         return None;
     }
@@ -176,16 +177,16 @@ fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
             {
                 return Some(SyncTarget::GroupChat { stem });
             }
-        } else if parts.len() == 4 && parts[0] == ".tauritavern" {
-            if let Some(entry_key) = parts[3].strip_suffix(".json")
-                && !entry_key.is_empty()
-            {
-                return Some(SyncTarget::GroupChatStore {
-                    owner_identity: parts[1],
-                    namespace: parts[2],
-                    entry_key,
-                });
-            }
+        } else if parts.len() == 4
+            && parts[0] == ".tauritavern"
+            && let Some(entry_key) = parts[3].strip_suffix(".json")
+            && !entry_key.is_empty()
+        {
+            return Some(SyncTarget::GroupChatStore {
+                owner_identity: parts[1],
+                namespace: parts[2],
+                entry_key,
+            });
         }
         return None;
     }
