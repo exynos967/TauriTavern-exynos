@@ -41,7 +41,6 @@ function normalizeMaterializedElement(result) {
  *   materializeMessage: (input: {
  *     message: any;
  *     messageId: number;
- *     frontendSourceHandoffEvent: string | null;
  *     materializeOptions: any;
  *   }) => any;
  *   domAdapter: ChatDomAdapter;
@@ -228,7 +227,6 @@ export function createChatSurfaceController({
      *   indices: number[];
      *   messages: any[];
      *   replaceMessageIds?: number[];
-     *   frontendSourceHandoffEvent?: string | null;
      *   materializeOptionsByMessageId?: Map<number, any>;
      * }} input
      */
@@ -237,7 +235,6 @@ export function createChatSurfaceController({
         indices,
         messages,
         replaceMessageIds = [],
-        frontendSourceHandoffEvent = null,
         materializeOptionsByMessageId = new Map(),
     }) {
         const nextProjection = createChatProjection(indices, { count: messages.length });
@@ -294,7 +291,6 @@ export function createChatSurfaceController({
                 const element = normalizeMaterializedElement(materializeMessage({
                     message,
                     messageId,
-                    frontendSourceHandoffEvent,
                     materializeOptions: materializeOptionsByMessageId.get(messageId),
                 }));
                 const content = requireMessageContent(element);
@@ -404,7 +400,7 @@ export function createChatSurfaceController({
         }
         try {
             const owned = [...residencies.values()];
-            // Remove each `.mes` intact first so EmbeddedRuntime observes its `.mes_text` slots.
+            // Remove each `.mes` intact first before clearing any remaining messages.
             domAdapter.discard(owned.flatMap(record => [
                 record.element,
                 ...record.runtimeSources.filter(/** @param {Node} source */ source => !record.element.contains(source)),

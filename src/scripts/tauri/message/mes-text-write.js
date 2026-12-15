@@ -1,17 +1,11 @@
 // @ts-check
 
-import {
-    holdsEmbeddedRuntimeWrappers,
-    prepareMesTextHtmlPreservingEmbeddedRuntimes,
-} from '../../../tauri/main/adapters/embedded-runtime/message-render-transaction.js';
 import { syncElementAttributes } from './mes-text-content.js';
 import {
     dedupeMessageStylesInContent,
     syncConnectedMessageStyles,
 } from './style-dedup.js';
-import { isEmbeddedRuntimeTakeoverDisabled } from '../../../tauri/main/services/embedded-runtime/embedded-runtime-profile-state.js';
 import { getInstalledChatSurfaceController } from '../../../tauri/main/services/chat-surface/runtime.js';
-import { isChatVirtualizationEnabled } from '../../../tauri/main/services/chat-surface/chat-virtualization-state.js';
 import { morphdom } from '../../../lib.js';
 import { segmentExistingTextInElement } from '../../util/stream-fadein.js';
 
@@ -25,21 +19,13 @@ function commitTransaction(messageElement, transaction, transient) {
 }
 
 /**
- * Replaces `.mes_text` HTML using the active TauriTavern runtime policy.
- *
- * - `embedded_runtime_profile = off`: restore upstream SillyTavern write semantics
- * - otherwise: delegate to the embedded-runtime render transaction
+ * Replaces `.mes_text` HTML through the ChatSurface parse-once content transaction.
  *
  * @param {HTMLElement} messageElement `.mes` element.
  * @param {string} html New HTML for `.mes_text`.
- * @param {{ frontendSourceHandoffEvent?: string | null }} [options]
  */
-export function replaceMesTextHtmlWithRuntimePolicy(messageElement, html, { frontendSourceHandoffEvent = null } = {}) {
-    const transaction = prepareMesTextHtmlWithRuntimePolicy(
-        messageElement,
-        html,
-        { frontendSourceHandoffEvent },
-    );
+export function replaceMesTextHtmlWithRuntimePolicy(messageElement, html) {
+    const transaction = prepareMesTextHtmlWithRuntimePolicy(messageElement, html);
     return commitTransaction(messageElement, transaction, false);
 }
 
@@ -77,8 +63,7 @@ export function replaceTransientMesTextHtmlWithRuntimePolicy(messageElement, htm
 }
 
 /**
- * Writes a streaming version of `.mes_text` as transient content. Formatted content holds no embedded runtime
- * wrappers, so content that someone else wrote with them is replaced whole under the runtime policy.
+ * Writes a streaming version of `.mes_text` as transient content.
  *
  * @param {HTMLElement} messageElement `.mes` element.
  * @param {ReturnType<typeof import('./block-content.js').createBlockContent>} content
@@ -89,10 +74,6 @@ export function writeStreamingMesText(messageElement, content, blocks, { fadeIn 
     const mesText = messageElement.querySelector('.mes_text');
     if (!(mesText instanceof HTMLElement)) {
         throw new Error('writeStreamingMesText: .mes_text not found');
-    }
-    if (!content.owns(mesText) && holdsEmbeddedRuntimeWrappers(mesText)) {
-        replaceTransientMesTextHtmlWithRuntimePolicy(messageElement, blocks.join('\n'), { fadeIn });
-        return;
     }
     const transaction = content.prepare(mesText, blocks, { fadeIn });
     if (transaction) {
@@ -105,9 +86,8 @@ export function writeStreamingMesText(messageElement, content, blocks, { fadeIn 
  *
  * @param {HTMLElement} messageElement `.mes` element.
  * @param {string} html New HTML for `.mes_text`.
- * @param {{ frontendSourceHandoffEvent?: string | null }} [options]
  */
-export function prepareMesTextHtmlWithRuntimePolicy(messageElement, html, { frontendSourceHandoffEvent = null } = {}) {
+export function prepareMesTextHtmlWithRuntimePolicy(messageElement, html) {
     if (!(messageElement instanceof HTMLElement)) {
         throw new Error('replaceMesTextHtmlWithRuntimePolicy: messageElement must be an HTMLElement');
     }
@@ -115,21 +95,6 @@ export function prepareMesTextHtmlWithRuntimePolicy(messageElement, html, { fron
     const mesText = messageElement.querySelector('.mes_text');
     if (!(mesText instanceof HTMLElement)) {
         throw new Error('replaceMesTextHtmlWithRuntimePolicy: .mes_text not found');
-    }
-
-    if (!isChatVirtualizationEnabled() && !isEmbeddedRuntimeTakeoverDisabled()) {
-        const inner = prepareMesTextHtmlPreservingEmbeddedRuntimes(messageElement, html, { frontendSourceHandoffEvent });
-        return Object.freeze({
-            content: inner.content,
-            commit() {
-                dedupeMessageStylesInContent(mesText, inner.content);
-                const result = inner.commit();
-                if (mesText.isConnected) {
-                    syncConnectedMessageStyles(mesText);
-                }
-                return result;
-            },
-        });
     }
 
     const content = /** @type {HTMLElement} */ (mesText.cloneNode(false));

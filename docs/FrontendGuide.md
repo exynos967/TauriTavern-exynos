@@ -379,35 +379,17 @@ TauriTavern 自有的状态型 UI 作为 SillyTavern first-party extension 挂�
   - 所有内容一起偏移时，检查原生 WebView 矩形是否与政策避让一致；
   - 只有某个面板溢出时，检查其硬编码尺寸、负坐标或内部滚动边界。
 
-### 7.8 嵌入式运行时（Embedded Runtime，消息内 iframe）
+### 7.8 聊天虚拟化与消息内嵌运行时（ChatSurface）
 
-> 架构状态：仅保留为 static compatibility。它不是 ChatSurface bounded 路线的 runtime owner；新虚拟化开发不得继续扩展 parking/ghost/slot 体系。
-
-该旧机制把消息内 iframe 包装成带预算、park/hydrate 与自愈的 slot，并在 static 消息重渲染时尽量避免 iframe teardown。bounded 启动会跳过该 chat owner；renderer 必须通过唯一 ChatSurface participant 接入，两套 owner 不得并存。
+> 架构状态：旧版聊天侧 Legacy `EmbeddedRuntime`（parking/ghost/slot 与 `embedded_runtime_profile`）已正式下线。`ChatSurface` + `RuntimeAdmission(mode='managed')` 是聊天消息与消息内 iframe 渲染器的唯一运行时所有者，默认启用（`tauritavern-settings.chat_virtualization_enabled = true`）。
 
 当前落地点（代码）：
 
-- 安装入口：`src/tauri/main/services/embedded-runtime/install.js`
-  - `bootstrap.js` 在 main ready 后按 bootstrap mirror 决定是否加载；在 `APP_READY` 后安装 chat adapters。
-- Manager 与 profiles：`src/tauri/main/services/embedded-runtime/*`
-  - 全局调试入口：`globalThis.__TAURITAVERN_EMBEDDED_RUNTIME__`
-  - 配置来源：`tauritavern-settings.embedded_runtime_profile`
-  - bootstrap mirror：`localStorage tt:embeddedRuntimeProfile = 'off' | 'auto' | 'compat' | 'mobile-safe'`
-  - 旧版 `localStorage tt:runtimeProfile` 仅用于迁移
-- DOM detectors：`src/tauri/main/adapters/embedded-runtime/*-runtime-adapter.js`
-  - 已支持：JS-Slash-Runner（`.TH-render`）与 LittleWhiteBox（`.xiaobaix-iframe-wrapper`）。
-- 消息写入 facade：`src/scripts/tauri/message/mes-text-write.js`
-  - 上游调用点统一依赖 facade；`off` 时直接恢复普通 `.mes_text` HTML 写入语义。
-- 渲染事务：`src/tauri/main/adapters/embedded-runtime/message-render-transaction.js`
-  - 作为 facade 在 ER 开启时的底层实现，避免把 iframe runtime 当成普通 DOM 反复销毁重建。
-
-当前边界说明：
-
-- 已纳入管控：**消息内 iframe runtime**（JSR/LWB）。
-- 暂不纳入：面板类 runtime 的 park（目前依赖浏览器本身回收即可）。
-- 上述边界只描述 legacy profile 的当前事实，不是后续 bounded 架构的扩展清单。
-
-更多“当前如何工作/哪些契约不能破坏/回归点”见：`docs/CurrentState/EmbeddedRuntime.md`。
+- 虚拟化与准入内核：`src/tauri/main/services/chat-surface/*`、`src/tauri/main/adapters/chat-surface/*`、`src/tauri/main/kernel/chat-surface/*`
+  - 第三方渲染扩展（如 JS-Slash-Runner、LittleWhiteBox）必须通过 `window.__TAURITAVERN__.api.chatSurface` 的 participant 契约接入。
+  - 配置来源：`tauritavern-settings.chat_virtualization_enabled`（默认 `true`，历史配置文件中的 `embedded_runtime_profile` 字段反序列化时被向后兼容忽略）。
+- 消息写入边界：`src/scripts/tauri/message/mes-text-write.js`
+  - 统一经单次解析事务写入 `.mes_text`，供 `ChatSurface` 内容协调与去重使用。
 
 ## 8. 兼容层策略
 

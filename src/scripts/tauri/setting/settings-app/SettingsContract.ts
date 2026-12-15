@@ -33,7 +33,6 @@ export type SettingsDataRootState = {
 
 /** Normalized backend settings and device-local appearance from settings-view-model.js. */
 export type SettingsValues = {
-    embeddedRuntimeProfile: string;
     chatVirtualizationEnabled: boolean;
     coldSwipesEnabled: boolean;
     codeMirrorEditorEnabled: boolean;
@@ -101,7 +100,6 @@ export const CHAT_BACKUP_STORAGE_UNITS: ChatBackupStorageUnit[] = ['MiB', 'GiB']
  * validation stay with setting-panel/settings-patch.js.
  */
 export type SettingsDraft = {
-    embeddedRuntimeProfile: string;
     chatVirtualizationEnabled: boolean;
     coldSwipesEnabled: boolean;
     codeMirrorEditorEnabled: boolean;
@@ -147,7 +145,6 @@ export function createSettingsDraft(values: SettingsValues): SettingsDraft {
         : maxTotalBytes;
 
     return {
-        embeddedRuntimeProfile: values.embeddedRuntimeProfile,
         chatVirtualizationEnabled: values.chatVirtualizationEnabled,
         coldSwipesEnabled: values.coldSwipesEnabled,
         codeMirrorEditorEnabled: values.codeMirrorEditorEnabled,

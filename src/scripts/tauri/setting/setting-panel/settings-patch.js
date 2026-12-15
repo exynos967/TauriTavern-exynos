@@ -1,6 +1,5 @@
 // @ts-check
 
-import { normalizeEmbeddedRuntimeProfileName } from '../../../../tauri/main/services/embedded-runtime/embedded-runtime-profile-state.js';
 import { arraysEqual, normalizeRequestProxyBypass } from './settings-state.js';
 
 const CHAT_BACKUP_STORAGE_UNIT_BYTES = {
@@ -60,7 +59,6 @@ function isChatBackupHistoryDisabled(settings) {
  * @param {Record<string, any>} draft
  */
 export function buildTauriTavernSettingsUpdate(initial, draft) {
-    const nextEmbeddedRuntimeProfile = normalizeEmbeddedRuntimeProfileName(draft.embeddedRuntimeProfile);
     const nextColdSwipesEnabled = draft.coldSwipesEnabled;
     if (typeof nextColdSwipesEnabled !== 'boolean') {
         throw new TypeError('Cold swipes setting must be a boolean');
@@ -107,10 +105,6 @@ export function buildTauriTavernSettingsUpdate(initial, draft) {
     const normalizedCurrentRequestProxyBypass = normalizeRequestProxyBypass(initial.requestProxy.bypass);
     const normalizedCurrentRequestProxyUrl = String(initial.requestProxy.url || '').trim();
 
-    const requiresEmbeddedRuntimeMigration =
-        initial.configuredEmbeddedRuntimeProfile !== initial.embeddedRuntimeProfile;
-    const hasEmbeddedRuntimeChange = Boolean(nextEmbeddedRuntimeProfile)
-        && (nextEmbeddedRuntimeProfile !== initial.embeddedRuntimeProfile || requiresEmbeddedRuntimeMigration);
     const hasChatVirtualizationEnabledChange =
         nextChatVirtualizationEnabled !== initial.chatVirtualizationEnabled;
     const hasCodeMirrorEditorEnabledChange =
@@ -148,7 +142,6 @@ export function buildTauriTavernSettingsUpdate(initial, draft) {
         || !arraysEqual(nextRequestProxyBypass, normalizedCurrentRequestProxyBypass);
 
     const changes = {
-        embeddedRuntimeProfile: hasEmbeddedRuntimeChange,
         chatVirtualizationEnabled: hasChatVirtualizationEnabledChange,
         coldSwipesEnabled: hasColdSwipesChange,
         codeMirrorEditorEnabled: hasCodeMirrorEditorEnabledChange,
@@ -165,9 +158,6 @@ export function buildTauriTavernSettingsUpdate(initial, draft) {
     /** @type {Record<string, unknown>} */
     const patch = {};
 
-    if (hasEmbeddedRuntimeChange) {
-        patch.embedded_runtime_profile = nextEmbeddedRuntimeProfile;
-    }
     if (hasColdSwipesChange) {
         patch.cold_swipes_enabled = nextColdSwipesEnabled;
     }
@@ -244,7 +234,6 @@ export function buildTauriTavernSettingsUpdate(initial, draft) {
                 maxTotalBytes: nextChatBackupMaxTotalBytes,
             }),
         next: {
-            embeddedRuntimeProfile: nextEmbeddedRuntimeProfile,
             chatVirtualizationEnabled: nextChatVirtualizationEnabled,
             coldSwipesEnabled: nextColdSwipesEnabled,
             codeMirrorEditorEnabled: nextCodeMirrorEditorEnabled,

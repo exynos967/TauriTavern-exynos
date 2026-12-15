@@ -132,8 +132,9 @@ export async function createFrontend({ identity = HOSTS.windows, fixture } = {})
     async function initializeChatRendering() {
         const main = await load('script.js');
         main.reloadMarkdownProcessor();
+        const settings = await window.__TAURI__.core.invoke('get_tauritavern_settings');
         (await load('tauri/main/services/chat-surface/chat-virtualization-state.js'))
-            .initializeChatVirtualization({ chat_virtualization_enabled: false });
+            .initializeChatVirtualization(settings);
         await (await load('scripts/system-messages.js')).initSystemMessages();
         return main;
     }

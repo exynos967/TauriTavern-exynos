@@ -41,8 +41,7 @@ type ValuesOverrides = {
 /** Mirrors the normalized shape produced by setting-panel/settings-state.js. */
 function createValues(overrides: ValuesOverrides = {}): SettingsValues {
     return {
-        embeddedRuntimeProfile: 'off',
-        chatVirtualizationEnabled: false,
+        chatVirtualizationEnabled: true,
         coldSwipesEnabled: false,
         codeMirrorEditorEnabled: false,
         chatBackups: {
@@ -174,14 +173,12 @@ test('draft preserves stored emptiness and exposes synchronous isolated edits', 
     expect(snapshot.dynamicTheme.dayWallpaper).toBe(' Day.png');
 
     act(() => {
-        fireEvent.change(within(container).getByRole('combobox', { name: 'Embedded Runtime' }), {
-            target: { value: 'compat' },
-        });
+        fireEvent.click(within(container).getByRole('checkbox', { name: 'Chat DOM Virtualization' }));
         fireEvent.click(within(container).getByRole('checkbox', { name: 'Automatic Chat Backups' }));
         fireEvent.click(within(container).getByRole('checkbox', { name: 'OLED Pure Black Background' }));
         snapshot = handle.getDraft();
     });
-    expect(snapshot.embeddedRuntimeProfile).toBe('compat');
+    expect(snapshot.chatVirtualizationEnabled).toBe(false);
     expect(snapshot.chatBackups.automaticEnabled).toBe(false);
     expect(snapshot.oledBackgroundEnabled).toBe(true);
     expect(options.viewModel.values.oledBackgroundEnabled).toBe(false);

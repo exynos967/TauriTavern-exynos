@@ -27,7 +27,6 @@ import { createBlockContent } from './scripts/tauri/message/block-content.js';
 import { splitMessageBlocks } from './scripts/tauri/message/message-blocks.js';
 import { getCodeHighlightCoordinator } from './scripts/tauri/perf/code-highlight-coordinator.js';
 import { installModalSelectionRelease } from './scripts/tauri/perf/modal-selection.js';
-import { ChatSurfaceForeignChildError } from './tauri/main/adapters/chat-surface/chat-dom-adapter.js';
 import { assertRequiredChatSurfaceParticipants, ChatSurfaceMissingParticipantError } from './tauri/main/services/chat-surface/capability-gate.js';
 import { installChatSurfaceRuntime } from './tauri/main/services/chat-surface/install.js';
 import {
@@ -717,11 +716,6 @@ let chatVirtualizationRecoveryPromise = null;
  * @param {unknown} fault
  */
 function describeChatVirtualizationFault(fault) {
-    if (fault instanceof ChatSurfaceForeignChildError) {
-        return `<p>${t`Detected an element in the chat, added by an extension or script, that Chat DOM Virtualization cannot manage:`}</p>
-            <pre><code>${escapeHtml(fault.selector)}</code></pre>
-            <p>${t`Its class or ID usually shows which extension it belongs to. Please turn off that extension or its related feature and reload. You may also consider sending the line above to the extension's author.`}</p>`;
-    }
     if (fault instanceof ChatSurfaceRendererConflictError) {
         return `<p>${t`Multiple extensions have code block rendering enabled: ${escapeHtml(fault.displayNames.join(', '))}. Chat DOM Virtualization cannot support multiple renderers at once. Please enable rendering in only one extension.`}</p>`;
     }
@@ -791,9 +785,8 @@ const chatSurface = installChatSurfaceRuntime({
     refreshMessageDetails: updateReasoningUI,
     prepareContentTransaction: prepareMesTextHtmlWithRuntimePolicy,
     emitEvent: eventSource.emit.bind(eventSource),
-    materializeMessage: ({ message, messageId, frontendSourceHandoffEvent, materializeOptions }) => updateMessageElement(message, {
+    materializeMessage: ({ message, messageId, materializeOptions }) => updateMessageElement(message, {
         messageId,
-        frontendSourceHandoffEvent,
         adjustMediaScroll: materializeOptions?.adjustMediaScroll ?? SCROLL_BEHAVIOR.NONE,
         messageHtml: materializeOptions?.messageHtml,
         preparedReasoning: materializeOptions?.preparedReasoning,
@@ -2186,13 +2179,9 @@ export async function showMoreMessages(messagesToLoad = null) {
 
 /**
  * Renders the current chat window.
- * @param {{ frontendSourceHandoffEvent?: string | null }} [options]
  */
-export async function printMessages({ frontendSourceHandoffEvent = null } = {}) {
+export async function printMessages() {
     const isCurrent = chatSurface.captureEpoch();
-    const effectiveHandoffEvent = frontendSourceHandoffEvent !== null && isCodeRenderDelegatedToThirdPartyRenderer()
-        ? frontendSourceHandoffEvent
-        : null;
 
     const count = power_user.chat_truncation || Number.MAX_SAFE_INTEGER;
     const startIndex = !shouldUseBoundedChatSurface() && chat.length > count ? chat.length - count : 0;
@@ -2205,7 +2194,7 @@ export async function printMessages({ frontendSourceHandoffEvent = null } = {}) 
     }
 
     try {
-        await redisplayChat({ startIndex, fade: false, frontendSourceHandoffEvent: effectiveHandoffEvent });
+        await redisplayChat({ startIndex, fade: false });
     } finally {
         more.removeData('ttPendingPageStart');
     }
@@ -2221,9 +2210,8 @@ export async function printMessages({ frontendSourceHandoffEvent = null } = {}) 
  * @param {ChatMessage[]} [options.targetChat=chat] Must be the canonical exported `chat` array.
  * @param {Number} [options.startIndex=0] Everything including and after startIndex will be replaced.
  * @param {Boolean} [options.fade=true] When false, the swipe chevrons will not fade in.
- * @param {string|null} [options.frontendSourceHandoffEvent=null] Event after which detached frontend source cover is released.
  */
-export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = true, frontendSourceHandoffEvent = null } = {}) {
+export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = true } = {}) {
     if (targetChat !== chat) {
         throw new Error('redisplayChat only accepts the canonical chat array');
     }
@@ -2231,7 +2219,6 @@ export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = 
     const result = await chatSurface.render({
         messages: targetChat,
         startIndex,
-        frontendSourceHandoffEvent,
     });
     if (!result) return;
     if (result.bounded) {
@@ -3683,13 +3670,12 @@ export function addOneMessage(mes, { type = undefined, insertAfter = null, scrol
  * @param {number} [options.messageId=chat.length - 1] Force the message ID
  * @param {JQuery<HTMLElement>} [options.messageElement=messageTemplate.clone()] This message element will be updated with the ChatMessage object.
  * @param {SCROLL_BEHAVIOR} [options.adjustMediaScroll=SCROLL_BEHAVIOR.NONE] Scroll behavior option passed to appendMediaToMessage.
- * @param {string|null} [options.frontendSourceHandoffEvent=null] Event after which detached frontend source cover is released.
  * @param {string} [options.messageHtml] Fully formatted message body.
  * @param {ReturnType<typeof prepareReasoningDisplay>} [options.preparedReasoning]
  * @param {boolean} [options.transient=false] Whether to defer content processors and runtimes.
  * @returns {JQuery<HTMLElement>} Rendered HTMLElement.
  */
-export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement = messageTemplate.clone(), adjustMediaScroll = SCROLL_BEHAVIOR.NONE, frontendSourceHandoffEvent = null, messageHtml, preparedReasoning, transient = false } = {}) {
+export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement = messageTemplate.clone(), adjustMediaScroll = SCROLL_BEHAVIOR.NONE, messageHtml, preparedReasoning, transient = false } = {}) {
     let avatarImg = getThumbnailUrl('persona', user_avatar);
 
     //for non-user messages
@@ -3776,7 +3762,6 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
     replaceContent(
         /** @type {HTMLElement} */ (messageElement[0]),
         messageHTML,
-        { frontendSourceHandoffEvent },
     );
     // Set the swipes counter for all non-user messages.
     if (!mes.is_user && mes.role !== 'tool') {
@@ -9381,7 +9366,7 @@ async function getChatResult(allowNewChat, isStillSelected) {
     }
     await loadItemizedPrompts(getCurrentChatId());
     if (!isStillSelected()) return;
-    await printMessages({ frontendSourceHandoffEvent: event_types.CHAT_LOADED });
+    await printMessages();
     if (!isStillSelected()) return;
     select_selected_character(this_chid);
 

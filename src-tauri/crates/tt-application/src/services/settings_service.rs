@@ -143,10 +143,6 @@ impl SettingsService {
             settings.perf_profile = perf_profile;
         }
 
-        if let Some(embedded_runtime_profile) = dto.embedded_runtime_profile {
-            settings.embedded_runtime_profile = embedded_runtime_profile;
-        }
-
         if let Some(cold_swipes_enabled) = dto.cold_swipes_enabled {
             settings.cold_swipes_enabled = cold_swipes_enabled;
         }
@@ -744,7 +740,6 @@ mod tests {
             .update_tauritavern_settings(UpdateTauriTavernSettingsDto {
                 updates: None,
                 perf_profile: None,
-                embedded_runtime_profile: None,
                 chat_virtualization_enabled: None,
                 cold_swipes_enabled: None,
                 codemirror_editor_enabled: None,
@@ -817,7 +812,6 @@ mod tests {
             }),
             updates: None,
             perf_profile: None,
-            embedded_runtime_profile: None,
             chat_virtualization_enabled: None,
             cold_swipes_enabled: None,
             codemirror_editor_enabled: None,
@@ -885,7 +879,6 @@ mod tests {
                 }),
                 updates: None,
                 perf_profile: None,
-                embedded_runtime_profile: None,
                 chat_virtualization_enabled: None,
                 cold_swipes_enabled: None,
                 codemirror_editor_enabled: None,

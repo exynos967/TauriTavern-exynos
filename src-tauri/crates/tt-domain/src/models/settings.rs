@@ -12,8 +12,8 @@ fn default_perf_profile() -> String {
     "auto".to_string()
 }
 
-fn default_embedded_runtime_profile() -> String {
-    "auto".to_string()
+fn default_chat_virtualization_enabled() -> bool {
+    true
 }
 
 fn default_llm_api_keep() -> u32 {
@@ -365,9 +365,7 @@ pub struct TauriTavernSettings {
     pub updates: AppUpdateSettings,
     #[serde(default = "default_perf_profile")]
     pub perf_profile: String,
-    #[serde(default = "default_embedded_runtime_profile")]
-    pub embedded_runtime_profile: String,
-    #[serde(default)]
+    #[serde(default = "default_chat_virtualization_enabled")]
     pub chat_virtualization_enabled: bool,
     #[serde(default)]
     pub cold_swipes_enabled: bool,
@@ -410,8 +408,7 @@ impl Default for TauriTavernSettings {
         Self {
             updates: AppUpdateSettings::default(),
             perf_profile: default_perf_profile(),
-            embedded_runtime_profile: default_embedded_runtime_profile(),
-            chat_virtualization_enabled: false,
+            chat_virtualization_enabled: default_chat_virtualization_enabled(),
             cold_swipes_enabled: false,
             codemirror_editor_enabled: default_codemirror_editor_enabled(),
             chat_backups: ChatBackupSettings::default(),
@@ -509,12 +506,14 @@ mod tests {
 
     #[test]
     fn new_settings_default_when_loading_older_settings() {
-        let settings = TauriTavernSettings::from_json_value_with_compat(
-            serde_json::json!({"updates":{"startup_popup":{"dismissed_release_token":null}}}),
-        )
+        let settings = TauriTavernSettings::from_json_value_with_compat(serde_json::json!({
+            "embedded_runtime_profile": "auto",
+            "updates":{"startup_popup":{"dismissed_release_token":null}}
+        }))
         .expect("parse settings");
 
         assert!(settings.updates.popup_enabled);
+        assert!(settings.chat_virtualization_enabled);
         assert!(settings.codemirror_editor_enabled);
         assert!(!settings.agent.retention.auto_prune_enabled);
         assert_eq!(

@@ -1,11 +1,10 @@
 import { expect, test } from '@rstest/core';
 import { importFrontend } from '../helpers/frontend.mjs';
 
-const { ChatSurfaceForeignChildError } = await importFrontend('tauri/main/adapters/chat-surface/chat-dom-adapter.js');
 const { initializeChatVirtualization } = await importFrontend('tauri/main/services/chat-surface/chat-virtualization-state.js');
 const { installChatSurfaceRuntime } = await importFrontend('tauri/main/services/chat-surface/install.js');
 
-test('an element an extension puts in the bounded chat stops it and is named by tag, id and classes', async () => {
+test('an element an extension puts in the bounded chat is tolerated without faulting projection', async () => {
     initializeChatVirtualization({ chat_virtualization_enabled: true });
     const messages = [{ mes: 'first' }];
     const faults = [];
@@ -37,6 +36,10 @@ test('an element an extension puts in the bounded chat stops it and is named by 
     root.append(indicator);
     messages.push({ mes: 'second' });
 
-    await expect(surface.render()).rejects.toThrow(ChatSurfaceForeignChildError);
-    expect(faults.map(fault => fault.selector)).toEqual(['div#typing_indicator.typing_indicator']);
+    const result = await surface.render();
+    expect(result.bounded).toBe(true);
+    expect(faults).toEqual([]);
+    expect(indicator.isConnected).toBe(true);
+    expect(surface.getMountedMessageIds()).toEqual([0, 1]);
+    surface.resetEpoch();
 });

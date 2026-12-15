@@ -16,12 +16,11 @@ async function openFrontend() {
         }
         terminate() {}
     };
+    await window.__TAURI__.core.invoke('update_tauritavern_settings', { dto: { chat_virtualization_enabled: false } });
     await startHost();
     const script = (await load('script.js'));
     script.reloadMarkdownProcessor();
     (await load('scripts/chats.js')).addDOMPurifyHooks();
-    (await load('tauri/main/services/chat-surface/chat-virtualization-state.js'))
-        .initializeChatVirtualization({ chat_virtualization_enabled: false });
     const { power_user } = (await load('scripts/power-user.js'));
     const { extension_settings } = (await load('scripts/extensions.js'));
     const formatter = (await load('scripts/st-context.js')).getContext().messageFormatter;

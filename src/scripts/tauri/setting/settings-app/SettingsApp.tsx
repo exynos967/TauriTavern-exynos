@@ -27,13 +27,6 @@ import { createSettingsController, type SettingsController } from './SettingsCon
 import { SettingsSystemSection } from './SettingsSystemSection';
 import { translateOptions, zstdCompressionHint } from './SettingsText';
 
-const EMBEDDED_RUNTIME_OPTIONS = [
-    { value: 'auto', labelKey: 'Auto (Recommended)' },
-    { value: 'compat', labelKey: 'Balanced' },
-    { value: 'mobile-safe', labelKey: 'Power Saver' },
-    { value: 'off', labelKey: 'Off (Legacy)' },
-];
-
 const PROMPT_CACHE_OPTIONS = [
     { value: 'off', labelKey: 'Off' },
     { value: '5m', labelKey: '5m (Default TTL)' },
@@ -142,21 +135,6 @@ function SettingsApp({
             </SettingsSection>
 
             <SettingsSection title={tr('Performance')} icon="fa-gauge-high">
-                <SettingRow
-                    label={tr('Embedded Runtime')}
-                    helpTopic="embeddedRuntime"
-                    helpTitle={tr('Learn more')}
-                    onHelp={showHelp}
-                >
-                    <SelectField
-                        value={draft.embeddedRuntimeProfile}
-                        options={translateOptions(EMBEDDED_RUNTIME_OPTIONS, tr)}
-                        disabled={draft.chatVirtualizationEnabled}
-                        ariaLabel={tr('Embedded Runtime')}
-                        onChange={value => controller.updateDraft('embeddedRuntimeProfile', value)}
-                    />
-                </SettingRow>
-
                 <SettingRow
                     label={tr('Chat DOM Virtualization')}
                     helpTopic="chatVirtualization"

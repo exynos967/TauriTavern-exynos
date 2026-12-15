@@ -16,15 +16,6 @@ import { buildThumbnailUrl } from '../../../../tauri/main/context/asset-path-hel
 const SETTINGS_STYLE_ID = 'tauritavern-settings-style';
 
 const HELP_TOPICS = {
-    embeddedRuntime: {
-        title: 'Embedded Runtime',
-        lines: [
-            'Embedded Runtime help: off',
-            'Embedded Runtime help: auto',
-            'Embedded Runtime help: balanced',
-            'Embedded Runtime help: saver',
-        ],
-    },
     chatVirtualization: {
         title: 'Chat DOM Virtualization',
         lines: [

@@ -3,7 +3,6 @@
 import libs from '../../../../lib.js';
 import { createChatDomAdapter } from '../../adapters/chat-surface/chat-dom-adapter.js';
 import { createChatScrollAdapter } from '../../adapters/chat-surface/chat-scroll-adapter.js';
-import { installFrontendSourceHandoff } from '../../adapters/chat-surface/frontend-source-handoff.js';
 import { createTanStackVirtualAdapter } from '../../adapters/chat-surface/tanstack-virtual-adapter.js';
 import { DYNAMIC_THEME_CHANGED_EVENT } from '../dynamic-theme/constants.js';
 import { createBoundedChatSurface } from './bounded-chat-surface.js';
@@ -50,7 +49,6 @@ export function installChatSurfaceRuntime({
     if (!(root instanceof HTMLElement) || typeof prepareMaterializeOptions !== 'function') {
         throw new TypeError('ChatSurface install requires a root element and materialization preparer');
     }
-    installFrontendSourceHandoff(root);
 
     /** @type {ReturnType<typeof createChatSurfaceController> | null} */
     let controller = null;
@@ -193,12 +191,11 @@ export function installChatSurfaceRuntime({
     }
 
     /**
-     * @param {{ messages?: any[]; startIndex?: number; frontendSourceHandoffEvent?: string | null }} [options]
+     * @param {{ messages?: any[]; startIndex?: number }} [options]
      */
     async function render({
         messages = getMessages(),
         startIndex = 0,
-        frontendSourceHandoffEvent = null,
     } = {}) {
         const isCurrent = activeController.captureEpoch();
         const managed = isBoundedView();
@@ -231,7 +228,7 @@ export function installChatSurfaceRuntime({
 
         prepareRuntimeAdmission(managed);
         if (!managed) {
-            activeController.reconcile({ indices, messages, replaceMessageIds, frontendSourceHandoffEvent, materializeOptionsByMessageId });
+            activeController.reconcile({ indices, messages, replaceMessageIds, materializeOptionsByMessageId });
             if (opening && current.length) {
                 // Show More can mount a row before its thought translation arrives. Apply the
                 // prepared details independently, without replacing an unchanged body or its leases.

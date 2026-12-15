@@ -3,7 +3,6 @@ import { createObservation, interact } from '@tauritavern/app-use';
 import { createInteractionOptions } from '../../src/scripts/extensions/in-app-agent/src/tools.ts';
 import { importFrontend } from '../helpers/frontend.mjs';
 
-const { parkManagedIframe, dropParkedManagedIframe } = await importFrontend('tauri/main/adapters/embedded-runtime/managed-iframe-parking-lot.js');
 const { initDrawers, toggleInlineDrawer } = await importFrontend('scripts/drawers.js');
 const { initLegacyControls } = await importFrontend('scripts/legacy-controls.js');
 
@@ -162,13 +161,22 @@ test('app-use enters frames explicitly, respects outer obstruction, follows navi
 
         const parked = await mountFrame(fixture, 'Parked page', '<input aria-label="Parked input">');
         const parkedRef = ref(enter(main(), 'Parked page'), 'Parked input');
-        parkManagedIframe({ id: 'app-use-check', iframe: parked, maxIframes: 1, ttlMs: 60_000 });
-        throws(() => observation.captureLayout({ marks: true }), 'parked snapshot silently lost all screenshot marks');
-        throws(() => interact({ action: 'fill', ref: parkedRef, value: 'hidden' }, observation, interactionOptions), 'parked page remained actionable');
-        expect(!main().tree.includes('Parked page'), 'parked page leaked into observation').toBeTruthy();
-        act(main(), 'Adopted input', { action: 'fill', value: 'still works' });
-        expect(adopted.value === 'still works', 'frame failures prevented main-page operations').toBeTruthy();
+        const inertHost = document.createElement('div');
+        inertHost.setAttribute('aria-hidden', 'true');
+        inertHost.inert = true;
+        inertHost.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;pointer-events:none;opacity:0;z-index:-1';
+        document.body.append(inertHost);
+        inertHost.append(parked);
+        try {
+            throws(() => observation.captureLayout({ marks: true }), 'parked snapshot silently lost all screenshot marks');
+            throws(() => interact({ action: 'fill', ref: parkedRef, value: 'hidden' }, observation, interactionOptions), 'parked page remained actionable');
+            expect(!main().tree.includes('Parked page'), 'parked page leaked into observation').toBeTruthy();
+            act(main(), 'Adopted input', { action: 'fill', value: 'still works' });
+            expect(adopted.value === 'still works', 'frame failures prevented main-page operations').toBeTruthy();
+        } finally {
+            inertHost.remove();
+        }
     } finally {
-        dropParkedManagedIframe('app-use-check');
+        fixture.remove();
     }
 });

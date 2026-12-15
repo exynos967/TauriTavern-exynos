@@ -10,19 +10,6 @@ function directMessages(root) {
     return /** @type {HTMLElement[]} */ (Array.from(root.children).filter(child => child.classList.contains('mes')));
 }
 
-/** A direct child of the bounded chat that ChatSurface does not own, named by its tag, id and classes. */
-export class ChatSurfaceForeignChildError extends Error {
-    /** @param {Element} child */
-    constructor(child) {
-        const selector = child.localName
-            + (child.id ? `#${child.id}` : '')
-            + [...child.classList].map(name => `.${name}`).join('');
-        super(`Bounded ChatSurface contains a foreign direct child: ${selector}`);
-        this.name = 'ChatSurfaceForeignChildError';
-        this.selector = selector;
-    }
-}
-
 /**
  * Owns only direct `.mes` children. Auxiliary children such as style pins,
  * welcome content and the static Show More control keep their existing owners.
@@ -62,6 +49,8 @@ export function createChatDomAdapter({
     /** @type {HTMLElement | null} */
     let middleSpacer = null;
     let bounded = false;
+    /** @type {WeakSet<Element>} */
+    const warnedForeignChildren = new WeakSet();
 
     /** @param {'top' | 'middle'} kind */
     function requireSpacer(kind) {
@@ -349,7 +338,13 @@ export function createChatDomAdapter({
             ) {
                 continue;
             }
-            throw new ChatSurfaceForeignChildError(child);
+            if (!warnedForeignChildren.has(child)) {
+                warnedForeignChildren.add(child);
+                const selector = child.localName
+                    + (child.id ? `#${child.id}` : '')
+                    + [...child.classList].map(name => `.${name}`).join('');
+                console.warn(`Bounded ChatSurface tolerating foreign direct child: ${selector}`);
+            }
         }
 
         for (const messageId of layout.projection.indices) {
@@ -386,7 +381,10 @@ export function createChatDomAdapter({
 
     /** @param {any} layout @param {Map<number, HTMLElement>} byMessageId */
     function assertBoundedLayout(layout, byMessageId) {
-        const flow = [...root.children].filter(child => !child.matches('.style-pins'));
+        const flow = [...root.children].filter(child => (
+            child.matches('.mes')
+            || child.matches('tt-chat-spacer[data-tt-chat-spacer]')
+        ));
         const expected = [];
         if (layout.topSpacer.present) {
             expected.push(topSpacer);

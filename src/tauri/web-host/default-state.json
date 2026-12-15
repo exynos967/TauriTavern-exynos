@@ -27,7 +27,7 @@
       "max_total_files": 500,
       "zstd_compression_enabled": false
     },
-    "chat_virtualization_enabled": false,
+    "chat_virtualization_enabled": true,
     "close_to_tray_on_close": true,
     "codemirror_editor_enabled": true,
     "cold_swipes_enabled": false,
@@ -43,7 +43,6 @@
       "night_wallpaper": "",
       "wallpaper_enabled": false
     },
-    "embedded_runtime_profile": "auto",
     "generation_notifications_enabled": true,
     "models": {
       "claude": {

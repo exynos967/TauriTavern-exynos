@@ -1,7 +1,10 @@
 // @ts-check
 
 import { createBoundedProjectionLayout } from '../../kernel/chat-surface/projection-layout.js';
-import { CHAT_VIRTUAL_MAX_VIEWPORT_ITEMS } from '../../kernel/chat-surface/virtualization-config.js';
+import {
+    CHAT_VIRTUAL_MAX_VIEWPORT_ITEMS,
+    computeInitialMaterializationCandidates,
+} from '../../kernel/chat-surface/virtualization-config.js';
 import { errorWithCause } from './fault-authority.js';
 
 /**
@@ -25,14 +28,10 @@ export function createBoundedChatSurface({
     onProjectionCommitted,
     onFault,
 }) {
-    if (
-        !controller
-        || !domAdapter
-        || typeof getMessages !== 'function'
+    if (!controller || !domAdapter || typeof getMessages !== 'function'
         || typeof createVirtualAdapter !== 'function'
         || typeof onProjectionCommitted !== 'function'
-        || typeof onFault !== 'function'
-    ) {
+        || typeof onFault !== 'function') {
         throw new TypeError('Bounded ChatSurface requires controller, DOM, messages and fault dependencies');
     }
 
@@ -113,8 +112,7 @@ export function createBoundedChatSurface({
 
     /** @param {number} messageCount */
     function materializationCandidates(messageCount) {
-        const start = Math.max(0, messageCount - CHAT_VIRTUAL_MAX_VIEWPORT_ITEMS - 1);
-        return Array.from({ length: messageCount - start }, (_value, index) => start + index);
+        return computeInitialMaterializationCandidates(messageCount, domAdapter.root.clientHeight);
     }
 
     /** @param {any} current @param {any} next */
@@ -324,7 +322,8 @@ export function createBoundedChatSurface({
             followingTail = true;
             virtual.setMode('normal');
             commitCurrentGeometry({ materializeOptionsByMessageId });
-            commitCurrentGeometry({ materializeOptionsByMessageId });
+            if (followingTail) virtual.scrollToEnd();
+            commitCurrentGeometry({ materializeOptionsByMessageId, skipUnchanged: true });
             pendingGeometry = null;
             domAdapter.root.removeAttribute('data-tt-chat-bootstrap');
             state = 'settled';

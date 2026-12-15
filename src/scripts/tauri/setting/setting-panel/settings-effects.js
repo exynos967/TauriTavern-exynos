@@ -1,9 +1,5 @@
 // @ts-check
 
-import {
-    clearLegacyEmbeddedRuntimeProfileName,
-    setEmbeddedRuntimeBootstrapProfileName,
-} from '../../../../tauri/main/services/embedded-runtime/embedded-runtime-profile-state.js';
 import { DYNAMIC_THEME_CHANGED_EVENT } from '../../../../tauri/main/services/dynamic-theme/constants.js';
 
 /**
@@ -11,7 +7,7 @@ import { DYNAMIC_THEME_CHANGED_EVENT } from '../../../../tauri/main/services/dyn
  * @param {Record<string, any>} updatedSettings
  */
 export function applyTauriTavernSettingsUpdateEffects(update, updatedSettings) {
-    const { changes, next } = update;
+    const { changes } = update;
 
     if (changes.dynamicTheme) {
         window.dispatchEvent(new CustomEvent(DYNAMIC_THEME_CHANGED_EVENT, {
@@ -19,14 +15,8 @@ export function applyTauriTavernSettingsUpdateEffects(update, updatedSettings) {
         }));
     }
 
-    if (changes.embeddedRuntimeProfile) {
-        setEmbeddedRuntimeBootstrapProfileName(next.embeddedRuntimeProfile);
-        clearLegacyEmbeddedRuntimeProfileName();
-    }
-
     if (
-        changes.embeddedRuntimeProfile
-        || changes.chatVirtualizationEnabled
+        changes.chatVirtualizationEnabled
         || changes.coldSwipesEnabled
         || changes.codeMirrorEditorEnabled
         || changes.avatarPersonaOriginalImagesEnabled

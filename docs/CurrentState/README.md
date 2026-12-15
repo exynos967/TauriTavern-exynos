@@ -6,7 +6,6 @@
 | --- | --- |
 | [第三方扩展](ThirdPartyExtensions.md) | 加载、发现与资源访问 |
 | [移动端视口](MobileStyleAdaptation.md) | 原生内容视口、窗口背景与第一方移动端行为 |
-| [消息内嵌运行时](EmbeddedRuntime.md) | iframe 的生命周期与渲染 |
 | [启动流程](StartupOptimization.md) | Shell、Core、Full 阶段 |
 | [安全模式](SafeMode.md) | 进入方式、恢复范围与找回设置 |
 | [Bootstrap](BootstrapOptimization.md) | 启动输入与内存开销 |

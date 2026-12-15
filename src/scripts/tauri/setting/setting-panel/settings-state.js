@@ -1,10 +1,5 @@
 // @ts-check
 
-import {
-    normalizeEmbeddedRuntimeProfileName,
-    resolveEffectiveEmbeddedRuntimeProfileName,
-} from '../../../../tauri/main/services/embedded-runtime/embedded-runtime-profile-state.js';
-
 export const PROMPT_CACHE_TTL_VALUES = ['off', '5m', '1h'];
 
 function requireChatBackupLimit(value, field) {
@@ -52,8 +47,6 @@ export function arraysEqual(left, right) {
  * @param {Record<string, any>} settings
  */
 export function createTauriTavernSettingsState(settings) {
-    const configuredEmbeddedRuntimeProfile = normalizeEmbeddedRuntimeProfileName(settings.embedded_runtime_profile);
-    const embeddedRuntimeProfile = resolveEffectiveEmbeddedRuntimeProfileName(configuredEmbeddedRuntimeProfile);
     const chatVirtualizationEnabled = settings.chat_virtualization_enabled;
     if (typeof chatVirtualizationEnabled !== 'boolean') {
         throw new Error('TauriTavern settings: chat virtualization setting missing');
@@ -102,8 +95,6 @@ export function createTauriTavernSettingsState(settings) {
         : 'off';
 
     return {
-        configuredEmbeddedRuntimeProfile,
-        embeddedRuntimeProfile,
         chatVirtualizationEnabled,
         coldSwipesEnabled: settings.cold_swipes_enabled,
         codeMirrorEditorEnabled,

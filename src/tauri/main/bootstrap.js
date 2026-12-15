@@ -48,7 +48,6 @@ import {
     toUrl,
 } from './http-utils.js';
 import { registerRoutes } from './routes/index.js';
-import { isEmbeddedRuntimeTakeoverDisabled } from './services/embedded-runtime/embedded-runtime-profile-state.js';
 import {
     installFrontendLogCapture,
     observeFrontendLogIframe,
@@ -412,10 +411,6 @@ export function bootstrapTauriMain() {
     });
     runAfterTauriReady(() => import('./services/dynamic-theme/install.js')
         .then(({ installDynamicTheme }) => installDynamicTheme()));
-    if (!isEmbeddedRuntimeTakeoverDisabled()) {
-        runAfterTauriReady(() => import('./services/embedded-runtime/install.js')
-            .then(({ installEmbeddedRuntime }) => installEmbeddedRuntime()));
-    }
 
     if (perfEnabled) {
         readyPromise

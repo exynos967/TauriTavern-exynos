@@ -76,8 +76,8 @@ Reproducing a failed reply means generating in the user's chat. If the user has 
   - both renderers with code block rendering on; the popup names them;
   - a LittleWhiteBox feature it cannot run (tt-extensions skill).
   - Other causes come with details to include in a report. The popup offers to turn virtualization off and reload.
-- **Iframe placeholders.** With virtualization off, placeholders or reload hints in message iframes come from the Embedded Runtime, whose mode is in TauriTavern settings, Performance. With virtualization on, the renderers draw same-height placeholders for messages outside the visible range.
-- Reference: `references/CurrentState/EmbeddedRuntime.md` in the tt-docs skill.
+- **Iframe placeholders.** With Chat DOM Virtualization on (the default), renderer participants draw same-height placeholders for messages outside the visible range while `ChatSurface` manages iframe activation through `RuntimeAdmission`.
+- Reference: `references/API/ChatSurface.md` in the tt-docs skill.
 
 **iOS TestFlight builds**
 - The public TestFlight build turns off, among others:

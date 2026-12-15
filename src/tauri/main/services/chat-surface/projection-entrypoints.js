@@ -23,7 +23,7 @@ export function createProjectionEntrypoints({
     reconcileDomResidency,
     commitProjection,
 }) {
-    /** @param {{ indices: number[]; messages?: any[]; replaceMessageIds?: number[]; frontendSourceHandoffEvent?: string | null; materializeOptionsByMessageId?: Map<number, any> }} input */
+    /** @param {{ indices: number[]; messages?: any[]; replaceMessageIds?: number[]; materializeOptionsByMessageId?: Map<number, any> }} input */
     function reconcile({ indices, messages = getMessages(), ...options }) {
         assertHealthy();
         reconcileDomResidency();
@@ -33,7 +33,7 @@ export function createProjectionEntrypoints({
         return commitProjection({ ...options, indices, messages, nextStructure: structures.update(messages) });
     }
 
-    /** @param {{ messages?: any[]; plan: (structure: any) => { indices: number[] }; replaceMessageIds?: number[]; frontendSourceHandoffEvent?: string | null; materializeOptionsByMessageId?: Map<number, any> }} input */
+    /** @param {{ messages?: any[]; plan: (structure: any) => { indices: number[] }; replaceMessageIds?: number[]; materializeOptionsByMessageId?: Map<number, any> }} input */
     function reconcilePlanned({ messages = getMessages(), plan, ...options }) {
         assertHealthy();
         reconcileDomResidency();
@@ -48,7 +48,7 @@ export function createProjectionEntrypoints({
         return commitProjection({ ...options, indices: intent.indices, messages, nextStructure });
     }
 
-    /** @param {{ indices: number[]; replaceMessageIds?: number[]; frontendSourceHandoffEvent?: string | null; materializeOptionsByMessageId?: Map<number, any> }} input */
+    /** @param {{ indices: number[]; replaceMessageIds?: number[]; materializeOptionsByMessageId?: Map<number, any> }} input */
     function project({ indices, ...options }) {
         assertHealthy();
         reconcileDomResidency();

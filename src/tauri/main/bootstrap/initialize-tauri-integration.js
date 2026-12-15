@@ -1,6 +1,7 @@
 // @ts-check
 
-import { invoke } from '../../../tauri-bridge.js';
+import { getTauriTavernSettings, invoke } from '../../../tauri-bridge.js';
+import { initializeChatVirtualization } from '../services/chat-surface/chat-virtualization-state.js';
 import { installBackendErrorBridge } from './backend-error-bridge.js';
 
 export async function initializeTauriIntegration(
@@ -32,6 +33,8 @@ export async function initializeTauriIntegration(
     if (perfEnabled) {
         safePerfMark('tt:tauri:init:backend-ready');
     }
+
+    initializeChatVirtualization(await getTauriTavernSettings());
 
     // Re-apply runtime patches in case third-party code recreated fetch/jQuery or download bindings after bootstrap.
     interceptors.patchFetch();
