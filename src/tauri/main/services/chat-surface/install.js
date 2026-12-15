@@ -23,6 +23,7 @@ export const CHAT_LAYOUT_CHANGED_EVENT = 'sillytavern:chat-layout-changed';
  * @param {{
  *   root: HTMLElement;
  *   getMessages: () => any[];
+ *   getMessageDepth?: (messageId: number) => number | undefined;
  *   prepareMaterializeOptions: (input: { messages: any[]; messageIds: number[]; detailIds?: number[]; isCurrent: () => boolean }) => Promise<Map<number, any>>;
  *   materializeMessage: (input: any) => any;
  *   formatMessageContent: (message: any, messageId: number) => string;
@@ -36,6 +37,7 @@ export const CHAT_LAYOUT_CHANGED_EVENT = 'sillytavern:chat-layout-changed';
 export function installChatSurfaceRuntime({
     root,
     getMessages,
+    getMessageDepth,
     prepareMaterializeOptions,
     materializeMessage,
     formatMessageContent,
@@ -120,7 +122,7 @@ export function installChatSurfaceRuntime({
             .map(messageId => ({ messageId, message: messages[messageId] }))
             .filter(({ messageId, message }) => canRefresh(message, activeController.getMessageElement(messageId)));
         const messageIds = entries.map(entry => entry.messageId);
-        const discardChanged = captureBatchSources(messages, messageIds);
+        const discardChanged = captureBatchSources(messages, messageIds, getMessageDepth);
         const contents = await prepareMaterializeOptions({ messages, messageIds, isCurrent });
         if (!isCurrent()) return;
         discardChanged(contents);
@@ -201,7 +203,7 @@ export function installChatSurfaceRuntime({
         const messageIds = managed
             ? [...new Set([...requested, ...bounded.materializationCandidates(messages.length)])]
             : requested;
-        const discardChanged = captureBatchSources(messages, messageIds);
+        const discardChanged = captureBatchSources(messages, messageIds, getMessageDepth);
         // Bounded geometry can discard speculative tail candidates. Only prepare details for known replacements.
         const materializeOptionsByMessageId = await prepareMaterializeOptions({ messages, messageIds, detailIds: requested, isCurrent });
         if (!isCurrent()) return null;

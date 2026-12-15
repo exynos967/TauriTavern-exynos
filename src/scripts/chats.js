@@ -9,6 +9,7 @@ import {
     characters,
     chat,
     replaceChatContents,
+    invalidateMessageDepths,
     eventSource,
     event_types,
     getCurrentChatId,
@@ -166,6 +167,7 @@ export async function hideChatMessageRange(start, end, unhide, nameFitler = null
         messageBlock.attr('is_system', String(hide));
     }
 
+    invalidateMessageDepths();
     // Reload swipes. Useful when a last message is hidden.
     refreshSwipeButtons();
 

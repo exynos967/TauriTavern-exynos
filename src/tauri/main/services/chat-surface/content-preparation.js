@@ -21,14 +21,16 @@ function captureContentVersion(message) {
  * the regular synchronous materializer format only those messages again.
  * @param {any[]} messages
  * @param {number[]} messageIds
+ * @param {(id: number) => number | undefined} [getMessageDepth]
  */
-export function captureBatchSources(messages, messageIds) {
+export function captureBatchSources(messages, messageIds, getMessageDepth) {
     const sources = messageIds.map(id => ({
-        id, message: messages[id], unchanged: captureContentVersion(messages[id]),
+        id, message: messages[id], depth: getMessageDepth?.(id), unchanged: captureContentVersion(messages[id]),
     }));
     return (/** @type {Map<number, any>} */ options) => {
-        for (const { id, message, unchanged } of sources) {
-            if (messages[id] !== message || !unchanged()) options.delete(id);
+        // A new reply can change depth-sensitive regexes without changing the source message.
+        for (const { id, message, depth, unchanged } of sources) {
+            if (messages[id] !== message || !unchanged() || depth !== getMessageDepth?.(id)) options.delete(id);
         }
     };
 }

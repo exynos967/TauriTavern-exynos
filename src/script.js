@@ -621,6 +621,7 @@ export let chat = [];
  */
 export function replaceChatContents(messages) {
     acceptColdChatPayload(messages);
+    invalidateMessageDepths();
     for (let index = 0; index < messages.length; index++) {
         chat[index] = messages[index];
     }
@@ -776,6 +777,7 @@ registerMessageStyleDedupParticipant();
 const chatSurface = installChatSurfaceRuntime({
     root: /** @type {HTMLElement} */ (chatElement[0]),
     getMessages: () => chat,
+    getMessageDepth: getNonSystemDepth,
     prepareMaterializeOptions: prepareMessageContent,
     formatMessageContent: (message, messageId) => getMessageTextHTML(message, { messageId }),
     refreshMessageDetails: updateReasoningUI,
@@ -2565,6 +2567,11 @@ async function maybeSubmitAgentGuidanceFromComposer() {
 
 let nonSystemDepthByMesId = null;
 
+// Hiding, reordering and switching chats can change regex depths without changing the length.
+export function invalidateMessageDepths() {
+    nonSystemDepthByMesId = null;
+}
+
 function rebuildNonSystemDepthByMesId() {
     const depthByMesId = new Int32Array(chat.length);
     depthByMesId.fill(-1);
@@ -2661,7 +2668,7 @@ const CODE_AMP_RE = /<code(.*)>[\s\S]*?<\/code>/g;
 let cachedCharNamePrefixKey = '';
 /** @type {RegExp | null} */
 let cachedCharNamePrefixRe = null;
-/** @type {{ message: any; messageId: number; text: string; name: string; isSystem: boolean; isUser: boolean; html: string } | null} */
+/** @type {{ message: any; messageId: number; depth: number | undefined; text: string; name: string; isSystem: boolean; isUser: boolean; html: string } | null} */
 let lastFinalFormattedMessage = null;
 
 /** @type {DOMPurify.Config} */
@@ -3491,6 +3498,7 @@ function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
         cached
         && cached.message === message
         && cached.messageId === messageId
+        && cached.depth === getNonSystemDepth(messageId)
         && cached.text === args[0]
         && cached.name === args[1]
         && Boolean(cached.isSystem) === Boolean(args[2])
@@ -4683,6 +4691,7 @@ class StreamingProcessor {
                     lastFinalFormattedMessage = {
                         message: msg,
                         messageId,
+                        depth: getNonSystemDepth(messageId),
                         text: processedText,
                         name,
                         isSystem: is_system,
@@ -11347,6 +11356,7 @@ export async function importCharacterChat(formData, { refresh = true } = {}) {
 }
 
 export function updateViewMessageIds() {
+    invalidateMessageDepths();
     reconcileMountedChatSurface();
     updateEditArrowClasses();
 }
@@ -11411,6 +11421,7 @@ function reconcileMountedChatSurface(options = {}) {
 export function resetChatSurfaceView({ includeAuxiliary = false } = {}) {
     cancelMediaScroll();
     cancelChatBottomFrame();
+    invalidateMessageDepths();
     stylePinProjectionState = null;
     swipeableMessageId = null;
     lastFinalFormattedMessage = null;

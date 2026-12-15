@@ -132,6 +132,40 @@ test('a redraw finishing after new messages or deletions does not roll back the 
     expect(rows()).toEqual(['Second', 'Reply']);
 });
 
+test('a reply arriving during redraw changes the regex depth for both body and reasoning', async () => {
+    const { window, script, extension_settings, load } = await openFrontend();
+    const { regex_placement } = await load('scripts/extensions/regex/engine.js');
+    extension_settings.regex = [{
+        id: 'tail', scriptName: 'tail', findRegex: '/TOKEN/g', replaceString: 'last', trimStrings: [],
+        placement: [regex_placement.AI_OUTPUT, regex_placement.REASONING], maxDepth: 0,
+        markdownOnly: true, substituteRegex: 0,
+    }];
+    const first = message('TOKEN body', { reasoning: 'TOKEN thought' });
+    script.chat.push(first);
+    await script.printMessages();
+    const read = () => [...window.document.querySelectorAll('#chat > .mes')].map(row => [
+        row.querySelector('.mes_text').textContent, row.querySelector('.mes_reasoning').textContent,
+    ]);
+    expect(read()).toEqual([['last body', 'last thought']]);
+    const pending = script.redisplayChat();
+    const reply = message('TOKEN reply', { reasoning: 'TOKEN next' });
+    script.chat.push(reply);
+    script.addOneMessage(reply, { scroll: false });
+    await pending;
+    expect(read()).toEqual([['TOKEN body', 'TOKEN thought'], ['last reply', 'last next']]);
+
+    const refresh = script.refreshChatContent();
+    reply.is_system = true;
+    script.updateViewMessageIds();
+    await refresh;
+    expect(read()[0]).toEqual(['last body', 'last thought']);
+
+    script.resetChatSurfaceView({ includeAuxiliary: true });
+    script.replaceChatContents([message('TOKEN again'), message('last')]);
+    await script.printMessages();
+    expect(read()[0][0]).toBe('TOKEN again');
+});
+
 test('sync and batch formatting produce the same sanitized HTML, including empty regex results', async () => {
     const { window, script, extension_settings, formatter, load } = await openFrontend();
     const { regex_placement } = (await load('scripts/extensions/regex/engine.js'));
