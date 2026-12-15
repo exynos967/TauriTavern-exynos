@@ -132,14 +132,48 @@ test('a redraw finishing after new messages or deletions does not roll back the 
     expect(rows()).toEqual(['Second', 'Reply']);
 });
 
-test('a reply arriving during redraw changes the regex depth for both body and reasoning', async () => {
-    const { window, script, extension_settings, load } = await openFrontend();
+async function installTailRegex(extension_settings, load) {
     const { regex_placement } = await load('scripts/extensions/regex/engine.js');
     extension_settings.regex = [{
         id: 'tail', scriptName: 'tail', findRegex: '/TOKEN/g', replaceString: 'last', trimStrings: [],
         placement: [regex_placement.AI_OUTPUT, regex_placement.REASONING], maxDepth: 0,
         markdownOnly: true, substituteRegex: 0,
     }];
+}
+
+test('a reply during first-page expansion updates the old tail in place without replacing the new one', async () => {
+    const { window, script, power_user, extension_settings, load } = await openFrontend();
+    await installTailRegex(extension_settings, load);
+    power_user.chat_truncation = 2;
+    script.chat.push(message('First'), message('Second'), message('Third'), message('TOKEN body', { reasoning: 'TOKEN thought' }));
+    const opening = script.printMessages();
+    const expand = script.showMoreMessages(4);
+    const root = window.document.querySelector('#chat');
+    const expanded = [...root.querySelectorAll(':scope > .mes')];
+    expect(expanded[3].querySelector('.mes_text').textContent).toBe('last body');
+    const editing = script.messageEdit(0);
+    const draft = expanded[0].querySelector('.edit_textarea');
+    draft.value = 'unsaved text';
+
+    const reply = message('TOKEN reply', { reasoning: 'TOKEN next' });
+    script.chat.push(reply);
+    const tail = script.addOneMessage(reply, { scroll: false })[0];
+    await Promise.all([opening, expand, editing]);
+    expect(root.querySelector('#show_more_messages')).toBeNull();
+    expect(root.querySelectorAll(':scope > .mes')).toHaveLength(5);
+    expect(expanded[0].querySelector('.edit_textarea')).toBe(draft);
+    expect(draft.value).toBe('unsaved text');
+    expanded.forEach((element, index) => expect(root.querySelector(`.mes[mesid="${index}"]`)).toBe(element));
+    expect(expanded[3].querySelector('.mes_text').textContent).toBe('TOKEN body');
+    expect(expanded[3].querySelector('.mes_reasoning').textContent).toBe('TOKEN thought');
+    expect(root.querySelector('.last_mes')).toBe(tail);
+    expect(tail.querySelector('.mes_text').textContent).toBe('last reply');
+    expect(tail.querySelector('.mes_reasoning').textContent).toBe('last next');
+});
+
+test('a reply arriving during redraw changes the regex depth for both body and reasoning', async () => {
+    const { window, script, extension_settings, load } = await openFrontend();
+    await installTailRegex(extension_settings, load);
     const first = message('TOKEN body', { reasoning: 'TOKEN thought' });
     script.chat.push(first);
     await script.printMessages();

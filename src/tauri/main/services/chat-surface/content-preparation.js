@@ -29,9 +29,15 @@ export function captureBatchSources(messages, messageIds, getMessageDepth) {
     }));
     return (/** @type {Map<number, any>} */ options) => {
         // A new reply can change depth-sensitive regexes without changing the source message.
+        /** @type {Set<number>} */
+        const stale = new Set();
         for (const { id, message, depth, unchanged } of sources) {
-            if (messages[id] !== message || !unchanged() || depth !== getMessageDepth?.(id)) options.delete(id);
+            const retained = messages[id] === message;
+            if (retained && unchanged() && depth === getMessageDepth?.(id)) continue;
+            options.delete(id);
+            if (retained) stale.add(id);
         }
+        return stale;
     };
 }
 

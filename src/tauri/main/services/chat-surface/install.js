@@ -112,14 +112,18 @@ export function installChatSurfaceRuntime({
         }
     }
 
-    async function refreshContent() {
+    function refreshContent() {
+        return refreshRows(activeController.getMountedMessageIds());
+    }
+
+    /** @param {number[]} ids */
+    async function refreshRows(ids) {
         const isCurrent = activeController.captureEpoch();
         const messages = getMessages();
         const canRefresh = (/** @type {any} */ message, /** @type {HTMLElement | null} */ element) => element
             && !contentPreparation.isTransient(message)
             && !element.querySelector('.reasoning_edit_textarea');
-        const entries = activeController.getMountedMessageIds()
-            .map(messageId => ({ messageId, message: messages[messageId] }))
+        const entries = ids.map(messageId => ({ messageId, message: messages[messageId] }))
             .filter(({ messageId, message }) => canRefresh(message, activeController.getMessageElement(messageId)));
         const messageIds = entries.map(entry => entry.messageId);
         const discardChanged = captureBatchSources(messages, messageIds, getMessageDepth);
@@ -207,7 +211,7 @@ export function installChatSurfaceRuntime({
         // Bounded geometry can discard speculative tail candidates. Only prepare details for known replacements.
         const materializeOptionsByMessageId = await prepareMaterializeOptions({ messages, messageIds, detailIds: requested, isCurrent });
         if (!isCurrent()) return null;
-        discardChanged(materializeOptionsByMessageId);
+        const stale = discardChanged(materializeOptionsByMessageId);
 
         // A send, deletion or Show More may already have committed a newer projection.
         // Keep its rows and replace only those included in this redraw.
@@ -225,6 +229,12 @@ export function installChatSurfaceRuntime({
         prepareRuntimeAdmission(managed);
         if (!managed) {
             activeController.reconcile({ indices, messages, replaceMessageIds, frontendSourceHandoffEvent, materializeOptionsByMessageId });
+            if (opening && current.length && (stale.size || length !== messages.length)) {
+                // Show More mounted these rows while the initial batch was pending. Keep their leases.
+                const outdated = current.filter(id => id < startIndex || stale.has(id));
+                if (outdated.length) await refreshRows(outdated);
+                if (!isCurrent()) return null;
+            }
         } else if (bounded.snapshot().state === 'inactive') {
             bounded.open({ messages, materializeOptionsByMessageId });
         } else {
