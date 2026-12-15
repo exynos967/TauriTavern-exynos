@@ -130,7 +130,8 @@ fn is_tauritavern_runtime_cache(relative: &str) -> bool {
         || relative.starts_with("_tauritavern/legacy-flat-backup-")
         || matches!(
             relative,
-            "_tauritavern/library.db-wal"
+            "_tauritavern/library.db"
+                | "_tauritavern/library.db-wal"
                 | "_tauritavern/library.db-shm"
                 | "_tauritavern/library.db-journal"
         )

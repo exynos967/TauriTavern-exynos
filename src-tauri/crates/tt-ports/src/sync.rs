@@ -45,3 +45,43 @@ pub trait TtPairingClient: Send + Sync {
         request: &PairCompleteRequest,
     ) -> Result<PairCompleteResponse, DomainError>;
 }
+
+/// One canonical file materialized from SQLite primary storage for selective dataset sync.
+#[derive(Clone, Debug)]
+pub struct SyncProjectedFile {
+    pub relative_path: String,
+    pub bytes: Vec<u8>,
+    pub modified_ms: u64,
+}
+
+/// One incoming selective sync mutation targeting SQLite primary storage.
+#[derive(Clone, Debug)]
+pub enum SyncProjectedMutation {
+    Upsert {
+        relative_path: String,
+        bytes: Vec<u8>,
+        modified_ms: u64,
+    },
+    Delete {
+        relative_path: String,
+    },
+}
+
+/// Outbound port projecting selected datasets out of SQLite primary storage for
+/// Sync manifests/transfers and atomically applying incoming dataset-scoped mutations
+/// without exposing or overwriting unselected datasets (e.g. `secrets.api_keys`).
+pub trait SyncPrimaryStorageProjection: Send + Sync {
+    /// Returns `true` when `relative_path` belongs to a structured domain stored in SQLite
+    /// rather than a physical file on disk.
+    fn owns_sync_path(&self, relative_path: &str) -> bool;
+
+    /// Materializes ONLY SQLite-backed records whose canonical sync paths pass `include_path`.
+    fn project_selected(
+        &self,
+        include_path: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Vec<SyncProjectedFile>, DomainError>;
+
+    /// Applies incoming SQLite-backed upserts and deletes inside a single atomic transaction,
+    /// leaving all unselected SQLite tables and rows untouched.
+    fn apply_mutations(&self, mutations: &[SyncProjectedMutation]) -> Result<(), DomainError>;
+}

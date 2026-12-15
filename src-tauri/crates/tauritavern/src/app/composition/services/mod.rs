@@ -307,6 +307,7 @@ pub(super) async fn build(
     let sync_services = sync::build(
         environment,
         data_directory,
+        Arc::clone(&repositories.sqlite_library),
         data_change_reconciler,
         &ios_policy,
         local_mutation_gate,

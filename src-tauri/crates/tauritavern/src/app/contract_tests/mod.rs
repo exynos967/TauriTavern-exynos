@@ -96,6 +96,7 @@ mod host_resources;
 mod profile_migration;
 mod safe_mode;
 mod settings;
+mod sync_selective;
 mod world_info;
 
 struct NotifyingAgentRunRepository {

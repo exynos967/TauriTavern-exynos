@@ -28,7 +28,7 @@ use tt_domain::errors::DomainError;
 use tt_domain::models::lan_sync::{LanPairCompleteRequest, LanPairCompleteResponse};
 use tt_ports::database::DatabaseFileAccess;
 use tt_ports::lan_sync::{LanInboundRequestHandler, LanServerInfo};
-use tt_ports::sync::SyncHostEvents;
+use tt_ports::sync::{SyncHostEvents, SyncPrimaryStorageProjection};
 
 const LAN_HTTPS_FEATURE_V1: &str = "lan_https_v1";
 const LAN_SESSION_FEATURE_V1: &str = "lan_session_v1";
@@ -66,12 +66,26 @@ pub async fn spawn_lan_sync_server(
     events: Arc<dyn SyncHostEvents>,
     database: Arc<dyn DatabaseFileAccess>,
 ) -> Result<LanSyncServerHandle, DomainError> {
+    spawn_lan_sync_server_with_projection(addr, sync_root, store, inbound, events, database, None)
+        .await
+}
+
+pub async fn spawn_lan_sync_server_with_projection(
+    addr: SocketAddr,
+    sync_root: PathBuf,
+    store: LanPeerStore,
+    inbound: Arc<dyn LanInboundRequestHandler>,
+    events: Arc<dyn SyncHostEvents>,
+    database: Arc<dyn DatabaseFileAccess>,
+    projection: Option<Arc<dyn SyncPrimaryStorageProjection>>,
+) -> Result<LanSyncServerHandle, DomainError> {
     install_rustls_crypto_provider();
     let identity = store.load_or_create_identity().await?;
     let tls = SelfManagedTls::load_or_create(&store.state_dir()).map_err(sync_error_to_domain)?;
     let spki_sha256 = tls.spki_sha256().to_string();
 
-    let manifest_store = Arc::new(LanManifestStore::new(sync_root, database));
+    let manifest_store =
+        Arc::new(LanManifestStore::new(sync_root, database).with_projection(projection));
     let peer_store = Arc::new(LanServerPeerStore::new(store.clone()));
     let session_manager = Arc::new(SessionManager::new(SessionManagerConfig::default()));
 

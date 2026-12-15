@@ -3,6 +3,8 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 use tt_adapter_storage_core::file_system::DataDirectory;
+use tt_adapter_storage_core::sqlite::SqliteLibrary;
+use tt_adapter_storage_userdata::SqliteSyncProjection;
 use tt_adapter_sync::{
     AxumLanServerControl, HttpLanPairingClient, HttpTtPairingClient, InfrastructureSyncJobExecutor,
     LanPeerDiscovery, LanPeerStore, LanSyncStore, LocalLanAddressDiscovery, SyncAutomationStore,
@@ -29,11 +31,14 @@ pub(super) struct SyncServices {
 pub(super) fn build(
     environment: &HostEnvironment,
     data_directory: &DataDirectory,
+    sqlite_library: Arc<SqliteLibrary>,
     data_change_reconciler: Arc<dyn DataChangeReconciler>,
     ios_policy: &IosPolicyActivationReport,
     local_mutation_gate: Arc<Semaphore>,
     database: Arc<dyn tt_ports::database::DatabaseFileAccess>,
 ) -> SyncServices {
+    let sqlite_projection: Arc<dyn tt_ports::sync::SyncPrimaryStorageProjection> =
+        Arc::new(SqliteSyncProjection::new(sqlite_library));
     let product_user_agent = crate::product::USER_AGENT;
     let lan_runtime_state = Arc::new(LanSyncRuntimeState::new());
     let lan_settings_store = Arc::new(LanSyncStore::new(
@@ -52,16 +57,19 @@ pub(super) fn build(
         data_directory.root().to_path_buf(),
         data_directory.default_user().to_path_buf(),
     ));
-    let sync_job_executor = Arc::new(InfrastructureSyncJobExecutor::new(
-        data_directory.root().to_path_buf(),
-        sync_host_events.clone(),
-        lan_peer_store.clone(),
-        lan_discovery.clone(),
-        tt_runtime.clone(),
-        product_user_agent,
-        database.clone(),
-        crate::platform::identity::HOST_IDENTITY.kind,
-    ));
+    let sync_job_executor = Arc::new(
+        InfrastructureSyncJobExecutor::new(
+            data_directory.root().to_path_buf(),
+            sync_host_events.clone(),
+            lan_peer_store.clone(),
+            lan_discovery.clone(),
+            tt_runtime.clone(),
+            product_user_agent,
+            database.clone(),
+            crate::platform::identity::HOST_IDENTITY.kind,
+        )
+        .with_projection(sqlite_projection.clone()),
+    );
     let sync_job_coordinator = Arc::new(SyncJobCoordinator::new(
         sync_job_executor,
         data_change_reconciler,
@@ -75,14 +83,17 @@ pub(super) fn build(
         sync_job_coordinator.clone(),
         pairing_approval.clone(),
     ));
-    let lan_server_control: Arc<dyn LanServerControl> = Arc::new(AxumLanServerControl::new(
-        data_directory.root().to_path_buf(),
-        lan_peer_store.clone(),
-        lan_inbound_service.clone(),
-        sync_host_events.clone(),
-        lan_discovery.clone(),
-        database,
-    ));
+    let lan_server_control: Arc<dyn LanServerControl> = Arc::new(
+        AxumLanServerControl::new(
+            data_directory.root().to_path_buf(),
+            lan_peer_store.clone(),
+            lan_inbound_service.clone(),
+            sync_host_events.clone(),
+            lan_discovery.clone(),
+            database,
+        )
+        .with_projection(sqlite_projection),
+    );
     let lan_sync_service = Arc::new(LanSyncService::new(
         lan_runtime_state,
         lan_settings_repository,

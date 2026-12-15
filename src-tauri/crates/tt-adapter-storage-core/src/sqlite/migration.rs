@@ -1521,24 +1521,30 @@ fn import_chat_backup_file_in_tx(
             file_path.display()
         ))
     })?;
+    let mtime_ms = file_mtime_ms(file_path);
+    import_chat_backup_bytes_in_tx(tx, file_name, &raw_bytes, mtime_ms)
+}
+
+/// Parses and inserts a single chat backup payload (`.jsonl` or `.jsonl.zst`) into
+/// `chat_backups`, returning its logical `.jsonl` file name.
+pub fn import_chat_backup_bytes_in_tx(
+    tx: &Transaction<'_>,
+    file_name: &str,
+    raw_bytes: &[u8],
+    mtime_ms: i64,
+) -> Result<String, DomainError> {
     let is_zst = file_name.ends_with(".zst");
     let decoded_bytes = if is_zst {
-        let mut decoder = zstd::stream::read::Decoder::new(&raw_bytes[..]).map_err(|e| {
-            DomainError::InvalidData(format!(
-                "Failed to decode zstd backup {}: {e}",
-                file_path.display()
-            ))
+        let mut decoder = zstd::stream::read::Decoder::new(raw_bytes).map_err(|e| {
+            DomainError::InvalidData(format!("Failed to decode zstd backup {file_name}: {e}"))
         })?;
         let mut out = Vec::new();
         decoder.read_to_end(&mut out).map_err(|e| {
-            DomainError::InvalidData(format!(
-                "Failed to decompress zstd backup {}: {e}",
-                file_path.display()
-            ))
+            DomainError::InvalidData(format!("Failed to decompress zstd backup {file_name}: {e}"))
         })?;
         out
     } else {
-        raw_bytes.clone()
+        raw_bytes.to_vec()
     };
 
     let (message_count, last_preview, last_date) = match parse_chat_jsonl_records(&decoded_bytes) {
@@ -1550,7 +1556,7 @@ fn import_chat_backup_file_in_tx(
         Err(_) => (0, "Preview unavailable".to_string(), String::new()),
     };
     let compressed_payload = if is_zst {
-        raw_bytes
+        raw_bytes.to_vec()
     } else {
         zstd::stream::encode_all(&decoded_bytes[..], 1).map_err(|e| {
             DomainError::InternalError(format!("Failed to compress chat backup {file_name}: {e}"))
@@ -1568,7 +1574,6 @@ fn import_chat_backup_file_in_tx(
         .map(|(p, _)| p)
         .unwrap_or(logical_name);
     let content_sig = sha256_hex(&decoded_bytes);
-    let mtime_ms = file_mtime_ms(file_path);
 
     tx.execute(
         "INSERT OR REPLACE INTO chat_backups (

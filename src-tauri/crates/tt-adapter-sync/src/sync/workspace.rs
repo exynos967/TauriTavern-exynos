@@ -1,12 +1,16 @@
+use std::collections::BTreeMap;
+use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tt_ports::database::{DatabaseFileAccess, DatabaseMaintenanceGuard};
+use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation};
 use ttsync_core::database::namespace_directory;
 use ttsync_fs::databases::DatabaseTransfer;
 
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use ttsync_client::{ClientWorkspace, WorkspaceWriteError};
-use ttsync_contract::manifest::ManifestV2;
+use ttsync_contract::manifest::{ManifestEntryV2, ManifestV2};
 use ttsync_contract::path::SyncPath;
 use ttsync_core::dataset::ResolvedDatasetPolicy;
 use ttsync_core::error::SyncError;
@@ -15,9 +19,18 @@ use crate::sync::http_client::domain_error_to_sync;
 use crate::tt_sync::fs::scan_manifest_with_policy;
 use crate::{sync_fs, sync_transfer};
 
+struct PreparedProjectionState {
+    policy: ResolvedDatasetPolicy,
+    snapshot: BTreeMap<String, SyncProjectedFile>,
+    staged_mutations: Mutex<Vec<SyncProjectedMutation>>,
+    committed: AtomicBool,
+}
+
 pub struct TauriTavernSyncWorkspace {
     sync_root: PathBuf,
     database: Arc<dyn DatabaseFileAccess>,
+    projection: Option<Arc<dyn SyncPrimaryStorageProjection>>,
+    prepared_projection: Option<PreparedProjectionState>,
     transfer: Option<DatabaseTransfer>,
     _guard: Option<DatabaseMaintenanceGuard>,
 }
@@ -27,13 +40,29 @@ impl TauriTavernSyncWorkspace {
         Self {
             sync_root,
             database,
+            projection: None,
+            prepared_projection: None,
             transfer: None,
             _guard: None,
         }
     }
 
+    pub fn with_projection(
+        mut self,
+        projection: Option<Arc<dyn SyncPrimaryStorageProjection>>,
+    ) -> Self {
+        self.projection = projection;
+        self
+    }
+
     fn resolve(&self, path: &SyncPath) -> PathBuf {
         sync_transfer::resolve_to_local(&self.sync_root, path)
+    }
+
+    fn is_sqlite_owned(&self, relative_path: &str) -> bool {
+        self.projection
+            .as_ref()
+            .is_some_and(|projection| projection.owns_sync_path(relative_path))
     }
 }
 
@@ -48,17 +77,51 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
             .dataset_ids
             .iter()
             .any(|id| id == ttsync_core::database::DATASET_ID);
-        let guard = self
-            .database
-            .prepare_sync(receiving)
+        // Hold the exclusive maintenance lock when mutating local storage (`receiving`) or
+        // reading raw TriviumDB files (`includes_trivium`). Read-only SQLite projections
+        // capture an atomic point-in-time WAL snapshot without blocking subsequent peer pulls.
+        let guard = if receiving || includes_trivium {
+            Some(
+                self.database
+                    .prepare_sync(receiving)
+                    .await
+                    .map_err(domain_error_to_sync)?,
+            )
+        } else {
+            None
+        };
+
+        let prepared_projection = if let Some(projection) = self.projection.clone() {
+            let scan_policy = policy.clone();
+            let projected_files = tokio::task::spawn_blocking(move || {
+                projection.project_selected(&|rel| scan_policy.contains_path(rel))
+            })
             .await
+            .map_err(|error| SyncError::Internal(error.to_string()))?
             .map_err(domain_error_to_sync)?;
+
+            let mut snapshot = BTreeMap::new();
+            for file in projected_files {
+                snapshot.insert(file.relative_path.clone(), file);
+            }
+            Some(PreparedProjectionState {
+                policy,
+                snapshot,
+                staged_mutations: Mutex::new(Vec::new()),
+                committed: AtomicBool::new(false),
+            })
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             sync_root: self.sync_root.clone(),
             database: self.database.clone(),
+            projection: self.projection.clone(),
+            prepared_projection,
             transfer: (receiving && includes_trivium)
                 .then(|| DatabaseTransfer::new(&self.sync_root)),
-            _guard: Some(guard),
+            _guard: guard,
         }))
     }
 
@@ -69,40 +132,122 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
     }
 
     fn is_applied(&self, path: &str) -> bool {
+        if self.is_sqlite_owned(path) {
+            return self
+                .prepared_projection
+                .as_ref()
+                .is_some_and(|prepared| prepared.committed.load(Ordering::Acquire));
+        }
         self.transfer
             .as_ref()
             .is_none_or(|transfer| transfer.is_applied(path))
     }
 
     async fn commit(self: Arc<Self>) -> Result<(), WorkspaceWriteError> {
-        if self.transfer.is_none() {
-            return Ok(());
-        }
-        // The whole prepared workspace owns the maintenance lock through the blocking swap.
-        tokio::task::spawn_blocking(move || {
-            let transfer = self.transfer.as_ref().unwrap();
-            transfer.commit().map_err(|error| {
-                if transfer.changed() {
-                    WorkspaceWriteError::changed(error)
-                } else {
-                    WorkspaceWriteError::unchanged(error)
-                }
+        let mut trivium_changed = false;
+        if self.transfer.is_some() {
+            let this = Arc::clone(&self);
+            tokio::task::spawn_blocking(move || {
+                let transfer = this.transfer.as_ref().unwrap();
+                transfer.commit().map_err(|error| {
+                    if transfer.changed() {
+                        WorkspaceWriteError::changed(error)
+                    } else {
+                        WorkspaceWriteError::unchanged(error)
+                    }
+                })
             })
-        })
-        .await
-        .map_err(|error| WorkspaceWriteError::changed(SyncError::Internal(error.to_string())))?
+            .await
+            .map_err(|error| {
+                WorkspaceWriteError::changed(SyncError::Internal(error.to_string()))
+            })??;
+            trivium_changed = self
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.changed());
+        }
+
+        if let (Some(projection), Some(prepared)) =
+            (self.projection.clone(), self.prepared_projection.as_ref())
+        {
+            let mutations = {
+                let mut guard = prepared.staged_mutations.lock().map_err(|_| {
+                    WorkspaceWriteError::unchanged(SyncError::Internal(
+                        "Sync projection staging lock poisoned".to_string(),
+                    ))
+                })?;
+                std::mem::take(&mut *guard)
+            };
+            if !mutations.is_empty() {
+                let apply_result =
+                    tokio::task::spawn_blocking(move || projection.apply_mutations(&mutations))
+                        .await
+                        .map_err(|error| SyncError::Internal(error.to_string()))
+                        .and_then(|res| res.map_err(domain_error_to_sync));
+                if let Err(error) = apply_result {
+                    return Err(if trivium_changed {
+                        WorkspaceWriteError::changed(error)
+                    } else {
+                        WorkspaceWriteError::unchanged(error)
+                    });
+                }
+            }
+            prepared.committed.store(true, Ordering::Release);
+        }
+
+        Ok(())
     }
 
     async fn scan(&self, policy: ResolvedDatasetPolicy) -> Result<ManifestV2, SyncError> {
-        scan_manifest_with_policy(self.sync_root.clone(), policy)
+        let mut manifest = scan_manifest_with_policy(self.sync_root.clone(), policy.clone())
             .await
-            .map_err(domain_error_to_sync)
+            .map_err(domain_error_to_sync)?;
+
+        if let Some(prepared) = &self.prepared_projection {
+            // SQLite is authoritative for SQLite-owned paths; never double-emit shadow files.
+            manifest
+                .entries
+                .retain(|entry| !self.is_sqlite_owned(entry.path.as_str()));
+
+            for (relative_path, file) in &prepared.snapshot {
+                if !policy.contains_path(relative_path) {
+                    continue;
+                }
+                let path = SyncPath::new(relative_path.clone())
+                    .map_err(|error| SyncError::InvalidData(error.to_string()))?;
+                manifest.entries.push(ManifestEntryV2 {
+                    path,
+                    size_bytes: file.bytes.len() as u64,
+                    modified_ms: file.modified_ms,
+                    content_hash: None,
+                });
+            }
+            manifest
+                .entries
+                .sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+        }
+
+        Ok(manifest)
     }
 
     async fn read_file(
         &self,
         path: &SyncPath,
     ) -> Result<Box<dyn AsyncRead + Send + Unpin>, SyncError> {
+        if self.is_sqlite_owned(path.as_str()) {
+            let Some(prepared) = &self.prepared_projection else {
+                return Err(SyncError::Internal(
+                    "SQLite sync workspace was not prepared before read_file".to_string(),
+                ));
+            };
+            let Some(file) = prepared.snapshot.get(path.as_str()) else {
+                return Err(SyncError::Io(format!(
+                    "Projected sync path not present in selected dataset snapshot: {path}"
+                )));
+            };
+            return Ok(Box::new(Cursor::new(file.bytes.clone())));
+        }
+
         let file = tokio::fs::File::open(self.resolve(path))
             .await
             .map_err(|error| SyncError::Io(error.to_string()))?;
@@ -115,6 +260,36 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
         data: &mut (dyn AsyncRead + Send + Unpin),
         modified_ms: u64,
     ) -> Result<(), WorkspaceWriteError> {
+        if self.is_sqlite_owned(path.as_str()) {
+            let Some(prepared) = &self.prepared_projection else {
+                return Err(WorkspaceWriteError::unchanged(SyncError::Internal(
+                    "SQLite sync workspace was not prepared before write_file".to_string(),
+                )));
+            };
+            if !prepared.policy.contains_path(path.as_str()) {
+                return Err(WorkspaceWriteError::unchanged(SyncError::InvalidData(
+                    format!("Refused sync write outside selected datasets: {path}"),
+                )));
+            }
+            let mut bytes = Vec::new();
+            data.read_to_end(&mut bytes).await.map_err(|error| {
+                WorkspaceWriteError::unchanged(SyncError::Io(format!(
+                    "Failed to buffer incoming sync payload {path}: {error}"
+                )))
+            })?;
+            let mut staged = prepared.staged_mutations.lock().map_err(|_| {
+                WorkspaceWriteError::unchanged(SyncError::Internal(
+                    "Sync projection staging lock poisoned".to_string(),
+                ))
+            })?;
+            staged.push(SyncProjectedMutation::Upsert {
+                relative_path: path.as_str().to_owned(),
+                bytes,
+                modified_ms,
+            });
+            return Ok(());
+        }
+
         if let Some(transfer) = &self.transfer
             && namespace_directory(path.as_str()).is_some()
         {
@@ -129,6 +304,28 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
     }
 
     async fn delete_file(&self, path: &SyncPath) -> Result<(), WorkspaceWriteError> {
+        if self.is_sqlite_owned(path.as_str()) {
+            let Some(prepared) = &self.prepared_projection else {
+                return Err(WorkspaceWriteError::unchanged(SyncError::Internal(
+                    "SQLite sync workspace was not prepared before delete_file".to_string(),
+                )));
+            };
+            if !prepared.policy.contains_path(path.as_str()) {
+                return Err(WorkspaceWriteError::unchanged(SyncError::InvalidData(
+                    format!("Refused sync delete outside selected datasets: {path}"),
+                )));
+            }
+            let mut staged = prepared.staged_mutations.lock().map_err(|_| {
+                WorkspaceWriteError::unchanged(SyncError::Internal(
+                    "Sync projection staging lock poisoned".to_string(),
+                ))
+            })?;
+            staged.push(SyncProjectedMutation::Delete {
+                relative_path: path.as_str().to_owned(),
+            });
+            return Ok(());
+        }
+
         if self.transfer.is_some() && namespace_directory(path.as_str()).is_some() {
             return Ok(());
         }

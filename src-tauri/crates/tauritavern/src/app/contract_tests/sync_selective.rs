@@ -1,0 +1,640 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use tt_adapter_storage_core::sqlite::migration::{
+    parse_chat_jsonl_records, sha256_hex, upsert_parsed_chat_in_tx,
+};
+use tt_adapter_storage_core::sqlite::rusqlite::params;
+use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
+use tt_adapter_storage_userdata::SqliteSyncProjection;
+use tt_adapter_sync::sync::lan::server::spawn_lan_sync_server_with_projection;
+use tt_adapter_sync::{
+    InfrastructureSyncJobExecutor, LanPeerDiscovery, LanPeerStore, TtSyncRuntime,
+};
+use tt_contracts::host::{HostKind, HostPlatform};
+use tt_contracts::lan_discovery::LanDiscoveredDevice;
+use tt_contracts::sync::{
+    PAIRING_REJECTED_MESSAGE, ResolvedSyncPolicy, SyncEndpointRef, SyncExecutionKind, SyncIntent,
+    SyncJob, SyncJobEvent, SyncJobOutcome, SyncOperationOptions, SyncOrigin,
+};
+use tt_contracts::sync_automation::{SyncAutomationStatus, SyncAutomationToastEvent};
+use tt_domain::errors::DomainError;
+use tt_domain::models::lan_sync::{
+    LanPairCompleteRequest, LanPairCompleteResponse, LanSyncPairedDevice,
+};
+use tt_domain::models::tt_sync::TtSyncPairedServer;
+use tt_ports::database::{DatabaseFileAccess, DatabaseMaintenanceGuard};
+use tt_ports::lan_sync::LanInboundRequestHandler;
+use tt_ports::sync::{SyncHostEvents, SyncJobExecutor, SyncPrimaryStorageProjection};
+use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
+use ttsync_contract::peer::{DeviceId, PeerGrant, Permissions};
+use ttsync_contract::sync::{OverwritePolicy, SyncMode};
+
+struct NoopSyncHostEvents;
+
+#[async_trait]
+impl SyncHostEvents for NoopSyncHostEvents {
+    fn publish_sync_job(&self, _event: SyncJobEvent) {}
+    fn publish_automation_status(&self, _status: SyncAutomationStatus) {}
+    fn publish_automation_toast(&self, _event: SyncAutomationToastEvent) {}
+    fn report_lan_server_error(&self, _message: String) {}
+    fn pairing_completed(&self) {}
+    async fn set_lan_discovery_enabled(&self, _enabled: bool) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn publish_lan_devices_changed(&self, _devices: Vec<LanDiscoveredDevice>) {}
+}
+
+struct NoopLanInbound;
+
+#[async_trait]
+impl LanInboundRequestHandler for NoopLanInbound {
+    async fn complete_pairing(
+        &self,
+        _request: LanPairCompleteRequest,
+    ) -> Result<LanPairCompleteResponse, DomainError> {
+        Err(DomainError::AuthenticationError(
+            PAIRING_REJECTED_MESSAGE.to_string(),
+        ))
+    }
+
+    async fn accept_pull_request(
+        &self,
+        _peer_device_id: DeviceId,
+        _options: SyncOperationOptions,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+}
+
+struct SqliteTestDatabaseAccess {
+    library: Option<Arc<SqliteLibrary>>,
+}
+
+#[async_trait]
+impl DatabaseFileAccess for SqliteTestDatabaseAccess {
+    async fn prepare_sync(&self, receiving: bool) -> Result<DatabaseMaintenanceGuard, DomainError> {
+        match &self.library {
+            Some(library) => {
+                let guard = library
+                    .try_prepare_maintenance_async(receiving, true)
+                    .await?;
+                Ok(DatabaseMaintenanceGuard::new(vec![guard]))
+            }
+            None => Ok(DatabaseMaintenanceGuard::new(vec![
+                Arc::new(tokio::sync::RwLock::new(())).write_owned().await,
+            ])),
+        }
+    }
+}
+
+fn seed_sqlite_node(
+    lib: &SqliteLibrary,
+    core_json: &str,
+    appearance_json: &str,
+    secrets_json: &str,
+    chat: Option<(&str, &str, &str, &str, &str)>,
+) {
+    lib.with_tx(|tx| {
+        tx.execute(
+            "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+             VALUES ('core', ?1, ?2, 10000), ('appearance', ?3, ?4, 10000)",
+            params![
+                core_json,
+                sha256_hex(core_json.as_bytes()),
+                appearance_json,
+                sha256_hex(appearance_json.as_bytes()),
+            ],
+        )
+        .map_err(|e| map_sqlite_error("seed settings", e))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO secrets (id, raw_json, updated_at_ms) VALUES (1, ?1, 10000)",
+            params![secrets_json],
+        )
+        .map_err(|e| map_sqlite_error("seed secrets", e))?;
+
+        if let Some((owner_key, stem, integrity, mes, kv_json)) = chat {
+            let jsonl = format!(
+                "{{\"chat_metadata\":{{\"integrity\":\"{integrity}\"}}}}\n{{\"name\":\"{owner_key}\",\"mes\":\"{mes}\"}}\n"
+            );
+            let parsed = parse_chat_jsonl_records(jsonl.as_bytes())?;
+            upsert_parsed_chat_in_tx(tx, "character", owner_key, stem, &parsed, 20000)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO chat_store_kv
+                    (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                 VALUES ('character', ?1, ?2, 'ext1', 'memo', ?3, 20000)",
+                params![owner_key, integrity, kv_json],
+            )
+            .map_err(|e| map_sqlite_error("seed chat_store_kv", e))?;
+        }
+        Ok(())
+    })
+    .expect("seed sqlite node");
+}
+
+fn read_node_state(
+    lib: &SqliteLibrary,
+) -> (
+    String,
+    String,
+    String,
+    Vec<(String, String, String)>,
+    Vec<(String, String)>,
+) {
+    lib.with_read(|conn| {
+        let core: String = conn
+            .query_row(
+                "SELECT raw_json FROM settings_sections WHERE section = 'core'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("read core", e))?;
+        let appearance: String = conn
+            .query_row(
+                "SELECT raw_json FROM settings_sections WHERE section = 'appearance'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("read appearance", e))?;
+        let secrets: String = conn
+            .query_row("SELECT raw_json FROM secrets WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| map_sqlite_error("read secrets", e))?;
+
+        let mut chats = Vec::new();
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.owner_key, c.file_name, m.mes
+                 FROM chats c
+                 JOIN chat_messages m ON m.chat_id = c.id
+                 ORDER BY c.owner_key ASC, c.file_name ASC, m.msg_idx ASC",
+            )
+            .map_err(|e| map_sqlite_error("prepare chats", e))?;
+        for row in stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| map_sqlite_error("query chats", e))?
+        {
+            chats.push(row.map_err(|e| map_sqlite_error("read chat", e))?);
+        }
+
+        let mut kvs = Vec::new();
+        let mut kv_stmt = conn
+            .prepare(
+                "SELECT owner_key, raw_json FROM chat_store_kv
+                 WHERE scope_kind = 'character' ORDER BY owner_key ASC",
+            )
+            .map_err(|e| map_sqlite_error("prepare kv", e))?;
+        for row in kv_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| map_sqlite_error("query kv", e))?
+        {
+            kvs.push(row.map_err(|e| map_sqlite_error("read kv", e))?);
+        }
+
+        Ok((core, appearance, secrets, chats, kvs))
+    })
+    .expect("read node state")
+}
+
+fn make_executor(
+    root: &Path,
+    lib: Arc<SqliteLibrary>,
+    events: Arc<dyn SyncHostEvents>,
+) -> (
+    InfrastructureSyncJobExecutor,
+    LanPeerStore,
+    Arc<TtSyncRuntime>,
+) {
+    let user_dir = root.join("default-user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let lan_peer_store = LanPeerStore::new(user_dir.clone(), HostPlatform::Windows);
+    let tt_runtime = Arc::new(TtSyncRuntime::new(root.to_path_buf(), user_dir));
+    let discovery = LanPeerDiscovery::new(events.clone());
+    let db_access: Arc<dyn DatabaseFileAccess> = Arc::new(SqliteTestDatabaseAccess {
+        library: Some(Arc::clone(&lib)),
+    });
+    let projection: Arc<dyn SyncPrimaryStorageProjection> =
+        Arc::new(SqliteSyncProjection::new(lib));
+    let executor = InfrastructureSyncJobExecutor::new(
+        root.to_path_buf(),
+        events,
+        lan_peer_store.clone(),
+        discovery,
+        Arc::clone(&tt_runtime),
+        "TauriTavern/test",
+        db_access,
+        HostKind::Desktop,
+    )
+    .with_projection(projection);
+    (executor, lan_peer_store, tt_runtime)
+}
+
+#[tokio::test]
+async fn tt_sync_selective_chats_transfers_chats_without_secrets_and_preserves_receiver_unselected_data()
+ {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let server_root = temp.path().join("tt-server");
+    let device_a_root = temp.path().join("device-a");
+    let device_b_root = temp.path().join("device-b");
+    std::fs::create_dir_all(server_root.join("default-user")).unwrap();
+    std::fs::create_dir_all(device_a_root.join("default-user")).unwrap();
+    std::fs::create_dir_all(device_b_root.join("default-user")).unwrap();
+
+    let events: Arc<dyn SyncHostEvents> = Arc::new(NoopSyncHostEvents);
+    let lib_a = SqliteLibrary::open(&device_a_root).expect("open A");
+    let lib_b = SqliteLibrary::open(&device_b_root).expect("open B");
+
+    seed_sqlite_node(
+        &lib_a,
+        r#"{"marker":"A-core"}"#,
+        r#"{"theme":"A-dark"}"#,
+        r#"{"api_key_openai":[{"id":"a","value":"sk-TOP-SECRET-A"}]}"#,
+        Some((
+            "Alice",
+            "story1",
+            "integ-a",
+            "Hello from Device A via TT-Sync",
+            r#"{"from":"A"}"#,
+        )),
+    );
+    seed_sqlite_node(
+        &lib_b,
+        r#"{"marker":"B-core"}"#,
+        r#"{"theme":"B-light"}"#,
+        r#"{"api_key_openai":[{"id":"b","value":"sk-LOCAL-B"}]}"#,
+        None,
+    );
+
+    let (exec_a, _, tt_a) = make_executor(&device_a_root, Arc::clone(&lib_a), events.clone());
+    let (exec_b, _, tt_b) = make_executor(&device_b_root, Arc::clone(&lib_b), events.clone());
+    let id_a = tt_a.store.load_or_create_identity().await.expect("id A");
+    let id_b = tt_b.store.load_or_create_identity().await.expect("id B");
+
+    // Start a real TT-Sync v2 transfer server backed by `server_root` (no SQLite projection on server).
+    let server_store = LanPeerStore::new(server_root.join("default-user"), HostPlatform::Windows);
+    let server_id = server_store
+        .load_or_create_identity()
+        .await
+        .expect("server id");
+    for (dev_id, seed, name) in [
+        (&id_a.device_id, &id_a.ed25519_seed, "Device A"),
+        (&id_b.device_id, &id_b.ed25519_seed, "Device B"),
+    ] {
+        let pubkey = URL_SAFE_NO_PAD
+            .decode(ttsync_core::crypto::device_pubkey_b64url(seed).unwrap())
+            .unwrap();
+        server_store
+            .upsert_paired_device(LanSyncPairedDevice {
+                platform: None,
+                grant: PeerGrant {
+                    device_id: dev_id.clone(),
+                    device_name: name.to_string(),
+                    public_key: pubkey,
+                    permissions: Permissions {
+                        read: true,
+                        write: true,
+                        mirror_delete: true,
+                    },
+                    paired_at_ms: 1,
+                    last_sync_ms: None,
+                },
+                base_url: "https://127.0.0.1:1".to_string(),
+                spki_sha256: "client".to_string(),
+            })
+            .await
+            .expect("register client on server");
+    }
+
+    let server_handle = spawn_lan_sync_server_with_projection(
+        "127.0.0.1:0".parse().unwrap(),
+        server_root.clone(),
+        server_store,
+        Arc::new(NoopLanInbound),
+        events.clone(),
+        Arc::new(SqliteTestDatabaseAccess { library: None }),
+        None,
+    )
+    .await
+    .expect("spawn TT-Sync transfer server");
+
+    let base_url = format!("https://127.0.0.1:{}", server_handle.addr.port());
+    let paired_server = TtSyncPairedServer {
+        server_device_id: server_id.device_id.clone(),
+        server_device_name: "Test TT-Sync".to_string(),
+        base_url,
+        spki_sha256: server_handle.spki_sha256.clone(),
+        permissions: Permissions {
+            read: true,
+            write: true,
+            mirror_delete: true,
+        },
+        paired_at_ms: 1,
+        last_sync_ms: None,
+    };
+    tt_a.upsert_paired_server(paired_server.clone())
+        .await
+        .expect("pair A");
+    tt_b.upsert_paired_server(paired_server)
+        .await
+        .expect("pair B");
+
+    let chats_only = DatasetSelection::new(
+        DATASET_POLICY_VERSION,
+        vec!["chat.character.history".to_string()],
+    );
+
+    // 1. Device A pushes ONLY `chat.character.history` to remote TT-Sync server.
+    let push_report = exec_a
+        .execute(SyncJob {
+            id: "tt-push-chats".to_string(),
+            endpoint: SyncEndpointRef::RemoteServer {
+                server_device_id: server_id.device_id.clone(),
+            },
+            intent: SyncIntent::ReplicateLocalToRemote,
+            execution: SyncExecutionKind::DirectPush,
+            origin: SyncOrigin::Manual,
+            policy: ResolvedSyncPolicy::Transfer {
+                mode: SyncMode::Incremental,
+                options: SyncOperationOptions {
+                    selection: chats_only.clone(),
+                    overwrite_policy: OverwritePolicy::Exact,
+                    require_bundle_zstd: true,
+                },
+            },
+        })
+        .await
+        .expect("TT-Sync push chats");
+    assert!(matches!(
+        push_report.outcome,
+        SyncJobOutcome::Completed { ref summary } if summary.files_total == 2
+    ));
+
+    // Verify wire/server artifact isolation: chats & KV uploaded, secrets/settings/library.db absent!
+    assert!(
+        server_root
+            .join("default-user/chats/Alice/story1.jsonl")
+            .is_file()
+    );
+    assert!(
+        server_root
+            .join("default-user/chats/Alice/.tauritavern/integ-a/ext1/memo.json")
+            .is_file()
+    );
+    assert!(!server_root.join("default-user/secrets.json").exists());
+    assert!(!server_root.join("default-user/settings.json").exists());
+    assert!(!server_root.join("_tauritavern/library.db").exists());
+
+    // 2. Device B pulls ONLY `chat.character.history` from remote TT-Sync server.
+    let pull_report = exec_b
+        .execute(SyncJob {
+            id: "tt-pull-chats".to_string(),
+            endpoint: SyncEndpointRef::RemoteServer {
+                server_device_id: server_id.device_id.clone(),
+            },
+            intent: SyncIntent::PullToLocal,
+            execution: SyncExecutionKind::Pull,
+            origin: SyncOrigin::Manual,
+            policy: ResolvedSyncPolicy::Transfer {
+                mode: SyncMode::Incremental,
+                options: SyncOperationOptions {
+                    selection: chats_only,
+                    overwrite_policy: OverwritePolicy::Exact,
+                    require_bundle_zstd: true,
+                },
+            },
+        })
+        .await
+        .expect("TT-Sync pull chats");
+    assert!(matches!(
+        pull_report.outcome,
+        SyncJobOutcome::Completed { ref summary } if summary.files_total == 2
+    ));
+
+    // Verify Device B received chats + KV into SQLite while keeping local settings & secrets intact.
+    let (b_core, b_app, b_secrets, b_chats, b_kvs) = read_node_state(&lib_b);
+    assert_eq!(b_core, r#"{"marker":"B-core"}"#);
+    assert_eq!(b_app, r#"{"theme":"B-light"}"#);
+    assert_eq!(
+        b_secrets,
+        r#"{"api_key_openai":[{"id":"b","value":"sk-LOCAL-B"}]}"#
+    );
+    assert_eq!(
+        b_chats,
+        vec![(
+            "Alice".to_string(),
+            "story1".to_string(),
+            "Hello from Device A via TT-Sync".to_string()
+        )]
+    );
+    assert_eq!(
+        b_kvs,
+        vec![("Alice".to_string(), r#"{"from":"A"}"#.to_string())]
+    );
+    assert!(
+        !device_b_root
+            .join("default-user/chats/Alice/story1.jsonl")
+            .exists(),
+        "SQLite sync commit must not leave flat shadow chat files on disk"
+    );
+
+    server_handle.shutdown();
+}
+
+#[tokio::test]
+async fn lan_sync_selective_chats_and_independent_settings_preserve_secrets_and_unselected_sections()
+ {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let peer_a_root = temp.path().join("peer-a");
+    let peer_b_root = temp.path().join("peer-b");
+    std::fs::create_dir_all(peer_a_root.join("default-user")).unwrap();
+    std::fs::create_dir_all(peer_b_root.join("default-user")).unwrap();
+
+    let events: Arc<dyn SyncHostEvents> = Arc::new(NoopSyncHostEvents);
+    let lib_a = SqliteLibrary::open(&peer_a_root).expect("open Peer A");
+    let lib_b = SqliteLibrary::open(&peer_b_root).expect("open Peer B");
+
+    seed_sqlite_node(
+        &lib_a,
+        r#"{"marker":"PeerA-core"}"#,
+        r#"{"theme":"PeerA-neon"}"#,
+        r#"{"api_key_openai":[{"id":"a","value":"sk-PEER-A-SECRET"}]}"#,
+        Some((
+            "Alice",
+            "lan_story",
+            "integ-lan",
+            "Hello over LAN Sync",
+            r#"{"from":"PeerA"}"#,
+        )),
+    );
+    seed_sqlite_node(
+        &lib_b,
+        r#"{"marker":"PeerB-core"}"#,
+        r#"{"theme":"PeerB-classic"}"#,
+        r#"{"api_key_openai":[{"id":"b","value":"sk-PEER-B-LOCAL"}]}"#,
+        None,
+    );
+
+    let (exec_b, lan_store_b, _) = make_executor(&peer_b_root, Arc::clone(&lib_b), events.clone());
+    let id_b = lan_store_b.load_or_create_identity().await.expect("id B");
+
+    let lan_store_a = LanPeerStore::new(peer_a_root.join("default-user"), HostPlatform::Windows);
+    let id_a = lan_store_a.load_or_create_identity().await.expect("id A");
+    let pubkey_b = URL_SAFE_NO_PAD
+        .decode(ttsync_core::crypto::device_pubkey_b64url(&id_b.ed25519_seed).unwrap())
+        .unwrap();
+    lan_store_a
+        .upsert_paired_device(LanSyncPairedDevice {
+            platform: None,
+            grant: PeerGrant {
+                device_id: id_b.device_id.clone(),
+                device_name: "Peer B".to_string(),
+                public_key: pubkey_b,
+                permissions: Permissions {
+                    read: true,
+                    write: false,
+                    mirror_delete: true,
+                },
+                paired_at_ms: 1,
+                last_sync_ms: None,
+            },
+            base_url: "https://127.0.0.1:1".to_string(),
+            spki_sha256: "peer-b".to_string(),
+        })
+        .await
+        .expect("pair B on A");
+
+    let lan_server = spawn_lan_sync_server_with_projection(
+        "127.0.0.1:0".parse().unwrap(),
+        peer_a_root.clone(),
+        lan_store_a,
+        Arc::new(NoopLanInbound),
+        events.clone(),
+        Arc::new(SqliteTestDatabaseAccess {
+            library: Some(Arc::clone(&lib_a)),
+        }),
+        Some(Arc::new(SqliteSyncProjection::new(Arc::clone(&lib_a)))),
+    )
+    .await
+    .expect("spawn LAN Sync server with SQLite projection");
+
+    let pubkey_a = URL_SAFE_NO_PAD
+        .decode(ttsync_core::crypto::device_pubkey_b64url(&id_a.ed25519_seed).unwrap())
+        .unwrap();
+    lan_store_b
+        .upsert_paired_device(LanSyncPairedDevice {
+            platform: None,
+            grant: PeerGrant {
+                device_id: id_a.device_id.clone(),
+                device_name: "Peer A".to_string(),
+                public_key: pubkey_a,
+                permissions: Permissions {
+                    read: true,
+                    write: false,
+                    mirror_delete: true,
+                },
+                paired_at_ms: 1,
+                last_sync_ms: None,
+            },
+            base_url: format!("https://127.0.0.1:{}", lan_server.addr.port()),
+            spki_sha256: lan_server.spki_sha256.clone(),
+        })
+        .await
+        .expect("pair A on B");
+
+    // 1. Peer B pulls ONLY `chat.character.history` from Peer A over LAN Sync.
+    let report = exec_b
+        .execute(SyncJob {
+            id: "lan-pull-chats".to_string(),
+            endpoint: SyncEndpointRef::LanPeer {
+                device_id: id_a.device_id.clone(),
+            },
+            intent: SyncIntent::PullToLocal,
+            execution: SyncExecutionKind::Pull,
+            origin: SyncOrigin::Manual,
+            policy: ResolvedSyncPolicy::Transfer {
+                mode: SyncMode::Incremental,
+                options: SyncOperationOptions {
+                    selection: DatasetSelection::new(
+                        DATASET_POLICY_VERSION,
+                        vec!["chat.character.history".to_string()],
+                    ),
+                    overwrite_policy: OverwritePolicy::Exact,
+                    require_bundle_zstd: true,
+                },
+            },
+        })
+        .await
+        .expect("LAN pull chats");
+    assert!(matches!(
+        report.outcome,
+        SyncJobOutcome::Completed { ref summary } if summary.files_total == 2
+    ));
+
+    let (b_core, b_app, b_secrets, b_chats, b_kvs) = read_node_state(&lib_b);
+    assert_eq!(b_core, r#"{"marker":"PeerB-core"}"#);
+    assert_eq!(b_app, r#"{"theme":"PeerB-classic"}"#);
+    assert_eq!(
+        b_secrets,
+        r#"{"api_key_openai":[{"id":"b","value":"sk-PEER-B-LOCAL"}]}"#
+    );
+    assert_eq!(
+        b_chats,
+        vec![(
+            "Alice".to_string(),
+            "lan_story".to_string(),
+            "Hello over LAN Sync".to_string()
+        )]
+    );
+    assert_eq!(
+        b_kvs,
+        vec![("Alice".to_string(), r#"{"from":"PeerA"}"#.to_string())]
+    );
+
+    // 2. Peer B pulls ONLY independent setting scope `settings.appearance` (per Sync.md:33+).
+    let settings_report = exec_b
+        .execute(SyncJob {
+            id: "lan-pull-appearance".to_string(),
+            endpoint: SyncEndpointRef::LanPeer {
+                device_id: id_a.device_id.clone(),
+            },
+            intent: SyncIntent::PullToLocal,
+            execution: SyncExecutionKind::Pull,
+            origin: SyncOrigin::Manual,
+            policy: ResolvedSyncPolicy::Transfer {
+                mode: SyncMode::Incremental,
+                options: SyncOperationOptions {
+                    selection: DatasetSelection::new(
+                        DATASET_POLICY_VERSION,
+                        vec!["settings.appearance".to_string()],
+                    ),
+                    overwrite_policy: OverwritePolicy::Exact,
+                    require_bundle_zstd: true,
+                },
+            },
+        })
+        .await
+        .expect("LAN pull appearance only");
+    assert!(matches!(
+        settings_report.outcome,
+        SyncJobOutcome::Completed { ref summary } if summary.files_total == 1
+    ));
+
+    let (b_core2, b_app2, b_secrets2, _, _) = read_node_state(&lib_b);
+    assert_eq!(b_app2, r#"{"theme":"PeerA-neon"}"#);
+    assert_eq!(b_core2, r#"{"marker":"PeerB-core"}"#);
+    assert_eq!(
+        b_secrets2,
+        r#"{"api_key_openai":[{"id":"b","value":"sk-PEER-B-LOCAL"}]}"#
+    );
+
+    lan_server.shutdown();
+}

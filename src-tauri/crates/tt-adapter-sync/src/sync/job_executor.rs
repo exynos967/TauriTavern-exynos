@@ -23,7 +23,7 @@ use tt_contracts::sync::{
     SyncExecutionKind, SyncExecutionReport, SyncJob, SyncJobSummary, SyncOperationOptions,
 };
 use tt_domain::errors::DomainError;
-use tt_ports::sync::{SyncHostEvents, SyncJobExecutor};
+use tt_ports::sync::{SyncHostEvents, SyncJobExecutor, SyncPrimaryStorageProjection};
 
 pub struct InfrastructureSyncJobExecutor {
     host_kind: HostKind,
@@ -34,6 +34,7 @@ pub struct InfrastructureSyncJobExecutor {
     tt_runtime: Arc<TtSyncRuntime>,
     product_user_agent: String,
     database: Arc<dyn DatabaseFileAccess>,
+    projection: Option<Arc<dyn SyncPrimaryStorageProjection>>,
 }
 
 // Sync failures intentionally carry the error and any partial local mutation state together.
@@ -65,7 +66,13 @@ impl InfrastructureSyncJobExecutor {
             lan_discovery,
             tt_runtime,
             product_user_agent,
+            projection: None,
         }
+    }
+
+    pub fn with_projection(mut self, projection: Arc<dyn SyncPrimaryStorageProjection>) -> Self {
+        self.projection = Some(projection);
+        self
     }
 
     async fn execute_lan_pull(
@@ -79,10 +86,10 @@ impl InfrastructureSyncJobExecutor {
         let identity = self.lan_peer_store.load_or_create_identity().await?;
         let (client, status, base_url) =
             connect_peer(&peer, &self.lan_discovery, &self.product_user_agent).await?;
-        let workspace = Arc::new(TauriTavernSyncWorkspace::new(
-            self.lan_sync_root.clone(),
-            self.database.clone(),
-        ));
+        let workspace = Arc::new(
+            TauriTavernSyncWorkspace::new(self.lan_sync_root.clone(), self.database.clone())
+                .with_projection(self.projection.clone()),
+        );
         let engine = ClientSyncEngine::new(
             client.into_sync_client(),
             workspace,
@@ -149,10 +156,10 @@ impl InfrastructureSyncJobExecutor {
             server.spki_sha256.clone(),
             &self.product_user_agent,
         )?;
-        let workspace = Arc::new(TauriTavernSyncWorkspace::new(
-            self.tt_runtime.sync_root.clone(),
-            self.database.clone(),
-        ));
+        let workspace = Arc::new(
+            TauriTavernSyncWorkspace::new(self.tt_runtime.sync_root.clone(), self.database.clone())
+                .with_projection(self.projection.clone()),
+        );
         let engine = ClientSyncEngine::new(
             client,
             workspace,
@@ -209,10 +216,10 @@ impl InfrastructureSyncJobExecutor {
             server.spki_sha256.clone(),
             &self.product_user_agent,
         )?;
-        let workspace = Arc::new(TauriTavernSyncWorkspace::new(
-            self.tt_runtime.sync_root.clone(),
-            self.database.clone(),
-        ));
+        let workspace = Arc::new(
+            TauriTavernSyncWorkspace::new(self.tt_runtime.sync_root.clone(), self.database.clone())
+                .with_projection(self.projection.clone()),
+        );
         let engine = ClientSyncEngine::new(
             client,
             workspace,

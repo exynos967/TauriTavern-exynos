@@ -7,12 +7,12 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::sync::lan::peer_discovery::LanPeerDiscovery;
-use crate::sync::lan::server::{LanSyncServerHandle, spawn_lan_sync_server};
+use crate::sync::lan::server::{LanSyncServerHandle, spawn_lan_sync_server_with_projection};
 use crate::sync::lan::store::LanPeerStore;
 use tt_contracts::lan_discovery::LanDiscoveryAnnouncement;
 use tt_domain::errors::DomainError;
 use tt_ports::lan_sync::{LanInboundRequestHandler, LanServerControl, LanServerInfo};
-use tt_ports::sync::SyncHostEvents;
+use tt_ports::sync::{SyncHostEvents, SyncPrimaryStorageProjection};
 
 pub struct AxumLanServerControl {
     sync_root: PathBuf,
@@ -22,6 +22,7 @@ pub struct AxumLanServerControl {
     discovery: LanPeerDiscovery,
     server: Mutex<Option<LanSyncServerHandle>>,
     database: Arc<dyn DatabaseFileAccess>,
+    projection: Option<Arc<dyn SyncPrimaryStorageProjection>>,
 }
 
 impl AxumLanServerControl {
@@ -41,7 +42,13 @@ impl AxumLanServerControl {
             events,
             discovery,
             server: Mutex::new(None),
+            projection: None,
         }
+    }
+
+    pub fn with_projection(mut self, projection: Arc<dyn SyncPrimaryStorageProjection>) -> Self {
+        self.projection = Some(projection);
+        self
     }
 }
 
@@ -55,13 +62,14 @@ impl LanServerControl for AxumLanServerControl {
 
         let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
         let identity = self.store.load_or_create_identity().await?;
-        let handle = spawn_lan_sync_server(
+        let handle = spawn_lan_sync_server_with_projection(
             addr,
             self.sync_root.clone(),
             self.store.clone(),
             self.inbound.clone(),
             self.events.clone(),
             self.database.clone(),
+            self.projection.clone(),
         )
         .await?;
         let info = handle.info();
