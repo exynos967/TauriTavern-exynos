@@ -2,9 +2,12 @@ use serde_json::{Map, Value};
 
 use tt_domain::errors::DomainError;
 use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
-use tt_ports::repositories::chat_completion_repository::ChatCompletionStreamDelta;
+use tt_ports::repositories::chat_completion_repository::{
+    ChatCompletionRepositoryGenerateResponse, ChatCompletionStreamDelta,
+};
 
-use crate::provider_response;
+use super::normalizers;
+use crate::provider_response::{self, read_upstream_json_body};
 
 /// The model goes in the URL, not the body.
 pub(super) fn model_and_body<'a>(
@@ -42,6 +45,23 @@ pub(super) fn generation_method(endpoint_path: &str, stream: bool) -> &'static s
     } else {
         "generateContent"
     }
+}
+
+pub(super) async fn finish_non_stream(
+    provider_name: &str,
+    response: reqwest::Response,
+) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+    let body = read_upstream_json_body(provider_name, "generate", response).await?;
+    normalizers::normalize_gemini_response(provider_name, body)
+}
+
+pub(super) async fn finish_with_deltas(
+    provider_name: &str,
+    response: reqwest::Response,
+    on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
+) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+    let body = consume_generate_content_stream(provider_name, response, on_delta).await?;
+    normalizers::normalize_gemini_response(provider_name, body)
 }
 
 pub(super) async fn consume_generate_content_stream(

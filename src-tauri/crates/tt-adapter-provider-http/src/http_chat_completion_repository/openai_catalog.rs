@@ -1,15 +1,99 @@
+//! Custom model catalog mappers for OpenAI-compatible providers whose model list
+//! endpoints differ from standard OpenAI `/models`.
+
 use serde_json::{Map, Value, json};
 
 use tt_domain::errors::DomainError;
 use tt_ports::repositories::chat_completion_repository::ChatCompletionApiConfig;
 
 use super::{HttpChatCompletionRepository, openai};
+use crate::workers_ai_models::{parse_workers_ai_models, with_workers_ai_model_id};
 
-const SERVERLESS_MODELS_PATH: &str =
+pub(super) async fn list_workers_ai_models(
+    repository: &HttpChatCompletionRepository,
+    config: &ChatCompletionApiConfig,
+) -> Result<Value, DomainError> {
+    let body = openai::list_models_with_path(
+        repository,
+        config,
+        "Cloudflare Workers AI",
+        "/models/search?task=Text%20Generation&per_page=1000",
+    )
+    .await?;
+
+    let data = parse_workers_ai_models(body)?
+        .into_iter()
+        .map(with_workers_ai_model_id)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(json!({ "data": data }))
+}
+
+/// `/models` also lists the image and video generation models, so the chat
+/// catalog comes from `/language-models`, which additionally reports the
+/// modalities the vision gate needs.
+pub(super) async fn list_xai_models(
+    repository: &HttpChatCompletionRepository,
+    config: &ChatCompletionApiConfig,
+) -> Result<Value, DomainError> {
+    let body = openai::list_models_with_path(repository, config, "xAI", "/language-models").await?;
+
+    let models = body
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            DomainError::InternalError(
+                "Invalid xAI models response: models is not an array".to_string(),
+            )
+        })?;
+
+    Ok(json!({ "data": models }))
+}
+
+pub(super) async fn list_pollinations_models(
+    repository: &HttpChatCompletionRepository,
+    config: &ChatCompletionApiConfig,
+) -> Result<Value, DomainError> {
+    let body = openai::list_models(repository, config, "Pollinations").await?;
+
+    let models = body.as_array().ok_or_else(|| {
+        DomainError::InternalError(
+            "Invalid Pollinations models response: body is not an array".to_string(),
+        )
+    })?;
+
+    let data = models
+        .iter()
+        .map(|model| {
+            let object = model.as_object().ok_or_else(|| {
+                DomainError::InternalError(
+                    "Invalid Pollinations models response: model is not an object".to_string(),
+                )
+            })?;
+            let name = object
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    DomainError::InternalError(
+                        "Invalid Pollinations models response: model name is missing".to_string(),
+                    )
+                })?;
+            let mut object = object.clone();
+            object.insert("id".to_string(), Value::String(name.to_string()));
+            Ok(Value::Object(object))
+        })
+        .collect::<Result<Vec<_>, DomainError>>()?;
+
+    Ok(json!({ "data": data }))
+}
+
+const FIREWORKS_SERVERLESS_MODELS_PATH: &str =
     "/accounts/fireworks/models?filter=supports_serverless%3Dtrue&pageSize=200";
 
 // Fireworks omits fast routers from its model catalog.
-const FAST_ROUTERS: [(&str, &str); 4] = [
+const FIREWORKS_FAST_ROUTERS: [(&str, &str); 4] = [
     (
         "accounts/fireworks/models/glm-5p2",
         "accounts/fireworks/routers/glm-5p2-fast",
@@ -29,22 +113,26 @@ const FAST_ROUTERS: [(&str, &str); 4] = [
 ];
 
 // `/models` omits most serverless models.
-pub(super) async fn list_models(
+pub(super) async fn list_fireworks_models(
     repository: &HttpChatCompletionRepository,
     config: &ChatCompletionApiConfig,
 ) -> Result<Value, DomainError> {
-    let body =
-        openai::list_models_with_path(repository, config, "Fireworks AI", SERVERLESS_MODELS_PATH)
-            .await?;
+    let body = openai::list_models_with_path(
+        repository,
+        config,
+        "Fireworks AI",
+        FIREWORKS_SERVERLESS_MODELS_PATH,
+    )
+    .await?;
 
-    Ok(json!({ "data": chat_models(&body)? }))
+    Ok(json!({ "data": fireworks_chat_models(&body)? }))
 }
 
-fn chat_models(body: &Value) -> Result<Vec<Value>, DomainError> {
+fn fireworks_chat_models(body: &Value) -> Result<Vec<Value>, DomainError> {
     let models = body
         .get("models")
         .and_then(Value::as_array)
-        .ok_or_else(|| invalid_response("models is not an array"))?;
+        .ok_or_else(|| fireworks_invalid_response("models is not an array"))?;
 
     let mut catalog = Vec::with_capacity(models.len());
     for model in models {
@@ -57,7 +145,7 @@ fn chat_models(body: &Value) -> Result<Vec<Value>, DomainError> {
         let id = model
             .get("name")
             .and_then(Value::as_str)
-            .ok_or_else(|| invalid_response("model name is missing"))?;
+            .ok_or_else(|| fireworks_invalid_response("model name is missing"))?;
         let mut entry = Map::new();
         entry.insert("id".to_string(), Value::String(id.to_string()));
         for (field, key) in [
@@ -73,7 +161,7 @@ fn chat_models(body: &Value) -> Result<Vec<Value>, DomainError> {
         catalog.push(entry);
     }
 
-    for (model_id, router_id) in FAST_ROUTERS {
+    for (model_id, router_id) in FIREWORKS_FAST_ROUTERS {
         let Some(model) = catalog.iter().find(|entry| entry["id"] == model_id) else {
             continue;
         };
@@ -88,7 +176,7 @@ fn chat_models(body: &Value) -> Result<Vec<Value>, DomainError> {
     Ok(catalog.into_iter().map(Value::Object).collect())
 }
 
-fn invalid_response(reason: &str) -> DomainError {
+fn fireworks_invalid_response(reason: &str) -> DomainError {
     DomainError::InternalError(format!("Invalid Fireworks AI models response: {reason}"))
 }
 
@@ -96,7 +184,7 @@ fn invalid_response(reason: &str) -> DomainError {
 mod tests {
     use serde_json::json;
 
-    use super::chat_models;
+    use super::fireworks_chat_models;
 
     #[test]
     fn serverless_chat_models_and_their_fast_routers_are_listed() {
@@ -130,6 +218,6 @@ mod tests {
         let mut glm_fast = glm.clone();
         glm_fast["id"] = json!("accounts/fireworks/routers/glm-5p2-fast");
         glm_fast["name"] = json!("GLM 5.2 (fast)");
-        assert_eq!(chat_models(&body).unwrap(), [glm, glm_fast]);
+        assert_eq!(fireworks_chat_models(&body).unwrap(), [glm, glm_fast]);
     }
 }

@@ -23,7 +23,8 @@ use tt_domain::errors::DomainError;
 use tt_domain::models::bedrock_model::{BedrockModelFamily, BedrockModelSpec, extract_provider};
 use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
 use tt_ports::repositories::chat_completion_repository::{
-    ChatCompletionApiConfig, ChatCompletionRepositoryGenerateResponse, ChatCompletionStreamDelta,
+    ChatCompletionApiConfig, ChatCompletionNormalizationReport,
+    ChatCompletionRepositoryGenerateResponse, ChatCompletionStreamDelta,
 };
 
 use super::claude;
@@ -32,13 +33,7 @@ use super::{GenerationRequest, HttpChatCompletionRepository};
 use crate::provider_request::{JSON, ProviderRequest};
 use crate::provider_response::{self, read_upstream_json_body};
 
-mod ai21_jamba;
-mod cohere;
-mod custom;
-mod deepseek;
-mod llama;
-mod mistral;
-mod nova;
+mod dialects;
 
 const BEDROCK_PROVIDER_NAME: &str = "AWS Bedrock";
 const BEDROCK_EVENTSTREAM_CONTENT_TYPE: &str = "application/vnd.amazon.eventstream";
@@ -256,38 +251,19 @@ fn normalize_provider_response(
     body: Value,
     mode: ResponseMode,
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
-    let response = match mode {
-        ResponseMode::Custom(path) => {
-            normalizers::normalize_claude_response(custom::response_to_claude_shape(body, &path)?)
-        }
+    match mode {
+        ResponseMode::Custom(path) => Ok(normalizers::finalize_canonical_response(
+            dialects::normalize_custom_response(body, &path)?,
+            ChatCompletionNormalizationReport::default(),
+        )),
         ResponseMode::Family(BedrockModelFamily::AnthropicClaude) => {
-            normalizers::normalize_claude_response(body)
+            Ok(normalizers::normalize_claude_response(body))
         }
-        ResponseMode::Family(BedrockModelFamily::AmazonNova) => {
-            normalizers::normalize_claude_response(nova::response_to_claude_shape(body))
-        }
-        ResponseMode::Family(BedrockModelFamily::MetaLlama) => {
-            normalizers::normalize_claude_response(llama::response_to_claude_shape(body))
-        }
-        ResponseMode::Family(
-            BedrockModelFamily::MistralTextCompletion | BedrockModelFamily::MistralChat,
-        ) => normalizers::normalize_claude_response(mistral::response_to_claude_shape(body)),
-        ResponseMode::Family(
-            BedrockModelFamily::DeepSeekTextCompletion | BedrockModelFamily::DeepSeekChat,
-        ) => normalizers::normalize_claude_response(deepseek::response_to_claude_shape(body)),
-        ResponseMode::Family(BedrockModelFamily::CohereCommandR) => {
-            normalizers::normalize_claude_response(cohere::response_to_claude_shape(body))
-        }
-        ResponseMode::Family(BedrockModelFamily::Ai21Jamba) => {
-            normalizers::normalize_claude_response(ai21_jamba::response_to_claude_shape(body))
-        }
-        ResponseMode::Family(BedrockModelFamily::Unsupported) => {
-            return Err(DomainError::InvalidData(
-                "AWS Bedrock unsupported model reached response normalization without custom template paths".to_string(),
-            ));
-        }
-    };
-    Ok(response)
+        ResponseMode::Family(family) => Ok(normalizers::finalize_canonical_response(
+            dialects::normalize_family_response(family, body)?,
+            ChatCompletionNormalizationReport::default(),
+        )),
+    }
 }
 
 pub(super) async fn generate_stream(
@@ -615,27 +591,8 @@ fn transform_chunk_for_mode(
     mode: &StreamMode,
 ) -> Result<Option<String>, DomainError> {
     match mode {
-        StreamMode::Custom(path) => custom::transform_chunk_to_anthropic(decoded, path),
-        StreamMode::Family(family) => Ok(transform_chunk_for_family(decoded, *family)),
-    }
-}
-
-fn transform_chunk_for_family(decoded: &str, family: BedrockModelFamily) -> Option<String> {
-    match family {
-        // Anthropic already emits `{"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}`.
-        // Pass through.
-        BedrockModelFamily::AnthropicClaude => Some(decoded.to_string()),
-        BedrockModelFamily::AmazonNova => nova::transform_chunk_to_anthropic(decoded),
-        BedrockModelFamily::MetaLlama => llama::transform_chunk_to_anthropic(decoded),
-        BedrockModelFamily::MistralTextCompletion | BedrockModelFamily::MistralChat => {
-            mistral::transform_chunk_to_anthropic(decoded)
-        }
-        BedrockModelFamily::DeepSeekTextCompletion | BedrockModelFamily::DeepSeekChat => {
-            deepseek::transform_chunk_to_anthropic(decoded)
-        }
-        BedrockModelFamily::CohereCommandR => cohere::transform_chunk_to_anthropic(decoded),
-        BedrockModelFamily::Ai21Jamba => ai21_jamba::transform_chunk_to_anthropic(decoded),
-        BedrockModelFamily::Unsupported => None,
+        StreamMode::Custom(path) => dialects::transform_custom_chunk(decoded, path),
+        StreamMode::Family(family) => Ok(dialects::transform_family_chunk(*family, decoded)),
     }
 }
 

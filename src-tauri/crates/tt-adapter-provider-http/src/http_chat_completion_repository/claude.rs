@@ -86,11 +86,7 @@ pub(super) async fn generate(
         .await?;
 
     let body = read_upstream_json_body(provider_name, "generate", response).await?;
-
-    if super::payload_contains_cache_control(payload) {
-        let model = payload.get("model").and_then(Value::as_str);
-        let _ = super::log_prompt_cache_performance_if_present(provider_name, model, &body);
-    }
+    HttpChatCompletionRepository::log_cache_if_enabled(provider_name, payload, None, &body);
 
     Ok(normalizers::normalize_claude_response(body))
 }
@@ -107,23 +103,15 @@ pub(super) async fn generate_stream(
     let response =
         send_stream_request(repository, config, endpoint_path, payload, provider_name).await?;
 
-    if super::payload_contains_cache_control(payload) {
-        let model = payload
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        HttpChatCompletionRepository::stream_sse_response_with_cache_logging(
-            provider_name,
-            model,
-            response,
-            sender,
-            cancel,
-        )
-        .await
-    } else {
-        provider_response::stream_sse_response(provider_name, response, sender, cancel).await
-    }
+    HttpChatCompletionRepository::stream_sse_maybe_cache_logged(
+        provider_name,
+        payload,
+        None,
+        response,
+        sender,
+        cancel,
+    )
+    .await
 }
 
 pub(super) async fn generate_with_deltas(
@@ -137,11 +125,7 @@ pub(super) async fn generate_with_deltas(
     let response =
         send_stream_request(repository, config, endpoint_path, payload, provider_name).await?;
     let body = consume_message_stream(provider_name, response, on_delta).await?;
-
-    if super::payload_contains_cache_control(payload) {
-        let model = payload.get("model").and_then(Value::as_str);
-        let _ = super::log_prompt_cache_performance_if_present(provider_name, model, &body);
-    }
+    HttpChatCompletionRepository::log_cache_if_enabled(provider_name, payload, None, &body);
 
     Ok(normalizers::normalize_claude_response(body))
 }

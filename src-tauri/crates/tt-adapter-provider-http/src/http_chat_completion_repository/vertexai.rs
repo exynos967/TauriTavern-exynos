@@ -14,7 +14,7 @@ use super::normalizers;
 use super::vertexai_auth;
 use super::{GenerationRequest, HttpChatCompletionRepository, response_format};
 use crate::provider_request::ProviderRequest;
-use crate::provider_response::{self, read_upstream_json_body};
+use crate::provider_response::read_upstream_json_body;
 
 const PROVIDER_NAME: &str = "Google Vertex AI";
 const CLAUDE_PROVIDER_NAME: &str = "Google Vertex AI Claude";
@@ -55,9 +55,7 @@ async fn generate_gemini(
     )
     .await?;
 
-    let body = read_upstream_json_body(PROVIDER_NAME, "generate", response).await?;
-
-    normalizers::normalize_gemini_response(PROVIDER_NAME, body)
+    gemini::finish_non_stream(PROVIDER_NAME, response).await
 }
 
 async fn generate_claude(
@@ -82,14 +80,12 @@ async fn generate_claude(
     .await?;
 
     let body = read_upstream_json_body(CLAUDE_PROVIDER_NAME, "generate", response).await?;
-
-    if super::payload_contains_cache_control(payload) {
-        let _ = super::log_prompt_cache_performance_if_present(
-            CLAUDE_PROVIDER_NAME,
-            Some(model),
-            &body,
-        );
-    }
+    HttpChatCompletionRepository::log_cache_if_enabled(
+        CLAUDE_PROVIDER_NAME,
+        payload,
+        Some(model),
+        &body,
+    );
 
     Ok(normalizers::normalize_claude_response(body))
 }
@@ -151,18 +147,15 @@ async fn generate_claude_stream(
     let (model, response) =
         send_claude_stream_request(repository, config, endpoint_path, payload).await?;
 
-    if super::payload_contains_cache_control(payload) {
-        HttpChatCompletionRepository::stream_sse_response_with_cache_logging(
-            CLAUDE_PROVIDER_NAME,
-            model,
-            response,
-            sender,
-            cancel,
-        )
-        .await
-    } else {
-        provider_response::stream_sse_response(CLAUDE_PROVIDER_NAME, response, sender, cancel).await
-    }
+    HttpChatCompletionRepository::stream_sse_maybe_cache_logged(
+        CLAUDE_PROVIDER_NAME,
+        payload,
+        Some(&model),
+        response,
+        sender,
+        cancel,
+    )
+    .await
 }
 
 pub(super) async fn generate_with_deltas(
@@ -175,22 +168,18 @@ pub(super) async fn generate_with_deltas(
     if !is_anthropic_raw_predict_endpoint(endpoint_path) {
         let response =
             send_gemini_stream_request(repository, config, endpoint_path, payload).await?;
-        let body =
-            gemini::consume_generate_content_stream(PROVIDER_NAME, response, on_delta).await?;
-        return normalizers::normalize_gemini_response(PROVIDER_NAME, body);
+        return gemini::finish_with_deltas(PROVIDER_NAME, response, on_delta).await;
     }
 
     let (model, response) =
         send_claude_stream_request(repository, config, endpoint_path, payload).await?;
     let body = claude::consume_message_stream(CLAUDE_PROVIDER_NAME, response, on_delta).await?;
-
-    if super::payload_contains_cache_control(payload) {
-        let _ = super::log_prompt_cache_performance_if_present(
-            CLAUDE_PROVIDER_NAME,
-            Some(model.as_str()),
-            &body,
-        );
-    }
+    HttpChatCompletionRepository::log_cache_if_enabled(
+        CLAUDE_PROVIDER_NAME,
+        payload,
+        Some(model.as_str()),
+        &body,
+    );
 
     Ok(normalizers::normalize_claude_response(body))
 }

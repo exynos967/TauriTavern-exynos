@@ -1,5 +1,9 @@
 use serde_json::{Map, Value, json};
 
+use tt_contracts::llm_ir::{
+    CanonicalChatResponse, CanonicalChatUsage, CanonicalToolCallOutput, extract_reasoning_texts,
+    non_empty_str, to_openai_arguments_string,
+};
 use tt_domain::errors::DomainError;
 use tt_ports::repositories::chat_completion_repository::{
     ChatCompletionNormalizationReport, ChatCompletionRepositoryGenerateResponse, NATIVE_CLAUDE,
@@ -8,64 +12,12 @@ use tt_ports::repositories::chat_completion_repository::{
 
 use super::current_unix_timestamp;
 
-fn build_openai_chat_envelope(
-    id: Value,
-    model: Value,
-    message: Map<String, Value>,
-    finish_reason: Value,
-    usage: Option<Value>,
-) -> Map<String, Value> {
-    let mut choice = Map::new();
-    choice.insert(
-        "index".to_string(),
-        Value::Number(serde_json::Number::from(0)),
-    );
-    choice.insert("message".to_string(), Value::Object(message));
-    choice.insert("finish_reason".to_string(), finish_reason);
-
-    let mut normalized = Map::new();
-    normalized.insert("id".to_string(), id);
-    normalized.insert(
-        "object".to_string(),
-        Value::String("chat.completion".to_string()),
-    );
-    normalized.insert(
-        "created".to_string(),
-        Value::Number(serde_json::Number::from(current_unix_timestamp())),
-    );
-    normalized.insert("model".to_string(), model);
-    normalized.insert(
-        "choices".to_string(),
-        Value::Array(vec![Value::Object(choice)]),
-    );
-    if let Some(usage) = usage {
-        normalized.insert("usage".to_string(), usage);
-    }
-    normalized
-}
-
-fn build_assistant_message(
-    content: String,
-    reasoning_parts: &[String],
-    tool_calls: Vec<Value>,
-    native: Option<Value>,
-) -> Map<String, Value> {
-    let mut message = Map::new();
-    message.insert("role".to_string(), Value::String("assistant".to_string()));
-    message.insert("content".to_string(), Value::String(content));
-    if !reasoning_parts.is_empty() {
-        message.insert(
-            "reasoning_content".to_string(),
-            Value::String(reasoning_parts.join("\n\n")),
-        );
-    }
-    if !tool_calls.is_empty() {
-        message.insert("tool_calls".to_string(), Value::Array(tool_calls));
-    }
-    if let Some(native) = native {
-        message.insert("native".to_string(), native);
-    }
-    message
+pub(super) fn finalize_canonical_response(
+    response: CanonicalChatResponse,
+    report: ChatCompletionNormalizationReport,
+) -> ChatCompletionRepositoryGenerateResponse {
+    let normalized = response.into_openai_chat_json(current_unix_timestamp());
+    ChatCompletionRepositoryGenerateResponse::new(Value::Object(normalized), report)
 }
 
 pub(super) fn normalize_claude_response(
@@ -101,12 +53,7 @@ pub(super) fn normalize_claude_response(
             .unwrap_or_default()
         {
             "text" => {
-                if let Some(text) = block_object
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
+                if let Some(text) = non_empty_str(block_object.get("text")) {
                     text_parts.push(text.to_string());
                 }
             }
@@ -114,24 +61,19 @@ pub(super) fn normalize_claude_response(
                 reasoning_parts.extend(extract_reasoning_texts(block_object));
             }
             "tool_use" => {
-                let name = as_non_empty_str(block_object.get("name")).unwrap_or("tool");
-                let id = as_non_empty_str(block_object.get("id"))
+                let name = non_empty_str(block_object.get("name")).unwrap_or("tool");
+                let id = non_empty_str(block_object.get("id"))
                     .map(str::to_string)
                     .unwrap_or_else(|| synthetic_tool_call_id(&mut report, index));
-                let arguments = to_openai_arguments(
+                let arguments = to_openai_arguments_string(
                     block_object
                         .get("input")
                         .cloned()
                         .unwrap_or_else(|| Value::Object(Map::new())),
                 );
-                let signature = as_non_empty_str(block_object.get("signature")).map(str::to_string);
+                let signature = non_empty_str(block_object.get("signature")).map(str::to_string);
 
-                tool_calls.push(build_openai_tool_call(
-                    &id,
-                    name,
-                    arguments,
-                    signature.as_deref(),
-                ));
+                tool_calls.push(CanonicalToolCallOutput::new(id, name, arguments, signature));
             }
             _ => {}
         }
@@ -147,41 +89,42 @@ pub(super) fn normalize_claude_response(
     if let Some(value) = stop_details.clone() {
         native_claude.insert("stop_details".to_string(), value);
     }
+
     let has_tool_calls = !tool_calls.is_empty();
-    let message = build_assistant_message(
-        text_parts.join("\n\n"),
-        &reasoning_parts,
-        tool_calls,
-        (!native_claude.is_empty()).then(|| json!({ NATIVE_CLAUDE: native_claude })),
-    );
     let finish_reason =
         map_claude_finish_reason(stop_reason.as_ref().and_then(Value::as_str), has_tool_calls);
 
-    let mut normalized = build_openai_chat_envelope(
-        response
-            .get("id")
-            .cloned()
-            .unwrap_or_else(|| Value::String("claude-chat-completion".to_string())),
-        response
-            .get("model")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new())),
-        message,
-        finish_reason.map(Value::String).unwrap_or(Value::Null),
-        map_claude_usage(response.get("usage")),
-    );
-
+    let mut extra_root_fields = Map::new();
     if !content_blocks.is_empty() {
-        normalized.insert("content".to_string(), Value::Array(content_blocks));
+        extra_root_fields.insert("content".to_string(), Value::Array(content_blocks));
     }
     if let Some(value) = stop_reason {
-        normalized.insert("stop_reason".to_string(), value);
+        extra_root_fields.insert("stop_reason".to_string(), value);
     }
     if let Some(value) = stop_details {
-        normalized.insert("stop_details".to_string(), value);
+        extra_root_fields.insert("stop_details".to_string(), value);
     }
 
-    ChatCompletionRepositoryGenerateResponse::new(Value::Object(normalized), report)
+    finalize_canonical_response(
+        CanonicalChatResponse {
+            id: response
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| Value::String("claude-chat-completion".to_string())),
+            model: response
+                .get("model")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new())),
+            content: text_parts.join("\n\n"),
+            reasoning_parts,
+            tool_calls,
+            finish_reason: finish_reason.map(Value::String).unwrap_or(Value::Null),
+            usage: map_claude_usage(response.get("usage")),
+            native: (!native_claude.is_empty()).then(|| json!({ NATIVE_CLAUDE: native_claude })),
+            extra_root_fields,
+        },
+        report,
+    )
 }
 
 pub(super) fn normalize_gemini_response(
@@ -260,19 +203,19 @@ pub(super) fn normalize_gemini_response(
         };
 
         if let Some(function_call) = part_object.get("functionCall").and_then(Value::as_object) {
-            let name = as_non_empty_str(function_call.get("name")).unwrap_or("tool");
+            let name = non_empty_str(function_call.get("name")).unwrap_or("tool");
             let args = function_call
                 .get("args")
                 .cloned()
                 .unwrap_or_else(|| Value::Object(Map::new()));
-            let arguments = to_openai_arguments(args);
-            let id = as_non_empty_str(function_call.get("id"))
+            let arguments = to_openai_arguments_string(args);
+            let id = non_empty_str(function_call.get("id"))
                 .map(str::to_string)
-                .or_else(|| as_non_empty_str(part_object.get("id")).map(str::to_string))
+                .or_else(|| non_empty_str(part_object.get("id")).map(str::to_string))
                 .unwrap_or_else(|| synthetic_tool_call_id(&mut report, index));
-            let signature = as_non_empty_str(part_object.get("thoughtSignature"));
+            let signature = non_empty_str(part_object.get("thoughtSignature")).map(str::to_string);
 
-            tool_calls.push(build_openai_tool_call(&id, name, arguments, signature));
+            tool_calls.push(CanonicalToolCallOutput::new(id, name, arguments, signature));
         }
 
         let is_thought = part_object
@@ -284,12 +227,7 @@ pub(super) fn normalize_gemini_response(
             continue;
         }
 
-        if let Some(text) = part_object
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(text) = non_empty_str(part_object.get("text")) {
             text_parts.push(text.to_string());
         }
     }
@@ -298,32 +236,30 @@ pub(super) fn normalize_gemini_response(
         .as_ref()
         .map(|content| json!({ NATIVE_GEMINI: { "content": content } }));
     let has_tool_calls = !tool_calls.is_empty();
-    let message = build_assistant_message(
-        text_parts.join("\n\n"),
-        &reasoning_parts,
-        tool_calls,
-        native,
-    );
     let finish_reason = map_gemini_finish_reason(
         first_candidate.get("finishReason").and_then(Value::as_str),
         has_tool_calls,
     );
-    let mut normalized = build_openai_chat_envelope(
-        Value::String("gemini-chat-completion".to_string()),
-        response
-            .get("modelVersion")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new())),
-        message,
-        Value::String(finish_reason),
-        map_gemini_usage(&response),
-    );
+    let mut extra_root_fields = Map::new();
     if let Some(response_content) = response_content {
-        normalized.insert("responseContent".to_string(), response_content);
+        extra_root_fields.insert("responseContent".to_string(), response_content);
     }
 
-    Ok(ChatCompletionRepositoryGenerateResponse::new(
-        Value::Object(normalized),
+    Ok(finalize_canonical_response(
+        CanonicalChatResponse {
+            id: Value::String("gemini-chat-completion".to_string()),
+            model: response
+                .get("modelVersion")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new())),
+            content: text_parts.join("\n\n"),
+            reasoning_parts,
+            tool_calls,
+            finish_reason: Value::String(finish_reason),
+            usage: map_gemini_usage(&response),
+            native,
+            extra_root_fields,
+        },
         report,
     ))
 }
@@ -384,24 +320,21 @@ pub(super) fn normalize_openai_responses_response(
                 }
             }
             "function_call" => {
-                let name = as_non_empty_str(item_object.get("name")).unwrap_or("tool");
-                let call_id = as_non_empty_str(item_object.get("call_id"))
+                let name = non_empty_str(item_object.get("name")).unwrap_or("tool");
+                let call_id = non_empty_str(item_object.get("call_id"))
                     .map(str::to_string)
-                    .or_else(|| as_non_empty_str(item_object.get("id")).map(str::to_string))
+                    .or_else(|| non_empty_str(item_object.get("id")).map(str::to_string))
                     .unwrap_or_else(|| synthetic_tool_call_id(&mut report, index));
-                let arguments = to_openai_arguments(
+                let arguments = to_openai_arguments_string(
                     item_object
                         .get("arguments")
                         .cloned()
                         .unwrap_or_else(|| Value::String("{}".to_string())),
                 );
-                let signature = as_non_empty_str(item_object.get("signature")).map(str::to_string);
+                let signature = non_empty_str(item_object.get("signature")).map(str::to_string);
 
-                tool_calls.push(build_openai_tool_call(
-                    &call_id,
-                    name,
-                    arguments,
-                    signature.as_deref(),
+                tool_calls.push(CanonicalToolCallOutput::new(
+                    call_id, name, arguments, signature,
                 ));
             }
             "reasoning" | "thinking" => {
@@ -413,45 +346,44 @@ pub(super) fn normalize_openai_responses_response(
 
     let mut content = text_parts.join("\n\n");
     if content.is_empty()
-        && let Some(output_text) = response
-            .get("output_text")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+        && let Some(output_text) = non_empty_str(response.get("output_text"))
     {
         content = output_text.to_string();
     }
 
-    let has_tool_calls = !tool_calls.is_empty();
-    let message = build_assistant_message(
-        content,
-        &reasoning_parts,
-        tool_calls,
-        (!output_items.is_empty()).then(|| {
-            json!({
-                NATIVE_OPENAI_RESPONSES: {
-                    "responseId": response.get("id"),
-                    "output": output_items,
-                }
-            })
-        }),
-    );
-    let finish_reason = if has_tool_calls { "tool_calls" } else { "stop" };
-    let normalized = build_openai_chat_envelope(
-        response
-            .get("id")
-            .cloned()
-            .unwrap_or_else(|| Value::String("openai-responses-chat-completion".to_string())),
-        response
-            .get("model")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new())),
-        message,
-        Value::String(finish_reason.to_string()),
-        map_openai_responses_usage(response.get("usage")),
-    );
+    let finish_reason = if !tool_calls.is_empty() {
+        "tool_calls"
+    } else {
+        "stop"
+    };
 
-    ChatCompletionRepositoryGenerateResponse::new(Value::Object(normalized), report)
+    finalize_canonical_response(
+        CanonicalChatResponse {
+            id: response
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| Value::String("openai-responses-chat-completion".to_string())),
+            model: response
+                .get("model")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new())),
+            content,
+            reasoning_parts,
+            tool_calls,
+            finish_reason: Value::String(finish_reason.to_string()),
+            usage: map_openai_responses_usage(response.get("usage")),
+            native: (!output_items.is_empty()).then(|| {
+                json!({
+                    NATIVE_OPENAI_RESPONSES: {
+                        "responseId": response.get("id"),
+                        "output": output_items,
+                    }
+                })
+            }),
+            extra_root_fields: Map::new(),
+        },
+        report,
+    )
 }
 
 pub(super) fn normalize_gemini_interactions_response(
@@ -560,12 +492,12 @@ pub(super) fn normalize_gemini_interactions_response(
                 reasoning_parts.extend(extract_reasoning_texts(step_object));
             }
             "function_call" => {
-                let id = as_non_empty_str(step_object.get("id")).ok_or_else(|| {
+                let id = non_empty_str(step_object.get("id")).ok_or_else(|| {
                     DomainError::InternalError(format!(
                         "Gemini Interactions function_call step {index} is missing id"
                     ))
                 })?;
-                let name = as_non_empty_str(step_object.get("name")).ok_or_else(|| {
+                let name = non_empty_str(step_object.get("name")).ok_or_else(|| {
                     DomainError::InternalError(format!(
                         "Gemini Interactions function_call step {index} is missing name"
                     ))
@@ -579,10 +511,13 @@ pub(super) fn normalize_gemini_interactions_response(
                             "Gemini Interactions function_call step {index} is missing arguments object"
                         ))
                     })?;
-                let arguments = to_openai_arguments(Value::Object(arguments));
-                let signature = step_object.get("signature").and_then(Value::as_str);
+                let arguments = to_openai_arguments_string(Value::Object(arguments));
+                let signature = step_object
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
 
-                tool_calls.push(build_openai_tool_call(id, name, arguments, signature));
+                tool_calls.push(CanonicalToolCallOutput::new(id, name, arguments, signature));
             }
             _ => {}
         }
@@ -595,12 +530,6 @@ pub(super) fn normalize_gemini_interactions_response(
         ));
     }
 
-    let message = build_assistant_message(
-        text,
-        &reasoning_parts,
-        tool_calls,
-        Some(json!({ NATIVE_GEMINI_INTERACTIONS: { "steps": steps } })),
-    );
     let finish_reason = if has_tool_calls {
         "tool_calls"
     } else if incomplete {
@@ -608,22 +537,24 @@ pub(super) fn normalize_gemini_interactions_response(
     } else {
         "stop"
     };
-    let normalized = build_openai_chat_envelope(
-        response
-            .get("id")
-            .cloned()
-            .unwrap_or_else(|| Value::String("gemini-interactions-chat-completion".to_string())),
-        response
-            .get("model")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new())),
-        message,
-        Value::String(finish_reason.to_string()),
-        map_gemini_interactions_usage(response.get("usage")),
-    );
 
-    Ok(ChatCompletionRepositoryGenerateResponse::new(
-        Value::Object(normalized),
+    Ok(finalize_canonical_response(
+        CanonicalChatResponse {
+            id: response.get("id").cloned().unwrap_or_else(|| {
+                Value::String("gemini-interactions-chat-completion".to_string())
+            }),
+            model: response
+                .get("model")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new())),
+            content: text,
+            reasoning_parts,
+            tool_calls,
+            finish_reason: Value::String(finish_reason.to_string()),
+            usage: map_gemini_interactions_usage(response.get("usage")),
+            native: Some(json!({ NATIVE_GEMINI_INTERACTIONS: { "steps": steps } })),
+            extra_root_fields: Map::new(),
+        },
         ChatCompletionNormalizationReport::default(),
     ))
 }
@@ -662,14 +593,15 @@ fn map_claude_usage(raw_usage: Option<&Value>) -> Option<Value> {
         .and_then(Value::as_u64)
         .unwrap_or_default();
 
-    Some(with_cached_prompt_tokens(
-        json!({
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        }),
-        usage.get("cache_read_input_tokens"),
-    ))
+    Some(
+        CanonicalChatUsage::new(
+            prompt_tokens,
+            completion_tokens,
+            None,
+            usage.get("cache_read_input_tokens").cloned(),
+        )
+        .into_openai_value(),
+    )
 }
 
 fn map_gemini_finish_reason(finish_reason: Option<&str>, has_tool_calls: bool) -> String {
@@ -688,65 +620,47 @@ fn map_gemini_finish_reason(finish_reason: Option<&str>, has_tool_calls: bool) -
 
 fn map_gemini_usage(response: &Value) -> Option<Value> {
     let usage = response.get("usageMetadata")?.as_object()?;
-
-    let prompt_tokens = usage
-        .get("promptTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let completion_tokens = usage
-        .get("candidatesTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let total_tokens = usage
-        .get("totalTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(prompt_tokens + completion_tokens);
-
-    Some(with_cached_prompt_tokens(
-        json!({
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-        }),
-        usage.get("cachedContentTokenCount"),
-    ))
+    Some(
+        CanonicalChatUsage::new(
+            usage
+                .get("promptTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            usage
+                .get("candidatesTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            usage.get("totalTokenCount").and_then(Value::as_u64),
+            usage.get("cachedContentTokenCount").cloned(),
+        )
+        .into_openai_value(),
+    )
 }
 
 pub(super) fn map_openai_responses_usage(raw_usage: Option<&Value>) -> Option<Value> {
     let usage = raw_usage?.as_object()?;
-
-    let prompt_tokens = usage
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let completion_tokens = usage
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let total_tokens = usage
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(prompt_tokens + completion_tokens);
-
-    Some(with_cached_prompt_tokens(
-        json!({
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-        }),
-        usage
-            .get("input_tokens_details")
-            .and_then(|details| details.get("cached_tokens")),
-    ))
+    Some(
+        CanonicalChatUsage::new(
+            usage
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            usage
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            usage.get("total_tokens").and_then(Value::as_u64),
+            usage
+                .get("input_tokens_details")
+                .and_then(|details| details.get("cached_tokens"))
+                .cloned(),
+        )
+        .into_openai_value(),
+    )
 }
 
 pub(super) fn map_gemini_interactions_usage(raw_usage: Option<&Value>) -> Option<Value> {
     let usage = raw_usage?.as_object()?;
-
-    let prompt_tokens = usage
-        .get("total_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
     let output_tokens = usage
         .get("total_output_tokens")
         .and_then(Value::as_u64)
@@ -755,104 +669,18 @@ pub(super) fn map_gemini_interactions_usage(raw_usage: Option<&Value>) -> Option
         .get("total_thought_tokens")
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    let completion_tokens = output_tokens + thought_tokens;
-    let total_tokens = usage
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(prompt_tokens + completion_tokens);
-
-    Some(with_cached_prompt_tokens(
-        json!({
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-        }),
-        usage.get("total_cached_tokens"),
-    ))
-}
-
-fn with_cached_prompt_tokens(mut usage: Value, cached_tokens: Option<&Value>) -> Value {
-    if let Some(cached_tokens) = cached_tokens {
-        usage["prompt_tokens_details"] = json!({ "cached_tokens": cached_tokens });
-    }
-    usage
-}
-
-fn build_openai_tool_call(
-    id: &str,
-    name: &str,
-    arguments: String,
-    signature: Option<&str>,
-) -> Value {
-    let mut tool_call = json!({
-        "id": id,
-        "type": "function",
-        "function": {
-            "name": name,
-            "arguments": arguments,
-        }
-    });
-
-    if let Some(signature) = signature
-        && let Some(object) = tool_call.as_object_mut()
-    {
-        object.insert(
-            "signature".to_string(),
-            Value::String(signature.to_string()),
-        );
-    }
-
-    tool_call
-}
-
-fn as_non_empty_str(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-fn to_openai_arguments(value: Value) -> String {
-    match value {
-        Value::String(value) => value,
-        value => value.to_string(),
-    }
-}
-
-fn extract_reasoning_texts(object: &Map<String, Value>) -> Vec<String> {
-    let mut texts = Vec::new();
-    for key in ["text", "thinking", "summary_text", "content", "summary"] {
-        if let Some(value) = object.get(key) {
-            push_reasoning_texts(&mut texts, value);
-        }
-    }
-    texts
-}
-
-fn push_reasoning_texts(texts: &mut Vec<String>, value: &Value) {
-    match value {
-        Value::String(text) => push_reasoning_text(texts, text),
-        Value::Array(items) => {
-            for item in items {
-                push_reasoning_texts(texts, item);
-            }
-        }
-        Value::Object(object) => {
-            for key in ["text", "thinking", "summary_text", "content"] {
-                if let Some(value) = object.get(key) {
-                    push_reasoning_texts(texts, value);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn push_reasoning_text(texts: &mut Vec<String>, text: &str) {
-    let text = text.trim();
-    if !text.is_empty() {
-        texts.push(text.to_string());
-    }
+    Some(
+        CanonicalChatUsage::new(
+            usage
+                .get("total_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            output_tokens + thought_tokens,
+            usage.get("total_tokens").and_then(Value::as_u64),
+            usage.get("total_cached_tokens").cloned(),
+        )
+        .into_openai_value(),
+    )
 }
 
 #[cfg(test)]

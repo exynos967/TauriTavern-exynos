@@ -144,118 +144,25 @@ impl ResponsesWsSessionPool {
     }
 }
 
-struct ResponsesStreamState {
+struct ObservedFunctionCall {
+    tool_call_index: usize,
+    name: String,
+}
+
+/// Unified event processor for OpenAI Responses HTTP SSE (chat stream & agent delta
+/// stream) and persistent WebSocket sessions.
+struct ResponsesStreamProcessor {
     created: u64,
     model: String,
     response_id: Option<String>,
     sent_role: bool,
     saw_tool_call: bool,
     done_sent: bool,
+    observed_calls: HashMap<usize, ObservedFunctionCall>,
 }
 
-#[derive(Default)]
-struct ResponsesDeltaObserver {
-    calls: HashMap<usize, ObservedFunctionCall>,
-}
-
-struct ObservedFunctionCall {
-    tool_call_index: usize,
-    name: String,
-}
-
-impl ResponsesDeltaObserver {
-    fn handle_event(
-        &mut self,
-        event: &Value,
-        on_delta: &mut dyn FnMut(ChatCompletionStreamDelta),
-    ) -> Result<(), DomainError> {
-        match event.get("type").and_then(Value::as_str) {
-            Some(
-                "response.output_text.delta" | "response.text.delta" | "response.refusal.delta",
-            ) => {
-                let text = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid_responses_stream("text delta is missing"))?;
-                if !text.is_empty() {
-                    on_delta(ChatCompletionStreamDelta::Text {
-                        text: text.to_string(),
-                    });
-                }
-            }
-            Some("response.output_item.added") => {
-                let item = event
-                    .get("item")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| invalid_responses_stream("output item is missing"))?;
-                if item.get("type").and_then(Value::as_str) != Some("function_call") {
-                    return Ok(());
-                }
-
-                let output_index = response_output_index(event)?;
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .ok_or_else(|| invalid_responses_stream("function call name is missing"))?;
-                let tool_call_index = self.calls.len();
-                self.calls.insert(
-                    output_index,
-                    ObservedFunctionCall {
-                        tool_call_index,
-                        name: name.to_string(),
-                    },
-                );
-                on_delta(ChatCompletionStreamDelta::ToolCall {
-                    tool_call_index,
-                    name: name.to_string(),
-                    arguments_fragment: String::new(),
-                });
-            }
-            Some(
-                "response.reasoning_text.delta"
-                | "response.reasoning_summary_text.delta"
-                | "response.reasoning.delta",
-            ) => {
-                let text = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid_responses_stream("reasoning delta is missing"))?;
-                if !text.is_empty() {
-                    on_delta(ChatCompletionStreamDelta::Reasoning {
-                        text: text.to_string(),
-                    });
-                }
-            }
-            Some("response.function_call_arguments.delta") => {
-                let output_index = response_output_index(event)?;
-                let call = self.calls.get(&output_index).ok_or_else(|| {
-                    invalid_responses_stream(format!(
-                        "arguments arrived before function call output index {output_index}"
-                    ))
-                })?;
-                let fragment = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid_responses_stream("arguments delta is missing"))?;
-                if !fragment.is_empty() {
-                    on_delta(ChatCompletionStreamDelta::ToolCall {
-                        tool_call_index: call.tool_call_index,
-                        name: call.name.clone(),
-                        arguments_fragment: fragment.to_string(),
-                    });
-                }
-            }
-            _ => {}
-        }
-
-        Ok(())
-    }
-}
-
-impl ResponsesStreamState {
-    fn new(model: String) -> Self {
+impl ResponsesStreamProcessor {
+    fn for_chat_stream(model: String) -> Self {
         Self {
             created: current_unix_timestamp(),
             model,
@@ -263,30 +170,38 @@ impl ResponsesStreamState {
             sent_role: false,
             saw_tool_call: false,
             done_sent: false,
+            observed_calls: HashMap::new(),
         }
     }
 
+    fn for_agent_deltas() -> Self {
+        Self::for_chat_stream(String::new())
+    }
+
+    /// Process one Responses event. Returns the terminal response JSON on `response.completed` / `response.done`.
     fn handle_event(
         &mut self,
-        sender: &GenerationStreamSender,
         event: &Value,
-    ) -> Result<(), DomainError> {
-        if self.done_sent {
-            return Ok(());
+        sender: Option<&GenerationStreamSender>,
+        on_delta: Option<&mut dyn FnMut(ChatCompletionStreamDelta)>,
+    ) -> Result<Option<Value>, DomainError> {
+        if sender.is_some() && self.done_sent {
+            return Ok(None);
         }
 
         if let Some(response) = terminal_response_from_event(event)? {
-            let finish_reason = if self.saw_tool_call {
-                "tool_calls"
-            } else {
-                "stop"
-            };
-
-            let usage = normalizers::map_openai_responses_usage(response.get("usage"));
-            self.send_delta(sender, json!({}), Some(finish_reason), usage);
-            let _ = sender.send("[DONE]".to_string());
-            self.done_sent = true;
-            return Ok(());
+            if let Some(sender) = sender {
+                let finish_reason = if self.saw_tool_call {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                let usage = normalizers::map_openai_responses_usage(response.get("usage"));
+                self.send_delta(sender, json!({}), Some(finish_reason), usage);
+                let _ = sender.send("[DONE]".to_string());
+                self.done_sent = true;
+            }
+            return Ok(Some(response.clone()));
         }
 
         if let Some(response_id) = event
@@ -299,81 +214,156 @@ impl ResponsesStreamState {
             self.response_id = Some(response_id.to_string());
         }
 
-        if let Some(event_type) = event.get("type").and_then(Value::as_str) {
-            match event_type {
-                "response.output_text.delta" | "response.text.delta" | "response.refusal.delta" => {
-                    if let Some(delta) = event.get("delta").and_then(Value::as_str)
-                        && !delta.is_empty()
-                    {
-                        self.send_delta(sender, json!({ "content": delta }), None, None);
+        match event.get("type").and_then(Value::as_str) {
+            Some(
+                "response.output_text.delta" | "response.text.delta" | "response.refusal.delta",
+            ) => {
+                if let Some(on_delta) = on_delta {
+                    let text = event
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid_responses_stream("text delta is missing"))?;
+                    if !text.is_empty() {
+                        on_delta(ChatCompletionStreamDelta::Text {
+                            text: text.to_string(),
+                        });
                     }
                 }
+                if let Some(sender) = sender
+                    && let Some(delta) = event.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.send_delta(sender, json!({ "content": delta }), None, None);
+                }
+            }
+            Some(
                 "response.reasoning_text.delta"
                 | "response.reasoning_summary_text.delta"
-                | "response.reasoning.delta" => {
-                    if let Some(delta) = event.get("delta").and_then(Value::as_str)
-                        && !delta.is_empty()
-                    {
-                        self.send_delta(sender, json!({ "reasoning_content": delta }), None, None);
+                | "response.reasoning.delta",
+            ) => {
+                if let Some(on_delta) = on_delta {
+                    let text = event
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid_responses_stream("reasoning delta is missing"))?;
+                    if !text.is_empty() {
+                        on_delta(ChatCompletionStreamDelta::Reasoning {
+                            text: text.to_string(),
+                        });
                     }
                 }
-                "response.output_item.done" => {
-                    let Some(item) = event.get("item").and_then(Value::as_object) else {
-                        return Ok(());
-                    };
-
-                    if item.get("type").and_then(Value::as_str) != Some("function_call") {
-                        return Ok(());
-                    }
-
-                    let call_id = item
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty());
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty());
-                    let arguments = item
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-
-                    let (Some(call_id), Some(name)) = (call_id, name) else {
-                        return Ok(());
-                    };
-
-                    self.saw_tool_call = true;
-
-                    let output_index = event
-                        .get("output_index")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize;
-
-                    self.send_delta(
-                        sender,
-                        json!({
-                            "tool_calls": [{
-                                "index": output_index,
-                                "id": call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": name,
-                                    "arguments": arguments
-                                }
-                            }]
-                        }),
-                        None,
-                        None,
-                    );
+                if let Some(sender) = sender
+                    && let Some(delta) = event.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.send_delta(sender, json!({ "reasoning_content": delta }), None, None);
                 }
-                _ => {}
             }
+            Some("response.output_item.added") if on_delta.is_some() => {
+                let item = event
+                    .get("item")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| invalid_responses_stream("output item is missing"))?;
+                if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                    return Ok(None);
+                }
+                let output_index = response_output_index(event)?;
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| invalid_responses_stream("function call name is missing"))?;
+                let tool_call_index = self.observed_calls.len();
+                self.observed_calls.insert(
+                    output_index,
+                    ObservedFunctionCall {
+                        tool_call_index,
+                        name: name.to_string(),
+                    },
+                );
+                if let Some(on_delta) = on_delta {
+                    on_delta(ChatCompletionStreamDelta::ToolCall {
+                        tool_call_index,
+                        name: name.to_string(),
+                        arguments_fragment: String::new(),
+                    });
+                }
+            }
+            Some("response.function_call_arguments.delta") if on_delta.is_some() => {
+                let output_index = response_output_index(event)?;
+                let call = self.observed_calls.get(&output_index).ok_or_else(|| {
+                    invalid_responses_stream(format!(
+                        "arguments arrived before function call output index {output_index}"
+                    ))
+                })?;
+                let fragment = event
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_responses_stream("arguments delta is missing"))?;
+                if !fragment.is_empty()
+                    && let Some(on_delta) = on_delta
+                {
+                    on_delta(ChatCompletionStreamDelta::ToolCall {
+                        tool_call_index: call.tool_call_index,
+                        name: call.name.clone(),
+                        arguments_fragment: fragment.to_string(),
+                    });
+                }
+            }
+            Some("response.output_item.done") if sender.is_some() => {
+                let Some(item) = event.get("item").and_then(Value::as_object) else {
+                    return Ok(None);
+                };
+                if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                    return Ok(None);
+                }
+                let call_id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let arguments = item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+
+                let (Some(call_id), Some(name), Some(sender)) = (call_id, name, sender) else {
+                    return Ok(None);
+                };
+
+                self.saw_tool_call = true;
+                let output_index = event
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+
+                self.send_delta(
+                    sender,
+                    json!({
+                        "tool_calls": [{
+                            "index": output_index,
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": arguments
+                            }
+                        }]
+                    }),
+                    None,
+                    None,
+                );
+            }
+            _ => {}
         }
 
-        Ok(())
+        Ok(None)
     }
 
     fn ensure_completed(&self, cancelled: bool) -> Result<(), DomainError> {
@@ -507,7 +497,7 @@ pub(super) async fn generate_with_deltas(
     let response = repository
         .send_generation(config, request, true, provider_name)
         .await?;
-    let mut observer = ResponsesDeltaObserver::default();
+    let mut processor = ResponsesStreamProcessor::for_agent_deltas();
     let mut completed_response = None;
 
     provider_response::consume_sse_response(provider_name, response, |payload| {
@@ -515,9 +505,8 @@ pub(super) async fn generate_with_deltas(
             return Ok(());
         }
         let event = parse_sse_event(payload, OPERATION_GENERATE_STREAM_HTTP)?;
-        observer.handle_event(&event, on_delta)?;
-        if let Some(response) = terminal_response_from_event(&event)? {
-            completed_response = Some(response.clone());
+        if let Some(response) = processor.handle_event(&event, None, Some(on_delta))? {
+            completed_response = Some(response);
         }
         Ok(())
     })
@@ -555,7 +544,7 @@ pub(super) async fn generate_stream(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let mut state = ResponsesStreamState::new(model);
+    let mut processor = ResponsesStreamProcessor::for_chat_stream(model);
     let cancelled = cancel.clone();
 
     provider_response::consume_sse_until_cancelled(provider_name, response, cancel, |payload| {
@@ -563,12 +552,13 @@ pub(super) async fn generate_stream(
             return Ok(());
         }
         let event = parse_sse_event(payload, OPERATION_GENERATE_STREAM_HTTP)?;
-        state.handle_event(&sender, &event)
+        processor.handle_event(&event, Some(&sender), None)?;
+        Ok(())
     })
     .await?;
 
     let was_cancelled = *cancelled.borrow();
-    state.ensure_completed(was_cancelled)
+    processor.ensure_completed(was_cancelled)
 }
 
 async fn generate_on_session(
@@ -615,7 +605,7 @@ impl ResponsesWsSession {
                 DomainError::transient(format!("OpenAI Responses WebSocket send failed: {error}"))
             })?;
 
-        let mut observer = ResponsesDeltaObserver::default();
+        let mut processor = ResponsesStreamProcessor::for_agent_deltas();
         loop {
             let Some(message) = self.socket.next().await else {
                 return Err(DomainError::transient(
@@ -657,11 +647,13 @@ impl ResponsesWsSession {
                 continue;
             };
 
-            if let Some(on_delta) = on_delta.as_deref_mut() {
-                observer.handle_event(&event, on_delta)?;
-            }
-            if let Some(response) = terminal_response_from_event(&event)? {
-                return Ok(response.clone());
+            let delta_cb: Option<&mut dyn FnMut(ChatCompletionStreamDelta)> =
+                match on_delta.as_deref_mut() {
+                    Some(cb) => Some(cb),
+                    None => None,
+                };
+            if let Some(response) = processor.handle_event(&event, None, delta_cb)? {
+                return Ok(response);
             }
         }
     }
@@ -1053,20 +1045,20 @@ mod tests {
     #[test]
     fn responses_stream_emits_each_completed_tool_call_once() {
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let mut state = ResponsesStreamState::new("gpt-5.6".to_string());
+        let mut state = ResponsesStreamProcessor::for_chat_stream("gpt-5.6".to_string());
 
         state
             .handle_event(
-                &sender,
                 &json!({
                     "type": "response.created",
                     "response": { "id": "resp_1" }
                 }),
+                Some(&sender),
+                None,
             )
             .unwrap();
         state
             .handle_event(
-                &sender,
                 &json!({
                     "type": "response.output_item.done",
                     "output_index": 0,
@@ -1077,11 +1069,12 @@ mod tests {
                         "arguments": "{\"city\":\"Paris\"}"
                     }
                 }),
+                Some(&sender),
+                None,
             )
             .unwrap();
         state
             .handle_event(
-                &sender,
                 &json!({
                     "type": "response.completed",
                     "response": {
@@ -1089,6 +1082,8 @@ mod tests {
                         "usage": { "input_tokens": 1000, "input_tokens_details": { "cached_tokens": 700 } }
                     }
                 }),
+                Some(&sender),
+                None,
             )
             .unwrap();
 
@@ -1126,7 +1121,7 @@ mod tests {
 
     #[test]
     fn responses_agent_stream_maps_output_items_to_tool_call_order() {
-        let mut observer = ResponsesDeltaObserver::default();
+        let mut processor = ResponsesStreamProcessor::for_agent_deltas();
         let mut deltas = Vec::new();
         for event in [
             json!({
@@ -1152,8 +1147,8 @@ mod tests {
                 "delta": "{\"content\":\"draft"
             }),
         ] {
-            observer
-                .handle_event(&event, &mut |delta| deltas.push(delta))
+            processor
+                .handle_event(&event, None, Some(&mut |delta| deltas.push(delta)))
                 .unwrap();
         }
 
@@ -1185,16 +1180,17 @@ mod tests {
             ]
         );
 
-        let mut observer = ResponsesDeltaObserver::default();
+        let mut processor = ResponsesStreamProcessor::for_agent_deltas();
         assert!(
-            observer
+            processor
                 .handle_event(
                     &json!({
                         "type": "response.function_call_arguments.delta",
                         "output_index": 0,
                         "delta": "{}"
                     }),
-                    &mut |_| {},
+                    None,
+                    Some(&mut |_| {}),
                 )
                 .is_err()
         );
@@ -1203,12 +1199,13 @@ mod tests {
     #[test]
     fn responses_stream_preserves_refusal_text() {
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let mut state = ResponsesStreamState::new("gpt-5.6".to_string());
+        let mut state = ResponsesStreamProcessor::for_chat_stream("gpt-5.6".to_string());
 
         state
             .handle_event(
-                &sender,
                 &json!({ "type": "response.refusal.delta", "delta": "Cannot comply." }),
+                Some(&sender),
+                None,
             )
             .unwrap();
 
@@ -1227,7 +1224,7 @@ mod tests {
 
     #[test]
     fn responses_stream_requires_a_terminal_event_unless_cancelled() {
-        let state = ResponsesStreamState::new("gpt-5.6".to_string());
+        let state = ResponsesStreamProcessor::for_chat_stream("gpt-5.6".to_string());
 
         assert!(state.ensure_completed(false).is_err());
         state.ensure_completed(true).unwrap();

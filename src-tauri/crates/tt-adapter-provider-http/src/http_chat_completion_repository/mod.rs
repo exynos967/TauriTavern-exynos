@@ -23,7 +23,6 @@ use crate::provider_response;
 mod aws_bedrock;
 mod claude;
 mod cohere;
-mod fireworks;
 mod gemini;
 mod gemini_interactions;
 mod makersuite;
@@ -31,16 +30,14 @@ mod makersuite;
 mod makersuite_tests;
 mod normalizers;
 mod openai;
+mod openai_catalog;
 mod openai_responses;
-mod pollinations;
 #[cfg(test)]
 mod request_description_tests;
 #[cfg(test)]
 mod test_upstream;
 mod vertexai;
 pub(crate) mod vertexai_auth;
-mod workers_ai;
-mod xai;
 
 #[derive(Debug, Clone, Copy)]
 struct PromptCachePerformanceUsage {
@@ -184,6 +181,44 @@ impl HttpChatCompletionRepository {
         config: &ChatCompletionApiConfig,
     ) -> Result<(), DomainError> {
         Self::apply_extra_headers(request, &config.additional_headers)
+    }
+
+    async fn stream_sse_maybe_cache_logged(
+        provider_name: &str,
+        payload: &Value,
+        model_override: Option<&str>,
+        response: reqwest::Response,
+        sender: GenerationStreamSender,
+        cancel: GenerationCancelReceiver,
+    ) -> Result<(), DomainError> {
+        if payload_contains_cache_control(payload) {
+            let model = model_override
+                .or_else(|| payload.get("model").and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_string();
+            Self::stream_sse_response_with_cache_logging(
+                provider_name,
+                model,
+                response,
+                sender,
+                cancel,
+            )
+            .await
+        } else {
+            provider_response::stream_sse_response(provider_name, response, sender, cancel).await
+        }
+    }
+
+    fn log_cache_if_enabled(
+        provider_name: &str,
+        payload: &Value,
+        model_override: Option<&str>,
+        body: &Value,
+    ) {
+        if payload_contains_cache_control(payload) {
+            let model = model_override.or_else(|| payload.get("model").and_then(Value::as_str));
+            let _ = log_prompt_cache_performance_if_present(provider_name, model, body);
+        }
     }
 
     async fn stream_sse_response_with_cache_logging(
@@ -443,10 +478,16 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
                 )
                 .await
             }
-            ChatCompletionSource::WorkersAi => workers_ai::list_models(self, config).await,
-            ChatCompletionSource::Pollinations => pollinations::list_models(self, config).await,
-            ChatCompletionSource::Xai => xai::list_models(self, config).await,
-            ChatCompletionSource::Fireworks => fireworks::list_models(self, config).await,
+            ChatCompletionSource::WorkersAi => {
+                openai_catalog::list_workers_ai_models(self, config).await
+            }
+            ChatCompletionSource::Pollinations => {
+                openai_catalog::list_pollinations_models(self, config).await
+            }
+            ChatCompletionSource::Xai => openai_catalog::list_xai_models(self, config).await,
+            ChatCompletionSource::Fireworks => {
+                openai_catalog::list_fireworks_models(self, config).await
+            }
             ChatCompletionSource::Cohere => cohere::list_models(self, config).await,
             ChatCompletionSource::NanoGpt => {
                 openai::list_models_with_path(self, config, source_name, "/models?detailed=true")

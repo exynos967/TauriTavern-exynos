@@ -11,7 +11,6 @@ use tt_ports::repositories::chat_completion_repository::{
 };
 
 use super::gemini;
-use super::normalizers;
 use super::{GenerationRequest, HttpChatCompletionRepository, response_format};
 use crate::endpoint_url::append_google_api_path;
 use crate::provider_request::ProviderRequest;
@@ -133,9 +132,7 @@ pub(super) async fn generate(
     payload: &Value,
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
     let response = send(repository, config, endpoint_path, payload, false).await?;
-    let body = read_upstream_json_body("Google Gemini", "generate", response).await?;
-
-    normalizers::normalize_gemini_response("Google Gemini", body)
+    gemini::finish_non_stream("Google Gemini", response).await
 }
 
 pub(super) async fn generate_stream(
@@ -159,9 +156,7 @@ pub(super) async fn generate_with_deltas(
     on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
     let response = send(repository, config, endpoint_path, payload, true).await?;
-    let body = gemini::consume_generate_content_stream("Google Gemini", response, on_delta).await?;
-
-    normalizers::normalize_gemini_response("Google Gemini", body)
+    gemini::finish_with_deltas("Google Gemini", response, on_delta).await
 }
 
 fn normalize_gemini_model(model: &str) -> String {
