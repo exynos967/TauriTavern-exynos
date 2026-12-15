@@ -350,32 +350,24 @@ class WorldInfoBuffer {
         }
     }
 
-    /**
-     * Gets a string that respects the case sensitivity setting
-     * @param {string} str The string to transform
-     * @param {WIScanEntry} entry The entry that triggered the scan
-     * @returns {string} The transformed string
-    */
-    #transformString(str, entry) {
-        const caseSensitive = entry.caseSensitive ?? world_info_case_sensitive;
-        return caseSensitive ? str : str.toLowerCase();
-    }
+    /** @type {{ depth: number; suffix: string; text: string; folded?: string } | null} */
+    #lastScan = null;
 
     /**
      * Gets all messages up to the given depth + recursion buffer.
      * @param {WIScanEntry} entry The entry that triggered the scan
      * @param {number} scanState The state of the scan
-     * @returns {string} A slice of buffer until the given depth (inclusive)
+     * @returns {{ text: string; folded?: string }} The original scan text and its lazy case fold.
      */
     get(entry, scanState) {
         let depth = entry.scanDepth ?? this.getDepth();
         if (depth <= this.#startDepth) {
-            return '';
+            return { text: '' };
         }
 
         if (depth < 0) {
             console.error(`[WI] Invalid WI scan depth ${depth}. Must be >= 0`);
-            return '';
+            return { text: '' };
         }
 
         if (depth > MAX_SCAN_DEPTH) {
@@ -385,76 +377,61 @@ class WorldInfoBuffer {
 
         const MATCHER = '\x01';
         const JOINER = '\n' + MATCHER;
-        let result = MATCHER + this.#depthBuffer.slice(this.#startDepth, depth).join(JOINER);
+        let suffix = '';
 
         if (entry.matchPersonaDescription && this.#globalScanData.personaDescription) {
-            result += JOINER + this.#globalScanData.personaDescription;
+            suffix += JOINER + this.#globalScanData.personaDescription;
         }
         if (entry.matchCharacterDescription && this.#globalScanData.characterDescription) {
-            result += JOINER + this.#globalScanData.characterDescription;
+            suffix += JOINER + this.#globalScanData.characterDescription;
         }
         if (entry.matchCharacterPersonality && this.#globalScanData.characterPersonality) {
-            result += JOINER + this.#globalScanData.characterPersonality;
+            suffix += JOINER + this.#globalScanData.characterPersonality;
         }
         if (entry.matchCharacterDepthPrompt && this.#globalScanData.characterDepthPrompt) {
-            result += JOINER + this.#globalScanData.characterDepthPrompt;
+            suffix += JOINER + this.#globalScanData.characterDepthPrompt;
         }
         if (entry.matchScenario && this.#globalScanData.scenario) {
-            result += JOINER + this.#globalScanData.scenario;
+            suffix += JOINER + this.#globalScanData.scenario;
         }
         if (entry.matchCreatorNotes && this.#globalScanData.creatorNotes) {
-            result += JOINER + this.#globalScanData.creatorNotes;
+            suffix += JOINER + this.#globalScanData.creatorNotes;
         }
 
         if (this.#injectBuffer.length > 0) {
-            result += JOINER + this.#injectBuffer.join(JOINER);
+            suffix += JOINER + this.#injectBuffer.join(JOINER);
         }
 
         // Min activations should not include the recursion buffer
         if (this.#recurseBuffer.length > 0 && scanState !== scan_state.MIN_ACTIVATIONS) {
-            result += JOINER + this.#recurseBuffer.join(JOINER);
+            suffix += JOINER + this.#recurseBuffer.join(JOINER);
         }
 
-        return result;
+        // Keep only the last combination, even when entries override depth or include extra fields.
+        if (this.#lastScan?.depth !== depth || this.#lastScan.suffix !== suffix) {
+            const text = MATCHER + this.#depthBuffer.slice(this.#startDepth, depth).join(JOINER) + suffix;
+            this.#lastScan = { depth, suffix, text };
+        }
+        return this.#lastScan;
     }
 
     /**
-     * Matches the given string against the buffer.
-     * @param {string} haystack The string to search in
-     * @param {string} needle The string to search for
-     * @param {WIScanEntry} entry The entry that triggered the scan
-     * @returns {boolean} True if the string was found in the buffer
+     * @param {{ text: string; folded?: string }} scan
+     * @param {string} needle
+     * @param {WIScanEntry} entry
      */
-    matchKeys(haystack, needle, entry) {
-        // If the needle is a regex, we do regex pattern matching and override all the other options
+    matchKeys(scan, needle, entry) {
         const keyRegex = parseRegexFromString(needle);
-        if (keyRegex) {
-            return keyRegex.test(haystack);
-        }
+        if (keyRegex) return keyRegex.test(scan.text);
 
-        // Otherwise we do normal matching of plaintext with the chosen entry settings
-        haystack = this.#transformString(haystack, entry);
-        const transformedString = this.#transformString(needle, entry);
-        const matchWholeWords = entry.matchWholeWords ?? world_info_match_whole_words;
+        const caseSensitive = entry.caseSensitive ?? world_info_case_sensitive;
+        const haystack = caseSensitive ? scan.text : (scan.folded ??= scan.text.toLowerCase());
+        const key = caseSensitive ? needle : needle.toLowerCase();
+        if (!haystack.includes(key)) return false;
+        if (!(entry.matchWholeWords ?? world_info_match_whole_words) || /\s/.test(key)) return true;
 
-        if (matchWholeWords) {
-            const keyWords = transformedString.split(/\s+/);
-
-            if (keyWords.length > 1) {
-                return haystack.includes(transformedString);
-            }
-            else {
-                // Use custom boundaries to include punctuation and other non-alphanumeric characters
-                const regex = new RegExp(`(?:^|\\W)(${escapeRegex(transformedString)})(?:$|\\W)`);
-                if (regex.test(haystack)) {
-                    return true;
-                }
-            }
-        } else {
-            return haystack.includes(transformedString);
-        }
-
-        return false;
+        // Only a matching single-word literal needs the upstream punctuation boundaries.
+        return new RegExp(`(?:^|\\W)(${escapeRegex(key)})(?:$|\\W)`).test(haystack);
     }
 
     /**
