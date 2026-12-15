@@ -1,6 +1,6 @@
 import { t } from './i18n.js';
 import { callGenericPopup, Popup, POPUP_TYPE } from './popup.js';
-import { sortMoments, timestampToMoment } from './utils.js';
+import { sortMoments, timestampToMoment, timestampsForList } from './utils.js';
 import { displayPastChats, getRequestHeaders, importCharacterChat } from '/script.js';
 import { importGroupChat } from './group-chats.js';
 import { visitJsonlStream } from './tauri/chat/jsonl.js';
@@ -126,9 +126,10 @@ class BackupsBrowser {
         const backupsList = await response.json();
         if (signal.aborted) return;
 
+        const date = timestampsForList(backupsList.length);
         for (const backup of backupsList.sort((a, b) => sortMoments(
-            timestampToMoment(a.backup_date ?? a.last_mes),
-            timestampToMoment(b.backup_date ?? b.last_mes),
+            date(a.backup_date ?? a.last_mes),
+            date(b.backup_date ?? b.last_mes),
         ))) {
             const listItem = document.createElement('div');
             listItem.classList.add('chatBackupsListItem');
@@ -146,7 +147,7 @@ class BackupsBrowser {
             if (Number.isFinite(messageCount)) {
                 details.push(`${messageCount} 💬`);
             }
-            backupInfo.textContent = `${timestampToMoment(backupDate).format('lll')} (${details.join(', ')})`;
+            backupInfo.textContent = `${date(backupDate).format('lll')} (${details.join(', ')})`;
 
             const actionsList = document.createElement('div');
             actionsList.classList.add('chatBackupsListItemActions');

@@ -267,6 +267,7 @@ import {
     isOdd,
     sortMoments,
     timestampToMoment,
+    timestampsForList,
     download,
     isDataURL,
     getCharaFilename,
@@ -1514,7 +1515,8 @@ async function listPersistedCharacterChats(avatar, { simple }) {
 
 async function getPersistedCharacterChats(avatar) {
     const chats = await listPersistedCharacterChats(avatar, { simple: false });
-    chats.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
+    const date = timestampsForList(chats.length);
+    chats.sort((a, b) => sortMoments(date(a.last_mes), date(b.last_mes)));
     return chats;
 }
 
@@ -10401,7 +10403,8 @@ async function displayChats(searchQuery, currentChat, avatar, groupId, highlight
         if (signal.aborted) return;
         const filteredData = await response.json();
         if (signal.aborted || selected_group !== groupId || (!groupId && characters[this_chid]?.avatar !== avatar)) return;
-        filteredData.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
+        const date = timestampsForList(filteredData.length);
+        filteredData.sort((a, b) => sortMoments(date(a.last_mes), date(b.last_mes)));
 
         const items = filteredData.map(chat => {
             const isSelected = currentChat === chat.file_name;
@@ -10423,7 +10426,7 @@ async function displayChats(searchQuery, currentChat, avatar, groupId, highlight
             );
             template.find('.select_chat_block_mes').text(chat.preview_message);
             template.find('.PastChat_cross').attr('file_name', chat.file_name);
-            template.find('.chat_messages_date').text(timestampToMoment(chat.last_mes).format('lll'));
+            template.find('.chat_messages_date').text(date(chat.last_mes).format('lll'));
 
             if (isSelected) {
                 template.find('.select_chat_block').attr('highlight', String(true));

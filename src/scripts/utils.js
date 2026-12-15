@@ -1031,18 +1031,16 @@ export function isOdd(number) {
  * Compare two moment objects for sorting.
  * @param {import('moment').Moment} a The first moment object.
  * @param {import('moment').Moment} b The second moment object.
- * @returns {number} A negative number if a is before b, a positive number if a is after b, or 0 if they are equal.
+ * @returns {number} Newest first; equal or invalid timestamps keep their input order.
  */
 export function sortMoments(a, b) {
-    if (a.isBefore(b)) {
-        return 1;
-    } else if (a.isAfter(b)) {
-        return -1;
-    } else {
-        return 0;
-    }
+    const first = a.valueOf();
+    const second = b.valueOf();
+    return first < second ? 1 : first > second ? -1 : 0;
 }
 
+// History, backups and swipe previews share this cache across every chat in the WebView.
+const MAX_CACHED_DATES = 2048;
 const dateCache = new Map();
 
 /**
@@ -1052,42 +1050,62 @@ const dateCache = new Map();
  * @returns {import('moment').Moment} Moment object
  */
 export function timestampToMoment(timestamp) {
-    if (dateCache.has(timestamp)) {
-        return dateCache.get(timestamp);
+    const cached = dateCache.get(timestamp);
+    if (cached) return cached;
+
+    const objMoment = parseTimestamp(timestamp);
+    if (typeof timestamp === 'number' || (typeof timestamp === 'string' && timestamp.length <= 128)) {
+        if (dateCache.size >= MAX_CACHED_DATES) dateCache.delete(dateCache.keys().next().value);
+        dateCache.set(timestamp, objMoment);
     }
-
-    const iso8601 = parseTimestamp(timestamp);
-    const objMoment = iso8601 ? moment(iso8601).locale(getCurrentLocale()) : moment.invalid();
-
-    dateCache.set(timestamp, objMoment);
     return objMoment;
 }
 
 /**
- * Parses a timestamp and returns a moment object representing the parsed date and time.
- * @param {MessageTimestamp} timestamp - The timestamp to parse. It can be a string or a number.
- * @returns {string} - If the timestamp is valid, returns an ISO 8601 string.
+ * A sort larger than the shared cache would evict its own keys on every merge pass.
+ * Keep those dates only until the caller finishes sorting and displaying the list.
+ * @param {number} count
+ * @returns {typeof timestampToMoment}
+ */
+export function timestampsForList(count) {
+    if (count <= MAX_CACHED_DATES) return timestampToMoment;
+    const dates = new Map();
+    return timestamp => {
+        const cached = dates.get(timestamp);
+        if (cached) return cached;
+        const date = parseTimestamp(timestamp);
+        dates.set(timestamp, date);
+        return date;
+    };
+}
+
+/**
+ * @param {MessageTimestamp} timestamp
+ * @returns {import('moment').Moment}
  */
 function parseTimestamp(timestamp) {
-    if (!timestamp) return;
+    if (!timestamp) return moment.invalid();
 
-    // Date object
+    // Retain native range validation for Date and legacy Unix timestamps.
     if (timestamp instanceof Date) {
-        return timestamp.toISOString();
+        timestamp = timestamp.toISOString();
+    } else if (typeof timestamp === 'number' || /^\d+$/.test(timestamp)) {
+        const unixTime = Number(timestamp);
+        if (!Number.isFinite(unixTime) || unixTime < 0) return moment.invalid();
+        timestamp = new Date(unixTime).toISOString();
     }
 
-    // Unix time (legacy TAI / tags)
-    if (typeof timestamp === 'number' || /^\d+$/.test(timestamp)) {
-        const unixTime = Number(timestamp);
-        const isValid = Number.isFinite(unixTime) && !Number.isNaN(unixTime) && unixTime >= 0;
-        if (!isValid) return;
-        return new Date(unixTime).toISOString();
+    // Only canonical UTC strings round-trip exactly; other formats still use strict ISO parsing.
+    if (typeof timestamp === 'string' && timestamp.endsWith('Z')) {
+        const time = Date.parse(timestamp);
+        if (Number.isFinite(time) && new Date(time).toISOString() === timestamp) {
+            return moment(time).locale(getCurrentLocale());
+        }
     }
 
     // ISO 8601
-    if (moment(timestamp, moment.ISO_8601, true).isValid()) {
-        return timestamp;
-    }
+    const iso = moment(timestamp, moment.ISO_8601, true);
+    if (iso.isValid()) return iso.locale(getCurrentLocale());
 
     let dtFmt = [];
 
@@ -1115,10 +1133,10 @@ function parseTimestamp(timestamp) {
     for (const x of dtFmt) {
         let rgxMatch = timestamp.match(x.pattern);
         if (!rgxMatch) continue;
-        return x.callback(...rgxMatch);
+        return moment(x.callback(...rgxMatch)).locale(getCurrentLocale());
     }
 
-    return;
+    return moment.invalid();
 }
 
 /** Split string to parts no more than length in size.

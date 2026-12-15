@@ -56,7 +56,7 @@ import { tokenizers } from './tokenizers.js';
 import { BIAS_CACHE } from './logit-bias.js';
 import { renderTemplateAsync } from './templates.js';
 
-import { countOccurrences, debounce, delay, download, getFileText, getSanitizedFilename, getStringHash, isOdd, isTrueBoolean, onlyUnique, resetScrollHeight, shuffle, sortMoments, stringToRange, timestampToMoment } from './utils.js';
+import { countOccurrences, debounce, delay, download, getFileText, getSanitizedFilename, getStringHash, isOdd, isTrueBoolean, onlyUnique, resetScrollHeight, shuffle, stringToRange, timestampsForList } from './utils.js';
 import { compareCreateDateKeysAscending } from './util/compare-create-date.js';
 import { FILTER_TYPES } from './filters.js';
 import { PARSER_FLAG, SlashCommandParser } from './slash-commands/SlashCommandParser.js';
@@ -2464,7 +2464,6 @@ function validateStoryString(storyString, params) {
 }
 
 
-const sortFunc = (a, b) => power_user.sort_order == 'asc' ? compareFunc(a, b) : compareFunc(b, a);
 let didWarnInvalidCharacterCreateDate = false;
 
 /** @param {any} value */
@@ -2477,23 +2476,14 @@ function toFiniteTimestampMillis(value) {
     return timestamp;
 }
 
-/** @param {any} value */
-function toMomentTimestampMillis(value) {
-    const momentDate = timestampToMoment(value);
-    if (!momentDate?.isValid?.() || !momentDate.isValid()) {
-        return null;
-    }
-
-    return momentDate.valueOf();
-}
-
 /**
  * Warn once when we encounter characters with an invalid `create_date`.
  * Sorting still produces a deterministic order (fallback to `date_added` + filename), but the data issue should be visible.
  *
  * @param {any[]} entities
+ * @param {ReturnType<typeof timestampsForList>} readDate
  */
-function warnInvalidCharacterCreateDatesOnce(entities) {
+function warnInvalidCharacterCreateDatesOnce(entities, readDate) {
     if (didWarnInvalidCharacterCreateDate) {
         return;
     }
@@ -2509,8 +2499,7 @@ function warnInvalidCharacterCreateDatesOnce(entities) {
             continue;
         }
 
-        const momentDate = timestampToMoment(value);
-        if (!momentDate?.isValid?.() || !momentDate.isValid()) {
+        if (!readDate(value).isValid()) {
             invalid.push({
                 avatar: entity?.item?.avatar,
                 name: entity?.item?.name,
@@ -2536,23 +2525,23 @@ function warnInvalidCharacterCreateDatesOnce(entities) {
     );
 }
 
-const compareFunc = (first, second) => {
+const compareFunc = (first, second, readDate) => {
     const a = first[power_user.sort_field];
     const b = second[power_user.sort_field];
 
     if (power_user.sort_field === 'create_date') {
-        const aPrimaryMs = toMomentTimestampMillis(a);
-        const bPrimaryMs = toMomentTimestampMillis(b);
+        const aDate = readDate(a);
+        const bDate = readDate(b);
 
         return compareCreateDateKeysAscending(
             {
-                primaryMs: aPrimaryMs,
+                primaryMs: aDate.isValid() ? aDate.valueOf() : null,
                 fallbackMs: toFiniteTimestampMillis(first?.date_added),
                 avatar: first?.avatar,
                 name: first?.name,
             },
             {
-                primaryMs: bPrimaryMs,
+                primaryMs: bDate.isValid() ? bDate.valueOf() : null,
                 fallbackMs: toFiniteTimestampMillis(second?.date_added),
                 avatar: second?.avatar,
                 name: second?.name,
@@ -2594,9 +2583,8 @@ export function sortEntitiesList(entities, forceSearch, filterHelper = null) {
         return;
     }
 
-    if (!isSearch && power_user.sort_field === 'create_date') {
-        warnInvalidCharacterCreateDatesOnce(entities);
-    }
+    const readDate = !isSearch && power_user.sort_field === 'create_date' ? timestampsForList(entities.length) : null;
+    if (readDate) warnInvalidCharacterCreateDatesOnce(entities, readDate);
 
     entities.sort((a, b) => {
         // Sort tags/folders will always be at the top. Their original sorting will be kept, to respect manual tag sorting.
@@ -2612,7 +2600,9 @@ export function sortEntitiesList(entities, forceSearch, filterHelper = null) {
             return (aScore - bScore);
         }
 
-        return sortFunc(a.item, b.item);
+        return power_user.sort_order === 'asc'
+            ? compareFunc(a.item, b.item, readDate)
+            : compareFunc(b.item, a.item, readDate);
     });
 }
 

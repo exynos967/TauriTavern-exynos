@@ -42,7 +42,7 @@ import { callGenericPopup, POPUP_TYPE } from './popup.js';
 import { getMessageTimeStamp } from './RossAscends-mods.js';
 import { renderTemplateAsync } from './templates.js';
 import { accountStorage } from './util/AccountStorage.js';
-import { clamp, flashHighlight, isElementInViewport, sortMoments, timestampToMoment } from './utils.js';
+import { clamp, flashHighlight, isElementInViewport, sortMoments, timestampsForList } from './utils.js';
 
 const assistantAvatarKey = 'assistant';
 const pinnedChatsKey = 'pinnedChats';
@@ -751,14 +751,13 @@ async function getRecentChats() {
         return [];
     }
 
+    const date = timestampsForList(data.length);
     const dataWithEntities = data
         .map(chat => ({ chat, character: characters.find(x => x.avatar === chat.avatar), group: groups.find(x => x.id === chat.group) }))
         .filter(t => t.character || t.group)
         .sort((a, b) => {
             const isAPinned = PinnedChatsManager.isPinned(a.chat);
             const isBPinned = PinnedChatsManager.isPinned(b.chat);
-            const momentComparison = sortMoments(timestampToMoment(a.chat.last_mes), timestampToMoment(b.chat.last_mes));
-
             if (isAPinned && !isBPinned) {
                 return -1;
             }
@@ -766,11 +765,11 @@ async function getRecentChats() {
                 return 1;
             }
 
-            return momentComparison;
+            return sortMoments(date(a.chat.last_mes), date(b.chat.last_mes));
         });
 
     dataWithEntities.forEach(({ chat, character, group }, index) => {
-        const chatTimestamp = timestampToMoment(chat.last_mes);
+        const chatTimestamp = date(chat.last_mes);
         chat.char_name = character?.name || group?.name || '';
         chat.date_short = chatTimestamp.format('l');
         chat.date_long = chatTimestamp.format('LL LT');

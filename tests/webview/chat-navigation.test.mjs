@@ -310,7 +310,11 @@ test('closing history releases both lists and old searches cannot replace a reop
     window.fetch = async (url, options) => {
         if (url === '/api/chats/search') {
             if (++queries === 2) await gate.promise;
-            return window.Response.json([{ file_name: JSON.parse(options.body).query || 'current', last_mes: 1700000000000 }]);
+            return window.Response.json([
+                { file_name: 'legacy', last_mes: '2023-7-12@01h31m37s' },
+                { file_name: JSON.parse(options.body).query || 'current', last_mes: 1700000000000 },
+                { file_name: 'iso', last_mes: '2023-10-12T01:31:37.000Z' },
+            ]);
         }
         if (url === '/api/backups/chat/get') {
             const id = ++catalogs;
@@ -338,7 +342,7 @@ test('closing history releases both lists and old searches cannot replace a reop
         lateBackup.resolve();
         await pending;
         await waitUntilComplete();
-        expect(list.firstElementChild.dataset.file).toBe('current');
+        expect([...list.children].map(row => row.dataset.file)).toEqual(['current', 'iso', 'legacy']);
         expect(backups.childElementCount).toBe(1);
         expect(backups.querySelector('.chatBackupsListItemName').textContent).toBe('backup-3');
         search.value = 'cancelled';
