@@ -30,7 +30,7 @@ test('api.mcp AbortSignal requests stop without replacing the backend outcome', 
     });
     const { mcp } = await installHarness(async (command, args) => {
         calls.push({ command, args });
-        return command === 'test_mcp_tool_call' ? callResult : undefined;
+        return command === 'mcp_network_handle' && args?.request?.action === 'test_tool_call' ? callResult : undefined;
     });
     const controller = new AbortController();
     const pending = mcp.tools.testCall({
@@ -45,9 +45,10 @@ test('api.mcp AbortSignal requests stop without replacing the backend outcome', 
     controller.abort();
     await Promise.resolve();
 
-    assert.equal(calls[2].command, 'cancel_mcp_test_call');
-    assert.equal(calls[2].args.dto.callId, calls[0].args.dto.callId);
-    assert.equal(calls[1].args.dto.callId, calls[0].args.dto.callId);
+    assert.equal(calls[2].command, 'mcp_handle');
+    assert.equal(calls[2].args.request.action, 'cancel_test_call');
+    assert.equal(calls[2].args.request.dto.callId, calls[0].args.request.dto.callId);
+    assert.equal(calls[1].args.request.dto.callId, calls[0].args.request.dto.callId);
     resolveCall({
         outcome: 'known_response',
         response: { kind: 'tool_result', isError: false, textBlocks: [], diagnostics: [] },
@@ -63,7 +64,7 @@ test('api.mcp sends the test call that was requested even if the caller reuses i
     });
     const { mcp } = await installHarness(async (command, args) => {
         calls.push({ command, args });
-        return command === 'start_mcp_test_call' ? started : undefined;
+        return command === 'mcp_handle' && args?.request?.action === 'start_test_call' ? started : undefined;
     });
     const input = { registrationId: 'server-a', nativeName: 'read', argumentsJson: '{}' };
 
@@ -72,9 +73,10 @@ test('api.mcp sends the test call that was requested even if the caller reuses i
     resolveStart();
     await pending;
 
-    assert.equal(calls[1].command, 'test_mcp_tool_call');
-    assert.equal(calls[1].args.dto.registrationId, 'server-a');
-    assert.equal(calls[1].args.dto.nativeName, 'read');
+    assert.equal(calls[1].command, 'mcp_network_handle');
+    assert.equal(calls[1].args.request.action, 'test_tool_call');
+    assert.equal(calls[1].args.request.dto.registrationId, 'server-a');
+    assert.equal(calls[1].args.request.dto.nativeName, 'read');
 });
 
 test('api.mcp proves an already-aborted test call was not sent', async () => {
@@ -101,10 +103,10 @@ test('api.mcp cancels after start acknowledgement without dispatching tools/call
     });
     const { mcp } = await installHarness(async (command, args) => {
         calls.push({ command, args });
-        if (command === 'start_mcp_test_call') {
+        if (command === 'mcp_handle' && args?.request?.action === 'start_test_call') {
             return started;
         }
-        if (command === 'cancel_mcp_test_call') {
+        if (command === 'mcp_handle' && args?.request?.action === 'cancel_test_call') {
             return blockedCleanup;
         }
         return undefined;
@@ -121,9 +123,9 @@ test('api.mcp cancels after start acknowledgement without dispatching tools/call
     const outcome = await pending;
 
     assert.equal(outcome.outcome, 'not_sent');
-    assert.deepEqual(calls.map(call => call.command), [
-        'start_mcp_test_call',
-        'cancel_mcp_test_call',
+    assert.deepEqual(calls.map(call => `${call.command}:${call.args.request.action}`), [
+        'mcp_handle:start_test_call',
+        'mcp_handle:cancel_test_call',
     ]);
-    assert.equal(calls[0].args.dto.callId, calls[1].args.dto.callId);
+    assert.equal(calls[0].args.request.dto.callId, calls[1].args.request.dto.callId);
 });

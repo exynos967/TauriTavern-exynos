@@ -332,27 +332,40 @@ const nativeOnly = {
     // A user on the latest release.
     check_for_update: ({ channel }) => ({ has_update: false, current_version: '2.3.0', channel, release_token: null, latest_release: null }),
     count_openai_tokens_batch: ({ dto }) => ({ token_counts: dto.requests.map(request => Math.ceil(JSON.stringify(request.messages).length / 4)), fallback: false }),
-    load_agent_session_profile: () => ({ profile: null }),
-    list_agent_sessions: () => ({ sessions: [session], activeRuns: [] }),
-    read_agent_session({ dto }) {
-        const limit = dto.limit ?? 50;
-        const page = messages.filter(message => message.seq < (dto.beforeSeq ?? Infinity)).slice(-limit - 1);
-        const more = page.length > limit;
-        return { session, messages: more ? page.slice(1) : page, lastSeq: messages.length, nextBeforeSeq: more ? page[1].seq : null, activeRun: null };
+    agent_session_handle({ request }) {
+        if (request?.action === 'load_profile') return { profile: null };
+        if (request?.action === 'list') return { sessions: [session], activeRuns: [] };
+        if (request?.action === 'read') {
+            const dto = request.dto;
+            const limit = dto.limit ?? 50;
+            const page = messages.filter(message => message.seq < (dto.beforeSeq ?? Infinity)).slice(-limit - 1);
+            const more = page.length > limit;
+            return { session, messages: more ? page.slice(1) : page, lastSeq: messages.length, nextBeforeSeq: more ? page[1].seq : null, activeRun: null };
+        }
+        return webHostInvoke('agent_session_handle', { request });
     },
-    read_agent_run_events({ dto }) {
-        if (dto.runId === agentRun.runId) return readAgentRunEvents(dto);
-        const events = runs.find(({ run }) => run.id === dto.runId).events
-            .filter(event => event.seq > (dto.afterSeq ?? 0) && event.seq < (dto.beforeSeq ?? Infinity));
-        return { events: dto.beforeSeq == null ? events.slice(0, dto.limit) : events.slice(-dto.limit) };
+    agent_profile_handle({ request }) {
+        // The catalog only fills the assistant's settings view.
+        if (request?.action === 'list_tools') return { tools: [], diagnostics: [] };
+        // The run reads its profile for the model it binds; the default profile uses the current connection.
+        if (request?.action === 'load_profile') return { profile: { id: request.dto.profileId } };
+        return webHostInvoke('agent_profile_handle', { request });
     },
-    // The catalog only fills the assistant's settings view.
-    list_agent_tools: () => ({ tools: [], diagnostics: [] }),
-    // The run reads its profile for the model it binds; the default profile uses the current connection.
-    load_agent_profile: ({ dto }) => ({ profile: { id: dto.profileId } }),
-    start_agent_run({ dto }) {
-        globalThis.__perfAgent.event('run_created');
-        return { runId: agentRun.runId, workspaceId: 'workspace_perf', stableChatId: dto.stableChatId, generationType: dto.generationType, status: 'running' };
+    agent_run_handle({ request }) {
+        if (request?.action === 'read_events') {
+            const dto = request.dto;
+            if (dto.runId === agentRun.runId) return readAgentRunEvents(dto);
+            const events = runs.find(({ run }) => run.id === dto.runId).events
+                .filter(event => event.seq > (dto.afterSeq ?? 0) && event.seq < (dto.beforeSeq ?? Infinity));
+            return { events: dto.beforeSeq == null ? events.slice(0, dto.limit) : events.slice(-dto.limit) };
+        }
+        if (request?.action === 'start_run') {
+            const dto = request.dto;
+            globalThis.__perfAgent.event('run_created');
+            return { runId: agentRun.runId, workspaceId: 'workspace_perf', stableChatId: dto.stableChatId, generationType: dto.generationType, status: 'running' };
+        }
+        if (request?.action === 'finish_run_presentation') return null;
+        return webHostInvoke('agent_run_handle', { request });
     },
     open_agent_run_live_projection() {
         const rid = ++agentRun.lastRid;
@@ -378,7 +391,6 @@ const nativeOnly = {
         resource.close?.();
         return null;
     },
-    finish_agent_run_presentation: () => null,
 };
 const webHostInvoke = window.__TAURI__.core.invoke;
 const invoke = async (command, args, options) => Object.hasOwn(nativeOnly, command)

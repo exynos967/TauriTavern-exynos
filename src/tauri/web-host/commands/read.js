@@ -27,7 +27,10 @@ export function createReadCommands(backend) {
     const { json } = backend;
     return {
         get_client_version: () => json('/version', undefined, 'GET'),
-        list_active_agent_runs: () => [],
+        agent_run_handle: ({ request }) => {
+            if (request?.action === 'list_active_runs') return [];
+            throw { Unsupported: `Web Host does not support agent_run_handle:${request?.action}` };
+        },
         get_bootstrap_metadata: () => ({
             characters: json('/api/characters/all').map(characterDto), groups: json('/api/groups/all'),
             avatars: json('/api/avatars/get'), secret_state: json('/api/secrets/read'),
@@ -40,7 +43,10 @@ export function createReadCommands(backend) {
             return new TextEncoder().encode(JSON.stringify(response));
         },
         get_personas: () => personaRecords(JSON.parse(json('/api/settings/get').settings)),
-        read_secret_state: () => json('/api/secrets/read'),
+        secret_handle: ({ request }) => {
+            if (request?.action === 'read_state') return json('/api/secrets/read');
+            throw { Unsupported: `Web Host does not support secret_handle:${request?.action}` };
+        },
         get_character: ({ name }) => readCharacter(backend, name),
         get_character_chats_by_id: ({ dto }) => {
             const chats = json('/api/characters/chats', { avatar_url: characterAvatarFileNameFromStem(dto.name), simple: dto.simple });
@@ -51,7 +57,10 @@ export function createReadCommands(backend) {
             }));
         },
         get_all_backgrounds: () => json('/api/backgrounds/all').images,
-        get_background_folders: () => json('/api/backgrounds/folders'),
+        image_metadata_handle: ({ request }) => {
+            if (request?.action === 'get_background_folders') return json('/api/backgrounds/folders');
+            throw { Unsupported: `Web Host does not support image_metadata_handle:${request?.action}` };
+        },
         get_all_background_metadata: args => json('/api/image-metadata/all', args),
         get_world_info: ({ dto }) => new TextEncoder().encode(JSON.stringify(json('/api/worldinfo/get', dto))),
     };

@@ -1,72 +1,64 @@
 use std::sync::Arc;
 
+use serde::Deserialize;
+use serde_json::Value;
 use tauri::State;
 
 use crate::app::AppState;
-use crate::presentation::commands::helpers::{log_command, map_command_error};
+use crate::presentation::commands::helpers::{log_command, map_command_error, to_json_value};
 use crate::presentation::errors::CommandError;
 use tt_application::dto::llm_connection_dto::{
     ListLlmConnectionsResultDto, LlmConnectionIdDto, LoadLlmConnectionResultDto,
     SaveLlmConnectionDto,
 };
 
-#[tauri::command]
-pub async fn list_llm_connections(
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<ListLlmConnectionsResultDto, CommandError> {
-    log_command("list_llm_connections");
-
-    app_state
-        .services
-        .llm_connection_service
-        .list_connections()
-        .await
-        .map(|connections| ListLlmConnectionsResultDto { connections })
-        .map_err(map_command_error("Failed to list LLM connections"))
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum LlmConnectionRequest {
+    List,
+    Load { dto: LlmConnectionIdDto },
+    Save { dto: Box<SaveLlmConnectionDto> },
+    Delete { dto: LlmConnectionIdDto },
 }
 
 #[tauri::command]
-pub async fn load_llm_connection(
-    dto: LlmConnectionIdDto,
+pub async fn llm_connection_handle(
+    request: LlmConnectionRequest,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<LoadLlmConnectionResultDto, CommandError> {
-    log_command("load_llm_connection");
-
-    app_state
-        .services
-        .llm_connection_service
-        .load_connection(&dto.connection_id)
-        .await
-        .map(|connection| LoadLlmConnectionResultDto { connection })
-        .map_err(map_command_error("Failed to load LLM connection"))
-}
-
-#[tauri::command]
-pub async fn save_llm_connection(
-    dto: SaveLlmConnectionDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("save_llm_connection");
-
-    app_state
-        .services
-        .llm_connection_service
-        .save_connection(dto.connection)
-        .await
-        .map_err(map_command_error("Failed to save LLM connection"))
-}
-
-#[tauri::command]
-pub async fn delete_llm_connection(
-    dto: LlmConnectionIdDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("delete_llm_connection");
-
-    app_state
-        .services
-        .llm_connection_service
-        .delete_connection(&dto.connection_id)
-        .await
-        .map_err(map_command_error("Failed to delete LLM connection"))
+) -> Result<Value, CommandError> {
+    let service = &app_state.services.llm_connection_service;
+    match request {
+        LlmConnectionRequest::List => {
+            log_command("llm_connection_handle:list");
+            let connections = service
+                .list_connections()
+                .await
+                .map_err(map_command_error("Failed to list LLM connections"))?;
+            to_json_value(ListLlmConnectionsResultDto { connections })
+        }
+        LlmConnectionRequest::Load { dto } => {
+            log_command("llm_connection_handle:load");
+            let connection = service
+                .load_connection(&dto.connection_id)
+                .await
+                .map_err(map_command_error("Failed to load LLM connection"))?;
+            to_json_value(LoadLlmConnectionResultDto { connection })
+        }
+        LlmConnectionRequest::Save { dto } => {
+            log_command("llm_connection_handle:save");
+            service
+                .save_connection(dto.connection)
+                .await
+                .map_err(map_command_error("Failed to save LLM connection"))?;
+            Ok(Value::Null)
+        }
+        LlmConnectionRequest::Delete { dto } => {
+            log_command("llm_connection_handle:delete");
+            service
+                .delete_connection(&dto.connection_id)
+                .await
+                .map_err(map_command_error("Failed to delete LLM connection"))?;
+            Ok(Value::Null)
+        }
+    }
 }

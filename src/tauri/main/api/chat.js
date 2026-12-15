@@ -27,14 +27,19 @@ function createChatHandle({ safeInvoke, ref }) {
     const searchMessages = createChatSearchMessages({ safeInvoke, normalized });
 
     async function summary(options = {}) {
-        return safeInvoke('get_chat_summary', {
-            target: normalized,
-            includeMetadata: Boolean(options?.includeMetadata),
+        return safeInvoke('chat_api_handle', {
+            request: {
+                action: 'get_summary',
+                target: normalized,
+                includeMetadata: Boolean(options?.includeMetadata),
+            },
         });
     }
 
     async function getMetadata() {
-        return safeInvoke('get_chat_metadata', { target: normalized });
+        return safeInvoke('chat_api_handle', {
+            request: { action: 'get_metadata', target: normalized },
+        });
     }
 
     async function setMetadataExtension(options) {
@@ -66,26 +71,34 @@ function createChatHandle({ safeInvoke, ref }) {
 
     async function getStoreJson(options) {
         const { namespace, key } = requireNamespaceAndKey(options);
-        return safeInvoke('get_chat_store_json', { target: normalized, namespace, key });
+        return safeInvoke('chat_api_handle', {
+            request: { action: 'get_store_json', target: normalized, namespace, key },
+        });
     }
 
     async function setStoreJson(options) {
         const { namespace, key } = requireNamespaceAndKey(options);
-        return safeInvoke('set_chat_store_json', {
-            target: normalized,
-            namespace,
-            key,
-            valueJson: storeValueJson(options),
+        return safeInvoke('chat_api_handle', {
+            request: {
+                action: 'set_store_json',
+                target: normalized,
+                namespace,
+                key,
+                valueJson: storeValueJson(options),
+            },
         });
     }
 
     async function updateStoreJson(options) {
         const { namespace, key } = requireNamespaceAndKey(options);
-        return safeInvoke('update_chat_store_json', {
-            target: normalized,
-            namespace,
-            key,
-            valueJson: storeValueJson(options),
+        return safeInvoke('chat_api_handle', {
+            request: {
+                action: 'update_store_json',
+                target: normalized,
+                namespace,
+                key,
+                valueJson: storeValueJson(options),
+            },
         });
     }
 
@@ -96,12 +109,16 @@ function createChatHandle({ safeInvoke, ref }) {
         if (!namespace || !key || !newKey) {
             throw new Error('namespace, key, and newKey are required');
         }
-        return safeInvoke('rename_chat_store_key', { target: normalized, namespace, key, newKey });
+        return safeInvoke('chat_api_handle', {
+            request: { action: 'rename_store_key', target: normalized, namespace, key, newKey },
+        });
     }
 
     async function deleteStoreJson(options) {
         const { namespace, key } = requireNamespaceAndKey(options);
-        return safeInvoke('delete_chat_store_json', { target: normalized, namespace, key });
+        return safeInvoke('chat_api_handle', {
+            request: { action: 'delete_store_json', target: normalized, namespace, key },
+        });
     }
 
     async function listStoreKeys(options) {
@@ -109,11 +126,15 @@ function createChatHandle({ safeInvoke, ref }) {
         if (!namespace) {
             throw new Error('namespace is required');
         }
-        return safeInvoke('list_chat_store_keys', { target: normalized, namespace });
+        return safeInvoke('chat_api_handle', {
+            request: { action: 'list_store_keys', target: normalized, namespace },
+        });
     }
 
     async function findLastMessage(query) {
-        return safeInvoke('find_last_chat_message', { target: normalized, query: query ?? {} });
+        return safeInvoke('chat_api_handle', {
+            request: { action: 'find_last_message', target: normalized, query: query ?? {} },
+        });
     }
 
     async function stableId() {
@@ -121,9 +142,12 @@ function createChatHandle({ safeInvoke, ref }) {
             return normalized.chatId;
         }
 
-        const value = await safeInvoke('get_character_chat_integrity', {
-            characterName: normalized.characterId,
-            fileName: normalized.fileName,
+        const value = await safeInvoke('chat_api_handle', {
+            request: {
+                action: 'get_character_integrity',
+                characterName: normalized.characterId,
+                fileName: normalized.fileName,
+            },
         });
         if (value === null) {
             throw new Error('Chat has no stable identity');

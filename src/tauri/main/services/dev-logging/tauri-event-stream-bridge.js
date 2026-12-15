@@ -19,13 +19,12 @@ function dispatch(entry, subscribers) {
  *
  * @template T
  * @param {{
- *   safeInvoke: (command: any, args?: any) => Promise<any>;
- *   enableCommand: any;
+ *   setEnabled: (enabled: boolean) => Promise<any>;
  *   eventName: string;
  *   listen?: (eventName: string, handler: (event: { payload: T }) => void) => Promise<() => void>;
  * }} deps
  */
-export function createTauriEventStreamBridge({ safeInvoke, enableCommand, eventName, listen = tauriListen }) {
+export function createTauriEventStreamBridge({ setEnabled, eventName, listen = tauriListen }) {
     /** @type {Set<(entry: T) => void>} */
     const subscribers = new Set();
     /** @type {(() => void) | null} */
@@ -57,13 +56,13 @@ export function createTauriEventStreamBridge({ safeInvoke, enableCommand, eventN
                     // See above: the stream is re-enabled right after.
                 }
             }
-            await safeInvoke(enableCommand, { enabled: true });
+            await setEnabled(true);
             try {
                 unlisten = await listen(eventName, /** @param {{ payload: T }} event */ (event) => {
                     dispatch(/** @type {T} */ (event.payload), subscribers);
                 });
             } catch (error) {
-                await safeInvoke(enableCommand, { enabled: false });
+                await setEnabled(false);
                 throw error;
             }
         })();
@@ -101,7 +100,7 @@ export function createTauriEventStreamBridge({ safeInvoke, enableCommand, eventN
         unlisten = null;
         stopping = (async () => {
             stopListening();
-            await safeInvoke(enableCommand, { enabled: false });
+            await setEnabled(false);
         })();
 
         try {

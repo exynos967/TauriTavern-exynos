@@ -8,16 +8,21 @@ let startFailure = null;
 const invoke = window.__TAURI__.core.invoke;
 window.__TAURI__.core.invoke = async (command, args, options) => {
     switch (command) {
-        case 'get_horde_text_models':
-            return [{ name: 'model-a', count: 1, eta: 0, performance: 1, queued: 0 }];
-        case 'get_horde_text_workers':
-            return [];
-        case 'start_horde_text_stream':
-            started.push(args.dto);
-            if (startFailure) {
-                throw startFailure;
+        case 'horde_handle':
+            if (args?.request?.action === 'get_text_models') {
+                return [{ name: 'model-a', count: 1, eta: 0, performance: 1, queued: 0 }];
             }
-            return null;
+            if (args?.request?.action === 'get_text_workers') {
+                return [];
+            }
+            if (args?.request?.action === 'start_text_stream') {
+                started.push(args.request.dto);
+                if (startFailure) {
+                    throw startFailure;
+                }
+                return null;
+            }
+            return invoke(command, args, options);
         case 'read_generation_stream':
             return stream;
         case 'close_generation_stream':

@@ -14,7 +14,7 @@ function createSearchRouteHarness({ group = null } = {}) {
         formatFileSize: (value) => `${value} bytes`,
         resolveCharacterId: async () => 'alice',
         safeInvoke: async (command, args) => {
-            if (command === 'get_group') {
+            if (command === 'group_handle' && args?.request?.action === 'get') {
                 return group;
             }
             if (command === 'search_chats') return [];

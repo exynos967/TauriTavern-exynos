@@ -19,7 +19,12 @@ export function createExtensionCommands({ json, send }, fetchResource, loadDefau
         })),
         read_frontend_template: ({ name }) => readTemplate(`/scripts/templates/${name}`),
         read_frontend_extension_template: ({ extension, name }) => readTemplate(`/scripts/extensions/${extension}/${name}.html`),
-        list_agent_profiles: async () => structuredClone((await loadDefaults()).agentProfiles),
+        agent_profile_handle: async ({ request }) => {
+            if (request?.action === 'list_profiles') {
+                return structuredClone((await loadDefaults()).agentProfiles);
+            }
+            throw { Unsupported: `Web Host does not support agent_profile_handle:${request?.action}` };
+        },
         list_skills: () => [],
         // Accept page-owned tool declarations; Agent execution remains unsupported.
         register_agent_extension_tool: () => undefined,

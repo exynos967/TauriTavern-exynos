@@ -9,12 +9,16 @@ import { materializeCurrentPromptSnapshot } from './agent-prompt-snapshot.js';
 export function createPromptAssemblyApi({ safeInvoke }) {
     async function prepare(input = {}) {
         const dto = normalizePreparePromptAssemblyInput(input);
-        return safeInvoke('prepare_agent_prompt_assembly', { dto });
+        return safeInvoke('agent_profile_handle', {
+            request: { action: 'prepare_prompt_assembly', dto },
+        });
     }
 
     async function buildCurrentModelConnectionSnapshot(input = {}) {
         const dto = normalizeBuildCurrentModelConnectionSnapshotInput(input);
-        const result = await safeInvoke('build_agent_current_model_connection_snapshot', { dto });
+        const result = await safeInvoke('agent_profile_handle', {
+            request: { action: 'build_current_model_connection_snapshot', dto },
+        });
         return requirePlainObject(
             result?.currentModelConnection ?? result?.current_model_connection,
             'agent.current_model_connection_snapshot_invalid: backend did not return currentModelConnection',
@@ -23,7 +27,9 @@ export function createPromptAssemblyApi({ safeInvoke }) {
 
     async function applyCurrentModelConnectionSnapshot(input = {}) {
         const dto = normalizeApplyCurrentModelConnectionSnapshotInput(input);
-        const result = await safeInvoke('apply_agent_current_model_connection_snapshot', { dto });
+        const result = await safeInvoke('agent_profile_handle', {
+            request: { action: 'apply_current_model_connection_snapshot', dto },
+        });
         return requirePlainObject(
             result?.settings,
             'agent.current_model_connection_settings_invalid: backend did not return settings',

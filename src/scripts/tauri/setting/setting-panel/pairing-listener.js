@@ -9,9 +9,12 @@ export async function installPairingListener(appReady) {
         }),
         listen('lan_sync:pairing_review', async (event) => {
             await appReady;
-            await invoke('lan_sync_review_pairing', {
-                requestId: event.payload.request_id,
-                locale: getCurrentLocale(),
+            await invoke('sync_pairing_handle', {
+                request: {
+                    action: 'lan_review_pairing',
+                    requestId: event.payload.request_id,
+                    locale: getCurrentLocale(),
+                },
             });
         }),
     ]);

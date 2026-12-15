@@ -114,9 +114,21 @@ window.__TAURI__.core.invoke = async (command, args, options) => {
             handles.set(args.rid, content.subarray(chunk.length));
             return new window.Uint8Array(chunk);
         }
-        case 'get_character_chat_integrity': return readHeader(args.fileName).chat_metadata?.integrity ?? null;
-        case 'prune_agent_chat_persistent_states': onPrune?.(args.dto); return;
-        case 'copy_agent_chat_persistent_states': stateCopies.push(args.dto); return;
+        case 'chat_api_handle':
+            if (args?.request?.action === 'get_character_integrity') {
+                return readHeader(args.request.fileName).chat_metadata?.integrity ?? null;
+            }
+            return hostInvoke(command, args, options);
+        case 'agent_run_handle':
+            if (args?.request?.action === 'prune_chat_persistent_states') {
+                onPrune?.(args.request.dto);
+                return;
+            }
+            if (args?.request?.action === 'copy_chat_persistent_states') {
+                stateCopies.push(args.request.dto);
+                return;
+            }
+            return hostInvoke(command, args, options);
         case 'begin_chat_commit': {
             const sessionId = String(nextHandle++);
             sessions.set(sessionId, { ...args, source: swipeSources.get(args.operation.coldSourceId), frames: [] });

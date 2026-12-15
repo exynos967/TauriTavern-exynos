@@ -1,135 +1,109 @@
 use std::sync::Arc;
+
+use serde::Deserialize;
+use serde_json::Value;
 use tauri::State;
 
 use crate::app::AppState;
-use crate::presentation::commands::helpers::{log_command, map_command_error};
+use crate::presentation::commands::helpers::{log_command, map_command_error, to_json_value};
 use crate::presentation::errors::CommandError;
 use tt_application::dto::agent_dto::{
-    AgentDeleteSessionDto, AgentListSessionsResultDto, AgentPrepareSessionRunDto,
-    AgentPrepareSessionRunResultDto, AgentReadSessionDto, AgentReadSessionResultDto,
-    AgentRenameSessionDto, AgentSaveProfileDto, AgentSessionProfileResultDto,
-    AgentSessionResultDto, AgentSessionRunHandleDto, AgentStartSessionRunDto,
+    AgentDeleteSessionDto, AgentPrepareSessionRunDto, AgentReadSessionDto, AgentRenameSessionDto,
+    AgentSaveProfileDto, AgentStartSessionRunDto,
 };
 
-#[tauri::command]
-pub async fn load_agent_session_profile(
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentSessionProfileResultDto, CommandError> {
-    log_command("load_agent_session_profile");
-    app_state
-        .services
-        .agent_runtime_service
-        .load_session_profile()
-        .await
-        .map_err(map_command_error("Failed to load Session profile"))
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AgentSessionRequest {
+    LoadProfile,
+    SaveProfile { dto: Box<AgentSaveProfileDto> },
+    Create,
+    List,
+    Rename { dto: AgentRenameSessionDto },
+    Delete { dto: AgentDeleteSessionDto },
+    Read { dto: AgentReadSessionDto },
+    PrepareRun { dto: Box<AgentPrepareSessionRunDto> },
+    StartRun { dto: Box<AgentStartSessionRunDto> },
 }
 
 #[tauri::command]
-pub async fn save_agent_session_profile(
-    dto: AgentSaveProfileDto,
+pub async fn agent_session_handle(
+    request: AgentSessionRequest,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("save_agent_session_profile");
-    app_state
-        .services
-        .agent_runtime_service
-        .save_session_profile(dto)
-        .await
-        .map_err(map_command_error("Failed to save Session profile"))
-}
-
-#[tauri::command]
-pub async fn create_agent_session(
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentSessionResultDto, CommandError> {
-    log_command("create_agent_session");
-    app_state
-        .services
-        .agent_runtime_service
-        .create_session()
-        .await
-        .map_err(map_command_error("Failed to create Agent Session"))
-}
-
-#[tauri::command]
-pub async fn list_agent_sessions(
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentListSessionsResultDto, CommandError> {
-    log_command("list_agent_sessions");
-    app_state
-        .services
-        .agent_runtime_service
-        .list_sessions()
-        .await
-        .map_err(map_command_error("Failed to list Agent Sessions"))
-}
-
-#[tauri::command]
-pub async fn rename_agent_session(
-    dto: AgentRenameSessionDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentSessionResultDto, CommandError> {
-    log_command("rename_agent_session");
-    app_state
-        .services
-        .agent_runtime_service
-        .rename_session(dto)
-        .await
-        .map_err(map_command_error("Failed to rename Agent Session"))
-}
-
-#[tauri::command]
-pub async fn delete_agent_session(
-    dto: AgentDeleteSessionDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("delete_agent_session");
-    app_state
-        .services
-        .agent_runtime_service
-        .delete_session(dto)
-        .await
-        .map_err(map_command_error("Failed to delete Agent Session"))
-}
-
-#[tauri::command]
-pub async fn read_agent_session(
-    dto: AgentReadSessionDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentReadSessionResultDto, CommandError> {
-    log_command("read_agent_session");
-    app_state
-        .services
-        .agent_runtime_service
-        .read_session(dto)
-        .await
-        .map_err(map_command_error("Failed to read Agent Session"))
-}
-
-#[tauri::command]
-pub async fn prepare_agent_session_run(
-    dto: AgentPrepareSessionRunDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentPrepareSessionRunResultDto, CommandError> {
-    log_command("prepare_agent_session_run");
-    app_state
-        .services
-        .agent_runtime_service
-        .prepare_session_run(dto)
-        .await
-        .map_err(map_command_error("Failed to prepare Agent Session run"))
-}
-
-#[tauri::command]
-pub async fn start_agent_session_run(
-    dto: AgentStartSessionRunDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentSessionRunHandleDto, CommandError> {
-    log_command("start_agent_session_run");
-    app_state
-        .services
-        .agent_runtime_service
-        .start_session_run(dto)
-        .await
-        .map_err(map_command_error("Failed to start Agent Session run"))
+) -> Result<Value, CommandError> {
+    let service = &app_state.services.agent_runtime_service;
+    match request {
+        AgentSessionRequest::LoadProfile => {
+            log_command("agent_session_handle:load_profile");
+            let result = service
+                .load_session_profile()
+                .await
+                .map_err(map_command_error("Failed to load Session profile"))?;
+            to_json_value(result)
+        }
+        AgentSessionRequest::SaveProfile { dto } => {
+            log_command("agent_session_handle:save_profile");
+            service
+                .save_session_profile(*dto)
+                .await
+                .map_err(map_command_error("Failed to save Session profile"))?;
+            Ok(Value::Null)
+        }
+        AgentSessionRequest::Create => {
+            log_command("agent_session_handle:create");
+            let session = service
+                .create_session()
+                .await
+                .map_err(map_command_error("Failed to create Agent Session"))?;
+            to_json_value(session)
+        }
+        AgentSessionRequest::List => {
+            log_command("agent_session_handle:list");
+            let list = service
+                .list_sessions()
+                .await
+                .map_err(map_command_error("Failed to list Agent Sessions"))?;
+            to_json_value(list)
+        }
+        AgentSessionRequest::Rename { dto } => {
+            log_command("agent_session_handle:rename");
+            let session = service
+                .rename_session(dto)
+                .await
+                .map_err(map_command_error("Failed to rename Agent Session"))?;
+            to_json_value(session)
+        }
+        AgentSessionRequest::Delete { dto } => {
+            log_command("agent_session_handle:delete");
+            service
+                .delete_session(dto)
+                .await
+                .map_err(map_command_error("Failed to delete Agent Session"))?;
+            Ok(Value::Null)
+        }
+        AgentSessionRequest::Read { dto } => {
+            log_command("agent_session_handle:read");
+            let session = service
+                .read_session(dto)
+                .await
+                .map_err(map_command_error("Failed to read Agent Session"))?;
+            to_json_value(session)
+        }
+        AgentSessionRequest::PrepareRun { dto } => {
+            log_command("agent_session_handle:prepare_run");
+            let prepared = service
+                .prepare_session_run(*dto)
+                .await
+                .map_err(map_command_error("Failed to prepare Agent Session run"))?;
+            to_json_value(prepared)
+        }
+        AgentSessionRequest::StartRun { dto } => {
+            log_command("agent_session_handle:start_run");
+            let handle = service
+                .start_session_run(*dto)
+                .await
+                .map_err(map_command_error("Failed to start Agent Session run"))?;
+            to_json_value(handle)
+        }
+    }
 }

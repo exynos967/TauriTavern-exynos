@@ -371,9 +371,11 @@ test('api.agent.startRunWithPromptSnapshot refreshes Model Target LLM connection
     };
     const { agent } = await installHarness({
         safeInvoke: async (command, args) => {
-            sequence.push(command);
-            if (command === 'load_agent_profile') {
-                assert.equal(args.dto.profileId, 'writer');
+            const action = args?.request?.action;
+            const dto = args?.request?.dto;
+            sequence.push(action ? `${command}:${action}` : command);
+            if (command === 'agent_profile_handle' && action === 'load_profile') {
+                assert.equal(dto.profileId, 'writer');
                 return {
                     profile: {
                         model: {
@@ -391,11 +393,11 @@ test('api.agent.startRunWithPromptSnapshot refreshes Model Target LLM connection
                     },
                 };
             }
-            if (command === 'start_agent_run') {
-                assert.equal(args.dto.stableChatId, ' stable-chat-1\n');
+            if (command === 'agent_run_handle' && action === 'start_run') {
+                assert.equal(dto.stableChatId, ' stable-chat-1\n');
                 return { runId: 'run-model-target' };
             }
-            if (command === 'read_agent_run_events') {
+            if (command === 'agent_run_handle' && action === 'read_events') {
                 return {
                     events: [{
                         id: 'evt-terminal',
@@ -444,9 +446,9 @@ test('api.agent.startRunWithPromptSnapshot refreshes Model Target LLM connection
     assert.deepEqual(handle, { runId: 'run-model-target' });
     assert.equal(savedConnections.length, 1);
     assert.equal(savedConnections[0].auth.secretRef.id, 'secret-current');
-    assert.ok(sequence.indexOf('llm_connections.save') < sequence.indexOf('start_agent_run'));
+    assert.ok(sequence.indexOf('llm_connections.save') < sequence.indexOf('agent_run_handle:start_run'));
     await waitFor(() => sequence.includes('stream_agent_run_live_projection'));
-    await waitFor(() => sequence.includes('read_agent_run_events'));
+    await waitFor(() => sequence.includes('agent_run_handle:read_events'));
 });
 
 
@@ -465,18 +467,20 @@ test('Agent startup asks once for missing persist, preserves the input, and prop
             let subscriptions = 0;
             const { agent } = await installHarness({
                 safeInvoke: async (command, args) => {
-                    if (command === 'load_agent_profile') return { profile: { preset: { mode: 'ref' } } };
-                    if (command === 'start_agent_run') {
-                        starts.push(structuredClone(args.dto));
+                    const action = args?.request?.action;
+                    const dto = args?.request?.dto;
+                    if (command === 'agent_profile_handle' && action === 'load_profile') return { profile: { preset: { mode: 'ref' } } };
+                    if (command === 'agent_run_handle' && action === 'start_run') {
+                        starts.push(structuredClone(dto));
                         if (starts.length === 1) throw new Error(scenario.error);
                         if (scenario.retryError) throw new Error(scenario.retryError);
                         return { runId: 'run-empty-persist' };
                     }
-                    if (command === 'read_agent_run_events') {
+                    if (command === 'agent_run_handle' && action === 'read_events') {
                         subscriptions += 1;
                         return { events: [{ seq: 1, type: 'run_completed', payload: {} }] };
                     }
-                    if (command === 'finish_agent_run_presentation') return;
+                    if (command === 'agent_run_handle' && action === 'finish_run_presentation') return;
                     throw new Error(`Unexpected command ${command}`);
                 },
             });
@@ -531,21 +535,27 @@ test('api.agent.submitGuidance forwards camelCase DTO and fails fast on invalid 
 
     assert.deepEqual(calls, [
         {
-            command: 'submit_agent_run_guidance',
+            command: 'agent_run_handle',
             args: {
-                dto: {
-                    runId: 'run_guidance',
-                    text: 'Keep the ending restrained.',
-                    clientGuidanceId: 'client-guidance-1',
+                request: {
+                    action: 'submit_guidance',
+                    dto: {
+                        runId: 'run_guidance',
+                        text: 'Keep the ending restrained.',
+                        clientGuidanceId: 'client-guidance-1',
+                    },
                 },
             },
         },
         {
-            command: 'submit_agent_run_guidance',
+            command: 'agent_run_handle',
             args: {
-                dto: {
-                    runId: 'run_guidance',
-                    text: 'No client id.',
+                request: {
+                    action: 'submit_guidance',
+                    dto: {
+                        runId: 'run_guidance',
+                        text: 'No client id.',
+                    },
                 },
             },
         },
@@ -570,7 +580,7 @@ test('api.agent.readTaskDetail requests result content explicitly and rejects in
     const { agent, calls } = await installHarness();
     await agent.readTaskDetail({ runId: ' run-1 ', taskId: ' task-1 ' });
     await agent.readTaskDetail({ runId: 'run-1', taskId: 'task-1', includeResult: true });
-    assert.deepEqual(calls.map(call => call.args.dto), [
+    assert.deepEqual(calls.map(call => call.args.request.dto), [
         { runId: 'run-1', taskId: 'task-1', includeResult: false },
         { runId: 'run-1', taskId: 'task-1', includeResult: true },
     ]);
@@ -793,7 +803,9 @@ test('agent live write reuses auto checkpoints and stops after the first explici
         stableChatId: 'stable-live-commit',
         generationType: 'normal',
         safeInvoke: async (command, args) => {
-            if (command === 'resolve_agent_chat_commit') resolutions.push(args.dto);
+            if (command === 'agent_run_handle' && args?.request?.action === 'resolve_chat_commit') {
+                resolutions.push(args.request.dto);
+            }
         },
         readWorkspaceFile: async () => files.shift(),
         subscribe(_runId, handler) {
@@ -878,7 +890,9 @@ test('agent live write emits generated-message events once when commit persisten
         stableChatId: 'stable-live-persist-failure',
         generationType: 'normal',
         safeInvoke: async (command, args) => {
-            if (command === 'resolve_agent_chat_commit') resolutions.push(args.dto);
+            if (command === 'agent_run_handle' && args?.request?.action === 'resolve_chat_commit') {
+                resolutions.push(args.request.dto);
+            }
         },
         readWorkspaceFile: async () => workspaceFile('draft'),
         subscribe(_runId, handler) {
@@ -997,8 +1011,8 @@ test('agent chat commit bridge runs generated output cleanup before saving', asy
     attachHostCommitBridge({
         runId: 'run-commit-cleanup',
         safeInvoke: async (command, args) => {
-            if (command === 'resolve_agent_chat_commit') {
-                resolutions.shift()(args);
+            if (command === 'agent_run_handle' && args?.request?.action === 'resolve_chat_commit') {
+                resolutions.shift()(args.request);
             }
             return {};
         },
@@ -1060,8 +1074,8 @@ test('agent chat commit bridge preserves applied reasoning across a persistence 
     attachHostCommitBridge({
         runId: 'run-commit-append-cleanup',
         safeInvoke: async (command, args) => {
-            if (command === 'resolve_agent_chat_commit') {
-                resolutions.shift()(args);
+            if (command === 'agent_run_handle' && args?.request?.action === 'resolve_chat_commit') {
+                resolutions.shift()(args.request);
             }
             return {};
         },
@@ -1208,7 +1222,7 @@ test('Agent presentation survives a stop and reload without duplicating text or 
     let resolveCommit;
     const attach = presentation => attachHostCommitBridge({
         runId: 'run-resume', chatRef, stableChatId: 'stable-story', generationType: 'normal', presentation,
-        safeInvoke: async (_command, args) => { resolveCommit(args.dto); },
+        safeInvoke: async (_command, args) => { resolveCommit(args.request.dto); },
         readWorkspaceFile: async ({ path: filePath }) => workspaceFile(filePath === 'first' ? '[join' : 'ed]', filePath),
         readModelTurn: async ({ round }) => ({ reasoning: [{ text: `reason ${round}`, truncated: false }] }),
         subscribe(_runId, callback) { listener = callback; return () => {}; },
@@ -1331,20 +1345,22 @@ test('Agent resume attaches from its returned cursor and saves completed present
     const saved = new Promise(resolve => { finished = resolve; });
     const { agent } = await installHarness({ script, safeInvoke: async (command, args) => {
         calls.push({ command, args });
-        if (command === 'read_agent_run_checkpoint') return {
+        const action = args?.request?.action;
+        const dto = args?.request?.dto;
+        if (command === 'agent_run_handle' && action === 'read_run_checkpoint') return {
             run: { runId: 'run-resume', generationType: 'swipe', status: 'cancelled' },
             terminalSeq: 10, presentation, nextStep: 'model', blockedReason: null,
         };
-        if (command === 'resume_agent_run') return { runId: 'run-resume', generationType: 'swipe', afterSeq: 10 };
-        if (command === 'read_agent_run_events') {
-            assert.equal(args.dto.afterSeq, 10);
+        if (command === 'agent_run_handle' && action === 'resume_run') return { runId: 'run-resume', generationType: 'swipe', afterSeq: 10 };
+        if (command === 'agent_run_handle' && action === 'read_events') {
+            assert.equal(dto.afterSeq, 10);
             return { events: [
                 { runId: 'run-resume', seq: 11, type: 'run_resumed' },
                 { runId: 'run-resume', seq: 12, type: 'model_completed', payload: { round: 4, hasReasoning: true, reasoningChars: 17 } },
                 { runId: 'run-resume', seq: 13, type: 'run_completed' },
             ] };
         }
-        if (command === 'finish_agent_run_presentation') { finished(args.dto); return; }
+        if (command === 'agent_run_handle' && action === 'finish_run_presentation') { finished(dto); return; }
         throw new Error(`Unexpected command ${command}`);
     } });
     window.__TAURITAVERN__.api.chat = {
@@ -1356,13 +1372,13 @@ test('Agent resume attaches from its returned cursor and saves completed present
     const settling = agent.settleChatPresentation(handle);
     const checkpoint = await saved;
     await settling;
-    assert.equal(calls.filter(call => call.command === 'read_agent_run_checkpoint').length, 1);
+    assert.equal(calls.filter(call => call.command === 'agent_run_handle' && call.args?.request?.action === 'read_run_checkpoint').length, 1);
     assert.equal(checkpoint.terminalSeq, 13);
     assert.equal(checkpoint.presentation.generationType, 'swipe');
     assert.deepEqual(checkpoint.presentation.chatRef, chatRef);
     assert.deepEqual(checkpoint.presentation.reasoning.turns, [{ invocationId: 'inv_root', round: 4, maxChars: 17 }]);
-    assert.equal(calls.filter(call => call.command === 'finish_agent_run_presentation').length, 1);
-    assert.deepEqual(calls.find(call => call.command === 'resume_agent_run').args.dto, {
+    assert.equal(calls.filter(call => call.command === 'agent_run_handle' && call.args?.request?.action === 'finish_run_presentation').length, 1);
+    assert.deepEqual(calls.find(call => call.command === 'agent_run_handle' && call.args?.request?.action === 'resume_run').args.request.dto, {
         runId: 'run-resume', expectedTerminalSeq: 10, chatRef, stableChatId: ' stable-story\n', hostPresentation: true,
     });
 });
@@ -1386,16 +1402,18 @@ test('Agent output revision reads the selected reply and passes its current text
     };
     let admitted;
     const { agent } = await installHarness({ script, safeInvoke: async (command, args) => {
-        if (command === 'read_agent_run_checkpoint') {
-            assert.equal(args.dto.runId, 'selected-run');
+        const action = args?.request?.action;
+        const dto = args?.request?.dto;
+        if (command === 'agent_run_handle' && action === 'read_run_checkpoint') {
+            assert.equal(dto.runId, 'selected-run');
             return { run: { runId: 'selected-run', generationType: 'swipe', status: 'completed' }, terminalSeq: 10, nextStep: 'finished', presentation };
         }
-        if (command === 'resume_agent_run') {
-            admitted = args.dto;
+        if (command === 'agent_run_handle' && action === 'resume_run') {
+            admitted = dto;
             return { runId: 'selected-run', generationType: 'swipe', afterSeq: 10 };
         }
-        if (command === 'read_agent_run_events') return { events: [{ seq: 11, type: 'run_completed' }] };
-        if (command === 'finish_agent_run_presentation') return;
+        if (command === 'agent_run_handle' && action === 'read_events') return { events: [{ seq: 11, type: 'run_completed' }] };
+        if (command === 'agent_run_handle' && action === 'finish_run_presentation') return;
         throw new Error(`Unexpected command ${command}`);
     } });
     window.__TAURITAVERN__.api.chat = {
@@ -1443,16 +1461,18 @@ test('Checkpoint publication can be retried through the Agent API after failure'
     };
     const attempted = [];
     const { agent } = await installHarness({ script, safeInvoke: async (command, args) => {
-        if (command === 'read_agent_run_checkpoint') return {
+        const action = args?.request?.action;
+        const dto = args?.request?.dto;
+        if (command === 'agent_run_handle' && action === 'read_run_checkpoint') return {
             run: { runId: 'run-save-retry', status: 'cancelled' },
             terminalSeq: 10, presentation, nextStep: 'model',
         };
-        if (command === 'resume_agent_run') return { runId: 'run-save-retry', afterSeq: 10 };
-        if (command === 'read_agent_run_events') return { events: [
+        if (command === 'agent_run_handle' && action === 'resume_run') return { runId: 'run-save-retry', afterSeq: 10 };
+        if (command === 'agent_run_handle' && action === 'read_events') return { events: [
             { runId: 'run-save-retry', seq: 11, type: 'run_completed' },
         ] };
-        if (command === 'finish_agent_run_presentation') {
-            attempted.push(structuredClone(args.dto));
+        if (command === 'agent_run_handle' && action === 'finish_run_presentation') {
+            attempted.push(structuredClone(dto));
             if (attempted.length === 1) throw new Error('temporary checkpoint storage failure');
             return;
         }

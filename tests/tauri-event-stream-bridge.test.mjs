@@ -25,15 +25,14 @@ async function createBridge() {
     let listenFailure = null;
 
     const bridge = createTauriEventStreamBridge({
-        safeInvoke: async (_command, args) => {
-            calls.push({ type: 'invoke', enabled: Boolean(args?.enabled) });
-            if (args?.enabled === false && disableGate) {
+        setEnabled: async (enabled) => {
+            calls.push({ type: 'invoke', enabled: Boolean(enabled) });
+            if (enabled === false && disableGate) {
                 const gate = disableGate;
                 disableGate = null;
                 await gate;
             }
         },
-        enableCommand: 'cmd',
         eventName: 'evt',
         listen: async (_eventName, handler) => {
             if (listenFailure) {

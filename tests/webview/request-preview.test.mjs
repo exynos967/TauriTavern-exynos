@@ -13,7 +13,7 @@ window.__TAURI__.core.invoke = async (command, args, options) => {
         handed.previewed = args.dto;
         return { source: 'custom', model: args.dto.model, endpoint: '/chat/completions', requestRaw: '{}', view: { request: {} } };
     }
-    if (command === 'list_legacy_mcp_tools') {
+    if (command === 'mcp_handle' && args?.request?.action === 'list_legacy_tools') {
         return {
             tools: [{
                 toolId: 'atlas/lookup', nativeName: 'lookup', serverDisplayName: 'Atlas',

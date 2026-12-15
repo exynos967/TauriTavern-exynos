@@ -30,12 +30,12 @@ export function registerSettingsRoutes(router, context, responses) {
         { path: '/api/settings/get-snapshots', command: 'get_settings_snapshots' },
         { path: '/api/settings/load-snapshot', command: 'load_settings_snapshot', args: ({ body }) => ({ name: body?.name || '' }), response: jsonBytesResponse },
         { path: '/api/settings/restore-snapshot', command: 'restore_settings_snapshot', args: ({ body }) => ({ name: body?.name || '' }), map: () => ({ result: 'ok' }) },
-        { path: '/api/secrets/settings', command: 'read_secret_settings' },
-        { path: '/api/secrets/find', command: 'find_secret', args: ({ body }) => ({ dto: { key: body?.key || '', id: body?.id || null } }), map: result => result || { value: '' } },
-        { path: '/api/secrets/write', command: 'write_secret', args: ({ body }) => ({ dto: { key: body?.key || '', value: body?.value || '', label: body?.label ?? null } }), after: onSecretChange, map: id => ({ id }) },
-        { path: '/api/secrets/delete', command: 'delete_secret', args: ({ body }) => ({ dto: { key: body?.key || '', id: body?.id || null } }), after: onSecretChange, ok: true },
-        { path: '/api/secrets/rotate', command: 'rotate_secret', args: ({ body }) => ({ dto: { key: body?.key || '', id: body?.id || '' } }), after: onSecretChange, ok: true },
-        { path: '/api/secrets/rename', command: 'rename_secret', args: ({ body }) => ({ dto: { key: body?.key || '', id: body?.id || '', label: body?.label || '' } }), ok: true },
+        { path: '/api/secrets/settings', command: 'secret_handle', args: () => ({ request: { action: 'read_settings' } }) },
+        { path: '/api/secrets/find', command: 'secret_handle', args: ({ body }) => ({ request: { action: 'find', dto: { key: body?.key || '', id: body?.id || null } } }), map: result => result || { value: '' } },
+        { path: '/api/secrets/write', command: 'secret_handle', args: ({ body }) => ({ request: { action: 'write', dto: { key: body?.key || '', value: body?.value || '', label: body?.label ?? null } } }), after: onSecretChange, map: id => ({ id }) },
+        { path: '/api/secrets/delete', command: 'secret_handle', args: ({ body }) => ({ request: { action: 'delete', dto: { key: body?.key || '', id: body?.id || null } } }), after: onSecretChange, ok: true },
+        { path: '/api/secrets/rotate', command: 'secret_handle', args: ({ body }) => ({ request: { action: 'rotate', dto: { key: body?.key || '', id: body?.id || '' } } }), after: onSecretChange, ok: true },
+        { path: '/api/secrets/rename', command: 'secret_handle', args: ({ body }) => ({ request: { action: 'rename', dto: { key: body?.key || '', id: body?.id || '', label: body?.label || '' } } }), ok: true },
         {
             path: '/api/presets/save',
             command: 'save_preset',
@@ -66,7 +66,7 @@ export function registerSettingsRoutes(router, context, responses) {
 
     router.post('/api/secrets/read', async () => {
         try {
-            return jsonResponse((await context.safeInvoke('read_secret_state')) || {});
+            return jsonResponse((await context.safeInvoke('secret_handle', { request: { action: 'read_state' } })) || {});
         } catch (error) {
             console.warn('Failed to read secret state:', error);
             return jsonResponse({ error: 'secret_state_unavailable' }, 503);
@@ -75,7 +75,7 @@ export function registerSettingsRoutes(router, context, responses) {
 
     router.post('/api/secrets/view', async () => {
         try {
-            return jsonResponse((await context.safeInvoke('view_secrets')) || {});
+            return jsonResponse((await context.safeInvoke('secret_handle', { request: { action: 'view' } })) || {});
         } catch {
             return jsonResponse({ error: 'Forbidden' }, 403);
         }

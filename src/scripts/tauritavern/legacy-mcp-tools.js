@@ -72,11 +72,14 @@ async function callLegacyMcpTool(binding, argumentsJson, signal, { invokeCommand
 
     const executionCallId = createExecutionCallId();
     const cancel = () => {
-        void invokeCommand('cancel_legacy_mcp_tool_call', { dto: { executionCallId } })
-            .catch(error => console.debug('Failed to stop Legacy MCP tool call:', error));
+        void invokeCommand('mcp_handle', {
+            request: { action: 'cancel_legacy_tool_call', dto: { executionCallId } },
+        }).catch(error => console.debug('Failed to stop Legacy MCP tool call:', error));
     };
 
-    await invokeCommand('start_legacy_mcp_tool_call', { dto: { executionCallId } });
+    await invokeCommand('mcp_handle', {
+        request: { action: 'start_legacy_tool_call', dto: { executionCallId } },
+    });
     if (signal?.aborted) {
         cancel();
         throw abortError(signal.reason);
@@ -87,13 +90,16 @@ async function callLegacyMcpTool(binding, argumentsJson, signal, { invokeCommand
     }
     let outcome;
     try {
-        outcome = await invokeCommand('call_legacy_mcp_tool', {
-            dto: {
-                executionCallId,
-                toolId: binding.toolId,
-                argumentsJson,
+        outcome = await invokeCommand('mcp_network_handle', {
+            request: {
+                action: 'call_legacy_tool',
+                dto: {
+                    executionCallId,
+                    toolId: binding.toolId,
+                    argumentsJson,
+                },
+                locale,
             },
-            locale,
         });
     } catch (error) {
         cancel();
@@ -236,7 +242,9 @@ export async function createLegacyMcpGenerationContext({
     invokeCommand = hostSafeInvoke,
     createExecutionCallId = () => globalThis.crypto.randomUUID(),
 }) {
-    const resolution = await invokeCommand('list_legacy_mcp_tools');
+    const resolution = await invokeCommand('mcp_handle', {
+        request: { action: 'list_legacy_tools' },
+    });
     if (!Array.isArray(resolution?.tools) || !Array.isArray(resolution?.diagnostics)) {
         throw new Error('list_legacy_mcp_tools returned an invalid resolution');
     }

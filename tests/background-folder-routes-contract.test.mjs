@@ -13,8 +13,9 @@ function createResourceRouter(context) {
 
 test('/api/backgrounds/folders preserves upstream folder payload shape', async () => {
     const router = createResourceRouter({
-        safeInvoke: async (command) => {
-            assert.equal(command, 'get_background_folders');
+        safeInvoke: async (command, args) => {
+            assert.equal(command, 'image_metadata_handle');
+            assert.equal(args.request.action, 'get_background_folders');
             return {
                 folders: [{ id: 'folder-1', name: 'Scenes', thumbnailFile: 'a.png' }],
                 imageFolderMap: { 'a.png': ['folder-1'] },
@@ -42,7 +43,8 @@ test('/api/image-metadata/folders/update maps thumbnailFile to Rust dto field', 
     const router = createResourceRouter({
         safeInvoke: async (command, args) => {
             calls.push({ command, args });
-            return { id: args.dto.id, name: args.dto.name, thumbnailFile: args.dto.thumbnail_file };
+            const dto = args.request.dto;
+            return { id: dto.id, name: dto.name, thumbnailFile: dto.thumbnail_file };
         },
     });
 
@@ -56,8 +58,8 @@ test('/api/image-metadata/folders/update maps thumbnailFile to Rust dto field', 
     assert.ok(response);
     assert.equal(response.status, 200);
     assert.deepEqual(calls, [{
-        command: 'update_image_metadata_folder',
-        args: { dto: { id: 'folder-1', name: 'Scenes', thumbnail_file: 'a.png' } },
+        command: 'image_metadata_handle',
+        args: { request: { action: 'update_folder', dto: { id: 'folder-1', name: 'Scenes', thumbnail_file: 'a.png' } } },
     }]);
     assert.deepEqual(await response.json(), { id: 'folder-1', name: 'Scenes', thumbnailFile: 'a.png' });
 });
@@ -81,8 +83,8 @@ test('/api/image-metadata/folders/set-thumbnails maps batch updates', async () =
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { ok: true });
     assert.deepEqual(calls, [{
-        command: 'set_image_metadata_folder_thumbnails',
-        args: { dto: { updates: [{ id: 'folder-1', thumbnail_file: 'a.png' }] } },
+        command: 'image_metadata_handle',
+        args: { request: { action: 'set_folder_thumbnails', dto: { updates: [{ id: 'folder-1', thumbnail_file: 'a.png' }] } } },
     }]);
 });
 
@@ -118,7 +120,7 @@ test('/api/backgrounds/upload leaves filename sanitization to Rust storage bound
         },
         async safeInvoke(command, args) {
             calls.push({ command, args });
-            assert.notEqual(command, 'sanitize_filename');
+            assert.notEqual(command, 'user_file_handle');
             assert.equal(command, 'upload_background_from_path');
             assert.deepEqual(args, {
                 filename: 'CON ',

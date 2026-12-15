@@ -29,8 +29,9 @@ function toolNames(toolData) {
 }
 
 async function createContext({ tools = [descriptor], invokeCommand, createExecutionCallId } = {}) {
-    const command = invokeCommand ?? (async name => {
-        assert.equal(name, 'list_legacy_mcp_tools');
+    const command = invokeCommand ?? (async (name, args) => {
+        assert.equal(name, 'mcp_handle');
+        assert.equal(args?.request?.action, 'list_legacy_tools');
         return { tools, diagnostics: [] };
     });
     return createLegacyMcpGenerationContext({
@@ -43,8 +44,9 @@ async function createContext({ tools = [descriptor], invokeCommand, createExecut
 test('one root descriptor snapshot creates fresh round aliases from the current local tool view', async () => {
     let listCalls = 0;
     const context = await createContext({
-        invokeCommand: async command => {
-            assert.equal(command, 'list_legacy_mcp_tools');
+        invokeCommand: async (command, args) => {
+            assert.equal(command, 'mcp_handle');
+            assert.equal(args?.request?.action, 'list_legacy_tools');
             listCalls += 1;
             return {
                 tools: [
@@ -152,10 +154,10 @@ test('MCP execution uses a fresh executionCallId and preserves complete known/no
         createExecutionCallId: () => `execution-${++ordinal}`,
         invokeCommand: async (command, args) => {
             calls.push({ command, args });
-            if (command === 'list_legacy_mcp_tools') {
+            if (command === 'mcp_handle' && args?.request?.action === 'list_legacy_tools') {
                 return { tools: [descriptor], diagnostics: [] };
             }
-            if (command === 'call_legacy_mcp_tool') {
+            if (command === 'mcp_network_handle' && args?.request?.action === 'call_legacy_tool') {
                 return outcome;
             }
         },
@@ -173,18 +175,21 @@ test('MCP execution uses a fresh executionCallId and preserves complete known/no
     assert.deepEqual(success, { result: JSON.stringify(outcome, null, 2), error: false });
     assert.deepEqual(calls, [
         {
-            command: 'start_legacy_mcp_tool_call',
-            args: { dto: { executionCallId: 'execution-1' } },
+            command: 'mcp_handle',
+            args: { request: { action: 'start_legacy_tool_call', dto: { executionCallId: 'execution-1' } } },
         },
         {
-            command: 'call_legacy_mcp_tool',
+            command: 'mcp_network_handle',
             args: {
-                dto: {
-                    executionCallId: 'execution-1',
-                    toolId: descriptor.toolId,
-                    argumentsJson: '{"value":42}',
+                request: {
+                    action: 'call_legacy_tool',
+                    dto: {
+                        executionCallId: 'execution-1',
+                        toolId: descriptor.toolId,
+                        argumentsJson: '{"value":42}',
+                    },
+                    locale: 'zh-cn',
                 },
-                locale: 'zh-cn',
             },
         },
     ]);
@@ -220,10 +225,10 @@ test('Abort and OutcomeUnknown terminate without fabricating a tool result', asy
         createExecutionCallId: () => `execution-${++ordinal}`,
         invokeCommand: async (command, args) => {
             calls.push({ command, args });
-            if (command === 'list_legacy_mcp_tools') {
+            if (command === 'mcp_handle' && args?.request?.action === 'list_legacy_tools') {
                 return { tools: [descriptor], diagnostics: [] };
             }
-            if (command === 'call_legacy_mcp_tool') {
+            if (command === 'mcp_network_handle' && args?.request?.action === 'call_legacy_tool') {
                 return remoteOutcome;
             }
         },
@@ -263,16 +268,16 @@ test('Abort and OutcomeUnknown terminate without fabricating a tool result', asy
         argumentsJson: '{}',
         signal: cancelled.signal,
     });
-    while (!calls.some(call => call.command === 'call_legacy_mcp_tool')) {
+    while (!calls.some(call => call.command === 'mcp_network_handle' && call.args?.request?.action === 'call_legacy_tool')) {
         await Promise.resolve();
     }
     cancelled.abort('stop');
     resolveRemote({ outcome: 'not_sent', code: 'mcp.call_cancelled_before_send', message: 'cancelled' });
     await assert.rejects(cancelledCall, error => error.name === 'AbortError');
-    assert.deepEqual(calls.map(call => call.command), [
-        'start_legacy_mcp_tool_call',
-        'call_legacy_mcp_tool',
-        'cancel_legacy_mcp_tool_call',
+    assert.deepEqual(calls.map(call => `${call.command}:${call.args.request.action}`), [
+        'mcp_handle:start_legacy_tool_call',
+        'mcp_network_handle:call_legacy_tool',
+        'mcp_handle:cancel_legacy_tool_call',
     ]);
 
     calls.length = 0;
@@ -284,7 +289,7 @@ test('Abort and OutcomeUnknown terminate without fabricating a tool result', asy
         argumentsJson: '{}',
         signal: knownAfterAbort.signal,
     });
-    while (!calls.some(call => call.command === 'call_legacy_mcp_tool')) {
+    while (!calls.some(call => call.command === 'mcp_network_handle' && call.args?.request?.action === 'call_legacy_tool')) {
         await Promise.resolve();
     }
     knownAfterAbort.abort('stop');

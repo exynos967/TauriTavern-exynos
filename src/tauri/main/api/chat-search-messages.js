@@ -15,12 +15,15 @@ export function createChatSearchMessages({ safeInvoke, normalized }) {
             throw new Error('limit must be greater than 0');
         }
 
-        return safeInvoke('search_chat_messages', {
-            target: normalized,
-            query: {
-                query,
-                limit,
-                filters: options?.filters,
+        return safeInvoke('chat_api_handle', {
+            request: {
+                action: 'search_messages',
+                target: normalized,
+                query: {
+                    query,
+                    limit,
+                    filters: options?.filters,
+                },
             },
         });
     };

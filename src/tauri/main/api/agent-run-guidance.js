@@ -16,11 +16,14 @@ export function createAgentRunGuidanceApi({ safeInvoke }) {
         }
         const clientGuidanceId = normalizeOptionalString(input.clientGuidanceId ?? input.client_guidance_id);
 
-        return safeInvoke('submit_agent_run_guidance', {
-            dto: {
-                runId,
-                text,
-                ...(clientGuidanceId ? { clientGuidanceId } : {}),
+        return safeInvoke('agent_run_handle', {
+            request: {
+                action: 'submit_guidance',
+                dto: {
+                    runId,
+                    text,
+                    ...(clientGuidanceId ? { clientGuidanceId } : {}),
+                },
             },
         });
     }

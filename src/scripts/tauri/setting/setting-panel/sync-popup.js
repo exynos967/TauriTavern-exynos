@@ -253,6 +253,11 @@ function ensureArray(value, commandName) {
 }
 
 function createSyncClient() {
+    const syncInvoke = (action, fields = {}) => invoke('sync_handle', { request: { action, ...fields } });
+    const pairingInvoke = (action, fields = {}) => invoke('sync_pairing_handle', {
+        request: { action, ...fields, locale: getCurrentLocale() },
+    });
+
     return {
         async loadState() {
             const [
@@ -263,12 +268,12 @@ function createSyncClient() {
                 rawAutomationConfig,
                 rawAutomationStatus,
             ] = await Promise.all([
-                invoke('lan_sync_get_status'),
-                invoke('lan_sync_list_devices'),
-                invoke('tt_sync_list_servers'),
-                invoke('sync_get_dataset_catalog'),
-                invoke('sync_automation_get_config'),
-                invoke('sync_automation_get_status'),
+                syncInvoke('lan_get_status'),
+                syncInvoke('lan_list_devices'),
+                syncInvoke('tt_list_servers'),
+                syncInvoke('get_dataset_catalog'),
+                syncInvoke('automation_get_config'),
+                syncInvoke('automation_get_status'),
             ]);
             const status = normalizeStatus(rawStatus);
             const datasetCatalog = normalizeDatasetCatalog(rawCatalog);
@@ -284,31 +289,31 @@ function createSyncClient() {
                 servers: ensureArray(rawServers, 'tt_sync_list_servers').map(normalizeTtSyncServer),
             };
         },
-        startLanServer: () => invoke('lan_sync_start_server'),
-        stopLanServer: () => invoke('lan_sync_stop_server'),
-        getLanPairingInfo: () => invoke('lan_sync_get_pairing_info').then(normalizePairingInfo),
-        discoverLanDevices: () => invoke('lan_sync_discover_devices').then(normalizeNearbyDevices),
+        startLanServer: () => syncInvoke('lan_start_server'),
+        stopLanServer: () => syncInvoke('lan_stop_server'),
+        getLanPairingInfo: () => syncInvoke('lan_get_pairing_info').then(normalizePairingInfo),
+        discoverLanDevices: () => syncInvoke('lan_discover_devices').then(normalizeNearbyDevices),
         async subscribeLanDevices(handler) {
             return listen('lan_sync:devices_changed', event => handler(normalizeNearbyDevices(event.payload)));
         },
-        pairLanDevice: (deviceId) => invoke('lan_sync_pair_device', { deviceId, locale: getCurrentLocale() }),
-        connectLanAddress: (address) => invoke('lan_sync_connect_address', { address, locale: getCurrentLocale() }),
-        setDeviceName: (name) => invoke('lan_sync_set_device_name', { name }),
-        requestLanPairing: (pairUri) => invoke('lan_sync_request_pairing', { pairUri, locale: getCurrentLocale() }),
-        removeLanDevice: (deviceId) => invoke('lan_sync_remove_device', { deviceId }),
-        pullLanDevice: (deviceId, options) => invoke('lan_sync_sync_from_device', { deviceId, options }),
-        pushLanDevice: (deviceId, options) => invoke('lan_sync_push_to_device', { deviceId, options }),
-        setLanSyncMode: (mode, persist) => invoke('lan_sync_set_sync_mode', { mode, persist }),
-        clearLanSyncModeOverride: () => invoke('lan_sync_clear_sync_mode_override'),
-        setOverwritePolicy: (overwritePolicy) => invoke('lan_sync_set_overwrite_policy', { overwritePolicy }),
-        pairTtSync: (pairUri) => invoke('tt_sync_pair', { pairUri, locale: getCurrentLocale() }),
-        removeTtSyncServer: (serverDeviceId) => invoke('tt_sync_remove_server', { serverDeviceId }),
-        pullTtSyncServer: (serverDeviceId, mode, options) => invoke('tt_sync_pull', { serverDeviceId, mode, options }),
-        pushTtSyncServer: (serverDeviceId, mode, options) => invoke('tt_sync_push', { serverDeviceId, mode, options }),
-        updateAutomationConfig: (config, syncSelection) => invoke('sync_automation_update_config', {
+        pairLanDevice: (deviceId) => pairingInvoke('lan_pair_device', { deviceId }),
+        connectLanAddress: (address) => pairingInvoke('lan_connect_address', { address }),
+        setDeviceName: (name) => syncInvoke('lan_set_device_name', { name }),
+        requestLanPairing: (pairUri) => pairingInvoke('lan_request_pairing', { pairUri }),
+        removeLanDevice: (deviceId) => syncInvoke('lan_remove_device', { deviceId }),
+        pullLanDevice: (deviceId, options) => syncInvoke('lan_sync_from_device', { deviceId, options }),
+        pushLanDevice: (deviceId, options) => syncInvoke('lan_push_to_device', { deviceId, options }),
+        setLanSyncMode: (mode, persist) => syncInvoke('lan_set_sync_mode', { mode, persist }),
+        clearLanSyncModeOverride: () => syncInvoke('lan_clear_sync_mode_override'),
+        setOverwritePolicy: (overwritePolicy) => syncInvoke('lan_set_overwrite_policy', { overwritePolicy }),
+        pairTtSync: (pairUri) => pairingInvoke('tt_pair', { pairUri }),
+        removeTtSyncServer: (serverDeviceId) => syncInvoke('tt_remove_server', { serverDeviceId }),
+        pullTtSyncServer: (serverDeviceId, mode, options) => syncInvoke('tt_pull', { serverDeviceId, mode, options }),
+        pushTtSyncServer: (serverDeviceId, mode, options) => syncInvoke('tt_push', { serverDeviceId, mode, options }),
+        updateAutomationConfig: (config, syncSelection) => syncInvoke('automation_update_config', {
             config: serializeAutomationConfig(config, syncSelection),
         }).then(normalizeAutomationConfig),
-        getAutomationStatus: () => invoke('sync_automation_get_status').then(normalizeAutomationStatus),
+        getAutomationStatus: () => syncInvoke('automation_get_status').then(normalizeAutomationStatus),
     };
 }
 

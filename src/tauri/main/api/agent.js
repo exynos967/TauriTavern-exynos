@@ -42,7 +42,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
     }
 
     async function restoreAssemblyBridges() {
-        const runs = await safeInvoke('list_active_agent_runs');
+        const runs = await safeInvoke('agent_run_handle', { request: { action: 'list_active_runs' } });
         for (const run of runs) attachAssemblyBridge(run);
     }
 
@@ -59,7 +59,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         const chatLength = (await loadScript()).chat.length;
         let handle;
         try {
-            handle = await safeInvoke('start_agent_run', { dto });
+            handle = await safeInvoke('agent_run_handle', { request: { action: 'start_run', dto } });
         } catch (error) {
             // Only a missing inherited version can be replaced by an explicit empty start.
             if (!/^(?:Bad request: |Not found: )?agent\.(?:persist_state_missing|persistent_state_not_found):/u.test(error.message)) {
@@ -70,7 +70,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
             }
             dto.persistBaseStateId = undefined;
             dto.options.startWithEmptyPersist = true;
-            handle = await safeInvoke('start_agent_run', { dto });
+            handle = await safeInvoke('agent_run_handle', { request: { action: 'start_run', dto } });
         }
         attachRunBridges(handle, dto, null, chatLength);
         return handle;
@@ -91,7 +91,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
             presentation,
             chatLength,
             finishPresentation: async dto => {
-                await safeInvoke('finish_agent_run_presentation', { dto });
+                await safeInvoke('agent_run_handle', { request: { action: 'finish_run_presentation', dto } });
                 commitBridges.delete(handle.runId);
             },
             subscribeLiveProjection: dto.options?.stream !== false
@@ -108,7 +108,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         runId = runId.trim();
         const pending = commitBridges.get(runId);
         if (pending?.terminalEvent) await settleHostCommitBridge(pending);
-        return safeInvoke('read_agent_run_checkpoint', { dto: { runId } });
+        return safeInvoke('agent_run_handle', { request: { action: 'read_run_checkpoint', dto: { runId } } });
     }
 
     async function resume({ runId, checkpoint = null, revisionGuidance = null } = {}) {
@@ -123,14 +123,14 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         const presentation = await restoreHostPresentation(runId, checkpoint.presentation, await loadScript(), revision);
         const chatRef = window.__TAURITAVERN__?.api?.chat?.current?.ref?.();
         const stableChatId = await resolveStableChatId(chatRef);
-        const handle = await safeInvoke('resume_agent_run', { dto: {
+        const handle = await safeInvoke('agent_run_handle', { request: { action: 'resume_run', dto: {
             runId,
             expectedTerminalSeq: checkpoint.terminalSeq,
             chatRef,
             stableChatId,
             hostPresentation: true,
             ...(revision ? { revision: { guidance: revisionGuidance, previousOutput: presentation.rawCommittedText } } : {}),
-        } });
+        } } });
         attachRunBridges(handle, {
             chatRef,
             stableChatId,
@@ -178,7 +178,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
     }
 
     async function copyChatPersistentStates(input) {
-        return safeInvoke('copy_agent_chat_persistent_states', { dto: input });
+        return safeInvoke('agent_run_handle', { request: { action: 'copy_chat_persistent_states', dto: input } });
     }
 
     async function settleChatPresentation({ runId }) {
@@ -252,9 +252,12 @@ async function normalizePromptSnapshotRunInput(input, { safeInvoke, ensureModelT
 
 async function loadRunProfile(profileId, safeInvoke) {
     const resolvedProfileId = normalizeOptionalString(profileId) || DEFAULT_AGENT_PROFILE_ID;
-    const result = await safeInvoke('load_agent_profile', {
-        dto: {
-            profileId: resolvedProfileId,
+    const result = await safeInvoke('agent_profile_handle', {
+        request: {
+            action: 'load_profile',
+            dto: {
+                profileId: resolvedProfileId,
+            },
         },
     });
     const profile = result?.profile;

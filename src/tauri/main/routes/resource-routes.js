@@ -16,11 +16,14 @@ export function registerResourceRoutes(router, context, responses) {
             return jsonResponse({ error: 'No folder specified' }, 400);
         }
         try {
-            const images = await context.safeInvoke('list_user_images', {
-                folder,
-                media_type: body?.type,
-                sort_field: body?.sortField,
-                sort_order: body?.sortOrder,
+            const images = await context.safeInvoke('user_image_handle', {
+                request: {
+                    action: 'list',
+                    folder,
+                    mediaType: body?.type,
+                    sortField: body?.sortField,
+                    sortOrder: body?.sortOrder,
+                },
             });
             return jsonResponse(Array.isArray(images) ? images : []);
         } catch (error) {
@@ -28,18 +31,22 @@ export function registerResourceRoutes(router, context, responses) {
         }
     }
 
-    async function folderPathMutation(command, body) {
+    async function folderPathMutation(action, body) {
         if (!Array.isArray(body?.paths)) {
             return jsonResponse({ error: '"paths" array is required.' }, 400);
         }
-        await context.safeInvoke(command, { dto: { id: body?.id || '', paths: body.paths } });
+        await context.safeInvoke('image_metadata_handle', {
+            request: { action, dto: { id: body?.id || '', paths: body.paths } },
+        });
         return jsonResponse({ ok: true });
     }
 
     router.post('/api/files/sanitize-filename', async ({ body }) => {
         const fileName = String(body?.fileName ?? '');
         if (!fileName) return textResponse('No fileName specified', 400);
-        const sanitized = await context.safeInvoke('sanitize_filename', { file_name: fileName });
+        const sanitized = await context.safeInvoke('user_file_handle', {
+            request: { action: 'sanitize_filename', fileName },
+        });
         return jsonResponse({ fileName: String(sanitized ?? '') });
     });
 
@@ -48,14 +55,16 @@ export function registerResourceRoutes(router, context, responses) {
         const data = String(body?.data || '').trim();
         if (!name) return jsonResponse({ error: 'No upload name specified' }, 400);
         if (!data) return jsonResponse({ error: 'No upload data specified' }, 400);
-        return jsonResponse((await context.safeInvoke('upload_user_file', { name, data_base64: data })) || {});
+        return jsonResponse((await context.safeInvoke('user_file_handle', {
+            request: { action: 'upload', name, dataBase64: data },
+        })) || {});
     });
 
     router.post('/api/files/delete', async ({ body }) => {
         const path = String(body?.path || '').trim();
         if (!path) return textResponse('No path specified', 400);
         try {
-            await context.safeInvoke('delete_user_file', { path });
+            await context.safeInvoke('user_file_handle', { request: { action: 'delete', path } });
             return jsonResponse({ ok: true });
         } catch (error) {
             if (commandErrorStatus(error) === 404) return textResponse('File not found', 404);
@@ -66,7 +75,7 @@ export function registerResourceRoutes(router, context, responses) {
     router.post('/api/files/verify', async ({ body }) => {
         if (!Array.isArray(body?.urls)) return textResponse('No URLs specified', 400);
         const urls = body.urls.map(url => String(url || '').trim()).filter(Boolean);
-        const verified = await context.safeInvoke('verify_user_files', { urls });
+        const verified = await context.safeInvoke('user_file_handle', { request: { action: 'verify', urls } });
         return jsonResponse(verified && typeof verified === 'object' ? verified : {});
     });
 
@@ -77,11 +86,14 @@ export function registerResourceRoutes(router, context, responses) {
         const image = typeof body.image === 'string' ? body.image.trim() : '';
         if (!image) return jsonResponse({ error: 'No image data provided' }, 400);
         try {
-            const uploaded = await context.safeInvoke('upload_user_image', {
-                image_base64: image,
-                format: body.format,
-                filename: body.filename,
-                ch_name: body.ch_name,
+            const uploaded = await context.safeInvoke('user_image_handle', {
+                request: {
+                    action: 'upload',
+                    imageBase64: image,
+                    format: body.format,
+                    filename: body.filename,
+                    chName: body.ch_name,
+                },
             });
             return jsonResponse(uploaded || {});
         } catch (error) {
@@ -100,7 +112,9 @@ export function registerResourceRoutes(router, context, responses) {
 
     router.post('/api/images/folders', async () => {
         try {
-            const folders = await context.safeInvoke('list_user_image_folders');
+            const folders = await context.safeInvoke('user_image_handle', {
+                request: { action: 'list_folders' },
+            });
             return jsonResponse(Array.isArray(folders) ? folders : []);
         } catch (error) {
             return badRequestOrInternal(error, jsonResponse, 'Unable to retrieve folders');
@@ -111,7 +125,7 @@ export function registerResourceRoutes(router, context, responses) {
         const path = String(body?.path || '').trim();
         if (!path) return textResponse('No path specified', 400);
         try {
-            await context.safeInvoke('delete_user_image', { path });
+            await context.safeInvoke('user_image_handle', { request: { action: 'delete', path } });
             return jsonResponse({ ok: true });
         } catch (error) {
             const status = commandErrorStatus(error);
@@ -137,7 +151,9 @@ export function registerResourceRoutes(router, context, responses) {
         if (hasOwn(body, 'name')) dto.name = body.name;
         if (hasOwn(body, 'thumbnailFile')) dto.thumbnail_file = body.thumbnailFile;
         else if (hasOwn(body, 'thumbnail_file')) dto.thumbnail_file = body.thumbnail_file;
-        return jsonResponse(await context.safeInvoke('update_image_metadata_folder', { dto }));
+        return jsonResponse(await context.safeInvoke('image_metadata_handle', {
+            request: { action: 'update_folder', dto },
+        }));
     });
 
     router.post('/api/image-metadata/folders/set-thumbnails', async ({ body }) => {
@@ -153,14 +169,16 @@ export function registerResourceRoutes(router, context, responses) {
             }
             dtoUpdates.push({ id: update.id, thumbnail_file: thumbnailFile });
         }
-        await context.safeInvoke('set_image_metadata_folder_thumbnails', { dto: { updates: dtoUpdates } });
+        await context.safeInvoke('image_metadata_handle', {
+            request: { action: 'set_folder_thumbnails', dto: { updates: dtoUpdates } },
+        });
         return jsonResponse({ ok: true });
     });
 
     router.post('/api/image-metadata/folders/assign', ({ body }) =>
-        folderPathMutation('assign_images_to_metadata_folder', body));
+        folderPathMutation('assign_images', body));
     router.post('/api/image-metadata/folders/unassign', ({ body }) =>
-        folderPathMutation('unassign_images_from_metadata_folder', body));
+        folderPathMutation('unassign_images', body));
 
     router.post('/api/backgrounds/upload', async ({ body }) => {
         if (!(body instanceof FormData)) return jsonResponse({ error: 'Expected multipart form data' }, 400);
@@ -180,18 +198,18 @@ export function registerResourceRoutes(router, context, responses) {
         { path: '/api/avatars/get', command: 'get_avatars', map: avatars => (Array.isArray(avatars) ? avatars : []) },
         { path: '/api/avatars/delete', command: 'delete_avatar', args: ({ body }) => ({ avatar: body?.avatar || '' }), map: () => ({ result: 'ok' }) },
         { path: '/api/image-metadata/all', command: 'get_all_background_metadata', args: ({ body }) => ({ prefix: typeof body?.prefix === 'string' ? body.prefix : '' }) },
-        { path: '/api/backgrounds/folders', command: 'get_background_folders' },
-        { path: '/api/image-metadata/folders/get', command: 'get_background_folders', map: payload => payload.folders },
-        { path: '/api/image-metadata/folders/create', command: 'create_image_metadata_folder', args: ({ body }) => ({ dto: { name: body?.name || '' } }) },
-        { path: '/api/image-metadata/folders/delete', command: 'delete_image_metadata_folder', args: ({ body }) => ({ dto: { id: body?.id || '' } }), ok: true },
+        { path: '/api/backgrounds/folders', command: 'image_metadata_handle', args: () => ({ request: { action: 'get_background_folders' } }) },
+        { path: '/api/image-metadata/folders/get', command: 'image_metadata_handle', args: () => ({ request: { action: 'get_background_folders' } }), map: payload => payload.folders },
+        { path: '/api/image-metadata/folders/create', command: 'image_metadata_handle', args: ({ body }) => ({ request: { action: 'create_folder', dto: { name: body?.name || '' } } }) },
+        { path: '/api/image-metadata/folders/delete', command: 'image_metadata_handle', args: ({ body }) => ({ request: { action: 'delete_folder', dto: { id: body?.id || '' } } }), ok: true },
         { path: '/api/backgrounds/delete', command: 'delete_background', args: ({ body }) => ({ dto: { bg: body?.bg || '' } }), ok: true },
         { path: '/api/backgrounds/rename', command: 'rename_background', args: ({ body }) => ({ dto: { old_bg: body?.old_bg || '', new_bg: body?.new_bg || '' } }), ok: true },
         { path: '/api/themes/save', command: 'save_theme', args: ({ body }) => ({ json: JSON.stringify(body ?? null) }), ok: true },
         { path: '/api/themes/delete', command: 'delete_theme', args: ({ body }) => ({ dto: { name: body?.name || '' } }), ok: true },
-        { path: '/api/groups/all', command: 'get_all_groups', map: groups => (Array.isArray(groups) ? groups : []) },
-        { path: '/api/groups/get', command: 'get_group', args: ({ body }) => ({ id: body?.id || '' }), map: group => group || null },
-        { path: '/api/groups/create', command: 'create_group', args: ({ body }) => ({ dto: body || {} }), map: created => created || {} },
-        { path: '/api/groups/edit', command: 'update_group', args: ({ body }) => ({ dto: body || {} }), map: updated => updated || {} },
-        { path: '/api/groups/delete', command: 'delete_group', args: ({ body }) => ({ dto: { id: body?.id || '' } }), ok: true },
+        { path: '/api/groups/all', command: 'group_handle', args: () => ({ request: { action: 'get_all' } }), map: groups => (Array.isArray(groups) ? groups : []) },
+        { path: '/api/groups/get', command: 'group_handle', args: ({ body }) => ({ request: { action: 'get', id: body?.id || '' } }), map: group => group || null },
+        { path: '/api/groups/create', command: 'group_handle', args: ({ body }) => ({ request: { action: 'create', dto: body || {} } }), map: created => created || {} },
+        { path: '/api/groups/edit', command: 'group_handle', args: ({ body }) => ({ request: { action: 'update', dto: body || {} } }), map: updated => updated || {} },
+        { path: '/api/groups/delete', command: 'group_handle', args: ({ body }) => ({ request: { action: 'delete', dto: { id: body?.id || '' } } }), ok: true },
     ]);
 }

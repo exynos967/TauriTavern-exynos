@@ -19,25 +19,26 @@ function registrationDto(input) {
 
 /** @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps */
 function createMcpApi({ safeInvoke }) {
+    const mcp = (action, dto) => safeInvoke('mcp_handle', {
+        request: dto === undefined ? { action } : { action, dto },
+    });
+    const mcpNetwork = (action, dto) => safeInvoke('mcp_network_handle', {
+        request: { action, dto, locale: getSillyTavernLocale() },
+    });
+
     return {
         servers: {
-            list: async () => safeInvoke('list_mcp_servers'),
-            create: async (input) => safeInvoke('create_mcp_server', { dto: input }),
-            update: async (input) => safeInvoke('update_mcp_server', { dto: input }),
-            setState: async (input) => safeInvoke('set_mcp_server_state', { dto: input }),
-            remove: async (input) => safeInvoke('remove_mcp_server', { dto: registrationDto(input) }),
-            discover: async (input) => safeInvoke('discover_mcp_tools', {
-                dto: registrationDto(input),
-                locale: getSillyTavernLocale(),
-            }),
-            refresh: async (input) => safeInvoke('refresh_mcp_tools', {
-                dto: registrationDto(input),
-                locale: getSillyTavernLocale(),
-            }),
+            list: async () => mcp('list_servers'),
+            create: async (input) => mcp('create_server', input),
+            update: async (input) => mcp('update_server', input),
+            setState: async (input) => mcp('set_server_state', input),
+            remove: async (input) => mcp('remove_server', registrationDto(input)),
+            discover: async (input) => mcpNetwork('discover_tools', registrationDto(input)),
+            refresh: async (input) => mcpNetwork('refresh_tools', registrationDto(input)),
         },
         tools: {
-            setPermission: async (input) => safeInvoke('set_mcp_tool_permission', { dto: input }),
-            setDescriptionOverride: async (input) => safeInvoke('set_mcp_tool_description_override', { dto: input }),
+            setPermission: async (input) => mcp('set_tool_permission', input),
+            setDescriptionOverride: async (input) => mcp('set_tool_description_override', input),
             testCall: async (input, options = {}) => {
                 const signal = options?.signal;
                 if (signal?.aborted) {
@@ -48,13 +49,13 @@ function createMcpApi({ safeInvoke }) {
                 // Bind the request at call time: the start acknowledgement below yields first.
                 const dto = { ...input, callId };
                 const cancel = () => {
-                    void safeInvoke('cancel_mcp_test_call', { dto: { callId } })
+                    void mcp('cancel_test_call', { callId })
                         .catch(error => console.debug('Failed to stop MCP test call:', error));
                 };
 
                 // The acknowledgement closes the cancel-before-register race without
                 // retaining cancellation tombstones in the backend.
-                await safeInvoke('start_mcp_test_call', { dto: { callId } });
+                await mcp('start_test_call', { callId });
                 if (signal?.aborted) {
                     cancel();
                     return cancelledBeforeSend();
@@ -67,7 +68,7 @@ function createMcpApi({ safeInvoke }) {
                 }
 
                 try {
-                    return await safeInvoke('test_mcp_tool_call', { dto, locale: getSillyTavernLocale() });
+                    return await mcpNetwork('test_tool_call', dto);
                 } catch (error) {
                     // Also releases the start acknowledgement when the backend rejects the input.
                     cancel();

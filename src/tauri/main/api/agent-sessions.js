@@ -3,9 +3,12 @@ import { updateFrozenMacroContext } from '../../../scripts/tauritavern/agent/fro
 
 export function createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssemblyBridge }) {
     const preparing = new Set();
+    const sessionHandle = (action, dto) => safeInvoke('agent_session_handle', {
+        request: dto === undefined ? { action } : { action, dto },
+    });
 
     async function load() {
-        return safeInvoke('load_agent_session_profile');
+        return sessionHandle('load_profile');
     }
 
     async function save(profile) {
@@ -13,7 +16,7 @@ export function createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssem
             throw new Error('agent.profile_required: profile must be an object');
         }
         await ensureModelTargetLlmConnectionForProfile(profile);
-        return safeInvoke('save_agent_session_profile', { dto: { profile } });
+        return sessionHandle('save_profile', { profile });
     }
 
     async function send({ sessionId, text, variables } = {}) {
@@ -39,7 +42,7 @@ export function createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssem
             const { profile } = await load();
             if (!profile) throw new Error('agent.session_profile_missing: configure the Session Profile before sending');
             await ensureModelTargetLlmConnectionForProfile(profile);
-            const prepared = await safeInvoke('prepare_agent_session_run', { dto: { sessionId, input, profile } });
+            const prepared = await sessionHandle('prepare_run', { sessionId, input, profile });
             const frozenInput = prepared.request.frozenRunInputSnapshot;
             const macroContext = MacroEnvBuilder.createSessionContext(prepared.macroMessages, {
                 sessionId,
@@ -48,7 +51,7 @@ export function createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssem
             prepared.request.frozenRunInputSnapshot = updateFrozenMacroContext(frozenInput, macroContext);
             const assembled = await promptAssembly.buildSnapshot(prepared.request);
             prepared.request.frozenRunInputSnapshot = assembled.frozenRunInputSnapshot;
-            const run = await safeInvoke('start_agent_session_run', { dto: {
+            const run = await sessionHandle('start_run', {
                 sessionId,
                 input,
                 profile,
@@ -56,7 +59,7 @@ export function createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssem
                 promptAssemblyRequest: prepared.request,
                 promptSnapshot: assembled.promptSnapshot,
                 generationIntent: { ...assembled.generationIntent, source: 'session' },
-            } });
+            });
             attachAssemblyBridge(run);
             return run;
         } finally {
@@ -66,21 +69,21 @@ export function createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssem
 
     return {
         profile: { load, save },
-        create: () => safeInvoke('create_agent_session'),
-        list: () => safeInvoke('list_agent_sessions'),
+        create: () => sessionHandle('create'),
+        list: () => sessionHandle('list'),
         rename({ sessionId, title }) {
-            return safeInvoke('rename_agent_session', { dto: { sessionId: requireSessionId(sessionId), title } });
+            return sessionHandle('rename', { sessionId: requireSessionId(sessionId), title });
         },
         delete({ sessionId }) {
-            return safeInvoke('delete_agent_session', { dto: { sessionId: requireSessionId(sessionId) } });
+            return sessionHandle('delete', { sessionId: requireSessionId(sessionId) });
         },
         read(input) {
             const sessionId = requireSessionId(input?.sessionId);
-            return safeInvoke('read_agent_session', { dto: {
+            return sessionHandle('read', {
                 sessionId,
                 ...(input.beforeSeq == null ? {} : { beforeSeq: input.beforeSeq }),
                 ...(input.limit == null ? {} : { limit: input.limit }),
-            } });
+            });
         },
         send,
         compact,

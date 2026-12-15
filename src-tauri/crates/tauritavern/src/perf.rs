@@ -48,12 +48,13 @@ struct Call {
 /// callbacks into the page, the network and the OS. An Agent run calls its model over the network.
 fn replayed(call: &Call) -> bool {
     !call.command.starts_with("plugin:")
+        && !(call.command == "agent_run_handle"
+            && call.args.pointer("/request/action").and_then(Value::as_str) == Some("start_run"))
         && !matches!(
             call.command.as_str(),
             "backend_error_bridge_ready"
                 | "wait_for_backend_ready"
                 | "register_agent_extension_tool"
-                | "start_agent_run"
                 | "check_for_update"
                 | "get_chat_completions_status"
                 | "generate_chat_completion"
@@ -65,11 +66,7 @@ fn replayed(call: &Call) -> bool {
                 | "encode_text_completion_tokens"
                 | "download_ollama_model"
                 | "download_tabby_model"
-                | "check_horde_status"
-                | "get_horde_text_workers"
-                | "get_horde_text_models"
-                | "get_horde_user_info"
-                | "start_horde_text_stream"
+                | "horde_handle"
                 | "read_generation_stream"
                 | "close_generation_stream"
                 | "get_generation_notification_state"

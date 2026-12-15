@@ -69,7 +69,10 @@ export function installWebHost({ identity, backend, store }) {
         update_tauritavern_settings: ({ dto }) => settings.update(dto),
         get_window_snapshot: () => null,
         // Browser logs already stay in the frontend capture; there is no native log file.
-        devlog_append_frontend_logs: () => undefined,
+        devlog_handle: ({ request }) => {
+            if (request?.action === 'append_frontend_logs') return undefined;
+            return unsupported(`devlog_handle:${request?.action}`);
+        },
         database_handle: ({ request }) => {
             if (request.type !== 'flushAll') return unsupported(`database_handle:${request.type}`);
             return null;

@@ -28,7 +28,7 @@ export function createAgentRunRetentionApi({ safeInvoke }) {
         return normalizeRetentionSettings(settings?.agent?.retention);
     }
 
-    async function invokeRunPrune(command, actionName, input = {}) {
+    async function invokeRunPrune(action, actionName, input = {}) {
         if (!isPlainObject(input)) {
             throw new Error(`Agent ${actionName} input must be an object`);
         }
@@ -38,10 +38,13 @@ export function createAgentRunRetentionApi({ safeInvoke }) {
             : normalizeRetentionSettings(input.retention);
         const detailLimit = normalizeRunPruneDetailLimit(input.detailLimit ?? input.detail_limit);
 
-        return safeInvoke(command, {
-            dto: {
-                ...(retention ? { retention: toRunPruneRetention(retention) } : {}),
-                ...(detailLimit == null ? {} : { detailLimit }),
+        return safeInvoke('agent_run_handle', {
+            request: {
+                action,
+                dto: {
+                    ...(retention ? { retention: toRunPruneRetention(retention) } : {}),
+                    ...(detailLimit == null ? {} : { detailLimit }),
+                },
             },
         });
     }
@@ -49,8 +52,8 @@ export function createAgentRunRetentionApi({ safeInvoke }) {
     return {
         readSettings: readRetentionSettings,
         updateSettings: updateRetentionSettings,
-        planPrune: (input = {}) => invokeRunPrune('plan_agent_run_prune', 'planRunPrune', input),
-        applyPrune: (input = {}) => invokeRunPrune('apply_agent_run_prune', 'applyRunPrune', input),
+        planPrune: (input = {}) => invokeRunPrune('plan_run_prune', 'planRunPrune', input),
+        applyPrune: (input = {}) => invokeRunPrune('apply_run_prune', 'applyRunPrune', input),
     };
 }
 

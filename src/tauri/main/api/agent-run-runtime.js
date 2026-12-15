@@ -30,7 +30,9 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
 
     async function cancel(runId) {
         const normalizedRunId = requireRunId(runId);
-        return safeInvoke('cancel_agent_run', { dto: { runId: normalizedRunId } });
+        return safeInvoke('agent_run_handle', {
+            request: { action: 'cancel_run', dto: { runId: normalizedRunId } },
+        });
     }
 
     async function listRuns(input = {}) {
@@ -51,13 +53,16 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         const before = normalizeRunListBefore(input.before);
         const limit = normalizeRunListLimit(input.limit);
 
-        return safeInvoke('list_agent_runs', {
-            dto: {
-                ...(chatRef ? { chatRef } : {}),
-                ...(stableChatId == null ? {} : { stableChatId }),
-                ...(statuses ? { statuses } : {}),
-                ...(before ? { before } : {}),
-                ...(limit == null ? {} : { limit }),
+        return safeInvoke('agent_run_handle', {
+            request: {
+                action: 'list_runs',
+                dto: {
+                    ...(chatRef ? { chatRef } : {}),
+                    ...(stableChatId == null ? {} : { stableChatId }),
+                    ...(statuses ? { statuses } : {}),
+                    ...(before ? { before } : {}),
+                    ...(limit == null ? {} : { limit }),
+                },
             },
         });
     }
@@ -69,20 +74,25 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         if (hasInvocationId && !invocationId) {
             throw new Error('invocationId cannot be empty');
         }
-        return safeInvoke('read_agent_run_events', {
-            dto: {
-                runId,
-                afterSeq: input?.afterSeq,
-                beforeSeq: input?.beforeSeq,
-                limit: input?.limit,
-                ...(invocationId ? { invocationId } : {}),
-                ...(input?.includeTimelineProjection === true ? { includeTimelineProjection: true } : {}),
+        return safeInvoke('agent_run_handle', {
+            request: {
+                action: 'read_events',
+                dto: {
+                    runId,
+                    afterSeq: input?.afterSeq,
+                    beforeSeq: input?.beforeSeq,
+                    limit: input?.limit,
+                    ...(invocationId ? { invocationId } : {}),
+                    ...(input?.includeTimelineProjection === true ? { includeTimelineProjection: true } : {}),
+                },
             },
         });
     }
 
     async function readWorkspaceFile(input) {
-        return safeInvoke('read_agent_workspace_file', { dto: workspaceReadInput(input) });
+        return safeInvoke('agent_run_handle', {
+            request: { action: 'read_workspace_file', dto: workspaceReadInput(input) },
+        });
     }
 
     async function readWorkspaceBytes(input) {
@@ -98,7 +108,9 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         if (typeof includeResult !== 'boolean') {
             throw new Error('includeResult must be a boolean');
         }
-        return safeInvoke('read_agent_task_detail', { dto: { runId, taskId, includeResult } });
+        return safeInvoke('agent_run_handle', {
+            request: { action: 'read_task_detail', dto: { runId, taskId, includeResult } },
+        });
     }
 
     async function readModelTurn(input) {
@@ -113,12 +125,15 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         }
         const invocationId = String(input?.invocationId || '').trim();
 
-        return safeInvoke('read_agent_model_turn', {
-            dto: {
-                runId,
-                round,
-                ...(invocationId ? { invocationId } : {}),
-                ...(maxChars == null ? {} : { maxChars }),
+        return safeInvoke('agent_run_handle', {
+            request: {
+                action: 'read_model_turn',
+                dto: {
+                    runId,
+                    round,
+                    ...(invocationId ? { invocationId } : {}),
+                    ...(maxChars == null ? {} : { maxChars }),
+                },
             },
         });
     }
@@ -140,11 +155,14 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
             : input.candidate_state_ids;
         const candidateStateIds = normalizeStateIdList(candidateStateIdsInput);
 
-        return safeInvoke('prune_agent_chat_persistent_states', {
-            dto: {
-                chatRef,
-                stableChatId,
-                candidateStateIds,
+        return safeInvoke('agent_run_handle', {
+            request: {
+                action: 'prune_chat_persistent_states',
+                dto: {
+                    chatRef,
+                    stableChatId,
+                    candidateStateIds,
+                },
             },
         });
     }

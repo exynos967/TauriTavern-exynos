@@ -92,8 +92,11 @@ function createDevApi({ safeInvoke }) {
         frontendLogs,
         backendLogs,
         async exportBundle() {
-            const result = await safeInvoke('devlog_export_bundle', {
-                frontend_entries: getFrontendLogEntries(),
+            const result = await safeInvoke('devlog_handle', {
+                request: {
+                    action: 'export_bundle',
+                    frontendEntries: getFrontendLogEntries(),
+                },
             });
             return result.delivered;
         },
@@ -114,8 +117,11 @@ function createDevApi({ safeInvoke }) {
              * @param {number} id
              */
             async getLogView(id) {
-                return safeInvoke('devlog_get_llm_api_log_view', {
-                    id: requirePositiveInteger(id, 'id'),
+                return safeInvoke('devlog_handle', {
+                    request: {
+                        action: 'get_llm_api_log_view',
+                        id: requirePositiveInteger(id, 'id'),
+                    },
                 });
             },
             async preview() {

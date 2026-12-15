@@ -21,8 +21,9 @@ export function requirePositiveInteger(value, label) {
  */
 export function createLlmApiLogBridge({ safeInvoke }) {
     const stream = createTauriEventStreamBridge({
-        safeInvoke,
-        enableCommand: 'devlog_set_llm_api_log_stream_enabled',
+        setEnabled: (enabled) => safeInvoke('devlog_handle', {
+            request: { action: 'set_llm_api_log_stream_enabled', enabled },
+        }),
         eventName: LLM_API_LOG_EVENT,
     });
 
@@ -31,28 +32,37 @@ export function createLlmApiLogBridge({ safeInvoke }) {
          * @param {{ limit?: number }} [options]
          */
         async index(options = {}) {
-            if (options?.limit === undefined) {
-                return safeInvoke('devlog_get_llm_api_log_index');
-            }
+            const limit = options?.limit === undefined
+                ? undefined
+                : requirePositiveInteger(options.limit, 'limit');
 
-            return safeInvoke('devlog_get_llm_api_log_index', {
-                limit: requirePositiveInteger(options.limit, 'limit'),
+            return safeInvoke('devlog_handle', {
+                request: {
+                    action: 'get_llm_api_log_index',
+                    ...(limit === undefined ? {} : { limit }),
+                },
             });
         },
         /**
          * @param {number} id
          */
         async getPreview(id) {
-            return safeInvoke('devlog_get_llm_api_log_preview', {
-                id: requirePositiveInteger(id, 'id'),
+            return safeInvoke('devlog_handle', {
+                request: {
+                    action: 'get_llm_api_log_preview',
+                    id: requirePositiveInteger(id, 'id'),
+                },
             });
         },
         /**
          * @param {number} id
          */
         async getRaw(id) {
-            return safeInvoke('devlog_get_llm_api_log_raw', {
-                id: requirePositiveInteger(id, 'id'),
+            return safeInvoke('devlog_handle', {
+                request: {
+                    action: 'get_llm_api_log_raw',
+                    id: requirePositiveInteger(id, 'id'),
+                },
             });
         },
         subscribeIndex: stream.subscribe,

@@ -111,13 +111,17 @@ test('Session send snapshots explicit/empty local and user global before await; 
         const sessions = createAgentSessionsApi({
             promptAssembly: { buildSnapshot: buildPromptAssemblySnapshot },
             attachAssemblyBridge() {},
-            async safeInvoke(command, { dto } = {}) {
-                switch (command) {
-                    case 'load_agent_session_profile':
+            async safeInvoke(command, { request } = {}) {
+                if (command !== 'agent_session_handle') {
+                    throw new Error(`Unexpected Session command: ${command}`);
+                }
+                const dto = request?.dto;
+                switch (request?.action) {
+                    case 'load_profile':
                         loading.resolve();
                         await release.promise;
                         return { profile: { model: { mode: 'connectionRef', connectionRef: 'session-connection', modelId: 'test-model' } } };
-                    case 'prepare_agent_session_run':
+                    case 'prepare_run':
                         return {
                             expectedHistorySeq: 0,
                             macroMessages: {
@@ -131,10 +135,10 @@ test('Session send snapshots explicit/empty local and user global before await; 
                                 frozenRunInputSnapshot: sessionInput([[message('user', dto.input.text)]]),
                             },
                         };
-                    case 'start_agent_session_run':
+                    case 'start_run':
                         started = dto;
                         return { runId, status: 'created' };
-                    default: throw new Error(`Unexpected Session command: ${command}`);
+                    default: throw new Error(`Unexpected Session action: ${request?.action}`);
                 }
             },
         });

@@ -252,8 +252,11 @@ async function handleChatCommitRequested({ state, event, safeInvoke, readWorkspa
             stopLiveProjection(state);
         }
     }
-    await safeInvoke('resolve_agent_chat_commit', {
-        dto: { runId: state.runId, commitId, ...resolution },
+    await safeInvoke('agent_run_handle', {
+        request: {
+            action: 'resolve_chat_commit',
+            dto: { runId: state.runId, commitId, ...resolution },
+        },
     });
 }
 
@@ -270,18 +273,24 @@ async function handlePersistentStateMetadataUpdateRequested({ state, event, safe
         mergePersistentStateExtraIntoMessage(script.chat, messageId, payload, stateId);
         await state.persistChat(script, CHAT_COMMIT_REASON.MUTATION);
 
-        await safeInvoke('resolve_agent_persistent_state_metadata_update', {
-            dto: {
-                runId: state.runId,
-                updateId,
+        await safeInvoke('agent_run_handle', {
+            request: {
+                action: 'resolve_persistent_state_metadata_update',
+                dto: {
+                    runId: state.runId,
+                    updateId,
+                },
             },
         });
     } catch (error) {
-        await safeInvoke('resolve_agent_persistent_state_metadata_update', {
-            dto: {
-                runId: state.runId,
-                updateId,
-                error: extractErrorText(error),
+        await safeInvoke('agent_run_handle', {
+            request: {
+                action: 'resolve_persistent_state_metadata_update',
+                dto: {
+                    runId: state.runId,
+                    updateId,
+                    error: extractErrorText(error),
+                },
             },
         });
     }

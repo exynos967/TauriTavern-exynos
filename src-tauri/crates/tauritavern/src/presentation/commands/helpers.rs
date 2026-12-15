@@ -100,3 +100,9 @@ pub fn normalize_request_id(id: &str) -> Result<String, CommandError> {
 
     Ok(trimmed.to_string())
 }
+
+pub fn to_json_value<T: serde::Serialize>(value: T) -> Result<serde_json::Value, CommandError> {
+    serde_json::to_value(value).map_err(|error| {
+        CommandError::InternalServerError(format!("Failed to serialize command response: {error}"))
+    })
+}

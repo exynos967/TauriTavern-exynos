@@ -14,9 +14,11 @@ import { encodeBytesToBase64 } from '../binary-utils.js';
 export function createAgentToolsApi({ safeInvoke, channelFactory = createChannel }) {
     return {
         list(options) {
-            return options === undefined
-                ? safeInvoke('list_agent_tools')
-                : safeInvoke('list_agent_tools', { dto: options });
+            return safeInvoke('agent_profile_handle', {
+                request: options === undefined
+                    ? { action: 'list_tools' }
+                    : { action: 'list_tools', dto: options },
+            });
         },
         setEnabled(toolId, enabled) {
             return safeInvoke('set_agent_extension_tool_enabled', { dto: { toolId, enabled } });

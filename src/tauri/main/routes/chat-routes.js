@@ -141,7 +141,9 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
         const hasQuery = query.trim().length > 0;
 
         if (body?.group_id) {
-            const group = await context.safeInvoke('get_group', { id: String(body.group_id) });
+            const group = await context.safeInvoke('group_handle', {
+                request: { action: 'get', id: String(body.group_id) },
+            });
             const chatIds = Array.isArray(group?.chats)
                 ? group.chats.map(chatId => String(chatId ?? '')).filter(chatId => chatId.trim())
                 : [];
@@ -218,9 +220,12 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
         const withMetadata = Boolean(body?.metadata);
 
         try {
-            const summary = await context.safeInvoke('get_chat_summary', {
-                target: { kind: 'group', chatId: context.stripJsonl(id) },
-                include_metadata: withMetadata,
+            const summary = await context.safeInvoke('chat_api_handle', {
+                request: {
+                    action: 'get_summary',
+                    target: { kind: 'group', chatId: context.stripJsonl(id) },
+                    includeMetadata: withMetadata,
+                },
             });
             if (!summary || typeof summary !== 'object') return jsonResponse(null);
 

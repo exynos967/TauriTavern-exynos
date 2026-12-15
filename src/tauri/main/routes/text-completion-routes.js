@@ -57,10 +57,10 @@ export function registerTextCompletionRoutes(router, context, responses, generat
         { path: '/api/backends/text-completions/props', command: 'get_text_completions_props', args: withLocale },
         { path: '/api/backends/text-completions/ollama/download', command: 'download_ollama_model', args: withLocale, ok: true },
         { path: '/api/backends/text-completions/tabby/download', command: 'download_tabby_model', args: withLocale, ok: true },
-        { path: '/api/horde/status', command: 'check_horde_status', ok: true },
-        { path: '/api/horde/text-workers', command: 'get_horde_text_workers', args: (/** @type {{ body: unknown }} */ { body }) => ({ force: isForced(body) }) },
-        { path: '/api/horde/text-models', command: 'get_horde_text_models', args: (/** @type {{ body: unknown }} */ { body }) => ({ force: isForced(body) }) },
-        { path: '/api/horde/user-info', command: 'get_horde_user_info' },
+        { path: '/api/horde/status', command: 'horde_handle', args: () => ({ request: { action: 'check_status' } }), ok: true },
+        { path: '/api/horde/text-workers', command: 'horde_handle', args: (/** @type {{ body: unknown }} */ { body }) => ({ request: { action: 'get_text_workers', force: isForced(body) } }) },
+        { path: '/api/horde/text-models', command: 'horde_handle', args: (/** @type {{ body: unknown }} */ { body }) => ({ request: { action: 'get_text_models', force: isForced(body) } }) },
+        { path: '/api/horde/user-info', command: 'horde_handle', args: () => ({ request: { action: 'get_user_info' } }) },
     ]);
 
     router.post('/api/backends/text-completions/generate', (
@@ -97,7 +97,9 @@ export function registerTextCompletionRoutes(router, context, responses, generat
             payload,
             signal: init?.signal,
             chunkText: extractHordeText,
-            startStream: (streamId) => context.safeInvoke('start_horde_text_stream', { streamId, dto: payload }),
+            startStream: (streamId) => context.safeInvoke('horde_handle', {
+                request: { action: 'start_text_stream', streamId, dto: payload },
+            }),
             errorChunk: buildHordeErrorStatus,
             label: 'Horde',
         });

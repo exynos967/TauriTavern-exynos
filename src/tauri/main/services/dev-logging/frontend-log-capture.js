@@ -342,7 +342,7 @@ async function flushPending() {
     }
 
     try {
-        await invoke('devlog_append_frontend_logs', { entries: payload });
+        await invoke('devlog_handle', { request: { action: 'append_frontend_logs', entries: payload } });
         lastForwardedId = lastId;
         consecutiveFlushFailures = 0;
         return true;

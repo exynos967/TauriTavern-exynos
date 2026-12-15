@@ -6,26 +6,28 @@ import { emitAgentProfilesChanged } from '../../../scripts/tauritavern/agent/age
  * @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps
  */
 export function createAgentProfilesApi({ safeInvoke }) {
+    const profileHandle = (action, dto) => safeInvoke('agent_profile_handle', {
+        request: dto === undefined ? { action } : { action, dto },
+    });
+
     async function listProfiles() {
-        return safeInvoke('list_agent_profiles');
+        return profileHandle('list_profiles');
     }
 
     async function loadProfile(input) {
         const profileId = requireProfileId(input?.profileId ?? input?.profile_id ?? input);
-        return safeInvoke('load_agent_profile', { dto: { profileId } });
+        return profileHandle('load_profile', { profileId });
     }
 
     async function diagnoseProfile(input) {
         const profileId = requireProfileId(input?.profileId ?? input?.profile_id ?? input);
-        return safeInvoke('diagnose_agent_profile', { dto: { profileId } });
+        return profileHandle('diagnose_profile', { profileId });
     }
 
     async function resolveSystemPrompt(input = {}) {
         const profileId = normalizeOptionalString(input?.profileId ?? input?.profile_id ?? input);
-        return safeInvoke('resolve_agent_system_prompt', {
-            dto: {
-                ...(profileId ? { profileId } : {}),
-            },
+        return profileHandle('resolve_system_prompt', {
+            ...(profileId ? { profileId } : {}),
         });
     }
 
@@ -35,9 +37,7 @@ export function createAgentProfilesApi({ safeInvoke }) {
         }
         const from = normalizeRetargetPresetRef(input.from, 'from');
         const to = normalizeRetargetPresetRef(input.to, 'to');
-        const result = await safeInvoke('retarget_agent_profile_preset_refs', {
-            dto: { from, to },
-        });
+        const result = await profileHandle('retarget_preset_refs', { from, to });
         emitAgentProfilesChanged();
         return result;
     }
@@ -47,14 +47,14 @@ export function createAgentProfilesApi({ safeInvoke }) {
         if (!isPlainObject(profile)) {
             throw new Error('agent.profile_required: profile must be an object');
         }
-        const result = await safeInvoke('save_agent_profile', { dto: { profile } });
+        const result = await profileHandle('save_profile', { profile });
         emitAgentProfilesChanged();
         return result;
     }
 
     async function deleteProfile(input) {
         const profileId = requireProfileId(input?.profileId ?? input?.profile_id ?? input);
-        const result = await safeInvoke('delete_agent_profile', { dto: { profileId } });
+        const result = await profileHandle('delete_profile', { profileId });
         emitAgentProfilesChanged();
         return result;
     }
@@ -65,9 +65,7 @@ export function createAgentProfilesApi({ safeInvoke }) {
         }
         const profileId = requireProfileId(input.profileId ?? input.profile_id);
         const action = normalizeProfileFileRepairAction(input.action);
-        const result = await safeInvoke('repair_agent_profile_file', {
-            dto: { profileId, action },
-        });
+        const result = await profileHandle('repair_profile_file', { profileId, action });
         emitAgentProfilesChanged();
         return result;
     }

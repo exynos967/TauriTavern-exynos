@@ -80,22 +80,28 @@ async function handlePromptAssemblyRequested({ state, event, safeInvoke, promptA
         const request = await readPromptAssemblyRequest({ safeInvoke, runId: state.runId, assemblyId });
         if (request === null) return;
         const assembled = await promptAssembly.buildSnapshot(request);
-        await safeInvoke('resolve_agent_prompt_assembly', {
-            dto: {
-                runId: state.runId,
-                assemblyId,
-                promptSnapshot: assembled.promptSnapshot,
-                frozenRunInputSnapshot: assembled.frozenRunInputSnapshot,
-                generationIntent: assembled.generationIntent,
-                assembly: assembled.assembly,
+        await safeInvoke('agent_run_handle', {
+            request: {
+                action: 'resolve_prompt_assembly',
+                dto: {
+                    runId: state.runId,
+                    assemblyId,
+                    promptSnapshot: assembled.promptSnapshot,
+                    frozenRunInputSnapshot: assembled.frozenRunInputSnapshot,
+                    generationIntent: assembled.generationIntent,
+                    assembly: assembled.assembly,
+                },
             },
         });
     } catch (error) {
-        await safeInvoke('resolve_agent_prompt_assembly', {
-            dto: {
-                runId: state.runId,
-                assemblyId,
-                error: String(/** @type {any} */ (error)?.message ?? error),
+        await safeInvoke('agent_run_handle', {
+            request: {
+                action: 'resolve_prompt_assembly',
+                dto: {
+                    runId: state.runId,
+                    assemblyId,
+                    error: String(/** @type {any} */ (error)?.message ?? error),
+                },
             },
         });
     }
@@ -103,10 +109,13 @@ async function handlePromptAssemblyRequested({ state, event, safeInvoke, promptA
 
 /** @param {{ safeInvoke: SafeInvoke; runId: string; assemblyId: string }} input */
 async function readPromptAssemblyRequest({ safeInvoke, runId, assemblyId }) {
-    const request = await safeInvoke('read_agent_prompt_assembly_request', {
-        dto: {
-            runId,
-            assemblyId,
+    const request = await safeInvoke('agent_run_handle', {
+        request: {
+            action: 'read_prompt_assembly_request',
+            dto: {
+                runId,
+                assemblyId,
+            },
         },
     });
     if (request === null) return null;

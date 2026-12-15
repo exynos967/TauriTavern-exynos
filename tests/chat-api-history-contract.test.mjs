@@ -50,8 +50,8 @@ test('windowInfo exposes full-history semantics without a summary invoke', async
 
 test('opening a chat preserves identity whitespace and literal avatar characters', async () => {
     const metadata = { integrity: 'exact-identity' };
-    await withChatApi({}, async (_command, args) => args.target?.kind === 'character'
-        && args.target.characterId === ' Alice#1' && args.target.fileName === ' Story'
+    await withChatApi({}, async (_command, args) => args.request?.target?.kind === 'character'
+        && args.request.target.characterId === ' Alice#1' && args.request.target.fileName === ' Story'
         ? metadata : undefined, async api => {
         const chat = api.open({ kind: 'character', characterId: ' Alice#1', fileName: ' Story.jsonl' });
         assert.deepEqual(await chat.metadata.get(), metadata);
@@ -60,7 +60,7 @@ test('opening a chat preserves identity whitespace and literal avatar characters
 
 test('history pages preserve absolute message indices for characters and groups', async () => {
     const safeInvoke = async (command, args) => {
-        if (command.endsWith('_summary')) {
+        if (command === 'chat_api_handle' && args?.request?.action === 'get_summary') {
             return { message_count: 4 };
         }
         if (command.endsWith('_tail')) {
@@ -117,7 +117,7 @@ test('history pages preserve absolute message indices for characters and groups'
 
 test('history pages parse only message records and preserve empty chat results', async () => {
     let lines = [];
-    await withChatApi({}, async command => command.endsWith('_summary')
+    await withChatApi({}, async (command, args) => command === 'chat_api_handle' && args?.request?.action === 'get_summary'
         ? { message_count: lines.length }
         : { header: '', lines, cursor: { offset: 0, size: 0, modifiedMillis: 1 }, hasMoreBefore: false }, async api => {
         const chat = api.open({ kind: 'group', chatId: 'Story' });

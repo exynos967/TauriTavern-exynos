@@ -1,440 +1,501 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use std::collections::BTreeSet;
-
+use serde::Deserialize;
 use serde_json::Value;
 use tauri::State;
 
 use crate::app::AppState;
-use crate::presentation::commands::helpers::{log_command, map_command_error};
+use crate::presentation::commands::helpers::{log_command, map_command_error, to_json_value};
 use crate::presentation::errors::CommandError;
 use tt_application::dto::agent_dto::{
-    AgentActiveRunDto, AgentApplyCurrentModelConnectionSnapshotDto,
-    AgentApplyCurrentModelConnectionSnapshotResultDto, AgentApplyRunPruneDto,
-    AgentBuildCurrentModelConnectionSnapshotDto, AgentBuildCurrentModelConnectionSnapshotResultDto,
-    AgentCancelRunDto, AgentCancelRunResultDto, AgentCopyChatPersistentStatesDto,
-    AgentFinishRunPresentationDto, AgentListProfilesResultDto, AgentListRunsDto,
-    AgentListRunsResultDto, AgentListToolsResultDto, AgentLoadProfileResultDto,
-    AgentModelTurnDisplayDto, AgentPlanRunPruneDto, AgentPreparePromptAssemblyDto,
-    AgentPreparePromptAssemblyResultDto, AgentProfileIdDto, AgentPromptAssemblyBrokerRequestDto,
-    AgentPruneChatPersistentStatesDto, AgentPruneChatPersistentStatesResultDto, AgentReadEventsDto,
-    AgentReadEventsResultDto, AgentReadModelTurnDto, AgentReadPromptAssemblyRequestDto,
-    AgentReadRunCheckpointDto, AgentReadRunCheckpointResultDto, AgentReadTaskDetailDto,
+    AgentApplyCurrentModelConnectionSnapshotDto, AgentApplyCurrentModelConnectionSnapshotResultDto,
+    AgentApplyRunPruneDto, AgentBuildCurrentModelConnectionSnapshotDto,
+    AgentBuildCurrentModelConnectionSnapshotResultDto, AgentCancelRunDto,
+    AgentCopyChatPersistentStatesDto, AgentFinishRunPresentationDto, AgentListProfilesResultDto,
+    AgentListRunsDto, AgentListToolsDto, AgentLoadProfileResultDto, AgentPlanRunPruneDto,
+    AgentPreparePromptAssemblyDto, AgentProfileIdDto, AgentPruneChatPersistentStatesDto,
+    AgentPruneChatPersistentStatesResultDto, AgentReadEventsDto, AgentReadModelTurnDto,
+    AgentReadPromptAssemblyRequestDto, AgentReadRunCheckpointDto, AgentReadTaskDetailDto,
     AgentReadWorkspaceFileDto, AgentRepairProfileFileDto, AgentResolveChatCommitDto,
     AgentResolvePersistentStateMetadataUpdateDto, AgentResolvePromptAssemblyDto,
     AgentResolveSystemPromptDto, AgentResolveSystemPromptResultDto, AgentResumeRunDto,
-    AgentRetargetPresetRefsDto, AgentRetargetPresetRefsResultDto, AgentRunHandleDto,
-    AgentRunPruneApplyResultDto, AgentRunPrunePlanDto, AgentSaveProfileDto, AgentStartRunDto,
-    AgentSubmitGuidanceDto, AgentSubmitGuidanceResultDto, AgentTaskDetailDto,
-    AgentWorkspaceFileDto,
+    AgentRetargetPresetRefsDto, AgentRetargetPresetRefsResultDto, AgentSaveProfileDto,
+    AgentStartRunDto, AgentSubmitGuidanceDto,
 };
 use tt_application::errors::ApplicationError;
 use tt_application::services::agent_workspace_lifecycle_service::AgentChatWorkspaceTarget;
 use tt_domain::models::agent::AgentChatRef;
-use tt_domain::models::agent::profile_diagnostic::AgentProfileHealth;
 use tt_ports::repositories::agent_workspace_lifecycle_repository::AgentPersistentStatePruneRequest;
 
-#[tauri::command]
-pub async fn start_agent_run(
-    dto: AgentStartRunDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentRunHandleDto, CommandError> {
-    log_command("start_agent_run");
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AgentProfileRequest {
+    ListProfiles,
+    ListTools {
+        dto: Option<AgentListToolsDto>,
+    },
+    ResolveSystemPrompt {
+        dto: AgentResolveSystemPromptDto,
+    },
+    LoadProfile {
+        dto: AgentProfileIdDto,
+    },
+    DiagnoseProfile {
+        dto: AgentProfileIdDto,
+    },
+    SaveProfile {
+        dto: Box<AgentSaveProfileDto>,
+    },
+    DeleteProfile {
+        dto: AgentProfileIdDto,
+    },
+    RepairProfileFile {
+        dto: AgentRepairProfileFileDto,
+    },
+    RetargetPresetRefs {
+        dto: AgentRetargetPresetRefsDto,
+    },
+    PreparePromptAssembly {
+        dto: Box<AgentPreparePromptAssemblyDto>,
+    },
+    BuildCurrentModelConnectionSnapshot {
+        dto: Box<AgentBuildCurrentModelConnectionSnapshotDto>,
+    },
+    ApplyCurrentModelConnectionSnapshot {
+        dto: Box<AgentApplyCurrentModelConnectionSnapshotDto>,
+    },
+}
 
-    app_state
-        .services
-        .agent_runtime_service
-        .start_run(dto)
-        .await
-        .map_err(map_command_error("Failed to start agent run"))
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AgentRunRequest {
+    StartRun {
+        dto: Box<AgentStartRunDto>,
+    },
+    ReadRunCheckpoint {
+        dto: AgentReadRunCheckpointDto,
+    },
+    ResumeRun {
+        dto: Box<AgentResumeRunDto>,
+    },
+    FinishRunPresentation {
+        dto: Box<AgentFinishRunPresentationDto>,
+    },
+    CancelRun {
+        dto: AgentCancelRunDto,
+    },
+    SubmitGuidance {
+        dto: AgentSubmitGuidanceDto,
+    },
+    ListActiveRuns,
+    ListRuns {
+        dto: Box<AgentListRunsDto>,
+    },
+    PlanRunPrune {
+        dto: AgentPlanRunPruneDto,
+    },
+    ApplyRunPrune {
+        dto: AgentApplyRunPruneDto,
+    },
+    ReadEvents {
+        dto: AgentReadEventsDto,
+    },
+    ReadWorkspaceFile {
+        dto: AgentReadWorkspaceFileDto,
+    },
+    ReadTaskDetail {
+        dto: AgentReadTaskDetailDto,
+    },
+    ReadModelTurn {
+        dto: AgentReadModelTurnDto,
+    },
+    ReadPromptAssemblyRequest {
+        dto: AgentReadPromptAssemblyRequestDto,
+    },
+    ResolveChatCommit {
+        dto: AgentResolveChatCommitDto,
+    },
+    ResolvePromptAssembly {
+        dto: Box<AgentResolvePromptAssemblyDto>,
+    },
+    ResolvePersistentStateMetadataUpdate {
+        dto: AgentResolvePersistentStateMetadataUpdateDto,
+    },
+    PruneChatPersistentStates {
+        dto: AgentPruneChatPersistentStatesDto,
+    },
+    CopyChatPersistentStates {
+        dto: AgentCopyChatPersistentStatesDto,
+    },
 }
 
 #[tauri::command]
-pub async fn read_agent_run_checkpoint(
-    dto: AgentReadRunCheckpointDto,
+pub async fn agent_profile_handle(
+    request: AgentProfileRequest,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentReadRunCheckpointResultDto, CommandError> {
-    log_command("read_agent_run_checkpoint");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .read_run_checkpoint(dto)
-        .await
-        .map_err(map_command_error("Failed to read agent run checkpoint"))
-}
-
-#[tauri::command]
-pub async fn resume_agent_run(
-    dto: AgentResumeRunDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentRunHandleDto, CommandError> {
-    log_command("resume_agent_run");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .resume_run(dto)
-        .await
-        .map_err(map_command_error("Failed to resume agent run"))
-}
-
-#[tauri::command]
-pub async fn finish_agent_run_presentation(
-    dto: AgentFinishRunPresentationDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("finish_agent_run_presentation");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .finish_run_presentation(dto)
-        .await
-        .map_err(map_command_error("Failed to finish agent run presentation"))
-}
-
-#[tauri::command]
-pub async fn prepare_agent_prompt_assembly(
-    dto: AgentPreparePromptAssemblyDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentPreparePromptAssemblyResultDto, CommandError> {
-    log_command("prepare_agent_prompt_assembly");
-
-    let profile = app_state
-        .services
-        .prompt_assembly_service
-        .resolve_profile(
-            dto.profile_id.as_deref(),
-            app_state.services.agent_runtime_service.tool_catalog(),
-        )
-        .await
-        .map_err(map_command_error(
-            "Failed to resolve agent profile for prompt assembly",
-        ))?;
-    let visible_tools = app_state
-        .services
-        .agent_runtime_service
-        .visible_model_tools(&profile)
-        .await
-        .map_err(map_command_error(
-            "Failed to resolve agent prompt assembly tool surface",
-        ))?;
-
-    app_state
-        .services
-        .prompt_assembly_service
-        .prepare_frontend_prompt_assembly(
-            dto,
-            profile,
-            &visible_tools,
-            tt_domain::models::agent::AgentInvocationExitPolicy::RunFinishAllowed,
-        )
-        .await
-        .map_err(map_command_error("Failed to prepare agent prompt assembly"))
-}
-
-#[tauri::command]
-pub async fn build_agent_current_model_connection_snapshot(
-    dto: AgentBuildCurrentModelConnectionSnapshotDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentBuildCurrentModelConnectionSnapshotResultDto, CommandError> {
-    log_command("build_agent_current_model_connection_snapshot");
-
-    app_state
-        .services
-        .prompt_assembly_service
-        .build_current_model_connection_snapshot(
-            &dto.settings,
-            &dto.model,
-            dto.secret_id.as_deref(),
-        )
-        .map(
-            |current_model_connection| AgentBuildCurrentModelConnectionSnapshotResultDto {
+) -> Result<Value, CommandError> {
+    let services = &app_state.services;
+    match request {
+        AgentProfileRequest::ListProfiles => {
+            log_command("agent_profile_handle:list_profiles");
+            let list = services
+                .agent_profile_service
+                .list_profiles()
+                .await
+                .map_err(map_command_error("Failed to list agent profiles"))?;
+            to_json_value(AgentListProfilesResultDto {
+                profiles: list.profiles,
+                issues: list.issues,
+            })
+        }
+        AgentProfileRequest::ListTools { dto } => {
+            log_command("agent_profile_handle:list_tools");
+            let items = services
+                .agent_runtime_service
+                .tool_catalog_items(dto.unwrap_or_default().context)
+                .await
+                .map_err(map_command_error("Failed to list agent tools"))?;
+            to_json_value(items)
+        }
+        AgentProfileRequest::ResolveSystemPrompt { dto } => {
+            log_command("agent_profile_handle:resolve_system_prompt");
+            let agent_system_prompt = services
+                .agent_runtime_service
+                .resolve_agent_system_prompt(dto.profile_id.as_deref())
+                .await
+                .map_err(map_command_error("Failed to resolve agent system prompt"))?;
+            to_json_value(AgentResolveSystemPromptResultDto {
+                agent_system_prompt,
+            })
+        }
+        AgentProfileRequest::LoadProfile { dto } => {
+            log_command("agent_profile_handle:load_profile");
+            let profile = services
+                .agent_profile_service
+                .load_profile(&dto.profile_id)
+                .await
+                .map_err(map_command_error("Failed to load agent profile"))?;
+            to_json_value(AgentLoadProfileResultDto { profile })
+        }
+        AgentProfileRequest::DiagnoseProfile { dto } => {
+            log_command("agent_profile_handle:diagnose_profile");
+            let health = services
+                .agent_profile_diagnostic_service
+                .diagnose_profile(
+                    &dto.profile_id,
+                    services.agent_runtime_service.tool_catalog(),
+                )
+                .await
+                .map_err(map_command_error("Failed to diagnose agent profile"))?;
+            to_json_value(health)
+        }
+        AgentProfileRequest::SaveProfile { dto } => {
+            log_command("agent_profile_handle:save_profile");
+            services
+                .agent_runtime_service
+                .save_profile(dto.profile)
+                .await
+                .map_err(map_command_error("Failed to save agent profile"))?;
+            Ok(Value::Null)
+        }
+        AgentProfileRequest::DeleteProfile { dto } => {
+            log_command("agent_profile_handle:delete_profile");
+            services
+                .agent_profile_service
+                .delete_profile(&dto.profile_id)
+                .await
+                .map_err(map_command_error("Failed to delete agent profile"))?;
+            Ok(Value::Null)
+        }
+        AgentProfileRequest::RepairProfileFile { dto } => {
+            log_command("agent_profile_handle:repair_profile_file");
+            services
+                .agent_profile_service
+                .repair_profile_file(&dto.profile_id, dto.action)
+                .await
+                .map_err(map_command_error("Failed to repair agent profile file"))?;
+            Ok(Value::Null)
+        }
+        AgentProfileRequest::RetargetPresetRefs { dto } => {
+            log_command(format!(
+                "agent_profile_handle:retarget_preset_refs {}/{} -> {}/{}",
+                dto.from.api_id, dto.from.name, dto.to.api_id, dto.to.name
+            ));
+            let result = services
+                .agent_profile_service
+                .retarget_preset_refs(dto.from, dto.to)
+                .await
+                .map_err(map_command_error(
+                    "Failed to retarget agent profile preset refs",
+                ))?;
+            to_json_value(AgentRetargetPresetRefsResultDto {
+                updated: result.profile_ids.len() + usize::from(result.session_profile_updated),
+                profile_ids: result
+                    .profile_ids
+                    .iter()
+                    .map(|id| id.as_str().to_string())
+                    .collect(),
+                session_profile_updated: result.session_profile_updated,
+            })
+        }
+        AgentProfileRequest::PreparePromptAssembly { dto } => {
+            log_command("agent_profile_handle:prepare_prompt_assembly");
+            let profile = services
+                .prompt_assembly_service
+                .resolve_profile(
+                    dto.profile_id.as_deref(),
+                    services.agent_runtime_service.tool_catalog(),
+                )
+                .await
+                .map_err(map_command_error(
+                    "Failed to resolve agent profile for prompt assembly",
+                ))?;
+            let visible_tools = services
+                .agent_runtime_service
+                .visible_model_tools(&profile)
+                .await
+                .map_err(map_command_error(
+                    "Failed to resolve agent prompt assembly tool surface",
+                ))?;
+            let result = services
+                .prompt_assembly_service
+                .prepare_frontend_prompt_assembly(
+                    *dto,
+                    profile,
+                    &visible_tools,
+                    tt_domain::models::agent::AgentInvocationExitPolicy::RunFinishAllowed,
+                )
+                .await
+                .map_err(map_command_error("Failed to prepare agent prompt assembly"))?;
+            to_json_value(result)
+        }
+        AgentProfileRequest::BuildCurrentModelConnectionSnapshot { dto } => {
+            log_command("agent_profile_handle:build_current_model_connection_snapshot");
+            let current_model_connection = services
+                .prompt_assembly_service
+                .build_current_model_connection_snapshot(
+                    &dto.settings,
+                    &dto.model,
+                    dto.secret_id.as_deref(),
+                )
+                .map_err(map_command_error(
+                    "Failed to build current model connection snapshot",
+                ))?;
+            to_json_value(AgentBuildCurrentModelConnectionSnapshotResultDto {
                 current_model_connection,
-            },
-        )
-        .map_err(map_command_error(
-            "Failed to build current model connection snapshot",
-        ))
+            })
+        }
+        AgentProfileRequest::ApplyCurrentModelConnectionSnapshot { dto } => {
+            log_command("agent_profile_handle:apply_current_model_connection_snapshot");
+            let settings = services
+                .prompt_assembly_service
+                .apply_current_model_connection_snapshot(
+                    dto.settings,
+                    &dto.current_model_connection,
+                )
+                .map_err(map_command_error(
+                    "Failed to apply current model connection snapshot",
+                ))?;
+            to_json_value(AgentApplyCurrentModelConnectionSnapshotResultDto { settings })
+        }
+    }
 }
 
 #[tauri::command]
-pub async fn apply_agent_current_model_connection_snapshot(
-    dto: AgentApplyCurrentModelConnectionSnapshotDto,
+pub async fn agent_run_handle(
+    request: AgentRunRequest,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentApplyCurrentModelConnectionSnapshotResultDto, CommandError> {
-    log_command("apply_agent_current_model_connection_snapshot");
-
-    app_state
-        .services
-        .prompt_assembly_service
-        .apply_current_model_connection_snapshot(dto.settings, &dto.current_model_connection)
-        .map(|settings| AgentApplyCurrentModelConnectionSnapshotResultDto { settings })
-        .map_err(map_command_error(
-            "Failed to apply current model connection snapshot",
-        ))
-}
-
-#[tauri::command]
-pub async fn list_agent_profiles(
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentListProfilesResultDto, CommandError> {
-    log_command("list_agent_profiles");
-
-    app_state
-        .services
-        .agent_profile_service
-        .list_profiles()
-        .await
-        .map(|list| AgentListProfilesResultDto {
-            profiles: list.profiles,
-            issues: list.issues,
-        })
-        .map_err(map_command_error("Failed to list agent profiles"))
-}
-
-#[tauri::command]
-pub async fn list_agent_tools(
-    dto: Option<tt_application::dto::agent_dto::AgentListToolsDto>,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentListToolsResultDto, CommandError> {
-    log_command("list_agent_tools");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .tool_catalog_items(dto.unwrap_or_default().context)
-        .await
-        .map_err(map_command_error("Failed to list agent tools"))
-}
-
-#[tauri::command]
-pub async fn resolve_agent_system_prompt(
-    dto: AgentResolveSystemPromptDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentResolveSystemPromptResultDto, CommandError> {
-    log_command("resolve_agent_system_prompt");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .resolve_agent_system_prompt(dto.profile_id.as_deref())
-        .await
-        .map(|agent_system_prompt| AgentResolveSystemPromptResultDto {
-            agent_system_prompt,
-        })
-        .map_err(map_command_error("Failed to resolve agent system prompt"))
-}
-
-#[tauri::command]
-pub async fn load_agent_profile(
-    dto: AgentProfileIdDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentLoadProfileResultDto, CommandError> {
-    log_command("load_agent_profile");
-
-    app_state
-        .services
-        .agent_profile_service
-        .load_profile(&dto.profile_id)
-        .await
-        .map(|profile| AgentLoadProfileResultDto { profile })
-        .map_err(map_command_error("Failed to load agent profile"))
-}
-
-#[tauri::command]
-pub async fn diagnose_agent_profile(
-    dto: AgentProfileIdDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentProfileHealth, CommandError> {
-    log_command("diagnose_agent_profile");
-
-    app_state
-        .services
-        .agent_profile_diagnostic_service
-        .diagnose_profile(
-            &dto.profile_id,
-            app_state.services.agent_runtime_service.tool_catalog(),
-        )
-        .await
-        .map_err(map_command_error("Failed to diagnose agent profile"))
-}
-
-#[tauri::command]
-pub async fn save_agent_profile(
-    dto: AgentSaveProfileDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("save_agent_profile");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .save_profile(dto.profile)
-        .await
-        .map_err(map_command_error("Failed to save agent profile"))
-}
-
-#[tauri::command]
-pub async fn delete_agent_profile(
-    dto: AgentProfileIdDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("delete_agent_profile");
-
-    app_state
-        .services
-        .agent_profile_service
-        .delete_profile(&dto.profile_id)
-        .await
-        .map_err(map_command_error("Failed to delete agent profile"))
-}
-
-#[tauri::command]
-pub async fn repair_agent_profile_file(
-    dto: AgentRepairProfileFileDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("repair_agent_profile_file");
-
-    app_state
-        .services
-        .agent_profile_service
-        .repair_profile_file(&dto.profile_id, dto.action)
-        .await
-        .map_err(map_command_error("Failed to repair agent profile file"))
-}
-
-#[tauri::command]
-pub async fn retarget_agent_profile_preset_refs(
-    dto: AgentRetargetPresetRefsDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentRetargetPresetRefsResultDto, CommandError> {
-    log_command(format!(
-        "retarget_agent_profile_preset_refs {}/{} -> {}/{}",
-        dto.from.api_id, dto.from.name, dto.to.api_id, dto.to.name
-    ));
-
-    app_state
-        .services
-        .agent_profile_service
-        .retarget_preset_refs(dto.from, dto.to)
-        .await
-        .map(|result| AgentRetargetPresetRefsResultDto {
-            updated: result.profile_ids.len() + usize::from(result.session_profile_updated),
-            profile_ids: result
-                .profile_ids
-                .iter()
-                .map(|id| id.as_str().to_string())
-                .collect(),
-            session_profile_updated: result.session_profile_updated,
-        })
-        .map_err(map_command_error(
-            "Failed to retarget agent profile preset refs",
-        ))
-}
-
-#[tauri::command]
-pub async fn cancel_agent_run(
-    dto: AgentCancelRunDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentCancelRunResultDto, CommandError> {
-    log_command("cancel_agent_run");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .cancel_run(dto)
-        .await
-        .map_err(map_command_error("Failed to cancel agent run"))
-}
-
-#[tauri::command]
-pub async fn submit_agent_run_guidance(
-    dto: AgentSubmitGuidanceDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentSubmitGuidanceResultDto, CommandError> {
-    log_command("submit_agent_run_guidance");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .submit_guidance(dto)
-        .await
-        .map_err(map_command_error("Failed to submit agent run guidance"))
-}
-
-#[tauri::command]
-pub async fn list_active_agent_runs(
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<Vec<AgentActiveRunDto>, CommandError> {
-    log_command("list_active_agent_runs");
-    Ok(app_state
-        .services
-        .agent_runtime_service
-        .list_active_runs()
-        .await)
-}
-
-#[tauri::command]
-pub async fn list_agent_runs(
-    dto: AgentListRunsDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentListRunsResultDto, CommandError> {
-    log_command("list_agent_runs");
-
-    app_state
-        .services
-        .agent_run_history_service
-        .list_runs(dto)
-        .await
-        .map_err(map_command_error("Failed to list agent runs"))
-}
-
-#[tauri::command]
-pub async fn plan_agent_run_prune(
-    dto: AgentPlanRunPruneDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentRunPrunePlanDto, CommandError> {
-    log_command("plan_agent_run_prune");
-
-    app_state
-        .services
-        .agent_run_history_service
-        .plan_run_prune(dto)
-        .await
-        .map_err(map_command_error("Failed to plan agent run prune"))
-}
-
-#[tauri::command]
-pub async fn apply_agent_run_prune(
-    dto: AgentApplyRunPruneDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentRunPruneApplyResultDto, CommandError> {
-    log_command("apply_agent_run_prune");
-
-    app_state
-        .services
-        .agent_run_history_service
-        .apply_run_prune(dto)
-        .await
-        .map_err(map_command_error("Failed to apply agent run prune"))
-}
-
-#[tauri::command]
-pub async fn read_agent_run_events(
-    dto: AgentReadEventsDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentReadEventsResultDto, CommandError> {
-    log_command("read_agent_run_events");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .read_events(dto)
-        .await
-        .map_err(map_command_error("Failed to read agent run events"))
+) -> Result<Value, CommandError> {
+    let services = &app_state.services;
+    match request {
+        AgentRunRequest::StartRun { dto } => {
+            log_command("agent_run_handle:start_run");
+            let handle = services
+                .agent_runtime_service
+                .start_run(*dto)
+                .await
+                .map_err(map_command_error("Failed to start agent run"))?;
+            to_json_value(handle)
+        }
+        AgentRunRequest::ReadRunCheckpoint { dto } => {
+            log_command("agent_run_handle:read_run_checkpoint");
+            let checkpoint = services
+                .agent_runtime_service
+                .read_run_checkpoint(dto)
+                .await
+                .map_err(map_command_error("Failed to read agent run checkpoint"))?;
+            to_json_value(checkpoint)
+        }
+        AgentRunRequest::ResumeRun { dto } => {
+            log_command("agent_run_handle:resume_run");
+            let handle = services
+                .agent_runtime_service
+                .resume_run(*dto)
+                .await
+                .map_err(map_command_error("Failed to resume agent run"))?;
+            to_json_value(handle)
+        }
+        AgentRunRequest::FinishRunPresentation { dto } => {
+            log_command("agent_run_handle:finish_run_presentation");
+            services
+                .agent_runtime_service
+                .finish_run_presentation(*dto)
+                .await
+                .map_err(map_command_error("Failed to finish agent run presentation"))?;
+            Ok(Value::Null)
+        }
+        AgentRunRequest::CancelRun { dto } => {
+            log_command("agent_run_handle:cancel_run");
+            let result = services
+                .agent_runtime_service
+                .cancel_run(dto)
+                .await
+                .map_err(map_command_error("Failed to cancel agent run"))?;
+            to_json_value(result)
+        }
+        AgentRunRequest::SubmitGuidance { dto } => {
+            log_command("agent_run_handle:submit_guidance");
+            let result = services
+                .agent_runtime_service
+                .submit_guidance(dto)
+                .await
+                .map_err(map_command_error("Failed to submit agent run guidance"))?;
+            to_json_value(result)
+        }
+        AgentRunRequest::ListActiveRuns => {
+            log_command("agent_run_handle:list_active_runs");
+            to_json_value(services.agent_runtime_service.list_active_runs().await)
+        }
+        AgentRunRequest::ListRuns { dto } => {
+            log_command("agent_run_handle:list_runs");
+            let result = services
+                .agent_run_history_service
+                .list_runs(*dto)
+                .await
+                .map_err(map_command_error("Failed to list agent runs"))?;
+            to_json_value(result)
+        }
+        AgentRunRequest::PlanRunPrune { dto } => {
+            log_command("agent_run_handle:plan_run_prune");
+            let plan = services
+                .agent_run_history_service
+                .plan_run_prune(dto)
+                .await
+                .map_err(map_command_error("Failed to plan agent run prune"))?;
+            to_json_value(plan)
+        }
+        AgentRunRequest::ApplyRunPrune { dto } => {
+            log_command("agent_run_handle:apply_run_prune");
+            let result = services
+                .agent_run_history_service
+                .apply_run_prune(dto)
+                .await
+                .map_err(map_command_error("Failed to apply agent run prune"))?;
+            to_json_value(result)
+        }
+        AgentRunRequest::ReadEvents { dto } => {
+            log_command("agent_run_handle:read_events");
+            let events = services
+                .agent_runtime_service
+                .read_events(dto)
+                .await
+                .map_err(map_command_error("Failed to read agent run events"))?;
+            to_json_value(events)
+        }
+        AgentRunRequest::ReadWorkspaceFile { dto } => {
+            log_command("agent_run_handle:read_workspace_file");
+            let file = services
+                .agent_runtime_service
+                .read_workspace_file(dto)
+                .await
+                .map_err(map_command_error("Failed to read agent workspace file"))?;
+            to_json_value(file)
+        }
+        AgentRunRequest::ReadTaskDetail { dto } => {
+            log_command("agent_run_handle:read_task_detail");
+            let detail = services
+                .agent_runtime_service
+                .read_task_detail(dto)
+                .await
+                .map_err(map_command_error("Failed to read agent task detail"))?;
+            to_json_value(detail)
+        }
+        AgentRunRequest::ReadModelTurn { dto } => {
+            log_command("agent_run_handle:read_model_turn");
+            let turn = services
+                .agent_runtime_service
+                .read_model_turn(dto)
+                .await
+                .map_err(map_command_error("Failed to read agent model turn"))?;
+            to_json_value(turn)
+        }
+        AgentRunRequest::ReadPromptAssemblyRequest { dto } => {
+            log_command("agent_run_handle:read_prompt_assembly_request");
+            let req = services
+                .agent_runtime_service
+                .read_prompt_assembly_request(dto)
+                .await
+                .map_err(map_command_error(
+                    "Failed to read agent prompt assembly request",
+                ))?;
+            to_json_value(req)
+        }
+        AgentRunRequest::ResolveChatCommit { dto } => {
+            log_command("agent_run_handle:resolve_chat_commit");
+            services
+                .agent_runtime_service
+                .resolve_chat_commit(dto)
+                .await
+                .map_err(map_command_error("Failed to resolve agent chat commit"))?;
+            Ok(Value::Null)
+        }
+        AgentRunRequest::ResolvePromptAssembly { dto } => {
+            log_command("agent_run_handle:resolve_prompt_assembly");
+            services
+                .agent_runtime_service
+                .resolve_prompt_assembly(*dto)
+                .await
+                .map_err(map_command_error("Failed to resolve agent prompt assembly"))?;
+            Ok(Value::Null)
+        }
+        AgentRunRequest::ResolvePersistentStateMetadataUpdate { dto } => {
+            log_command("agent_run_handle:resolve_persistent_state_metadata_update");
+            services
+                .agent_runtime_service
+                .resolve_persistent_state_metadata_update(dto)
+                .await
+                .map_err(map_command_error(
+                    "Failed to resolve agent persistent state metadata update",
+                ))?;
+            Ok(Value::Null)
+        }
+        AgentRunRequest::PruneChatPersistentStates { dto } => {
+            log_command("agent_run_handle:prune_chat_persistent_states");
+            let result = prune_chat_persistent_states(dto, &app_state).await?;
+            to_json_value(result)
+        }
+        AgentRunRequest::CopyChatPersistentStates { dto } => {
+            log_command("agent_run_handle:copy_chat_persistent_states");
+            services
+                .chat_service
+                .copy_agent_persistent_states(
+                    &AgentChatWorkspaceTarget {
+                        chat_ref: dto.source_chat_ref,
+                        stable_chat_id: dto.source_stable_chat_id,
+                    },
+                    &AgentChatWorkspaceTarget {
+                        chat_ref: dto.target_chat_ref,
+                        stable_chat_id: dto.target_stable_chat_id,
+                    },
+                )
+                .await
+                .map_err(map_command_error(
+                    "Failed to copy agent chat persistent states",
+                ))?;
+            Ok(Value::Null)
+        }
+    }
 }
 
 #[tauri::command]
@@ -452,121 +513,10 @@ pub async fn read_agent_workspace_bytes(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-#[tauri::command]
-pub async fn read_agent_workspace_file(
-    dto: AgentReadWorkspaceFileDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentWorkspaceFileDto, CommandError> {
-    log_command("read_agent_workspace_file");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .read_workspace_file(dto)
-        .await
-        .map_err(map_command_error("Failed to read agent workspace file"))
-}
-
-#[tauri::command]
-pub async fn read_agent_task_detail(
-    dto: AgentReadTaskDetailDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentTaskDetailDto, CommandError> {
-    log_command("read_agent_task_detail");
-    app_state
-        .services
-        .agent_runtime_service
-        .read_task_detail(dto)
-        .await
-        .map_err(map_command_error("Failed to read agent task detail"))
-}
-
-#[tauri::command]
-pub async fn read_agent_model_turn(
-    dto: AgentReadModelTurnDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<AgentModelTurnDisplayDto, CommandError> {
-    log_command("read_agent_model_turn");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .read_model_turn(dto)
-        .await
-        .map_err(map_command_error("Failed to read agent model turn"))
-}
-
-#[tauri::command]
-pub async fn read_agent_prompt_assembly_request(
-    dto: AgentReadPromptAssemblyRequestDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<Option<AgentPromptAssemblyBrokerRequestDto>, CommandError> {
-    log_command("read_agent_prompt_assembly_request");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .read_prompt_assembly_request(dto)
-        .await
-        .map_err(map_command_error(
-            "Failed to read agent prompt assembly request",
-        ))
-}
-
-#[tauri::command]
-pub async fn resolve_agent_chat_commit(
-    dto: AgentResolveChatCommitDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("resolve_agent_chat_commit");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .resolve_chat_commit(dto)
-        .await
-        .map_err(map_command_error("Failed to resolve agent chat commit"))
-}
-
-#[tauri::command]
-pub async fn resolve_agent_prompt_assembly(
-    dto: AgentResolvePromptAssemblyDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("resolve_agent_prompt_assembly");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .resolve_prompt_assembly(dto)
-        .await
-        .map_err(map_command_error("Failed to resolve agent prompt assembly"))
-}
-
-#[tauri::command]
-pub async fn resolve_agent_persistent_state_metadata_update(
-    dto: AgentResolvePersistentStateMetadataUpdateDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("resolve_agent_persistent_state_metadata_update");
-
-    app_state
-        .services
-        .agent_runtime_service
-        .resolve_persistent_state_metadata_update(dto)
-        .await
-        .map_err(map_command_error(
-            "Failed to resolve agent persistent state metadata update",
-        ))
-}
-
-#[tauri::command]
-pub async fn prune_agent_chat_persistent_states(
+async fn prune_chat_persistent_states(
     dto: AgentPruneChatPersistentStatesDto,
-    app_state: State<'_, Arc<AppState>>,
+    app_state: &AppState,
 ) -> Result<AgentPruneChatPersistentStatesResultDto, CommandError> {
-    log_command("prune_agent_chat_persistent_states");
-
     let (character_id, file_name) = match &dto.chat_ref {
         AgentChatRef::Character {
             character_id,
@@ -620,32 +570,6 @@ pub async fn prune_agent_chat_persistent_states(
             removed_state_ids: prune.removed_state_ids,
         })
         .map_err(map_command_error("Failed to prune agent persistent states"))
-}
-
-#[tauri::command]
-pub async fn copy_agent_chat_persistent_states(
-    dto: AgentCopyChatPersistentStatesDto,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("copy_agent_chat_persistent_states");
-
-    app_state
-        .services
-        .chat_service
-        .copy_agent_persistent_states(
-            &AgentChatWorkspaceTarget {
-                chat_ref: dto.source_chat_ref,
-                stable_chat_id: dto.source_stable_chat_id,
-            },
-            &AgentChatWorkspaceTarget {
-                chat_ref: dto.target_chat_ref,
-                stable_chat_id: dto.target_stable_chat_id,
-            },
-        )
-        .await
-        .map_err(map_command_error(
-            "Failed to copy agent chat persistent states",
-        ))
 }
 
 fn collect_agent_persistent_state_ids(payload: &[Value]) -> Vec<String> {

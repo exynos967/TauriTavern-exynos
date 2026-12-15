@@ -4,15 +4,17 @@ import { createFrontend } from '../helpers/frontend.mjs';
 const { window, load, startHost } = await createFrontend();
 const invoke = window.__TAURI__.core.invoke;
 window.__TAURI__.core.invoke = async (command, args, options) => {
-    if (command === 'build_agent_current_model_connection_snapshot') {
+    if (command === 'agent_profile_handle' && args?.request?.action === 'build_current_model_connection_snapshot') {
+        const dto = args.request.dto;
         return { currentModelConnection: {
             schemaVersion: 1,
             kind: 'tauritavern.currentModelConnectionSnapshot',
-            settings: { chat_completion_source: args.dto.settings.chat_completion_source, model: args.dto.model },
+            settings: { chat_completion_source: dto.settings.chat_completion_source, model: dto.model },
         } };
     }
-    if (command === 'apply_agent_current_model_connection_snapshot') {
-        return { settings: { ...args.dto.settings, ...args.dto.currentModelConnection.settings } };
+    if (command === 'agent_profile_handle' && args?.request?.action === 'apply_current_model_connection_snapshot') {
+        const dto = args.request.dto;
+        return { settings: { ...dto.settings, ...dto.currentModelConnection.settings } };
     }
     return invoke(command, args, options);
 };

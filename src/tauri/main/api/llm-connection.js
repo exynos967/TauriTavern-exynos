@@ -32,23 +32,29 @@ function requireNonEmptyString(value, label) {
  */
 function createLlmConnectionsApi({ safeInvoke }) {
     async function list() {
-        return safeInvoke('list_llm_connections');
+        return safeInvoke('llm_connection_handle', { request: { action: 'list' } });
     }
 
     async function load(input) {
         const connectionId = requireNonEmptyString(input?.connectionId ?? input?.connection_id ?? input, 'connectionId');
-        return safeInvoke('load_llm_connection', {
-            dto: {
-                connectionId,
+        return safeInvoke('llm_connection_handle', {
+            request: {
+                action: 'load',
+                dto: {
+                    connectionId,
+                },
             },
         });
     }
 
     async function save(input) {
         const connection = requirePlainObject(input?.connection ?? input, 'connection');
-        const result = await safeInvoke('save_llm_connection', {
-            dto: {
-                connection,
+        const result = await safeInvoke('llm_connection_handle', {
+            request: {
+                action: 'save',
+                dto: {
+                    connection,
+                },
             },
         });
         emitLlmConnectionsChanged();
@@ -57,9 +63,12 @@ function createLlmConnectionsApi({ safeInvoke }) {
 
     async function deleteConnection(input) {
         const connectionId = requireNonEmptyString(input?.connectionId ?? input?.connection_id ?? input, 'connectionId');
-        const result = await safeInvoke('delete_llm_connection', {
-            dto: {
-                connectionId,
+        const result = await safeInvoke('llm_connection_handle', {
+            request: {
+                action: 'delete',
+                dto: {
+                    connectionId,
+                },
             },
         });
         emitLlmConnectionsChanged();

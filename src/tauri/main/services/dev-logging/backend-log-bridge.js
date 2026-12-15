@@ -22,8 +22,9 @@ function requirePositiveInteger(value, label) {
  */
 export function createBackendLogBridge({ safeInvoke }) {
     const stream = createTauriEventStreamBridge({
-        safeInvoke,
-        enableCommand: 'devlog_set_backend_log_stream_enabled',
+        setEnabled: (enabled) => safeInvoke('devlog_handle', {
+            request: { action: 'set_backend_log_stream_enabled', enabled },
+        }),
         eventName: BACKEND_LOG_EVENT,
     });
 
@@ -36,7 +37,9 @@ export function createBackendLogBridge({ safeInvoke }) {
                 ? DEFAULT_BACKEND_LOG_TAIL_LIMIT
                 : requirePositiveInteger(options.limit, 'limit');
 
-            return safeInvoke('devlog_get_backend_log_tail', { limit });
+            return safeInvoke('devlog_handle', {
+                request: { action: 'get_backend_log_tail', limit },
+            });
         },
         subscribe: stream.subscribe,
     };

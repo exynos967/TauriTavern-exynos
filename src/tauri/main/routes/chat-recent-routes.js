@@ -36,7 +36,7 @@ export function registerChatRecentRoutes(router, context, { jsonResponse }) {
             );
             const responseLimit = requestedRecentLimit + pinnedChats.length;
             const withMetadata = Boolean(body?.metadata);
-            const groups = await context.safeInvoke('get_all_groups');
+            const groups = await context.safeInvoke('group_handle', { request: { action: 'get_all' } });
 
             const groupChatToGroup = new Map();
             if (Array.isArray(groups)) {
