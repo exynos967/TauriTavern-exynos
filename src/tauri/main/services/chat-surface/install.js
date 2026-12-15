@@ -194,18 +194,30 @@ export function installChatSurfaceRuntime({
         const isCurrent = activeController.captureEpoch();
         const managed = isBoundedView();
         const mounted = activeController.getMountedMessageIds();
-        const indices = !managed && mounted.length === 0
-            ? Array.from({ length: Math.max(0, messages.length - startIndex) }, (_, index) => startIndex + index)
-            : mounted.filter(messageId => messageId < messages.length);
-        const replaceMessageIds = indices.filter(messageId => messageId >= startIndex);
+        const opening = !managed && mounted.length === 0;
+        const length = messages.length;
+        const initialRange = () => Array.from({ length: Math.max(0, messages.length - startIndex) }, (_, index) => startIndex + index);
+        const requested = opening ? initialRange() : mounted.filter(id => id >= startIndex && id < length);
         const messageIds = managed
-            ? [...new Set([...replaceMessageIds, ...bounded.materializationCandidates(messages.length)])]
-            : replaceMessageIds;
+            ? [...new Set([...requested, ...bounded.materializationCandidates(messages.length)])]
+            : requested;
         const discardChanged = captureBatchSources(messages, messageIds);
         // Bounded geometry can discard speculative tail candidates. Only prepare details for known replacements.
-        const materializeOptionsByMessageId = await prepareMaterializeOptions({ messages, messageIds, detailIds: replaceMessageIds, isCurrent });
+        const materializeOptionsByMessageId = await prepareMaterializeOptions({ messages, messageIds, detailIds: requested, isCurrent });
         if (!isCurrent()) return null;
         discardChanged(materializeOptionsByMessageId);
+
+        // A send, deletion or Show More may already have committed a newer projection.
+        // Keep its rows and replace only those included in this redraw.
+        let indices = requested;
+        let replaceMessageIds = requested;
+        if (!opening) {
+            if (!managed) indices = activeController.getMountedMessageIds().filter(id => id < messages.length);
+            replaceMessageIds = requested.filter(id => id < messages.length && activeController.getMessageElement(id));
+        } else if (length !== messages.length) {
+            indices = initialRange();
+            replaceMessageIds = requested.filter(id => id < messages.length);
+        }
 
         prepareRuntimeAdmission(managed);
         if (!managed) {

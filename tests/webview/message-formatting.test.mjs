@@ -94,6 +94,27 @@ test('a pending batch cannot mount old content after the chat is reset', async (
     expect(window.document.querySelector('#chat .mes_reasoning').textContent).toBe('New thought');
 });
 
+test('a redraw finishing after new messages or deletions does not roll back the committed chat', async () => {
+    const { window, script } = await openFrontend();
+    const rows = () => [...window.document.querySelectorAll('#chat > .mes .mes_text')].map(node => node.textContent);
+    script.chat.push(message('First'), message('Second'));
+    await script.printMessages();
+
+    const redraw = script.redisplayChat();
+    const reply = message('Reply');
+    script.chat.push(reply);
+    const tail = script.addOneMessage(reply, { scroll: false })[0];
+    await redraw;
+    expect(rows()).toEqual(['First', 'Second', 'Reply']);
+    expect(window.document.querySelector('#chat > .last_mes')).toBe(tail);
+
+    const rerender = script.redisplayChat();
+    script.chat.shift();
+    script.updateViewMessageIds();
+    await rerender;
+    expect(rows()).toEqual(['Second', 'Reply']);
+});
+
 test('sync and batch formatting produce the same sanitized HTML, including empty regex results', async () => {
     const { window, script, extension_settings, formatter, load } = await openFrontend();
     const { regex_placement } = (await load('scripts/extensions/regex/engine.js'));
