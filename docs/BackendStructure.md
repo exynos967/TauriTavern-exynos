@@ -85,8 +85,8 @@ src-tauri/
 | `tt-adapter-triviumdb` | 按命名空间管理 TriviumDB、阻塞执行、原生查询与持久化 |
 | `tt-adapter-vector` | Vector 的 ACID 本地索引与本地 embedding runtime；不承载 provider HTTP |
 | `tt-adapter-tokenization` | tokenizer concrete repository |
-| `tt-adapter-storage-core` | `DataDirectory`、基础文件系统与格式 helper、chat/settings/user/theme/secret/quick reply/prompt cache/asset/llm connection/extension-store |
-| `tt-adapter-storage-userdata` | character、world info、agent workspace、agent profile、skill local package store、PNG card metadata |
+| `tt-adapter-storage-core` | `DataDirectory`、SQLite WAL + FTS5 主存储引擎（`data_root/_tauritavern/library.db`）、无损迁移与薄 JSONL 导入导出编解码器、SQLite chat/settings/group/theme/secret/quick reply/prompt cache/llm connection/mcp/extension-store，以及物理 asset/grant/launch-record 仓储 |
+| `tt-adapter-storage-userdata` | 基于共享 `SqliteLibrary` 的 character 元数据索引、world info 与单条目 FTS5、agent profile/session/run/event 仓储，以及物理 PNG card/sprite/skill package/agent workspace 文件树 |
 | `tt-adapter-media` | persona/avatar/background/user media/image metadata、browser-visible host resource file store |
 | `tt-adapter-extension` | third-party extension 发现、安装、版本检查、更新、分支查询/切换、删除与移动；Gitoxide smart HTTP 与 embedded worktree |
 | `tt-adapter-workspace-shell` | Bashkit（含 jq/Python）与 QuickJS 执行；受限 `WorkspaceFs` 适配 |
@@ -136,7 +136,8 @@ tt-adapter-media            -> tt-adapter-storage-core
 - `tt-domain` 不依赖 `tt-ports`、`tt-contracts`、adapter、Tauri、网络或文件系统。
 - `tt-contracts` 不依赖 `tt-ports`、`tt-application`、adapter 或 Tauri。
 - `tt-ports` 不依赖 adapter、Tauri、网络/文件系统具体实现。
-- `tt-application` 不依赖任何 `tt-adapter-*`、`tauritavern`、`reqwest`、`axum`、`tauri`、`zip`、`image`。
+- `tt-application` 不依赖任何 `tt-adapter-*`、`tauritavern`、`reqwest`、`axum`、`tauri`、`zip`、`image`、`rusqlite`。
+- 只有 `tt-adapter-storage-core`（以及复用其 re-export 的 `tt-adapter-storage-userdata`）允许直接操作 SQLite；`tt-domain`、`tt-contracts`、`tt-ports`、`tt-application` 与 `tt-adapter-workspace-shell` 均不得依赖 `rusqlite`。
 - 任何 `tt-adapter-*` 不依赖 `tt-application` 或 `tauritavern`。
 - host 的 `infrastructure` 与 `platform` 不下沉为 application 或 adapter 的隐式依赖；具体服务装配集中在 `app/composition`。
 
@@ -250,8 +251,8 @@ adapter 是外层细节，但不是可以任意堆放的 common bucket。一个 
 
 当前实践：
 
-- `tt-adapter-storage-core` 只承载基础 data root 能力和较底层的文件系统 helper。它不是“所有文件仓储”的新大桶。
-- `tt-adapter-storage-userdata` 承载长期用户数据仓储，例如角色卡、世界书、Agent workspace/profile、Skill package。它关心 data root / user data 语义，而不是泛泛的“文件”。
+- `tt-adapter-storage-core` 承载 `DataDirectory`、SQLite WAL 主存储引擎（`data_root/_tauritavern/library.db`）、核心结构化 SQLite 仓储与薄 `.jsonl`/用户备份导入导出编解码器。安全授权文件（`<app_root>/security/*-grants.json`、`safe-mode.json`）与物理资产继续保留独立文件存储。
+- `tt-adapter-storage-userdata` 复用 `SqliteLibrary` 承载角色元数据索引、世界书（含按行增量 Diff 写入与 FTS5 trigram 检索）、Agent profile/session/run/event 结构化存储；物理 PNG 角色卡、立绘、Skill 包目录与 Agent 工作区/运行输入物理文件树保持独立文件存储。首次从平面目录升级时自动在 `_tauritavern/legacy-flat-backup-*` 留存只读备份并做全量条数与 SHA-256 校验；迁移完成后不再与原版 SillyTavern 原地混写同一平面目录。
 - `tt-adapter-extension` 承载 third-party extension 发现、安装、版本检查、更新、分支查询/切换、删除与移动，以及 Git transport、repository 与 worktree 物化边界。扩展仓库不是普通 user data JSON。
 - `tt-adapter-media` 承载浏览器可见的 avatar/background/user media 资源契约。
 - `tt-adapter-workspace-shell` 通过 `WorkspaceShell` 提供执行，经 `WorkspaceFs` 访问文件；权限、Skill 绑定、冻结宏投影与发布策略由 application 拥有。

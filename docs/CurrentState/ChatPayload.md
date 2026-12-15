@@ -25,20 +25,15 @@
 - TT 重新序列化写出无 BOM 的 UTF-8；原样传输、备份和复制保留字节。metadata 更新保留正文原字节，见 §3.1。
 - byte offset 以原文件计数；空白行不占逻辑记录编号。分页和 cold 消息切片不另设 header/BOM 前导区。
 
-### 1.2 目录查询投影
+### 1.2 SQLite 主存储与目录查询投影
 
-目录信息由 storage-core 聊天仓储解释，userdata 只映射结果；各类查询保留所需的读取范围。
+结构化聊天记录、header/metadata、扩展聊天 KV 与聊天备份统一持久化于 `tt-adapter-storage-core` 的 SQLite WAL 主库（`data_root/_tauritavern/library.db`：`chats`、`chat_messages`、`chat_messages_fts`、`chat_store_kv`、`chat_backups`），并保留薄 `.jsonl` 导入导出与流式加载编解码器以维持 100% SillyTavern 格式与完整 `chat[]` 语义：
 
-- header 合法时，损坏的末条预览显示“Preview unavailable”，保留条目和消息记录位置。正文缺省、空正文及 header-only 不属于损坏。
-- 日期使用末条有效 `send_date`，否则使用 mtime；正文不可用不抹去有效日期。
-- 角色列表返回完整末条正文，摘要只缓存短预览。搜索发现不可用投影时不缓存整查询，即使该文件未命中。
-- 普通摘要、搜索结果和备份详情使用轻量投影，完整 `chat_metadata` 仅在显式请求时读取，按 header 里的原文附加到本次响应。
-- 目录索引是可重建缓存，版本不匹配或文件损坏时按需重建。旧索引在首次加载时清理；清理或持久化失败记录告警，不阻塞目录查询。
-- 删除聊天或角色前从当前 header 查询身份。合法旧聊天缺少 integrity 表示无身份；读取或格式错误会停止相关删除操作。目录展示按文件报告并跳过失败项。
-
-目录搜索匹配原始 JSONL。目录可见不保证全文可加载；I/O、编码、解压及必需 header 错误继续传播。
-
-普通摘要缓存的占用随条目及摘要字段增长，不随未知 metadata 体积增长。显式完整 metadata 响应、完整末条正文和搜索的整行读取有各自的数据规模成本；此处不承诺整个聊天链路恒定内存。
+- 目录摘要、排序、最近聊天定位与 `chat_messages_fts` 全文检索直接由 SQLite 索引服务；角色仓储直接聚合 `chats` 表，不再维护独立磁盘摘要缓存或反向扫描器。
+- 完整聊天保存采用按 `msg_idx` 增量 Diff 写入与 FTS5 条件触发器：未变更的历史楼层不产生 SQL 或 FTS5 写入。
+- 普通摘要、搜索结果和备份详情使用轻量投影，完整 `chat_metadata` 仅在显式请求时从 `chats.chat_metadata_raw` 返回。
+- 删除聊天或角色前从当前 header 校验 `integrity`；合法旧聊天缺少 `integrity` 表示无身份；格式或数据库错误 fail-fast 停止操作。
+- 首次从旧平面目录启动时自动将原平面结构化数据备份到 `_tauritavern/legacy-flat-backup-*` 并单事务迁移校验，之后不再原地写回平面 `.jsonl` 目录。
 
 ## 2. 完整加载与受限 DOM
 
@@ -89,9 +84,9 @@ transport 解析完整 JSONL 后直接把同一对象数组交给核心调用方
 
 metadata 操作要求目标文件存在。新群聊在首次问候扩展事件前绑定 metadata 和 identity、发布初始 header，后续初始化不得覆盖事件修改。扩展的 [`metadata.setExtension()`](../API/Chat.md) 仅修改磁盘目标的指定 namespace，不加入当前聊天队列或合并活 metadata。
 
-storage-core 的 `chat_metadata.rs` 在路径 mutation lock 内读取最新 header、应用修改并复制正文，复用统一发布机制；成功后失效缓存并通知备份协调器。内容签名必须对应完整发布文件，不能用上传的 metadata 字节代替。integrity 表示身份而非内容版本，进程内锁不提供跨进程或 Sync 冲突隔离。
+storage-core 的 `SqliteChatRepository::update_chat_metadata_in_tx` 在 SQLite 事务内以 O(1) 原地更新 `chats` 行的 `header_raw` / `chat_metadata_raw` / `integrity` / `revision`，完全不触碰 `chat_messages` 表与 FTS5 索引，随后通知备份协调器。`integrity` 表示身份而非内容版本。
 
-JS 与 IPC 成本随提交的 metadata 大小增长；Rust 工作内存随 header 与新值增长，不随正文增长。磁盘仍需读写完整替代文件，成本为 Θ(文件大小)，文件 mtime 随之更新。
+JS 与 IPC 成本随提交的 metadata 大小增长；Rust 写入成本与聊天消息总数无关，为 O(header 大小)。
 
 ### 3.2 删除与重命名
 
