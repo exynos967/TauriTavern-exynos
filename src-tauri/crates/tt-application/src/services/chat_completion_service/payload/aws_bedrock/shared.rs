@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Number, Value, json};
 
 use crate::errors::ApplicationError;
 
@@ -206,6 +206,54 @@ pub(super) fn passthrough_chat_messages(
 /// zero / negative / non-integer inputs.
 pub(super) fn value_to_positive_i64(value: Option<&Value>) -> Option<i64> {
     value.and_then(Value::as_i64).filter(|number| *number > 0)
+}
+
+pub(super) fn insert_positive_i64(
+    dst: &mut Map<String, Value>,
+    src: &Map<String, Value>,
+    src_key: &str,
+    dst_key: &str,
+) {
+    if let Some(value) = value_to_positive_i64(src.get(src_key)) {
+        dst.insert(dst_key.to_string(), Value::Number(Number::from(value)));
+    }
+}
+
+pub(super) fn insert_f64(
+    dst: &mut Map<String, Value>,
+    src: &Map<String, Value>,
+    src_key: &str,
+    dst_key: &str,
+) {
+    if let Some(value) = src.get(src_key).and_then(Value::as_f64)
+        && let Some(number) = Number::from_f64(value)
+    {
+        dst.insert(dst_key.to_string(), Value::Number(number));
+    }
+}
+
+pub(super) fn insert_array(
+    dst: &mut Map<String, Value>,
+    src: &Map<String, Value>,
+    src_key: &str,
+    dst_key: &str,
+) -> bool {
+    if let Some(value) = src.get(src_key).filter(|value| value.is_array()).cloned() {
+        dst.insert(dst_key.to_string(), value);
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn insert_standard_sampling(
+    dst: &mut Map<String, Value>,
+    src: &Map<String, Value>,
+    max_tokens_key: &str,
+) {
+    insert_positive_i64(dst, src, "max_tokens", max_tokens_key);
+    insert_f64(dst, src, "temperature", "temperature");
+    insert_f64(dst, src, "top_p", "top_p");
 }
 
 #[cfg(test)]

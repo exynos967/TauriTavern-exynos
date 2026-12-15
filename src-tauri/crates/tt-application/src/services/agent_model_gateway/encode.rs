@@ -7,6 +7,10 @@ use crate::services::agent_model_gateway::fields;
 use crate::services::agent_model_gateway::format::resolve_request_adapter;
 use crate::services::agent_model_gateway::provider_state;
 use crate::services::agent_model_gateway::providers::AgentProviderAdapter;
+use tt_contracts::llm_ir::{
+    CanonicalContentPart, CanonicalMessage, CanonicalRole, CanonicalToolCall, CanonicalToolChoice,
+    CanonicalToolDef,
+};
 use tt_domain::models::agent::{
     AgentModelContentPart, AgentModelMessage, AgentModelRequest, AgentModelRole, AgentModelTool,
     AgentToolResult, OPENAI_CONTENT_PART_PROVIDER,
@@ -37,15 +41,15 @@ pub(crate) fn encode_chat_completion_request(
             continue;
         }
         if message.role != AgentModelRole::Tool && !tool_images.is_empty() {
-            messages.push(tool_image_message(std::mem::take(&mut tool_images)));
+            messages.push(tool_image_message(std::mem::take(&mut tool_images)).into_openai_value());
         }
-        let (encoded, images) =
-            encode_openai_compatible_message(message, &request.tools, &call_aliases, adapter)?;
-        messages.push(encoded);
+        let (canonical, images) =
+            encode_canonical_message(message, &request.tools, &call_aliases, adapter)?;
+        messages.push(canonical.into_openai_value());
         tool_images.extend(images);
     }
     if !tool_images.is_empty() {
-        messages.push(tool_image_message(tool_images));
+        messages.push(tool_image_message(tool_images).into_openai_value());
     }
     payload.insert("messages".into(), Value::Array(messages));
 
@@ -60,17 +64,18 @@ pub(crate) fn encode_chat_completion_request(
             ));
         }
     } else {
-        payload.insert(
-            "tools".to_string(),
-            request
-                .tools
-                .iter()
-                .map(encode_tool_definition)
-                .collect::<Result<_, _>>()?,
-        );
+        let encoded_tools = request
+            .tools
+            .iter()
+            .map(encode_tool_definition)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(CanonicalToolDef::into_openai_value)
+            .collect();
+        payload.insert("tools".to_string(), Value::Array(encoded_tools));
         payload.insert(
             "tool_choice".to_string(),
-            encode_tool_choice(&request.tool_choice, &request.tools)?,
+            encode_tool_choice(&request.tool_choice, &request.tools)?.into_openai_value(),
         );
     }
 
@@ -80,85 +85,71 @@ pub(crate) fn encode_chat_completion_request(
     Ok(ChatCompletionGenerateRequestDto { payload })
 }
 
-fn tool_image_message(images: Vec<Value>) -> Value {
-    let mut content =
-        vec![json!({ "type": "text", "text": "Attached image(s) from tool result:" })];
-    content.extend(images);
-    json!({ "role": "user", "content": content })
+fn tool_image_message(images: Vec<Value>) -> CanonicalMessage {
+    let mut msg = CanonicalMessage::new(CanonicalRole::User);
+    msg.parts.push(CanonicalContentPart::Text(
+        "Attached image(s) from tool result:".to_string(),
+    ));
+    msg.parts
+        .extend(images.into_iter().map(CanonicalContentPart::Raw));
+    msg
 }
 
-fn encode_tool_definition(tool: &AgentModelTool) -> Result<Value, ApplicationError> {
-    let mut function = Map::new();
-    function.insert("name".into(), Value::String(tool.model_alias.clone()));
-    if let Some(description) = &tool.description {
-        function.insert("description".into(), Value::String(description.clone()));
-    }
-    if !tool.input_schema.is_null() {
-        function.insert("parameters".into(), tool.input_schema.clone());
-    }
+fn encode_tool_definition(tool: &AgentModelTool) -> Result<CanonicalToolDef, ApplicationError> {
+    let mut extra = Map::new();
     fields::extend_with_fields(
-        &mut function,
+        &mut extra,
         &tool.fields,
         fields::TOOL_FUNCTION_STRUCTURE_KEYS,
     )?;
-    Ok(json!({ "type": "function", "function": function }))
+    Ok(CanonicalToolDef {
+        name: tool.model_alias.clone(),
+        description: tool.description.clone(),
+        parameters: (!tool.input_schema.is_null()).then(|| tool.input_schema.clone()),
+        extra,
+    })
 }
 
 fn encode_tool_choice(
     choice: &ToolChoice,
     tools: &[AgentModelTool],
-) -> Result<Value, ApplicationError> {
+) -> Result<CanonicalToolChoice, ApplicationError> {
     match choice {
-        ToolChoice::None => Ok(Value::String("none".to_string())),
-        ToolChoice::Auto => Ok(Value::String("auto".to_string())),
-        ToolChoice::Required => Ok(Value::String("required".to_string())),
+        ToolChoice::None => Ok(CanonicalToolChoice::None),
+        ToolChoice::Auto => Ok(CanonicalToolChoice::Auto),
+        ToolChoice::Required => Ok(CanonicalToolChoice::Required),
         ToolChoice::Specific(tool_id) => {
             let tool = model_tool_for_id(tool_id, tools).ok_or_else(|| {
                 ApplicationError::ValidationError(format!(
                     "agent.tool_choice_tool_not_advertised: tool `{tool_id}` is not advertised in this request"
                 ))
             })?;
-
-            Ok(json!({
-                "type": "function",
-                "function": { "name": tool.model_alias },
-            }))
+            Ok(CanonicalToolChoice::Specific(tool.model_alias.clone()))
         }
     }
 }
 
-fn encode_openai_compatible_message(
+fn encode_canonical_message(
     message: &AgentModelMessage,
     tools: &[AgentModelTool],
     call_aliases: &HashMap<&str, &str>,
     adapter: AgentProviderAdapter,
-) -> Result<(Value, Vec<Value>), ApplicationError> {
-    let mut object = Map::new();
+) -> Result<(CanonicalMessage, Vec<Value>), ApplicationError> {
+    let mut canonical = CanonicalMessage::new(CanonicalRole::from(message.role));
     let mut tool_images = Vec::new();
-    object.insert(
-        "role".to_string(),
-        Value::String(role_name(message.role).to_string()),
-    );
 
     match message.role {
         AgentModelRole::Assistant => {
-            object.insert(
-                "content".to_string(),
-                openai_content_from_parts(&message.parts),
-            );
-
-            let tool_calls = message
+            canonical.parts = canonical_parts(&message.parts);
+            canonical.tool_calls = message
                 .parts
                 .iter()
                 .filter_map(|part| match part {
                     AgentModelContentPart::ToolCall { call } => Some(call),
                     _ => None,
                 })
-                .map(|call| encode_openai_tool_call(call, tools))
+                .map(|call| encode_canonical_tool_call(call, tools))
                 .collect::<Result<Vec<_>, _>>()?;
-            if !tool_calls.is_empty() {
-                object.insert("tool_calls".to_string(), Value::Array(tool_calls));
-            }
         }
         AgentModelRole::Tool => {
             let result = message
@@ -175,10 +166,7 @@ fn encode_openai_compatible_message(
                     )
                 })?;
 
-            object.insert(
-                "tool_call_id".to_string(),
-                Value::String(result.call_id.clone()),
-            );
+            canonical.tool_call_id = Some(result.call_id.clone());
             if !call_aliases.contains_key(result.call_id.as_str()) {
                 let name = tool_model_name(&result.tool_id, tools).ok_or_else(|| {
                     ApplicationError::ValidationError(format!(
@@ -186,8 +174,9 @@ fn encode_openai_compatible_message(
                         result.call_id
                     ))
                 })?;
-                object.insert("name".to_string(), Value::String(name.to_string()));
+                canonical.name = Some(name.to_string());
             }
+
             let mut text = tool_result_message_content(result);
             let media = message
                 .parts
@@ -197,7 +186,7 @@ fn encode_openai_compatible_message(
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            let content = if media.is_empty() {
+            canonical.explicit_content = Some(if media.is_empty() {
                 Value::String(text)
             } else if adapter == AgentProviderAdapter::OpenAiCompatible {
                 tool_images = media;
@@ -209,128 +198,79 @@ fn encode_openai_compatible_message(
                 let mut parts = vec![json!({ "type": "text", "text": text })];
                 parts.extend(media);
                 Value::Array(parts)
-            };
-            object.insert("content".to_string(), content);
+            });
         }
         _ => {
-            object.insert(
-                "content".to_string(),
-                openai_content_from_parts(&message.parts),
-            );
+            canonical.parts = canonical_parts(&message.parts);
         }
     }
 
-    copy_native_continuation(&mut object, &message.parts);
-    copy_reasoning_content(&mut object, &message.parts);
-    fields::merge_fields(
-        &mut object,
-        &message.provider_metadata,
-        fields::message_structure_keys(message.role),
-    )?;
-
-    Ok((Value::Object(object), tool_images))
-}
-
-fn role_name(role: AgentModelRole) -> &'static str {
-    match role {
-        AgentModelRole::System => "system",
-        AgentModelRole::Developer => "developer",
-        AgentModelRole::User => "user",
-        AgentModelRole::Assistant => "assistant",
-        AgentModelRole::Tool => "tool",
-    }
-}
-
-enum ContentItem<'a> {
-    Text(&'a str),
-    Part(&'a Value),
-}
-
-fn openai_content_from_parts(parts: &[AgentModelContentPart]) -> Value {
-    let items = parts
-        .iter()
-        .filter_map(|part| match part {
-            AgentModelContentPart::Text { text } => Some(ContentItem::Text(text)),
-            AgentModelContentPart::Media { value, .. } => Some(ContentItem::Part(value)),
-            AgentModelContentPart::Native { provider, value }
-                if provider == OPENAI_CONTENT_PART_PROVIDER =>
-            {
-                Some(ContentItem::Part(value))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-
-    match items.as_slice() {
-        [] => Value::Null,
-        [ContentItem::Text(text)] => Value::String(text.to_string()),
-        _ => Value::Array(
-            items
-                .into_iter()
-                .map(|item| match item {
-                    ContentItem::Text(text) => json!({ "type": "text", "text": text }),
-                    ContentItem::Part(value) => value.clone(),
-                })
-                .collect(),
-        ),
-    }
-}
-
-fn copy_native_continuation(object: &mut Map<String, Value>, parts: &[AgentModelContentPart]) {
-    let mut native = Map::new();
-    for part in parts {
+    for part in &message.parts {
         if let AgentModelContentPart::Native { provider, value } = part
             && provider != OPENAI_CONTENT_PART_PROVIDER
         {
-            native.insert(provider.clone(), value.clone());
+            canonical.native.insert(provider.clone(), value.clone());
         }
     }
 
-    if !native.is_empty() {
-        object.insert("native".to_string(), Value::Object(native));
-    }
-}
-
-/// Preserve empty reasoning text: tool-call protocols can require the field.
-fn copy_reasoning_content(object: &mut Map<String, Value>, parts: &[AgentModelContentPart]) {
-    let reasoning = parts
+    // Preserve empty reasoning text: tool-call protocols can require the field.
+    let reasoning = message
+        .parts
         .iter()
         .filter_map(|part| match part {
             AgentModelContentPart::Reasoning { text, .. } => text.as_deref(),
             _ => None,
         })
         .collect::<Vec<_>>();
-
     if !reasoning.is_empty() {
-        object.insert(
-            "reasoning_content".to_string(),
-            Value::String(reasoning.join("\n\n")),
-        );
+        canonical.reasoning_content = Some(reasoning.join("\n\n"));
     }
+
+    fields::merge_fields(
+        &mut canonical.extra,
+        &message.provider_metadata,
+        fields::message_structure_keys(message.role),
+    )?;
+
+    Ok((canonical, tool_images))
 }
 
-fn encode_openai_tool_call(
+fn canonical_parts(parts: &[AgentModelContentPart]) -> Vec<CanonicalContentPart> {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            AgentModelContentPart::Text { text } => Some(CanonicalContentPart::Text(text.clone())),
+            AgentModelContentPart::Media { value, .. } => {
+                Some(CanonicalContentPart::Raw(value.clone()))
+            }
+            AgentModelContentPart::Native { provider, value }
+                if provider == OPENAI_CONTENT_PART_PROVIDER =>
+            {
+                Some(CanonicalContentPart::Raw(value.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn encode_canonical_tool_call(
     call: &ToolInvocation,
     tools: &[AgentModelTool],
-) -> Result<Value, ApplicationError> {
+) -> Result<CanonicalToolCall, ApplicationError> {
     let model_alias = call_model_alias(call, tools)?;
-    let mut object = Map::new();
-    object.insert("id".to_string(), Value::String(call.call_id.clone()));
-    object.insert("type".to_string(), Value::String("function".to_string()));
-    object.insert(
-        "function".to_string(),
-        json!({
-            "name": model_alias,
-            "arguments": call.arguments.encode_for_replay(),
-        }),
-    );
+    let mut extra = Map::new();
     fields::merge_fields(
-        &mut object,
+        &mut extra,
         &call.provider_metadata,
         fields::TOOL_CALL_STRUCTURE_KEYS,
     )?;
-
-    Ok(Value::Object(object))
+    Ok(CanonicalToolCall {
+        id: call.call_id.clone(),
+        name: model_alias.to_string(),
+        arguments: call.arguments.clone(),
+        signature: None,
+        extra,
+    })
 }
 
 fn model_tool_for_id<'a>(

@@ -30,10 +30,10 @@
 //! { "generation": "...", "prompt_token_count": ..., "generation_token_count": ..., "stop_reason": null|"stop" }
 //! ```
 
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 use super::shared::{
-    BEDROCK_INVOKE_SUFFIX, FlatMessage, flatten_openai_messages, value_to_positive_i64,
+    BEDROCK_INVOKE_SUFFIX, FlatMessage, flatten_openai_messages, insert_standard_sampling,
 };
 use crate::errors::ApplicationError;
 
@@ -46,23 +46,7 @@ pub(super) fn build(
 
     let mut body = Map::new();
     body.insert("prompt".to_string(), Value::String(prompt));
-
-    if let Some(max_tokens) = value_to_positive_i64(payload.get("max_tokens")) {
-        body.insert(
-            "max_gen_len".to_string(),
-            Value::Number(Number::from(max_tokens)),
-        );
-    }
-    if let Some(temperature) = payload.get("temperature").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(temperature)
-    {
-        body.insert("temperature".to_string(), Value::Number(number));
-    }
-    if let Some(top_p) = payload.get("top_p").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(top_p)
-    {
-        body.insert("top_p".to_string(), Value::Number(number));
-    }
+    insert_standard_sampling(&mut body, &payload, "max_gen_len");
 
     Ok((
         format!("/model/{model_id}/{BEDROCK_INVOKE_SUFFIX}"),

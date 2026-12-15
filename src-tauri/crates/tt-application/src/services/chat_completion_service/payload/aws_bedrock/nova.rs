@@ -29,10 +29,10 @@
 //! { "contentBlockDelta": { "delta": { "text": "..." }, "contentBlockIndex": 0 } }
 //! ```
 
-use serde_json::{Map, Number, Value, json};
+use serde_json::{Map, Value, json};
 
 use super::shared::{
-    BEDROCK_INVOKE_SUFFIX, FlatMessage, flatten_openai_messages, value_to_positive_i64,
+    BEDROCK_INVOKE_SUFFIX, FlatMessage, flatten_openai_messages, insert_f64, insert_positive_i64,
 };
 use crate::errors::ApplicationError;
 
@@ -83,26 +83,11 @@ pub(super) fn build(
 
 fn build_inference_config(payload: &Map<String, Value>) -> Map<String, Value> {
     let mut config = Map::new();
+    insert_positive_i64(&mut config, payload, "max_tokens", "maxTokens");
+    insert_f64(&mut config, payload, "temperature", "temperature");
+    insert_f64(&mut config, payload, "top_p", "topP");
+    insert_positive_i64(&mut config, payload, "top_k", "topK");
 
-    if let Some(max_tokens) = value_to_positive_i64(payload.get("max_tokens")) {
-        config.insert(
-            "maxTokens".to_string(),
-            Value::Number(Number::from(max_tokens)),
-        );
-    }
-    if let Some(temperature) = payload.get("temperature").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(temperature)
-    {
-        config.insert("temperature".to_string(), Value::Number(number));
-    }
-    if let Some(top_p) = payload.get("top_p").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(top_p)
-    {
-        config.insert("topP".to_string(), Value::Number(number));
-    }
-    if let Some(top_k) = value_to_positive_i64(payload.get("top_k")) {
-        config.insert("topK".to_string(), Value::Number(Number::from(top_k)));
-    }
     if let Some(stop) = payload
         .get("stop")
         .cloned()

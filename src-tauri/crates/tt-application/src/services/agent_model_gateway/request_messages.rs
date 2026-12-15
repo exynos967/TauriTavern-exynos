@@ -8,11 +8,12 @@ use crate::services::agent_model_gateway::decode::{native_parts, reasoning_conte
 use crate::services::agent_model_gateway::fields::{
     TOOL_CALL_STRUCTURE_KEYS, message_structure_keys, metadata_with_fields, split_fields,
 };
+use tt_contracts::llm_ir::{CanonicalContentPart, CanonicalToolCall};
 use tt_domain::models::agent::{
     AgentModelContentPart, AgentModelMessage, AgentModelRole, AgentToolResult,
     OPENAI_CONTENT_PART_PROVIDER,
 };
-use tt_domain::models::tool::{ToolArguments, ToolId, ToolInvocation};
+use tt_domain::models::tool::{ToolId, ToolInvocation};
 
 pub(crate) fn canonical_request_messages(
     messages: Vec<Value>,
@@ -90,30 +91,18 @@ fn content_parts(
     index: usize,
     content: Option<Value>,
 ) -> Result<Vec<AgentModelContentPart>, ApplicationError> {
-    match content {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::String(text)) => Ok(vec![AgentModelContentPart::Text { text }]),
-        Some(Value::Array(items)) => Ok(items.into_iter().map(content_part).collect()),
-        Some(_) => Err(invalid(
-            index,
-            "content must be text or an array of content parts",
-        )),
-    }
-}
-
-// Preserve extra fields even on text parts.
-fn content_part(item: Value) -> AgentModelContentPart {
-    if let Value::Object(object) = &item
-        && object.len() == 2
-        && object.get("type").and_then(Value::as_str) == Some("text")
-        && let Some(Value::String(text)) = object.get("text")
-    {
-        return AgentModelContentPart::Text { text: text.clone() };
-    }
-    AgentModelContentPart::Native {
-        provider: OPENAI_CONTENT_PART_PROVIDER.to_string(),
-        value: item,
-    }
+    let decoded = CanonicalContentPart::decode_openai_content(content)
+        .map_err(|reason| invalid(index, reason))?;
+    Ok(decoded
+        .into_iter()
+        .map(|part| match part {
+            CanonicalContentPart::Text(text) => AgentModelContentPart::Text { text },
+            CanonicalContentPart::Raw(value) => AgentModelContentPart::Native {
+                provider: OPENAI_CONTENT_PART_PROVIDER.to_string(),
+                value,
+            },
+        })
+        .collect())
 }
 
 fn tool_result(
@@ -149,37 +138,12 @@ fn tool_result(
 }
 
 fn tool_call(item: Value) -> Result<ToolInvocation, String> {
-    let Value::Object(object) = item else {
-        return Err("a tool call must be an object".to_string());
-    };
-    let (mut structure, fields) = split_fields(object, TOOL_CALL_STRUCTURE_KEYS);
-    let call_id = match structure.remove("id") {
-        Some(Value::String(call_id)) if !call_id.is_empty() => call_id,
-        _ => return Err("a tool call needs a string id".to_string()),
-    };
-    match structure.remove("type") {
-        None => {}
-        Some(Value::String(kind)) if kind == "function" => {}
-        Some(_) => return Err("only function tool calls are supported".to_string()),
-    }
-    let Some(Value::Object(mut function)) = structure.remove("function") else {
-        return Err("a tool call needs a function object".to_string());
-    };
-    let Some(Value::String(name)) = function.remove("name") else {
-        return Err("a tool call needs a function name".to_string());
-    };
-    let arguments = ToolArguments::decode(function.remove("arguments").as_ref());
-    if let Some(key) = function.keys().next() {
-        return Err(format!(
-            "a tool call function holds only name and arguments, not `{key}`"
-        ));
-    }
-
+    let canonical = CanonicalToolCall::from_openai_value_strict(item, TOOL_CALL_STRUCTURE_KEYS)?;
     Ok(ToolInvocation {
-        call_id,
-        tool_id: ToolId::prompt(name).map_err(|error| error.to_string())?,
-        arguments,
-        provider_metadata: metadata_with_fields(Map::new(), fields),
+        call_id: canonical.id,
+        tool_id: ToolId::prompt(canonical.name).map_err(|error| error.to_string())?,
+        arguments: canonical.arguments,
+        provider_metadata: metadata_with_fields(Map::new(), canonical.extra),
     })
 }
 

@@ -1,58 +1,18 @@
 use serde_json::{Map, Value, json};
-use tt_domain::models::tool::ToolArguments;
+
+pub(super) use tt_contracts::llm_ir::{
+    CanonicalToolCall as OpenAiToolCall, extract_openai_tool_calls, non_empty_str,
+};
 
 use super::shared::message_content_to_text;
 use crate::errors::ApplicationError;
-
-#[derive(Debug, Clone)]
-pub(super) struct OpenAiToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: ToolArguments,
-    pub signature: Option<String>,
-}
-
-pub(super) fn extract_openai_tool_calls(value: Option<&Value>) -> Vec<OpenAiToolCall> {
-    let Some(value) = value else {
-        return Vec::new();
-    };
-
-    let entries: Vec<&Value> = match value {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(_) => vec![value],
-        _ => Vec::new(),
-    };
-
-    entries
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let object = entry.as_object()?;
-            let function = object.get("function").and_then(Value::as_object)?;
-            let name = non_empty_string(function.get("name"))?;
-
-            let id =
-                non_empty_string(object.get("id")).unwrap_or_else(|| format!("tool_call_{index}"));
-            let arguments =
-                ToolArguments::decode(function.get("arguments").or_else(|| function.get("args")));
-            let signature = non_empty_string(object.get("signature"));
-
-            Some(OpenAiToolCall {
-                id,
-                name,
-                arguments,
-                signature,
-            })
-        })
-        .collect()
-}
 
 pub(super) fn is_tool_role(role: &str) -> bool {
     matches!(role, "tool" | "function")
 }
 
 pub(super) fn message_tool_call_id(message: &Map<String, Value>) -> Option<String> {
-    non_empty_string(message.get("tool_call_id"))
+    non_empty_str(message.get("tool_call_id")).map(str::to_string)
 }
 
 /// A tool result is named after the call it answers, then after its own `name`.
@@ -62,7 +22,7 @@ pub(super) fn answered_tool_name(
 ) -> Option<String> {
     call_name
         .map(str::to_string)
-        .or_else(|| non_empty_string(message.get("name")))
+        .or_else(|| non_empty_str(message.get("name")).map(str::to_string))
 }
 
 pub(super) fn tool_response_name(
@@ -93,14 +53,6 @@ pub(super) fn normalize_tool_result_payload(content: &str) -> Value {
         Ok(other) => json!({ "content": other }),
         Err(_) => json!({ "content": content }),
     }
-}
-
-fn non_empty_string(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_string)
 }
 
 #[cfg(test)]

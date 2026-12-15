@@ -42,10 +42,11 @@
 //! and are tracked for a follow-up. The frontend already gates `embed*` /
 //! `rerank*` out of the chat-completion picker.
 
-use serde_json::{Map, Number, Value, json};
+use serde_json::{Map, Value, json};
 
 use super::shared::{
-    BEDROCK_INVOKE_SUFFIX, FlatMessage, flatten_openai_messages, value_to_positive_i64,
+    BEDROCK_INVOKE_SUFFIX, FlatMessage, flatten_openai_messages, insert_array, insert_f64,
+    insert_positive_i64,
 };
 use crate::errors::ApplicationError;
 
@@ -81,52 +82,22 @@ pub(super) fn build(
         body.insert("preamble".to_string(), Value::String(text.to_string()));
     }
 
-    if let Some(max_tokens) = value_to_positive_i64(payload.get("max_tokens")) {
-        body.insert(
-            "max_tokens".to_string(),
-            Value::Number(Number::from(max_tokens)),
-        );
-    }
-    if let Some(temperature) = payload.get("temperature").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(temperature)
-    {
-        body.insert("temperature".to_string(), Value::Number(number));
-    }
+    insert_positive_i64(&mut body, &payload, "max_tokens", "max_tokens");
+    insert_f64(&mut body, &payload, "temperature", "temperature");
     // Cohere uses `p` / `k` instead of `top_p` / `top_k`.
-    if let Some(top_p) = payload.get("top_p").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(top_p)
-    {
-        body.insert("p".to_string(), Value::Number(number));
+    insert_f64(&mut body, &payload, "top_p", "p");
+    insert_positive_i64(&mut body, &payload, "top_k", "k");
+    insert_positive_i64(&mut body, &payload, "seed", "seed");
+    if !insert_array(&mut body, &payload, "stop", "stop_sequences") {
+        insert_array(&mut body, &payload, "stop_sequences", "stop_sequences");
     }
-    if let Some(top_k) = value_to_positive_i64(payload.get("top_k")) {
-        body.insert("k".to_string(), Value::Number(Number::from(top_k)));
-    }
-    if let Some(seed) = value_to_positive_i64(payload.get("seed")) {
-        body.insert("seed".to_string(), Value::Number(Number::from(seed)));
-    }
-    if let Some(stop) = payload
-        .get("stop")
-        .cloned()
-        .filter(|value| value.is_array())
-    {
-        body.insert("stop_sequences".to_string(), stop);
-    } else if let Some(stop) = payload
-        .get("stop_sequences")
-        .cloned()
-        .filter(|value| value.is_array())
-    {
-        body.insert("stop_sequences".to_string(), stop);
-    }
-    if let Some(frequency_penalty) = payload.get("frequency_penalty").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(frequency_penalty)
-    {
-        body.insert("frequency_penalty".to_string(), Value::Number(number));
-    }
-    if let Some(presence_penalty) = payload.get("presence_penalty").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(presence_penalty)
-    {
-        body.insert("presence_penalty".to_string(), Value::Number(number));
-    }
+    insert_f64(
+        &mut body,
+        &payload,
+        "frequency_penalty",
+        "frequency_penalty",
+    );
+    insert_f64(&mut body, &payload, "presence_penalty", "presence_penalty");
 
     Ok((endpoint_path, Value::Object(body)))
 }

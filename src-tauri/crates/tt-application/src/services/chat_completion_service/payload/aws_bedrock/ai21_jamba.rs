@@ -41,7 +41,10 @@
 
 use serde_json::{Map, Number, Value};
 
-use super::shared::{BEDROCK_INVOKE_SUFFIX, passthrough_chat_messages, value_to_positive_i64};
+use super::shared::{
+    BEDROCK_INVOKE_SUFFIX, insert_array, insert_f64, insert_standard_sampling,
+    passthrough_chat_messages, value_to_positive_i64,
+};
 use crate::errors::ApplicationError;
 
 pub(super) fn build(
@@ -54,40 +57,15 @@ pub(super) fn build(
 
     let mut body = Map::new();
     body.insert("messages".to_string(), Value::Array(messages));
-
-    if let Some(max_tokens) = value_to_positive_i64(payload.get("max_tokens")) {
-        body.insert(
-            "max_tokens".to_string(),
-            Value::Number(Number::from(max_tokens)),
-        );
-    }
-    if let Some(temperature) = payload.get("temperature").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(temperature)
-    {
-        body.insert("temperature".to_string(), Value::Number(number));
-    }
-    if let Some(top_p) = payload.get("top_p").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(top_p)
-    {
-        body.insert("top_p".to_string(), Value::Number(number));
-    }
-    if let Some(stop) = payload
-        .get("stop")
-        .cloned()
-        .filter(|value| value.is_array())
-    {
-        body.insert("stop".to_string(), stop);
-    }
-    if let Some(frequency_penalty) = payload.get("frequency_penalty").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(frequency_penalty)
-    {
-        body.insert("frequency_penalty".to_string(), Value::Number(number));
-    }
-    if let Some(presence_penalty) = payload.get("presence_penalty").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(presence_penalty)
-    {
-        body.insert("presence_penalty".to_string(), Value::Number(number));
-    }
+    insert_standard_sampling(&mut body, &payload, "max_tokens");
+    insert_array(&mut body, &payload, "stop", "stop");
+    insert_f64(
+        &mut body,
+        &payload,
+        "frequency_penalty",
+        "frequency_penalty",
+    );
+    insert_f64(&mut body, &payload, "presence_penalty", "presence_penalty");
 
     // Streaming forbids n > 1; clamp streaming requests to the single-choice
     // shape Bedrock accepts.

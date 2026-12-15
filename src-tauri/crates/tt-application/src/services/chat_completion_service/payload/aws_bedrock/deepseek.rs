@@ -22,11 +22,11 @@
 //! template; everything else (`v3`, `v3-1`, `v3.2`, ...) uses the
 //! chat-completion path.
 
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 use super::shared::{
-    BEDROCK_INVOKE_SUFFIX, FlatMessage, flatten_openai_messages, passthrough_chat_messages,
-    value_to_positive_i64,
+    BEDROCK_INVOKE_SUFFIX, FlatMessage, flatten_openai_messages, insert_array,
+    insert_standard_sampling, passthrough_chat_messages,
 };
 use crate::errors::ApplicationError;
 use tt_domain::models::bedrock_model::is_deepseek_text_completion_model;
@@ -37,75 +37,24 @@ pub(super) fn build(
 ) -> Result<(String, Value), ApplicationError> {
     let endpoint_path = format!("/model/{model_id}/{BEDROCK_INVOKE_SUFFIX}");
 
+    let mut body = Map::new();
     if is_text_completion(model_id) {
-        return Ok((endpoint_path, build_text_completion_body(payload)?));
+        let (system_text, conversation) = flatten_openai_messages(payload.get("messages"))?;
+        let prompt = format_r1_prompt(system_text.as_deref(), &conversation);
+        body.insert("prompt".to_string(), Value::String(prompt));
+        insert_standard_sampling(&mut body, &payload, "max_tokens");
+        insert_array(&mut body, &payload, "stop", "stop");
+    } else {
+        let messages = passthrough_chat_messages(payload.get("messages"))?;
+        body.insert("messages".to_string(), Value::Array(messages));
+        insert_standard_sampling(&mut body, &payload, "max_tokens");
     }
 
-    Ok((endpoint_path, build_chat_completion_body(payload)?))
+    Ok((endpoint_path, Value::Object(body)))
 }
 
 pub(super) fn is_text_completion(model_id: &str) -> bool {
     is_deepseek_text_completion_model(model_id)
-}
-
-fn build_text_completion_body(payload: Map<String, Value>) -> Result<Value, ApplicationError> {
-    let (system_text, conversation) = flatten_openai_messages(payload.get("messages"))?;
-    let prompt = format_r1_prompt(system_text.as_deref(), &conversation);
-
-    let mut body = Map::new();
-    body.insert("prompt".to_string(), Value::String(prompt));
-
-    if let Some(max_tokens) = value_to_positive_i64(payload.get("max_tokens")) {
-        body.insert(
-            "max_tokens".to_string(),
-            Value::Number(Number::from(max_tokens)),
-        );
-    }
-    if let Some(temperature) = payload.get("temperature").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(temperature)
-    {
-        body.insert("temperature".to_string(), Value::Number(number));
-    }
-    if let Some(top_p) = payload.get("top_p").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(top_p)
-    {
-        body.insert("top_p".to_string(), Value::Number(number));
-    }
-    if let Some(stop) = payload
-        .get("stop")
-        .cloned()
-        .filter(|value| value.is_array())
-    {
-        body.insert("stop".to_string(), stop);
-    }
-
-    Ok(Value::Object(body))
-}
-
-fn build_chat_completion_body(payload: Map<String, Value>) -> Result<Value, ApplicationError> {
-    let messages = passthrough_chat_messages(payload.get("messages"))?;
-
-    let mut body = Map::new();
-    body.insert("messages".to_string(), Value::Array(messages));
-
-    if let Some(max_tokens) = value_to_positive_i64(payload.get("max_tokens")) {
-        body.insert(
-            "max_tokens".to_string(),
-            Value::Number(Number::from(max_tokens)),
-        );
-    }
-    if let Some(temperature) = payload.get("temperature").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(temperature)
-    {
-        body.insert("temperature".to_string(), Value::Number(number));
-    }
-    if let Some(top_p) = payload.get("top_p").and_then(Value::as_f64)
-        && let Some(number) = Number::from_f64(top_p)
-    {
-        body.insert("top_p".to_string(), Value::Number(number));
-    }
-
-    Ok(Value::Object(body))
 }
 
 /// Render a flat (system, [turns]) conversation in the DeepSeek-R1 instruction

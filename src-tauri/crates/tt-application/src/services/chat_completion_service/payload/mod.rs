@@ -1,40 +1,57 @@
 use serde_json::{Map, Value};
 
 use crate::errors::ApplicationError;
+use tt_contracts::llm_ir::filter_openai_messages_extensions;
 use tt_ports::repositories::chat_completion_repository::ChatCompletionSource;
 
 use super::STABLE_CHAT_ID_FIELD;
+use super::custom_api_format::CustomApiFormat;
 use super::exchange::ChatCompletionProviderFormat;
 use super::opencode::{self, OpenCodeApiFormat};
 
 mod aws_bedrock;
-mod chutes;
 mod claude;
 mod cohere;
 mod content_parts;
-mod custom;
 mod deepseek;
-mod electronhub;
-mod extension_fields;
 mod gemini_interactions;
 mod makersuite;
-mod minimax;
 mod mistralai;
-mod moonshot;
-mod nanogpt;
 mod openai;
+mod openai_compat;
 mod openai_reasoning;
 mod openai_responses;
-mod openrouter;
-mod perplexity;
 mod prompt_post_processing;
 mod shared;
 mod tool_calls;
 mod tool_choice;
 mod vertexai;
-mod workers_ai;
-mod xai;
-mod zai;
+
+use openai_compat::OpenAiCompatDialect;
+
+fn reads_signatures(source: ChatCompletionSource, format: ChatCompletionProviderFormat) -> bool {
+    matches!(
+        format,
+        ChatCompletionProviderFormat::Gemini | ChatCompletionProviderFormat::GeminiInteractions
+    ) || source == ChatCompletionSource::OpenRouter
+}
+
+fn build_custom(payload: Map<String, Value>) -> Result<(String, Value), ApplicationError> {
+    let format = CustomApiFormat::parse(
+        payload
+            .get("custom_api_format")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )?;
+
+    match format {
+        CustomApiFormat::OpenAiResponses => openai_responses::build(payload),
+        CustomApiFormat::GeminiInteractions => gemini_interactions::build(payload),
+        CustomApiFormat::GeminiGenerateContent => makersuite::build_custom(payload),
+        CustomApiFormat::ClaudeMessages => claude::build_passthrough(payload),
+        CustomApiFormat::OpenAiCompat => openai::build(payload),
+    }
+}
 
 pub(super) fn build_payload(
     source: ChatCompletionSource,
@@ -53,7 +70,14 @@ pub(super) fn build_payload(
         payload.remove("opencode_api_format");
     }
 
-    extension_fields::project_extension_fields(&mut payload, source, format)?;
+    if let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) {
+        filter_openai_messages_extensions(
+            messages,
+            format.native_key(),
+            reads_signatures(source, format),
+        )
+        .map_err(ApplicationError::ValidationError)?;
+    }
 
     if !matches!(source, ChatCompletionSource::DeepSeek) {
         prompt_post_processing::apply_custom_prompt_post_processing(&mut payload);
@@ -82,18 +106,32 @@ pub(super) fn build_payload(
         }
         ChatCompletionSource::DeepSeek => deepseek::build(payload),
         ChatCompletionSource::Cohere => Ok(cohere::build(payload)?),
-        ChatCompletionSource::Moonshot => moonshot::build(payload),
-        ChatCompletionSource::NanoGpt => nanogpt::build(payload),
-        ChatCompletionSource::Chutes => chutes::build(payload),
-        ChatCompletionSource::Xai => xai::build(payload),
-        ChatCompletionSource::ElectronHub => electronhub::build(payload),
-        ChatCompletionSource::Perplexity => perplexity::build(payload),
+        ChatCompletionSource::Moonshot => {
+            openai_compat::build(OpenAiCompatDialect::Moonshot, payload)
+        }
+        ChatCompletionSource::NanoGpt => {
+            openai_compat::build(OpenAiCompatDialect::NanoGpt, payload)
+        }
+        ChatCompletionSource::Chutes => openai_compat::build(OpenAiCompatDialect::Chutes, payload),
+        ChatCompletionSource::Xai => openai_compat::build(OpenAiCompatDialect::Xai, payload),
+        ChatCompletionSource::ElectronHub => {
+            openai_compat::build(OpenAiCompatDialect::ElectronHub, payload)
+        }
+        ChatCompletionSource::Perplexity => {
+            openai_compat::build(OpenAiCompatDialect::Perplexity, payload)
+        }
         ChatCompletionSource::MistralAi => Ok(mistralai::build(payload)),
-        ChatCompletionSource::WorkersAi => workers_ai::build(payload),
-        ChatCompletionSource::OpenRouter => openrouter::build(payload),
-        ChatCompletionSource::Zai => zai::build(payload),
-        ChatCompletionSource::MiniMax => minimax::build(payload),
-        ChatCompletionSource::Custom => custom::build(payload),
+        ChatCompletionSource::WorkersAi => {
+            openai_compat::build(OpenAiCompatDialect::WorkersAi, payload)
+        }
+        ChatCompletionSource::OpenRouter => {
+            openai_compat::build(OpenAiCompatDialect::OpenRouter, payload)
+        }
+        ChatCompletionSource::Zai => openai_compat::build(OpenAiCompatDialect::Zai, payload),
+        ChatCompletionSource::MiniMax => {
+            openai_compat::build(OpenAiCompatDialect::MiniMax, payload)
+        }
+        ChatCompletionSource::Custom => build_custom(payload),
         ChatCompletionSource::Claude => Ok(claude::build(payload)?),
         ChatCompletionSource::AwsBedrock => Ok(aws_bedrock::build(payload)?),
         ChatCompletionSource::Makersuite => Ok(makersuite::build(payload)?),
@@ -632,5 +670,230 @@ mod tests {
                 "{format}: {upstream}"
             );
         }
+    }
+
+    #[test]
+    fn custom_gemini_replays_native_parts_and_pairs_tool_results() {
+        let native_parts = json!([
+            { "text": "Plan", "thought": true, "thoughtSignature": "thought-sig" },
+            { "text": "Calling tool", "thoughtSignature": "text-sig" },
+            { "functionCall": { "id": "call_1", "name": "weather", "args": {} },
+              "thoughtSignature": "tool-sig", "futureField": true },
+            { "functionCall": { "name": "weather", "args": { "city": "Paris" } },
+              "thoughtSignature": "second-tool-sig" }
+        ]);
+        let payload = json!({
+            "chat_completion_source": "custom",
+            "custom_api_format": "gemini_generate_content",
+            "model": "model-alias",
+            "messages": [
+                { "role": "user", "content": "Weather?" },
+                { "role": "assistant", "content": "Calling tool", "signature": "canonical-sig",
+                  "native": { "gemini": { "content": { "role": "model", "parts": native_parts } } },
+                  "tool_calls": [
+                    { "id": "call_1", "type": "function",
+                      "function": { "name": "weather", "arguments": "{}" } },
+                    { "id": "internal_2", "type": "function",
+                      "function": { "name": "weather", "arguments": "{\"city\":\"Paris\"}" } }
+                  ] },
+                { "role": "tool", "tool_call_id": "internal_2", "content": "Cloudy" },
+                { "role": "tool", "tool_call_id": "call_1", "content": "Sunny" }
+            ]
+        });
+        let (_, upstream) = build_payload(
+            ChatCompletionSource::Custom,
+            payload.as_object().unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(upstream["contents"][1]["parts"], native_parts);
+        assert_eq!(
+            upstream["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "weather"
+        );
+        assert_eq!(
+            upstream["contents"][2]["parts"][1]["functionResponse"]["id"],
+            "call_1"
+        );
+        assert!(
+            upstream["contents"][2]["parts"][0]["functionResponse"]
+                .get("id")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn custom_gemini_does_not_gate_explicit_parameters_on_model_alias() {
+        let request = |model: &str, extra: Value| {
+            let mut payload = json!({
+                "chat_completion_source": "custom",
+                "custom_api_format": "gemini_generate_content",
+                "model": model,
+                "max_tokens": 8000,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            build_payload(
+                ChatCompletionSource::Custom,
+                payload.as_object().unwrap().clone(),
+            )
+        };
+
+        let (_, upstream) =
+            request("my-gemini-alias", json!({ "reasoning_effort": "high" })).unwrap();
+        assert_eq!(
+            upstream["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+
+        let (_, upstream) =
+            request("my-gemini-alias", json!({ "include_reasoning": true })).unwrap();
+        assert_eq!(
+            upstream["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": true })
+        );
+
+        let (_, upstream) = request(
+            "models/gemini-3-pro-preview",
+            json!({ "reasoning_effort": "high", "include_reasoning": true }),
+        )
+        .unwrap();
+        assert_eq!(upstream["model"], "models/gemini-3-pro-preview");
+        assert_eq!(
+            upstream["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+        assert_eq!(
+            upstream["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+
+        let (_, upstream) = request(
+            "gemini-3.7-flash",
+            json!({ "temperature": 0.3, "top_p": 0.9 }),
+        )
+        .unwrap();
+        assert_eq!(upstream["generationConfig"]["temperature"], 0.3);
+        assert_eq!(upstream["generationConfig"]["topP"], 0.9);
+
+        let (_, upstream) = request(
+            "relay/gemini-4-argon",
+            json!({ "reasoning_effort": "min", "temperature": 0.3 }),
+        )
+        .unwrap();
+        assert_eq!(upstream["model"], "relay/gemini-4-argon");
+        assert_eq!(
+            upstream["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "low"
+        );
+        assert_eq!(upstream["generationConfig"]["temperature"], 0.3);
+
+        for model in [
+            "gemini-3-pro-image-preview",
+            "models/gemini-3-pro-image-preview",
+            "my-image-alias",
+        ] {
+            let (_, upstream) = request(model, json!({
+                "frequency_penalty": 0.3, "presence_penalty": 0.5,
+                "request_images": true,
+                "request_image_resolution": "2K", "request_image_aspect_ratio": "16:9",
+                "use_sysprompt": true,
+                "messages": [{"role": "system", "content": "Draw a scene"}, {"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+            })).unwrap();
+            let config = &upstream["generationConfig"];
+            assert_eq!(config["responseModalities"], json!(["text", "image"]));
+            assert_eq!(
+                config["imageConfig"],
+                json!({"imageSize": "2K", "aspectRatio": "16:9"})
+            );
+            assert_eq!(config["frequencyPenalty"], 0.3);
+            assert_eq!(config["presencePenalty"], 0.5);
+            assert_eq!(
+                upstream["systemInstruction"]["parts"][0]["text"],
+                "Draw a scene"
+            );
+            assert_eq!(
+                upstream["tools"][0]["function_declarations"][0]["name"],
+                "lookup"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_native_formats_only_relocate_reasoning_effort_and_defer_overrides() {
+        for (format, pointer) in [
+            ("openai_responses", "/reasoning/effort"),
+            ("claude_messages", "/output_config/effort"),
+            ("gemini_interactions", "/generation_config/thinking_level"),
+        ] {
+            let payload = json!({
+                "chat_completion_source": "custom",
+                "custom_api_format": format,
+                "model": "custom-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "reasoning_effort": "max"
+            });
+            let (_, upstream) = build_payload(
+                ChatCompletionSource::Custom,
+                payload.as_object().cloned().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(upstream.pointer(pointer), Some(&json!("max")), "{format}");
+        }
+
+        let (endpoint, upstream) = build_payload(
+            ChatCompletionSource::Custom,
+            json!({
+                "chat_completion_source": "custom",
+                "model": "gpt-5-2025-08-07",
+                "messages": [{"role": "user", "content": "hello"}],
+                "temperature": 0.1,
+                "custom_include_body": "reasoning_effort: auto\nthinking: { type: 'enabled' }",
+                "custom_exclude_body": "[\"messages\"]",
+                "custom_include_headers": "{\"x-test\":\"1\"}",
+                "custom_url": "http://localhost:1234/v1"
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(endpoint, "/chat/completions");
+        assert_eq!(upstream["temperature"], 0.1);
+        assert!(upstream.get("messages").is_some());
+        for stripped in [
+            "custom_include_body",
+            "custom_exclude_body",
+            "custom_include_headers",
+            "custom_url",
+            "reasoning_effort",
+            "thinking",
+        ] {
+            assert!(upstream.get(stripped).is_none(), "{stripped}");
+        }
+
+        let (claude_ep, claude_body) = build_payload(
+            ChatCompletionSource::Custom,
+            json!({
+                "chat_completion_source": "custom",
+                "custom_api_format": "claude_messages",
+                "model": "claude-3-5-sonnet-latest",
+                "messages": [{"role": "user", "content": "hello"}],
+                "temperature": 0.1,
+                "custom_include_body": "{\"max_tokens\":77}",
+                "custom_exclude_body": "[\"temperature\"]",
+                "custom_url": "https://api.anthropic.com/v1"
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claude_ep, "/messages");
+        assert!(claude_body.get("max_tokens").is_some());
+        assert_eq!(claude_body["temperature"], 0.1);
     }
 }
