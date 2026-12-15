@@ -173,16 +173,16 @@ pub(super) const SECTION_FILES: [&str; 5] = [
     CORE_FILE,
 ];
 
-pub(super) struct UserSettingsSections {
-    pub(super) core: JsonDocument,
-    pub(super) appearance: JsonDocument,
-    pub(super) presets: JsonDocument,
-    pub(super) layout: JsonDocument,
-    pub(super) persona_state: JsonDocument,
+pub(crate) struct UserSettingsSections {
+    pub(crate) core: JsonDocument,
+    pub(crate) appearance: JsonDocument,
+    pub(crate) presets: JsonDocument,
+    pub(crate) layout: JsonDocument,
+    pub(crate) persona_state: JsonDocument,
 }
 
 impl UserSettingsSections {
-    pub(super) fn split(mut settings: JsonDocument) -> serde_json::Result<Self> {
+    pub(crate) fn split(mut settings: JsonDocument) -> serde_json::Result<Self> {
         let mut appearance = JsonDocument::default();
         let mut presets = JsonDocument::default();
         let mut layout = JsonDocument::default();
@@ -200,7 +200,7 @@ impl UserSettingsSections {
         })
     }
 
-    pub(super) fn into_settings(mut self) -> serde_json::Result<JsonDocument> {
+    pub(crate) fn into_settings(mut self) -> serde_json::Result<JsonDocument> {
         // A selected section cannot overwrite fields owned by another section.
         move_fields(&mut self.appearance, &mut self.core, APPEARANCE_FIELDS)?;
         move_fields(&mut self.presets, &mut self.core, PRESET_FIELDS)?;
@@ -213,7 +213,7 @@ impl UserSettingsSections {
         Ok(self.core)
     }
 
-    pub(super) fn into_files(self) -> [JsonDocument; 5] {
+    pub(crate) fn into_files(self) -> [JsonDocument; 5] {
         [
             self.appearance,
             self.presets,
@@ -223,7 +223,7 @@ impl UserSettingsSections {
         ]
     }
 
-    pub(super) fn from_files(
+    pub(crate) fn from_files(
         [appearance, presets, layout, persona_state, core]: [JsonDocument; 5],
     ) -> Self {
         Self {

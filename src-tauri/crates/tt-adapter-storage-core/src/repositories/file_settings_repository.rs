@@ -26,7 +26,7 @@ use tt_ports::repositories::settings_repository::{
 };
 
 mod commit;
-mod fields;
+pub(crate) mod fields;
 mod sections;
 mod snapshots;
 

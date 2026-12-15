@@ -16,6 +16,10 @@ pub use repositories::{
     FileAssetRepository, FileChatRepository, FileExtensionStoreRepository, FileGrantRepository,
     FileGroupRepository, FileLaunchRecordRepository, FileLlmConnectionRepository,
     FileMcpServerRepository, FilePromptCacheRepository, FileQuickReplyRepository,
-    FileSecretRepository, FileSettingsRepository, FileThemeRepository,
-    load_tauritavern_settings_blocking, validate_user_settings_blocking,
+    FileSecretRepository, FileSettingsRepository, FileThemeRepository, SqliteChatRepository,
+    SqliteExtensionStoreRepository, SqliteGroupRepository, SqliteLlmConnectionRepository,
+    SqliteMcpServerRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
+    SqliteSecretRepository, SqliteSettingsRepository, SqliteThemeRepository,
+    load_native_settings_from_sqlite, load_tauritavern_settings_blocking,
+    validate_user_settings_blocking,
 };

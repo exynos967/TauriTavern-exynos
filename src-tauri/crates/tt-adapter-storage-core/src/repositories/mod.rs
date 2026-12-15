@@ -11,6 +11,9 @@ mod file_quick_reply_repository;
 mod file_secret_repository;
 mod file_settings_repository;
 mod file_theme_repository;
+mod sqlite_chat_repository;
+mod sqlite_config_repositories;
+mod sqlite_settings_repository;
 
 pub use file_asset_repository::FileAssetRepository;
 pub use file_chat_repository::FileChatRepository;
@@ -27,3 +30,10 @@ pub use file_settings_repository::{
     FileSettingsRepository, load_tauritavern_settings_blocking, validate_user_settings_blocking,
 };
 pub use file_theme_repository::FileThemeRepository;
+pub use sqlite_chat_repository::SqliteChatRepository;
+pub use sqlite_config_repositories::{
+    SqliteExtensionStoreRepository, SqliteGroupRepository, SqliteLlmConnectionRepository,
+    SqliteMcpServerRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
+    SqliteSecretRepository, SqliteThemeRepository,
+};
+pub use sqlite_settings_repository::{SqliteSettingsRepository, load_native_settings_from_sqlite};

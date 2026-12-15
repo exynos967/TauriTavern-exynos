@@ -1,0 +1,1678 @@
+mod backups;
+mod commit_and_swipes;
+mod trait_impls;
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{Value, value::RawValue};
+use tokio::sync::RwLock;
+
+use crate::chat_directory_identity::sanitize_chat_dir_key;
+use crate::chat_format_importers::{import_chat_jsonl_bytes, import_chat_payloads_from_json};
+use crate::chat_jsonl::{parse_header_metadata, parse_record, validate_metadata_integrity};
+use crate::commit_stage::{CommitSessions, PageGeneration};
+use crate::extension_store_json;
+use crate::sqlite::migration::{
+    ParsedChatPayload, parse_chat_jsonl_records, upsert_parsed_chat_in_tx,
+};
+use crate::sqlite::{SqliteLibrary, map_sqlite_error, now_epoch_ms};
+use tt_contracts::chat::{
+    CharacterChatIdentity, ChatMessageReadItem, ChatMessageRole, ChatMessageSearchHit,
+    ChatMessageSearchQuery, ChatMessagesReadResult, ChatPayloadChunk, ChatPayloadCursor,
+    ChatPayloadTail, ChatSearchResult, ChatTarget, FindLastMessageQuery, LocatedChatMessage,
+    PinnedCharacterChat, PinnedGroupChat,
+};
+use tt_domain::errors::DomainError;
+use tt_domain::frozen_macros::MAX_EXPANDED_TEXT_BYTES;
+use tt_domain::json_document::JsonDocument;
+use tt_domain::models::chat::{
+    Chat, normalize_chat_file_name, normalize_chat_file_stem, strip_jsonl_extension,
+};
+use tt_domain::models::filename::sanitize_filename;
+use tt_domain::models::settings::ChatBackupSettings;
+use tt_domain::text_search::normalize_search_query;
+use tt_ports::repositories::chat_commit_repository::ChatCommitOperation;
+
+const SNIPPET_MAX_CHARS: usize = 200;
+const SNIPPET_CONTEXT_BEFORE: usize = 40;
+const MAX_QUERY_TOKENS: usize = 64;
+const MAX_BIGRAM_TOKENS_PER_SEGMENT: usize = 32;
+
+pub(super) struct CommitMeta {
+    pub(super) target: ChatTarget,
+    pub(super) operation: ChatCommitOperation,
+}
+
+pub struct SqliteChatRepository {
+    pub(super) library: Arc<SqliteLibrary>,
+    pub(super) commits: CommitSessions<CommitMeta>,
+    pub(super) backup_policy: Arc<RwLock<ChatBackupSettings>>,
+}
+
+impl SqliteChatRepository {
+    pub fn new(
+        library: Arc<SqliteLibrary>,
+        backup_settings: ChatBackupSettings,
+        page: Arc<PageGeneration>,
+        max_frame_bytes: u64,
+    ) -> Self {
+        let staging_dir = library.data_root().join("_tauritavern/.staging/chats");
+        Self {
+            library,
+            commits: CommitSessions::with_memory_buffer(
+                staging_dir,
+                page,
+                max_frame_bytes,
+                usize::try_from(max_frame_bytes).unwrap_or(4 * 1024 * 1024),
+            ),
+            backup_policy: Arc::new(RwLock::new(backup_settings)),
+        }
+    }
+
+    pub async fn cleanup_orphaned_chat_commit_staging(&self) {
+        self.commits.cleanup_orphans().await;
+    }
+
+    pub(super) fn owner_key_for_character(character_name: &str) -> String {
+        sanitize_chat_dir_key(character_name, "character")
+    }
+
+    pub(super) fn normalize_stem(file_name: &str) -> Result<String, DomainError> {
+        normalize_chat_file_stem(file_name)
+            .ok_or_else(|| DomainError::InvalidData(format!("Invalid chat file name: {file_name}")))
+    }
+
+    pub(super) fn normalize_jsonl_name(file_name: &str) -> Result<String, DomainError> {
+        normalize_chat_file_name(file_name)
+            .ok_or_else(|| DomainError::InvalidData(format!("Invalid chat file name: {file_name}")))
+    }
+
+    pub(super) fn target_keys(
+        target: &ChatTarget,
+    ) -> Result<(&'static str, String, String), DomainError> {
+        match target {
+            ChatTarget::Character {
+                character_id,
+                file_name,
+            } => Ok((
+                "character",
+                Self::owner_key_for_character(character_id),
+                Self::normalize_stem(file_name)?,
+            )),
+            ChatTarget::Group { chat_id } => {
+                Ok(("group", String::new(), Self::normalize_stem(chat_id)?))
+            }
+        }
+    }
+
+    pub(super) fn parse_role(role: &str) -> ChatMessageRole {
+        match role {
+            "user" => ChatMessageRole::User,
+            "system" => ChatMessageRole::System,
+            "tool" => ChatMessageRole::Tool,
+            _ => ChatMessageRole::Assistant,
+        }
+    }
+
+    pub(super) fn role_as_str(role: ChatMessageRole) -> &'static str {
+        match role {
+            ChatMessageRole::User => "user",
+            ChatMessageRole::Assistant => "assistant",
+            ChatMessageRole::System => "system",
+            ChatMessageRole::Tool => "tool",
+        }
+    }
+
+    pub(super) fn verify_integrity(
+        existing: Option<&str>,
+        incoming: Option<&str>,
+    ) -> Result<(), DomainError> {
+        if let Some(existing_val) = existing
+            && !existing_val.is_empty()
+            && incoming != Some(existing_val)
+        {
+            return Err(DomainError::InvalidData("integrity".to_string()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn build_jsonl_bytes_from_db(
+        conn: &Connection,
+        kind: &str,
+        owner_key: &str,
+        stem: &str,
+    ) -> Result<Vec<u8>, DomainError> {
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT id, header_raw FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                params![kind, owner_key, stem],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Query chat header", e))?;
+        let Some((chat_id, header_raw)) = row else {
+            return Err(DomainError::NotFound(format!(
+                "Chat not found: {kind}/{owner_key}/{stem}"
+            )));
+        };
+
+        let mut bytes = Vec::with_capacity(header_raw.len() + 256);
+        bytes.extend_from_slice(header_raw.as_bytes());
+        bytes.push(b'\n');
+
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx ASC",
+            )
+            .map_err(|e| map_sqlite_error("Prepare read chat_messages", e))?;
+        let rows = stmt
+            .query_map([chat_id], |r| r.get::<_, String>(0))
+            .map_err(|e| map_sqlite_error("Query chat_messages", e))?;
+        for row in rows {
+            let line = row.map_err(|e| map_sqlite_error("Read chat_message row", e))?;
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn upsert_chat_bytes_in_tx(
+        tx: &Transaction<'_>,
+        kind: &str,
+        owner_key: &str,
+        stem: &str,
+        bytes: &[u8],
+        force: bool,
+    ) -> Result<i64, DomainError> {
+        let parsed = parse_chat_jsonl_records(bytes)?;
+        let existing: Option<(i64, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT id, integrity, revision FROM chats
+                 WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                params![kind, owner_key, stem],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Check existing chat integrity", e))?;
+
+        let next_revision = if let Some((_, existing_integrity, rev)) = &existing {
+            if !force {
+                Self::verify_integrity(existing_integrity.as_deref(), parsed.integrity.as_deref())?;
+            }
+            rev + 1
+        } else {
+            1
+        };
+
+        let now = now_epoch_ms();
+        let chat_id = upsert_parsed_chat_in_tx(tx, kind, owner_key, stem, &parsed, now)?;
+        if next_revision > 1 {
+            tx.execute(
+                "UPDATE chats SET revision = ?1 WHERE id = ?2",
+                params![next_revision, chat_id],
+            )
+            .map_err(|e| map_sqlite_error("Bump chat revision", e))?;
+        }
+        Ok(chat_id)
+    }
+
+    /// O(1) metadata-only update on `chats` header without touching a single row in `chat_messages`.
+    pub(super) fn update_chat_metadata_in_tx(
+        tx: &Transaction<'_>,
+        kind: &str,
+        owner_key: &str,
+        stem: &str,
+        new_metadata_bytes: &[u8],
+        namespace: Option<&str>,
+    ) -> Result<(), DomainError> {
+        let row: Option<(i64, String, Option<String>)> = tx
+            .query_row(
+                "SELECT id, header_raw, integrity FROM chats
+                 WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                params![kind, owner_key, stem],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Read chat header for metadata update", e))?;
+        let Some((chat_id, header_raw, existing_integrity)) = row else {
+            return Err(DomainError::NotFound(format!(
+                "Chat not found: {kind}/{owner_key}/{stem}"
+            )));
+        };
+
+        let mut header_doc = JsonDocument::parse(header_raw.as_bytes())
+            .map_err(|e| DomainError::InvalidData(format!("Invalid stored chat header: {e}")))?;
+
+        let new_val: Value = serde_json::from_slice(new_metadata_bytes)
+            .map_err(|e| DomainError::InvalidData(format!("Invalid chat metadata JSON: {e}")))?;
+
+        if let Some(ns) = namespace {
+            let ext_obj = header_doc
+                .object_entry(&["chat_metadata", "extensions"])
+                .map_err(|e| DomainError::InvalidData(format!("Invalid chat metadata: {e}")))?;
+            if new_val.is_null() {
+                ext_obj.remove(ns);
+            } else {
+                ext_obj.set(ns, &new_val);
+            }
+        } else {
+            let incoming_integrity = validate_metadata_integrity(&new_val)?;
+            Self::verify_integrity(existing_integrity.as_deref(), incoming_integrity)?;
+            header_doc.set("chat_metadata", &new_val);
+        }
+
+        let updated_header_bytes = header_doc.to_vec();
+        let updated_header_str = String::from_utf8(updated_header_bytes.clone())
+            .map_err(|e| DomainError::InvalidData(format!("Header UTF-8 error: {e}")))?;
+        let parsed_meta = parse_header_metadata(&updated_header_bytes)?;
+        let chat_metadata_raw = parsed_meta.map(|r| r.get().to_owned());
+        let (new_integrity, new_chat_id_hash) = if let Some(ref raw) = chat_metadata_raw
+            && raw.starts_with('{')
+        {
+            let fields: crate::chat_jsonl::HeaderMetadata = serde_json::from_str(raw)
+                .map_err(|e| DomainError::InvalidData(format!("Invalid chat metadata: {e}")))?;
+            let cid = fields.chat_id().ok().flatten();
+            (fields.integrity, cid)
+        } else {
+            (None, None)
+        };
+
+        let delta = updated_header_str.len() as i64 - header_raw.len() as i64;
+        let now = now_epoch_ms();
+        tx.execute(
+            "UPDATE chats
+             SET header_raw = ?1,
+                 chat_metadata_raw = ?2,
+                 integrity = ?3,
+                 chat_id_hash = ?4,
+                 byte_size = MAX(0, byte_size + ?5),
+                 revision = revision + 1,
+                 updated_at_ms = ?6
+             WHERE id = ?7",
+            params![
+                updated_header_str,
+                chat_metadata_raw,
+                new_integrity,
+                new_chat_id_hash,
+                delta,
+                now,
+                chat_id,
+            ],
+        )
+        .map_err(|e| map_sqlite_error("Update chat metadata header", e))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn row_to_search_result(
+        owner_key: String,
+        file_stem: String,
+        byte_size: i64,
+        message_count: i64,
+        preview: String,
+        updated_at_ms: i64,
+        chat_id_hash: Option<String>,
+        chat_metadata_raw: Option<String>,
+        include_metadata: bool,
+    ) -> ChatSearchResult {
+        let chat_metadata = if include_metadata {
+            chat_metadata_raw.and_then(|s| RawValue::from_string(s).ok())
+        } else {
+            None
+        };
+        ChatSearchResult {
+            character_name: owner_key,
+            file_name: format!("{file_stem}.jsonl"),
+            file_size: byte_size.max(0) as u64,
+            message_count: message_count.max(0) as usize,
+            preview,
+            date: updated_at_ms,
+            chat_id: chat_id_hash,
+            chat_metadata,
+        }
+    }
+
+    pub(super) async fn list_summaries_internal(
+        &self,
+        kind: &'static str,
+        owner_filter: Option<String>,
+        chat_ids: Option<Vec<String>>,
+        include_metadata: bool,
+    ) -> Result<Vec<ChatSearchResult>, DomainError> {
+        self.library
+            .read_async(move |conn| {
+                let mut results = Vec::new();
+                if let Some(owner) = owner_filter {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT owner_key, file_name, byte_size, message_count,
+                                    last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw
+                             FROM chats
+                             WHERE kind = ?1 AND owner_key = ?2
+                             ORDER BY updated_at_ms DESC",
+                        )
+                        .map_err(|e| map_sqlite_error("Prepare list_summaries by owner", e))?;
+                    let rows = stmt
+                        .query_map(params![kind, owner], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, i64>(5)?,
+                                r.get::<_, Option<String>>(6)?,
+                                r.get::<_, Option<String>>(7)?,
+                            ))
+                        })
+                        .map_err(|e| map_sqlite_error("Query list_summaries by owner", e))?;
+                    for row in rows {
+                        let (ok, fnm, bs, mc, prev, upd, cid, meta) =
+                            row.map_err(|e| map_sqlite_error("Read summary row", e))?;
+                        results.push(Self::row_to_search_result(
+                            ok,
+                            fnm,
+                            bs,
+                            mc,
+                            prev,
+                            upd,
+                            cid,
+                            meta,
+                            include_metadata,
+                        ));
+                    }
+                } else {
+                    let filter_set: Option<HashSet<String>> = chat_ids.map(|ids| {
+                        ids.into_iter()
+                            .map(|id| strip_jsonl_extension(&id).to_owned())
+                            .collect()
+                    });
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT owner_key, file_name, byte_size, message_count,
+                                    last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw
+                             FROM chats
+                             WHERE kind = ?1
+                             ORDER BY updated_at_ms DESC",
+                        )
+                        .map_err(|e| map_sqlite_error("Prepare list_summaries", e))?;
+                    let rows = stmt
+                        .query_map([kind], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, i64>(5)?,
+                                r.get::<_, Option<String>>(6)?,
+                                r.get::<_, Option<String>>(7)?,
+                            ))
+                        })
+                        .map_err(|e| map_sqlite_error("Query list_summaries", e))?;
+                    for row in rows {
+                        let (ok, fnm, bs, mc, prev, upd, cid, meta) =
+                            row.map_err(|e| map_sqlite_error("Read summary row", e))?;
+                        if let Some(ref allowed) = filter_set
+                            && !allowed.contains(&fnm)
+                        {
+                            continue;
+                        }
+                        results.push(Self::row_to_search_result(
+                            ok,
+                            fnm,
+                            bs,
+                            mc,
+                            prev,
+                            upd,
+                            cid,
+                            meta,
+                            include_metadata,
+                        ));
+                    }
+                }
+                Ok(results)
+            })
+            .await
+    }
+
+    pub(super) async fn list_recent_character_internal(
+        &self,
+        character_filter: Option<&str>,
+        include_metadata: bool,
+        max_entries: usize,
+        pinned: &[PinnedCharacterChat],
+    ) -> Result<Vec<ChatSearchResult>, DomainError> {
+        let mut all = self
+            .list_summaries_internal(
+                "character",
+                character_filter.map(Self::owner_key_for_character),
+                None,
+                include_metadata,
+            )
+            .await?;
+        let pinned_keys: HashSet<(String, String)> = pinned
+            .iter()
+            .map(|p| {
+                (
+                    Self::owner_key_for_character(&p.character_name),
+                    strip_jsonl_extension(&p.file_name).to_owned(),
+                )
+            })
+            .collect();
+        let mut selected = Vec::new();
+        let mut non_pinned_count = 0usize;
+        for item in all.drain(..) {
+            let key = (
+                item.character_name.clone(),
+                strip_jsonl_extension(&item.file_name).to_owned(),
+            );
+            if pinned_keys.contains(&key) {
+                selected.push(item);
+            } else if non_pinned_count < max_entries {
+                non_pinned_count += 1;
+                selected.push(item);
+            }
+        }
+        Ok(selected)
+    }
+
+    pub(super) async fn list_recent_group_internal(
+        &self,
+        chat_ids: Option<&[String]>,
+        include_metadata: bool,
+        max_entries: usize,
+        pinned: &[PinnedGroupChat],
+    ) -> Result<Vec<ChatSearchResult>, DomainError> {
+        let mut all = self
+            .list_summaries_internal(
+                "group",
+                None,
+                chat_ids.map(|s| s.to_vec()),
+                include_metadata,
+            )
+            .await?;
+        let pinned_keys: HashSet<String> = pinned
+            .iter()
+            .map(|p| strip_jsonl_extension(&p.chat_id).to_owned())
+            .collect();
+        let mut selected = Vec::new();
+        let mut non_pinned_count = 0usize;
+        for item in all.drain(..) {
+            let key = strip_jsonl_extension(&item.file_name).to_owned();
+            if pinned_keys.contains(&key) {
+                selected.push(item);
+            } else if non_pinned_count < max_entries {
+                non_pinned_count += 1;
+                selected.push(item);
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Full-text search across chats using FTS5 trigram index (with LIKE fallback for 1-2 char terms).
+    pub(super) async fn search_chats_internal(
+        &self,
+        kind: &'static str,
+        query: &str,
+        owner_filter: Option<String>,
+        chat_ids: Option<Vec<String>>,
+    ) -> Result<Vec<ChatSearchResult>, DomainError> {
+        let normalized = normalize_search_query(query);
+        let fragments: Vec<String> = normalized
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if fragments.is_empty() {
+            return self
+                .list_summaries_internal(kind, owner_filter, chat_ids, false)
+                .await;
+        }
+
+        self.library
+            .read_async(move |conn| {
+                let allowed_set: Option<HashSet<String>> = chat_ids.map(|ids| {
+                    ids.into_iter()
+                        .map(|id| strip_jsonl_extension(&id).to_owned())
+                        .collect()
+                });
+
+                // Find candidate chat_ids via FTS5 for fragments >= 3 chars.
+                let mut candidate_ids: Option<HashSet<i64>> = None;
+                for frag in &fragments {
+                    let mut matched_for_frag = HashSet::new();
+                    if frag.chars().count() >= 3 {
+                        let fts_query = format!("\"{}\"", frag.replace('"', "\"\""));
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT DISTINCT m.chat_id
+                                 FROM chat_messages_fts f
+                                 JOIN chat_messages m ON m.id = f.rowid
+                                 WHERE chat_messages_fts MATCH ?1",
+                            )
+                            .map_err(|e| map_sqlite_error("Prepare FTS chat search", e))?;
+                        let rows = stmt
+                            .query_map([&fts_query], |r| r.get::<_, i64>(0))
+                            .map_err(|e| map_sqlite_error("Execute FTS chat search", e))?;
+                        for r in rows {
+                            matched_for_frag.insert(r.map_err(|e| map_sqlite_error("Read FTS chat_id", e))?);
+                        }
+                    } else {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT DISTINCT chat_id FROM chat_messages
+                                 WHERE INSTR(LOWER(mes), ?1) > 0 OR INSTR(LOWER(name), ?1) > 0",
+                            )
+                            .map_err(|e| map_sqlite_error("Prepare short chat search", e))?;
+                        let rows = stmt
+                            .query_map([frag], |r| r.get::<_, i64>(0))
+                            .map_err(|e| map_sqlite_error("Execute short chat search", e))?;
+                        for r in rows {
+                            matched_for_frag.insert(r.map_err(|e| map_sqlite_error("Read short chat_id", e))?);
+                        }
+                    }
+
+                    // Also match chat file_name or header_raw for compatibility with raw JSONL search.
+                    let mut hstmt = conn
+                        .prepare_cached(
+                            "SELECT id FROM chats
+                             WHERE kind = ?1
+                               AND (INSTR(LOWER(file_name), ?2) > 0 OR INSTR(LOWER(header_raw), ?2) > 0)",
+                        )
+                        .map_err(|e| map_sqlite_error("Prepare header chat search", e))?;
+                    let hrows = hstmt
+                        .query_map(params![kind, frag], |r| r.get::<_, i64>(0))
+                        .map_err(|e| map_sqlite_error("Execute header chat search", e))?;
+                    for r in hrows {
+                        matched_for_frag.insert(r.map_err(|e| map_sqlite_error("Read header chat_id", e))?);
+                    }
+
+                    candidate_ids = Some(match candidate_ids {
+                        None => matched_for_frag,
+                        Some(prev) => prev.intersection(&matched_for_frag).copied().collect(),
+                    });
+                    if candidate_ids.as_ref().is_some_and(HashSet::is_empty) {
+                        return Ok(Vec::new());
+                    }
+                }
+
+                let ids = candidate_ids.unwrap_or_default();
+                let mut results = Vec::new();
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT owner_key, file_name, byte_size, message_count,
+                                last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw
+                         FROM chats
+                         WHERE id = ?1 AND kind = ?2",
+                    )
+                    .map_err(|e| map_sqlite_error("Prepare matched chat summary", e))?;
+                for chat_id in ids {
+                    let row = stmt
+                        .query_row(params![chat_id, kind], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, i64>(5)?,
+                                r.get::<_, Option<String>>(6)?,
+                                r.get::<_, Option<String>>(7)?,
+                            ))
+                        })
+                        .optional()
+                        .map_err(|e| map_sqlite_error("Query matched chat summary", e))?;
+                    let Some((ok, fnm, bs, mc, prev, upd, cid, meta)) = row else {
+                        continue;
+                    };
+                    if let Some(ref filter) = owner_filter
+                        && &ok != filter
+                    {
+                        continue;
+                    }
+                    if let Some(ref allowed) = allowed_set
+                        && !allowed.contains(&fnm)
+                    {
+                        continue;
+                    }
+                    results.push(Self::row_to_search_result(
+                        ok, fnm, bs, mc, prev, upd, cid, meta, false,
+                    ));
+                }
+                results.sort_by_key(|r| Reverse(r.date));
+                Ok(results)
+            })
+            .await
+    }
+
+    pub(super) async fn tail_lines_internal(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        max_lines: usize,
+    ) -> Result<ChatPayloadTail, DomainError> {
+        self.library
+            .read_async(move |conn| {
+                let row: Option<(i64, String, i64, i64)> = conn
+                    .query_row(
+                        "SELECT id, header_raw, byte_size, revision FROM chats
+                         WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                        params![kind, owner_key, stem],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Query chat for tail_lines", e))?;
+                let Some((chat_id, header, byte_size, revision)) = row else {
+                    return Err(DomainError::NotFound(format!(
+                        "Chat not found: {kind}/{owner_key}/{stem}"
+                    )));
+                };
+
+                if max_lines == 0 {
+                    let count: i64 = conn
+                        .query_row(
+                            "SELECT message_count FROM chats WHERE id = ?1",
+                            [chat_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| map_sqlite_error("Read message_count", e))?;
+                    return Ok(ChatPayloadTail {
+                        header,
+                        lines: Vec::new(),
+                        cursor: ChatPayloadCursor {
+                            offset: count.max(0) as u64,
+                            size: byte_size.max(0) as u64,
+                            modified_millis: revision,
+                        },
+                        has_more_before: count > 0,
+                    });
+                }
+
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT msg_idx, raw_json FROM chat_messages
+                         WHERE chat_id = ?1
+                         ORDER BY msg_idx DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(|e| map_sqlite_error("Prepare tail_lines query", e))?;
+                let mut fetched: Vec<(i64, String)> = stmt
+                    .query_map(params![chat_id, max_lines as i64], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .map_err(|e| map_sqlite_error("Execute tail_lines query", e))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| map_sqlite_error("Collect tail_lines", e))?;
+                fetched.reverse();
+
+                let first_idx = fetched.first().map(|(idx, _)| *idx).unwrap_or(0);
+                let lines = fetched.into_iter().map(|(_, raw)| raw).collect();
+                Ok(ChatPayloadTail {
+                    header,
+                    lines,
+                    cursor: ChatPayloadCursor {
+                        offset: first_idx.max(0) as u64,
+                        size: byte_size.max(0) as u64,
+                        modified_millis: revision,
+                    },
+                    has_more_before: first_idx > 0,
+                })
+            })
+            .await
+    }
+
+    pub(super) async fn before_lines_internal(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        cursor: ChatPayloadCursor,
+        max_lines: usize,
+    ) -> Result<ChatPayloadChunk, DomainError> {
+        self.library
+            .read_async(move |conn| {
+                let row: Option<(i64, i64, i64)> = conn
+                    .query_row(
+                        "SELECT id, byte_size, revision FROM chats
+                         WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                        params![kind, owner_key, stem],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Query chat for before_lines", e))?;
+                let Some((chat_id, byte_size, revision)) = row else {
+                    return Err(DomainError::NotFound(format!(
+                        "Chat not found: {kind}/{owner_key}/{stem}"
+                    )));
+                };
+
+                if cursor.size != byte_size.max(0) as u64 || cursor.modified_millis != revision {
+                    return Err(DomainError::InvalidData(
+                        "Chat file changed since pagination cursor was issued".to_string(),
+                    ));
+                }
+
+                if cursor.offset == 0 || max_lines == 0 {
+                    return Ok(ChatPayloadChunk {
+                        lines: Vec::new(),
+                        cursor,
+                        has_more_before: cursor.offset > 0,
+                    });
+                }
+
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT msg_idx, raw_json FROM chat_messages
+                         WHERE chat_id = ?1 AND msg_idx < ?2
+                         ORDER BY msg_idx DESC
+                         LIMIT ?3",
+                    )
+                    .map_err(|e| map_sqlite_error("Prepare before_lines query", e))?;
+                let mut fetched: Vec<(i64, String)> = stmt
+                    .query_map(
+                        params![chat_id, cursor.offset as i64, max_lines as i64],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("Execute before_lines query", e))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| map_sqlite_error("Collect before_lines", e))?;
+                fetched.reverse();
+
+                let first_idx = fetched
+                    .first()
+                    .map(|(idx, _)| *idx)
+                    .unwrap_or(cursor.offset as i64);
+                let lines = fetched.into_iter().map(|(_, raw)| raw).collect();
+                Ok(ChatPayloadChunk {
+                    lines,
+                    cursor: ChatPayloadCursor {
+                        offset: first_idx.max(0) as u64,
+                        size: byte_size.max(0) as u64,
+                        modified_millis: revision,
+                    },
+                    has_more_before: first_idx > 0,
+                })
+            })
+            .await
+    }
+
+    pub(super) async fn find_last_message_internal(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        query: FindLastMessageQuery,
+    ) -> Result<Option<LocatedChatMessage>, DomainError> {
+        let scan_limit = query.scan_limit.unwrap_or(2000);
+        if scan_limit == 0 {
+            return Err(DomainError::InvalidData(
+                "scanLimit must be greater than 0".to_string(),
+            ));
+        }
+        let role_filter = query.role.map(Self::role_as_str);
+        let req_top = query.has_top_level_keys.unwrap_or_default();
+        let req_extra = query.has_extra_keys.unwrap_or_default();
+
+        self.library
+            .read_async(move |conn| {
+                let chat_id: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                        params![kind, owner_key, stem],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Lookup chat for locate", e))?;
+                let Some(chat_id) = chat_id else {
+                    return Err(DomainError::NotFound(format!(
+                        "Chat not found: {kind}/{owner_key}/{stem}"
+                    )));
+                };
+
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT msg_idx, role, raw_json FROM chat_messages
+                         WHERE chat_id = ?1
+                         ORDER BY msg_idx DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(|e| map_sqlite_error("Prepare locate scan", e))?;
+                let rows = stmt
+                    .query_map(params![chat_id, scan_limit as i64], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| map_sqlite_error("Execute locate scan", e))?;
+
+                for row in rows {
+                    let (msg_idx, role, raw_json) =
+                        row.map_err(|e| map_sqlite_error("Read locate row", e))?;
+                    if let Some(expected_role) = role_filter
+                        && role != expected_role
+                    {
+                        continue;
+                    }
+                    let message = parse_record(raw_json.as_bytes())?;
+                    if !req_top.is_empty() && !req_top.iter().all(|k| message.get(k).is_some()) {
+                        continue;
+                    }
+                    if !req_extra.is_empty() {
+                        let extra = message.get("extra").and_then(Value::as_object);
+                        if !extra.is_some_and(|e| req_extra.iter().all(|k| e.get(k).is_some())) {
+                            continue;
+                        }
+                    }
+                    return Ok(Some(LocatedChatMessage {
+                        index: msg_idx.max(0) as usize,
+                        message,
+                    }));
+                }
+                Ok(None)
+            })
+            .await
+    }
+
+    pub(super) async fn read_messages_internal(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        indices: &[usize],
+    ) -> Result<ChatMessagesReadResult, DomainError> {
+        let indices = indices.to_vec();
+        self.library
+            .read_async(move |conn| {
+                let row: Option<(i64, i64)> = conn
+                    .query_row(
+                        "SELECT id, message_count FROM chats
+                         WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                        params![kind, owner_key, stem],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Lookup chat for read_messages", e))?;
+                let Some((chat_id, total_messages)) = row else {
+                    return Err(DomainError::NotFound(format!(
+                        "Chat not found: {kind}/{owner_key}/{stem}"
+                    )));
+                };
+
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT role, name, send_date, mes FROM chat_messages
+                         WHERE chat_id = ?1 AND msg_idx = ?2",
+                    )
+                    .map_err(|e| map_sqlite_error("Prepare read_message by index", e))?;
+
+                let mut messages = Vec::with_capacity(indices.len());
+                for idx in indices {
+                    let row = stmt
+                        .query_row(params![chat_id, idx as i64], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        })
+                        .optional()
+                        .map_err(|e| map_sqlite_error("Read message by index", e))?;
+                    if let Some((role, name, send_date, text)) = row {
+                        messages.push(ChatMessageReadItem {
+                            index: idx,
+                            role: Self::parse_role(&role),
+                            name: (!name.is_empty()).then_some(name),
+                            send_date: (!send_date.is_empty()).then_some(send_date),
+                            text,
+                        });
+                    }
+                }
+                Ok(ChatMessagesReadResult {
+                    total_messages: total_messages.max(0) as usize,
+                    messages,
+                })
+            })
+            .await
+    }
+
+    pub(super) async fn search_messages_internal(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        query: ChatMessageSearchQuery,
+    ) -> Result<Vec<ChatMessageSearchHit>, DomainError> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let tokens = build_query_tokens(&query.query);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needs_lower = tokens
+            .iter()
+            .any(|t| t.chars().any(|ch| ch.is_ascii_alphabetic()));
+        let filters = query.filters.clone();
+        let frozen_macros = query.frozen_macros.clone();
+        let limit = query.limit;
+
+        self.library
+            .read_async(move |conn| {
+                let row: Option<(i64, i64)> = conn
+                    .query_row(
+                        "SELECT id, message_count FROM chats
+                         WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                        params![kind, owner_key, stem],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Lookup chat for message search", e))?;
+                let Some((chat_id, total_count)) = row else {
+                    return Err(DomainError::NotFound(format!(
+                        "Chat not found: {kind}/{owner_key}/{stem}"
+                    )));
+                };
+
+                let total = total_count.max(0) as usize;
+                let mut start_idx = filters.as_ref().and_then(|f| f.start_index).unwrap_or(0);
+                let end_idx = filters
+                    .as_ref()
+                    .and_then(|f| f.end_index)
+                    .unwrap_or(total.saturating_sub(1))
+                    .min(total.saturating_sub(1));
+                if let Some(scan_limit) = filters.as_ref().and_then(|f| f.scan_limit) {
+                    let scan_start = total.saturating_sub(scan_limit);
+                    start_idx = start_idx.max(scan_start);
+                }
+                if total == 0 || start_idx > end_idx {
+                    return Ok(Vec::new());
+                }
+                let role_filter = filters.as_ref().and_then(|f| f.role).map(Self::role_as_str);
+
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT msg_idx, role, mes FROM chat_messages
+                         WHERE chat_id = ?1 AND msg_idx >= ?2 AND msg_idx <= ?3
+                         ORDER BY msg_idx DESC",
+                    )
+                    .map_err(|e| map_sqlite_error("Prepare chat_messages search", e))?;
+                let rows = stmt
+                    .query_map(params![chat_id, start_idx as i64, end_idx as i64], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| map_sqlite_error("Query chat_messages search", e))?;
+
+                #[derive(PartialEq)]
+                struct ScoredHit {
+                    score: f32,
+                    index: usize,
+                    role: ChatMessageRole,
+                    text: String,
+                    snippet: String,
+                }
+                impl Eq for ScoredHit {}
+                impl PartialOrd for ScoredHit {
+                    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                        Some(self.cmp(other))
+                    }
+                }
+                impl Ord for ScoredHit {
+                    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                        self.score
+                            .total_cmp(&other.score)
+                            .then_with(|| self.index.cmp(&other.index))
+                    }
+                }
+
+                let mut heap: BinaryHeap<Reverse<ScoredHit>> = BinaryHeap::new();
+                for row in rows {
+                    let (msg_idx, role_str, mes) =
+                        row.map_err(|e| map_sqlite_error("Read search message row", e))?;
+                    if let Some(expected) = role_filter
+                        && role_str != expected
+                    {
+                        continue;
+                    }
+                    let text_to_search = if let Some(ref macros) = frozen_macros {
+                        macros
+                            .render(&mes, MAX_EXPANDED_TEXT_BYTES)
+                            .map(|cow| cow.into_owned())
+                            .unwrap_or(mes)
+                    } else {
+                        mes
+                    };
+                    let (score, first_pos) = score_text(&text_to_search, &tokens, needs_lower);
+                    if score <= 0.0 {
+                        continue;
+                    }
+                    let snippet = snippet_from_text(&text_to_search, first_pos);
+                    let candidate = ScoredHit {
+                        score,
+                        index: msg_idx.max(0) as usize,
+                        role: Self::parse_role(&role_str),
+                        text: text_to_search,
+                        snippet,
+                    };
+                    if heap.len() < limit {
+                        heap.push(Reverse(candidate));
+                    } else if let Some(min_top) = heap.peek()
+                        && candidate > min_top.0
+                    {
+                        heap.pop();
+                        heap.push(Reverse(candidate));
+                    }
+                }
+
+                let mut out: Vec<ScoredHit> = heap.into_iter().map(|Reverse(h)| h).collect();
+                out.sort_by(|a, b| b.cmp(a));
+                Ok(out
+                    .into_iter()
+                    .map(|h| ChatMessageSearchHit {
+                        index: h.index,
+                        score: h.score,
+                        snippet: h.snippet,
+                        role: h.role,
+                        text: h.text,
+                    })
+                    .collect())
+            })
+            .await
+    }
+
+    pub(super) fn resolve_store_owner_in_conn(
+        conn: &Connection,
+        kind: &str,
+        owner_key: &str,
+        stem: &str,
+    ) -> Result<String, DomainError> {
+        if kind == "group" {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM chats WHERE kind = 'group' AND owner_key = '' AND file_name = ?1",
+                    [stem],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| map_sqlite_error("Lookup group chat for store", e))?;
+            if exists.is_none() {
+                return Err(DomainError::NotFound(format!(
+                    "Group chat not found: {stem}"
+                )));
+            }
+            return Ok(stem.to_owned());
+        }
+
+        let integrity: Option<Option<String>> = conn
+            .query_row(
+                "SELECT integrity FROM chats WHERE kind = 'character' AND owner_key = ?1 AND file_name = ?2",
+                params![owner_key, stem],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Lookup character chat integrity for store", e))?;
+        match integrity {
+            None => Err(DomainError::NotFound(format!(
+                "Character chat not found: {owner_key}/{stem}"
+            ))),
+            Some(Some(val)) if !val.is_empty() => Ok(val),
+            Some(_) => Err(DomainError::InvalidData(
+                "Character chat has no integrity identity for extension store".to_string(),
+            )),
+        }
+    }
+
+    pub(super) async fn chat_store_get(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Box<RawValue>, DomainError> {
+        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
+        let k = validate_chat_store_part(key, "key")?.to_owned();
+        self.library
+            .read_async(move |conn| {
+                let owner_id = Self::resolve_store_owner_in_conn(conn, kind, &owner_key, &stem)?;
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT raw_json FROM chat_store_kv
+                         WHERE scope_kind = ?1 AND owner_identity = ?2 AND namespace = ?3 AND entry_key = ?4",
+                        params![kind, owner_id, ns, k],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Read chat_store_kv", e))?;
+                let Some(text) = raw else {
+                    return Err(DomainError::NotFound(format!(
+                        "Chat store entry not found: {ns}/{k}"
+                    )));
+                };
+                RawValue::from_string(text).map_err(|e| {
+                    DomainError::InvalidData(format!("Invalid chat store JSON: {e}"))
+                })
+            })
+            .await
+    }
+
+    pub(super) async fn chat_store_set(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        namespace: &str,
+        key: &str,
+        value_json: &str,
+    ) -> Result<(), DomainError> {
+        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
+        let k = validate_chat_store_part(key, "key")?.to_owned();
+        extension_store_json::validate(value_json.as_bytes())
+            .map_err(|e| DomainError::InvalidData(format!("Invalid chat store JSON: {e}")))?;
+        let val = value_json.to_owned();
+        self.library
+            .tx_async(move |tx| {
+                let owner_id = Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO chat_store_kv
+                        (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![kind, owner_id, ns, k, val, now_epoch_ms()],
+                )
+                .map_err(|e| map_sqlite_error("Write chat_store_kv", e))?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub(super) async fn chat_store_update(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        namespace: &str,
+        key: &str,
+        value_json: &str,
+    ) -> Result<(), DomainError> {
+        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
+        let k = validate_chat_store_part(key, "key")?.to_owned();
+        extension_store_json::validate(value_json.as_bytes())
+            .map_err(|e| DomainError::InvalidData(format!("Invalid chat store patch JSON: {e}")))?;
+        let patch = value_json.to_owned();
+        self.library
+            .tx_async(move |tx| {
+                let owner_id = Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT raw_json FROM chat_store_kv
+                         WHERE scope_kind = ?1 AND owner_identity = ?2 AND namespace = ?3 AND entry_key = ?4",
+                        params![kind, owner_id, ns, k],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Read chat_store_kv for update", e))?;
+                let merged = extension_store_json::merge(
+                    existing.as_deref().map(str::as_bytes),
+                    patch.as_bytes(),
+                )
+                .map_err(|e| DomainError::InvalidData(format!("Merge chat store JSON failed: {e}")))?;
+                let merged_str = String::from_utf8(merged)
+                    .map_err(|e| DomainError::InvalidData(format!("Merged UTF-8 error: {e}")))?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO chat_store_kv
+                        (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![kind, owner_id, ns, k, merged_str, now_epoch_ms()],
+                )
+                .map_err(|e| map_sqlite_error("Persist updated chat_store_kv", e))?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub(super) async fn chat_store_rename(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        namespace: &str,
+        key: &str,
+        new_key: &str,
+    ) -> Result<(), DomainError> {
+        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
+        let from = validate_chat_store_part(key, "key")?.to_owned();
+        let to = validate_chat_store_part(new_key, "newKey")?.to_owned();
+        if from == to {
+            return Ok(());
+        }
+        self.library
+            .tx_async(move |tx| {
+                let owner_id = Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM chat_store_kv
+                         WHERE scope_kind = ?1 AND owner_identity = ?2 AND namespace = ?3 AND entry_key = ?4",
+                        params![kind, owner_id, ns, to],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Check chat_store_kv target", e))?
+                    .is_some();
+                if exists {
+                    return Err(DomainError::InvalidData(format!(
+                        "Chat store key already exists: {ns}/{to}"
+                    )));
+                }
+                let updated = tx
+                    .execute(
+                        "UPDATE chat_store_kv SET entry_key = ?1, updated_at_ms = ?2
+                         WHERE scope_kind = ?3 AND owner_identity = ?4 AND namespace = ?5 AND entry_key = ?6",
+                        params![to, now_epoch_ms(), kind, owner_id, ns, from],
+                    )
+                    .map_err(|e| map_sqlite_error("Rename chat_store_kv", e))?;
+                if updated == 0 {
+                    return Err(DomainError::NotFound(format!(
+                        "Chat store entry not found: {ns}/{from}"
+                    )));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub(super) async fn chat_store_delete(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        namespace: &str,
+        key: &str,
+    ) -> Result<(), DomainError> {
+        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
+        let k = validate_chat_store_part(key, "key")?.to_owned();
+        self.library
+            .tx_async(move |tx| {
+                let owner_id = Self::resolve_store_owner_in_conn(tx, kind, &owner_key, &stem)?;
+                let deleted = tx
+                    .execute(
+                        "DELETE FROM chat_store_kv
+                         WHERE scope_kind = ?1 AND owner_identity = ?2 AND namespace = ?3 AND entry_key = ?4",
+                        params![kind, owner_id, ns, k],
+                    )
+                    .map_err(|e| map_sqlite_error("Delete chat_store_kv", e))?;
+                if deleted == 0 {
+                    return Err(DomainError::NotFound(format!(
+                        "Chat store entry not found: {ns}/{k}"
+                    )));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub(super) async fn chat_store_list(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        namespace: &str,
+    ) -> Result<Vec<String>, DomainError> {
+        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
+        self.library
+            .read_async(move |conn| {
+                let owner_id = Self::resolve_store_owner_in_conn(conn, kind, &owner_key, &stem)?;
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT entry_key FROM chat_store_kv
+                         WHERE scope_kind = ?1 AND owner_identity = ?2 AND namespace = ?3
+                         ORDER BY entry_key ASC",
+                    )
+                    .map_err(|e| map_sqlite_error("Prepare chat_store_kv list", e))?;
+                let rows = stmt
+                    .query_map(params![kind, owner_id, ns], |r| r.get::<_, String>(0))
+                    .map_err(|e| map_sqlite_error("Query chat_store_kv list", e))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| map_sqlite_error("Collect chat_store_kv list", e))
+            })
+            .await
+    }
+
+    pub(super) async fn import_character_chat_file(
+        &self,
+        character_name: &str,
+        character_display_name: &str,
+        user_name: &str,
+        file_path: &Path,
+        format: &str,
+    ) -> Result<Vec<String>, DomainError> {
+        let owner_key = Self::owner_key_for_character(character_name);
+        let raw_text = tokio::fs::read_to_string(file_path).await.map_err(|e| {
+            DomainError::InternalError(format!("Failed to read chat import file: {e}"))
+        })?;
+        let display = character_display_name.to_owned();
+        let user = user_name.to_owned();
+        let fmt = format.to_ascii_lowercase();
+
+        let payloads: Vec<Vec<u8>> = if fmt == "jsonl" {
+            vec![import_chat_jsonl_bytes(&raw_text)?]
+        } else {
+            let value: Value = serde_json::from_str(&raw_text)
+                .map_err(|e| DomainError::InvalidData(format!("Invalid import JSON: {e}")))?;
+            let converted = import_chat_payloads_from_json(&value, &user, &display)?;
+            let mut encoded = Vec::with_capacity(converted.len());
+            for objects in converted {
+                let mut buf = Vec::new();
+                for obj in objects {
+                    serde_json::to_writer(&mut buf, &obj).map_err(|e| {
+                        DomainError::InternalError(format!("Serialize imported chat: {e}"))
+                    })?;
+                    buf.push(b'\n');
+                }
+                encoded.push(buf);
+            }
+            encoded
+        };
+
+        let base_stem = sanitize_filename(&format!(
+            "{} - {}",
+            if display.trim().is_empty() {
+                &owner_key
+            } else {
+                &display
+            },
+            chrono::Utc::now().format("%Y-%m-%d@%Hh%Mm%Ss")
+        ));
+        self.library
+            .tx_async(move |tx| {
+                let mut created = Vec::with_capacity(payloads.len());
+                for (idx, bytes) in payloads.into_iter().enumerate() {
+                    let candidate_base = if idx == 0 {
+                        base_stem.clone()
+                    } else {
+                        format!("{base_stem}_{idx}")
+                    };
+                    let stem = next_unique_chat_stem(tx, "character", &owner_key, &candidate_base)?;
+                    Self::upsert_chat_bytes_in_tx(
+                        tx,
+                        "character",
+                        &owner_key,
+                        &stem,
+                        &bytes,
+                        true,
+                    )?;
+                    created.push(format!("{stem}.jsonl"));
+                }
+                Ok(created)
+            })
+            .await
+    }
+
+    pub(super) async fn list_character_identities_internal(
+        &self,
+        character_name: &str,
+    ) -> Result<Vec<CharacterChatIdentity>, DomainError> {
+        let owner_key = Self::owner_key_for_character(character_name);
+        self.library
+            .read_async(move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT file_name, integrity FROM chats
+                         WHERE kind = 'character' AND owner_key = ?1
+                         ORDER BY file_name ASC",
+                    )
+                    .map_err(|e| map_sqlite_error("Prepare list_character_chat_identities", e))?;
+                let rows = stmt
+                    .query_map([owner_key], |r| {
+                        Ok(CharacterChatIdentity {
+                            file_name: format!("{}.jsonl", r.get::<_, String>(0)?),
+                            integrity: r.get(1)?,
+                        })
+                    })
+                    .map_err(|e| map_sqlite_error("Query list_character_chat_identities", e))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| map_sqlite_error("Collect list_character_chat_identities", e))
+            })
+            .await
+    }
+
+    pub(super) fn parse_chat_model(
+        fallback_character_name: &str,
+        stem: &str,
+        parsed: &ParsedChatPayload,
+    ) -> Result<Chat, DomainError> {
+        let header: Value = serde_json::from_str(&parsed.header_raw)
+            .map_err(|e| DomainError::InvalidData(format!("Invalid chat header JSON: {e}")))?;
+        let user_name = header
+            .get("user_name")
+            .and_then(Value::as_str)
+            .unwrap_or("User")
+            .to_string();
+        let character_name = header
+            .get("character_name")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_character_name)
+            .to_string();
+        let create_date = header
+            .get("create_date")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut chat = Chat {
+            user_name,
+            character_name,
+            create_date,
+            file_name: Some(stem.to_owned()),
+            ..Default::default()
+        };
+        if let Some(meta) = header.get("chat_metadata") {
+            chat.chat_metadata = serde_json::from_value(meta.clone())
+                .map_err(|e| DomainError::InvalidData(format!("Invalid chat_metadata: {e}")))?;
+        }
+        for row in &parsed.messages {
+            let msg = serde_json::from_str(&row.raw_json)
+                .map_err(|e| DomainError::InvalidData(format!("Invalid chat message: {e}")))?;
+            chat.add_message(msg);
+        }
+        Ok(chat)
+    }
+
+    pub(super) fn encode_chat_model_jsonl(chat: &Chat) -> Result<Vec<u8>, DomainError> {
+        let mut bytes = Vec::new();
+        let header = serde_json::json!({
+            "user_name": chat.user_name,
+            "character_name": chat.character_name,
+            "create_date": chat.create_date,
+            "chat_metadata": chat.chat_metadata,
+        });
+        serde_json::to_writer(&mut bytes, &header)
+            .map_err(|e| DomainError::InternalError(format!("Serialize chat header: {e}")))?;
+        bytes.push(b'\n');
+        for message in &chat.messages {
+            serde_json::to_writer(&mut bytes, message)
+                .map_err(|e| DomainError::InternalError(format!("Serialize chat message: {e}")))?;
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
+    }
+}
+
+pub(super) fn next_unique_chat_stem(
+    tx: &Transaction<'_>,
+    kind: &str,
+    owner_key: &str,
+    base: &str,
+) -> Result<String, DomainError> {
+    let mut candidate = base.to_owned();
+    let mut counter = 1u32;
+    loop {
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                params![kind, owner_key, candidate],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Check chat stem uniqueness", e))?
+            .is_some();
+        if !exists {
+            return Ok(candidate);
+        }
+        candidate = format!("{base} ({counter})");
+        counter += 1;
+    }
+}
+
+fn validate_chat_store_part<'a>(raw: &'a str, label: &str) -> Result<&'a str, DomainError> {
+    let value = raw.trim();
+    if value.is_empty()
+        || value.starts_with('.')
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    {
+        return Err(DomainError::InvalidData(format!(
+            "Invalid chat store {label}: use [A-Za-z0-9_.-], without a leading dot"
+        )));
+    }
+    Ok(value)
+}
+
+fn bigram_tokens(value: &str, limit: usize) -> Vec<String> {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    if chars.len() == 1 {
+        return vec![value.to_string()];
+    }
+    let total = chars.len() - 1;
+    let step = total.div_ceil(limit);
+    let mut seen = HashSet::new();
+    let mut tokens = Vec::new();
+    for idx in (0..total).step_by(step) {
+        let token = format!("{}{}", chars[idx], chars[idx + 1]);
+        if seen.insert(token.clone()) {
+            tokens.push(token);
+        }
+    }
+    tokens
+}
+
+fn has_word_chars(value: &str) -> bool {
+    value.chars().any(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
+fn build_query_tokens(query: &str) -> Vec<String> {
+    let normalized = normalize_search_query(query);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let base: Vec<String> = normalized
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let expanded = if base.len() == 1 {
+        let token = &base[0];
+        let count = token.chars().count();
+        if count <= 2 || !has_word_chars(token) {
+            base
+        } else {
+            let mut out = bigram_tokens(token, MAX_BIGRAM_TOKENS_PER_SEGMENT);
+            if count <= 8 && out.len() < MAX_BIGRAM_TOKENS_PER_SEGMENT {
+                out.insert(0, token.clone());
+            }
+            out
+        }
+    } else {
+        let mut out = Vec::new();
+        for token in base {
+            let count = token.chars().count();
+            let is_ascii = token.chars().any(|ch| ch.is_ascii_alphanumeric());
+            if has_word_chars(&token) && !is_ascii && count >= 8 {
+                out.extend(bigram_tokens(&token, 8));
+            } else {
+                out.push(token);
+            }
+        }
+        out
+    };
+
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for t in expanded {
+        if !t.is_empty() && seen.insert(t.clone()) {
+            unique.push(t);
+        }
+    }
+    if unique.len() <= MAX_QUERY_TOKENS {
+        unique
+    } else {
+        let step = unique.len().div_ceil(MAX_QUERY_TOKENS);
+        unique
+            .into_iter()
+            .step_by(step)
+            .take(MAX_QUERY_TOKENS)
+            .collect()
+    }
+}
+
+fn score_text(text: &str, tokens: &[String], needs_lower: bool) -> (f32, Option<usize>) {
+    if text.trim().is_empty() || tokens.is_empty() {
+        return (0.0, None);
+    }
+    let lowered;
+    let haystack = if needs_lower {
+        lowered = text.to_lowercase();
+        lowered.as_str()
+    } else {
+        text
+    };
+    let mut total_weight = 0usize;
+    let mut matched_weight = 0usize;
+    let mut first_match: Option<usize> = None;
+    for token in tokens {
+        let w = token.chars().count().clamp(1, 8);
+        total_weight += w;
+        if let Some(pos) = haystack.find(token) {
+            matched_weight += w;
+            first_match = Some(first_match.map_or(pos, |prev| prev.min(pos)));
+        }
+    }
+    if total_weight == 0 || matched_weight == 0 {
+        (0.0, first_match)
+    } else {
+        (matched_weight as f32 / total_weight as f32, first_match)
+    }
+}
+
+fn snippet_from_text(text: &str, match_byte: Option<usize>) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= SNIPPET_MAX_CHARS {
+        return text.to_string();
+    }
+    if let Some(byte_index) = match_byte {
+        let prefix_chars = text.get(..byte_index).unwrap_or_default().chars().count();
+        let start = prefix_chars.saturating_sub(SNIPPET_CONTEXT_BEFORE);
+        let end = (start + SNIPPET_MAX_CHARS).min(total_chars);
+        let core: String = text.chars().skip(start).take(end - start).collect();
+        let prefix = if start > 0 { "..." } else { "" };
+        let suffix = if end < total_chars { "..." } else { "" };
+        format!("{prefix}{core}{suffix}")
+    } else {
+        let core: String = text.chars().take(SNIPPET_MAX_CHARS).collect();
+        format!("{core}...")
+    }
+}
