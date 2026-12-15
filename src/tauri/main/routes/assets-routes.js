@@ -1,11 +1,28 @@
 import { getSillyTavernLocale } from '../adapters/st/sillytavern-i18n.js';
 import { expectCharacter, stageUrlContent, takeUrlContent } from '../services/files/url-content.js';
+import { registerPostShims } from './route-helpers.js';
 
-export function registerAssetsRoutes(router, context, { jsonResponse, textResponse }) {
-    router.post('/api/assets/get', async () => {
-        const assets = await context.safeInvoke('get_assets_library');
-        return jsonResponse(assets || {});
-    });
+export function registerAssetsRoutes(router, context, responses) {
+    const { textResponse } = responses;
+
+    registerPostShims(router, context, responses, [
+        { path: '/api/assets/get', command: 'get_assets_library', map: assets => assets || {} },
+        {
+            path: '/api/assets/delete',
+            command: 'delete_asset',
+            args: ({ body }) => ({ category: String(body?.category || ''), filename: String(body?.filename || '') }),
+            text: 'OK',
+        },
+        {
+            path: '/api/assets/character',
+            command: 'get_character_assets',
+            args: ({ url }) => ({
+                name: String(url?.searchParams?.get('name') || ''),
+                category: String(url?.searchParams?.get('category') || ''),
+            }),
+            map: assets => assets || [],
+        },
+    ]);
 
     router.post('/api/assets/download', async ({ body }) => {
         const url = String(body?.url || '');
@@ -23,21 +40,5 @@ export function registerAssetsRoutes(router, context, { jsonResponse, textRespon
             locale: getSillyTavernLocale(),
         });
         return textResponse('OK');
-    });
-
-    router.post('/api/assets/delete', async ({ body }) => {
-        await context.safeInvoke('delete_asset', {
-            category: String(body?.category || ''),
-            filename: String(body?.filename || ''),
-        });
-        return textResponse('OK');
-    });
-
-    router.post('/api/assets/character', async ({ url }) => {
-        const assets = await context.safeInvoke('get_character_assets', {
-            name: String(url?.searchParams?.get('name') || ''),
-            category: String(url?.searchParams?.get('category') || ''),
-        });
-        return jsonResponse(assets || []);
     });
 }

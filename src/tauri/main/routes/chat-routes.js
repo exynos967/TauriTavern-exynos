@@ -15,46 +15,52 @@ import { streamResponse } from '../http-utils.js';
 
 export function registerChatRoutes(router, context, { jsonResponse }) {
     registerChatImportRoutes(router, context, { jsonResponse });
-    const allowMissingChat = (body) => Boolean(body?.allow_not_found ?? body?.allowNotFound);
+    const allowMissingChat = body => Boolean(body?.allow_not_found ?? body?.allowNotFound);
     const { createByteStream } = createByteStreamService({
         invoke: (...args) => context.invokeTransport(...args),
     });
 
-    async function openChatResponse(target, allowNotFound) {
-        const rid = await context.invokeTransport('open_chat_payload_json', { target, allowNotFound });
-        return rid === null
-            ? jsonResponse([])
-            : streamResponse(createByteStream(rid), { headers: { 'Content-Type': 'application/json' } });
+    const failJson = (message, error, status = 500) => jsonResponse({
+        error: message,
+        details: extractErrorText(error),
+    }, status);
+
+    async function openChatResponse(target, allowNotFound, failureLabel) {
+        try {
+            const rid = await context.invokeTransport('open_chat_payload_json', { target, allowNotFound });
+            return rid === null
+                ? jsonResponse([])
+                : streamResponse(createByteStream(rid), { headers: { 'Content-Type': 'application/json' } });
+        } catch (error) {
+            return failJson(failureLabel, error);
+        }
+    }
+
+    async function saveChatResponse(saveTask, failureLabel) {
+        try {
+            await saveTask();
+            return jsonResponse({ ok: true });
+        } catch (error) {
+            if (error?.code === 'integrity') return jsonResponse({ error: 'integrity' }, 400);
+            return failJson(failureLabel, error);
+        }
     }
 
     router.post('/api/chats/get', async ({ body }) => {
-        const allowNotFound = allowMissingChat(body);
         const resolved = await resolveRouteCharacterId(context, {
             avatar: body?.avatar_url,
             fallbackName: body?.ch_name || body?.character_name,
         });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const characterId = resolved.characterId;
-
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
         const fileName = context.stripJsonl(body?.file_name || body?.chatfile || body?.file);
-
-        if (!characterId || !fileName.trim()) {
+        if (!resolved.characterId || !fileName.trim()) {
             return jsonResponse({ error: 'Invalid chat payload request' }, 400);
         }
-
-        try {
-            return await openChatResponse({ kind: 'character', characterId, fileName }, allowNotFound);
-        } catch (error) {
-            return jsonResponse(
-                {
-                    error: 'Failed to load chat',
-                    details: extractErrorText(error),
-                },
-                500,
-            );
-        }
+        return openChatResponse(
+            { kind: 'character', characterId: resolved.characterId, fileName },
+            allowMissingChat(body),
+            'Failed to load chat',
+        );
     });
 
     router.post('/api/chats/save', async ({ body }) => {
@@ -62,38 +68,22 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
             avatar: body?.avatar_url,
             fallbackName: body?.ch_name || body?.character_name,
         });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const characterId = resolved.characterId;
-
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
         const fileName = context.stripJsonl(body?.file_name || body?.chatfile || body?.file);
-        if (!characterId || !fileName.trim() || !Array.isArray(body?.chat)) {
+        if (!resolved.characterId || !fileName.trim() || !Array.isArray(body?.chat)) {
             return jsonResponse({ error: 'Invalid chat payload' }, 400);
         }
-        try {
-            await saveCharacterChatPayload({
-                characterName: characterId,
+        return saveChatResponse(
+            () => saveCharacterChatPayload({
+                characterName: resolved.characterId,
                 avatarUrl: body?.avatar_url,
                 fileName,
                 payload: body.chat,
                 force: Boolean(body?.force),
                 commitReason: body?.commit_reason,
-            });
-            return jsonResponse({ ok: true });
-        } catch (error) {
-            if (error?.code === 'integrity') {
-                return jsonResponse({ error: 'integrity' }, 400);
-            }
-
-            return jsonResponse(
-                {
-                    error: 'Failed to save chat',
-                    details: extractErrorText(error),
-                },
-                500,
-            );
-        }
+            }),
+            'Failed to save chat',
+        );
     });
 
     router.post('/api/chats/delete', async ({ body }) => {
@@ -101,38 +91,20 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
             avatar: body?.avatar_url,
             fallbackName: body?.ch_name || body?.character_name,
         });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const characterId = resolved.characterId;
-
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
         const fileName = context.stripJsonl(body?.chatfile || body?.file_name || body?.file);
-        if (!characterId || !fileName.trim()) {
-            return jsonResponse({ ok: true });
-        }
-
+        if (!resolved.characterId || !fileName.trim()) return jsonResponse({ ok: true });
         try {
-            await context.safeInvoke('delete_chat', {
-                characterName: characterId,
-                fileName,
-            });
+            await context.safeInvoke('delete_chat', { characterName: resolved.characterId, fileName });
+            return jsonResponse({ ok: true });
         } catch (error) {
-            return jsonResponse(
-                {
-                    error: 'Failed to delete chat',
-                    details: extractErrorText(error),
-                },
-                500,
-            );
+            return failJson('Failed to delete chat', error);
         }
-
-        return jsonResponse({ ok: true });
     });
 
     router.post('/api/chats/rename', async ({ body }) => {
         const oldFileName = context.stripJsonl(body?.original_file || body?.old_file_name);
         const newFileName = context.stripJsonl(body?.renamed_file || body?.new_file_name);
-
         if (!oldFileName.trim() || !newFileName.trim()) {
             return jsonResponse({ error: 'Invalid rename payload' }, 400);
         }
@@ -140,10 +112,7 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
         if (body?.is_group) {
             try {
                 const sanitizedFileName = await context.safeInvoke('rename_group_chat', {
-                    dto: {
-                        old_file_name: oldFileName,
-                        new_file_name: newFileName,
-                    },
+                    dto: { old_file_name: oldFileName, new_file_name: newFileName },
                 });
                 return jsonResponse({ ok: true, sanitizedFileName });
             } catch (error) {
@@ -153,21 +122,12 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
         }
 
         const resolved = await resolveRouteCharacterId(context, { avatar: body?.avatar_url });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const characterId = resolved.characterId;
-        if (!characterId) {
-            return jsonResponse({ error: 'Invalid rename payload' }, 400);
-        }
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
+        if (!resolved.characterId) return jsonResponse({ error: 'Invalid rename payload' }, 400);
 
         try {
             const sanitizedFileName = await context.safeInvoke('rename_chat', {
-                dto: {
-                    character_name: characterId,
-                    old_file_name: oldFileName,
-                    new_file_name: newFileName,
-                },
+                dto: { character_name: resolved.characterId, old_file_name: oldFileName, new_file_name: newFileName },
             });
             return jsonResponse({ ok: true, sanitizedFileName });
         } catch (error) {
@@ -182,48 +142,25 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
 
         if (body?.group_id) {
             const group = await context.safeInvoke('get_group', { id: String(body.group_id) });
-            if (!group || !Array.isArray(group.chats) || group.chats.length === 0) {
-                return jsonResponse([]);
-            }
-            const chatIds = group.chats
-                .map((chatId) => String(chatId ?? ''))
-                .filter((chatId) => chatId.trim());
-            if (chatIds.length === 0) {
-                return jsonResponse([]);
-            }
+            const chatIds = Array.isArray(group?.chats)
+                ? group.chats.map(chatId => String(chatId ?? '')).filter(chatId => chatId.trim())
+                : [];
+            if (chatIds.length === 0) return jsonResponse([]);
 
             const results = hasQuery
-                ? await context.safeInvoke('search_group_chats', {
-                    query,
-                    chat_ids: chatIds,
-                })
-                : await context.safeInvoke('list_group_chat_summaries', {
-                    chat_ids: chatIds,
-                    include_metadata: false,
-                });
-
+                ? await context.safeInvoke('search_group_chats', { query, chat_ids: chatIds })
+                : await context.safeInvoke('list_group_chat_summaries', { chat_ids: chatIds, include_metadata: false });
             const mapped = mapChatSummaryResults(context, results);
             mapped.sort((a, b) => Number(b.last_mes || 0) - Number(a.last_mes || 0));
             return jsonResponse(mapped);
         }
 
         const resolved = await resolveRouteCharacterId(context, { avatar: body?.avatar_url });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const characterId = resolved.characterId;
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
         const results = hasQuery
-            ? await context.safeInvoke('search_chats', {
-                query,
-                characterFilter: characterId || null,
-            })
-            : await context.safeInvoke('list_chat_summaries', {
-                character_filter: characterId || null,
-                include_metadata: false,
-            });
-
-        const mapped = mapChatSummaryResults(context, results);
-        return jsonResponse(mapped);
+            ? await context.safeInvoke('search_chats', { query, characterFilter: resolved.characterId || null })
+            : await context.safeInvoke('list_chat_summaries', { character_filter: resolved.characterId || null, include_metadata: false });
+        return jsonResponse(mapChatSummaryResults(context, results));
     });
 
     registerChatRecentRoutes(router, context, { jsonResponse });
@@ -233,10 +170,7 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
         const format = String(body?.format || 'txt').toLowerCase();
         const exportFilename = String(body?.exportfilename || '');
         const fileName = context.stripJsonl(body?.file || body?.file_name);
-
-        if (!fileName.trim()) {
-            return jsonResponse({ message: 'Invalid export payload' }, 400);
-        }
+        if (!fileName.trim()) return jsonResponse({ message: 'Invalid export payload' }, 400);
 
         let payload;
         try {
@@ -247,17 +181,10 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
                     avatar: body?.avatar_url,
                     fallbackName: body?.ch_name,
                 });
-                if (resolved.responseBody) {
-                    return jsonResponse(resolved.responseBody, 400);
-                }
-                const characterId = resolved.characterId;
-
-                if (!characterId) {
-                    return jsonResponse({ message: 'Invalid export payload' }, 400);
-                }
-
+                if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
+                if (!resolved.characterId) return jsonResponse({ message: 'Invalid export payload' }, 400);
                 payload = await loadCharacterChatPayload({
-                    characterName: characterId,
+                    characterName: resolved.characterId,
                     avatarUrl: body?.avatar_url,
                     fileName,
                     allowNotFound: false,
@@ -265,18 +192,10 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
             }
         } catch (error) {
             const details = extractErrorText(error);
-            return jsonResponse(
-                {
-                    message: details ? `Failed to export chat: ${details}` : 'Failed to export chat',
-                },
-                500,
-            );
+            return jsonResponse({ message: details ? `Failed to export chat: ${details}` : 'Failed to export chat' }, 500);
         }
 
-        const result = format === 'jsonl'
-            ? payloadToJsonl(payload)
-            : context.exportChatAsText(payload);
-
+        const result = format === 'jsonl' ? payloadToJsonl(payload) : context.exportChatAsText(payload);
         return jsonResponse({
             message: exportFilename ? `Chat saved to ${exportFilename}` : 'Chat exported',
             result,
@@ -284,71 +203,42 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
     });
 
     router.post('/api/chats/group/get', async ({ body }) => {
-        const allowNotFound = allowMissingChat(body);
         const id = String(body?.id ?? '');
-        if (!id.trim()) {
-            return jsonResponse({ error: 'Invalid group chat payload request' }, 400);
-        }
-
-        try {
-            return await openChatResponse({ kind: 'group', chatId: context.stripJsonl(id) }, allowNotFound);
-        } catch (error) {
-            return jsonResponse(
-                {
-                    error: 'Failed to load group chat',
-                    details: extractErrorText(error),
-                },
-                500,
-            );
-        }
+        if (!id.trim()) return jsonResponse({ error: 'Invalid group chat payload request' }, 400);
+        return openChatResponse(
+            { kind: 'group', chatId: context.stripJsonl(id) },
+            allowMissingChat(body),
+            'Failed to load group chat',
+        );
     });
 
     router.post('/api/chats/group/info', async ({ body }) => {
         const id = String(body?.id ?? '');
-        if (!id.trim()) {
-            return jsonResponse(null, 400);
-        }
-
-        const normalizedId = context.stripJsonl(id);
+        if (!id.trim()) return jsonResponse(null, 400);
         const withMetadata = Boolean(body?.metadata);
 
         try {
             const summary = await context.safeInvoke('get_chat_summary', {
-                target: { kind: 'group', chatId: normalizedId },
+                target: { kind: 'group', chatId: context.stripJsonl(id) },
                 include_metadata: withMetadata,
             });
-
-            if (!summary || typeof summary !== 'object') {
-                return jsonResponse(null);
-            }
+            if (!summary || typeof summary !== 'object') return jsonResponse(null);
 
             const fileName = context.ensureJsonl(summary.file_name || '');
             const preview = String(summary.preview || '');
             const messageCount = Number(summary.message_count || 0);
-            const mes = preview || (messageCount > 0 ? '' : '[The chat is empty]');
-
             const result = {
                 file_id: context.stripJsonl(fileName),
                 file_name: fileName,
                 file_size: context.formatFileSize(summary.file_size),
                 chat_items: messageCount,
-                mes,
+                mes: preview || (messageCount > 0 ? '' : '[The chat is empty]'),
                 last_mes: Number(summary.date || 0),
+                ...(withMetadata ? { chat_metadata: summary.chat_metadata || {} } : {}),
             };
-
-            if (withMetadata) {
-                result.chat_metadata = summary.chat_metadata || {};
-            }
-
             return jsonResponse(result);
         } catch (error) {
-            return jsonResponse(
-                {
-                    error: 'Failed to load group chat info',
-                    details: extractErrorText(error),
-                },
-                500,
-            );
+            return failJson('Failed to load group chat info', error);
         }
     });
 
@@ -357,44 +247,25 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
         if (!id.trim() || !Array.isArray(body?.chat)) {
             return jsonResponse({ error: 'Invalid group chat payload' }, 400);
         }
-
-        try {
-            await saveGroupChatPayload({
+        return saveChatResponse(
+            () => saveGroupChatPayload({
                 id,
                 payload: body.chat,
                 force: Boolean(body?.force),
                 commitReason: body?.commit_reason,
-            });
-            return jsonResponse({ ok: true });
-        } catch (error) {
-            if (error?.code === 'integrity') {
-                return jsonResponse({ error: 'integrity' }, 400);
-            }
-
-            return jsonResponse(
-                {
-                    error: 'Failed to save group chat',
-                    details: extractErrorText(error),
-                },
-                500,
-            );
-        }
+            }),
+            'Failed to save group chat',
+        );
     });
 
     router.post('/api/chats/group/delete', async ({ body }) => {
         const id = String(body?.id ?? '');
-        if (!id.trim()) {
-            return jsonResponse({ error: true }, 400);
-        }
-
+        if (!id.trim()) return jsonResponse({ error: true }, 400);
         try {
-            await context.safeInvoke('delete_group_chat', {
-                dto: { id },
-            });
+            await context.safeInvoke('delete_group_chat', { dto: { id } });
             return jsonResponse({ ok: true });
         } catch {
             return jsonResponse({ error: true }, 400);
         }
     });
-
 }

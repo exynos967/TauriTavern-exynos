@@ -3,7 +3,10 @@
 import { commandErrorStatus, extractErrorText } from '../../../scripts/util/command-error-utils.js';
 import { StagedFile } from '../services/files/staged-file.js';
 import { expectCharacter, stageUrlContent, takeUrlContent } from '../services/files/url-content.js';
-import { characterStemFromAvatarFileName } from '../services/characters/character-identity.js';
+import {
+    assertCharacterAvatarFileName,
+    characterStemFromAvatarFileName,
+} from '../services/characters/character-identity.js';
 
 export class LorebookAdoptionConflictError extends Error {
     /** @param {string} message */
@@ -84,6 +87,25 @@ function createCharacterCardsApi({
         }
     }
 
+    /**
+     * @param {string} avatar
+     * @param {Record<string, unknown>} update
+     */
+    async function mergeAttributes(avatar, update) {
+        const normalizedAvatar = assertCharacterAvatarFileName(avatar, 'avatar', { required: true });
+        const name = characterStemFromAvatarFileName(normalizedAvatar, 'avatar', { required: true });
+        if (!update || typeof update !== 'object' || Array.isArray(update)) {
+            throw new Error('Character attribute update must be a plain object');
+        }
+        await safeInvoke('merge_character_card_data', {
+            name,
+            dto: {
+                update_json: JSON.stringify({ ...update, avatar: normalizedAvatar }),
+            },
+        });
+        invalidateCharacterCache();
+    }
+
     return {
         pickFiles,
         stageFromUrl,
@@ -91,6 +113,7 @@ function createCharacterCardsApi({
         stageSharedFile,
         adoptLorebook,
         resolveLorebookAdoption,
+        mergeAttributes,
     };
 }
 

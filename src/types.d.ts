@@ -1365,6 +1365,8 @@ type TauriTavernCharacterCardsApi = {
     adoptLorebook: (avatar: string) => Promise<TauriTavernCharacterLorebookAdoption>;
     /** Project: apply a decision returned by import or adoptLorebook. */
     resolveLorebookAdoption: (avatar: string, choice: 'adopt' | 'update', token: string) => Promise<TauriTavernCharacterLorebookAdoption>;
+    /** Project: merge a partial JSON patch into a stored character card and invalidate card caches. */
+    mergeAttributes: (avatar: string, update: Record<string, unknown>) => Promise<void>;
 };
 
 type TauriTavernChatSurfaceDisposable = (() => void) | { dispose: () => void };

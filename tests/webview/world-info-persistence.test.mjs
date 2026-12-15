@@ -1,5 +1,8 @@
 import { expect, onTestFinished, test } from '@rstest/core';
 import { createFrontend, createPaginationWaiter } from '../helpers/frontend.mjs';
+import { createByteCommitHandlers, stubWindowInvoke } from '../helpers/ipc-commit-stub.mjs';
+
+const encodeJson = value => new TextEncoder().encode(JSON.stringify(value));
 
 // Commit frames are UTF-8 bytes; a character may span two frames.
 const decodeFrames = frames => {
@@ -26,6 +29,10 @@ test('deleting characters keeps a shared lorebook until its last user is deleted
     let listReads = 0;
     const notices = [];
     window.toastr.success = message => notices.push(message);
+    stubWindowInvoke(window, {
+        ...createByteCommitHandlers('settings', () => ({ tauritavern_settings_revision: { token: 'saved' } })),
+        delete_world_info: ({ dto }) => { worlds.delete(dto.name); },
+    });
     window.fetch = async (url, options) => {
         const body = options?.body ? JSON.parse(options.body) : undefined;
         switch (url) {
@@ -36,10 +43,6 @@ test('deleting characters keeps a shared lorebook until its last user is deleted
                 return window.Response.json(++listReads === 1 ? [] : characters);
             case '/api/groups/all': return window.Response.json([]);
             case '/api/settings/get': return window.Response.json({ world_names: [...worlds] });
-            case '/api/settings/save': return window.Response.json({ tauritavern_settings_revision: { token: 'saved' } });
-            case '/api/worldinfo/delete':
-                worlds.delete(body.name);
-                return window.Response.json({ ok: true });
             default: throw new Error(`Unexpected request: ${url}`);
         }
     };
@@ -70,13 +73,12 @@ test('editing after a backend lorebook update preserves the new document', async
     const oldDocument = { entries: { 0: entry(0, 'old content') } };
     const newDocument = { entries: { 0: entry(0, 'new content'), 1: entry(1, 'new entry') } };
     let saved;
-    window.fetch = async (url, init) => {
+    stubWindowInvoke(window, {
+        get_world_info: () => encodeJson(newDocument),
+        ...createByteCommitHandlers('world_info', ({ text }) => { saved = JSON.parse(text).data; }),
+    });
+    window.fetch = async (url) => {
         if (url === '/api/settings/get') return new window.Response(JSON.stringify({ world_names: ['Book'] }));
-        if (url === '/api/worldinfo/get') return new window.Response(JSON.stringify(newDocument));
-        if (url === '/api/worldinfo/edit') {
-            saved = JSON.parse(init.body).data;
-            return new window.Response('{}');
-        }
         throw new Error(`Unexpected request: ${url}`);
     };
     await worldInfo.updateWorldInfoList();
@@ -115,15 +117,13 @@ test('immediate and debounced world info saves keep their snapshots and later ed
             await worldInfo.saveWorldInfo('Derived', { entries: {} }, true);
         }
     });
-    window.fetch = async (url, init) => {
-        expect(url).toBe('/api/worldinfo/edit');
-        saved.push(JSON.parse(init.body));
+    stubWindowInvoke(window, createByteCommitHandlers('world_info', async ({ text }) => {
+        saved.push(JSON.parse(text));
         if (saved.length === 1) {
             started.resolve();
             await release.promise;
         }
-        return new window.Response('{}');
-    };
+    }));
 
     const data = { entries: { 0: { content: 'first' } } };
     const immediate = worldInfo.saveWorldInfo('Book', data, true);
@@ -149,18 +149,17 @@ test('world info failures stop dependent reads and leave unrelated saves and ret
     const saved = new Map();
     let writable = false;
     let readable = false;
-    window.fetch = async (url, init) => {
-        const { name, data } = JSON.parse(init.body);
-        if (url === '/api/worldinfo/edit') {
-            if (name === 'Broken' && !writable) return new window.Response('disk error', { status: 500 });
+    stubWindowInvoke(window, {
+        ...createByteCommitHandlers('world_info', ({ text }) => {
+            const { name, data } = JSON.parse(text);
+            if (name === 'Broken' && !writable) throw { InternalServerError: 'disk error' };
             saved.set(name, data);
-            return new window.Response('{}');
-        }
-        expect(url).toBe('/api/worldinfo/get');
-        return readable
-            ? new window.Response('{"entries":{"0":{"uid":0,"content":"recovered read"}}}')
-            : new window.Response('invalid JSON', { status: 500 });
-    };
+        }),
+        get_world_info: () => {
+            if (!readable) throw { InternalServerError: 'invalid JSON' };
+            return encodeJson({ entries: { 0: { uid: 0, content: 'recovered read' } } });
+        },
+    });
 
     await worldInfo.saveWorldInfo('Broken', { entries: { 0: { uid: 0, content: 'pending save' } } });
     await worldInfo.saveWorldInfo('Good', { entries: { 0: { uid: 0, content: 'good' } } });

@@ -3,6 +3,7 @@
 import { createTokenCountBroker } from '../brokers/token-count-broker.js';
 import { getSillyTavernLocale } from '../adapters/st/sillytavern-i18n.js';
 import { extractErrorText } from '../../../scripts/util/command-error-utils.js';
+import { asPlainObjectOrNull } from './route-helpers.js';
 
 const MAX_TOKEN_ID = 0xFFFF_FFFF;
 const LOCAL_TOKENIZER_MODELS = Object.freeze([
@@ -29,22 +30,12 @@ const LOCAL_TOKENIZER_MODELS = Object.freeze([
  */
 
 /**
- * @param {unknown} value
- * @returns {Record<string, unknown> | null}
- */
-function asObject(value) {
-    return value && typeof value === 'object' && !Array.isArray(value)
-        ? /** @type {Record<string, unknown>} */ (value)
-        : null;
-}
-
-/**
  * The text of a `{ text }` body, or null when the body has another shape.
  * @param {unknown} body
  * @returns {string | null}
  */
 function textOf(body) {
-    const payload = asObject(body);
+    const payload = asPlainObjectOrNull(body);
     if (!payload) {
         return null;
     }
@@ -96,7 +87,7 @@ function registerCodecRoutes(router, context, jsonResponse, basePath, resolveMod
     });
 
     router.post(`${basePath}/decode`, async (/** @type {{ body: unknown; url?: URL }} */ { body, url }) => {
-        const payload = asObject(body);
+        const payload = asPlainObjectOrNull(body);
         const ids = payload?.ids ?? [];
         if (
             !payload
@@ -168,8 +159,8 @@ export function registerTokenizerRoutes(router, context, { jsonResponse }) {
 
     router.post('/api/tokenizers/openai/count-prefix-batch', async (/** @type {{ body: unknown; url?: URL }} */ { body, url }) => {
         const model = String(url?.searchParams?.get('model') || '');
-        const payload = asObject(body);
-        if (!payload || typeof payload.base !== 'string' || !Array.isArray(payload.suffixes) || payload.suffixes.some(suffix => typeof suffix !== 'string')) {
+        const payload = asPlainObjectOrNull(body);
+        if (!payload || typeof payload.base !== 'string' || !Array.isArray(payload.suffixes) || payload.suffixes.some((/** @type {unknown} */ suffix) => typeof suffix !== 'string')) {
             return jsonResponse({ error: 'OpenAI token prefix count body must contain a string base and string suffixes' }, 400);
         }
 

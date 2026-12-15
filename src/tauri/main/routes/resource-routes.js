@@ -1,125 +1,20 @@
 import { commandErrorStatus, getCommandErrorMessage } from '../../../scripts/util/command-error-utils.js';
+import { hasOwn, registerPostShims, withMaterializedUpload } from './route-helpers.js';
 
-function hasOwn(value, key) {
-    return Object.prototype.hasOwnProperty.call(value || {}, key);
+function badRequestOrInternal(error, jsonResponse, fallback) {
+    if (commandErrorStatus(error) === 400) {
+        return jsonResponse({ error: getCommandErrorMessage(error) || fallback }, 400);
+    }
+    return jsonResponse({ error: fallback }, 500);
 }
 
-export function registerResourceRoutes(router, context, { jsonResponse, textResponse }) {
-    router.post('/api/files/sanitize-filename', async ({ body }) => {
-        const fileName = String(body?.fileName ?? '');
-        if (!fileName) {
-            return textResponse('No fileName specified', 400);
-        }
+export function registerResourceRoutes(router, context, responses) {
+    const { jsonResponse, textResponse } = responses;
 
-        const sanitized = await context.safeInvoke('sanitize_filename', { file_name: fileName });
-
-        return jsonResponse({ fileName: String(sanitized ?? '') });
-    });
-
-    router.post('/api/files/upload', async ({ body }) => {
-        const name = String(body?.name || '').trim();
-        const data = String(body?.data || '').trim();
-
-        if (!name) {
-            return jsonResponse({ error: 'No upload name specified' }, 400);
-        }
-
-        if (!data) {
-            return jsonResponse({ error: 'No upload data specified' }, 400);
-        }
-
-        const uploaded = await context.safeInvoke('upload_user_file', {
-            name,
-            data_base64: data,
-        });
-        return jsonResponse(uploaded || {});
-    });
-
-    router.post('/api/files/delete', async ({ body }) => {
-        const path = String(body?.path || '').trim();
-        if (!path) {
-            return textResponse('No path specified', 400);
-        }
-
-        try {
-            await context.safeInvoke('delete_user_file', { path });
-            return jsonResponse({ ok: true });
-        } catch (error) {
-            if (commandErrorStatus(error) === 404) {
-                return textResponse('File not found', 404);
-            }
-
-            throw error;
-        }
-    });
-
-    router.post('/api/files/verify', async ({ body }) => {
-        if (!Array.isArray(body?.urls)) {
-            return textResponse('No URLs specified', 400);
-        }
-
-        const urls = body.urls.map((url) => String(url || '').trim()).filter(Boolean);
-        const verified = await context.safeInvoke('verify_user_files', { urls });
-        return jsonResponse(verified && typeof verified === 'object' ? verified : {});
-    });
-
-    router.post('/api/images/upload', async ({ body }) => {
-        if (!body || typeof body !== 'object' || Array.isArray(body)) {
-            return jsonResponse({ error: 'No data provided' }, 400);
-        }
-
-        const image = typeof body.image === 'string' ? body.image.trim() : '';
-        if (!image) {
-            return jsonResponse({ error: 'No image data provided' }, 400);
-        }
-
-        try {
-            const uploaded = await context.safeInvoke('upload_user_image', {
-                image_base64: image,
-                format: body.format,
-                filename: body.filename,
-                ch_name: body.ch_name,
-            });
-            return jsonResponse(uploaded || {});
-        } catch (error) {
-            if (commandErrorStatus(error) === 400) {
-                return jsonResponse({ error: getCommandErrorMessage(error) || 'Failed to save the image' }, 400);
-            }
-            return jsonResponse({ error: 'Failed to save the image' }, 500);
-        }
-    });
-
-    router.post('/api/images/list', async ({ body }) => {
-        if (body?.folder === undefined || body?.folder === null || String(body.folder).trim() === '') {
-            return jsonResponse({ error: 'No folder specified' }, 400);
-        }
-
-        try {
-            const images = await context.safeInvoke('list_user_images', {
-                folder: body.folder,
-                media_type: body.type,
-                sort_field: body.sortField,
-                sort_order: body.sortOrder,
-            });
-            return jsonResponse(Array.isArray(images) ? images : []);
-        } catch (error) {
-            if (commandErrorStatus(error) === 400) {
-                return jsonResponse({ error: getCommandErrorMessage(error) || 'Unable to retrieve files' }, 400);
-            }
-            return jsonResponse({ error: 'Unable to retrieve files' }, 500);
-        }
-    });
-
-    router.post('/api/images/list/*', async ({ body, wildcard }) => {
-        if (wildcard && body?.folder) {
-            return jsonResponse({ error: 'Folder specified in both URL and body' }, 400);
-        }
-
-        const folder = wildcard ? wildcard.replace(/^\/+/, '') : (body?.folder ?? '');
+    async function listUserImages(folder, body) {
         if (!folder || String(folder).trim() === '') {
             return jsonResponse({ error: 'No folder specified' }, 400);
         }
-
         try {
             const images = await context.safeInvoke('list_user_images', {
                 folder,
@@ -129,11 +24,78 @@ export function registerResourceRoutes(router, context, { jsonResponse, textResp
             });
             return jsonResponse(Array.isArray(images) ? images : []);
         } catch (error) {
-            if (commandErrorStatus(error) === 400) {
-                return jsonResponse({ error: getCommandErrorMessage(error) || 'Unable to retrieve files' }, 400);
-            }
-            return jsonResponse({ error: 'Unable to retrieve files' }, 500);
+            return badRequestOrInternal(error, jsonResponse, 'Unable to retrieve files');
         }
+    }
+
+    async function folderPathMutation(command, body) {
+        if (!Array.isArray(body?.paths)) {
+            return jsonResponse({ error: '"paths" array is required.' }, 400);
+        }
+        await context.safeInvoke(command, { dto: { id: body?.id || '', paths: body.paths } });
+        return jsonResponse({ ok: true });
+    }
+
+    router.post('/api/files/sanitize-filename', async ({ body }) => {
+        const fileName = String(body?.fileName ?? '');
+        if (!fileName) return textResponse('No fileName specified', 400);
+        const sanitized = await context.safeInvoke('sanitize_filename', { file_name: fileName });
+        return jsonResponse({ fileName: String(sanitized ?? '') });
+    });
+
+    router.post('/api/files/upload', async ({ body }) => {
+        const name = String(body?.name || '').trim();
+        const data = String(body?.data || '').trim();
+        if (!name) return jsonResponse({ error: 'No upload name specified' }, 400);
+        if (!data) return jsonResponse({ error: 'No upload data specified' }, 400);
+        return jsonResponse((await context.safeInvoke('upload_user_file', { name, data_base64: data })) || {});
+    });
+
+    router.post('/api/files/delete', async ({ body }) => {
+        const path = String(body?.path || '').trim();
+        if (!path) return textResponse('No path specified', 400);
+        try {
+            await context.safeInvoke('delete_user_file', { path });
+            return jsonResponse({ ok: true });
+        } catch (error) {
+            if (commandErrorStatus(error) === 404) return textResponse('File not found', 404);
+            throw error;
+        }
+    });
+
+    router.post('/api/files/verify', async ({ body }) => {
+        if (!Array.isArray(body?.urls)) return textResponse('No URLs specified', 400);
+        const urls = body.urls.map(url => String(url || '').trim()).filter(Boolean);
+        const verified = await context.safeInvoke('verify_user_files', { urls });
+        return jsonResponse(verified && typeof verified === 'object' ? verified : {});
+    });
+
+    router.post('/api/images/upload', async ({ body }) => {
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return jsonResponse({ error: 'No data provided' }, 400);
+        }
+        const image = typeof body.image === 'string' ? body.image.trim() : '';
+        if (!image) return jsonResponse({ error: 'No image data provided' }, 400);
+        try {
+            const uploaded = await context.safeInvoke('upload_user_image', {
+                image_base64: image,
+                format: body.format,
+                filename: body.filename,
+                ch_name: body.ch_name,
+            });
+            return jsonResponse(uploaded || {});
+        } catch (error) {
+            return badRequestOrInternal(error, jsonResponse, 'Failed to save the image');
+        }
+    });
+
+    router.post('/api/images/list', ({ body }) => listUserImages(body?.folder, body));
+
+    router.post('/api/images/list/*', ({ body, wildcard }) => {
+        if (wildcard && body?.folder) {
+            return jsonResponse({ error: 'Folder specified in both URL and body' }, 400);
+        }
+        return listUserImages(wildcard ? wildcard.replace(/^\/+/, '') : (body?.folder ?? ''), body);
     });
 
     router.post('/api/images/folders', async () => {
@@ -141,108 +103,41 @@ export function registerResourceRoutes(router, context, { jsonResponse, textResp
             const folders = await context.safeInvoke('list_user_image_folders');
             return jsonResponse(Array.isArray(folders) ? folders : []);
         } catch (error) {
-            if (commandErrorStatus(error) === 400) {
-                return jsonResponse({ error: getCommandErrorMessage(error) || 'Unable to retrieve folders' }, 400);
-            }
-            return jsonResponse({ error: 'Unable to retrieve folders' }, 500);
+            return badRequestOrInternal(error, jsonResponse, 'Unable to retrieve folders');
         }
     });
 
     router.post('/api/images/delete', async ({ body }) => {
         const path = String(body?.path || '').trim();
-        if (!path) {
-            return textResponse('No path specified', 400);
-        }
-
+        if (!path) return textResponse('No path specified', 400);
         try {
             await context.safeInvoke('delete_user_image', { path });
             return jsonResponse({ ok: true });
         } catch (error) {
-            if (commandErrorStatus(error) === 404) {
-                return textResponse('File not found', 404);
-            }
-
-            if (commandErrorStatus(error) === 400) {
-                return textResponse(getCommandErrorMessage(error) || 'Invalid path', 400);
-            }
+            const status = commandErrorStatus(error);
+            if (status === 404) return textResponse('File not found', 404);
+            if (status === 400) return textResponse(getCommandErrorMessage(error) || 'Invalid path', 400);
             return textResponse('Internal Server Error', 500);
         }
     });
 
-    router.post('/api/avatars/get', async () => {
-        const avatars = await context.safeInvoke('get_avatars');
-        return jsonResponse(Array.isArray(avatars) ? avatars : []);
-    });
-
-    router.post('/api/avatars/delete', async ({ body }) => {
-        await context.safeInvoke('delete_avatar', { avatar: body?.avatar || '' });
-        return jsonResponse({ result: 'ok' });
-    });
-
     router.post('/api/avatars/upload', async ({ body, url }) => {
-        if (!(body instanceof FormData)) {
-            return jsonResponse({ error: 'Expected multipart form data' }, 400);
-        }
-
-        const result = await context.uploadAvatarFromForm(body, url);
-        return jsonResponse(result || {});
+        if (!(body instanceof FormData)) return jsonResponse({ error: 'Expected multipart form data' }, 400);
+        return jsonResponse((await context.uploadAvatarFromForm(body, url)) || {});
     });
 
     router.post('/api/backgrounds/all', async () => {
         const images = await context.safeInvoke('get_all_backgrounds');
-        if (!Array.isArray(images)) {
-            throw new Error('get_all_backgrounds returned non-array payload');
-        }
-
-        return jsonResponse({
-            images,
-            config: { width: 160, height: 90 },
-        });
-    });
-
-    router.post('/api/image-metadata/all', async ({ body }) => {
-        const prefix = typeof body?.prefix === 'string' ? body.prefix : '';
-        const payload = await context.safeInvoke('get_all_background_metadata', { prefix });
-        return jsonResponse(payload);
-    });
-
-    router.post('/api/backgrounds/folders', async () => {
-        const payload = await context.safeInvoke('get_background_folders');
-        return jsonResponse(payload);
-    });
-
-    router.post('/api/image-metadata/folders/get', async () => {
-        const payload = await context.safeInvoke('get_background_folders');
-        return jsonResponse(payload.folders);
-    });
-
-    router.post('/api/image-metadata/folders/create', async ({ body }) => {
-        const folder = await context.safeInvoke('create_image_metadata_folder', {
-            dto: { name: body?.name || '' },
-        });
-        return jsonResponse(folder);
+        if (!Array.isArray(images)) throw new Error('get_all_backgrounds returned non-array payload');
+        return jsonResponse({ images, config: { width: 160, height: 90 } });
     });
 
     router.post('/api/image-metadata/folders/update', async ({ body }) => {
         const dto = { id: body?.id || '' };
-        if (hasOwn(body, 'name')) {
-            dto.name = body.name;
-        }
-        if (hasOwn(body, 'thumbnailFile')) {
-            dto.thumbnail_file = body.thumbnailFile;
-        } else if (hasOwn(body, 'thumbnail_file')) {
-            dto.thumbnail_file = body.thumbnail_file;
-        }
-
-        const folder = await context.safeInvoke('update_image_metadata_folder', { dto });
-        return jsonResponse(folder);
-    });
-
-    router.post('/api/image-metadata/folders/delete', async ({ body }) => {
-        await context.safeInvoke('delete_image_metadata_folder', {
-            dto: { id: body?.id || '' },
-        });
-        return jsonResponse({ ok: true });
+        if (hasOwn(body, 'name')) dto.name = body.name;
+        if (hasOwn(body, 'thumbnailFile')) dto.thumbnail_file = body.thumbnailFile;
+        else if (hasOwn(body, 'thumbnail_file')) dto.thumbnail_file = body.thumbnail_file;
+        return jsonResponse(await context.safeInvoke('update_image_metadata_folder', { dto }));
     });
 
     router.post('/api/image-metadata/folders/set-thumbnails', async ({ body }) => {
@@ -250,7 +145,6 @@ export function registerResourceRoutes(router, context, { jsonResponse, textResp
         if (!Array.isArray(updates)) {
             return jsonResponse({ error: '"updates" must be an array of {id, thumbnailFile}.' }, 400);
         }
-
         const dtoUpdates = [];
         for (const update of updates) {
             const thumbnailFile = hasOwn(update, 'thumbnailFile') ? update.thumbnailFile : update?.thumbnail_file;
@@ -259,110 +153,45 @@ export function registerResourceRoutes(router, context, { jsonResponse, textResp
             }
             dtoUpdates.push({ id: update.id, thumbnail_file: thumbnailFile });
         }
-
-        await context.safeInvoke('set_image_metadata_folder_thumbnails', {
-            dto: { updates: dtoUpdates },
-        });
+        await context.safeInvoke('set_image_metadata_folder_thumbnails', { dto: { updates: dtoUpdates } });
         return jsonResponse({ ok: true });
     });
 
-    router.post('/api/image-metadata/folders/assign', async ({ body }) => {
-        if (!Array.isArray(body?.paths)) {
-            return jsonResponse({ error: '"paths" array is required.' }, 400);
-        }
-
-        await context.safeInvoke('assign_images_to_metadata_folder', {
-            dto: { id: body?.id || '', paths: body.paths },
-        });
-        return jsonResponse({ ok: true });
-    });
-
-    router.post('/api/image-metadata/folders/unassign', async ({ body }) => {
-        if (!Array.isArray(body?.paths)) {
-            return jsonResponse({ error: '"paths" array is required.' }, 400);
-        }
-
-        await context.safeInvoke('unassign_images_from_metadata_folder', {
-            dto: { id: body?.id || '', paths: body.paths },
-        });
-        return jsonResponse({ ok: true });
-    });
-
-    router.post('/api/backgrounds/delete', async ({ body }) => {
-        await context.safeInvoke('delete_background', { dto: { bg: body?.bg || '' } });
-        return jsonResponse({ ok: true });
-    });
-
-    router.post('/api/backgrounds/rename', async ({ body }) => {
-        await context.safeInvoke('rename_background', {
-            dto: {
-                old_bg: body?.old_bg || '',
-                new_bg: body?.new_bg || '',
-            },
-        });
-
-        return jsonResponse({ ok: true });
-    });
+    router.post('/api/image-metadata/folders/assign', ({ body }) =>
+        folderPathMutation('assign_images_to_metadata_folder', body));
+    router.post('/api/image-metadata/folders/unassign', ({ body }) =>
+        folderPathMutation('unassign_images_from_metadata_folder', body));
 
     router.post('/api/backgrounds/upload', async ({ body }) => {
-        if (!(body instanceof FormData)) {
-            return jsonResponse({ error: 'Expected multipart form data' }, 400);
-        }
-
+        if (!(body instanceof FormData)) return jsonResponse({ error: 'Expected multipart form data' }, 400);
         const file = body.get('avatar');
-        if (!(file instanceof Blob)) {
-            return jsonResponse({ error: 'No background file provided' }, 400);
-        }
-
+        if (!(file instanceof Blob)) return jsonResponse({ error: 'No background file provided' }, 400);
         const rawFilename = file instanceof File ? file.name : 'background.png';
-        const fileInfo = await context.materializeUploadFile(file, {
-            kind: 'background',
-            preferredName: rawFilename,
-        });
-
-        try {
-            const uploaded = await context.safeInvoke('upload_background_from_path', {
-                filename: rawFilename,
-                file_path: fileInfo.filePath,
-            });
-            return textResponse(String(uploaded || rawFilename));
-        } finally {
-            await fileInfo.cleanup();
-        }
+        const uploaded = await withMaterializedUpload(
+            context,
+            file,
+            { kind: 'background', preferredName: rawFilename },
+            filePath => context.safeInvoke('upload_background_from_path', { filename: rawFilename, file_path: filePath }),
+        );
+        return textResponse(String(uploaded || rawFilename));
     });
 
-    router.post('/api/themes/save', async ({ body }) => {
-        await context.safeInvoke('save_theme', { json: JSON.stringify(body ?? null) });
-        return jsonResponse({ ok: true });
-    });
-
-    router.post('/api/themes/delete', async ({ body }) => {
-        await context.safeInvoke('delete_theme', { dto: { name: body?.name || '' } });
-        return jsonResponse({ ok: true });
-    });
-
-    router.post('/api/groups/all', async () => {
-        const groups = await context.safeInvoke('get_all_groups');
-        return jsonResponse(Array.isArray(groups) ? groups : []);
-    });
-
-    router.post('/api/groups/get', async ({ body }) => {
-        const group = await context.safeInvoke('get_group', { id: body?.id || '' });
-        return jsonResponse(group || null);
-    });
-
-    router.post('/api/groups/create', async ({ body }) => {
-        const created = await context.safeInvoke('create_group', { dto: body || {} });
-        return jsonResponse(created || {});
-    });
-
-    router.post('/api/groups/edit', async ({ body }) => {
-        const updated = await context.safeInvoke('update_group', { dto: body || {} });
-        return jsonResponse(updated || {});
-    });
-
-    router.post('/api/groups/delete', async ({ body }) => {
-        await context.safeInvoke('delete_group', { dto: { id: body?.id || '' } });
-        return jsonResponse({ ok: true });
-    });
+    registerPostShims(router, context, responses, [
+        { path: '/api/avatars/get', command: 'get_avatars', map: avatars => (Array.isArray(avatars) ? avatars : []) },
+        { path: '/api/avatars/delete', command: 'delete_avatar', args: ({ body }) => ({ avatar: body?.avatar || '' }), map: () => ({ result: 'ok' }) },
+        { path: '/api/image-metadata/all', command: 'get_all_background_metadata', args: ({ body }) => ({ prefix: typeof body?.prefix === 'string' ? body.prefix : '' }) },
+        { path: '/api/backgrounds/folders', command: 'get_background_folders' },
+        { path: '/api/image-metadata/folders/get', command: 'get_background_folders', map: payload => payload.folders },
+        { path: '/api/image-metadata/folders/create', command: 'create_image_metadata_folder', args: ({ body }) => ({ dto: { name: body?.name || '' } }) },
+        { path: '/api/image-metadata/folders/delete', command: 'delete_image_metadata_folder', args: ({ body }) => ({ dto: { id: body?.id || '' } }), ok: true },
+        { path: '/api/backgrounds/delete', command: 'delete_background', args: ({ body }) => ({ dto: { bg: body?.bg || '' } }), ok: true },
+        { path: '/api/backgrounds/rename', command: 'rename_background', args: ({ body }) => ({ dto: { old_bg: body?.old_bg || '', new_bg: body?.new_bg || '' } }), ok: true },
+        { path: '/api/themes/save', command: 'save_theme', args: ({ body }) => ({ json: JSON.stringify(body ?? null) }), ok: true },
+        { path: '/api/themes/delete', command: 'delete_theme', args: ({ body }) => ({ dto: { name: body?.name || '' } }), ok: true },
+        { path: '/api/groups/all', command: 'get_all_groups', map: groups => (Array.isArray(groups) ? groups : []) },
+        { path: '/api/groups/get', command: 'get_group', args: ({ body }) => ({ id: body?.id || '' }), map: group => group || null },
+        { path: '/api/groups/create', command: 'create_group', args: ({ body }) => ({ dto: body || {} }), map: created => created || {} },
+        { path: '/api/groups/edit', command: 'update_group', args: ({ body }) => ({ dto: body || {} }), map: updated => updated || {} },
+        { path: '/api/groups/delete', command: 'delete_group', args: ({ body }) => ({ dto: { id: body?.id || '' } }), ok: true },
+    ]);
 }

@@ -1,20 +1,39 @@
 import { installHostIdentity } from './helpers/host-identity.mjs';
+import { createByteCommitHandlers } from './helpers/ipc-commit-stub.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     applyPersonaSnapshot,
     captureSettingsSaveState,
+    isSettingsConflictError,
     saveSettingsSnapshot,
 } from '../src/scripts/tauri/setting/settings-persistence.js';
 
 test.beforeEach(t => t.after(installHostIdentity()));
 
 const revision = { token: 'loaded' };
-const originalFetch = globalThis.fetch;
+const originalWindow = globalThis.window;
 
 test.afterEach(() => {
-    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
 });
+
+function installSettingsCommitMock(onFinish) {
+    const handlers = createByteCommitHandlers('settings', onFinish);
+    globalThis.window = {
+        __TAURI__: {
+            core: {
+                invoke: async (command, args, options) => {
+                    if (Object.prototype.hasOwnProperty.call(handlers, command)) {
+                        return handlers[command](args, options);
+                    }
+                    throw new Error(`Unexpected IPC command: ${command}`);
+                },
+            },
+        },
+    };
+}
 
 test('edits made during a save belong to the next snapshot and revision', async () => {
     const settings = { extension_settings: { history: ['before'] } };
@@ -22,19 +41,19 @@ test('edits made during a save belong to the next snapshot and revision', async 
     const next = { token: 'saved' };
     const acknowledgement = Promise.withResolvers();
     const requests = [];
-    globalThis.fetch = (_url, init) => {
+    installSettingsCommitMock(({ metadata, text }) => {
         requests.push({
-            body: JSON.parse(init.body),
-            revision: JSON.parse(init.headers.get('X-TauriTavern-Settings-Revision')),
+            body: JSON.parse(text),
+            revision: metadata.expectedRevision,
         });
         return requests.length === 1
             ? acknowledgement.promise
-            : Promise.resolve(Response.json({ tauritavern_settings_revision: next }));
-    };
+            : { tauritavern_settings_revision: next };
+    });
 
     const saving = saveSettingsSnapshot(settings, {});
     settings.extension_settings.history.push('during');
-    acknowledgement.resolve(Response.json({ tauritavern_settings_revision: next }));
+    acknowledgement.resolve({ tauritavern_settings_revision: next });
     await saving;
     await saveSettingsSnapshot(settings, {});
 
@@ -55,16 +74,16 @@ test('Persona refreshes preserve pending edits and partial saves retry only fail
     assert.equal(settings.power_user.personas.remote, 'Synced');
 
     const requests = [];
-    globalThis.fetch = async (_url, init) => {
-        requests.push(JSON.parse(init.body));
+    installSettingsCommitMock(({ text }) => {
+        requests.push(JSON.parse(text));
         if (requests.length === 1) {
             applyPersonaSnapshot(settings.power_user, {
                 local: { name: 'Edited' }, failed: { name: 'Before' }, arrived: { name: 'New' },
             });
-            return Response.json({ tauritavern_settings_revision: revision, persona_errors: { failed: 'Unavailable' } });
+            return { tauritavern_settings_revision: revision, persona_errors: { failed: 'Unavailable' } };
         }
-        return Response.json({ tauritavern_settings_revision: revision });
-    };
+        return { tauritavern_settings_revision: revision };
+    });
     const result = await saveSettingsSnapshot(settings, {});
     assert.equal(result.personaErrors.failed, 'Unavailable');
     await saveSettingsSnapshot(settings, {});
@@ -72,4 +91,16 @@ test('Persona refreshes preserve pending edits and partial saves retry only fail
     assert.deepEqual(requests[1].power_user.personas, { failed: 'Retry' });
     applyPersonaSnapshot(settings.power_user, {});
     assert.deepEqual(settings.power_user.personas, {});
+});
+
+test('409 conflict command errors map to SettingsConflictError', async () => {
+    const settings = { extension_settings: {} };
+    captureSettingsSaveState(settings, revision);
+    installSettingsCommitMock(() => {
+        throw { Conflict: 'Settings changed on disk' };
+    });
+    await assert.rejects(
+        () => saveSettingsSnapshot(settings, {}),
+        error => isSettingsConflictError(error) && /Settings changed on disk/.test(error.message),
+    );
 });

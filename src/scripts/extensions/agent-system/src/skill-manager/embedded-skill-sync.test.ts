@@ -32,7 +32,7 @@ test('persisted embedded Skill items are fully validated before use', () => {
 });
 
 test('portable Skill sync writes character assets without edit-form coupling', async () => {
-    const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mergeCalls: Array<{ avatar: string; update: Record<string, unknown> }> = [];
     const character: TestCharacter = {
         name: 'Aurelia',
         avatar: 'Aurelia.png',
@@ -62,6 +62,12 @@ test('portable Skill sync writes character assets without edit-form coupling', a
 
     rs.stubGlobal('__TAURITAVERN__', {
         api: {
+            characterCards: {
+                mergeAttributes: (avatar: string, update: Record<string, unknown>) => {
+                    mergeCalls.push({ avatar, update });
+                    return Promise.resolve();
+                },
+            },
             skill: {
                 export: () => Promise.resolve({
                     fileName: 'writer.zip',
@@ -77,26 +83,15 @@ test('portable Skill sync writes character assets without edit-form coupling', a
             getRequestHeaders: () => ({ 'content-type': 'application/json' }),
         }),
     });
-    rs.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        if (typeof input !== 'string' || typeof init?.body !== 'string') {
-            throw new Error('expected a string request');
-        }
-        const body = JSON.parse(init.body) as unknown;
-        if (!plainObject(body)) {
-            throw new Error('expected an object request body');
-        }
-        fetchCalls.push({ url: input, body });
-        return Promise.resolve(new Response('', { status: 200 }));
-    });
 
     await syncSkillWritePortability({
         scope: { kind: 'character', characterId: 'Aurelia' },
         name: 'writer',
     });
 
-    expect(fetchCalls).toHaveLength(1);
-    expect(fetchCalls[0]?.url).toBe('/api/characters/merge-attributes');
-    const tauriTavernPatch = nestedObject(fetchCalls[0]?.body, 'data', 'extensions', 'tauritavern');
+    expect(mergeCalls).toHaveLength(1);
+    expect(mergeCalls[0]?.avatar).toBe('Aurelia.png');
+    const tauriTavernPatch = nestedObject(mergeCalls[0]?.update, 'data', 'extensions', 'tauritavern');
     expect(Object.keys(tauriTavernPatch)).toEqual(['skills']);
     expect(character.data.extensions.tauritavern.skills?.items[0]?.contentBase64).toBe('UEsDBAo=');
     expect(character.data.extensions.tauritavern.agentProfiles.items[0]?.profile.id).toBe('stale-local-profile');

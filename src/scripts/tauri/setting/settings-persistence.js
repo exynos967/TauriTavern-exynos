@@ -1,7 +1,9 @@
 // @ts-check
 
 import { invoke } from '../../../tauri-bridge.js';
+import { commandErrorStatus, extractErrorText } from '../../util/command-error-utils.js';
 import { personaProjection, personaRecords } from '../../../tauri/main/kernel/persona-projection.js';
+import { commitSettingsSnapshot } from '../../../tauri/main/services/settings/settings-commit.js';
 
 /** @type {unknown} */
 let settingsRevision = null;
@@ -75,10 +77,9 @@ export async function loadPersonaSnapshot(powerUser) {
  * Capture the entire request before the first await. Only changed Persona cards
  * are projected into this request; omitting a card never deletes it.
  * @param {any} payload
- * @param {HeadersInit} headers
+ * @param {HeadersInit} [_headers]
  */
-export async function saveSettingsSnapshot(payload, headers) {
-    const requestHeaders = new Headers(headers);
+export async function saveSettingsSnapshot(payload, _headers) {
     if (settingsRevision == null) {
         throw new Error('Cannot save settings before settings have loaded');
     }
@@ -90,19 +91,17 @@ export async function saveSettingsSnapshot(payload, headers) {
         ...payload,
         power_user: { ...payload.power_user, ...personaProjection(personaUpdates) },
     };
-    requestHeaders.set('X-TauriTavern-Settings-Revision', JSON.stringify(settingsRevision));
     const body = JSON.stringify(payload);
     if (typeof body !== 'string') throw new Error('Settings payload is not JSON serializable');
 
-    const response = await fetch('/api/settings/save', {
-        method: 'POST', headers: requestHeaders, body, cache: 'no-cache',
-    });
-    if (!response.ok) {
-        const message = (await response.text()).trim() || response.statusText;
-        if (response.status === 409) throw new SettingsConflictError(message);
-        throw new Error(message);
+    let result;
+    try {
+        result = await commitSettingsSnapshot(invoke, body, settingsRevision);
+    } catch (error) {
+        const message = extractErrorText(error).trim() || 'Settings save failed';
+        if (commandErrorStatus(error) === 409) throw new SettingsConflictError(message);
+        throw new Error(message, { cause: error });
     }
-    const result = await response.json();
     settingsRevision = requireSettingsRevision(result.tauritavern_settings_revision);
     const personaErrors = result.persona_errors ?? {};
     // Refreshes may arrive in flight. Advance only the cards this request saved.

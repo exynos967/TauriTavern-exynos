@@ -2,39 +2,24 @@ import { normalizeBinaryPayload, sanitizeAttachmentFileName } from '../binary-ut
 import { CHARACTER_CREATE_WARNINGS } from '../services/characters/character-create-service.js';
 import { assertCharacterAvatarFileName } from '../services/characters/character-identity.js';
 import { commandErrorStatus, getCommandErrorMessage } from '../../../scripts/util/command-error-utils.js';
-import {
-    resolveExistingRouteCharacterId,
-    resolveRouteCharacterId,
-} from './character-route-utils.js';
+import { resolveExistingRouteCharacterId, resolveRouteCharacterId } from './character-route-utils.js';
 import { registerCharacterImportRoute } from './character-import-route.js';
+import { asPlainObjectOrNull, hasOwn } from './route-helpers.js';
 
 const CHARACTER_CREATE_WARNING_HEADER = 'x-tauritavern-warning';
 
-function hasBodyField(body, fieldName) {
-    return Boolean(body && typeof body === 'object' && !Array.isArray(body)
-        && Object.prototype.hasOwnProperty.call(body, fieldName));
-}
-
 function pickAvatarIdentity(body) {
-    if (hasBodyField(body, 'avatar_url')) {
-        return body.avatar_url;
-    }
-
-    if (hasBodyField(body, 'avatar')) {
-        return body.avatar;
-    }
-
+    if (hasOwn(body, 'avatar_url')) return body.avatar_url;
+    if (hasOwn(body, 'avatar')) return body.avatar;
     return undefined;
 }
 
 /** @param {Record<string, any>} body */
 function buildCharacterMergeUpdate(body) {
     const update = { ...body };
-
-    if (!Object.prototype.hasOwnProperty.call(update, 'avatar') && update.avatar_url !== undefined) {
+    if (!hasOwn(update, 'avatar') && update.avatar_url !== undefined) {
         update.avatar = update.avatar_url;
     }
-
     delete update.avatar_url;
     return update;
 }
@@ -42,21 +27,17 @@ function buildCharacterMergeUpdate(body) {
 function createCharacterResponse(outcome, textResponse) {
     const response = textResponse(outcome.character?.avatar || '');
     const hasAvatarImportWarning = outcome.warnings?.some(
-        (warning) => warning?.code === CHARACTER_CREATE_WARNINGS.AVATAR_IMPORT_FAILED,
+        warning => warning?.code === CHARACTER_CREATE_WARNINGS.AVATAR_IMPORT_FAILED,
     );
-
     if (hasAvatarImportWarning) {
         response.headers.set(CHARACTER_CREATE_WARNING_HEADER, CHARACTER_CREATE_WARNINGS.AVATAR_IMPORT_FAILED);
     }
-
     return response;
 }
 
 export function registerCharacterRoutes(router, context, { jsonResponse, ownedJsonResponse, textResponse }) {
-    router.post('/api/characters/all', async () => {
-        const characters = await context.getAllCharacters();
-        return (ownedJsonResponse ?? jsonResponse)(characters);
-    });
+    router.post('/api/characters/all', async () =>
+        (ownedJsonResponse ?? jsonResponse)(await context.getAllCharacters()));
 
     router.post('/api/characters/get', async ({ body }) => {
         let character;
@@ -68,40 +49,25 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
             }
             throw error;
         }
-
-        if (!character) {
-            return jsonResponse({ error: 'Character not found' }, 404);
-        }
-
-        return ownedJsonResponse(character);
+        return character ? ownedJsonResponse(character) : jsonResponse({ error: 'Character not found' }, 404);
     });
 
     router.post('/api/characters/chats', async ({ body }) => {
-        const avatar = pickAvatarIdentity(body);
-        const simple = Boolean(body?.simple);
-        const resolved = await resolveRouteCharacterId(context, { avatar, fallbackName: body?.ch_name || body?.name });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const characterId = resolved.characterId;
-
-        if (!characterId) {
-            return jsonResponse([]);
-        }
+        const resolved = await resolveRouteCharacterId(context, {
+            avatar: pickAvatarIdentity(body),
+            fallbackName: body?.ch_name || body?.name,
+        });
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
+        if (!resolved.characterId) return jsonResponse([]);
 
         const chats = await context.safeInvoke('get_character_chats_by_id', {
-            dto: {
-                name: characterId,
-                simple,
-            },
+            dto: { name: resolved.characterId, simple: Boolean(body?.simple) },
         });
-
         const mapped = Array.isArray(chats)
-            ? chats.map((chat) => {
+            ? chats.map(chat => {
                 const fileName = context.ensureJsonl(chat.file_name);
                 const chatItems = Number(chat.chat_items || 0);
                 const lastMessage = String(chat.last_message || '');
-
                 return {
                     file_id: context.stripJsonl(fileName),
                     file_name: fileName,
@@ -115,130 +81,76 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
                 };
             })
             : [];
-
         return jsonResponse(mapped);
     });
 
     router.post('/api/characters/create', async ({ body, url }) => {
-        if (body instanceof FormData) {
-            const outcome = await context.createCharacterFromForm(body, url);
-            context.invalidateCharacterCache();
-            return createCharacterResponse(outcome, textResponse);
-        }
-
-        const outcome = await context.createCharacterFromPayload(body);
+        const outcome = body instanceof FormData
+            ? await context.createCharacterFromForm(body, url)
+            : await context.createCharacterFromPayload(body);
         context.invalidateCharacterCache();
         return createCharacterResponse(outcome, textResponse);
     });
 
-    router.post('/api/characters/edit', async ({ body, url }) => {
-        if (!(body instanceof FormData)) {
-            return jsonResponse({ error: 'Expected multipart form data' }, 400);
-        }
-
-        await context.editCharacterFromForm(body, url);
+    const formMutation = (method, okText) => async ({ body, url }) => {
+        if (!(body instanceof FormData)) return jsonResponse({ error: 'Expected multipart form data' }, 400);
+        await context[method](body, url);
         context.invalidateCharacterCache();
-        return textResponse('ok');
-    });
-
-    router.post('/api/characters/edit-avatar', async ({ body, url }) => {
-        if (!(body instanceof FormData)) {
-            return jsonResponse({ error: 'Expected multipart form data' }, 400);
-        }
-
-        await context.editCharacterAvatarFromForm(body, url);
-        context.invalidateCharacterCache();
-        return textResponse('OK');
-    });
+        return textResponse(okText);
+    };
+    router.post('/api/characters/edit', formMutation('editCharacterFromForm', 'ok'));
+    router.post('/api/characters/edit-avatar', formMutation('editCharacterAvatarFromForm', 'OK'));
 
     router.post('/api/characters/delete', async ({ body }) => {
-        const avatar = body?.avatar_url;
-        const resolved = await resolveRouteCharacterId(context, { avatar, fallbackName: body?.name });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const characterId = resolved.characterId;
-
-        if (!characterId) {
-            return jsonResponse({ error: 'Character not found' }, 404);
-        }
+        const resolved = await resolveRouteCharacterId(context, { avatar: body?.avatar_url, fallbackName: body?.name });
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
+        if (!resolved.characterId) return jsonResponse({ error: 'Character not found' }, 404);
 
         await context.safeInvoke('delete_character', {
-            dto: {
-                name: characterId,
-                delete_chats: Boolean(body?.delete_chats),
-            },
+            dto: { name: resolved.characterId, delete_chats: Boolean(body?.delete_chats) },
         });
-
         context.invalidateCharacterCache();
         return jsonResponse({ ok: true });
     });
 
     router.post('/api/characters/rename', async ({ body }) => {
-        const avatar = body?.avatar_url;
         const newName = body?.new_name || '';
-        const resolved = await resolveRouteCharacterId(context, { avatar });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const oldCharacterId = resolved.characterId;
-
-        if (!oldCharacterId || !newName) {
-            return jsonResponse({ error: 'Character rename payload is invalid' }, 400);
-        }
+        const resolved = await resolveRouteCharacterId(context, { avatar: body?.avatar_url });
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
+        if (!resolved.characterId || !newName) return jsonResponse({ error: 'Character rename payload is invalid' }, 400);
 
         const renamed = await context.safeInvoke('rename_character', {
-            dto: {
-                old_name: oldCharacterId,
-                new_name: newName,
-            },
+            dto: { old_name: resolved.characterId, new_name: newName },
         });
-
         const normalized = context.normalizeCharacter(renamed);
         context.invalidateCharacterCache();
         return jsonResponse(normalized);
     });
 
     router.post('/api/characters/duplicate', async ({ body }) => {
-        let avatar = body?.avatar_url;
-        if (!avatar) {
-            return jsonResponse({ error: 'avatar URL not found' }, 400);
-        }
-
+        if (!body?.avatar_url) return jsonResponse({ error: 'avatar URL not found' }, 400);
+        let avatar;
         try {
-            avatar = assertCharacterAvatarFileName(avatar, 'avatar_url', { required: true });
+            avatar = assertCharacterAvatarFileName(body.avatar_url, 'avatar_url', { required: true });
         } catch (error) {
             return jsonResponse({ error: getCommandErrorMessage(error) }, 400);
         }
 
         const resolved = await resolveExistingRouteCharacterId(context, { avatar });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const originalCharacterId = resolved.characterId;
-        if (!originalCharacterId) {
-            return jsonResponse({ error: 'Character not found' }, 404);
-        }
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
+        if (!resolved.characterId) return jsonResponse({ error: 'Character not found' }, 404);
 
-        const created = await context.safeInvoke('duplicate_character', {
-            dto: { name: originalCharacterId },
-        });
+        const created = await context.safeInvoke('duplicate_character', { dto: { name: resolved.characterId } });
         const normalized = context.normalizeCharacter(created);
         context.invalidateCharacterCache();
-
         return jsonResponse({ path: normalized.avatar });
     });
 
     router.post('/api/characters/merge-attributes', async ({ body }) => {
-        if (!body || typeof body !== 'object' || Array.isArray(body)) {
-            return jsonResponse({ error: 'Expected JSON object body' }, 400);
-        }
+        if (!asPlainObjectOrNull(body)) return jsonResponse({ error: 'Expected JSON object body' }, 400);
 
         if (Array.isArray(body.avatars)) {
-            if (!body.data || typeof body.data !== 'object' || Array.isArray(body.data)) {
-                return jsonResponse({ message: 'No valid update data provided.' }, 400);
-            }
-
+            if (!asPlainObjectOrNull(body.data)) return jsonResponse({ message: 'No valid update data provided.' }, 400);
             let avatars = body.avatars;
             if (avatars.length > 0) {
                 try {
@@ -248,13 +160,8 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
                     return jsonResponse({ error: getCommandErrorMessage(error) }, 400);
                 }
             }
-
             const result = await context.safeInvoke('bulk_merge_character_card_data', {
-                dto: {
-                    avatars,
-                    data_json: JSON.stringify(body.data),
-                    filter: body.filter ?? null,
-                },
+                dto: { avatars, data_json: JSON.stringify(body.data), filter: body.filter ?? null },
             });
             context.invalidateCharacterCache();
             return jsonResponse(result);
@@ -263,34 +170,22 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
         let avatar = body?.avatar ?? body?.avatar_url;
         if (avatar !== undefined && avatar !== null) {
             try {
-                const fieldName = Object.prototype.hasOwnProperty.call(body, 'avatar') ? 'avatar' : 'avatar_url';
-                avatar = assertCharacterAvatarFileName(avatar, fieldName);
+                avatar = assertCharacterAvatarFileName(avatar, hasOwn(body, 'avatar') ? 'avatar' : 'avatar_url');
             } catch (error) {
                 return jsonResponse({ error: getCommandErrorMessage(error) }, 400);
             }
         }
 
-        const update = buildCharacterMergeUpdate(
-            avatar === undefined || avatar === null ? body : { ...body, avatar },
-        );
+        const update = buildCharacterMergeUpdate(avatar == null ? body : { ...body, avatar });
         const resolved = await resolveRouteCharacterId(context, { avatar, fallbackName: body?.name });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const characterId = resolved.characterId;
-
-        if (!characterId) {
-            return jsonResponse({ error: 'Character not found' }, 404);
-        }
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
+        if (!resolved.characterId) return jsonResponse({ error: 'Character not found' }, 404);
 
         await context.safeInvoke('merge_character_card_data', {
-            name: characterId,
-            dto: {
-                update_json: JSON.stringify(update),
-            },
+            name: resolved.characterId,
+            dto: { update_json: JSON.stringify(update) },
         });
         context.invalidateCharacterCache();
-
         return jsonResponse({ ok: true });
     });
 
@@ -300,41 +195,27 @@ export function registerCharacterRoutes(router, context, { jsonResponse, ownedJs
         const avatar = body?.avatar_url;
         const format = String(body?.format || 'json').toLowerCase();
         const resolved = await resolveRouteCharacterId(context, { avatar, fallbackName: body?.name });
-        if (resolved.responseBody) {
-            return jsonResponse(resolved.responseBody, 400);
-        }
-        const characterId = resolved.characterId;
+        if (resolved.responseBody) return jsonResponse(resolved.responseBody, 400);
+        if (!resolved.characterId) return jsonResponse({ error: 'Character not found' }, 404);
 
-        if (!characterId) {
-            return jsonResponse({ error: 'Character not found' }, 404);
-        }
-
-        const normalizedFormat = format === 'json' ? 'json' : format === 'png' ? 'png' : '';
-        if (!normalizedFormat) {
-            return jsonResponse({ error: 'Unsupported export format' }, 400);
-        }
+        const normalizedFormat = format === 'json' || format === 'png' ? format : '';
+        if (!normalizedFormat) return jsonResponse({ error: 'Unsupported export format' }, 400);
 
         const exported = await context.safeInvoke('export_character_content', {
-            dto: {
-                name: characterId,
-                format: normalizedFormat,
-            },
+            dto: { name: resolved.characterId, format: normalizedFormat },
         });
-
         const payload = normalizeBinaryPayload(exported);
         if (normalizedFormat === 'png' && payload.byteLength === 0) {
             return jsonResponse({ error: 'Character export payload is empty' }, 500);
         }
 
-        const contentType = normalizedFormat === 'png' ? 'image/png' : 'application/json';
-        const fallbackName = `${characterId}.${normalizedFormat}`;
+        const fallbackName = `${resolved.characterId}.${normalizedFormat}`;
         const rawDownloadName = String(avatar || fallbackName).replace(/\.png$/i, `.${normalizedFormat}`);
         const downloadName = sanitizeAttachmentFileName(rawDownloadName, fallbackName);
-
         return new Response(payload, {
             status: 200,
             headers: {
-                'Content-Type': contentType,
+                'Content-Type': normalizedFormat === 'png' ? 'image/png' : 'application/json',
                 'Content-Disposition': `attachment; filename="${encodeURI(downloadName)}"`,
             },
         });

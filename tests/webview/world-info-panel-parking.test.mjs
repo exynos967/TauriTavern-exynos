@@ -1,6 +1,9 @@
 import { expect, onTestFinished, test } from '@rstest/core';
 import { EditorView } from '@codemirror/view';
 import { createFrontend, createPaginationWaiter } from '../helpers/frontend.mjs';
+import { createByteCommitHandlers, stubWindowInvoke } from '../helpers/ipc-commit-stub.mjs';
+
+const encodeJson = value => new TextEncoder().encode(JSON.stringify(value));
 
 test('editing a reattached lorebook does not overwrite changes made while detached', async () => {
     const { window, load, startHost, close } = await createFrontend();
@@ -13,11 +16,9 @@ test('editing a reattached lorebook does not overwrite changes made while detach
     const waitForPagination = createPaginationWaiter(window);
 
     let saved;
-    window.fetch = async (url, init) => {
-        if (url !== '/api/worldinfo/edit') throw new Error(`Unexpected request: ${url}`);
-        saved = JSON.parse(init.body).data;
-        return new window.Response('{}');
-    };
+    stubWindowInvoke(window, createByteCommitHandlers('world_info', ({ text }) => {
+        saved = JSON.parse(text).data;
+    }));
     const data = {
         entries: { 0: { ...structuredClone(worldInfo.newWorldInfoEntryTemplate), uid: 0, content: 'original', position: 4, role: 2, probability: 120 } },
         originalData: { entries: [{ uid: 0, extensions: { custom: true } }] },
@@ -107,11 +108,12 @@ test('a same-book entry jump keeps unflushed CodeMirror edits on the next save',
     cm.initializeCodeMirrorEditor({ codemirror_editor_enabled: true });
     const render = createPaginationWaiter(window);
     let saved;
-    window.fetch = async (url, init) => {
+    stubWindowInvoke(window, createByteCommitHandlers('world_info', ({ text }) => {
+        saved = JSON.parse(text).data;
+    }));
+    window.fetch = async (url) => {
         if (url === '/api/settings/get') return new window.Response(JSON.stringify({ world_names: ['Book'] }));
-        if (url !== '/api/worldinfo/edit') throw new Error(`Unexpected request: ${url}`);
-        saved = JSON.parse(init.body).data;
-        return new window.Response('{}');
+        throw new Error(`Unexpected request: ${url}`);
     };
     await wi.updateWorldInfoList();
     const entry = uid => ({ ...structuredClone(wi.newWorldInfoEntryTemplate), uid, content: 'Lore' });
@@ -334,19 +336,17 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
         return origInvoke(cmd, args, options);
     };
 
+    stubWindowInvoke(window, {
+        get_world_info: ({ dto }) => {
+            if (dto.name === bookB) return encodeJson(makeBook('Beta', 4));
+            throw new Error(`Unexpected world info read: ${dto.name}`);
+        },
+    });
     window.fetch = async (url, init) => {
         if (url === '/api/settings/get') {
             return new window.Response(JSON.stringify({ world_names: [bookA, bookB] }), {
                 headers: { 'Content-Type': 'application/json' },
             });
-        }
-        if (url === '/api/worldinfo/get') {
-            const { name } = JSON.parse(init.body);
-            if (name === bookB) {
-                return new window.Response(JSON.stringify(makeBook('Beta', 4)), {
-                    headers: { 'Content-Type': 'application/json' },
-                });
-            }
         }
         return origFetch(url, init);
     };
@@ -389,23 +389,16 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
     worldInfo.worldInfoCache.delete(bookA);
     worldInfo.worldInfoCache.delete(bookB);
     const delayedSwitchA = Promise.withResolvers();
-    window.fetch = async (url, init) => {
-        if (url === '/api/worldinfo/get') {
-            const { name } = JSON.parse(init.body);
-            if (name === bookA) {
+    stubWindowInvoke(window, {
+        get_world_info: async ({ dto }) => {
+            if (dto.name === bookA) {
                 await delayedSwitchA.promise;
-                return new window.Response(JSON.stringify(makeBook('Alpha', 3)), {
-                    headers: { 'Content-Type': 'application/json' },
-                });
+                return encodeJson(makeBook('Alpha', 3));
             }
-            if (name === bookB) {
-                return new window.Response(JSON.stringify(makeBook('Beta', 4)), {
-                    headers: { 'Content-Type': 'application/json' },
-                });
-            }
-        }
-        return origFetch(url, init);
-    };
+            if (dto.name === bookB) return encodeJson(makeBook('Beta', 4));
+            throw new Error(`Unexpected world info read: ${dto.name}`);
+        },
+    });
 
     const staleSwitchA = worldInfo.showWorldEditor(bookA);
     const staleEntryA = worldInfo.openWorldInfoEntry(bookA, 0);
@@ -457,46 +450,36 @@ test('pending debounced search is cancelled on drawer close and slow book switch
     let bookBMode = 'ok';
     const toastrErrors = [];
 
-    const origFetch = window.fetch.bind(window);
-    window.fetch = async (url, init) => {
-        if (url === '/api/settings/get') {
-            return new window.Response(JSON.stringify({ world_names: [bookA, bookB] }), {
-                headers: { 'Content-Type': 'application/json' },
-            });
-        }
-        if (url === '/api/worldinfo/get') {
-            const { name } = JSON.parse(init.body);
-            if (name === bookA) {
-                return new window.Response(JSON.stringify(makeBook('Alpha', 4)), {
-                    headers: { 'Content-Type': 'application/json' },
-                });
-            }
-            if (name === bookB) {
+    stubWindowInvoke(window, {
+        get_world_info: async ({ dto }) => {
+            if (dto.name === bookA) return encodeJson(makeBook('Alpha', 4));
+            if (dto.name === bookB) {
                 if (slowBookBLoad) {
                     const gate = slowBookBLoad;
                     slowBookBLoad = null;
                     await gate.promise;
                 }
                 if (bookBMode === 'fail') {
-                    return new window.Response(JSON.stringify({ error: 'simulated BookBeta read failure' }), {
-                        status: 500,
-                        headers: { 'Content-Type': 'application/json' },
-                    });
+                    throw { InternalServerError: 'simulated BookBeta read failure' };
                 }
-                return new window.Response(JSON.stringify(makeBook('Beta', 3)), {
-                    headers: { 'Content-Type': 'application/json' },
-                });
+                return encodeJson(makeBook('Beta', 3));
             }
-        }
-        if (url === '/api/worldinfo/edit') {
-            const payload = JSON.parse(init.body);
+            throw new Error(`Unexpected world info read: ${dto.name}`);
+        },
+        ...createByteCommitHandlers('world_info', ({ text }) => {
+            const payload = JSON.parse(text);
             savedRecords.push({
                 name: payload.name,
                 comment0: payload.data?.entries?.[0]?.comment,
                 disable0: payload.data?.entries?.[0]?.disable,
                 entryCount: Object.keys(payload.data?.entries ?? {}).length,
             });
-            return new window.Response(JSON.stringify({ ok: true }), {
+        }),
+    });
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (url, init) => {
+        if (url === '/api/settings/get') {
+            return new window.Response(JSON.stringify({ world_names: [bookA, bookB] }), {
                 headers: { 'Content-Type': 'application/json' },
             });
         }

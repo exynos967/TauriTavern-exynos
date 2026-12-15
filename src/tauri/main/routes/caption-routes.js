@@ -2,6 +2,7 @@ import { modelAcceptsImages } from '../../../scripts/util/model-image-input.js';
 import { createAbortError } from '../kernel/abort-error.js';
 import { buildLegacyErrorPayload } from '../services/ai/ai-error-presenter.js';
 import { isRequestCancelled } from '../services/ai/generation-sessions.js';
+import { asObject } from './route-helpers.js';
 
 const CAPTION_UNAVAILABLE_MESSAGE = 'Image captioning is not implemented in the TauriTavern native backend.';
 const UNAVAILABLE_CAPTION_ROUTES = Object.freeze([
@@ -45,10 +46,6 @@ class CaptionRequestError extends Error {
         super(message);
         this.status = status;
     }
-}
-
-function asObject(value) {
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
 function requiredString(payload, key) {

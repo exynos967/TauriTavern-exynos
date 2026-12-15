@@ -1,9 +1,15 @@
-import { getRequestHeaders } from '../script.js';
+import { invoke } from '../tauri-bridge.js';
 import { eventSource, event_types } from './events.js';
 import { debounce_timeout } from './constants.js';
 import { debounce, cancelDebounce } from './utils.js';
 import { StructuredCloneMap } from './util/StructuredCloneMap.js';
+import { commandErrorStatus, extractErrorText } from './util/command-error-utils.js';
 import { registerLifecycleFlushHandler } from '../tauri/main/services/lifecycle/lifecycle-flush-service.js';
+import {
+    commitWorldInfoText,
+    deleteWorldInfoByName,
+    readWorldInfoDocument,
+} from '../tauri/main/services/world-info/world-info-ipc.js';
 
 /** Working documents, including edits awaiting persistence. API reads still read disk. */
 export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: false });
@@ -20,17 +26,10 @@ function enqueueWrite(task) {
     return pending;
 }
 
-async function requireSuccess(response, name, operation) {
-    if (response.ok) return;
-    let message = await response.text();
-    try {
-        const error = JSON.parse(message);
-        const detail = error?.error ?? error?.message;
-        if (typeof detail === 'string') message = detail;
-    } catch {
-        // Command failures may have a plain-text body.
-    }
-    throw new Error(`World info ${operation} failed for "${name}" (${response.status}): ${message}`);
+function worldInfoOperationError(error, name, operation) {
+    const status = commandErrorStatus(error);
+    const message = extractErrorText(error);
+    return new Error(`World info ${operation} failed for "${name}" (${status}): ${message}`, { cause: error });
 }
 
 export async function loadWorldInfo(name) {
@@ -40,14 +39,12 @@ export async function loadWorldInfo(name) {
     if (reads.has(name)) return reads.get(name);
 
     const pending = (async () => {
-        const response = await fetch('/api/worldinfo/get', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name }),
-            cache: 'no-cache',
-        });
-        await requireSuccess(response, name, 'read');
-        const data = await response.json();
+        let data;
+        try {
+            data = await readWorldInfoDocument(invoke, name);
+        } catch (error) {
+            throw worldInfoOperationError(error, name, 'read');
+        }
         if (reads.get(name) === pending) worldInfoCache.set(name, data);
         return data;
     })();
@@ -69,12 +66,11 @@ export async function prefetchWorldInfos(names) {
 async function persist(name, entry) {
     // Capture once, when this operation starts, before transport can yield.
     const body = JSON.stringify({ name, data: entry.data });
-    const response = await fetch('/api/worldinfo/edit', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body,
-    });
-    await requireSuccess(response, name, 'save');
+    try {
+        await commitWorldInfoText(invoke, body);
+    } catch (error) {
+        throw worldInfoOperationError(error, name, 'save');
+    }
     if (dirty.get(name)?.revision === entry.revision) dirty.delete(name);
     return entry.data;
 }
@@ -137,12 +133,11 @@ export function discardWorldInfoDocument(name) {
 
 export function deleteWorldInfoDocument(name) {
     return enqueueWrite(async () => {
-        const response = await fetch('/api/worldinfo/delete', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ name }),
-        });
-        if (!response.ok) return false;
+        try {
+            await deleteWorldInfoByName(invoke, name);
+        } catch {
+            return false;
+        }
         discardWorldInfoDocument(name);
         return true;
     });

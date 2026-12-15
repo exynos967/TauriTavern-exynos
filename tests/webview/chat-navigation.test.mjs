@@ -1,5 +1,6 @@
 import { expect, test } from '@rstest/core';
 import { createFrontend } from '../helpers/frontend.mjs';
+import { createByteCommitHandlers } from '../helpers/ipc-commit-stub.mjs';
 
 // Commit frames are UTF-8 bytes; a character may span two frames.
 const decodeFrames = frames => {
@@ -46,8 +47,14 @@ function checkIntegrity(fileName, metadata, force = false) {
     if (!force && existing && existing !== metadata?.integrity) throw { BadRequest: 'integrity' };
 }
 
+const settingsCommitHandlers = createByteCommitHandlers('settings', () => ({
+    tauritavern_settings_revision: { token: 'saved' },
+}));
 const hostInvoke = window.__TAURI__.core.invoke;
 window.__TAURI__.core.invoke = async (command, args, options) => {
+    if (Object.prototype.hasOwnProperty.call(settingsCommitHandlers, command)) {
+        return settingsCommitHandlers[command](args, options);
+    }
     switch (command) {
         case 'get_character_chats_by_id':
             return [...payloads.keys()].map(file_name => ({ file_name, chat_items: 1 }));

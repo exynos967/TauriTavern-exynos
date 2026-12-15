@@ -1,10 +1,5 @@
 import { getSillyTavernLocale } from '../adapters/st/sillytavern-i18n.js';
-import { commandErrorResponse } from '../../../scripts/util/command-error-utils.js';
-
-function errorTextResponse(error, textResponse) {
-    const resolved = commandErrorResponse(error);
-    return textResponse(resolved.body, resolved.status, resolved.body);
-}
+import { errorTextResponse } from './route-helpers.js';
 
 export function registerSearchRoutes(router, context, { textResponse }) {
     router.post('/api/search/searxng', async ({ body }) => {

@@ -1,38 +1,25 @@
-function asObject(value) {
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-}
+import { asObject, registerPostShims } from './route-helpers.js';
 
-function providerIds(providers) {
-    return providers.map(provider => provider.id);
-}
+const providerIds = providers => providers.map(provider => provider.id);
 
-export function registerProviderRoutes(router, context, { jsonResponse }) {
-    router.post('/api/openrouter/models/providers', async ({ body }) => {
-        const payload = asObject(body);
-        const providers = await context.safeInvoke('get_openrouter_model_providers', {
-            dto: { model: String(payload.model || '') },
-        });
-        return jsonResponse(providerIds(providers));
-    });
-
-    router.post('/api/openrouter/credits', async () => {
-        const credits = await context.safeInvoke('get_openrouter_credits');
-        return jsonResponse(credits);
-    });
-
-    router.post('/api/nanogpt/models/providers', async ({ body }) => {
-        const payload = asObject(body);
-        const selection = await context.safeInvoke('get_nanogpt_model_providers', {
-            dto: { model: String(payload.model || '') },
-        });
-        return jsonResponse({
-            supportsProviderSelection: selection.supportsProviderSelection,
-            providers: providerIds(selection.providers),
-        });
-    });
-
-    router.post('/api/nanogpt/credits', async () => {
-        const credits = await context.safeInvoke('get_nanogpt_credits');
-        return jsonResponse(credits);
-    });
+export function registerProviderRoutes(router, context, responses) {
+    registerPostShims(router, context, responses, [
+        {
+            path: '/api/openrouter/models/providers',
+            command: 'get_openrouter_model_providers',
+            args: ({ body }) => ({ dto: { model: String(asObject(body).model || '') } }),
+            map: providerIds,
+        },
+        { path: '/api/openrouter/credits', command: 'get_openrouter_credits' },
+        {
+            path: '/api/nanogpt/models/providers',
+            command: 'get_nanogpt_model_providers',
+            args: ({ body }) => ({ dto: { model: String(asObject(body).model || '') } }),
+            map: selection => ({
+                supportsProviderSelection: selection.supportsProviderSelection,
+                providers: providerIds(selection.providers),
+            }),
+        },
+        { path: '/api/nanogpt/credits', command: 'get_nanogpt_credits' },
+    ]);
 }

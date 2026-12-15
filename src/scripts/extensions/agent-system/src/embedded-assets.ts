@@ -316,22 +316,17 @@ async function writeCharacterTauriTavernPatch(target: CharacterTarget, patch: Re
     const serializedJsonData = JSON.stringify(jsonData);
     const avatar = characterAvatarFileName(target.character);
 
-    const response = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: target.context.getRequestHeaders(),
-        body: JSON.stringify({
-            avatar,
-            data: {
-                extensions: {
-                    tauritavern: patchValue,
-                },
-            },
-        }),
-    });
-    if (!response.ok) {
-        const details = String(await response.text()).trim();
-        throw new Error(details || response.statusText || `HTTP ${response.status}`);
+    const mergeAttributes = window.__TAURITAVERN__?.api?.characterCards?.mergeAttributes;
+    if (typeof mergeAttributes !== 'function') {
+        throw new Error('TauriTavern character card merge API is unavailable');
     }
+    await mergeAttributes(avatar, {
+        data: {
+            extensions: {
+                tauritavern: patchValue,
+            },
+        },
+    });
 
     target.character.data = target.character.data || {};
     target.character.data.extensions = target.character.data.extensions || {};

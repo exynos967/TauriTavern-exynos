@@ -1,76 +1,44 @@
-function formText(body, name) {
-    const value = body.get(name);
-    return value == null ? '' : String(value);
-}
-
-async function invokeWithUpload(context, file, options, command, dto) {
-    const fileInfo = await context.materializeUploadFile(file, options);
-    try {
-        return await context.safeInvoke(command, {
-            dto: { ...dto, file_path: fileInfo.filePath },
-        });
-    } finally {
-        await fileInfo.cleanup();
-    }
-}
+import { formText, withMaterializedUpload } from './route-helpers.js';
 
 export function registerSpriteRoutes(router, context, { jsonResponse, textResponse }) {
     router.get('/api/sprites/get', async ({ url }) => {
         const name = String(url.searchParams.get('name') || '');
-        if (!name) {
-            return textResponse('Bad Request', 400);
-        }
-
-        const sprites = await context.safeInvoke('list_sprites', { dto: { name } });
-        return jsonResponse(sprites || []);
+        if (!name) return textResponse('Bad Request', 400);
+        return jsonResponse((await context.safeInvoke('list_sprites', { dto: { name } })) || []);
     });
 
     router.post('/api/sprites/upload', async ({ body }) => {
-        if (!(body instanceof FormData)) {
-            return textResponse('Bad Request', 400);
-        }
-
+        if (!(body instanceof FormData)) return textResponse('Bad Request', 400);
         const file = body.get('avatar');
         const name = formText(body, 'name');
         const label = formText(body, 'label');
         const spriteName = formText(body, 'spriteName') || label;
-        if (!(file instanceof Blob) || !name || !label) {
-            return textResponse('Bad Request', 400);
-        }
+        if (!(file instanceof Blob) || !name || !label) return textResponse('Bad Request', 400);
 
         const originalFilename = file instanceof File && file.name ? file.name : 'sprite.bin';
-        await invokeWithUpload(
+        await withMaterializedUpload(
             context,
             file,
             { kind: 'sprite', preferredName: originalFilename },
-            'upload_sprite',
-            {
-                name,
-                sprite_name: spriteName,
-                original_filename: originalFilename,
-            },
+            filePath => context.safeInvoke('upload_sprite', {
+                dto: { name, sprite_name: spriteName, original_filename: originalFilename, file_path: filePath },
+            }),
         );
         return jsonResponse({ ok: true });
     });
 
     router.post('/api/sprites/upload-zip', async ({ body }) => {
-        if (!(body instanceof FormData)) {
-            return textResponse('Bad Request', 400);
-        }
-
+        if (!(body instanceof FormData)) return textResponse('Bad Request', 400);
         const file = body.get('avatar');
         const name = formText(body, 'name');
-        if (!(file instanceof Blob) || !name) {
-            return textResponse('Bad Request', 400);
-        }
+        if (!(file instanceof Blob) || !name) return textResponse('Bad Request', 400);
 
         const originalFilename = file instanceof File && file.name ? file.name : 'sprites.zip';
-        const count = await invokeWithUpload(
+        const count = await withMaterializedUpload(
             context,
             file,
             { kind: 'sprite-pack', preferredName: originalFilename, preferredExtension: 'zip' },
-            'upload_sprite_pack',
-            { name },
+            filePath => context.safeInvoke('upload_sprite_pack', { dto: { name, file_path: filePath } }),
         );
         return jsonResponse({ ok: true, count: Number(count) || 0 });
     });
@@ -78,13 +46,8 @@ export function registerSpriteRoutes(router, context, { jsonResponse, textRespon
     router.post('/api/sprites/delete', async ({ body }) => {
         const name = String(body?.name || '');
         const spriteName = String(body?.spriteName || body?.label || '');
-        if (!name || !spriteName) {
-            return textResponse('Bad Request', 400);
-        }
-
-        await context.safeInvoke('delete_sprite', {
-            dto: { name, sprite_name: spriteName },
-        });
+        if (!name || !spriteName) return textResponse('Bad Request', 400);
+        await context.safeInvoke('delete_sprite', { dto: { name, sprite_name: spriteName } });
         return textResponse('OK');
     });
 }

@@ -2,6 +2,8 @@ import { renderExtensionTemplateAsync } from '../../extensions.js';
 import { t, translate } from '../../i18n.js';
 import { Popup } from '../../popup.js';
 import { getActiveIosPolicyActivationReport } from '../../tauritavern/ios-policy.js';
+import { extractErrorText } from '../../util/command-error-utils.js';
+import { invoke } from '../../../tauri-bridge.js';
 import { flushLifecycleState } from '../../../tauri/main/services/lifecycle/lifecycle-flush-service.js';
 
 const MODULE_NAME = 'data-migration';
@@ -17,62 +19,25 @@ const jobState = {
     cancelRequested: false,
 };
 
-function extractErrorMessage(text) {
-    if (!text) {
-        return t`Unknown error`;
-    }
-
-    try {
-        const json = JSON.parse(text);
-        if (typeof json?.error === 'string' && json.error.trim()) {
-            return json.error.trim();
-        }
-        if (typeof json?.message === 'string' && json.message.trim()) {
-            return json.message.trim();
-        }
-    } catch {
-        // Ignore JSON parse failure and fallback to plain text.
-    }
-
-    return String(text).trim() || t`Unknown error`;
-}
-
-async function readFailureMessage(response) {
-    const responseText = await response.text();
-    return extractErrorMessage(responseText);
-}
-
 function normalizeCaughtError(error) {
-    if (error instanceof Error && typeof error.message === 'string') {
-        return extractErrorMessage(error.message);
-    }
-
-    return extractErrorMessage(String(error || ''));
+    return extractErrorText(error).trim() || t`Unknown error`;
 }
 
-function requireJobId(payload, errorMessage) {
-    if (typeof payload?.job_id !== 'string' || !payload.job_id.trim()) {
+function requireJobId(value, errorMessage) {
+    if (typeof value !== 'string' || !value.trim()) {
         throw new Error(errorMessage);
     }
 
-    return payload.job_id.trim();
+    return value.trim();
 }
 
 async function startImportJob() {
-    const response = await fetch('/api/extensions/data-migration/import', { method: 'POST' });
-    if (!response.ok) throw new Error(await readFailureMessage(response));
-    const payload = await response.json();
-    return payload.cancelled ? null : requireJobId(payload, t`Import job id is missing`);
+    const payload = await invoke('import_data_archive_from_picker');
+    return payload?.cancelled ? null : requireJobId(payload?.job_id, t`Import job id is missing`);
 }
 
 async function saveExportArchive(jobId) {
-    const response = await fetch('/api/extensions/data-migration/export/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ job_id: jobId }),
-    });
-    if (!response.ok) throw new Error(await readFailureMessage(response));
-    return response.json();
+    return invoke('save_export_data_archive', { job_id: jobId });
 }
 
 function hasActiveJob() {
@@ -136,27 +101,12 @@ async function onImportButtonClick() {
 }
 
 async function startExportJob() {
-    const response = await fetch('/api/extensions/data-migration/export', {
-        method: 'POST',
-    });
-    if (!response.ok) {
-        throw new Error(await readFailureMessage(response));
-    }
-
-    const payload = await response.json();
-    return requireJobId(payload, t`Export job id is missing`);
+    const jobId = await invoke('start_export_data_archive');
+    return requireJobId(jobId, t`Export job id is missing`);
 }
 
 async function fetchJobStatus(jobId) {
-    const response = await fetch(`/api/extensions/data-migration/job?id=${encodeURIComponent(jobId)}`, {
-        method: 'GET',
-        cache: 'no-store',
-    });
-    if (!response.ok) {
-        throw new Error(await readFailureMessage(response));
-    }
-
-    return response.json();
+    return (await invoke('get_data_archive_job_status', { job_id: jobId })) || {};
 }
 
 function updateStatusFromJob(status) {
@@ -221,22 +171,7 @@ async function requestCancelActiveJob() {
     refreshControls();
 
     try {
-        const response = await fetch('/api/extensions/data-migration/job/cancel', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ job_id: jobState.jobId }),
-        });
-
-        if (!response.ok) {
-            const reason = await readFailureMessage(response);
-            jobState.cancelRequested = false;
-            refreshControls();
-            toastr.error(reason, t`Failed to cancel job`);
-            return;
-        }
-
+        await invoke('cancel_data_archive_job', { job_id: jobState.jobId });
         setStatusText(t`Cancellation requested...`);
         toastr.info(t`Cancellation requested`);
     } catch (error) {

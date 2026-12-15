@@ -1,5 +1,6 @@
 import { getSillyTavernLocale } from '../adapters/st/sillytavern-i18n.js';
 import { commandErrorResponse } from '../../../scripts/util/command-error-utils.js';
+import { asObject } from './route-helpers.js';
 
 const EMBEDDING_MODEL_ROUTES = Object.freeze({
     '/api/openai/chutes/models/embedding': 'chutes',
@@ -17,10 +18,6 @@ const SUPPORTED_VECTOR_ENDPOINTS = new Set([
     'purge',
     'purge-all',
 ]);
-
-function asObject(value) {
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-}
 
 function normalizeEndpoint(wildcard) {
     return String(wildcard || '').replace(/^\/+/, '');
