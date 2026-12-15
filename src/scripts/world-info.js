@@ -3759,9 +3759,6 @@ export async function getWorldEntry(name, data, entry) {
             releaseEditor();
         }
     });
-    drawer.on('inline-drawer-motion-complete', function (event) {
-        if (event.target === this && !isInlineDrawerOpen(this)) releaseEditor();
-    });
 
     function releaseEditor() {
         contentEditorAbort?.abort();
@@ -4086,6 +4083,9 @@ export async function getWorldEntry(name, data, entry) {
         editOutlet.append(editTemplate);
         const mountController = new AbortController();
         contentEditorAbort = mountController;
+        drawer[0].addEventListener('inline-drawer-motion-complete', function (event) {
+            if (event.target === this && !isInlineDrawerOpen(this)) releaseEditor();
+        }, { signal: mountController.signal });
         void mountCodeMirrorEditor(contentInput[0], {
             signal: mountController.signal,
             onChange: () => {
