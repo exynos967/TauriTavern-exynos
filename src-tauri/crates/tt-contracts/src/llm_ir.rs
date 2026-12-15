@@ -9,6 +9,8 @@ use serde_json::{Map, Number, Value, json};
 use tt_domain::models::agent::AgentModelRole;
 use tt_domain::models::tool::ToolArguments;
 
+use crate::observability::UsageViewDto;
+
 /// Canonical message role independent of wire dialect naming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanonicalRole {
@@ -540,34 +542,144 @@ pub fn to_openai_arguments_string(value: Value) -> String {
     }
 }
 
+/// Decode tool arguments into `(parsed_json, raw_fallback_text)` for inspection views.
+pub fn parse_tool_arguments_lossless(raw: Option<&Value>) -> (Value, Option<String>) {
+    let Some(raw) = raw else {
+        return (Value::Object(Map::new()), None);
+    };
+    match raw {
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(parsed) => (parsed, None),
+            Err(_) => (Value::Null, Some(text.clone())),
+        },
+        other => (other.clone(), None),
+    }
+}
+
+/// Extract canonical token usage summary from OpenAI, Anthropic, Cohere, or Gemini responses.
+pub fn extract_usage_view(response: &Value) -> Option<UsageViewDto> {
+    if let Some(usage) = response.get("usage").and_then(Value::as_object) {
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+        let detail = |object: &str, key: &str| {
+            usage
+                .get(object)
+                .and_then(|details| details.get(key))
+                .and_then(Value::as_u64)
+        };
+        let cohere = |key: &str| detail("tokens", key).or_else(|| detail("billed_units", key));
+        let anthropic_input = [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ]
+        .into_iter()
+        .filter_map(count)
+        .reduce(|sum, tokens| sum + tokens);
+
+        let parsed = UsageViewDto {
+            input: count("prompt_tokens")
+                .or(anthropic_input)
+                .or_else(|| cohere("input_tokens")),
+            cache_read: detail("prompt_tokens_details", "cached_tokens")
+                .or_else(|| count("cache_read_input_tokens"))
+                .or_else(|| count("cached_tokens")),
+            output: count("completion_tokens")
+                .or_else(|| count("output_tokens"))
+                .or_else(|| cohere("output_tokens")),
+            reasoning: detail("completion_tokens_details", "reasoning_tokens"),
+        };
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+    if let Some(usage) = response.get("usageMetadata").and_then(Value::as_object) {
+        let parsed = UsageViewDto {
+            input: usage.get("promptTokenCount").and_then(Value::as_u64),
+            cache_read: usage.get("cachedContentTokenCount").and_then(Value::as_u64),
+            output: usage.get("candidatesTokenCount").and_then(Value::as_u64),
+            reasoning: usage.get("thoughtsTokenCount").and_then(Value::as_u64),
+        };
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
 /// Extract trimmed non-empty reasoning texts from provider-specific thinking/reasoning objects.
 pub fn extract_reasoning_texts(object: &Map<String, Value>) -> Vec<String> {
     let mut texts = Vec::new();
     for key in ["text", "thinking", "summary_text", "content", "summary"] {
         if let Some(value) = object.get(key) {
-            push_reasoning_texts(&mut texts, value);
+            push_reasoning_texts(&mut texts, value, true, false);
         }
     }
     texts
 }
 
-fn push_reasoning_texts(texts: &mut Vec<String>, value: &Value) {
+/// Extract non-blank reasoning texts preserving original whitespace for inspection views.
+pub fn extract_visible_reasoning_texts(object: &Map<String, Value>) -> Vec<String> {
+    let mut texts = Vec::new();
+    for key in [
+        "reasoning_content",
+        "text",
+        "thinking",
+        "summary_text",
+        "content",
+        "summary",
+    ] {
+        if let Some(value) = object.get(key) {
+            push_reasoning_texts(&mut texts, value, false, true);
+        }
+    }
+    texts
+}
+
+/// Extract non-blank reasoning texts from an arbitrary JSON value preserving original whitespace.
+pub fn extract_visible_reasoning_value(value: &Value) -> Vec<String> {
+    let mut texts = Vec::new();
+    push_reasoning_texts(&mut texts, value, false, true);
+    texts
+}
+
+fn push_reasoning_texts(
+    texts: &mut Vec<String>,
+    value: &Value,
+    trim_output: bool,
+    include_extended_keys: bool,
+) {
     match value {
         Value::String(text) => {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                texts.push(trimmed.to_string());
+                texts.push(if trim_output {
+                    trimmed.to_string()
+                } else {
+                    text.clone()
+                });
             }
         }
         Value::Array(items) => {
             for item in items {
-                push_reasoning_texts(texts, item);
+                push_reasoning_texts(texts, item, trim_output, include_extended_keys);
             }
         }
         Value::Object(object) => {
-            for key in ["text", "thinking", "summary_text", "content"] {
-                if let Some(value) = object.get(key) {
-                    push_reasoning_texts(texts, value);
+            let keys: &[&str] = if include_extended_keys {
+                &[
+                    "reasoning_content",
+                    "text",
+                    "thinking",
+                    "summary_text",
+                    "content",
+                    "summary",
+                ]
+            } else {
+                &["text", "thinking", "summary_text", "content"]
+            };
+            for key in keys {
+                if let Some(value) = object.get(*key) {
+                    push_reasoning_texts(texts, value, trim_output, include_extended_keys);
                 }
             }
         }

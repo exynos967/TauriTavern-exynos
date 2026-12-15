@@ -1,5 +1,4 @@
 mod projection;
-mod reasoning;
 mod render;
 mod stream;
 #[cfg(test)]

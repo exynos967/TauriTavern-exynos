@@ -1,16 +1,23 @@
+//! Canonical LLM IR → readable request/response inspection projection.
+//!
+//! Projects wire payloads (OpenAI, Claude, Gemini, Responses, Interactions, Cohere)
+//! through shared `tt_contracts::llm_ir` extractors while preserving exact RFC 6901
+//! JSON Pointer paths, cache breakpoints, and native-state byte counts for the
+//! Request Inspector UI.
+
 use serde_json::{Map, Value};
+use tt_contracts::llm_ir::{
+    extract_usage_view, extract_visible_reasoning_texts, extract_visible_reasoning_value,
+    parse_tool_arguments_lossless,
+};
 use tt_contracts::observability::{
     MessageViewDto, ParameterViewDto, PartViewDto, RequestKindDto, RequestViewDto, ResponseViewDto,
-    ToolViewDto, UsageViewDto,
+    ToolViewDto,
 };
 use tt_ports::repositories::chat_completion_repository::{
     NATIVE_CLAUDE, NATIVE_GEMINI, NATIVE_GEMINI_INTERACTIONS, NATIVE_OPENAI_RESPONSES,
 };
 
-use super::reasoning::{
-    collect_native_state_parts, collect_visible_reasoning_texts, collect_visible_reasoning_value,
-    value_encoded_len,
-};
 use super::text_completion::{project_text_candidates, project_text_request};
 use super::wire::{data_url_media, parse_media_marker};
 
@@ -20,11 +27,7 @@ const SYSTEM_FIELD_CANDIDATES: [&str; 4] = [
     "system_instruction",
     "instructions",
 ];
-
 const TOOL_CHOICE_FIELD_CANDIDATES: [&str; 3] = ["tool_choice", "toolChoice", "toolConfig"];
-
-/// The role of a response candidate whose wire form has none: Bedrock text frames and
-/// role-less chunk streams.
 const RESPONSE_ROLE: &str = "assistant";
 
 pub fn project_request_view(kind: RequestKindDto, payload: &Value) -> RequestViewDto {
@@ -47,26 +50,19 @@ pub fn project_request_view(kind: RequestKindDto, payload: &Value) -> RequestVie
         };
     };
 
-    let container_key = if root.contains_key("contents") {
-        Some("contents")
-    } else if root.contains_key("input") {
-        Some("input")
-    } else if root.contains_key("messages") {
-        Some("messages")
-    } else {
-        None
-    };
+    let container_key = ["contents", "input", "messages"]
+        .into_iter()
+        .find(|key| root.contains_key(*key));
 
-    let system_entry = SYSTEM_FIELD_CANDIDATES.into_iter().find_map(|key| {
-        let value = root.get(key).filter(|value| !value.is_null())?;
-        let path = pointer_push("", key);
-        let parts = project_system_value(value, &path);
-        Some((key.to_string(), path, parts))
-    });
-    let (system_field, system_path, system) = match system_entry {
-        Some((field, path, parts)) => (Some(field), Some(path), parts),
-        None => (None, None, Vec::new()),
-    };
+    let (system_field, system_path, system) = SYSTEM_FIELD_CANDIDATES
+        .into_iter()
+        .find_map(|key| {
+            let value = root.get(key).filter(|value| !value.is_null())?;
+            let path = pointer_push("", key);
+            let parts = project_system_value(value, &path);
+            Some((Some(key.to_string()), Some(path), parts))
+        })
+        .unwrap_or((None, None, Vec::new()));
 
     let has_tools_array = root.get("tools").is_some_and(Value::is_array);
     let tools = root
@@ -87,21 +83,20 @@ pub fn project_request_view(kind: RequestKindDto, payload: &Value) -> RequestVie
         _ => Vec::new(),
     };
 
-    let mut parameters = Vec::new();
-    for (key, value) in root {
-        if container_key == Some(key.as_str())
-            || system_field.as_deref() == Some(key.as_str())
-            || (has_tools_array && key == "tools")
-            || tool_choice_key == Some(key.as_str())
-        {
-            continue;
-        }
-        parameters.push(ParameterViewDto {
+    let parameters = root
+        .iter()
+        .filter(|(key, _)| {
+            container_key != Some(key.as_str())
+                && system_field.as_deref() != Some(key.as_str())
+                && !(has_tools_array && key.as_str() == "tools")
+                && tool_choice_key != Some(key.as_str())
+        })
+        .map(|(key, value)| ParameterViewDto {
             key: key.clone(),
             path: pointer_push("", key),
             value: value.clone(),
-        });
-    }
+        })
+        .collect();
 
     RequestViewDto {
         kind: RequestKindDto::Chat,
@@ -129,7 +124,7 @@ pub fn project_response_view(
     ResponseViewDto {
         candidates,
         finish_reason,
-        usage: extract_usage_from_response(document),
+        usage: extract_usage_view(document),
         error: extract_response_error(document),
     }
 }
@@ -140,64 +135,50 @@ fn project_chat_candidates(
 ) -> (Vec<MessageViewDto>, Option<String>) {
     if let Some(choices) = document.get("choices").and_then(Value::as_array) {
         let choices_path = base_path.map(|base| pointer_push(base, "choices"));
-        let mut candidates = Vec::with_capacity(choices.len());
-        for (index, choice) in choices.iter().enumerate() {
-            let choice_path = choices_path
-                .as_deref()
-                .map(|base| pointer_index(base, index));
-            if let Some(message) = choice.get("message").and_then(Value::as_object) {
-                let message_path = choice_path
+        let candidates = choices
+            .iter()
+            .enumerate()
+            .map(|(index, choice)| {
+                let choice_path = choices_path
                     .as_deref()
-                    .map(|base| pointer_push(base, "message"));
-                candidates.push(project_response_message(message, message_path.as_deref()));
-            } else {
-                candidates.push(MessageViewDto {
-                    role: RESPONSE_ROLE.to_string(),
-                    name: None,
-                    path: choice_path.clone(),
-                    parts: vec![PartViewDto::Other {
-                        label: "choice".to_string(),
-                        value: choice.clone(),
-                        path: choice_path,
-                    }],
-                });
-            }
-        }
-        let finish_reason = choices.iter().find_map(|choice| {
-            choice
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        });
+                    .map(|base| pointer_index(base, index));
+                if let Some(message) = choice.get("message").and_then(Value::as_object) {
+                    let message_path = choice_path
+                        .as_deref()
+                        .map(|base| pointer_push(base, "message"));
+                    project_response_message(message, message_path.as_deref())
+                } else {
+                    simple_message(
+                        RESPONSE_ROLE,
+                        choice_path.clone(),
+                        vec![other_part("choice", choice, choice_path)],
+                    )
+                }
+            })
+            .collect();
+        let finish_reason = choices
+            .iter()
+            .find_map(|choice| non_empty_str_val(choice.get("finish_reason")));
         return (candidates, finish_reason);
     }
 
     // Cohere's own non-streamed response keeps the message at the top level.
     if let Some(message) = document.get("message").and_then(Value::as_object) {
         let message_path = base_path.map(|base| pointer_push(base, "message"));
-        let finish_reason = document
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
+        let finish_reason = non_empty_str_val(document.get("finish_reason"));
         return (
             vec![project_response_message(message, message_path.as_deref())],
             finish_reason,
         );
     }
 
+    let path = base_path.map(str::to_string);
     (
-        vec![MessageViewDto {
-            role: RESPONSE_ROLE.to_string(),
-            name: None,
-            path: base_path.map(str::to_string),
-            parts: vec![PartViewDto::Other {
-                label: "response".to_string(),
-                value: document.clone(),
-                path: base_path.map(str::to_string),
-            }],
-        }],
+        vec![simple_message(
+            RESPONSE_ROLE,
+            path.clone(),
+            vec![other_part("response", document, path)],
+        )],
         None,
     )
 }
@@ -251,11 +232,7 @@ fn project_response_message(
             NATIVE_GEMINI_INTERACTIONS => {
                 parts.extend(native_item_parts(value, "steps", provider_path.as_deref()));
             }
-            _ => parts.push(PartViewDto::Other {
-                label: provider.clone(),
-                value: value.clone(),
-                path: provider_path,
-            }),
+            _ => parts.push(other_part(provider, value, provider_path)),
         }
     }
     MessageViewDto {
@@ -295,81 +272,11 @@ pub(super) fn pointer_index(base: &str, index: usize) -> String {
     format!("{base}/{index}")
 }
 
-fn parse_tool_arguments(raw: Option<&Value>) -> (Value, Option<String>) {
-    let Some(raw) = raw else {
-        return (Value::Object(Map::new()), None);
-    };
-    match raw {
-        Value::String(text) => match serde_json::from_str::<Value>(text) {
-            Ok(parsed) => (parsed, None),
-            Err(_) => (Value::Null, Some(text.clone())),
-        },
-        other => (other.clone(), None),
-    }
-}
-
-fn extract_usage_from_response(response: &Value) -> Option<UsageViewDto> {
-    if let Some(usage) = response.get("usage").and_then(Value::as_object) {
-        let parsed = parse_usage_object(usage);
-        if !parsed.is_empty() {
-            return Some(parsed);
-        }
-    }
-    if let Some(usage) = response.get("usageMetadata").and_then(Value::as_object) {
-        let parsed = parse_gemini_usage_metadata(usage);
-        if !parsed.is_empty() {
-            return Some(parsed);
-        }
-    }
-    None
-}
-
-fn parse_usage_object(usage: &Map<String, Value>) -> UsageViewDto {
-    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-    let detail = |object: &str, key: &str| {
-        usage
-            .get(object)
-            .and_then(|details| details.get(key))
-            .and_then(Value::as_u64)
-    };
-    let cohere = |key: &str| detail("tokens", key).or_else(|| detail("billed_units", key));
-    // Anthropic reports cached input beside `input_tokens`; the adapter's `map_claude_usage`
-    // (tt-adapter-provider-http `normalizers.rs`) adds them up the same way.
-    let anthropic_input = [
-        "input_tokens",
-        "cache_creation_input_tokens",
-        "cache_read_input_tokens",
-    ]
-    .into_iter()
-    .filter_map(count)
-    .reduce(|sum, tokens| sum + tokens);
-
-    UsageViewDto {
-        input: count("prompt_tokens")
-            .or(anthropic_input)
-            .or_else(|| cohere("input_tokens")),
-        cache_read: detail("prompt_tokens_details", "cached_tokens")
-            .or_else(|| count("cache_read_input_tokens"))
-            .or_else(|| count("cached_tokens")),
-        output: count("completion_tokens")
-            .or_else(|| count("output_tokens"))
-            .or_else(|| cohere("output_tokens")),
-        reasoning: detail("completion_tokens_details", "reasoning_tokens"),
-    }
-}
-
-fn parse_gemini_usage_metadata(usage: &Map<String, Value>) -> UsageViewDto {
-    UsageViewDto {
-        input: usage.get("promptTokenCount").and_then(Value::as_u64),
-        cache_read: usage.get("cachedContentTokenCount").and_then(Value::as_u64),
-        output: usage.get("candidatesTokenCount").and_then(Value::as_u64),
-        reasoning: usage.get("thoughtsTokenCount").and_then(Value::as_u64),
-    }
-}
-
 fn project_system_value(value: &Value, base_path: &str) -> Vec<PartViewDto> {
-    if let Some(object) = value.as_object()
-        && let Some(parts) = object.get("parts").and_then(Value::as_array)
+    if let Some(parts) = value
+        .as_object()
+        .and_then(|obj| obj.get("parts"))
+        .and_then(Value::as_array)
     {
         let parts_path = pointer_push(base_path, "parts");
         return project_gemini_parts(parts, Some(&parts_path));
@@ -382,32 +289,21 @@ fn project_tools(tools: &[Value], base_path: &str) -> Vec<ToolViewDto> {
     for (index, tool) in tools.iter().enumerate() {
         let tool_path = pointer_index(base_path, index);
         let Some(object) = tool.as_object() else {
-            out.push(ToolViewDto {
-                name: "<invalid tool>".to_string(),
-                description: None,
-                parameters: Some(tool.clone()),
-                path: tool_path,
-            });
+            out.push(tool_view(
+                "<invalid tool>",
+                None,
+                Some(tool.clone()),
+                tool_path,
+            ));
             continue;
         };
 
         if let Some(function) = object.get("function").and_then(Value::as_object) {
-            let name = function
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<missing name>")
-                .to_string();
-            let description = non_empty_string_field(function, "description");
-            let parameters = function
-                .get("parameters")
-                .or_else(|| function.get("input_schema"))
-                .cloned();
-            out.push(ToolViewDto {
-                name,
-                description,
-                parameters,
-                path: tool_path,
-            });
+            out.push(tool_view_from_decl(
+                function,
+                &["parameters", "input_schema"],
+                tool_path,
+            ));
             continue;
         }
 
@@ -418,59 +314,41 @@ fn project_tools(tools: &[Value], base_path: &str) -> Vec<ToolViewDto> {
             let decls_base = pointer_push(&tool_path, key);
             for (decl_index, declaration) in declarations.iter().enumerate() {
                 let decl_path = pointer_index(&decls_base, decl_index);
-                let Some(decl_obj) = declaration.as_object() else {
-                    out.push(ToolViewDto {
-                        name: "<invalid declaration>".to_string(),
-                        description: None,
-                        parameters: Some(declaration.clone()),
-                        path: decl_path,
-                    });
-                    continue;
-                };
-                let name = decl_obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("<missing name>")
-                    .to_string();
-                let description = non_empty_string_field(decl_obj, "description");
-                let parameters = decl_obj
-                    .get("parameters")
-                    .or_else(|| decl_obj.get("parametersJsonSchema"))
-                    .cloned();
-                out.push(ToolViewDto {
-                    name,
-                    description,
-                    parameters,
-                    path: decl_path,
-                });
+                match declaration.as_object() {
+                    Some(decl_obj) => out.push(tool_view_from_decl(
+                        decl_obj,
+                        &["parameters", "parametersJsonSchema"],
+                        decl_path,
+                    )),
+                    None => out.push(tool_view(
+                        "<invalid declaration>",
+                        None,
+                        Some(declaration.clone()),
+                        decl_path,
+                    )),
+                }
             }
             continue;
         }
 
-        if let Some(name) = object.get("name").and_then(Value::as_str) {
-            let description = non_empty_string_field(object, "description");
-            let parameters = object
-                .get("parameters")
-                .or_else(|| object.get("input_schema"))
-                .cloned();
-            out.push(ToolViewDto {
-                name: name.to_string(),
-                description,
-                parameters,
-                path: tool_path,
-            });
+        if object.get("name").and_then(Value::as_str).is_some() {
+            out.push(tool_view_from_decl(
+                object,
+                &["parameters", "input_schema"],
+                tool_path,
+            ));
             continue;
         }
 
         if let Some(kind) = object.get("type").and_then(Value::as_str) {
             let mut rest = object.clone();
             rest.remove("type");
-            out.push(ToolViewDto {
-                name: kind.to_string(),
-                description: None,
-                parameters: (!rest.is_empty()).then_some(Value::Object(rest)),
-                path: tool_path,
-            });
+            out.push(tool_view(
+                kind,
+                None,
+                (!rest.is_empty()).then_some(Value::Object(rest)),
+                tool_path,
+            ));
             continue;
         }
 
@@ -482,23 +360,46 @@ fn project_tools(tools: &[Value], base_path: &str) -> Vec<ToolViewDto> {
                 Value::Object(map) if map.is_empty() => None,
                 other => Some(other.clone()),
             };
-            out.push(ToolViewDto {
-                name: key.clone(),
-                description: None,
-                parameters,
-                path: tool_path,
-            });
+            out.push(tool_view(key, None, parameters, tool_path));
             continue;
         }
 
-        out.push(ToolViewDto {
-            name: "<unknown tool>".to_string(),
-            description: None,
-            parameters: Some(tool.clone()),
-            path: tool_path,
-        });
+        out.push(tool_view(
+            "<unknown tool>",
+            None,
+            Some(tool.clone()),
+            tool_path,
+        ));
     }
     out
+}
+
+fn tool_view_from_decl(
+    object: &Map<String, Value>,
+    param_keys: &[&str],
+    path: String,
+) -> ToolViewDto {
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing name>");
+    let description = non_empty_string_field(object, "description");
+    let parameters = param_keys.iter().find_map(|key| object.get(*key)).cloned();
+    tool_view(name, description, parameters, path)
+}
+
+fn tool_view(
+    name: &str,
+    description: Option<String>,
+    parameters: Option<Value>,
+    path: String,
+) -> ToolViewDto {
+    ToolViewDto {
+        name: name.to_string(),
+        description,
+        parameters,
+        path,
+    }
 }
 
 fn project_messages_array(messages: Option<&Value>, base_path: &str) -> Vec<MessageViewDto> {
@@ -511,19 +412,14 @@ fn project_messages_array(messages: Option<&Value>, base_path: &str) -> Vec<Mess
         .enumerate()
         .map(|(index, item)| {
             let item_path = pointer_index(base_path, index);
-            let Some(object) = item.as_object() else {
-                return MessageViewDto {
-                    role: "unknown".to_string(),
-                    name: None,
-                    path: Some(item_path.clone()),
-                    parts: vec![PartViewDto::Other {
-                        label: "invalid_message".to_string(),
-                        value: item.clone(),
-                        path: Some(item_path),
-                    }],
-                };
-            };
-            project_message_object(object, Some(&item_path), "unknown")
+            match item.as_object() {
+                Some(object) => project_message_object(object, Some(&item_path), "unknown"),
+                None => simple_message(
+                    "unknown",
+                    Some(item_path.clone()),
+                    vec![other_part("invalid_message", item, Some(item_path))],
+                ),
+            }
         })
         .collect()
 }
@@ -542,31 +438,29 @@ fn project_message_object(
     let path = base_path.map(str::to_string);
 
     if role == "tool" {
-        let call_id = message
-            .get("tool_call_id")
-            .or_else(|| message.get("tool_use_id"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let is_error = message.get("is_error").and_then(Value::as_bool);
-        let content_path = base_path.map(|base| pointer_push(base, "content"));
-        let result_parts = project_content_value(message.get("content"), content_path.as_deref());
+        let mut parts = Vec::new();
+        push_tool_result(
+            &mut parts,
+            first_str(message, &["tool_call_id", "tool_use_id"]),
+            name,
+            message.get("is_error").and_then(Value::as_bool),
+            project_content_value(
+                message.get("content"),
+                base_path
+                    .map(|base| pointer_push(base, "content"))
+                    .as_deref(),
+            ),
+            path.clone(),
+        );
         return MessageViewDto {
             role,
             name: None,
-            path: path.clone(),
-            parts: vec![PartViewDto::ToolResult {
-                call_id,
-                name,
-                is_error,
-                parts: result_parts,
-                path,
-            }],
+            path,
+            parts,
         };
     }
 
     let mut parts = Vec::new();
-
     append_message_reasoning(&mut parts, message, base_path);
 
     if let Some(tool_plan) = non_empty_string_field(message, "tool_plan") {
@@ -694,11 +588,7 @@ fn project_content_item(out: &mut Vec<PartViewDto>, item: &Value, item_path: Opt
     }
 
     let Some(object) = item.as_object() else {
-        out.push(PartViewDto::Other {
-            label: "content".to_string(),
-            value: item.clone(),
-            path: item_path.map(str::to_string),
-        });
+        out.push(other_part("content", item, item_path.map(str::to_string)));
         return;
     };
 
@@ -716,11 +606,7 @@ fn project_content_item(out: &mut Vec<PartViewDto>, item: &Value, item_path: Opt
                     item_path.map(str::to_string),
                 ));
             } else {
-                out.push(PartViewDto::Other {
-                    label: item_type.to_string(),
-                    value: item.clone(),
-                    path: item_path.map(str::to_string),
-                });
+                out.push(other_part(item_type, item, item_path.map(str::to_string)));
             }
         }
         "reasoning" | "thinking" | "thought" => {
@@ -738,45 +624,25 @@ fn project_content_item(out: &mut Vec<PartViewDto>, item: &Value, item_path: Opt
             });
         }
         "tool_use" => {
-            let id = object
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let name = object
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<missing name>")
-                .to_string();
-            let (arguments, arguments_text) = parse_tool_arguments(object.get("input"));
-            out.push(PartViewDto::ToolCall {
-                id,
-                name,
-                arguments,
-                arguments_text,
-                path: item_path.map(str::to_string),
-            });
-            out.extend(collect_native_state_parts(object, item_path));
+            push_tool_call(
+                out,
+                first_str(object, &["id"]),
+                object.get("name").and_then(Value::as_str),
+                object.get("input"),
+                object,
+                item_path,
+            );
         }
         "tool_result" => {
-            let call_id = object
-                .get("tool_use_id")
-                .or_else(|| object.get("call_id"))
-                .or_else(|| object.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let name = non_empty_string_field(object, "name");
-            let is_error = object.get("is_error").and_then(Value::as_bool);
             let content_path = item_path.map(|base| pointer_push(base, "content"));
-            let parts = project_content_value(object.get("content"), content_path.as_deref());
-            out.push(PartViewDto::ToolResult {
-                call_id,
-                name,
-                is_error,
-                parts,
-                path: item_path.map(str::to_string),
-            });
+            push_tool_result(
+                out,
+                first_str(object, &["tool_use_id", "call_id", "id"]),
+                non_empty_string_field(object, "name"),
+                object.get("is_error").and_then(Value::as_bool),
+                project_content_value(object.get("content"), content_path.as_deref()),
+                item_path.map(str::to_string),
+            );
         }
         "function_call" => append_function_call_parts(out, object, item_path),
         "function_result" | "function_call_output" => {
@@ -787,20 +653,10 @@ fn project_content_item(out: &mut Vec<PartViewDto>, item: &Value, item_path: Opt
             if let Some(media) = project_media_object(item_type, object, item_path) {
                 out.push(media);
             } else {
-                out.push(PartViewDto::Other {
-                    label: item_type.to_string(),
-                    value: item.clone(),
-                    path: item_path.map(str::to_string),
-                });
+                out.push(other_part(item_type, item, item_path.map(str::to_string)));
             }
         }
-        _ => {
-            out.push(PartViewDto::Other {
-                label: item_type.to_string(),
-                value: item.clone(),
-                path: item_path.map(str::to_string),
-            });
-        }
+        _ => out.push(other_part(item_type, item, item_path.map(str::to_string))),
     }
 }
 
@@ -809,7 +665,7 @@ fn append_reasoning_object_parts(
     object: &Map<String, Value>,
     base_path: Option<&str>,
 ) {
-    let texts = collect_visible_reasoning_texts(object);
+    let texts = extract_visible_reasoning_texts(object);
     if !texts.is_empty() {
         out.push(PartViewDto::Reasoning {
             text: texts.join("\n\n"),
@@ -819,36 +675,59 @@ fn append_reasoning_object_parts(
     out.extend(collect_native_state_parts(object, base_path));
 }
 
+fn push_tool_call(
+    out: &mut Vec<PartViewDto>,
+    id: &str,
+    name: Option<&str>,
+    raw_args: Option<&Value>,
+    native_owner: &Map<String, Value>,
+    base_path: Option<&str>,
+) {
+    let (arguments, arguments_text) = parse_tool_arguments_lossless(raw_args);
+    out.push(PartViewDto::ToolCall {
+        id: id.to_string(),
+        name: name.unwrap_or("<missing name>").to_string(),
+        arguments,
+        arguments_text,
+        path: base_path.map(str::to_string),
+    });
+    out.extend(collect_native_state_parts(native_owner, base_path));
+}
+
+fn push_tool_result(
+    out: &mut Vec<PartViewDto>,
+    call_id: &str,
+    name: Option<String>,
+    is_error: Option<bool>,
+    parts: Vec<PartViewDto>,
+    path: Option<String>,
+) {
+    out.push(PartViewDto::ToolResult {
+        call_id: call_id.to_string(),
+        name,
+        is_error,
+        parts,
+        path,
+    });
+}
+
 fn append_function_call_parts(
     out: &mut Vec<PartViewDto>,
     object: &Map<String, Value>,
     base_path: Option<&str>,
 ) {
-    let id = object
-        .get("call_id")
-        .or_else(|| object.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let name = object
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("<missing name>")
-        .to_string();
     let raw_args = object
         .get("arguments")
         .or_else(|| object.get("args"))
         .or_else(|| object.get("input"));
-    let (arguments, arguments_text) = parse_tool_arguments(raw_args);
-
-    out.push(PartViewDto::ToolCall {
-        id,
-        name,
-        arguments,
-        arguments_text,
-        path: base_path.map(str::to_string),
-    });
-    out.extend(collect_native_state_parts(object, base_path));
+    push_tool_call(
+        out,
+        first_str(object, &["call_id", "id"]),
+        object.get("name").and_then(Value::as_str),
+        raw_args,
+        object,
+        base_path,
+    );
 }
 
 fn append_function_result_part(
@@ -856,34 +735,19 @@ fn append_function_result_part(
     object: &Map<String, Value>,
     base_path: Option<&str>,
 ) {
-    let call_id = object
-        .get("call_id")
-        .or_else(|| object.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let name = non_empty_string_field(object, "name");
-    let is_error = object.get("is_error").and_then(Value::as_bool);
-
-    let (field_name, raw_result) = if let Some(val) = object.get("result") {
-        ("result", Some(val))
-    } else if let Some(val) = object.get("output") {
-        ("output", Some(val))
-    } else if let Some(val) = object.get("response") {
-        ("response", Some(val))
-    } else {
-        ("output", None)
-    };
+    let (field_name, raw_result) = ["result", "output", "response"]
+        .into_iter()
+        .find_map(|key| object.get(key).map(|value| (key, Some(value))))
+        .unwrap_or(("output", None));
     let result_path = base_path.map(|base| pointer_push(base, field_name));
-    let parts = project_content_value(raw_result, result_path.as_deref());
-
-    out.push(PartViewDto::ToolResult {
-        call_id,
-        name,
-        is_error,
-        parts,
-        path: base_path.map(str::to_string),
-    });
+    push_tool_result(
+        out,
+        first_str(object, &["call_id", "id"]),
+        non_empty_string_field(object, "name"),
+        object.get("is_error").and_then(Value::as_bool),
+        project_content_value(raw_result, result_path.as_deref()),
+        base_path.map(str::to_string),
+    );
 }
 
 fn append_openai_tool_calls(
@@ -892,47 +756,31 @@ fn append_openai_tool_calls(
     base_path: Option<&str>,
 ) {
     let Some(calls) = tool_calls.as_array() else {
-        out.push(PartViewDto::Other {
-            label: "invalid_tool_calls".to_string(),
-            value: tool_calls.clone(),
-            path: base_path.map(str::to_string),
-        });
+        out.push(other_part(
+            "invalid_tool_calls",
+            tool_calls,
+            base_path.map(str::to_string),
+        ));
         return;
     };
 
     for (index, call) in calls.iter().enumerate() {
         let call_path = base_path.map(|base| pointer_index(base, index));
         let Some(object) = call.as_object() else {
-            out.push(PartViewDto::Other {
-                label: "invalid_tool_call".to_string(),
-                value: call.clone(),
-                path: call_path,
-            });
+            out.push(other_part("invalid_tool_call", call, call_path));
             continue;
         };
-
-        let id = object
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
         let function = object.get("function").and_then(Value::as_object);
-        let name = function
-            .and_then(|fn_obj| fn_obj.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("<missing name>")
-            .to_string();
-        let (arguments, arguments_text) =
-            parse_tool_arguments(function.and_then(|fn_obj| fn_obj.get("arguments")));
-
-        out.push(PartViewDto::ToolCall {
-            id,
-            name,
-            arguments,
-            arguments_text,
-            path: call_path.clone(),
-        });
-        out.extend(collect_native_state_parts(object, call_path.as_deref()));
+        push_tool_call(
+            out,
+            first_str(object, &["id"]),
+            function
+                .and_then(|fn_obj| fn_obj.get("name"))
+                .and_then(Value::as_str),
+            function.and_then(|fn_obj| fn_obj.get("arguments")),
+            object,
+            call_path.as_deref(),
+        );
     }
 }
 
@@ -941,25 +789,19 @@ fn project_input_items(input: Option<&Value>, base_path: &str) -> Vec<MessageVie
         return Vec::new();
     };
     match input {
-        Value::String(text) => vec![MessageViewDto {
-            role: "user".to_string(),
-            name: None,
-            path: Some(base_path.to_string()),
-            parts: text_part(text, false, Some(base_path.to_string()))
+        Value::String(text) => vec![simple_message(
+            "user",
+            Some(base_path.to_string()),
+            text_part(text, false, Some(base_path.to_string()))
                 .into_iter()
                 .collect(),
-        }],
+        )],
         Value::Array(items) => project_responses_output_items(items, Some(base_path)),
-        other => vec![MessageViewDto {
-            role: "user".to_string(),
-            name: None,
-            path: Some(base_path.to_string()),
-            parts: vec![PartViewDto::Other {
-                label: "input".to_string(),
-                value: other.clone(),
-                path: Some(base_path.to_string()),
-            }],
-        }],
+        other => vec![simple_message(
+            "user",
+            Some(base_path.to_string()),
+            vec![other_part("input", other, Some(base_path.to_string()))],
+        )],
     }
 }
 
@@ -969,16 +811,11 @@ fn project_responses_output_items(items: &[Value], base_path: Option<&str>) -> V
     for (index, item) in items.iter().enumerate() {
         let item_path = base_path.map(|base| pointer_index(base, index));
         let Some(object) = item.as_object() else {
-            messages.push(MessageViewDto {
-                role: "unknown".to_string(),
-                name: None,
-                path: item_path.clone(),
-                parts: vec![PartViewDto::Other {
-                    label: "invalid_item".to_string(),
-                    value: item.clone(),
-                    path: item_path,
-                }],
-            });
+            messages.push(simple_message(
+                "unknown",
+                item_path.clone(),
+                vec![other_part("invalid_item", item, item_path)],
+            ));
             continue;
         };
 
@@ -995,7 +832,7 @@ fn project_responses_output_items(items: &[Value], base_path: Option<&str>) -> V
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        match item_type {
+        let (role, parts) = match item_type {
             "user_input" | "model_output" => {
                 let role = if item_type == "user_input" {
                     "user"
@@ -1008,12 +845,7 @@ fn project_responses_output_items(items: &[Value], base_path: Option<&str>) -> V
                 let mut parts =
                     project_content_value(object.get("content"), content_path.as_deref());
                 parts.extend(collect_native_state_parts(object, item_path.as_deref()));
-                messages.push(MessageViewDto {
-                    role: role.to_string(),
-                    name: None,
-                    path: item_path,
-                    parts,
-                });
+                (role, parts)
             }
             "message" => {
                 let mut parts = Vec::new();
@@ -1021,7 +853,7 @@ fn project_responses_output_items(items: &[Value], base_path: Option<&str>) -> V
                     let r_path = item_path
                         .as_deref()
                         .map(|base| pointer_push(base, "reasoning_content"));
-                    for text in collect_visible_reasoning_value(reasoning) {
+                    for text in extract_visible_reasoning_value(reasoning) {
                         parts.push(PartViewDto::Reasoning {
                             text,
                             path: r_path.clone(),
@@ -1035,60 +867,32 @@ fn project_responses_output_items(items: &[Value], base_path: Option<&str>) -> V
                     object.get("content"),
                     content_path.as_deref(),
                 ));
-                messages.push(MessageViewDto {
-                    role: "assistant".to_string(),
-                    name: None,
-                    path: item_path,
-                    parts,
-                });
+                ("assistant", parts)
             }
             "function_call" => {
                 let mut parts = Vec::new();
                 append_function_call_parts(&mut parts, object, item_path.as_deref());
-                messages.push(MessageViewDto {
-                    role: "assistant".to_string(),
-                    name: None,
-                    path: item_path,
-                    parts,
-                });
+                ("assistant", parts)
             }
             "function_call_output" | "function_result" => {
                 let mut parts = Vec::new();
                 append_function_result_part(&mut parts, object, item_path.as_deref());
-                messages.push(MessageViewDto {
-                    role: "tool".to_string(),
-                    name: None,
-                    path: item_path,
-                    parts,
-                });
+                ("tool", parts)
             }
             "reasoning" | "thinking" | "thought" => {
                 let mut parts = Vec::new();
                 append_reasoning_object_parts(&mut parts, object, item_path.as_deref());
-                messages.push(MessageViewDto {
-                    role: "assistant".to_string(),
-                    name: None,
-                    path: item_path,
-                    parts,
-                });
+                ("assistant", parts)
             }
             _ => {
                 let mut parts = collect_native_state_parts(object, item_path.as_deref());
                 if parts.is_empty() {
-                    parts.push(PartViewDto::Other {
-                        label: item_type.to_string(),
-                        value: item.clone(),
-                        path: item_path.clone(),
-                    });
+                    parts.push(other_part(item_type, item, item_path.clone()));
                 }
-                messages.push(MessageViewDto {
-                    role: "assistant".to_string(),
-                    name: None,
-                    path: item_path,
-                    parts,
-                });
+                ("assistant", parts)
             }
-        }
+        };
+        messages.push(simple_message(role, item_path, parts));
     }
 
     messages
@@ -1105,35 +909,25 @@ fn project_gemini_contents(contents: Option<&Value>, base_path: &str) -> Vec<Mes
         .map(|(index, item)| {
             let content_path = pointer_index(base_path, index);
             let Some(object) = item.as_object() else {
-                return MessageViewDto {
-                    role: "unknown".to_string(),
-                    name: None,
-                    path: Some(content_path.clone()),
-                    parts: vec![PartViewDto::Other {
-                        label: "invalid_content".to_string(),
-                        value: item.clone(),
-                        path: Some(content_path),
-                    }],
-                };
+                return simple_message(
+                    "unknown",
+                    Some(content_path.clone()),
+                    vec![other_part("invalid_content", item, Some(content_path))],
+                );
             };
             let role = object
                 .get("role")
                 .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            let parts = match object.get("parts").and_then(Value::as_array) {
-                Some(parts_arr) => {
+                .unwrap_or("unknown");
+            let parts = object
+                .get("parts")
+                .and_then(Value::as_array)
+                .map(|parts_arr| {
                     let parts_path = pointer_push(&content_path, "parts");
                     project_gemini_parts(parts_arr, Some(&parts_path))
-                }
-                None => Vec::new(),
-            };
-            MessageViewDto {
-                role,
-                name: None,
-                path: Some(content_path),
-                parts,
-            }
+                })
+                .unwrap_or_default();
+            simple_message(role, Some(content_path), parts)
         })
         .collect()
 }
@@ -1144,19 +938,15 @@ fn project_gemini_parts(parts: &[Value], base_path: Option<&str>) -> Vec<PartVie
     for (index, part) in parts.iter().enumerate() {
         let part_path = base_path.map(|base| pointer_index(base, index));
         let Some(object) = part.as_object() else {
-            out.push(PartViewDto::Other {
-                label: "part".to_string(),
-                value: part.clone(),
-                path: part_path,
-            });
+            out.push(other_part("part", part, part_path));
             continue;
         };
 
-        let is_thought = object
+        if object
             .get("thought")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if is_thought {
+            .unwrap_or(false)
+        {
             if let Some(text) = object.get("text").and_then(Value::as_str) {
                 if !text.is_empty() {
                     out.push(PartViewDto::Reasoning {
@@ -1182,69 +972,40 @@ fn project_gemini_parts(parts: &[Value], base_path: Option<&str>) -> Vec<PartVie
         }
 
         if let Some(function_call) = object.get("functionCall").and_then(Value::as_object) {
-            let id = function_call
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let name = function_call
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<missing name>")
-                .to_string();
-            let (arguments, arguments_text) = parse_tool_arguments(function_call.get("args"));
-            out.push(PartViewDto::ToolCall {
-                id,
-                name,
-                arguments,
-                arguments_text,
-                path: part_path.clone(),
-            });
-            out.extend(collect_native_state_parts(object, part_path.as_deref()));
+            push_tool_call(
+                &mut out,
+                first_str(function_call, &["id"]),
+                function_call.get("name").and_then(Value::as_str),
+                function_call.get("args"),
+                object,
+                part_path.as_deref(),
+            );
             continue;
         }
 
         if let Some(function_response) = object.get("functionResponse").and_then(Value::as_object) {
-            let call_id = function_response
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let name = non_empty_string_field(function_response, "name");
             let response_path = part_path
                 .as_deref()
                 .map(|base| format!("{base}/functionResponse/response"));
-            let result_parts = project_gemini_response_payload(
-                function_response.get("response"),
-                response_path.as_deref(),
+            push_tool_result(
+                &mut out,
+                first_str(function_response, &["id"]),
+                non_empty_string_field(function_response, "name"),
+                None,
+                project_gemini_response_payload(
+                    function_response.get("response"),
+                    response_path.as_deref(),
+                ),
+                part_path,
             );
-            out.push(PartViewDto::ToolResult {
-                call_id,
-                name,
-                is_error: None,
-                parts: result_parts,
-                path: part_path,
-            });
             continue;
         }
 
-        if let Some(inline_data) = object
-            .get("inlineData")
-            .or_else(|| object.get("inline_data"))
-            .and_then(Value::as_object)
+        if let Some(media_obj) = ["inlineData", "inline_data", "fileData", "file_data"]
+            .into_iter()
+            .find_map(|key| object.get(key).and_then(Value::as_object))
             && let Some(media) =
-                media_from_data_object(inline_data, "application/octet-stream", part_path.clone())
-        {
-            out.push(media);
-            continue;
-        }
-
-        if let Some(file_data) = object
-            .get("fileData")
-            .or_else(|| object.get("file_data"))
-            .and_then(Value::as_object)
-            && let Some(media) =
-                media_from_data_object(file_data, "application/octet-stream", part_path.clone())
+                media_from_data_object(media_obj, "application/octet-stream", part_path.clone())
         {
             out.push(media);
             continue;
@@ -1256,11 +1017,7 @@ fn project_gemini_parts(parts: &[Value], base_path: Option<&str>) -> Vec<PartVie
             continue;
         }
 
-        out.push(PartViewDto::Other {
-            label: "part".to_string(),
-            value: part.clone(),
-            path: part_path,
-        });
+        out.push(other_part("part", part, part_path));
     }
 
     out
@@ -1306,11 +1063,9 @@ fn project_media_object(
             }
         }
     }
-
     if let Some(audio) = object.get("input_audio").and_then(Value::as_object) {
         return media_from_data_object(audio, "audio/*", path);
     }
-
     if let Some(source) = object.get("source").and_then(Value::as_object) {
         return media_from_data_object(source, fallback_mime, path);
     }
@@ -1372,15 +1127,7 @@ fn media_from_data_object(
 }
 
 fn media_from_url(url: &str, fallback_mime: &str, path: Option<String>) -> PartViewDto {
-    if let Some((mime, len)) = parse_media_marker(url) {
-        return PartViewDto::Media {
-            mime: mime.to_string(),
-            encoded_length: Some(len),
-            url: None,
-            path,
-        };
-    }
-    if let Some((mime, len)) = data_url_media(url) {
+    if let Some((mime, len)) = parse_media_marker(url).or_else(|| data_url_media(url)) {
         return PartViewDto::Media {
             mime: mime.to_string(),
             encoded_length: Some(len),
@@ -1406,15 +1153,85 @@ fn fallback_mime_for_type(item_type: &str) -> &'static str {
     }
 }
 
+fn collect_native_state_parts(
+    object: &Map<String, Value>,
+    base_path: Option<&str>,
+) -> Vec<PartViewDto> {
+    let mut parts = Vec::new();
+    for key in ["signature", "encrypted_content", "thoughtSignature"] {
+        let Some(value) = object.get(key) else {
+            continue;
+        };
+        let length = value_encoded_len(value);
+        if length > 0 {
+            parts.push(PartViewDto::NativeState {
+                kind: key.to_string(),
+                length,
+                path: base_path.map(|base| pointer_push(base, key)),
+            });
+        }
+    }
+    if let Some(sig) = object
+        .get("extra_content")
+        .and_then(|extra| extra.get("google"))
+        .and_then(|google| google.get("thought_signature"))
+    {
+        let length = value_encoded_len(sig);
+        if length > 0 {
+            parts.push(PartViewDto::NativeState {
+                kind: "thought_signature".to_string(),
+                length,
+                path: base_path
+                    .map(|base| format!("{base}/extra_content/google/thought_signature")),
+            });
+        }
+    }
+    parts
+}
+
+fn value_encoded_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 0,
+        Value::String(text) => text.len(),
+        other => other.to_string().len(),
+    }
+}
+
+fn simple_message(role: &str, path: Option<String>, parts: Vec<PartViewDto>) -> MessageViewDto {
+    MessageViewDto {
+        role: role.to_string(),
+        name: None,
+        path,
+        parts,
+    }
+}
+
+fn other_part(label: &str, value: &Value, path: Option<String>) -> PartViewDto {
+    PartViewDto::Other {
+        label: label.to_string(),
+        value: value.clone(),
+        path,
+    }
+}
+
 fn has_cache_control(object: &Map<String, Value>) -> bool {
     object
         .get("cache_control")
         .is_some_and(|value| !value.is_null())
 }
 
+fn first_str<'a>(object: &'a Map<String, Value>, keys: &[&str]) -> &'a str {
+    keys.iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_str))
+        .unwrap_or_default()
+}
+
 fn non_empty_string_field(object: &Map<String, Value>, key: &str) -> Option<String> {
-    object
-        .get(key)
+    non_empty_str_val(object.get(key))
+}
+
+fn non_empty_str_val(value: Option<&Value>) -> Option<String> {
+    value
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
