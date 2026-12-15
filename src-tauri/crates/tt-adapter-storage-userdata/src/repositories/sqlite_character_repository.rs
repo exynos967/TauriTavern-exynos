@@ -839,12 +839,17 @@ impl CharacterRepository for SqliteCharacterRepository {
 
         let (db_rows, chat_stats) = self
             .library
-            .read_async(|conn| {
+            .read_async(move |conn| {
+                // Only load `shallow_json` when listing shallow cards so heavy
+                // `full_card_json` blobs (multi-MB character books / greetings)
+                // are never read from SQLite during startup or list views.
+                let sql = if shallow {
+                    "SELECT avatar, shallow_json, png_size, png_mtime_ms FROM characters"
+                } else {
+                    "SELECT avatar, full_card_json, png_size, png_mtime_ms FROM characters"
+                };
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT avatar, shallow_json, full_card_json, png_size, png_mtime_ms
-                         FROM characters",
-                    )
+                    .prepare_cached(sql)
                     .map_err(|e| map_sqlite_error("Prepare list characters", e))?;
                 let rows = stmt
                     .query_map([], |r| {
@@ -852,9 +857,8 @@ impl CharacterRepository for SqliteCharacterRepository {
                             r.get::<_, String>(0)?,
                             (
                                 r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(2)?,
                                 r.get::<_, i64>(3)?,
-                                r.get::<_, i64>(4)?,
                             ),
                         ))
                     })
@@ -883,15 +887,16 @@ impl CharacterRepository for SqliteCharacterRepository {
             let owner_key = Self::owner_key(&entry.stem);
             let (chat_size, date_last_chat) = chat_stats.get(&owner_key).copied().unwrap_or((0, 0));
 
-            if let Some((shallow_json, full_card_json, db_size, db_mtime)) =
-                db_rows.get(&entry.avatar)
+            if let Some((payload_json, db_size, db_mtime)) = db_rows.get(&entry.avatar)
                 && *db_size == entry.png_size
                 && *db_mtime == entry.png_mtime_ms
             {
                 if shallow
-                    && let Ok(mut cached_shallow) = serde_json::from_str::<Character>(shallow_json)
-                    && cached_shallow.shallow
+                    && let Ok(mut cached_shallow) = serde_json::from_str::<Character>(payload_json)
                 {
+                    // `Character::shallow` is `#[serde(skip)]`, so restore the
+                    // shallow projection marker explicitly after deserializing.
+                    cached_shallow.shallow = true;
                     cached_shallow.chat_size = chat_size;
                     cached_shallow.date_last_chat = date_last_chat;
                     cached_shallow.avatar = entry.avatar;
@@ -899,7 +904,7 @@ impl CharacterRepository for SqliteCharacterRepository {
                     characters.push(cached_shallow);
                     continue;
                 }
-                if !shallow && let Ok(decoded) = decode_character(full_card_json.clone()) {
+                if !shallow && let Ok(decoded) = decode_character(payload_json.clone()) {
                     characters.push(Self::apply_file_and_chat_facts(
                         decoded,
                         &entry.stem,

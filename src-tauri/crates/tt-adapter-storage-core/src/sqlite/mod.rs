@@ -54,7 +54,7 @@ fn configure_writer_connection(conn: &Connection) -> Result<(), DomainError> {
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16384;
+         PRAGMA cache_size = -4096;
          PRAGMA wal_autocheckpoint = 1000;"
     ))
     .map_err(|error| map_sqlite_error("Failed to configure SQLite writer PRAGMAs", error))
@@ -66,7 +66,7 @@ fn configure_reader_connection(conn: &Connection) -> Result<(), DomainError> {
          PRAGMA foreign_keys = ON;
          PRAGMA query_only = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -8192;"
+         PRAGMA cache_size = -4096;"
     ))
     .map_err(|error| map_sqlite_error("Failed to configure SQLite reader PRAGMAs", error))
 }

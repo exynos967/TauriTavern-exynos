@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::infrastructure::paths::RuntimePaths;
+use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_application::services::agent_profile_diagnostic_service::AgentProfileDiagnosticService;
 use tt_application::services::agent_profile_service::AgentProfileService;
 use tt_application::services::agent_run_history_service::AgentRunHistoryService;
@@ -129,9 +130,15 @@ pub(crate) struct AppServices {
     pub(crate) data_archive_service: Arc<DataArchiveService>,
     pub(crate) database_service: Arc<DatabaseService>,
     pub(crate) update_service: Arc<UpdateService>,
+    pub(crate) sqlite_library: Arc<SqliteLibrary>,
 }
 
 impl AppState {
+    pub(crate) fn shutdown_storage(&self) {
+        if let Err(error) = self.services.sqlite_library.checkpoint_truncate(false) {
+            tracing::warn!("Failed to checkpoint SQLite WAL on shutdown: {error}");
+        }
+    }
     pub(crate) async fn new(
         environment: HostEnvironment,
         runtime_paths: RuntimePaths,

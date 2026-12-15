@@ -364,5 +364,6 @@ pub(super) async fn build(
         data_archive_service,
         database_service,
         update_service,
+        sqlite_library: repositories.sqlite_library,
     })
 }

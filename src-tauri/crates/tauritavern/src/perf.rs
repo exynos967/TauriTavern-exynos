@@ -14,11 +14,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tauri::WebviewWindow;
 use tauri::http::{HeaderMap, HeaderName, HeaderValue};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeError, InvokeResponse, InvokeResponseBody};
 use tauri::test::{INVOKE_KEY, MockRuntime};
 use tauri::webview::InvokeRequest;
+use tauri::{Manager, WebviewWindow};
 
 const USAGE: &str = "usage: tt-perf prepare <app-root> <trace.json> <repo-root>
        tt-perf measure <app-root> <trace.json> <report.json> <repo-root>";
@@ -125,7 +125,10 @@ async fn prepare(root: &Path, trace: &Trace, repo: &Path) -> Result<(), String> 
     let plan = Plan::new(&trace.previous_launch)?;
     replay(&window, &trace.previous_launch, &plan, None)
         .await
-        .map_err(|error| format!("previous launch: {error}"))
+        .map_err(|error| format!("previous launch: {error}"))?;
+    app.state::<std::sync::Arc<crate::app::AppState>>()
+        .shutdown_storage();
+    Ok(())
 }
 
 /// The launch's step opens before the backend starts; the replay's plan is settled before it.

@@ -163,6 +163,11 @@ pub(in crate::app::composition) async fn open_and_migrate_sqlite_library(
                     "Completed lossless flat-to-SQLite primary storage migration"
                 );
                 cleanup_migrated_flat_structured_files(&data_root);
+                // Flush the one-time bulk migration WAL back into `library.db` so
+                // subsequent cold starts do not inherit a multi-megabyte WAL recovery.
+                if let Err(error) = library.checkpoint_truncate(false) {
+                    tracing::warn!("Failed to truncate SQLite WAL after migration: {error}");
+                }
             }
         }
         Ok(library)

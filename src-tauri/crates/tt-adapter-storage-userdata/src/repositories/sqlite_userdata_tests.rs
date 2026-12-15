@@ -216,11 +216,41 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
     assert_eq!(chats[0].chat_items, 5);
     assert_eq!(chats[0].last_message, "Full last line");
 
+    // Mark row with a sentinel timestamp so we prove `find_all(true)` serves directly
+    // from `shallow_json` without re-parsing the PNG or rewriting the `characters` row.
+    lib.write_async(|conn| {
+        conn.execute(
+            "UPDATE characters SET updated_at_ms = 42 WHERE avatar = 'Alice.png'",
+            [],
+        )
+        .expect("set sentinel updated_at_ms");
+        Ok(())
+    })
+    .await
+    .expect("update sentinel");
+
     let shallow_list = repo.find_all(true).await.expect("find all shallow");
     assert_eq!(shallow_list.len(), 1);
     assert!(shallow_list[0].shallow);
     assert_eq!(shallow_list[0].chat_size, 2048);
     assert_eq!(shallow_list[0].date_last_chat, 1_700_000_000_000);
+
+    let updated_at: i64 = lib
+        .read_async(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT updated_at_ms FROM characters WHERE avatar = 'Alice.png'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read updated_at_ms"))
+        })
+        .await
+        .expect("read sentinel");
+    assert_eq!(
+        updated_at, 42,
+        "find_all(true) must hit SQLite shallow_json without rewriting characters"
+    );
 
     // Cache serialized JSON pointer identity check.
     let (shared, cached) = repo

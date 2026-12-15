@@ -94,5 +94,8 @@ pub(super) fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunE
                 tracing::warn!("Failed to shut down LAN Sync cleanly: {}", error);
             }
         });
+        if matches!(event, tauri::RunEvent::Exit) {
+            state.shutdown_storage();
+        }
     }
 }
