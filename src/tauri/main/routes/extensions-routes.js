@@ -1,6 +1,11 @@
 import { getSillyTavernLocale } from '../adapters/st/sillytavern-i18n.js';
 import { registerPostShims } from './route-helpers.js';
 
+function parseJobId(value) {
+    const jobId = String(value || '').trim();
+    return jobId || '';
+}
+
 export function registerExtensionRoutes(router, context, responses) {
     const { jsonResponse } = responses;
 
@@ -74,4 +79,45 @@ export function registerExtensionRoutes(router, context, responses) {
             response: () => new Response(null, { status: 204 }),
         },
     ]);
+
+    // Thin compatibility shims for `/api/extensions/data-migration/*` delegating to native archive IPC commands.
+    router.post('/api/extensions/data-migration/import', async () => {
+        const result = await context.safeInvoke('import_data_archive_from_picker');
+        return jsonResponse({ ok: true, ...result });
+    });
+
+    router.post('/api/extensions/data-migration/export', async () => {
+        const jobId = parseJobId(await context.safeInvoke('start_export_data_archive'));
+        if (!jobId) {
+            return jsonResponse({ error: 'Export job id is missing' }, 500);
+        }
+        return jsonResponse({ ok: true, job_id: jobId });
+    });
+
+    router.post('/api/extensions/data-migration/export/save', async ({ body }) => {
+        const jobId = parseJobId(body?.job_id);
+        if (!jobId) {
+            return jsonResponse({ error: 'Missing job id' }, 400);
+        }
+        const result = await context.safeInvoke('save_export_data_archive', { job_id: jobId });
+        return jsonResponse({ ok: true, delivered: result.delivered });
+    });
+
+    router.get('/api/extensions/data-migration/job', async ({ url }) => {
+        const jobId = parseJobId(url?.searchParams?.get('id'));
+        if (!jobId) {
+            return jsonResponse({ error: 'Missing job id' }, 400);
+        }
+        const status = await context.safeInvoke('get_data_archive_job_status', { job_id: jobId });
+        return jsonResponse(status || {});
+    });
+
+    router.post('/api/extensions/data-migration/job/cancel', async ({ body }) => {
+        const jobId = parseJobId(body?.job_id);
+        if (!jobId) {
+            return jsonResponse({ error: 'Missing job id' }, 400);
+        }
+        await context.safeInvoke('cancel_data_archive_job', { job_id: jobId });
+        return jsonResponse({ ok: true });
+    });
 }
