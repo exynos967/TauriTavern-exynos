@@ -82,33 +82,32 @@ function isNativeActionContent(control) {
     return control.localName !== 'label' && Boolean(control.parentElement?.closest('button,a[href],summary'));
 }
 
-/**
- * @param {Element} control
- * @param {boolean} [interactable]
- */
-function needsLegacyActivation(control, interactable = isKeyboardInteractable(control)) {
-    return interactable && !control.matches(nativeControls)
+/** @param {Element} control */
+function allowsLegacySemantics(control) {
+    return !control.matches(nativeControls)
         && !control.classList.contains(CONTROL_SHELL_CLASS) && !isEditable(control) && !isNativeActionContent(control);
+}
+
+/** @param {Element} control */
+function needsLegacyActivation(control) {
+    return isKeyboardInteractable(control) && allowsLegacySemantics(control);
 }
 
 /**
  * @param {Element} control
- * @param {boolean} [interactable]
+ * @param {boolean} interactable
  */
 function getFallbackRole(control, interactable) {
     // Add semantics only to the neutral elements used by the old markup. This
     // leaves labels, headings, images and native controls with their own meaning.
     const tag = control.localName;
-    if ((tag !== 'div' && tag !== 'span' && tag !== 'i' && !(tag === 'a' && !control.hasAttribute('href')))
-        || control.classList.contains(CONTROL_SHELL_CLASS)
-        || isEditable(control) || isNativeActionContent(control)) return null;
+    if (tag !== 'div' && tag !== 'span' && tag !== 'i' && tag !== 'a') return null;
     // Menu groups are layout, even when an extension opts the wrapper into focus.
     if (control.matches('#extensionsMenu .extension_container')) return null;
     for (const [selector, role] of structuralRoles) {
         if (control.matches(selector)) return role;
     }
-    const isInteractable = interactable ?? isKeyboardInteractable(control);
-    return isInteractable && !control.matches(rowSelectors) ? 'button' : null;
+    return interactable && !control.matches(rowSelectors) ? 'button' : null;
 }
 
 /** @param {Element} control */
@@ -116,8 +115,11 @@ function syncControl(control) {
     const interactable = isKeyboardInteractable(control);
     const previousRole = inferredRoles.get(control);
     const currentRole = control.getAttribute('role');
-    const fallbackRole = getFallbackRole(control, interactable);
-    if (!control.hasAttribute('role') || currentRole === previousRole) {
+    const infer = currentRole === null || currentRole === previousRole;
+    // Both role and keyboard activation depend on the same editable/native ancestors.
+    const eligible = (interactable || (infer && control.matches(structuralSelectors))) && allowsLegacySemantics(control);
+    if (infer) {
+        const fallbackRole = eligible ? getFallbackRole(control, interactable) : null;
         if (fallbackRole) {
             if (currentRole !== fallbackRole) control.setAttribute('role', fallbackRole);
             inferredRoles.set(control, fallbackRole);
@@ -133,7 +135,7 @@ function syncControl(control) {
     if (!control.classList.contains(INTERACTABLE_CONTROL_CLASS)) {
         control.classList.add(INTERACTABLE_CONTROL_CLASS);
     }
-    if (!needsLegacyActivation(control, true)) {
+    if (!eligible) {
         if (addedTabIndices.has(control) && control.getAttribute('tabindex') === '0') {
             control.removeAttribute('tabindex');
         }
@@ -253,7 +255,7 @@ export function initLegacyControls() {
         if (event.key === 'Enter') {
             event.preventDefault();
             target.click();
-        } else if (target.localName === 'label' || (target.getAttribute('role') ?? getFallbackRole(target)) === 'button') {
+        } else if (target.localName === 'label' || (target.getAttribute('role') ?? getFallbackRole(target, true)) === 'button') {
             event.preventDefault();
             if (!event.repeat) spaceTarget = target;
         }
