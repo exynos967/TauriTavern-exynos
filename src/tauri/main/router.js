@@ -17,6 +17,7 @@ function normalizeWildcardPrefix(path) {
 export function createRouteRegistry() {
     const routes = new Map();
     const wildcardRoutes = [];
+    const lazyGroups = [];
 
     function register(method, path, handler, { body = 'json' } = {}) {
         const wildcardPrefix = normalizeWildcardPrefix(path);
@@ -31,6 +32,23 @@ export function createRouteRegistry() {
         }
 
         routes.set(makeRouteKey(method, path), { handler, body });
+    }
+
+    function matchLazyGroup(method, path) {
+        const normalizedMethod = String(method || 'GET').toUpperCase();
+        const normalizedPath = String(path || '');
+        for (const group of lazyGroups) {
+            if (group.loaded) continue;
+            for (const entry of group.entries) {
+                if (entry.method !== '*' && entry.method !== normalizedMethod) {
+                    continue;
+                }
+                if (entry.prefix !== null ? normalizedPath.startsWith(entry.prefix) : normalizedPath === entry.path) {
+                    return { group, body: entry.body };
+                }
+            }
+        }
+        return null;
     }
 
     function findWildcardHandler(method, path) {
@@ -86,7 +104,7 @@ export function createRouteRegistry() {
         };
     }
 
-    return {
+    const api = {
         get(path, handler, options) {
             register('GET', path, handler, options);
         },
@@ -96,17 +114,61 @@ export function createRouteRegistry() {
         all(path, handler, options) {
             register('*', path, handler, options);
         },
+        lazy(entries, loadFn) {
+            const group = {
+                entries: entries.map(({ method = 'POST', path, body = 'json' }) => ({
+                    method: String(method || '*').toUpperCase(),
+                    path: String(path || ''),
+                    prefix: normalizeWildcardPrefix(path),
+                    body,
+                })),
+                loaded: false,
+                inflight: null,
+                async ensureLoaded() {
+                    if (this.loaded) return;
+                    if (!this.inflight) {
+                        this.inflight = Promise.resolve()
+                            .then(() => loadFn(api))
+                            .then(() => {
+                                this.loaded = true;
+                            })
+                            .finally(() => {
+                                this.inflight = null;
+                            });
+                    }
+                    await this.inflight;
+                },
+            };
+            lazyGroups.push(group);
+        },
         bodyMode(method, path) {
-            return resolve(method, path)?.body ?? 'json';
+            const canonical = LEGACY_API_PATHS.get(path) ?? path;
+            const exact = routes.get(makeRouteKey(method, canonical)) ?? routes.get(makeRouteKey('*', canonical));
+            if (exact) {
+                return exact.body;
+            }
+            const lazyMatch = matchLazyGroup(method, canonical);
+            if (lazyMatch) {
+                return lazyMatch.body;
+            }
+            return resolve(method, canonical)?.body ?? 'json';
         },
         canHandle(method, path) {
             const normalizedMethod = String(method || 'GET').toUpperCase();
-            const normalizedPath = String(path || '');
-            return resolve(normalizedMethod, normalizedPath) !== null;
+            const normalizedPath = LEGACY_API_PATHS.get(String(path || '')) ?? String(path || '');
+            return resolve(normalizedMethod, normalizedPath) !== null
+                || matchLazyGroup(normalizedMethod, normalizedPath) !== null;
         },
         async handle(request) {
             const normalizedMethod = String(request.method || 'GET').toUpperCase();
             const normalizedPath = String(request.path || '');
+            const canonical = LEGACY_API_PATHS.get(normalizedPath) ?? normalizedPath;
+            if (!routes.has(makeRouteKey(normalizedMethod, canonical)) && !routes.has(makeRouteKey('*', canonical))) {
+                const lazyMatch = matchLazyGroup(normalizedMethod, canonical);
+                if (lazyMatch) {
+                    await lazyMatch.group.ensureLoaded();
+                }
+            }
             const resolved = resolve(normalizedMethod, normalizedPath);
             if (resolved) {
                 return resolved.handler({ ...request, wildcard: resolved.wildcard });
@@ -115,4 +177,5 @@ export function createRouteRegistry() {
             return null;
         },
     };
+    return api;
 }

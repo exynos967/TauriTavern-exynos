@@ -14,13 +14,44 @@ import { registerSearchRoutes } from './search-routes.js';
 import { registerStatsRoutes } from './stats-routes.js';
 import { registerWorldInfoRoutes } from './worldinfo-routes.js';
 import { registerContentRoutes } from './content-routes.js';
-import { registerAssetsRoutes } from './assets-routes.js';
-import { registerSdRoutes } from './sd-routes.js';
-import { registerTranslateRoutes } from './translate-routes.js';
-import { registerTtsRoutes } from './tts-routes.js';
-import { registerVectorRoutes } from './vector-routes.js';
-import { registerSpriteRoutes } from './sprite-routes.js';
-import { registerCorsProxyRoutes } from './cors-proxy-routes.js';
+
+const TTS_POST_ROUTES = [
+    '/api/azure/list',
+    '/api/azure/generate',
+    '/api/google/list-voices',
+    '/api/google/generate-voice',
+    '/api/google/list-native-voices',
+    '/api/google/generate-native-tts',
+    '/api/novelai/generate-voice',
+    '/api/openai/generate-voice',
+    '/api/openai/custom/generate-voice',
+    '/api/openai/electronhub/models',
+    '/api/openai/electronhub/generate-voice',
+    '/api/openai/chutes/generate-voice',
+    '/api/speech/elevenlabs/voices',
+    '/api/speech/elevenlabs/voice-settings',
+    '/api/speech/elevenlabs/synthesize',
+    '/api/speech/elevenlabs/history',
+    '/api/speech/elevenlabs/history-audio',
+    '/api/speech/elevenlabs/voices/add',
+    '/api/speech/pollinations/voices',
+    '/api/speech/pollinations/generate',
+    '/api/volcengine/generate-voice',
+    '/api/tts/grok/voices',
+    '/api/tts/grok/generate',
+    '/api/tts/mimo/generate',
+    '/api/minimax/generate-voice',
+].map(path => ({ method: 'POST', path }));
+
+const VECTOR_POST_ROUTES = [
+    '/api/vector/*',
+    '/api/openai/chutes/models/embedding',
+    '/api/openai/nanogpt/models/embedding',
+    '/api/openai/siliconflow/models/embedding',
+    '/api/openai/workers-ai/models/embedding',
+    '/api/openrouter/models/embedding',
+    '/api/backends/kobold/embed',
+].map(path => ({ method: 'POST', path }));
 
 export function registerRoutes(router, context, responses) {
     const generation = createGenerationSessions(context);
@@ -33,18 +64,52 @@ export function registerRoutes(router, context, responses) {
     registerChatRoutes(router, context, responses);
     registerBackupsRoutes(router, context, responses);
     registerContentRoutes(router, context, responses);
-    registerAssetsRoutes(router, context, responses);
     registerWorldInfoRoutes(router, context, responses);
     registerAiRoutes(router, context, responses, generation);
     registerTextCompletionRoutes(router, context, responses, generation);
     registerTokenizerRoutes(router, context, responses);
-    registerVectorRoutes(router, context, responses);
-    registerSpriteRoutes(router, context, responses);
     registerProviderRoutes(router, context, responses);
     registerSearchRoutes(router, context, responses);
-    registerSdRoutes(router, context, responses);
-    registerTranslateRoutes(router, context, responses);
-    registerTtsRoutes(router, context, responses);
     registerStatsRoutes(router, context, responses);
-    registerCorsProxyRoutes(router, context);
+
+    // Cold-path third-party / optional routes load lazily on first prefix hit so
+    // startup bundles stay lean while preserving 100% of `/api/*` and `/proxy/*` contracts.
+    router.lazy(
+        [
+            { method: 'POST', path: '/api/assets/get' },
+            { method: 'POST', path: '/api/assets/delete' },
+            { method: 'POST', path: '/api/assets/character' },
+            { method: 'POST', path: '/api/assets/download' },
+        ],
+        async r => (await import('./assets-routes.js')).registerAssetsRoutes(r, context, responses),
+    );
+    router.lazy(
+        [{ method: 'POST', path: '/api/sd/*' }],
+        async r => (await import('./sd-routes.js')).registerSdRoutes(r, context, responses),
+    );
+    router.lazy(
+        [{ method: 'POST', path: '/api/translate/*' }],
+        async r => (await import('./translate-routes.js')).registerTranslateRoutes(r, context, responses),
+    );
+    router.lazy(
+        TTS_POST_ROUTES,
+        async r => (await import('./tts-routes.js')).registerTtsRoutes(r, context, responses),
+    );
+    router.lazy(
+        VECTOR_POST_ROUTES,
+        async r => (await import('./vector-routes.js')).registerVectorRoutes(r, context, responses),
+    );
+    router.lazy(
+        [
+            { method: 'GET', path: '/api/sprites/get' },
+            { method: 'POST', path: '/api/sprites/upload' },
+            { method: 'POST', path: '/api/sprites/upload-zip' },
+            { method: 'POST', path: '/api/sprites/delete' },
+        ],
+        async r => (await import('./sprite-routes.js')).registerSpriteRoutes(r, context, responses),
+    );
+    router.lazy(
+        [{ method: '*', path: '/proxy/*', body: 'none' }],
+        async r => (await import('./cors-proxy-routes.js')).registerCorsProxyRoutes(r, context),
+    );
 }
