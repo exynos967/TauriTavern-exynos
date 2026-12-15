@@ -538,8 +538,23 @@ const CLASS_TOKEN_RE = /\.([\w-]+)/g;
 const BR_TAG_RE = /<br\/>/g;
 const CLOSING_TAG_RE = /<\//g;
 const MAX_DECODED_STYLE_CACHE = 128;
+// Count both the URL-encoded key and the sanitized CSS in UTF-16 code units.
+const MAX_DECODED_STYLE_CHARS = 1024 * 1024;
 /** @type {Map<string, string>} */
 const decodedStyleCache = new Map();
+let decodedStyleChars = 0;
+
+function cacheDecodedStyle(key, rendered) {
+    const cost = key.length + rendered.length;
+    if (cost > MAX_DECODED_STYLE_CHARS) return;
+    for (const [oldKey, oldStyle] of decodedStyleCache) {
+        if (decodedStyleCache.size < MAX_DECODED_STYLE_CACHE && decodedStyleChars + cost <= MAX_DECODED_STYLE_CHARS) break;
+        decodedStyleCache.delete(oldKey);
+        decodedStyleChars -= oldKey.length + oldStyle.length;
+    }
+    decodedStyleCache.set(key, rendered);
+    decodedStyleChars += cost;
+}
 
 function sanitizeSimpleSelector(selector) {
     return selector.split(/\s+/).map((part) => part.replace(CLASS_TOKEN_RE, (match, className) => (
@@ -629,13 +644,7 @@ export function decodeStyleTags(text, { prefix } = { prefix: '.mes_text ' }) {
             // The CSS is placed into HTML as text, so it must not be able to end the style element
             const styleText = css.stringify(ast).replace(CLOSING_TAG_RE, '<\\/');
             const rendered = `<style>${styleText}</style>`;
-            if (decodedStyleCache.size >= MAX_DECODED_STYLE_CACHE) {
-                const oldestKey = decodedStyleCache.keys().next().value;
-                if (oldestKey !== undefined) {
-                    decodedStyleCache.delete(oldestKey);
-                }
-            }
-            decodedStyleCache.set(cacheKey, rendered);
+            cacheDecodedStyle(cacheKey, rendered);
             return rendered;
         } catch (error) {
             return `CSS ERROR: ${error}`;
