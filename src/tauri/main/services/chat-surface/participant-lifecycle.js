@@ -2,15 +2,7 @@
 
 import { requireMessageContent } from './message-residency.js';
 import { errorWithCause } from './fault-authority.js';
-
-/** @param {unknown} value @returns {value is PromiseLike<unknown>} */
-function isThenable(value) {
-    return Boolean(
-        value
-        && (typeof value === 'object' || typeof value === 'function')
-        && typeof /** @type {{ then?: unknown }} */ (value).then === 'function'
-    );
-}
+import { isThenable } from './resource-lease.js';
 
 /** @param {unknown} result @param {string} label */
 function requireNoReturn(result, label) {

@@ -1,7 +1,7 @@
 // @ts-check
 
-/** @param {unknown} value */
-function isThenable(value) {
+/** @param {unknown} value @returns {value is PromiseLike<unknown>} */
+export function isThenable(value) {
     return Boolean(
         value
         && (typeof value === 'object' || typeof value === 'function')
