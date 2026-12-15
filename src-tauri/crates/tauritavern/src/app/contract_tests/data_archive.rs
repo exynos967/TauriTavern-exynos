@@ -27,6 +27,7 @@ fn an_archive_whose_settings_cannot_be_split_leaves_the_target_as_it_was() {
         prepare_user_data: prepare_imported_user_data,
         read_personas: tt_adapter_media::persona_cards::read_personas,
         export_user_structured_files: None,
+        validate_staged_sqlite: None,
         finalize_imported_storage: None,
     };
 
@@ -100,6 +101,9 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
                 tt_adapter_media::persona_cards::read_personas,
             )
         })),
+        validate_staged_sqlite: Some(Arc::new(
+            tt_adapter_storage_core::sqlite::verify_sqlite_file_integrity,
+        )),
         finalize_imported_storage: Some(Arc::new(move |d_root, has_sqlite_db| {
             if has_sqlite_db {
                 import_lib.reopen_and_verify()
@@ -163,4 +167,203 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
     let exported_chat =
         std::io::read_to_string(reader.by_name("chats/Alice/chat1.jsonl").unwrap()).unwrap();
     assert!(exported_chat.contains("Hello from flat backup"));
+}
+
+#[test]
+fn sqlite_archive_import_validates_in_staging_and_rolls_back_on_corrupt_future_or_publish_failure()
+{
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tt_adapter_storage_core::sqlite::schema::SCHEMA_VERSION;
+    use tt_adapter_storage_core::sqlite::{
+        SqliteLibrary, map_sqlite_error, verify_sqlite_file_integrity,
+    };
+    use tt_domain::errors::DomainError;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_root = temp.path().join("data");
+    std::fs::create_dir_all(data_root.join("default-user")).unwrap();
+
+    // Seed an existing live SQLite library with a sentinel theme row.
+    let library = SqliteLibrary::open(&data_root).expect("open live sqlite");
+    library
+        .with_write(|conn| {
+            conn.execute(
+                "INSERT INTO themes (name, raw_json, updated_at_ms) VALUES ('LiveSentinel', '{\"live\":true}', 1)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed sentinel theme", e))?;
+            Ok(())
+        })
+        .expect("seed sentinel");
+
+    let assert_sentinel_intact = |lib: &SqliteLibrary| {
+        let raw: String = lib
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT raw_json FROM themes WHERE name = 'LiveSentinel'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("read sentinel", e))
+            })
+            .expect("live sentinel must remain intact and queryable");
+        assert_eq!(raw, r#"{"live":true}"#);
+    };
+
+    let build_archive_with_db = |zip_path: &std::path::Path, db_bytes: &[u8]| {
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        archive.start_file("_tauritavern/library.db", opts).unwrap();
+        archive.write_all(db_bytes).unwrap();
+        archive.start_file("default-user/note.txt", opts).unwrap();
+        archive.write_all(b"archive-note").unwrap();
+        archive.finish().unwrap();
+    };
+
+    let make_executor = |lib: Arc<SqliteLibrary>| FileDataArchiveExecutor {
+        prepare_user_data: prepare_imported_user_data,
+        read_personas: tt_adapter_media::persona_cards::read_personas,
+        export_user_structured_files: None,
+        validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
+        finalize_imported_storage: Some(Arc::new(move |_d_root, has_sqlite_db| {
+            assert!(has_sqlite_db);
+            lib.reopen_and_verify()
+        })),
+    };
+
+    // 1. Corrupt `library.db` inside archive must fail in staging before touching live data.
+    let corrupt_zip = temp.path().join("corrupt-db.zip");
+    build_archive_with_db(&corrupt_zip, b"not-a-valid-sqlite-database-at-all");
+    library
+        .close_all_connections()
+        .expect("close before import");
+    let failure = make_executor(Arc::clone(&library))
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: corrupt_zip,
+                workspace_root: temp.path().join("ws-corrupt"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .err()
+        .expect("corrupt library.db must fail");
+    assert!(matches!(failure.error, DomainError::InvalidData(_)));
+    assert!(!failure.local_applied.changed());
+    assert!(!data_root.join("default-user/note.txt").exists());
+    assert_sentinel_intact(&library);
+
+    // 2. Future schema version (`SCHEMA_VERSION + 1`) must fail in staging before touching live data.
+    let future_src_dir = temp.path().join("future-db-src");
+    let future_lib = SqliteLibrary::open(&future_src_dir).expect("open future src");
+    future_lib
+        .with_write(|conn| {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .map_err(|e| map_sqlite_error("bump user_version", e))
+        })
+        .expect("set future version");
+    future_lib
+        .close_all_connections()
+        .expect("close future src");
+    let future_bytes = std::fs::read(future_src_dir.join("_tauritavern/library.db")).unwrap();
+    let future_zip = temp.path().join("future-db.zip");
+    build_archive_with_db(&future_zip, &future_bytes);
+
+    library
+        .close_all_connections()
+        .expect("close before import");
+    let failure = make_executor(Arc::clone(&library))
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: future_zip,
+                workspace_root: temp.path().join("ws-future"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .err()
+        .expect("future schema version must fail");
+    assert!(matches!(failure.error, DomainError::InvalidData(_)));
+    assert!(!failure.local_applied.changed());
+    assert_sentinel_intact(&library);
+
+    // 3. Valid staged DB whose publish verification fails mid-publish must roll back live library.db
+    //    byte-for-byte and reopen the original live DB cleanly.
+    let valid_src_dir = temp.path().join("valid-db-src");
+    let valid_lib = SqliteLibrary::open(&valid_src_dir).expect("open valid src");
+    valid_lib
+        .with_write(|conn| {
+            conn.execute(
+                "INSERT INTO themes (name, raw_json, updated_at_ms) VALUES ('ImportedOnly', '{\"imported\":true}', 2)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed imported theme", e))?;
+            Ok(())
+        })
+        .expect("seed imported theme");
+    valid_lib.close_all_connections().expect("close valid src");
+    let valid_bytes = std::fs::read(valid_src_dir.join("_tauritavern/library.db")).unwrap();
+    let valid_zip = temp.path().join("valid-db.zip");
+    build_archive_with_db(&valid_zip, &valid_bytes);
+
+    let fail_first_finalize = Arc::new(AtomicBool::new(true));
+    let finalize_calls = Arc::new(AtomicUsize::new(0));
+    let fail_flag = Arc::clone(&fail_first_finalize);
+    let call_counter = Arc::clone(&finalize_calls);
+    let rollback_lib = Arc::clone(&library);
+    let failing_publish_executor = FileDataArchiveExecutor {
+        prepare_user_data: prepare_imported_user_data,
+        read_personas: tt_adapter_media::persona_cards::read_personas,
+        export_user_structured_files: None,
+        validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
+        finalize_imported_storage: Some(Arc::new(move |_d_root, _has_sqlite_db| {
+            call_counter.fetch_add(1, Ordering::SeqCst);
+            if fail_flag.swap(false, Ordering::SeqCst) {
+                return Err(DomainError::InternalError(
+                    "injected publish verification failure".to_string(),
+                ));
+            }
+            rollback_lib.reopen_and_verify()
+        })),
+    };
+
+    library
+        .close_all_connections()
+        .expect("close before publish failure test");
+    let failure = failing_publish_executor
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: valid_zip,
+                workspace_root: temp.path().join("ws-rollback"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .err()
+        .expect("injected publish failure must fail and roll back");
+    assert!(
+        failure
+            .error
+            .to_string()
+            .contains("injected publish verification failure")
+    );
+    assert!(finalize_calls.load(Ordering::SeqCst) >= 2);
+    assert_sentinel_intact(&library);
+
+    // Ensure the rolled-back imported theme is NOT present in live DB.
+    let imported_count: i64 = library
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM themes WHERE name = 'ImportedOnly'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("check rolled back theme", e))
+        })
+        .unwrap();
+    assert_eq!(imported_count, 0);
 }

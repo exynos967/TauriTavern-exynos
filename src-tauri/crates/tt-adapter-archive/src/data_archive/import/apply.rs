@@ -102,25 +102,16 @@ fn apply_directory_recursive(
             continue;
         }
 
-        // Never import stale SQLite sidecar files; when replacing `library.db`, strip
-        // any existing sidecars on the destination so WAL recovery cannot corrupt it.
+        // Never import stale SQLite sidecar files, and defer `library.db` itself to the
+        // dedicated rollback-protected publish step after all other overlay files succeed.
         if let Some(name) = entry.file_name().to_str()
             && target_directory.file_name().and_then(|n| n.to_str()) == Some("_tauritavern")
-        {
-            if matches!(
+            && matches!(
                 name,
-                "library.db-wal" | "library.db-shm" | "library.db-journal"
-            ) {
-                continue;
-            }
-            if name == "library.db" {
-                for sidecar in ["library.db-wal", "library.db-shm", "library.db-journal"] {
-                    let p = target_directory.join(sidecar);
-                    if p.exists() {
-                        let _ = fs::remove_file(&p);
-                    }
-                }
-            }
+                "library.db" | "library.db-wal" | "library.db-shm" | "library.db-journal"
+            )
+        {
+            continue;
         }
 
         if let Some(parent) = target_path.parent()
@@ -391,6 +382,133 @@ fn cleanup_temp_file(temp_path: &Path) {
             error
         );
     }
+}
+
+fn remove_sqlite_sidecars(private_root: &Path) {
+    for sidecar in ["library.db-wal", "library.db-shm", "library.db-journal"] {
+        let p = private_root.join(sidecar);
+        if p.exists() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+/// Atomically publishes a pre-validated staged `library.db` into `data_root/_tauritavern/library.db`
+/// while preserving the previous `library.db` until `finalize` succeeds.
+///
+/// On cancellation, swap failure, or `finalize` failure, the previous `library.db` is restored
+/// byte-for-byte and reopened via `finalize(data_root, true)` so live storage stays intact.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publish_sqlite_with_rollback(
+    staged_sqlite_path: &Path,
+    data_root: &Path,
+    report_progress: &mut dyn FnMut(&str, f32, &str),
+    is_cancelled: &dyn Fn() -> bool,
+    local_applied: &mut DataArchiveLocalMutationSummary,
+    finalize: Option<&super::FinalizeImportedStorageFn>,
+) -> Result<(), DomainError> {
+    ensure_not_cancelled(is_cancelled)?;
+
+    let source_size = staged_sqlite_path
+        .metadata()
+        .map_err(|error| internal_error("Failed to read staged library.db metadata", error))?
+        .len();
+    let private_root = data_root.join("_tauritavern");
+    if !private_root.exists() {
+        fs::create_dir_all(&private_root)
+            .map_err(|error| internal_error("Failed to create _tauritavern directory", error))?;
+    }
+
+    let live_db = private_root.join("library.db");
+    let staged_sibling = overlay_temp_path(&live_db);
+    let mut copy_buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let mut progress = ByteProgress::new(source_size, 99.0, 99.5);
+
+    match fs::rename(staged_sqlite_path, &staged_sibling) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            copy_file_to_temp(
+                staged_sqlite_path,
+                &staged_sibling,
+                &mut copy_buffer,
+                &mut progress,
+                report_progress,
+                is_cancelled,
+            )?;
+        }
+        Err(error) => {
+            return Err(internal_error(
+                "Failed to stage library.db beside target",
+                error,
+            ));
+        }
+    }
+
+    if let Err(error) = ensure_not_cancelled(is_cancelled) {
+        cleanup_temp_file(&staged_sibling);
+        return Err(error);
+    }
+
+    let rollback_db = overlay_temp_path(&live_db);
+    let had_previous = live_db.is_file();
+    if had_previous && let Err(error) = fs::rename(&live_db, &rollback_db) {
+        cleanup_temp_file(&staged_sibling);
+        return Err(internal_error(
+            "Failed to preserve existing library.db before import publish",
+            error,
+        ));
+    }
+
+    remove_sqlite_sidecars(&private_root);
+
+    if let Err(error) = fs::rename(&staged_sibling, &live_db) {
+        cleanup_temp_file(&staged_sibling);
+        if had_previous && let Err(restore_err) = fs::rename(&rollback_db, &live_db) {
+            local_applied.mark_target_changed();
+            return Err(DomainError::InternalError(format!(
+                "Failed to publish imported library.db: {error}; restoring previous library.db failed: {restore_err}; previous database remains at {}",
+                rollback_db.display()
+            )));
+        }
+        if let Some(f) = finalize {
+            let _ = f(data_root, true);
+        }
+        return Err(internal_error(
+            "Failed to publish imported library.db",
+            error,
+        ));
+    }
+
+    let finalize_result = if let Some(f) = finalize {
+        f(data_root, true)
+    } else {
+        Ok(())
+    };
+
+    if let Err(error) = finalize_result {
+        // Restore previous library.db byte-for-byte and reopen it cleanly.
+        remove_sqlite_sidecars(&private_root);
+        let _ = fs::remove_file(&live_db);
+        if had_previous {
+            if let Err(restore_err) = fs::rename(&rollback_db, &live_db) {
+                local_applied.mark_target_changed();
+                return Err(DomainError::InternalError(format!(
+                    "Imported library.db verification failed: {error}; restoring previous library.db failed: {restore_err}; previous database remains at {}",
+                    rollback_db.display()
+                )));
+            }
+            if let Some(f) = finalize {
+                let _ = f(data_root, true);
+            }
+        }
+        return Err(error);
+    }
+
+    if had_previous {
+        cleanup_temp_file(&rollback_db);
+    }
+    local_applied.record_file_written(source_size);
+    Ok(())
 }
 
 #[cfg(test)]

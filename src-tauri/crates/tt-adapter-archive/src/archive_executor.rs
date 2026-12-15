@@ -15,6 +15,7 @@ use crate::data_archive::{
 
 pub type StructuredUserBackupExporter =
     Arc<dyn Fn(&Path, bool) -> Result<Vec<(String, Vec<u8>)>, DomainError> + Send + Sync>;
+pub type StagedSqliteValidator = Arc<dyn Fn(&Path) -> Result<(), DomainError> + Send + Sync>;
 pub type ImportedStorageFinalizer =
     Arc<dyn Fn(&Path, bool) -> Result<(), DomainError> + Send + Sync>;
 
@@ -26,6 +27,9 @@ pub struct FileDataArchiveExecutor {
     /// (`settings.json`, `chats/*.jsonl`, `group chats/*.jsonl`, `worlds/*.json`, etc.)
     /// into SillyTavern-compatible user backup archives.
     pub export_user_structured_files: Option<StructuredUserBackupExporter>,
+    /// Optional standalone validator executed on a staged archive `library.db` BEFORE
+    /// touching the live data directory (format, schema version, quick_check, core tables).
+    pub validate_staged_sqlite: Option<StagedSqliteValidator>,
     /// Optional post-overlay storage hook called while the maintenance lock is held:
     /// verifies replaced `library.db` (`has_sqlite_db == true`) or atomically imports
     /// legacy flat files into SQLite and removes shadow copies (`has_sqlite_db == false`).
@@ -46,6 +50,7 @@ impl DataArchiveExecutor for FileDataArchiveExecutor {
             report_progress,
             is_cancelled,
             self.prepare_user_data,
+            self.validate_staged_sqlite.as_deref(),
             self.finalize_imported_storage.as_deref(),
         )?;
 

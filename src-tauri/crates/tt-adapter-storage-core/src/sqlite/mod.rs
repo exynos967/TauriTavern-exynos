@@ -141,6 +141,12 @@ pub fn verify_sqlite_file_integrity(db_path: &Path) -> Result<(), DomainError> {
     let user_version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| map_sqlite_error("Failed to read staged SQLite user_version", error))?;
+    if user_version < 1 {
+        return Err(DomainError::InvalidData(format!(
+            "Uninitialized or invalid SQLite schema version {}",
+            user_version
+        )));
+    }
     if user_version > schema::SCHEMA_VERSION {
         return Err(DomainError::InvalidData(format!(
             "Unsupported SQLite schema version {} (max supported: {})",
@@ -157,29 +163,32 @@ pub fn verify_sqlite_file_integrity(db_path: &Path) -> Result<(), DomainError> {
             status
         )));
     }
-    // Ensure required core tables exist when schema has been initialized.
-    if user_version > 0 {
-        for required_table in ["schema_meta", "chats", "chat_messages", "settings_sections"] {
-            let exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                    [required_table],
-                    |row| row.get(0),
-                )
-                .map(Some)
-                .or_else(|err| match err {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    other => Err(other),
-                })
-                .map_err(|error| {
-                    map_sqlite_error("Failed to inspect staged SQLite schema", error)
-                })?;
-            if exists.is_none() {
-                return Err(DomainError::InvalidData(format!(
-                    "Staged SQLite database is missing required table '{}'",
-                    required_table
-                )));
-            }
+    for required_table in [
+        "schema_meta",
+        "chats",
+        "chat_messages",
+        "chat_store_kv",
+        "settings_sections",
+        "world_infos",
+        "characters",
+    ] {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [required_table],
+                |row| row.get(0),
+            )
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(|error| map_sqlite_error("Failed to inspect staged SQLite schema", error))?;
+        if exists.is_none() {
+            return Err(DomainError::InvalidData(format!(
+                "Staged SQLite database is missing required table '{}'",
+                required_table
+            )));
         }
     }
     Ok(())
@@ -547,20 +556,42 @@ impl SqliteLibrary {
 
     /// Reopens the writer connection and runs `PRAGMA quick_check` to validate
     /// database integrity (e.g. after Archive/Sync replacement).
+    ///
+    /// On failure, no broken handle is stored in `self.writer` so callers on
+    /// Windows can immediately roll back `library.db` and reopen the previous file.
     pub fn reopen_and_verify(&self) -> Result<(), DomainError> {
-        self.with_write(|conn| {
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| DomainError::InternalError("SQLite writer mutex poisoned".to_string()))?;
+        if guard.is_none() {
+            let conn = open_writer_connection(&self.db_path)?;
             let status: String = conn
                 .pragma_query_value(None, "quick_check", |row| row.get(0))
                 .map_err(|error| map_sqlite_error("Failed to run SQLite quick_check", error))?;
-            if status.eq_ignore_ascii_case("ok") {
-                Ok(())
-            } else {
-                Err(DomainError::InvalidData(format!(
+            if !status.eq_ignore_ascii_case("ok") {
+                drop(conn);
+                return Err(DomainError::InvalidData(format!(
                     "SQLite integrity check failed: {}",
                     status
-                )))
+                )));
             }
-        })
+            *guard = Some(conn);
+            self.reopen_epoch.fetch_add(1, Ordering::Release);
+            return Ok(());
+        }
+        let conn = guard.as_ref().expect("writer connection initialized");
+        let status: String = conn
+            .pragma_query_value(None, "quick_check", |row| row.get(0))
+            .map_err(|error| map_sqlite_error("Failed to run SQLite quick_check", error))?;
+        if status.eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            Err(DomainError::InvalidData(format!(
+                "SQLite integrity check failed: {}",
+                status
+            )))
+        }
     }
 
     /// Acquires the exclusive maintenance write lock (waiting for in-flight

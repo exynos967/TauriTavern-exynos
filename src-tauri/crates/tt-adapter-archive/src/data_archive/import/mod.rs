@@ -14,9 +14,11 @@ use super::shared::{
     IMPORT_TARGET_USER_HANDLE, cleanup_directory_sync, ensure_not_cancelled, internal_error,
 };
 
+pub(crate) type ValidateStagedSqliteFn = dyn Fn(&Path) -> Result<(), DomainError> + Send + Sync;
 pub(crate) type FinalizeImportedStorageFn =
     dyn Fn(&Path, bool) -> Result<(), DomainError> + Send + Sync;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_import_data_archive(
     data_root: &Path,
     archive_path: &Path,
@@ -24,6 +26,40 @@ pub(crate) fn run_import_data_archive(
     report_progress: &mut dyn FnMut(&str, f32, &str),
     is_cancelled: &dyn Fn() -> bool,
     prepare_user_data: fn(&Path, &Path) -> Result<(), DomainError>,
+    validate_staged_sqlite: Option<&ValidateStagedSqliteFn>,
+    finalize_imported_storage: Option<&FinalizeImportedStorageFn>,
+) -> Result<DataArchiveImportResult, DataArchiveImportFailure> {
+    let reopen_existing_storage = || {
+        if let Some(finalize) = finalize_imported_storage {
+            let _ = finalize(data_root, true);
+        }
+    };
+
+    let result = run_import_data_archive_inner(
+        data_root,
+        archive_path,
+        workspace_root,
+        report_progress,
+        is_cancelled,
+        prepare_user_data,
+        validate_staged_sqlite,
+        finalize_imported_storage,
+    );
+    if result.is_err() {
+        reopen_existing_storage();
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_import_data_archive_inner(
+    data_root: &Path,
+    archive_path: &Path,
+    workspace_root: &Path,
+    report_progress: &mut dyn FnMut(&str, f32, &str),
+    is_cancelled: &dyn Fn() -> bool,
+    prepare_user_data: fn(&Path, &Path) -> Result<(), DomainError>,
+    validate_staged_sqlite: Option<&ValidateStagedSqliteFn>,
     finalize_imported_storage: Option<&FinalizeImportedStorageFn>,
 ) -> Result<DataArchiveImportResult, DataArchiveImportFailure> {
     report_progress("preparing", 0.0, "Preparing import");
@@ -79,11 +115,20 @@ pub(crate) fn run_import_data_archive(
     report_progress("normalizing", 90.0, "Normalizing archive layout");
     extract::normalize_staged_archive(&staged_archive, &layout, &normalized_root, is_cancelled)?;
     drop(staged_archive);
-    let has_sqlite_db = normalized_root
-        .join("_tauritavern")
-        .join("library.db")
-        .is_file();
-    if !has_sqlite_db {
+    let staged_private_root = normalized_root.join("_tauritavern");
+    let staged_sqlite_path = staged_private_root.join("library.db");
+    let has_sqlite_db = staged_sqlite_path.is_file();
+    if has_sqlite_db {
+        for sidecar in ["library.db-wal", "library.db-shm", "library.db-journal"] {
+            let p = staged_private_root.join(sidecar);
+            if p.exists() {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        if let Some(validate) = validate_staged_sqlite {
+            validate(&staged_sqlite_path)?;
+        }
+    } else {
         prepare_user_data(
             &normalized_root.join(IMPORT_TARGET_USER_HANDLE),
             &data_root.join(IMPORT_TARGET_USER_HANDLE),
@@ -92,7 +137,7 @@ pub(crate) fn run_import_data_archive(
 
     report_progress("applying", 92.0, "Merging data directory");
     ensure_not_cancelled(is_cancelled)?;
-    let local_applied = apply::apply_overlay(
+    let mut local_applied = apply::apply_overlay(
         &normalized_root,
         data_root,
         scanned_archive.total_uncompressed_bytes,
@@ -100,8 +145,19 @@ pub(crate) fn run_import_data_archive(
         is_cancelled,
     )?;
 
-    if let Some(finalize) = finalize_imported_storage
-        && let Err(error) = finalize(data_root, has_sqlite_db)
+    if has_sqlite_db {
+        if let Err(error) = apply::publish_sqlite_with_rollback(
+            &staged_sqlite_path,
+            data_root,
+            report_progress,
+            is_cancelled,
+            &mut local_applied,
+            finalize_imported_storage,
+        ) {
+            return Err(DataArchiveImportFailure::new(error, local_applied));
+        }
+    } else if let Some(finalize) = finalize_imported_storage
+        && let Err(error) = finalize(data_root, false)
     {
         return Err(DataArchiveImportFailure::new(error, local_applied));
     }
@@ -298,6 +354,7 @@ mod tests {
             &|| false,
             |_, _| Ok(()),
             None,
+            None,
         )
         .expect("import raw-name zip");
 
@@ -429,6 +486,7 @@ mod tests {
             &|| false,
             |_, _| Ok(()),
             None,
+            None,
         )
         .expect("import tar.gz archive");
 
@@ -464,6 +522,7 @@ mod tests {
             &mut report_progress,
             &|| false,
             |_, _| Ok(()),
+            None,
             None,
         )
         .expect("import zip archive");
@@ -514,6 +573,7 @@ mod tests {
             &is_cancelled,
             |_, _| Ok(()),
             None,
+            None,
         )
         .expect_err("cancelled import should fail");
 
@@ -545,6 +605,7 @@ mod tests {
             &mut report_progress,
             &is_cancelled,
             |_, _| Ok(()),
+            None,
             None,
         )
         .expect("import archive");
@@ -702,6 +763,7 @@ mod tests {
             &is_cancelled,
             |_, _| Ok(()),
             None,
+            None,
         )
         .expect("import archive");
 
@@ -760,6 +822,7 @@ mod tests {
             &is_cancelled,
             |_, _| Ok(()),
             None,
+            None,
         )
         .expect("import content-detected tar.gz archive");
 
@@ -795,6 +858,7 @@ mod tests {
                 &is_cancelled,
                 |_, _| Ok(()),
                 None,
+                None,
             )
             .expect_err("path escape should be rejected");
             assert!(
@@ -827,6 +891,7 @@ mod tests {
             &is_cancelled,
             |_, _| Ok(()),
             None,
+            None,
         )
         .expect_err("malformed archive should be rejected");
         assert!(
@@ -856,6 +921,7 @@ mod tests {
             &mut report_progress,
             &is_cancelled,
             |_, _| Ok(()),
+            None,
             None,
         )
         .expect_err("malformed zip should be rejected");
@@ -928,6 +994,7 @@ mod tests {
             &is_cancelled,
             |_, _| Ok(()),
             None,
+            None,
         )
         .expect_err("symlink should be rejected");
         assert!(matches!(error.error, DomainError::InvalidData(_)));
@@ -953,6 +1020,7 @@ mod tests {
             &mut report_progress,
             &is_cancelled,
             |_, _| Ok(()),
+            None,
             None,
         )
         .expect("import archive");
@@ -998,6 +1066,7 @@ mod tests {
             &mut report_progress,
             &is_cancelled,
             |_, _| Ok(()),
+            None,
             None,
         )
         .expect("import archive");
@@ -1059,6 +1128,7 @@ mod tests {
             &mut report_progress,
             &is_cancelled,
             |_, _| Ok(()),
+            None,
             None,
         )
         .expect("import archive");

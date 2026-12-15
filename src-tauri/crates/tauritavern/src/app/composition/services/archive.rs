@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use crate::infrastructure::persistence::data_archive_adapters::prepare_imported_user_data;
 use tt_adapter_archive::FileDataArchiveExecutor;
-use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_core::sqlite::export::export_user_structured_files;
 use tt_adapter_storage_core::sqlite::migration::cleanup_migrated_files_strict;
+use tt_adapter_storage_core::sqlite::{SqliteLibrary, verify_sqlite_file_integrity};
 use tt_adapter_storage_userdata::sqlite_migration::import_flat_directory_overlay;
 use tt_application::services::data_archive_service::{DataArchiveJobRegistry, DataArchiveService};
 use tt_application::services::database_service::DatabaseService;
@@ -36,6 +36,7 @@ pub(super) fn build(
                     tt_adapter_media::persona_cards::read_personas,
                 )
             })),
+            validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
             finalize_imported_storage: Some(Arc::new(move |data_root, has_sqlite_db| {
                 if has_sqlite_db {
                     import_lib.reopen_and_verify()
