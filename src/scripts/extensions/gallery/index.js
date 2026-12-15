@@ -20,6 +20,7 @@ import { t, translate } from '../../i18n.js';
 import { Popup } from '../../popup.js';
 import { deleteMediaFromServer } from '../../chats.js';
 import { MEDIA_REQUEST_TYPE, VIDEO_EXTENSIONS } from '../../constants.js';
+import { ensureJQueryUiLoaded } from '../../../tauri/main/services/asset-loader/lazy-assets.js';
 
 const isVideo = (/** @type {string} */ url) => VIDEO_EXTENSIONS.some(ext => new RegExp(`.${ext}$`, 'i').test(url));
 const extensionName = 'gallery';
@@ -523,7 +524,7 @@ async function makeMovable(url) {
     newElement.append(topBarElement);
 
     // Populate the gallery folder input with a list of available folders
-    const folders = await getGalleryFolders();
+    const [folders] = await Promise.all([getGalleryFolders(), ensureJQueryUiLoaded()]);
     $(galleryFolderInput)
         .autocomplete({
             source: (i, o) => {

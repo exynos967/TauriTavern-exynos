@@ -1,10 +1,10 @@
 import { setAriaRelation } from './dom-handlers.js';
-import dialogPolyfill from '../lib/dialog-polyfill.esm.js';
 import { shouldSendOnEnter } from './RossAscends-mods.js';
 import { t } from './i18n.js';
 import { isControlDisabled } from './legacy-controls.js';
 import { power_user, toastPositionClasses } from './power-user.js';
 import { clamp, removeFromArray, runAfterAnimation, uuidv4 } from './utils.js';
+import { ensureCropperLoaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
 
 /** @readonly */
 /** @enum {Number} */
@@ -333,15 +333,19 @@ export class Popup {
         this.dlg = dialog;
         if (!this.dlg.showModal) {
             this.dlg.classList.add('poly_dialog');
-            dialogPolyfill.registerDialog(this.dlg);
-            // Force a vertical reposition after the content
-            // (like crop image) has been set
-            const resizeObserver = new ResizeObserver((entries) => {
-                for (const entry of entries) {
-                    dialogPolyfill.reposition(entry.target);
+            void import('../lib/dialog-polyfill.esm.js').then(({ default: dialogPolyfill }) => {
+                if (!this.dlg.showModal) {
+                    dialogPolyfill.registerDialog(this.dlg);
                 }
+                // Force a vertical reposition after the content
+                // (like crop image) has been set
+                const resizeObserver = new ResizeObserver((entries) => {
+                    for (const entry of entries) {
+                        dialogPolyfill.reposition(entry.target);
+                    }
+                });
+                resizeObserver.observe(this.dlg);
             });
-            resizeObserver.observe(this.dlg);
         }
         this.body = this.dlg.querySelector('.popup-body');
         this.content = this.dlg.querySelector('.popup-content');
@@ -585,7 +589,7 @@ export class Popup {
             case POPUP_TYPE.CROP: {
                 this.cropWrap.style.display = 'block';
                 this.cropImage.src = cropImage;
-                $(this.cropImage).cropper({
+                this._pendingCropOptions = {
                     aspectRatio: cropAspect ?? 2 / 3,
                     autoCropArea: 1,
                     viewMode: 2,
@@ -594,7 +598,11 @@ export class Popup {
                         this.cropData = event.detail;
                         this.cropData.want_resize = !power_user.never_resize_avatars;
                     },
-                });
+                };
+                if (typeof $.fn.cropper === 'function') {
+                    $(this.cropImage).cropper(this._pendingCropOptions);
+                    this._pendingCropOptions = null;
+                }
                 // Crop shows OK if not explicitly set to false, and CANCEL if not explicitly set to false
                 if (okButton === false) this.okButton.style.display = 'none';
                 if (cancelButton === false) this.cancelButton.style.display = 'none';
@@ -773,6 +781,13 @@ export class Popup {
      * @returns {Promise<string|number|boolean?>} A promise that resolves with the value of the popup when it is completed.
      */
     async show() {
+        if (this.type === POPUP_TYPE.CROP && this._pendingCropOptions) {
+            await ensureCropperLoaded();
+            if (this._pendingCropOptions) {
+                $(this.cropImage).cropper(this._pendingCropOptions);
+                this._pendingCropOptions = null;
+            }
+        }
         document.body.append(this.dlg);
 
         // Run opening animation

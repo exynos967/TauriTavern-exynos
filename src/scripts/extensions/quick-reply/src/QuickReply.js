@@ -17,6 +17,7 @@ import { log, quickReplyApi, warn } from '../index.js';
 import { QuickReplyContextLink } from './QuickReplyContextLink.js';
 import { QuickReplySet } from './QuickReplySet.js';
 import { ContextMenu } from './ui/ctx/ContextMenu.js';
+import { ensureJQueryUiLoaded } from '../../../../tauri/main/services/asset-loader/lazy-assets.js';
 
 export class QuickReply {
     /**
@@ -1034,6 +1035,7 @@ export class QuickReply {
                 });
                 this.updateContext();
             };
+            await ensureJQueryUiLoaded();
             // @ts-ignore
             $(linkList).sortable({
                 delay: getSortableDelay(),

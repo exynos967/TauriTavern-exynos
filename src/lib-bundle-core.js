@@ -18,7 +18,7 @@ import seedrandom from 'seedrandom';
 import * as Popper from '@popperjs/core';
 import droll from 'droll';
 import morphdom from 'morphdom';
-import * as chevrotain from 'chevrotain';
+import { createToken, Lexer, CstParser } from 'chevrotain';
 import jsSha256Module from 'js-sha256';
 import {
     Virtualizer,
@@ -27,6 +27,7 @@ import {
     observeElementRect,
 } from '@tanstack/virtual-core';
 
+const chevrotain = { createToken, Lexer, CstParser };
 const jsSha256 = jsSha256Module.sha256 ?? jsSha256Module;
 
 const libBundle = {

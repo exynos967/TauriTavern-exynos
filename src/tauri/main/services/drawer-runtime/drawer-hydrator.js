@@ -1,10 +1,40 @@
 // @ts-check
 
 import { applyLocaleToContainer } from '../../../../scripts/i18n.js';
+import {
+    ensureColorPickerLoaded,
+    ensureJQueryUiLoaded,
+    ensureSelect2Loaded,
+} from '../asset-loader/lazy-assets.js';
 
 const PARTIAL_BASE_PATH = '/partials/drawers';
 // Bind fetch at module load so static partial asset loads bypass later /api/* fetch stubs in tests or extensions.
 const assetFetch = globalThis.fetch.bind(globalThis);
+
+/**
+ * Per-drawer heavy third-party UI assets loaded in parallel with the HTML partial.
+ * @param {string} panelId
+ * @returns {Promise<void>}
+ */
+async function preloadDrawerAssets(panelId) {
+    switch (panelId) {
+        case 'WorldInfo':
+        case 'rm_api_block':
+            await Promise.all([ensureSelect2Loaded(), ensureJQueryUiLoaded()]);
+            return;
+        case 'completion_prompt_manager_popup':
+            await ensureSelect2Loaded();
+            return;
+        case 'left-nav-panel':
+            await ensureJQueryUiLoaded();
+            return;
+        case 'user-settings-block':
+            await Promise.all([ensureColorPickerLoaded(), ensureJQueryUiLoaded()]);
+            return;
+        default:
+            return;
+    }
+}
 
 /** @typedef {(panel: HTMLElement) => void} DrawerHydrateListener */
 
@@ -120,7 +150,10 @@ export function ensureDrawerHydrated(panelId) {
     }
 
     const promise = (async () => {
-        const html = await fetchDrawerPartialHtml(partialName);
+        const [html] = await Promise.all([
+            fetchDrawerPartialHtml(partialName),
+            preloadDrawerAssets(panelId),
+        ]);
 
         // Re-check element presence in case document changed during fetch.
         const panel = document.getElementById(panelId);

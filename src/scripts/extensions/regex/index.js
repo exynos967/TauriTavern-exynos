@@ -14,6 +14,7 @@ import { accountStorage } from '../../util/AccountStorage.js';
 import { getPresetManager } from '../../preset-manager.js';
 import { debounce_timeout } from '../../constants.js';
 import { mountCodeMirrorEditor } from '../../tauri/codemirror-editor.js';
+import { ensureJQueryUiLoaded } from '../../../tauri/main/services/asset-loader/lazy-assets.js';
 
 // Re-exports for legacy extensions
 export { getRegexScripts };
@@ -1256,6 +1257,7 @@ function populateDebuggerRuleList(container) {
  * @returns {Promise<void>}
  */
 async function onRegexDebuggerOpenClick() {
+    await ensureJQueryUiLoaded();
     const templateContent = await renderExtensionTemplateAsync('regex', 'debugger');
     const debuggerHtml = $('<div>').html(templateContent);
 
@@ -2016,29 +2018,42 @@ export async function init() {
             getter: () => getScriptsByType(SCRIPT_TYPES.PRESET),
         },
     ];
-    for (const { selector, setter, getter } of sortableDatas) {
+    const initRegexSortables = () => {
+        if (typeof $.fn.sortable !== 'function') return;
+        for (const { selector, setter, getter } of sortableDatas) {
+            if ($(selector).data('ui-sortable')) continue;
+            // @ts-ignore
+            $(selector).sortable({
+                delay: getSortableDelay(),
+                handle: '.drag-handle',
+                stop: async function () {
+                    const oldScripts = getter();
+                    const newScripts = [];
+                    $(selector).children().each(function () {
+                        const id = $(this).attr('id');
+                        const existingScript = oldScripts.find((e) => e.id === id);
+                        if (existingScript) {
+                            newScripts.push(existingScript);
+                        }
+                    });
+
+                    await setter(newScripts);
+                    saveSettingsDebounced();
+
+                    console.debug(`Regex scripts in ${selector} reordered`);
+                    requestRegexChatRefresh();
+                    await loadRegexScripts();
+                },
+            });
+        }
         // @ts-ignore
-        $(selector).sortable({
-            delay: getSortableDelay(),
-            handle: '.drag-handle',
-            stop: async function () {
-                const oldScripts = getter();
-                const newScripts = [];
-                $(selector).children().each(function () {
-                    const id = $(this).attr('id');
-                    const existingScript = oldScripts.find((e) => e.id === id);
-                    if (existingScript) {
-                        newScripts.push(existingScript);
-                    }
-                });
-
-                await setter(newScripts);
-                saveSettingsDebounced();
-
-                console.debug(`Regex scripts in ${selector} reordered`);
-                requestRegexChatRefresh();
-                await loadRegexScripts();
-            },
+        $('#saved_regex_scripts').sortable('enable');
+    };
+    if (typeof $.fn.sortable === 'function') {
+        initRegexSortables();
+    } else {
+        $('.regex-settings .inline-drawer-toggle, #extensions-settings-button .drawer-toggle').one('click', () => {
+            void ensureJQueryUiLoaded().then(initRegexSortables);
         });
     }
 
@@ -2081,8 +2096,10 @@ export async function init() {
     });
 
     await loadRegexScripts();
-    // @ts-ignore
-    $('#saved_regex_scripts').sortable('enable');
+    if (typeof $.fn.sortable === 'function' && $('#saved_regex_scripts').data('ui-sortable')) {
+        // @ts-ignore
+        $('#saved_regex_scripts').sortable('enable');
+    }
 
     /**
      * @typedef {object} ScriptDecorators

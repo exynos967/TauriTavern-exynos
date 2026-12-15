@@ -1898,11 +1898,49 @@ function onMobileBackgroundDocumentFocusIn(e) {
  * @returns {BG_SOURCES} Active background tab source
  */
 export function getActiveBackgroundTab() {
-    const tabs = $('#bg_tabs');
-    if (!tabs.length || !tabs.data('ui-tabs')) {
+    const tabs = document.getElementById('bg_tabs');
+    if (!tabs) {
         return BG_SOURCES.GLOBAL;
     }
-    return tabs.tabs('option', 'active');
+    const active = Number(tabs.dataset.activeTab);
+    return Number.isInteger(active) ? active : BG_SOURCES.GLOBAL;
+}
+
+/**
+ * Lightweight native tab switcher for `#bg_tabs` replacing jQuery UI Tabs.
+ * @param {HTMLElement} tabsRoot
+ * @param {() => void} onActivate
+ */
+function initNativeBackgroundTabs(tabsRoot, onActivate) {
+    const buttons = Array.from(tabsRoot.querySelectorAll('.bg_tabs_list > .bg_tab_button'));
+    const panels = Array.from(tabsRoot.querySelectorAll(':scope > .bg_tab_panel'));
+    const setActive = (index) => {
+        const clamped = index >= 0 && index < buttons.length ? index : 0;
+        tabsRoot.dataset.activeTab = String(clamped);
+        buttons.forEach((li, i) => {
+            const isActive = i === clamped;
+            li.classList.toggle('ui-tabs-active', isActive);
+            li.setAttribute('aria-selected', String(isActive));
+        });
+        panels.forEach((panel, i) => {
+            if (panel instanceof HTMLElement) {
+                panel.style.display = i === clamped ? '' : 'none';
+            }
+        });
+        onActivate();
+    };
+
+    buttons.forEach((li, index) => {
+        const link = li.querySelector('a');
+        if (link) {
+            link.addEventListener('click', (event) => {
+                event.preventDefault();
+                setActive(index);
+            });
+        }
+    });
+
+    setActive(0);
 }
 
 export function initBackgrounds() {
@@ -2074,9 +2112,12 @@ export function initBackgrounds() {
             });
         });
 
-        $('#bg_tabs').tabs();
-        $('#bg_tabs').on('tabsactivate', () => updateGroupFolderControlsVisibility());
-        updateGroupFolderControlsVisibility();
+        const bgTabsEl = document.getElementById('bg_tabs');
+        if (bgTabsEl) {
+            initNativeBackgroundTabs(bgTabsEl, () => updateGroupFolderControlsVisibility());
+        } else {
+            updateGroupFolderControlsVisibility();
+        }
         syncGroupSelectionUi();
         renderSystemBackgrounds(getFilteredImages());
         highlightSelectedBackground();

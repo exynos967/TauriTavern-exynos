@@ -33,6 +33,7 @@ import { cloneTemplateElement, renderTemplateAsync } from './templates.js';
 import { t, translate } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { enumTypes, SlashCommandEnumValue } from './slash-commands/SlashCommandEnumValue.js';
+import { ensureColorPickerLoaded, ensureJQueryUiLoaded, ensureSelect2Loaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
 
 export {
     TAG_FOLDER_TYPES,
@@ -1616,11 +1617,13 @@ function onTagRemoveClick(event) {
 function onTagInput(event) {
     let val = $(this).val();
     if (getTag(String(val))) return;
+    if (typeof $(this).autocomplete !== 'function' || !$(this).data('ui-autocomplete')) return;
     // @ts-ignore
     $(this).autocomplete('search', val);
 }
 
 function onTagInputFocus() {
+    if (typeof $(this).autocomplete !== 'function' || !$(this).data('ui-autocomplete')) return;
     // @ts-ignore
     $(this).autocomplete('search', $(this).val());
 }
@@ -1669,17 +1672,37 @@ export function applyTagsOnGroupSelect(groupId = null) {
  * @param {PrintTagListOptions} [tagListOptions] - Optional parameters for printing the tag list. Can be set to be consistent with the expected behavior of tags in the list that was defined before.
  */
 export function createTagInput(inputSelector, listSelector, tagListOptions = {}) {
-    $(inputSelector)
-        // @ts-ignore
-        .autocomplete({
-            source: (i, o) => findTag(i, o, listSelector),
-            select: (e, u) => selectTag(e, u, listSelector, { tagListOptions: tagListOptions }),
-            minLength: 0,
-        })
-        .on('focus', onTagInputFocus); // <== show tag list on click
+    const $input = $(inputSelector);
+    const bindAutocomplete = () => {
+        if (typeof $input.autocomplete !== 'function' || $input.data('ui-autocomplete')) {
+            return;
+        }
+        $input
+            // @ts-ignore
+            .autocomplete({
+                source: (i, o) => findTag(i, o, listSelector),
+                select: (e, u) => selectTag(e, u, listSelector, { tagListOptions: tagListOptions }),
+                minLength: 0,
+            });
+    };
+
+    if (typeof $input.autocomplete === 'function') {
+        bindAutocomplete();
+    } else {
+        $input.one('focus input', async function () {
+            await ensureJQueryUiLoaded();
+            bindAutocomplete();
+            if (document.activeElement === this && typeof $(this).autocomplete === 'function') {
+                // @ts-ignore
+                $(this).autocomplete('search', $(this).val());
+            }
+        });
+    }
+    $input.on('focus', onTagInputFocus); // <== show tag list on click
 }
 
 async function onViewTagsListClick() {
+    await Promise.all([ensureColorPickerLoaded(), ensureJQueryUiLoaded()]);
     const html = $(document.createElement('div'));
     html.attr('id', 'tag_view_list');
     html.append(await renderTemplateAsync('tagManagement', { bogus_folders: power_user.bogus_folders }));
@@ -2096,6 +2119,7 @@ async function onTagDeleteClick() {
 
     // Make the select control more fancy on not mobile
     if (!isMobile()) {
+        await ensureSelect2Loaded();
         // Delete the empty option in the dropdown, and make the select2 be empty by default
         popupContent.find('#merge_tag_select option[value=""]').remove();
         popupContent.find('#merge_tag_select').select2({

@@ -16,6 +16,7 @@ import { SILLYTAVERN_COMPAT_VERSION } from './compat-version.js';
 import { getPromptCacheUsage } from './scripts/util/prompt-cache-usage.js';
 import { formatGenerationTimer, updateMessageGenerationInfo } from './scripts/message-generation-info.js';
 import { registerLifecycleFlushHandler } from './tauri/main/services/lifecycle/lifecycle-flush-service.js';
+import { ensureIzoomifyLoaded, ensureSelect2Loaded } from './tauri/main/services/asset-loader/lazy-assets.js';
 import {
     prepareMesTextHtmlWithRuntimePolicy,
     replaceMesTextHtmlWithRuntimePolicy,
@@ -11595,6 +11596,11 @@ async function openCharacterWorldPopup() {
         extrasSelect.append(new Option(item, String(i), isSelected, isSelected));
     });
 
+    // Not needed on mobile.
+    if (!isMobile()) {
+        await ensureSelect2Loaded();
+    }
+
     const popup = new Popup(template, POPUP_TYPE.TEXT, '', {
         label: template.find('h3')[0],
         onOpen: function (popup) {
@@ -14247,7 +14253,16 @@ jQuery(async function () {
             dragElement(newElement);
 
             if (power_user.zoomed_avatar_magnification) {
-                $('.zoomed_avatar_container').izoomify();
+                const container = $('.zoomed_avatar_container');
+                if (typeof container.izoomify === 'function') {
+                    container.izoomify();
+                } else {
+                    void ensureIzoomifyLoaded().then(() => {
+                        if (typeof container.izoomify === 'function') {
+                            container.izoomify();
+                        }
+                    });
+                }
             }
 
             $('.zoomed_avatar, .zoomed_avatar .dragClose').on('click touchend', (e) => {

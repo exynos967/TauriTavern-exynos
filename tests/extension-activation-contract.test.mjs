@@ -44,6 +44,10 @@ test('discovery excludes unavailable manifests and activation preserves required
             getExtensionResourceUrl: resourceUrl,
             isThirdPartyExtension: extension => extension.startsWith('third-party/'),
         },
+        '../tauri/main/services/asset-loader/lazy-assets.js': {
+            ensureJQueryUiLoaded: async () => {},
+            ensureSelect2Loaded: async () => {},
+        },
         [resourceUrl(name, manifest.js)]: {
             activate() {
                 hookCalls++;

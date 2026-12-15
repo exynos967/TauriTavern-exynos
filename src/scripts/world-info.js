@@ -6643,6 +6643,7 @@ export function initWorldInfo() {
 
         // Suggestion menus stay where they opened, so scrolling the list closes them.
         $('#WorldInfo').on('scroll', () => {
+            if (typeof $.fn.autocomplete !== 'function') return;
             getWorldEntriesList().find('.ui-autocomplete-input').autocomplete('close');
         });
 

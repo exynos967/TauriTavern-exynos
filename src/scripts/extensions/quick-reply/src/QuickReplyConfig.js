@@ -1,6 +1,7 @@
 import { getSortableDelay } from '../../../utils.js';
 import { QuickReplySetLink } from './QuickReplySetLink.js';
 import { QuickReplySet } from './QuickReplySet.js';
+import { ensureJQueryUiLoaded } from '../../../../tauri/main/services/asset-loader/lazy-assets.js';
 
 export class QuickReplyConfig {
     /**@type {QuickReplySetLink[]}*/ setList = [];
@@ -65,11 +66,21 @@ export class QuickReplyConfig {
     }
     updateSetListDom() {
         this.setListDom.innerHTML = '';
-        // @ts-ignore
-        $(this.setListDom).sortable({
-            delay: getSortableDelay(),
-            stop: () => this.onSetListSort(),
-        });
+        const bindSortable = () => {
+            if (typeof $(this.setListDom).sortable !== 'function') return;
+            // @ts-ignore
+            $(this.setListDom).sortable({
+                delay: getSortableDelay(),
+                stop: () => this.onSetListSort(),
+            });
+        };
+        if (typeof $(this.setListDom).sortable === 'function') {
+            bindSortable();
+        } else {
+            $(this.setListDom).one('pointerdown', () => {
+                void ensureJQueryUiLoaded().then(bindSortable);
+            });
+        }
         this.setList.filter(it => !it.set.isDeleted).forEach((qrl, idx) => this.setListDom.append(qrl.renderSettings(idx)));
     }
 

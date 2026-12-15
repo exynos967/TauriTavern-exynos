@@ -17,6 +17,7 @@ import { initPopupMenu } from './popup-menu.js';
 import { createThirdPartyStylesheetResolver } from './extensions/runtime/third-party-runtime.js';
 import { createExtensionAssetLoader } from './extensions/runtime/asset-loader.js';
 import { getExtensionResourceUrl, isThirdPartyExtension } from './extensions/runtime/resource-paths.js';
+import { ensureJQueryUiLoaded, ensureSelect2Loaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
 
 export {
     getContext,
@@ -2031,6 +2032,9 @@ export async function activateDeferredThirdPartyExtensions({ parallelism = 1 } =
         return;
     }
 
+    // Third-party SillyTavern extensions expect jQuery UI & Select2 synchronously at init time.
+    await Promise.all([ensureJQueryUiLoaded(), ensureSelect2Loaded()]);
+
     if (!connectedToApi && extension_settings.autoConnect && extension_settings.apiUrl) {
         await connectToApi(extension_settings.apiUrl, {
             parallelism,
@@ -2060,6 +2064,10 @@ export async function activateOfflineExtensions({ versionChanged, enableAutoUpda
         enableAutoUpdate,
         forceRefresh,
     });
+
+    if (extensionNames.some((name) => !isSystemExtension(name))) {
+        await Promise.all([ensureJQueryUiLoaded(), ensureSelect2Loaded()]);
+    }
 
     await activateExtensions({ parallelism, resetErrors: true });
     if (extension_settings.autoConnect && extension_settings.apiUrl) {

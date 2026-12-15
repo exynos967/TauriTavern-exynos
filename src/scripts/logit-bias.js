@@ -26,6 +26,10 @@ export function displayLogitBias(logitBias, containerSelector) {
         }
     }
 
+    if (!list.length || typeof list.sortable !== 'function') {
+        return;
+    }
+
     // Check if a sortable instance exists
     if (list.sortable('instance') !== undefined) {
         // Destroy the instance

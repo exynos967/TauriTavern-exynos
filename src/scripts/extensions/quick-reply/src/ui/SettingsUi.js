@@ -4,6 +4,7 @@ import { log, warn } from '../../index.js';
 import { QuickReply } from '../QuickReply.js';
 import { QuickReplySet } from '../QuickReplySet.js';
 import { QuickReplySettings } from '../QuickReplySettings.js';
+import { ensureColorPickerLoaded, ensureJQueryUiLoaded } from '../../../../../tauri/main/services/asset-loader/lazy-assets.js';
 
 export class SettingsUi {
     /** @type {QuickReplySettings} */ settings;
@@ -57,6 +58,26 @@ export class SettingsUi {
                 // @ts-ignore
                 this.dom = this.template.cloneNode(true);
                 this.prepareDom();
+                const drawerToggle = this.dom.querySelector('.inline-drawer-toggle');
+                const hydrateWidgets = () => {
+                    void Promise.all([ensureColorPickerLoaded(), ensureJQueryUiLoaded()]).then(() => {
+                        if (this.color) {
+                            // @ts-ignore
+                            this.color.color = this.currentQrSet?.color ?? 'transparent';
+                        }
+                        if (this.qrList?.firstElementChild && typeof $(this.qrList.firstElementChild).sortable === 'function') {
+                            // @ts-ignore
+                            $(this.qrList.firstElementChild).sortable({
+                                delay: getSortableDelay(),
+                                handle: '.drag-handle',
+                                stop: () => this.onQrListSort(),
+                            });
+                        }
+                    });
+                };
+                if (drawerToggle) {
+                    drawerToggle.addEventListener('click', hydrateWidgets, { once: true });
+                }
             } else {
                 warn('failed to fetch settings template');
             }
@@ -188,8 +209,10 @@ export class SettingsUi {
         });
         let initialColorChange = true;
         this.color = this.dom.querySelector('#qr--color');
+        const initialColor = this.currentQrSet?.color ?? 'transparent';
+        this.color.setAttribute('color', initialColor);
         // @ts-ignore
-        this.color.color = this.currentQrSet?.color ?? 'transparent';
+        this.color.color = initialColor;
         this.color.addEventListener('change', (evt) => {
             if (!this.dom.closest('body')) return;
             const qrs = this.currentQrSet;
@@ -229,18 +252,22 @@ export class SettingsUi {
         this.disableSend.checked = this.currentQrSet.disableSend;
         this.placeBeforeInput.checked = this.currentQrSet.placeBeforeInput;
         this.injectInput.checked = this.currentQrSet.injectInput;
+        const nextColor = this.currentQrSet.color ?? 'transparent';
+        this.color.setAttribute('color', nextColor);
         // @ts-ignore
-        this.color.color = this.currentQrSet.color ?? 'transparent';
+        this.color.color = nextColor;
         this.onlyBorderColor.checked = this.currentQrSet.onlyBorderColor;
         this.qrList.innerHTML = '';
         const qrsDom = this.currentQrSet.renderSettings();
         this.qrList.append(qrsDom);
-        // @ts-ignore
-        $(qrsDom).sortable({
-            delay: getSortableDelay(),
-            handle: '.drag-handle',
-            stop: () => this.onQrListSort(),
-        });
+        if (typeof $(qrsDom).sortable === 'function') {
+            // @ts-ignore
+            $(qrsDom).sortable({
+                delay: getSortableDelay(),
+                handle: '.drag-handle',
+                stop: () => this.onQrListSort(),
+            });
+        }
     }
 
 

@@ -21,7 +21,10 @@ let worker = null;
 let queue = Promise.resolve();
 
 function getWorker() {
-    worker ??= new Worker(new URL('./v8-regex-worker.js', import.meta.url), { type: 'module' });
+    worker ??= new Worker(
+        new URL('/scripts/tauri/regex/v8-regex-worker.js', globalThis.location?.href || import.meta.url),
+        { type: 'module' },
+    );
     return worker;
 }
 

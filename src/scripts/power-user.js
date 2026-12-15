@@ -3356,6 +3356,7 @@ export function forceCharacterEditorTokenize() {
 
 jQuery(() => {
     const adjustAutocompleteDebounced = debounce(() => {
+        if (typeof $.fn.autocomplete !== 'function') return;
         $('.ui-autocomplete-input').each(function () {
             const isOpen = $(this).autocomplete('widget')[0].style.display !== 'none';
             if (isOpen) {

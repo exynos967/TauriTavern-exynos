@@ -88,6 +88,10 @@ async function initializeApplication() {
     try {
         await window.__TAURITAVERN_DEV_SW_READY__;
 
+        if (!('structuredClone' in globalThis)) {
+            await importWithRetry('./lib/structured-clone/monkey-patch.js');
+        }
+
         // lib.js statically imports ./dist/lib.core.bundle.js, so this guarantees
         // core library exports are ready before loading the app. Heavy optional
         // libs are loaded on demand from ./dist/lib.optional.bundle.js.

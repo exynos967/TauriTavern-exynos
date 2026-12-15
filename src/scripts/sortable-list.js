@@ -1,6 +1,7 @@
 import { setAriaRelation } from './dom-handlers.js';
 import { t } from './i18n.js';
 import { getSortableDelay } from './utils.js';
+import { ensureJQueryUiLoaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
 
 /** DOM order is the view's fact; the feature owns labels, serialization and persistence. */
 export function initSortableList(list, onReorder, getLabel = item => item.querySelector(':scope > span')) {
@@ -17,13 +18,21 @@ export function initSortableList(list, onReorder, getLabel = item => item.queryS
         status.textContent = t`${name}: item ${position} of ${list.children.length}`;
     }
 
-    $(list).sortable({
-        delay: getSortableDelay(),
-        stop(_event, ui) {
-            onReorder();
-            announce(ui.item[0]);
-        },
-    });
+    const initSortable = () => {
+        if (typeof $(list).sortable !== 'function') return;
+        $(list).sortable({
+            delay: getSortableDelay(),
+            stop(_event, ui) {
+                onReorder();
+                announce(ui.item[0]);
+            },
+        });
+    };
+    if (typeof $(list).sortable === 'function') {
+        initSortable();
+    } else {
+        void ensureJQueryUiLoaded().then(initSortable);
+    }
     /** Append and return the move buttons; callers may reposition them within the item. */
     function addItem(item) {
         item.setAttribute('role', 'listitem');
@@ -59,6 +68,8 @@ export function initSortableList(list, onReorder, getLabel = item => item.queryS
 }
 
 export function setSortableListEnabled(list, enabled) {
-    $(list).sortable(enabled ? 'enable' : 'disable');
+    if (typeof $(list).sortable === 'function' && $(list).data('ui-sortable')) {
+        $(list).sortable(enabled ? 'enable' : 'disable');
+    }
     for (const button of list.querySelectorAll('.tt-sortable-list-up, .tt-sortable-list-down')) button.disabled = !enabled;
 }

@@ -122,8 +122,9 @@ export function installDialogPolyfillCoverage(targetWindow = window) {
 
     const script = doc.createElement('script');
     script.type = 'module';
+    const moduleUrl = new URL('/tauri/main/compat/dialog/dialog-polyfill-coverage.js', globalThis.location?.href || import.meta.url).href;
     script.textContent = [
-        `import { installDialogPolyfillCoverageRuntime } from ${JSON.stringify(import.meta.url)};`,
+        `import { installDialogPolyfillCoverageRuntime } from ${JSON.stringify(moduleUrl)};`,
         `installDialogPolyfillCoverageRuntime().catch((error) => {`,
         `  console.error('TauriTavern: Failed to install dialog polyfill coverage:', error);`,
         `});`,
@@ -149,7 +150,7 @@ function needsDialogPolyfill(targetWindow) {
 }
 
 function ensureDialogPolyfillCssLoaded() {
-    const cssHref = new URL('../../../../lib/dialog-polyfill.css', import.meta.url).href;
+    const cssHref = new URL('/lib/dialog-polyfill.css', globalThis.location?.href || import.meta.url).href;
 
     for (const sheet of Array.from(document.styleSheets)) {
         const href = sheet.href;
