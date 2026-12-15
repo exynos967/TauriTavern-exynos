@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 
+import { assertMountElement, assertTranslator } from '../../ui/mount';
 import type { SyncDatasetSelection, SyncScopeDatasetCatalog } from './SyncContract';
 
 export type { SyncDatasetSelection, SyncScopeDatasetCatalog };
@@ -352,12 +353,8 @@ export function mountTauriTavernSyncScopeApp(
     mount: unknown,
     options: Partial<SyncScopeOptions> | undefined,
 ): SyncScopeHandle {
-    if (!(mount instanceof HTMLElement)) {
-        throw new Error('TauriTavern Sync scope mount element is required');
-    }
-    if (!options || typeof options.tr !== 'function') {
-        throw new Error('TauriTavern Sync translator is required');
-    }
+    const element = assertMountElement(mount, 'TauriTavern Sync scope mount element is required');
+    assertTranslator(options?.tr, 'TauriTavern Sync translator is required');
     if (!options.catalog) {
         throw new Error('TauriTavern Sync scope catalog is required');
     }
@@ -365,7 +362,7 @@ export function mountTauriTavernSyncScopeApp(
 
     const groups = createGroups(catalog);
     let selectedIds = normalizeInitialSelection(selection, catalog);
-    const root = createRoot(mount);
+    const root = createRoot(element);
 
     function commit(next: string[]): void {
         selectedIds = next;

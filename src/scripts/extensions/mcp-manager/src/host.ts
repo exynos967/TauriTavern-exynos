@@ -2,6 +2,14 @@ import type { ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 
+import {
+    errorText as sharedErrorText,
+    formatTemplate,
+    getSillyTavernContext,
+    requireHostApi,
+    waitForHostReady as sharedWaitForHostReady,
+} from '../../../tauri/ui/host';
+
 const PREFIX = 'mcp_manager.';
 const DEFAULT_MESSAGES = Object.freeze({
     active: 'Active',
@@ -144,14 +152,8 @@ type SillyTavernContext = {
     POPUP_RESULT?: { AFFIRMATIVE: unknown };
 };
 
-type SillyTavernWindow = Window & {
-    SillyTavern?: {
-        getContext?: () => SillyTavernContext;
-    };
-};
-
 function context(): SillyTavernContext | null {
-    return (window as SillyTavernWindow).SillyTavern?.getContext?.() ?? null;
+    return getSillyTavernContext<SillyTavernContext>();
 }
 
 function requirePopup(): PopupConstructor {
@@ -162,12 +164,6 @@ function requirePopup(): PopupConstructor {
     return Popup;
 }
 
-function formatMessage(message: string, params: McpMessageParams): string {
-    return message.replace(/\{(\w+)\}/g, (match, name: string) => (
-        Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match
-    ));
-}
-
 // SillyTavern's translate stays the same function for the page's lifetime.
 let translate: SillyTavernContext['translate'];
 
@@ -175,30 +171,19 @@ export const tr: McpTranslator = (key, params = {}) => {
     const fallback = DEFAULT_MESSAGES[key];
     translate ??= context()?.translate;
     const message = translate?.(fallback, `${PREFIX}${key}`) ?? fallback;
-    return formatMessage(message, params);
+    return formatTemplate(message, params);
 };
 
 export function errorText(error: unknown, fallback: string): string {
-    if (error instanceof Error) {
-        return error.message;
-    }
-    return typeof error === 'string' && error ? error : fallback;
+    return sharedErrorText(error, fallback);
 }
 
 export function waitForHostReady(): Promise<void> {
-    const ready = window.__TAURITAVERN__?.ready;
-    if (ready == null) {
-        throw new Error(tr('hostApiUnavailable'));
-    }
-    return ready;
+    return sharedWaitForHostReady(tr('hostApiUnavailable'));
 }
 
 export function requireMcpApi(): TauriTavernMcpApi {
-    const api = window.__TAURITAVERN__?.api?.mcp;
-    if (!api) {
-        throw new Error(tr('hostApiUnavailable'));
-    }
-    return api;
+    return requireHostApi('mcp', tr('hostApiUnavailable'));
 }
 
 function createTypedPopup(content: Element, options: PopupOptions, type: number | undefined): PopupInstance {

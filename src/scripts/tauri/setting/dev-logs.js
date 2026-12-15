@@ -1,19 +1,15 @@
 import { translate } from '../../i18n.js';
 import { trimFrontendLogEntriesInPlace } from '../../../tauri/main/services/dev-logging/frontend-log-retention.js';
-import { writeClipboardText } from '../../../tauri-bridge.js';
-import { runTaskOrPopup, showErrorPopup } from './setting-panel/popup-utils.js';
-import { ensureStylesheet, showMountedPanelPopup } from './panel-popup.js';
+import { showErrorPopup } from './setting-panel/popup-utils.js';
+import {
+    createCopyTextAction,
+    ensureStylesheet,
+    requireHostDevApi,
+    showMountedPanelPopup,
+} from './panel-popup.js';
 
 const DEV_LOGS_STYLE_ID = 'tauritavern-dev-logs-style';
 const DEV_LOGS_POPUP_CLASS = 'tt-dev-logs-popup';
-
-function getDevApi() {
-    const api = window.__TAURITAVERN__?.api?.dev;
-    if (!api) {
-        throw new Error('TauriTavern host dev API is unavailable');
-    }
-    return api;
-}
 
 async function importDevLogsBundle() {
     return import(new URL('./dist/dev-logs.bundle.js', import.meta.url).href);
@@ -21,9 +17,7 @@ async function importDevLogsBundle() {
 
 function createActions() {
     return {
-        copyText: (text) => runTaskOrPopup(async () => {
-            await writeClipboardText(String(text ?? ''));
-        }),
+        copyText: createCopyTextAction(),
         reportError: (error) => showErrorPopup(error),
     };
 }
@@ -44,7 +38,7 @@ async function openDevLogsPopup(options) {
 }
 
 export async function openFrontendLogsPanel() {
-    const devApi = getDevApi();
+    const devApi = requireHostDevApi();
     const [consoleCaptureEnabled, initialEntries] = await Promise.all([
         devApi.frontendLogs.getConsoleCaptureEnabled(),
         devApi.frontendLogs.list(),
@@ -64,7 +58,7 @@ export async function openFrontendLogsPanel() {
 }
 
 export async function openBackendLogsPanel() {
-    const devApi = getDevApi();
+    const devApi = requireHostDevApi();
     const initialEntries = await devApi.backendLogs.tail({ limit: 800 });
 
     await openDevLogsPopup({

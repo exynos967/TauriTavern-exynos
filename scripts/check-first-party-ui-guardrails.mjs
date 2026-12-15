@@ -7,6 +7,7 @@ const OWNED_UI_ROOTS = [
     'src/scripts/extensions/in-app-agent/src',
     'src/scripts/extensions/mcp-manager/src',
     'src/scripts/tauri/setting',
+    'src/scripts/tauri/ui',
 ];
 
 const COMPILER_OWNED_ROOTS = [
@@ -18,6 +19,8 @@ const COMPILER_OWNED_ROOTS = [
     'src/scripts/tauri/setting/dev-logs-app',
     'src/scripts/tauri/setting/request-inspector-app',
     'src/scripts/tauri/setting/sync-app',
+    'src/scripts/tauri/setting/web-storage-app',
+    'src/scripts/tauri/ui',
 ];
 
 async function listFiles(directory) {

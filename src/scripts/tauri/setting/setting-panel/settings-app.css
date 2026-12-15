@@ -129,78 +129,11 @@
     font-weight: 600;
 }
 
-.tt-settings-switch {
-    position: relative;
-    display: inline-flex;
-    width: 42px;
-    height: 24px;
-    align-items: center;
-    cursor: pointer;
-}
-
-.tt-settings-switch input {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    opacity: 0;
-}
-
-.tt-settings-switch-track {
-    position: relative;
-    width: 42px;
-    height: 22px;
-    border: 1px solid var(--SmartThemeBorderColor);
-    border-radius: 999px;
-    background: var(--black30a);
-    transition: background-color var(--animation-duration), border-color var(--animation-duration);
-}
-
-.tt-settings-switch-track::after {
-    content: "";
-    position: absolute;
-    top: 3px;
-    left: 3px;
-    width: 14px;
-    height: 14px;
-    border-radius: 999px;
-    background: var(--SmartThemeBodyColor);
-    transition: transform var(--animation-duration);
-}
-
-.tt-settings-switch input:checked + .tt-settings-switch-track {
-    border-color: var(--SmartThemeQuoteColor);
-    background: color-mix(in srgb, var(--SmartThemeQuoteColor) 44%, var(--black30a));
-}
-
-.tt-settings-switch input:checked + .tt-settings-switch-track::after {
-    transform: translateX(18px);
-}
-
-.tt-settings-switch input:focus-visible + .tt-settings-switch-track,
-.tt-settings-icon-button:focus-visible,
 .tt-settings-action-button:focus-visible,
 .tt-settings-wallpaper-button:focus-visible,
 .tt-wallpaper-picker-item:focus-visible {
     outline: 2px solid var(--SmartThemeQuoteColor);
     outline-offset: 2px;
-}
-
-.tt-settings-icon-button {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 24px;
-    height: 24px;
-    padding: 0;
-    border: 0;
-    border-radius: 6px;
-    color: var(--SmartThemeQuoteColor);
-    background: transparent;
-    cursor: pointer;
-}
-
-.tt-settings-icon-button:hover {
-    background: var(--white20a);
 }
 
 .tt-settings-disclosure {

@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 
+import { assertMountElement, assertTranslator } from '../../ui/mount';
 import { formatBytes } from '../format-bytes.js';
 
 /**
@@ -67,19 +68,15 @@ export function mountTauriTavernSyncProgressApp(
     mount: unknown,
     options: Partial<SyncProgressOptions> | undefined,
 ): SyncProgressHandle {
-    if (!(mount instanceof HTMLElement)) {
-        throw new Error('TauriTavern Sync progress mount element is required');
-    }
-    if (!options || typeof options.tr !== 'function') {
-        throw new Error('TauriTavern Sync progress translator is required');
-    }
+    const element = assertMountElement(mount, 'TauriTavern Sync progress mount element is required');
+    assertTranslator(options?.tr, 'TauriTavern Sync progress translator is required');
     const { tr } = options;
 
     let current = {
         title: options.title || 'Sync progress',
         payload: options.payload || {},
     };
-    const root = createRoot(mount);
+    const root = createRoot(element);
 
     function render(): void {
         root.render(

@@ -1,7 +1,11 @@
 import { translate } from '../../i18n.js';
 import { toUserFacingErrorText } from '../../util/user-facing-error.js';
-import { writeClipboardText } from '../../../tauri-bridge.js';
-import { ensureStylesheet, showMountedPanelPopup } from './panel-popup.js';
+import {
+    createCopyTextAction,
+    ensureStylesheet,
+    requireHostDevApi,
+    showMountedPanelPopup,
+} from './panel-popup.js';
 import { runOrPopup, runTaskOrPopup, showErrorPopup } from './setting-panel/popup-utils.js';
 import { openFullscreenTextViewer } from './text-viewer-popup.js';
 import { onDrawerHydrated } from '../../../tauri/main/services/drawer-runtime/drawer-hydrator.js';
@@ -36,10 +40,7 @@ async function assemblePreview(dev) {
  * @param {{ select: 'preview' | 'latest' }} options
  */
 export async function openRequestInspector({ select }) {
-    const dev = window.__TAURITAVERN__?.api?.dev;
-    if (!dev) {
-        throw new Error('TauriTavern host dev API is unavailable');
-    }
+    const dev = requireHostDevApi();
     ensureStylesheet(STYLE_ID, new URL('./request-inspector-app.css', import.meta.url).href);
 
     const [bundle, keep] = await Promise.all([
@@ -67,10 +68,7 @@ export async function openRequestInspector({ select }) {
                 preview: () => assemblePreview(dev),
             },
             actions: {
-                copyText: (text) => runTaskOrPopup(async () => {
-                    await writeClipboardText(text);
-                    toastr.info(translate('Copied!'), '', { timeOut: 2000 });
-                }),
+                copyText: createCopyTextAction({ toast: true }),
                 openTextViewer: (options) => runTaskOrPopup(() => openFullscreenTextViewer(options)),
                 reportError: (error) => showErrorPopup(error),
                 errorText: toUserFacingErrorText,

@@ -1,5 +1,10 @@
 import type { ReactNode, Ref } from 'react';
 
+import {
+    HelpIconButton,
+    IconActionButton,
+    ToggleSwitch as BaseToggleSwitch,
+} from '../../ui/primitives';
 import type { SettingsBackgroundOption, SettingsOption } from './SettingsContract';
 
 type SettingsSectionProps = {
@@ -36,14 +41,11 @@ export function SettingRow({ label, hint, helpTopic = '', helpTitle = '', onHelp
                 <div className="tt-settings-label-line">
                     <span>{label}</span>
                     {helpTopic && (
-                        <button
-                            type="button"
+                        <HelpIconButton
                             className="tt-settings-icon-button"
                             title={helpTitle}
                             onClick={() => onHelp?.(helpTopic)}
-                        >
-                            <i className="fa-solid fa-circle-question" aria-hidden="true"></i>
-                        </button>
+                        />
                     )}
                 </div>
             </div>
@@ -62,16 +64,14 @@ type ToggleSwitchProps = {
 
 export function ToggleSwitch({ checked, disabled = false, ariaLabel, onChange }: ToggleSwitchProps) {
     return (
-        <label className="tt-settings-switch">
-            <input
-                type="checkbox"
-                checked={checked}
-                disabled={disabled}
-                aria-label={ariaLabel}
-                onChange={event => onChange(event.target.checked)}
-            />
-            <span className="tt-settings-switch-track" aria-hidden="true"></span>
-        </label>
+        <BaseToggleSwitch
+            checked={checked}
+            disabled={disabled}
+            ariaLabel={ariaLabel}
+            className="tt-settings-switch"
+            trackClassName="tt-settings-switch-track"
+            onChange={onChange}
+        />
     );
 }
 
@@ -141,15 +141,13 @@ type ActionButtonProps = {
 
 export function ActionButton({ label, icon = '', title = '', disabled = false, onClick }: ActionButtonProps) {
     return (
-        <button
-            type="button"
+        <IconActionButton
+            label={label}
+            icon={icon}
+            title={title}
             className="menu_button menu_button_icon tt-settings-action-button"
-            title={title || label}
             disabled={disabled}
             onClick={onClick}
-        >
-            {icon && <i className={`fa-solid ${icon}`} aria-hidden="true"></i>}
-            <span>{label}</span>
-        </button>
+        />
     );
 }

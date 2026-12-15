@@ -1,6 +1,6 @@
-import { StrictMode, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { createRoot } from 'react-dom/client';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
+import { assertMountElement, assertTranslator, mountStrictRoot } from '../../ui/mount';
 import { formatBytes } from '../format-bytes.js';
 
 export type WebStorageTranslate = (key: string) => string;
@@ -275,9 +275,7 @@ function validateWebStorageBoundary(options: unknown): asserts options is WebSto
     if (!value?.snapshot?.localStorage || !Array.isArray(value.snapshot.databases)) {
         throw new Error('TauriTavern web storage snapshot is required');
     }
-    if (typeof value.tr !== 'function') {
-        throw new Error('TauriTavern web storage translator is required');
-    }
+    assertTranslator(value.tr, 'TauriTavern web storage translator is required');
     for (const name of ['cleanUp', 'copyText'] as const) {
         if (typeof value.actions?.[name] !== 'function') {
             throw new Error(`TauriTavern web storage action is unavailable: ${name}`);
@@ -286,16 +284,8 @@ function validateWebStorageBoundary(options: unknown): asserts options is WebSto
 }
 
 export function mountTauriTavernWebStorageApp(mount: unknown, options: unknown): WebStorageHandle {
-    if (!(mount instanceof HTMLElement)) {
-        throw new Error('TauriTavern web storage mount element is required');
-    }
+    const element = assertMountElement(mount, 'TauriTavern web storage mount element is required');
     validateWebStorageBoundary(options);
-
-    const root = createRoot(mount);
-    root.render(
-        <StrictMode>
-            <WebStorageApp {...options} />
-        </StrictMode>,
-    );
-    return { unmount: () => root.unmount() };
+    const { unmount } = mountStrictRoot(element, <WebStorageApp {...options} />);
+    return { unmount };
 }

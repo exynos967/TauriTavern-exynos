@@ -1,6 +1,5 @@
 import { callGenericPopup, POPUP_RESULT, POPUP_TYPE } from '../../popup.js';
 import { translate } from '../../i18n.js';
-import { writeClipboardText } from '../../../tauri-bridge.js';
 import {
     isLocalStorageNearlyFull,
     listIndexedDbNames,
@@ -8,8 +7,8 @@ import {
     scheduleWebStorageCleanup,
 } from '../../../tauri/main/services/web-storage/web-storage.js';
 import { formatBytes } from './format-bytes.js';
-import { ensureStylesheet, showMountedPanelPopup } from './panel-popup.js';
-import { runOrPopup, runTaskOrPopup } from './setting-panel/popup-utils.js';
+import { createCopyTextAction, ensureStylesheet, showMountedPanelPopup } from './panel-popup.js';
+import { runOrPopup } from './setting-panel/popup-utils.js';
 import { onDrawerHydrated } from '../../../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const WEB_STORAGE_STYLE_ID = 'tauritavern-web-storage-style';
@@ -60,10 +59,7 @@ export async function openWebStorageManager() {
             },
             actions: {
                 cleanUp: confirmCleanup,
-                copyText: text => runTaskOrPopup(async () => {
-                    await writeClipboardText(text);
-                    toastr.info(translate('Copied!'), '', { timeOut: 2000 });
-                }),
+                copyText: createCopyTextAction({ toast: true }),
             },
             tr: translate,
         }),

@@ -1,7 +1,26 @@
 import { POPUP_TYPE, Popup } from '../../popup.js';
 import { translate } from '../../i18n.js';
+import { writeClipboardText } from '../../../tauri-bridge.js';
+import { runTaskOrPopup } from './setting-panel/popup-utils.js';
 
 export const TAURITAVERN_PANEL_POPUP_CLASS = 'tt-tauritavern-panel-popup';
+
+export function requireHostDevApi() {
+    const api = window.__TAURITAVERN__?.api?.dev;
+    if (!api) {
+        throw new Error('TauriTavern host dev API is unavailable');
+    }
+    return api;
+}
+
+export function createCopyTextAction({ toast = false } = {}) {
+    return (text) => runTaskOrPopup(async () => {
+        await writeClipboardText(String(text ?? ''));
+        if (toast) {
+            toastr.info(translate('Copied!'), '', { timeOut: 2000 });
+        }
+    });
+}
 
 export function ensureStylesheet(id, href) {
     if (document.getElementById(id)) {

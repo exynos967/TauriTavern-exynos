@@ -1,7 +1,13 @@
 import { AGENT_TOGGLE_ICON } from './agent-icon';
 import { reportAgentSystemError, requireSillyTavernContext } from './host-api';
 import { translateAgentSystem as tr } from './i18n';
-import { openEmbeddedAssetsPanel } from './embedded-assets-popup';
+import type { EmbeddedAssetTargetInput } from './EmbeddedAssetsContract';
+
+function openEmbeddedAssetsPanelLazy(target: EmbeddedAssetTargetInput): void {
+    void import('./embedded-assets-popup')
+        .then(({ openEmbeddedAssetsPanel }) => openEmbeddedAssetsPanel(target))
+        .catch(reportAgentSystemError);
+}
 
 const PRESET_BUTTONS = Object.freeze([
     { apiId: 'kobold', selectId: 'settings_preset' },
@@ -74,12 +80,7 @@ function mountPresetEmbedButtons(): void {
         button.dataset.ttasPresetApi = apiId;
         button.addEventListener('click', (event) => {
             event.preventDefault();
-            try {
-                openEmbeddedAssetsPanel({ kind: 'preset', apiId });
-            } catch (error) {
-                reportAgentSystemError(error);
-                throw error;
-            }
+            openEmbeddedAssetsPanelLazy({ kind: 'preset', apiId });
         });
 
         bar.appendChild(button);
@@ -113,12 +114,7 @@ function mountCharacterEmbedButton(): void {
     });
     button.addEventListener('click', (event) => {
         event.preventDefault();
-        try {
-            openEmbeddedAssetsPanel({ kind: 'character' });
-        } catch (error) {
-            reportAgentSystemError(error);
-            throw error;
-        }
+        openEmbeddedAssetsPanelLazy({ kind: 'character' });
     });
 
     const anchor = document.getElementById('char_connections_button');

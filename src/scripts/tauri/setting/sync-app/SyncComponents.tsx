@@ -1,3 +1,4 @@
+import { IconActionButton, ToggleSwitch } from '../../ui/primitives';
 import { formatTimestampValue } from './format';
 import type { SyncDeviceCard } from './SyncDevices';
 import { targetDisplayName } from './SyncText';
@@ -78,17 +79,16 @@ export function SyncButton({
 }: SyncButtonProps) {
     const text = title || label;
     return (
-        <button
-            type="button"
-            className={`menu_button margin0 tt-sync-button${icon ? ' menu_button_icon' : ''}${danger ? ' red_button' : ''}`}
+        <IconActionButton
+            label={label}
+            icon={icon}
             title={text}
-            aria-label={text}
+            ariaLabel={text}
+            className={`menu_button margin0 tt-sync-button${icon ? ' menu_button_icon' : ''}${danger ? ' red_button' : ''}`}
             disabled={disabled}
+            iconOnly={iconOnly}
             onClick={onClick}
-        >
-            {icon && <i className={`fa-solid ${icon}`} aria-hidden="true"></i>}
-            {!iconOnly && <span>{label}</span>}
-        </button>
+        />
     );
 }
 
@@ -106,16 +106,15 @@ export function SyncSwitch({
     onChange,
 }: SyncSwitchProps) {
     return (
-        <label className={`tt-sync-switch${disabled ? ' is-disabled' : ''}`} title={title}>
-            <input
-                type="checkbox"
-                checked={checked}
-                disabled={disabled}
-                aria-label={title}
-                onChange={event => onChange(event.target.checked)}
-            />
-            <span className="tt-sync-switch-track" aria-hidden="true"></span>
-        </label>
+        <ToggleSwitch
+            checked={checked}
+            disabled={disabled}
+            ariaLabel={title}
+            title={title}
+            className="tt-sync-switch"
+            trackClassName="tt-sync-switch-track"
+            onChange={onChange}
+        />
     );
 }
 

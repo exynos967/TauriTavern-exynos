@@ -7,7 +7,6 @@ import { subscribeAgentRunState } from '../../../tauritavern/agent/agent-run-con
 import { reportAgentSystemError } from './host-api';
 import { AGENT_TOGGLE_ICON } from './agent-icon';
 import { translateAgentSystem as tr } from './i18n';
-import { openAgentSystemPanel } from './panel-popup';
 import type { AgentSystemSettings } from './RunTimelineContract';
 
 const BUTTON_ID = 'ttas_agent_send_toggle';
@@ -50,11 +49,9 @@ export async function mountChatInputAgentToggle(): Promise<void> {
     };
 
     const openPanel = (): void => {
-        try {
-            openAgentSystemPanel();
-        } catch (error) {
-            reportAgentSystemError(error);
-        }
+        void import('./panel-popup')
+            .then(({ openAgentSystemPanel }) => openAgentSystemPanel())
+            .catch(reportAgentSystemError);
     };
 
     const syncVisibility = (): void => {

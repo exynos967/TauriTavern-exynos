@@ -8,6 +8,7 @@ const ownedUiFiles = [
   'src/scripts/extensions/in-app-agent/src/**/*.{ts,tsx}',
   'src/scripts/extensions/mcp-manager/src/**/*.{ts,tsx}',
   'src/scripts/tauri/setting/**/*.{ts,tsx}',
+  'src/scripts/tauri/ui/**/*.{ts,tsx}',
 ];
 
 export default tseslint.config(

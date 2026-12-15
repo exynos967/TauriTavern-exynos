@@ -35,8 +35,8 @@ body .popup.tt-request-inspector-popup .popup-body {
     --tt-ri-added: #4ca64c;
     --tt-ri-removed: #d9574f;
     --tt-ri-sign-width: 12px;
-    --tt-ri-line: color-mix(in srgb, var(--SmartThemeBorderColor) 70%, transparent);
-    --tt-ri-dim: color-mix(in srgb, var(--SmartThemeBodyColor) 64%, transparent);
+    --tt-ri-line: var(--tt-border-soft);
+    --tt-ri-dim: var(--tt-muted);
     /* What Noto Sans Mono lacks, such as CJK, falls straight to sans-serif; through the monospace
        fallback chain WebKit lays such text out several times slower. */
     --tt-ri-mono: 'Noto Sans Mono', sans-serif;

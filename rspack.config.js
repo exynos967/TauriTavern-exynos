@@ -168,9 +168,31 @@ function createSharedConfig(mode, name) {
   };
 }
 
-export function createRspackConfigs(mode = 'production') {
+function createFirstPartyUiConfig(mode, { name, entry, outDir, reactCompiler = false, withCss = false }) {
   const development = mode === 'development';
+  const reactModule = createReactModule(development, reactCompiler);
+  return {
+    ...createSharedConfig(mode, name),
+    dependencies: ['vendor-libs'],
+    externalsType: 'module',
+    externals: firstPartyUiExternals,
+    entry,
+    output: {
+      filename: '[name].bundle.js',
+      chunkFilename: 'chunks/[name].bundle.js',
+      ...(withCss ? { cssFilename: '[name].bundle.css' } : {}),
+      path: path.resolve(__dirname, outDir),
+      module: true,
+      library: { type: 'module' },
+      clean: true,
+    },
+    module: withCss
+      ? { rules: [...reactModule.rules, { test: /\.css$/, type: 'css' }] }
+      : reactModule,
+  };
+}
 
+export function createRspackConfigs(mode = 'production') {
   const coreConfig = {
     ...createSharedConfig(mode, 'vendor-libs'),
     resolve: {
@@ -201,97 +223,39 @@ export function createRspackConfigs(mode = 'production') {
 
   const appCoreConfig = createAppCoreConfig(mode);
 
-  const agentSystemConfig = {
-    ...createSharedConfig(mode, 'agent-system'),
-    dependencies: ['vendor-libs'],
-    externalsType: 'module',
-    externals: firstPartyUiExternals,
-    entry: {
-      index: './src/scripts/extensions/agent-system/src/index.tsx',
-    },
-    output: {
-      filename: '[name].bundle.js',
-      path: path.resolve(__dirname, 'src/scripts/extensions/agent-system/dist'),
-      module: true,
-      library: {
-        type: 'module'
+  return [
+    coreConfig,
+    appCoreConfig,
+    createFirstPartyUiConfig(mode, {
+      name: 'agent-system',
+      entry: { index: './src/scripts/extensions/agent-system/src/index.tsx' },
+      outDir: 'src/scripts/extensions/agent-system/dist',
+      reactCompiler: true,
+    }),
+    createFirstPartyUiConfig(mode, {
+      name: 'mcp-manager',
+      entry: { index: './src/scripts/extensions/mcp-manager/src/index.tsx' },
+      outDir: 'src/scripts/extensions/mcp-manager/dist',
+    }),
+    createFirstPartyUiConfig(mode, {
+      name: 'in-app-agent',
+      entry: { index: './src/scripts/extensions/in-app-agent/src/index.ts' },
+      outDir: 'src/scripts/extensions/in-app-agent/dist',
+      reactCompiler: true,
+      withCss: true,
+    }),
+    createFirstPartyUiConfig(mode, {
+      name: 'tauritavern-settings',
+      entry: {
+        settings: './src/scripts/tauri/setting/settings-app/SettingsApp.tsx',
+        'dev-logs': './src/scripts/tauri/setting/dev-logs-app/DevLogsApp.tsx',
+        'request-inspector': './src/scripts/tauri/setting/request-inspector-app/RequestInspectorApp.tsx',
+        sync: './src/scripts/tauri/setting/sync-app/index.ts',
+        'web-storage': './src/scripts/tauri/setting/web-storage-app/WebStorageApp.tsx',
       },
-      clean: true,
-    },
-    module: createReactModule(development, true),
-  };
-
-  const mcpManagerConfig = {
-    ...createSharedConfig(mode, 'mcp-manager'),
-    dependencies: ['vendor-libs'],
-    externalsType: 'module',
-    externals: firstPartyUiExternals,
-    entry: {
-      index: './src/scripts/extensions/mcp-manager/src/index.tsx',
-    },
-    output: {
-      filename: '[name].bundle.js',
-      path: path.resolve(__dirname, 'src/scripts/extensions/mcp-manager/dist'),
-      module: true,
-      library: {
-        type: 'module'
-      },
-      clean: true,
-    },
-    module: createReactModule(development),
-  };
-
-  const inAppAgentConfig = {
-    ...createSharedConfig(mode, 'in-app-agent'),
-    dependencies: ['vendor-libs'],
-    externalsType: 'module',
-    externals: firstPartyUiExternals,
-    entry: {
-      index: './src/scripts/extensions/in-app-agent/src/index.ts',
-    },
-    output: {
-      filename: '[name].bundle.js',
-      cssFilename: '[name].bundle.css',
-      path: path.resolve(__dirname, 'src/scripts/extensions/in-app-agent/dist'),
-      module: true,
-      library: {
-        type: 'module'
-      },
-      clean: true,
-    },
-    module: {
-      rules: [
-        ...createReactModule(development, true).rules,
-        { test: /\.css$/, type: 'css' },
-      ],
-    },
-  };
-
-  const tauriTavernSettingsConfig = {
-    ...createSharedConfig(mode, 'tauritavern-settings'),
-    dependencies: ['vendor-libs'],
-    externalsType: 'module',
-    externals: firstPartyUiExternals,
-    entry: {
-      settings: './src/scripts/tauri/setting/settings-app/SettingsApp.tsx',
-      'dev-logs': './src/scripts/tauri/setting/dev-logs-app/DevLogsApp.tsx',
-      'request-inspector': './src/scripts/tauri/setting/request-inspector-app/RequestInspectorApp.tsx',
-      sync: './src/scripts/tauri/setting/sync-app/index.ts',
-      'web-storage': './src/scripts/tauri/setting/web-storage-app/WebStorageApp.tsx',
-    },
-    output: {
-      filename: '[name].bundle.js',
-      path: path.resolve(__dirname, 'src/scripts/tauri/setting/dist'),
-      module: true,
-      library: {
-        type: 'module'
-      },
-      clean: true,
-    },
-    module: createReactModule(development),
-  };
-
-  return [coreConfig, appCoreConfig, agentSystemConfig, mcpManagerConfig, inAppAgentConfig, tauriTavernSettingsConfig];
+      outDir: 'src/scripts/tauri/setting/dist',
+    }),
+  ];
 }
 
 function collectStaticEsmGraph(entryRel) {
@@ -386,6 +350,7 @@ function createAppCoreConfig(mode) {
           'css/macros.css',
           'css/tauritavern-oled-background.css',
           'css/tauritavern-drawer-bar.css',
+          'scripts/tauri/ui/tokens.css',
         ], srcRoot);
         fs.writeFileSync(path.resolve(__dirname, 'src/dist/app-styles.bundle.css'), appStylesCss, 'utf8');
       });

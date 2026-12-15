@@ -1,5 +1,6 @@
-import { StrictMode, useState, useSyncExternalStore } from 'react';
-import { createRoot } from 'react-dom/client';
+import { useState, useSyncExternalStore } from 'react';
+
+import { assertMountElement, mountStrictRoot } from '../../ui/mount';
 
 import {
     CHAT_BACKUP_STORAGE_UNIT_BYTES,
@@ -381,31 +382,27 @@ export function mountTauriTavernSettingsApp(
     mount: unknown,
     options: unknown,
 ): SettingsHandle {
-    if (!(mount instanceof HTMLElement)) {
-        throw new Error('TauriTavern settings mount element is required');
-    }
+    const element = assertMountElement(mount, 'TauriTavern settings mount element is required');
     validateSettingsBoundary(options);
 
     const controller = createSettingsController({
         values: options.viewModel.values,
         chatBackupStorageStats: options.viewModel.chatBackupStorageStats ?? null,
     });
-    const root = createRoot(mount);
     let mounted = true;
-    root.render(
-        <StrictMode>
-            <SettingsApp
-                controller={controller}
-                capabilities={options.viewModel.capabilities}
-                initialDataRoot={options.viewModel.dataRoot}
-                initialKeysExposure={options.viewModel.values.allowKeysExposure}
-                themeOptions={options.themeOptions ?? []}
-                backgroundOptions={options.backgroundOptions ?? []}
-                currentBackground={options.currentBackground ?? ''}
-                actions={options.actions}
-                tr={options.tr}
-            />
-        </StrictMode>,
+    const { unmount } = mountStrictRoot(
+        element,
+        <SettingsApp
+            controller={controller}
+            capabilities={options.viewModel.capabilities}
+            initialDataRoot={options.viewModel.dataRoot}
+            initialKeysExposure={options.viewModel.values.allowKeysExposure}
+            themeOptions={options.themeOptions ?? []}
+            backgroundOptions={options.backgroundOptions ?? []}
+            currentBackground={options.currentBackground ?? ''}
+            actions={options.actions}
+            tr={options.tr}
+        />,
     );
 
     return {
@@ -418,7 +415,7 @@ export function mountTauriTavernSettingsApp(
         },
         unmount: () => {
             mounted = false;
-            root.unmount();
+            unmount();
         },
     };
 }

@@ -1,9 +1,14 @@
-import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
-
+import { mountStrictRoot } from '../../../../tauri/ui/mount';
 import { deliverBlob } from '../../../../file-export.js';
 import { subscribeAgentProfilesChanged } from '../../../../tauritavern/agent/agent-profile-events.js';
-import { confirmAction, errorText, requireAgentApi, requireSillyTavernContext, requireSkillApi } from '../host-api';
+import {
+    confirmAction,
+    ensureAgentPanelStylesheet,
+    errorText,
+    requireAgentApi,
+    requireSillyTavernContext,
+    requireSkillApi,
+} from '../host-api';
 import { translateAgentSystem as tr, translateSkillInstallAction } from '../i18n';
 import {
     loadAgentSystemSettings as loadSettings,
@@ -77,8 +82,9 @@ function createDeps(): SkillManagerDeps {
     };
 }
 
-export function mountSkillManagerSettingsPanel(): void {
+export function mountSkillManagerSettingsPanel(options?: { openImmediately?: boolean }): void {
     if (document.getElementById(SKILL_MANAGER_MOUNT_ID)) return;
+    ensureAgentPanelStylesheet();
     const mount = document.createElement('div');
     mount.id = SKILL_MANAGER_MOUNT_ID;
     ensureSkillManagerContainer().appendChild(mount);
@@ -103,17 +109,28 @@ export function mountSkillManagerSettingsPanel(): void {
     };
     mount.addEventListener('click', onDrawerInteract, true);
     mount.addEventListener('keydown', onDrawerKeyDown, true);
-    createRoot(mount).render(
-        <StrictMode>
-            <div id="skill_manager_settings" className="ttas-root ttas-skill-manager-settings">
-                <div className="inline-drawer">
-                    <div className="inline-drawer-toggle inline-drawer-header">
-                        <b>{tr('skillExtension')}</b>
-                        <div className="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
-                    </div>
-                    <div className="inline-drawer-content"><SkillManager controller={controller} tr={tr} /></div>
+    mountStrictRoot(
+        mount,
+        <div id="skill_manager_settings" className="ttas-root ttas-skill-manager-settings">
+            <div className="inline-drawer">
+                <div className="inline-drawer-toggle inline-drawer-header">
+                    <b>{tr('skillExtension')}</b>
+                    <div className="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
                 </div>
+                <div className="inline-drawer-content"><SkillManager controller={controller} tr={tr} /></div>
             </div>
-        </StrictMode>,
+        </div>,
     );
+    if (options?.openImmediately) {
+        ensureInitialized();
+        requestAnimationFrame(() => {
+            const drawerContent = mount.querySelector('#skill_manager_settings .inline-drawer-content');
+            const drawerIcon = mount.querySelector('#skill_manager_settings .inline-drawer-icon');
+            if (drawerContent instanceof HTMLElement) drawerContent.style.display = 'block';
+            if (drawerIcon instanceof HTMLElement) {
+                drawerIcon.classList.remove('down', 'fa-circle-chevron-down');
+                drawerIcon.classList.add('up', 'fa-circle-chevron-up');
+            }
+        });
+    }
 }

@@ -1,6 +1,8 @@
 import { StrictMode, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 
+import { ensureAgentPanelStylesheet } from './host-api';
+
 export type ReactDialogOptions = {
     dialogClassName: string;
     mountClassName: string;
@@ -11,6 +13,7 @@ export type ReactDialogOptions = {
 };
 
 export function openReactDialog(options: ReactDialogOptions): HTMLDialogElement {
+    ensureAgentPanelStylesheet();
     if (typeof HTMLDialogElement === 'undefined') {
         throw new Error(options.elementUnsupportedMessage);
     }

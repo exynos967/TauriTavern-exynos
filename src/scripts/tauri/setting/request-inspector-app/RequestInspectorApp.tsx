@@ -1,5 +1,6 @@
-import { StrictMode, useDeferredValue, useMemo, useState } from 'react';
-import { createRoot } from 'react-dom/client';
+import { useDeferredValue, useMemo, useState } from 'react';
+
+import { assertMountElement, mountStrictRoot } from '../../ui/mount';
 
 import type { RawPayload, Reveal } from './PayloadView';
 import {
@@ -214,19 +215,8 @@ function RequestInspectorApp({ options }: { options: RequestInspectorMountOption
 }
 
 export function mountTauriTavernRequestInspectorApp(mount: unknown, options: unknown): RequestInspectorHandle {
-    if (!(mount instanceof HTMLElement)) {
-        throw new Error('TauriTavern request inspector mount element is required');
-    }
+    const element = assertMountElement(mount, 'TauriTavern request inspector mount element is required');
     validateRequestInspectorBoundary(options);
-
-    const root = createRoot(mount);
-    root.render(
-        <StrictMode>
-            <RequestInspectorApp options={options} />
-        </StrictMode>,
-    );
-
-    return {
-        unmount: () => root.unmount(),
-    };
+    const { unmount } = mountStrictRoot(element, <RequestInspectorApp options={options} />);
+    return { unmount };
 }

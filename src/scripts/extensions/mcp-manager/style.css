@@ -3,8 +3,8 @@
 .tt-mcp-confirm,
 .tt-mcp-test,
 .tt-mcp-tool-dialog {
-    --tt-mcp-accent: var(--SmartThemeQuoteColor);
-    --tt-mcp-line: color-mix(in srgb, var(--SmartThemeBorderColor) 80%, transparent);
+    --tt-mcp-accent: var(--tt-accent);
+    --tt-mcp-line: var(--tt-border-soft);
     --tt-mcp-dim: var(--SmartThemeEmColor);
     --tt-mcp-sink: var(--black30a);
     --tt-mcp-danger: color-mix(in srgb, var(--fullred) 72%, var(--SmartThemeBodyColor));

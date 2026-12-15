@@ -1,3 +1,10 @@
+import {
+    errorText as sharedErrorText,
+    getSillyTavernContext,
+    requireHostApi as sharedRequireHostApi,
+    requireSillyTavernContext as sharedRequireSillyTavernContext,
+    waitForHostReady as sharedWaitForHostReady,
+} from '../../../tauri/ui/host';
 import { translateAgentSystem as tr } from './i18n';
 
 type SillyTavernPopupContext = {
@@ -9,28 +16,26 @@ type SillyTavernPopupContext = {
     POPUP_RESULT?: { AFFIRMATIVE: unknown };
 };
 
-type SillyTavernWindow = Window & {
-    SillyTavern?: { getContext?: () => unknown };
-};
+const PANEL_STYLE_ID = 'tauritavern-agent-panel-style';
+const PANEL_STYLE_HREF = '/scripts/extensions/agent-system/panel-popup.css';
 
-function getSillyTavernContext(): unknown {
-    return (window as SillyTavernWindow).SillyTavern?.getContext?.();
+export function ensureAgentPanelStylesheet(): void {
+    if (typeof document === 'undefined' || document.getElementById(PANEL_STYLE_ID)) {
+        return;
+    }
+    const link = document.createElement('link');
+    link.id = PANEL_STYLE_ID;
+    link.rel = 'stylesheet';
+    link.href = PANEL_STYLE_HREF;
+    document.head.appendChild(link);
 }
 
 export function waitForHostReady(): Promise<void> {
-    const ready = window.__TAURITAVERN__?.ready;
-    if (ready == null) {
-        throw new Error(tr('hostReadyUnavailable'));
-    }
-    return ready;
+    return sharedWaitForHostReady(tr('hostReadyUnavailable'));
 }
 
 export function requireHostApi<K extends keyof TauriTavernHostApi>(name: K): NonNullable<TauriTavernHostApi[K]> {
-    const api = window.__TAURITAVERN__?.api?.[name];
-    if (!api) {
-        throw new Error(tr('hostApiUnavailable', { name }));
-    }
-    return api;
+    return sharedRequireHostApi(name, tr('hostApiUnavailable', { name }));
 }
 
 export function requireAgentApi(): TauriTavernAgentApi {
@@ -56,11 +61,7 @@ export function requireLlmConnectionsApi(): TauriTavernLlmConnectionsApi {
 }
 
 export function requireSillyTavernContext(): unknown {
-    const context = getSillyTavernContext();
-    if (!context) {
-        throw new Error(tr('sillyTavernContextUnavailable'));
-    }
-    return context;
+    return sharedRequireSillyTavernContext(tr('sillyTavernContextUnavailable'));
 }
 
 /** The user's streaming FPS setting, which paces every streaming preview. */
@@ -69,7 +70,7 @@ export function readStreamingFps(): unknown {
 }
 
 export async function confirmAction(message: string): Promise<boolean> {
-    const context = getSillyTavernContext() as SillyTavernPopupContext | null | undefined;
+    const context = getSillyTavernContext<SillyTavernPopupContext>();
     const Popup = context?.Popup;
     const POPUP_RESULT = context?.POPUP_RESULT;
     if (!Popup?.show?.confirm || !POPUP_RESULT) {
@@ -88,16 +89,7 @@ export function prettyJson(value: unknown): string {
 }
 
 export function errorText(error: unknown): string {
-    const value = typeof error === 'object' && error !== null && 'message' in error
-        ? error.message
-        : error;
-    if (typeof value === 'string') {
-        return value || tr('unknownError');
-    }
-    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
-        return String(value);
-    }
-    return tr('unknownError');
+    return sharedErrorText(error, tr('unknownError'));
 }
 
 export function reportAgentSystemError(error: unknown): string {

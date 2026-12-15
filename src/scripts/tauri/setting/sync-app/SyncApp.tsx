@@ -1,5 +1,7 @@
-import { StrictMode, useState, useSyncExternalStore } from 'react';
-import { createRoot } from 'react-dom/client';
+import { useState, useSyncExternalStore } from 'react';
+
+import { assertMountElement, mountStrictRoot } from '../../ui/mount';
+import { HelpIconButton } from '../../ui/primitives';
 
 import {
     automationTargetValue,
@@ -311,15 +313,12 @@ function SyncMainView({ controller, canScanPairUri, tr }: SyncMainViewProps) {
                             <div className="tt-sync-preference-copy">
                                 <div className="tt-sync-preference-title">
                                     <b>{tr('When files conflict')}</b>
-                                    <button
-                                        type="button"
+                                    <HelpIconButton
                                         className="tt-sync-help-button"
                                         title={tr('Learn more')}
-                                        aria-label={tr('Learn more')}
+                                        ariaLabel={tr('Learn more')}
                                         onClick={() => controller.showOverwritePolicyHelp()}
-                                    >
-                                        <i className="fa-solid fa-circle-question" aria-hidden="true"></i>
-                                    </button>
+                                    />
                                 </div>
                                 <span id="tt-sync-overwrite-description" className="tt-sync-muted" aria-live="polite">
                                     {tr(status?.overwritePolicy === 'prefer-newer'
@@ -453,18 +452,14 @@ export function mountTauriTavernSyncApp(
     mount: unknown,
     options: unknown,
 ): SyncMainHandle {
-    if (!(mount instanceof HTMLElement)) {
-        throw new Error('TauriTavern Sync mount element is required');
-    }
+    const element = assertMountElement(mount, 'TauriTavern Sync mount element is required');
     validateSyncMainBoundary(options);
     const { client, actions, canScanPairUri = false, tr } = options;
 
     const controller = createSyncController({ client, actions, tr });
-    const root = createRoot(mount);
-    root.render(
-        <StrictMode>
-            <SyncMainView controller={controller} canScanPairUri={canScanPairUri} tr={tr} />
-        </StrictMode>,
+    const { unmount } = mountStrictRoot(
+        element,
+        <SyncMainView controller={controller} canScanPairUri={canScanPairUri} tr={tr} />,
     );
     // The initial load is owned by the mount, not by a React effect, so
     // StrictMode's double render cannot start it twice.
@@ -476,7 +471,7 @@ export function mountTauriTavernSyncApp(
         refreshAutomationStatus: () => controller.refreshAutomationStatus(),
         unmount: () => {
             controller.dispose();
-            root.unmount();
+            unmount();
         },
     };
 }
