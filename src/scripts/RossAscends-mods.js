@@ -1,5 +1,6 @@
 import { isMobileHost } from './util/host-identity.js';
 import { DOMPurify, Bowser } from '../lib.js';
+import { subscribeDocumentObserver } from '../tauri/main/services/dom-observer/document-observer-hub.js';
 import { ChatInputFocusIntent, focusChatInput } from './chat-input-focus.js';
 import { installChatInputFullscreenEditor } from './chat-input-fullscreen-editor.js';
 
@@ -75,13 +76,12 @@ var connection_made = false;
 var retry_delay = 500;
 let counterNonce = Date.now();
 
-const observerConfig = { childList: true, subtree: true };
 const countTokensDebounced = debounce(RA_CountCharTokens, debounce_timeout.relaxed);
 const countTokensShortDebounced = debounce(RA_CountCharTokens, debounce_timeout.short);
 const checkStatusDebounced = debounce(RA_checkOnlineStatus, debounce_timeout.short);
 
-const observer = new MutationObserver(function (mutations) {
-    mutations.forEach(function (mutation) {
+subscribeDocumentObserver({
+    onChildList(mutation) {
         if (!(mutation.target instanceof HTMLElement)) {
             return;
         }
@@ -90,18 +90,17 @@ const observer = new MutationObserver(function (mutations) {
         } else if (mutation.target.parentNode === SelectedCharacterTab) {
             countTokensShortDebounced();
         } else if (mutation.target.classList.contains('mes_text')) {
-            for (const element of mutation.target.getElementsByTagName('math')) {
-                element.childNodes.forEach(function (child) {
+            const mathElements = mutation.target.getElementsByTagName('math');
+            for (let i = 0; i < mathElements.length; i += 1) {
+                mathElements[i].childNodes.forEach(function (child) {
                     if (child.nodeType === Node.TEXT_NODE) {
                         child.textContent = '';
                     }
                 });
             }
         }
-    });
+    },
 });
-
-observer.observe(document.documentElement, observerConfig);
 
 
 /**

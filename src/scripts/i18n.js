@@ -1,3 +1,5 @@
+import { subscribeDocumentObserver } from '../tauri/main/services/dom-observer/document-observer-hub.js';
+
 const storageKey = 'language';
 const overrideLanguage = localStorage.getItem(storageKey);
 const localeFile = String(overrideLanguage || navigator.language || navigator.userLanguage || 'en').toLowerCase();
@@ -57,29 +59,38 @@ export function addLocaleData(localeId, data) {
             localeData[key] = value;
         }
     }
+    ensureI18nObserver();
 }
 
-/**
- * An observer that will check if any new i18n elements are added to the document
- * @type {MutationObserver}
- */
-const observer = new MutationObserver(mutations => {
-    mutations.forEach(mutation => {
-        mutation.addedNodes.forEach(node => {
-            if (node.nodeType === Node.ELEMENT_NODE && node instanceof Element) {
-                if (node.hasAttribute('data-i18n')) {
-                    translateElement(node);
-                }
-                node.querySelectorAll('[data-i18n]').forEach(element => {
+/** @type {(() => void) | null} */
+let unsubscribeI18nObserver = null;
+
+function ensureI18nObserver() {
+    if (unsubscribeI18nObserver || !localeData || Object.keys(localeData).length === 0) {
+        return;
+    }
+    unsubscribeI18nObserver = subscribeDocumentObserver({
+        attributes: ['data-i18n'],
+        onAddedElements(elements) {
+            for (const element of elements) {
+                if (element.hasAttribute('data-i18n')) {
                     translateElement(element);
-                });
+                }
+                if (element.childElementCount > 0) {
+                    const children = element.querySelectorAll('[data-i18n]');
+                    for (let i = 0; i < children.length; i += 1) {
+                        translateElement(children[i]);
+                    }
+                }
             }
-        });
-        if (mutation.attributeName === 'data-i18n' && mutation.target instanceof Element && mutation.target.hasAttribute('data-i18n')) {
-            translateElement(mutation.target);
-        }
+        },
+        onAttribute(target) {
+            if (target.hasAttribute('data-i18n')) {
+                translateElement(target);
+            }
+        },
     });
-});
+}
 
 /**
  * Translates a template string with named arguments
@@ -376,8 +387,24 @@ function addLanguagesToDropdown() {
 }
 
 export async function initLocales() {
-    langs = await fetch('/locales/lang.json').then(response => response.json());
-    localeData = await getLocaleData(localeFile);
+    const langsPromise = fetch('/locales/lang.json').then(response => response.json());
+    const shouldPrefetchLocale = Boolean(localeFile && localeFile !== 'en' && !localeFile.startsWith('en-'));
+    const localeDataPromise = shouldPrefetchLocale
+        ? fetch(`./locales/${localeFile}.json`)
+            .then(response => {
+                console.log(`Loading locale data from ./locales/${localeFile}.json`);
+                return response.ok ? response.json() : {};
+            })
+            .catch(() => ({}))
+        : Promise.resolve(null);
+
+    const [loadedLangs, prefetchedLocale] = await Promise.all([langsPromise, localeDataPromise]);
+    langs = loadedLangs;
+    if (findLang(localeFile)) {
+        localeData = prefetchedLocale ?? await getLocaleData(localeFile);
+    } else {
+        localeData = {};
+    }
     document.documentElement.lang = localeFile;
     applyLocale();
     for (const listener of localeAppliedListeners) {
@@ -403,12 +430,7 @@ export async function initLocales() {
         location.reload();
     });
 
-    observer.observe(document, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['data-i18n'],
-    });
+    ensureI18nObserver();
 
     if (localStorage.getItem('trackDynamicTranslate') === 'true' && isSupportedNonEnglish()) {
         trackMissingDynamicTranslate = new Set();

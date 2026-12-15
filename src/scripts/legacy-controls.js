@@ -1,5 +1,6 @@
 /** DOM-only compatibility for the old controls shared by login and the main app. */
 import { isElement, isHTMLElement } from './util/dom-types.js';
+import { subscribeDocumentObserver } from '../tauri/main/services/dom-observer/document-observer-hub.js';
 
 export const INTERACTABLE_CONTROL_CLASS = 'interactable';
 export const CONTROL_SHELL_CLASS = 'tt-control-shell';
@@ -202,23 +203,20 @@ export function initLegacyControls() {
     initializedDocuments.add(doc);
     initializeSubtree(doc.body);
 
-    const observer = new MutationObserver(mutations => {
-        /** @type {Set<Element> | null} */
-        let syncedAttrTargets = null;
-        for (const mutation of mutations) {
-            if (mutation.type === 'childList') {
-                for (const node of mutation.addedNodes) {
-                    if (isElement(node) && node.isConnected) initializeSubtree(node);
-                }
-                continue;
+    subscribeDocumentObserver({
+        attributes: ['class', 'role', 'disabled', 'aria-disabled', 'href', 'contenteditable', 'for'],
+        attributeOldValue: true,
+        onAddedElements(elements) {
+            for (const node of elements) {
+                if (node.isConnected && doc.body.contains(node)) initializeSubtree(node);
             }
-            const control = /** @type {Element} */ (mutation.target);
-            if (!control.isConnected) continue;
-            const attrName = mutation.attributeName;
+        },
+        onAttribute(control, attrName, oldValue) {
+            if (!control.isConnected || !doc.body.contains(control)) return;
             if (attrName === 'class') {
                 const nextClass = control.getAttribute('class');
-                if (nextClass === mutation.oldValue) continue;
-                const wasNotFocusable = mutation.oldValue?.split(/\s+/).includes(NOT_FOCUSABLE_CONTROL_CLASS) ?? false;
+                if (nextClass === oldValue) return;
+                const wasNotFocusable = oldValue?.split(/\s+/).includes(NOT_FOCUSABLE_CONTROL_CLASS) ?? false;
                 if (wasNotFocusable !== control.classList.contains(NOT_FOCUSABLE_CONTROL_CLASS)) {
                     control.querySelectorAll(interactableSelectors).forEach(syncControl);
                 }
@@ -226,21 +224,14 @@ export function initLegacyControls() {
             if (attrName === 'href' && control.localName === 'a') {
                 initializeSubtree(control);
             } else {
-                if (!syncedAttrTargets) syncedAttrTargets = new Set();
-                if (syncedAttrTargets.has(control)) continue;
-                syncedAttrTargets.add(control);
                 syncControl(control);
             }
             // Labels can proxy controls elsewhere in the document.
             if ('labels' in control) {
                 for (const label of /** @type {HTMLInputElement} */ (control).labels ?? []) syncControl(label);
             }
-        }
-    });
-    observer.observe(doc.body, {
-        childList: true, subtree: true, attributes: true, attributeOldValue: true,
-        attributeFilter: ['class', 'role', 'disabled', 'aria-disabled', 'href', 'contenteditable', 'for'],
-    });
+        },
+    }, doc);
 
     /** @type {HTMLElement|null} */
     let spaceTarget = null;

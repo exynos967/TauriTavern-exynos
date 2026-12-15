@@ -2,6 +2,7 @@
 
 import { cancelInlineDrawerMotion, setInlineDrawerContentOpen } from './tauri/perf/inline-drawer-motion.js';
 import { isElement, isHTMLElement } from './util/dom-types.js';
+import { subscribeDocumentObserver } from '../tauri/main/services/dom-observer/document-observer-hub.js';
 
 const STATE_CHANGE = 'tt-drawer-state-change';
 /** @typedef {{ toggle: HTMLElement; icon: HTMLElement | null; control: HTMLElement }} TopLevelParts */
@@ -238,15 +239,14 @@ export function initDrawers() {
         }
     });
     initializeSubtree(document.body);
-    const discoveryObserver = new MutationObserver(mutations => {
-        for (const { addedNodes } of mutations) {
-            for (const node of addedNodes) {
-                if (!isElement(node)) continue;
+    subscribeDocumentObserver({
+        onAddedElements(elements) {
+            for (const node of elements) {
+                if (!document.body.contains(node)) continue;
                 const drawer = node.parentElement?.closest('.drawer, .inline-drawer');
                 if (drawer) initializeDrawer(drawer);
                 initializeSubtree(node);
             }
-        }
+        },
     });
-    discoveryObserver.observe(document.body, { childList: true, subtree: true });
 }

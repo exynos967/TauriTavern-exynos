@@ -55,6 +55,7 @@ import {
     setFrontendLogBackendForwardingEnabled,
 } from './services/dev-logging/frontend-log-capture.js';
 import { registerLifecycleFlushHandler } from './services/lifecycle/lifecycle-flush-service.js';
+import { subscribeDocumentObserver } from './services/dom-observer/document-observer-hub.js';
 import { runScheduledWebStorageCleanup } from './services/web-storage/web-storage.js';
 let bootstrapped = false;
 const HOST_ABI_VERSION = 2;
@@ -205,14 +206,9 @@ function installSameOriginWindowPatches(interceptors, downloadBridge, { runtimeC
 
     scanForIframes(document.documentElement);
 
-    const observer = new MutationObserver((records) => {
-        for (const record of records) {
-            for (const addedNode of record.addedNodes) {
-                scanForIframes(addedNode);
-            }
-        }
+    const unsubscribeIframes = subscribeDocumentObserver({
+        onIframeAdded: watchIframe,
     });
-    observer.observe(document.documentElement, { childList: true, subtree: true });
 
     if (typeof window.open === 'function') {
         const originalOpen = window.open.bind(window);
@@ -243,7 +239,7 @@ function installSameOriginWindowPatches(interceptors, downloadBridge, { runtimeC
         };
     }
 
-    window.addEventListener('beforeunload', () => observer.disconnect(), { once: true });
+    window.addEventListener('beforeunload', () => unsubscribeIframes(), { once: true });
 }
 
 export function bootstrapTauriMain() {

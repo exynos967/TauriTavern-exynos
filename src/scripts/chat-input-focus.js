@@ -53,7 +53,10 @@ function isVisibleTextControl(element) {
     if (element.closest('[hidden], .closedDrawer, .displayNone')) {
         return false;
     }
-    return $(element).is(':visible');
+    if (typeof element.checkVisibility === 'function') {
+        return element.checkVisibility();
+    }
+    return element.getClientRects().length > 0;
 }
 
 export function shouldFocusChatInput(intent) {
@@ -74,7 +77,7 @@ export function focusChatInput(intent, { cursor = 'preserve' } = {}) {
     }
 
     const textarea = getChatInput();
-    textarea.focus();
+    textarea.focus({ preventScroll: true });
 
     if (cursor === 'end') {
         const selectionEnd = textarea.value.length;

@@ -1,4 +1,5 @@
 import { initLegacyControls } from './legacy-controls.js';
+import { subscribeDocumentObserver } from '../tauri/main/services/dom-observer/document-observer-hub.js';
 
 export {
     INTERACTABLE_CONTROL_CLASS, CUSTOM_INTERACTABLE_CONTROL_CLASS,
@@ -34,16 +35,18 @@ export function initKeyboard() {
     if (initializedDocuments.has(document)) return;
     initializedDocuments.add(document);
     initializeScrollResetBehaviors(document.body);
-    const observer = new MutationObserver(mutations => {
-        for (const mutation of mutations) {
-            if (mutation.type === 'childList') {
-                for (const node of mutation.addedNodes) {
-                    if (node instanceof Element) initializeScrollResetBehaviors(node);
-                }
-            } else if (mutation.target instanceof Element && mutation.target.matches('.scroll-reset-container')) {
-                applyScrollResetBehavior(mutation.target);
+    subscribeDocumentObserver({
+        attributes: ['class'],
+        skipInsideChat: true,
+        onAddedElements(elements) {
+            for (const node of elements) {
+                if (document.body.contains(node)) initializeScrollResetBehaviors(node);
             }
-        }
+        },
+        onAttribute(target) {
+            if (document.body.contains(target) && target.matches('.scroll-reset-container')) {
+                applyScrollResetBehavior(target);
+            }
+        },
     });
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
 }

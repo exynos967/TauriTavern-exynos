@@ -1,5 +1,7 @@
 // @ts-check
 
+import { subscribeDocumentObserver } from '../dom-observer/document-observer-hub.js';
+
 /** @typedef {(level: 'debug' | 'info' | 'warn' | 'error', message: string, target?: string) => void} PushFn */
 
 /**
@@ -232,25 +234,9 @@ export function createSameOriginIframeLogCapture({ push, formatConsoleArgs, isCo
         }
         observerInstalled = true;
 
-        const observer = new MutationObserver((mutations) => {
-            for (const mutation of mutations) {
-                for (const node of mutation.addedNodes) {
-                    if (node instanceof HTMLIFrameElement) {
-                        tryInstall(node);
-                        continue;
-                    }
-                    if (node instanceof HTMLElement && node.childElementCount > 0) {
-                        for (const iframe of node.querySelectorAll('iframe')) {
-                            if (iframe instanceof HTMLIFrameElement) {
-                                tryInstall(iframe);
-                            }
-                        }
-                    }
-                }
-            }
+        subscribeDocumentObserver({
+            onIframeAdded: tryInstall,
         });
-
-        observer.observe(document.documentElement, { childList: true, subtree: true });
     }
 
     return Object.freeze({

@@ -1351,7 +1351,6 @@ async function firstLoadInit() {
             toastr.error(t`Failed to auto-load the last chat. Check the console for details.`);
         });
         await eventSource.emit(event_types.APP_INITIALIZED);
-        await fixViewport();
         await eventSource.emit(event_types.APP_READY);
 
         startupStatus.remove();
@@ -1385,12 +1384,6 @@ async function firstLoadInit() {
     } finally {
         startupStatus.remove();
     }
-}
-
-async function fixViewport() {
-    document.body.style.position = 'absolute';
-    await delay(1);
-    document.body.style.position = '';
 }
 
 function initStandaloneMode() {
@@ -10575,7 +10568,7 @@ export function select_rm_info(type, charId, previousCharId = null) {
 export function select_selected_character(chid, { switchMenu = true } = {}) {
     //character select
     //console.log('select_selected_character() -- starting with input of -- ' + chid + ' (name:' + characters[chid].name + ')');
-    select_rm_create({ switchMenu });
+    select_rm_create({ switchMenu, populateFields: false });
     switchMenu && setMenuType('character_edit');
     $('#delete_button').css('display', 'flex');
     $('#export_button').css('display', 'flex');
@@ -10609,7 +10602,6 @@ export function select_selected_character(chid, { switchMenu = true } = {}) {
     $('#post_history_instructions_textarea').val(characters[chid].data?.post_history_instructions || '');
     $('#tags_textarea').val(Array.isArray(characters[chid].data?.tags) ? characters[chid].data.tags.join(', ') : '');
     $('#creator_textarea').val(characters[chid].data?.creator);
-    $('#character_version_textarea').val(characters[chid].data?.character_version || '');
     $('#personality_textarea').val(characters[chid].personality);
     $('#firstmessage_textarea').val(characters[chid].first_mes);
     $('#scenario_pole').val(characters[chid].scenario);
@@ -10661,7 +10653,7 @@ export function select_selected_character(chid, { switchMenu = true } = {}) {
  * @param {object} [options] Options for the switch
  * @param {boolean} [options.switchMenu=true] Whether to switch the menu
  */
-function select_rm_create({ switchMenu = true } = {}) {
+function select_rm_create({ switchMenu = true, populateFields = true } = {}) {
     switchMenu && setMenuType('create');
 
     //console.log('select_rm_Create() -- selected button: '+selected_button);
@@ -10673,8 +10665,15 @@ function select_rm_create({ switchMenu = true } = {}) {
 
     switchMenu && selectRightMenuWithAnimation('rm_ch_create_block');
 
-    $('#set_chat_character_settings').hide();
     $('#delete_button_div').css('display', 'none');
+    $('#character_import_button').css('display', '');
+    $('#avatar_div').css('display', 'flex');
+
+    if (!populateFields) {
+        return;
+    }
+
+    $('#set_chat_character_settings').hide();
     $('#delete_button').css('display', 'none');
     $('#export_button').css('display', 'none');
     $('#create_button_label').css('display', '');
@@ -10684,7 +10683,6 @@ function select_rm_create({ switchMenu = true } = {}) {
 
     //create text poles
     $('#rm_button_back').css('display', '');
-    $('#character_import_button').css('display', '');
     $('#character_popup-button-h3').text('Create character');
     $('#character_name_pole').val(create_save.name).removeAttr('aria-invalid');
     $('#description_textarea').val(create_save.description);
@@ -13089,9 +13087,9 @@ export async function doNavbarIconClick() {
 
         // Set the height of "autoSetHeight" textareas within the drawer to their scroll height
         if (!CSS.supports('field-sizing', 'content')) {
-            const textareas = panel.querySelectorAll('textarea.autoSetHeight');
-            for (const textarea of textareas) {
-                await resetScrollHeight($(textarea));
+            const textareas = Array.from(panel.querySelectorAll('textarea.autoSetHeight'));
+            if (textareas.length > 0) {
+                await resetScrollHeight(textareas);
             }
         }
     } else {
@@ -14178,9 +14176,9 @@ jQuery(async function () {
 
         // Set the height of "autoSetHeight" textareas within the inline-drawer to their scroll height
         if (open && !CSS.supports('field-sizing', 'content')) {
-            const textareas = drawerContent.find('textarea.autoSetHeight');
-            for (const textarea of textareas) {
-                await resetScrollHeight($(textarea));
+            const textareas = drawerContent.find('textarea.autoSetHeight').get();
+            if (textareas.length > 0) {
+                await resetScrollHeight(textareas);
             }
         }
     });

@@ -2564,7 +2564,10 @@ export function toggleDrawer(drawer, expand = true) {
 
     // Set the height of "autoSetHeight" textareas within the inline-drawer to their scroll height
     if (!CSS.supports('field-sizing', 'content')) {
-        drawer.querySelectorAll(':scope > .inline-drawer-content textarea.autoSetHeight').forEach(resetScrollHeight);
+        const textareas = Array.from(drawer.querySelectorAll(':scope > .inline-drawer-content textarea.autoSetHeight'));
+        if (textareas.length > 0) {
+            void resetScrollHeight(textareas);
+        }
     }
 }
 

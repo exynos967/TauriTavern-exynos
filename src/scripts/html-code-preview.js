@@ -131,7 +131,7 @@ function createHeightReporter(previewId) {
         'if(document.body) ro.observe(document.body);',
         '}',
         'let mo=null;',
-        'if(typeof MutationObserver==="function"){',
+        'if(!ro&&typeof MutationObserver==="function"){',
         'mo=new MutationObserver(schedule);',
         'mo.observe(document.documentElement||document,{subtree:true,childList:true,attributes:true,characterData:true});',
         '}',

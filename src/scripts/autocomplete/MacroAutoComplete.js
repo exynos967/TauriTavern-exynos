@@ -14,6 +14,7 @@
 import { power_user } from '../power-user.js';
 import { AutoComplete, AUTOCOMPLETE_STATE } from './AutoComplete.js';
 import { findMacroAtCursor, findUnclosedScopes, getMacroAutoCompleteAt } from './MacroAutoCompleteHelper.js';
+import { subscribeDocumentObserver } from '../../tauri/main/services/dom-observer/document-observer-hub.js';
 
 /** Custom attribute name used to mark elements that support macro autocomplete */
 export const MACRO_AUTOCOMPLETE_ATTRIBUTE = 'data-macros';
@@ -229,32 +230,12 @@ function handleNodeChange(node) {
     }
 }
 
-/**
- * MutationObserver to watch for dynamically added elements with macro autocomplete attribute.
- * @type {MutationObserver}
- */
-const observer = new MutationObserver(mutations => {
-    for (const mutation of mutations) {
-        if (mutation.type === 'childList') {
-            for (const node of mutation.addedNodes) {
-                handleNodeChange(node);
-            }
-        }
-        if (mutation.type === 'attributes') {
-            const target = mutation.target;
-            const isRelevantAttr = mutation.attributeName === MACRO_AUTOCOMPLETE_ATTRIBUTE ||
-                                   mutation.attributeName === MACRO_AUTOCOMPLETE_MODE_ATTRIBUTE ||
-                                   mutation.attributeName === MACRO_AUTOCOMPLETE_STYLE_ATTRIBUTE;
-            if (isRelevantAttr && target instanceof Element) {
-                handleNodeChange(target);
-            }
-        }
-    }
-});
+/** @type {(() => void) | null} */
+let unsubscribeMacroObserver = null;
 
 /**
  * Initializes macro autocomplete for all elements with the `data-macros` attribute.
- * Also starts the MutationObserver to watch for dynamically added elements.
+ * Also subscribes to the shared document observer hub to watch for dynamically added elements.
  * Should be called after DOM is ready.
  *
  * @returns {AutoComplete[]} Array of autocomplete instances created.
@@ -274,13 +255,24 @@ export function initMacroAutoComplete() {
         }
     }
 
-    // Start observing for dynamically added elements
-    observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: [MACRO_AUTOCOMPLETE_ATTRIBUTE, MACRO_AUTOCOMPLETE_MODE_ATTRIBUTE, MACRO_AUTOCOMPLETE_STYLE_ATTRIBUTE],
-    });
+    if (!unsubscribeMacroObserver) {
+        unsubscribeMacroObserver = subscribeDocumentObserver({
+            attributes: [MACRO_AUTOCOMPLETE_ATTRIBUTE, MACRO_AUTOCOMPLETE_MODE_ATTRIBUTE, MACRO_AUTOCOMPLETE_STYLE_ATTRIBUTE],
+            skipInsideChat: true,
+            onAddedElements(addedElements) {
+                for (const node of addedElements) {
+                    if (document.body.contains(node)) {
+                        handleNodeChange(node);
+                    }
+                }
+            },
+            onAttribute(target) {
+                if (document.body.contains(target)) {
+                    handleNodeChange(target);
+                }
+            },
+        });
+    }
 
     return instances;
 }

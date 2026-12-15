@@ -1162,6 +1162,7 @@ export class QuickReply {
             const inputOgMo = new MutationObserver(muts=>{
                 if (muts.find(it=>[...it.removedNodes].includes(inputMirror) || [...it.removedNodes].find(n=>n.contains(inputMirror)))) {
                     inputOg.removeEventListener('input', inputOgListener);
+                    inputOgMo.disconnect();
                 }
             });
             inputOgMo.observe(document.body, { childList:true });
@@ -1255,6 +1256,7 @@ export class QuickReply {
                 if (muts.find(it=>[...it.removedNodes].includes(this.editorMessage) || [...it.removedNodes].find(n=>n.contains(this.editorMessage)))) {
                     this.clone?.remove();
                     this.clone = null;
+                    mo.disconnect();
                 }
             });
             mo.observe(document.body, { childList:true });
