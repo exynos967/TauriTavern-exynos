@@ -39,6 +39,7 @@ import { canPrefetchWorldInfoTokenCount, getWorldInfoTokenPrefetchBatch } from '
 import { LorebookAdoptionConflictError } from '../tauri/main/api/character-cards.js';
 import { prepareWorldInfoEntries } from './world-info-entry-prepare.js';
 import { getMountedCodeMirrorEditor, mountCodeMirrorEditor } from './tauri/codemirror-editor.js';
+import { createWorldInfoVirtualList } from './tauri/world-info/virtual-entry-list.js';
 import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 export { flushWorldInfoSaves, loadWorldInfo, saveWorldInfo, worldInfoCache };
@@ -131,20 +132,207 @@ function fitTitles(titles) {
         fitTitlesFrame = requestAnimationFrame(flushFitTitles);
     }
 }
-// Entries near the visible part of the editor are awake, the rest dormant. Titles are fitted on an entry's first wake.
-const fittedEntries = new WeakSet();
-const entryWaker = new IntersectionObserver(observations => {
-    const titles = [];
-    for (const { target, isIntersecting } of observations) {
-        // A focused entry stays awake so it keeps the focus.
-        target.classList.toggle('dormant', !isIntersecting && !target.contains(document.activeElement));
-        if (!SUPPORTS_FIELD_SIZING && isIntersecting && !fittedEntries.has(target)) {
-            fittedEntries.add(target);
-            titles.push(target.querySelector('textarea[name="comment"]'));
-        }
+// WeakMap storing per-row editor state for container-level event delegation (zero per-row closures).
+const worldEntryRowState = new WeakMap();
+/** @type {WeakSet<HTMLElement>} */
+const delegatedWorldEntriesLists = new WeakSet();
+/** @type {ReturnType<typeof createWorldInfoVirtualList> | null} */
+let worldInfoVirtualList = null;
+/** @type {HTMLElement | null} */
+let worldInfoVirtualListElement = null;
+
+function getWorldInfoVirtualList(listEl) {
+    if (!listEl) return null;
+    if (worldInfoVirtualList && worldInfoVirtualListElement === listEl) {
+        return worldInfoVirtualList;
     }
-    if (titles.length > 0) fitTitles(titles);
-}, { root: document.getElementById('WorldInfo'), rootMargin: '50% 0px' });
+    worldInfoVirtualList?.teardown();
+    worldInfoVirtualListElement = listEl;
+    worldInfoVirtualList = createWorldInfoVirtualList({
+        scrollElement: document.getElementById('WorldInfo'),
+        listElement: listEl,
+        estimateSize: 40,
+        overscan: 3,
+    });
+    return worldInfoVirtualList;
+}
+
+function commitWorldEntryContent(state) {
+    clearTimeout(state.contentCommitTimeout);
+    state.contentCommitTimeout = null;
+    state.contentEditor?.flush({ input: true });
+}
+
+function releaseWorldEntryEditor(state) {
+    state.contentEditorAbort?.abort();
+    state.contentEditorAbort = null;
+    clearTimeout(state.contentCommitTimeout);
+    state.contentCommitTimeout = null;
+    if (state.editOutletEl) {
+        clearEntryList($(state.editOutletEl));
+    }
+    state.contentEditor = null;
+}
+
+function cleanupWorldEntryElement(rowEl) {
+    if (!(rowEl instanceof HTMLElement)) return;
+    const state = worldEntryRowState.get(rowEl);
+    if (state) {
+        state.contentEditorAbort?.abort();
+        state.contentEditorAbort = null;
+        clearTimeout(state.contentCommitTimeout);
+        state.contentCommitTimeout = null;
+        state.contentEditor = null;
+        worldEntryRowState.delete(rowEl);
+    }
+    rowEl.querySelectorAll('textarea').forEach((source) => {
+        const editor = getMountedCodeMirrorEditor(source);
+        editor?.flush({ input: true });
+        editor?.destroy();
+        $(source).off();
+    });
+    rowEl.querySelectorAll('select').forEach((selectEl) => {
+        const $select = $(selectEl);
+        if ($select.data('select2')) $select.select2('destroy');
+        $select.off();
+    });
+    rowEl.querySelectorAll('input').forEach((inputEl) => {
+        $(inputEl).off();
+    });
+}
+
+function ensureWorldEntriesListDelegation(listEl) {
+    if (!(listEl instanceof HTMLElement) || delegatedWorldEntriesLists.has(listEl)) {
+        return;
+    }
+    delegatedWorldEntriesLists.add(listEl);
+    const $list = $(listEl);
+
+    $list.on('click.ttWiList', 'select[name="position"], select[name="entryStateSelector"]', (event) => {
+        event.stopPropagation();
+    });
+
+    $list.on('click.ttWiList', 'div[name="entryKillSwitch"]', async function () {
+        const rowEl = this.closest('.world_entry');
+        const state = rowEl && worldEntryRowState.get(rowEl);
+        if (!state || !rowEl.isConnected) return;
+        const { name, data, entry } = state;
+        const uid = entry.uid;
+        if (!data.entries[uid]) return;
+        data.entries[uid].disable = !data.entries[uid].disable;
+        const isActive = !data.entries[uid].disable;
+        setWIOriginalDataValue(data, uid, 'enabled', isActive);
+        rowEl.classList.toggle('disabledWIEntry', !isActive);
+        this.classList.toggle('fa-toggle-off', !isActive);
+        this.classList.toggle('fa-toggle-on', isActive);
+        await saveWorldInfo(name, data);
+    });
+
+    $list.on('click.ttWiList', '.duplicate_entry_button', async function () {
+        const rowEl = this.closest('.world_entry');
+        const state = rowEl && worldEntryRowState.get(rowEl);
+        if (!state || !rowEl.isConnected) return;
+        const { name, data, entry } = state;
+        const entryDup = duplicateWorldInfoEntry(data, entry.uid);
+        if (entryDup) {
+            await saveWorldInfo(name, data);
+            updateEditor(entryDup.uid);
+        }
+    });
+
+    $list.on('click.ttWiList', '.delete_entry_button', async function (event) {
+        event.stopPropagation();
+        const rowEl = this.closest('.world_entry');
+        const state = rowEl && worldEntryRowState.get(rowEl);
+        if (!state || !rowEl.isConnected) return;
+        const { name, data, entry } = state;
+        const deleted = await deleteWorldInfoEntry(data, entry.uid);
+        if (!deleted) return;
+        deleteWIOriginalDataValue(data, entry.uid);
+        await saveWorldInfo(name, data);
+        updateEditor(navigation_option.previous);
+    });
+
+    $list.on('click.ttWiList', '.move_entry_button', async function (event) {
+        event.stopPropagation();
+        const rowEl = this.closest('.world_entry');
+        const state = rowEl && worldEntryRowState.get(rowEl);
+        if (!state || !rowEl.isConnected) return;
+        const sourceUid = String(state.entry.uid);
+        const sourceWorld = state.name;
+        const sourceWorldInfo = await loadWorldInfo(sourceWorld);
+        if (!sourceWorldInfo) return;
+        const sourceName = sourceWorldInfo.entries[sourceUid]?.comment;
+        if (sourceName === undefined) return;
+        const select = document.createElement('select');
+        select.id = 'move_entry_target_select';
+        select.classList.add('text_pole', 'wide100p', 'marginTop10');
+        const defaultOption = document.createElement('option');
+        defaultOption.value = '';
+        defaultOption.textContent = `-- ${t`Select Target Lorebook`} --`;
+        select.appendChild(defaultOption);
+        let selectableWorldCount = 0;
+        world_names.forEach((worldName) => {
+            if (worldName !== sourceWorld) {
+                const option = document.createElement('option');
+                option.value = world_names.indexOf(worldName).toString();
+                option.textContent = worldName;
+                select.appendChild(option);
+                selectableWorldCount++;
+            }
+        });
+        if (selectableWorldCount === 0) {
+            toastr.warning(t`There are no other lorebooks to move to.`);
+            return;
+        }
+        const wrapper = document.createElement('div');
+        wrapper.textContent = t`Move/Copy '${sourceName}' to:`;
+        const container = document.createElement('div');
+        container.appendChild(wrapper);
+        container.appendChild(select);
+        let selectedWorldIndex = -1;
+        select.addEventListener('change', function () {
+            selectedWorldIndex = this.value === '' ? -1 : Number(this.value);
+        });
+        const popup = new Popup(container, POPUP_TYPE.CONFIRM, '', {
+            cancelButton: t`Cancel`,
+            customButtons: [
+                { text: t`Move`, result: POPUP_RESULT.CUSTOM1 },
+                { text: t`Copy`, result: POPUP_RESULT.CUSTOM2 },
+            ],
+        });
+        popup.okButton.style.display = 'none'; // Hide the default OK button
+        const popupConfirm = await popup.show();
+        if (!popupConfirm) return;
+        if (selectedWorldIndex === -1) return;
+        const selectedValue = world_names[selectedWorldIndex];
+        if (!selectedValue) {
+            toastr.warning(t`Please select a target lorebook.`);
+            return;
+        }
+        const deleteOriginal = popupConfirm === POPUP_RESULT.CUSTOM1;
+        await moveWorldInfoEntry(sourceWorld, selectedValue, sourceUid, { deleteOriginal });
+    });
+
+    $list.on('inline-drawer-toggle.ttWiList', '.world_entry > .world_entry_form > .inline-drawer', function (event) {
+        if (event.target !== this) return;
+        const rowEl = this.closest('.world_entry');
+        const state = rowEl && worldEntryRowState.get(rowEl);
+        if (!state || !rowEl.isConnected) return;
+        const open = event.originalEvent?.detail?.open;
+        if (open ?? isInlineDrawerOpen(this)) {
+            if (!state.contentEditorAbort) openWorldEntryEditor(state);
+            else state.contentEditor?.requestMeasure();
+            worldInfoVirtualList?.setRowExpanded(rowEl, true);
+        } else if (open === false) {
+            // Animated closes can reverse before the outlet disappears.
+            commitWorldEntryContent(state);
+        } else {
+            releaseWorldEntryEditor(state);
+            worldInfoVirtualList?.setRowExpanded(rowEl, false);
+        }
+    });
+}
 
 export let world_info = {};
 export let selected_world_info = [];
@@ -2546,7 +2734,10 @@ function clearEntryList($list) {
     // Removing the node that holds the selection makes WebKit search the page for a new place for it.
     const selection = document.getSelection();
     if (selection.rangeCount > 0 && $list[0]?.contains(selection.anchorNode)) selection.removeAllRanges();
-    $list.children('.world_entry').each((_, entry) => entryWaker.unobserve(entry));
+    if ($list[0] && $list[0] === worldInfoVirtualListElement) {
+        worldInfoVirtualList?.teardown();
+    }
+    $list.children('.world_entry').each((_, entry) => cleanupWorldEntryElement(entry));
     $list.find('textarea').each((_, source) => {
         const editor = getMountedCodeMirrorEditor(source);
         editor?.flush({ input: true });
@@ -2657,46 +2848,50 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
             try {
                 clearEntryList(worldEntriesList);
 
-                const keywordHeaders = await renderTemplateAsync('worldInfoKeywordHeaders');
+                const keywordHeadersHtml = await renderTemplateAsync('worldInfoKeywordHeaders');
                 if (!isCurrentRender()) {
                     return;
                 }
-                const blocks = [];
 
-                for (const entry of page) {
-                    try {
-                        const block = await getWorldEntry(name, data, entry);
-                        if (!isCurrentRender()) {
-                            return;
-                        }
-                        if (block) {
-                            blocks.push(block);
-                        }
-                    } catch (error) {
-                        console.error(`Error while processing entry ${entry.uid}:`, error);
-                    }
-                }
-
-                if (!isCurrentRender()) {
+                const listEl = worldEntriesList[0];
+                if (!listEl) {
                     return;
                 }
+                ensureWorldEntriesListDelegation(listEl);
 
                 const isCustomOrder = $('#world_info_sort_order').find(':selected').data('rule') === 'custom';
-                if (!isCustomOrder) {
-                    blocks.forEach(block => {
-                        block.find('.drag-handle').remove();
-                    });
-                }
+                const keywordHeaders = document.createRange().createContextualFragment(keywordHeadersHtml);
+                const jumpIndex = jumpTo !== null
+                    ? page.findIndex(entry => String(entry.uid) === jumpTo)
+                    : -1;
 
-                worldEntriesList.append(keywordHeaders);
-                worldEntriesList.append(blocks);
-                blocks.forEach(block => entryWaker.observe(block[0]));
-                if (jumpTo !== null) {
-                    const target = blocks.find(block => block.attr('uid') === jumpTo);
-                    if (target?.[0].isConnected) {
-                        $('#WorldInfo').scrollTop(target.offset().top - worldEntriesList.offset().top);
-                        if (flashOnNav) flashHighlight(target);
-                    }
+                const virtualList = getWorldInfoVirtualList(listEl);
+                const target = virtualList?.mountItems({
+                    items: page,
+                    keywordHeaders,
+                    virtualize: !isCustomOrder,
+                    jumpIndex: jumpIndex >= 0 ? jumpIndex : null,
+                    createRow: (entry) => {
+                        try {
+                            return createWorldEntryElement(name, data, entry, { isCustomOrder });
+                        } catch (error) {
+                            console.error(`Error while processing entry ${entry?.uid}:`, error);
+                            return null;
+                        }
+                    },
+                    onUnmountRow: (rowEl) => cleanupWorldEntryElement(rowEl),
+                    onRowMounted: (rowEl) => {
+                        if (!SUPPORTS_FIELD_SIZING) {
+                            const comment = rowEl.querySelector('textarea[name="comment"]');
+                            if (comment instanceof HTMLTextAreaElement) {
+                                fitTitles([comment]);
+                            }
+                        }
+                    },
+                }) ?? null;
+
+                if (target?.isConnected && flashOnNav) {
+                    flashHighlight($(target));
                 }
             } catch (error) {
                 console.error('Error while rendering WI entries:', error);
@@ -2880,38 +3075,41 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
     });
 
     // Check if a sortable instance exists
-    if (worldEntriesList.sortable('instance') !== undefined) {
+    if (typeof worldEntriesList.sortable === 'function' && worldEntriesList.sortable('instance') !== undefined) {
         // Destroy the instance
         worldEntriesList.sortable('destroy');
     }
 
-    worldEntriesList.sortable({
-        items: '.world_entry',
-        delay: getSortableDelay(),
-        handle: '.drag-handle',
-        stop: async function (_event, _ui) {
-            const firstEntryUid = worldEntriesList.find('.world_entry').first().data('uid');
-            const minDisplayIndex = data?.entries[firstEntryUid]?.displayIndex ?? 0;
-            worldEntriesList.find('.world_entry').each(function (index) {
-                const uid = $(this).data('uid');
+    const isCustomSortOrder = $('#world_info_sort_order').find(':selected').data('rule') === 'custom';
+    if (isCustomSortOrder && typeof worldEntriesList.sortable === 'function') {
+        worldEntriesList.sortable({
+            items: '.world_entry',
+            delay: getSortableDelay(),
+            handle: '.drag-handle',
+            stop: async function (_event, _ui) {
+                const firstEntryUid = worldEntriesList.find('.world_entry').first().data('uid');
+                const minDisplayIndex = data?.entries[firstEntryUid]?.displayIndex ?? 0;
+                worldEntriesList.find('.world_entry').each(function (index) {
+                    const uid = $(this).data('uid');
 
-                // Update the display index in the data array
-                const item = data.entries[uid];
+                    // Update the display index in the data array
+                    const item = data.entries[uid];
 
-                if (!item) {
-                    console.debug(`Could not find entry with uid ${uid}`);
-                    return;
-                }
+                    if (!item) {
+                        console.debug(`Could not find entry with uid ${uid}`);
+                        return;
+                    }
 
-                item.displayIndex = minDisplayIndex + index;
-                setWIOriginalDataValue(data, uid, 'extensions.display_index', item.displayIndex);
-            });
+                    item.displayIndex = minDisplayIndex + index;
+                    setWIOriginalDataValue(data, uid, 'extensions.display_index', item.displayIndex);
+                });
 
-            console.table(Object.keys(data.entries).map(uid => data.entries[uid]).map(x => ({ uid: x.uid, key: x.key.join(','), displayIndex: x.displayIndex })));
+                console.table(Object.keys(data.entries).map(uid => data.entries[uid]).map(x => ({ uid: x.uid, key: x.key.join(','), displayIndex: x.displayIndex })));
 
-            await saveWorldInfo(name, data);
-        },
-    });
+                await saveWorldInfo(name, data);
+            },
+        });
+    }
 }
 
 export const originalWIDataKeyMap = {
@@ -3263,7 +3461,9 @@ function enableKeysInputHelper({ template, entry, entryPropName, originalDataVal
                 setCommentPlaceholder(value, commentInput);
             }
         });
-        input.val(entry[entryPropName].join(', ')).trigger('input', { skipReset: true });
+        const joinedKeys = entry[entryPropName].join(', ');
+        input[0].value = joinedKeys;
+        input.toggleClass('empty', !entry[entryPropName].length);
     }
     return { isFancy: isFancyInput, control: input };
 }
@@ -3288,18 +3488,23 @@ function handleMatchCheckboxHelper({ template, entry, fieldName, data, name }) {
         setWIOriginalDataValue(data, uid, key, data.entries[uid][fieldName]);
         !noSave && await saveWorldInfo(name, data);
     });
-    checkBoxElem.prop('checked', !!entry[fieldName]).trigger('input', { noSave: true });
+    const initialValue = !!entry[fieldName];
+    if (checkBoxElem[0]) checkBoxElem[0].checked = initialValue;
+    data.entries[entry.uid][fieldName] = initialValue;
+    setWIOriginalDataValue(data, entry.uid, key, initialValue);
 }
 
 /**
  * Helper to update position/order display.
  * @param {object} params - Parameters for updating position/order display.
- * @param {JQuery<HTMLElement>} params.template - The template element containing the display.
+ * @param {JQuery<HTMLElement>} [params.template] - The template element containing the display.
+ * @param {HTMLElement | null} [params.displayEl] - Direct display element if already resolved.
  * @param {object} params.data - The data object containing entries.
- * @param {string} params.uid - The unique identifier of the entry to update.
+ * @param {string | number} params.uid - The unique identifier of the entry to update.
  */
-function updatePosOrdDisplayHelper({ template, data, uid }) {
-    let entry = data.entries[uid];
+function updatePosOrdDisplayHelper({ template, displayEl = null, data, uid }) {
+    const entry = data.entries[uid];
+    if (!entry) return;
     let posText = entry.position;
     switch (entry.position) {
         case 0: posText = '↑CD'; break;
@@ -3308,7 +3513,12 @@ function updatePosOrdDisplayHelper({ template, data, uid }) {
         case 3: posText = 'AN↓'; break;
         case 4: posText = `@D${entry.depth}`; break;
     }
-    template.find('.world_entry_form_position_value').text(`(${posText} ${entry.order})`);
+    const label = `(${posText} ${entry.order})`;
+    if (displayEl) {
+        displayEl.textContent = label;
+    } else if (template) {
+        template.find('.world_entry_form_position_value').text(label);
+    }
 }
 
 /**
@@ -3333,6 +3543,7 @@ function initCharacterFilterSelect2Helper(characterFilter) {
  * @param {object} params.entry - The entry object containing character filter data.
  */
 function fillCharacterAndTagOptionsHelper({ characterFilter, entry }) {
+    const fragment = document.createDocumentFragment();
     const characters = getContext().characters;
     characters.forEach((character) => {
         const option = document.createElement('option');
@@ -3340,7 +3551,7 @@ function fillCharacterAndTagOptionsHelper({ characterFilter, entry }) {
         option.innerText = name;
         option.selected = entry.characterFilter?.names?.includes(name);
         option.setAttribute('data-type', 'character');
-        characterFilter.append(option);
+        fragment.appendChild(option);
     });
     const tags = getContext().tags;
     tags.forEach((tag) => {
@@ -3349,8 +3560,9 @@ function fillCharacterAndTagOptionsHelper({ characterFilter, entry }) {
         option.selected = entry.characterFilter?.tags?.includes(tag.id);
         option.value = tag.id;
         option.setAttribute('data-type', 'tag');
-        characterFilter.append(option);
+        fragment.appendChild(option);
     });
+    characterFilter[0]?.appendChild(fragment);
 }
 
 /**
@@ -3416,7 +3628,13 @@ function handleProbabilityToggleHelper({ probabilityToggle, data, entry, name, p
         }
         probabilityInput.val(data.entries[uid].probability).trigger('input', { noSave });
     });
-    probabilityToggle.prop('checked', true).trigger('input', { noSave: true });
+    if (probabilityToggle[0]) probabilityToggle[0].checked = true;
+    data.entries[entry.uid].useProbability = true;
+    if (data.entries[entry.uid].probability === null) {
+        data.entries[entry.uid].probability = 100;
+        if (probabilityInput[0]) probabilityInput[0].value = '100';
+        setWIOriginalDataValue(data, entry.uid, originalWIDataKeyMap.probability, 100);
+    }
     probabilityToggle.parent().hide();
 }
 
@@ -3430,15 +3648,20 @@ function handleProbabilityToggleHelper({ probabilityToggle, data, entry, name, p
  * @param {string} params.name - The name of the world info to save changes to.
  */
 function handleBooleanSelectHelper({ selectElem, entry, entryKey, data, name }) {
+    const extKey = `extensions.${entryKey.replace(/[A-Z]/g, m => `_${m.toLowerCase()}`)}`;
     selectElem.data('uid', entry.uid);
     selectElem.on('input', async function (_, { noSave = false } = {}) {
         const uid = $(this).data('uid');
         const value = $(this).val();
         data.entries[uid][entryKey] = value === 'null' ? null : value === 'true';
-        setWIOriginalDataValue(data, uid, `extensions.${entryKey.replace(/[A-Z]/g, m => `_${m.toLowerCase()}`)}`, data.entries[uid][entryKey]);
+        setWIOriginalDataValue(data, uid, extKey, data.entries[uid][entryKey]);
         !noSave && await saveWorldInfo(name, data);
     });
-    selectElem.val((entry[entryKey] === null || entry[entryKey] === undefined) ? 'null' : entry[entryKey] ? 'true' : 'false').trigger('input', { noSave: true });
+    const initialStr = (entry[entryKey] === null || entry[entryKey] === undefined) ? 'null' : entry[entryKey] ? 'true' : 'false';
+    if (selectElem[0]) selectElem[0].value = initialStr;
+    const normalized = initialStr === 'null' ? null : initialStr === 'true';
+    data.entries[entry.uid][entryKey] = normalized;
+    setWIOriginalDataValue(data, entry.uid, extKey, normalized);
 }
 
 /**
@@ -3454,6 +3677,7 @@ function handleBooleanSelectHelper({ selectElem, entry, entryKey, data, name }) 
  * @param {boolean} [params.clamp=false] - Whether to clamp the value within the min and max range.
  */
 function handleNumberInputHelper({ inputElem, entry, entryKey, data, name, min, max, clamp = false }) {
+    const extKey = `extensions.${entryKey.replace(/[A-Z]/g, m => `_${m.toLowerCase()}`)}`;
     inputElem.data('uid', entry.uid);
     inputElem.on('input', async function (_, { noSave = false } = {}) {
         const uid = $(this).data('uid');
@@ -3468,21 +3692,554 @@ function handleNumberInputHelper({ inputElem, entry, entryKey, data, name, min, 
             }
         }
         data.entries[uid][entryKey] = !isNaN(value) ? value : null;
-        setWIOriginalDataValue(data, uid, `extensions.${entryKey.replace(/[A-Z]/g, m => `_${m.toLowerCase()}`)}`, data.entries[uid][entryKey]);
+        setWIOriginalDataValue(data, uid, extKey, data.entries[uid][entryKey]);
         !noSave && await saveWorldInfo(name, data);
     });
-    inputElem.val(entry[entryKey] ?? (clamp ? min : '')).trigger('input', { noSave: true });
+    let initialRaw = entry[entryKey] ?? (clamp ? min : '');
+    let value = Number(initialRaw);
+    if (clamp) {
+        if (value < min) {
+            value = min;
+            initialRaw = min;
+        } else if (value > max) {
+            value = max;
+            initialRaw = max;
+        }
+    }
+    if (inputElem[0]) inputElem[0].value = initialRaw === null || initialRaw === undefined ? '' : String(initialRaw);
+    data.entries[entry.uid][entryKey] = !isNaN(value) ? value : null;
+    setWIOriginalDataValue(data, entry.uid, extKey, data.entries[entry.uid][entryKey]);
+}
+
+function applyHeaderControlValue(state, input, original) {
+    const { data, entry, comment, order, probability, depth, position, entryStateSelector, headerEl } = state;
+    const { uid } = entry;
+    const { value } = input;
+    const current = data.entries[uid];
+    if (!current) return;
+    function set(key, next) {
+        current[key] = next;
+        if (original) setValueByPath(original, originalWIDataKeyMap[key], next);
+    }
+
+    switch (input) {
+        case comment:
+            set('comment', value);
+            break;
+        case order:
+        case depth:
+            // Number inputs expose invalid values as an empty string, which historically means zero.
+            set(input === order ? 'order' : 'depth', Number(value));
+            break;
+        case probability: {
+            const number = Number(value);
+            const percent = Math.min(100, Math.max(0, number));
+            if (percent !== number) input.value = String(percent);
+            set('probability', percent);
+            break;
+        }
+        case position: {
+            const numericPos = Number(value) || 0;
+            const atDepth = numericPos === world_info_position.atDepth;
+            depth.disabled = !atDepth;
+            depth.style.visibility = atDepth ? 'visible' : 'hidden';
+            headerEl.classList.toggle('tt-wi-position-outlet', numericPos === world_info_position.outlet);
+            set('position', numericPos);
+            set('role', atDepth ? Number(input.selectedOptions[0]?.dataset.role) : null);
+            if (original) original.position = current.position === 0 ? 'before_char' : 'after_char';
+            break;
+        }
+        case entryStateSelector:
+            if (value === 'constant' || value === 'normal' || value === 'vectorized') {
+                set('constant', value === 'constant');
+                set('vectorized', value === 'vectorized');
+            }
+            break;
+    }
 }
 
 /**
- * The detached row and later edits share the same normalization and original-card mapping.
- * Initialize directly: synthetic input events would walk the whole row once per field.
+ * Shared header input handler (zero per-row closures; supports both native input events and jQuery triggerHandler).
  */
-function bindWorldEntryHeader(template, name, data, entry) {
-    const { uid } = entry;
-    const fields = template[0].querySelector('.world_entry_form').elements;
-    const { comment, order, probability, depth, position, entryStateSelector } = fields;
-    setCommentPlaceholder(entry.key.join(', '), $(comment));
+async function onWorldEntryHeaderInput(_, { noSave = false, skipReset = false } = {}) {
+    const rowEl = this.closest?.('.world_entry');
+    const state = rowEl && worldEntryRowState.get(rowEl);
+    if (!state || !rowEl.isConnected) return;
+    const { name, data, entry, comment, position, order, positionDisplayEl } = state;
+    applyHeaderControlValue(state, this, getOriginalWorldEntry(data, entry.uid));
+    if (this === comment && !skipReset) fitTitles([comment]);
+    if (this === position || this === order) updatePosOrdDisplayHelper({ displayEl: positionDisplayEl, data, uid: entry.uid });
+    if (!noSave) await saveWorldInfo(name, data);
+}
+
+/**
+ * Update commentInput's placeholder.
+ * @param {string} keys Text to display in commentInput's placeholder.
+ * @param {JQuery<HTMLElement> | HTMLElement} commentInput The comment input element.
+ */
+function setCommentPlaceholder(keys, commentInput) {
+    // Limit placeholder text to avoid performance issues.
+    const placeholder = keys.slice(0, MAX_COMMENT_LENGTH) || t`Entry Title/Memo`;
+    if (commentInput instanceof HTMLElement) {
+        commentInput.setAttribute('placeholder', placeholder);
+    } else {
+        commentInput.attr('placeholder', placeholder);
+    }
+}
+
+/**
+ * Lazily materializes the expanded editor body for a World Info row without synthetic input storms.
+ * @param {any} state
+ */
+function openWorldEntryEditor(state) {
+    const { name, data, entry, headerEl, probability, editOutletEl, drawerEl } = state;
+    const editNode = /** @type {HTMLElement} */ (getWiEntryEditTemplate()[0].cloneNode(true));
+    const editTemplate = $(editNode);
+
+    // UID display
+    const uidDisplay = editNode.querySelector('.world_entry_form_uid_value');
+    if (uidDisplay) uidDisplay.textContent = `(UID: ${entry.uid})`;
+
+    // Key inputs
+    const keyInput = enableKeysInputHelper({ template: editTemplate, entry, entryPropName: 'key', originalDataValueName: 'keys', name, data });
+    const keySecondaryInput = enableKeysInputHelper({ template: editTemplate, entry, entryPropName: 'keysecondary', originalDataValueName: 'secondary_keys', name, data });
+    if (!keyInput.isFancy) initScrollHeight(keyInput.control);
+    if (!keySecondaryInput.isFancy) initScrollHeight(keySecondaryInput.control);
+
+    // Key input switch
+    editTemplate.find('.switch_input_type_icon').on('click', function () {
+        power_user.wi_key_input_plaintext = !power_user.wi_key_input_plaintext;
+        saveSettingsDebounced();
+        const uid = ($(this).parents('.world_entry')).data('uid');
+        updateEditor(uid, false);
+        $(`.world_entry[uid="${uid}"] .inline-drawer-icon`).trigger('click');
+    }).each((_, icon) => {
+        const $icon = $(icon);
+        $icon.attr('title', $icon.data(power_user.wi_key_input_plaintext ? 'tooltip-on' : 'tooltip-off'));
+        $icon.text($icon.data(power_user.wi_key_input_plaintext ? 'icon-on' : 'icon-off'));
+    });
+
+    // Probability toggle (direct init, no synthetic input storm)
+    handleProbabilityToggleHelper({
+        probabilityToggle: editTemplate.find('input[name="useProbability"]'),
+        data, entry, name,
+        probabilityInput: $(probability),
+    });
+
+    // Comment toggle (direct init)
+    const commentToggle = editTemplate.find('input[name="addMemo"]');
+    commentToggle.data('uid', entry.uid);
+    commentToggle.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const value = $(this).prop('checked');
+        const commentContainer = $(this).closest('.world_entry').find('.commentContainer');
+        data.entries[uid].addMemo = value;
+        !noSave && await saveWorldInfo(name, data);
+        value ? commentContainer.show() : commentContainer.hide();
+    });
+    if (commentToggle[0]) commentToggle[0].checked = true;
+    data.entries[entry.uid].addMemo = true;
+    commentToggle.parent().hide();
+
+    // Logic AND/NOT (direct init)
+    const selectiveLogicDropdown = editTemplate.find('select[name="entryLogicType"]');
+    selectiveLogicDropdown.data('uid', entry.uid);
+    selectiveLogicDropdown.on('click', e => e.stopPropagation());
+    selectiveLogicDropdown.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const value = Number($(this).val());
+        data.entries[uid].selectiveLogic = !isNaN(value) ? value : world_info_logic.AND_ANY;
+        setWIOriginalDataValue(data, uid, 'selectiveLogic', data.entries[uid].selectiveLogic);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    const initialLogic = !isNaN(Number(entry.selectiveLogic)) ? Number(entry.selectiveLogic) : world_info_logic.AND_ANY;
+    if (selectiveLogicDropdown[0]) selectiveLogicDropdown[0].value = String(initialLogic);
+    data.entries[entry.uid].selectiveLogic = initialLogic;
+    setWIOriginalDataValue(data, entry.uid, 'selectiveLogic', initialLogic);
+
+    // Selective (direct init; skips forced layout outerHeight() read)
+    const selectiveInput = editTemplate.find('input[name="selective"]');
+    selectiveInput.data('uid', entry.uid);
+    selectiveInput.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const value = $(this).prop('checked');
+        data.entries[uid].selective = value;
+        setWIOriginalDataValue(data, uid, 'selective', data.entries[uid].selective);
+        !noSave && await saveWorldInfo(name, data);
+        const keysecondary = $(this).closest('.world_entry').find('.keysecondary');
+        value ? keysecondary.show() : keysecondary.hide();
+    });
+    if (selectiveInput[0]) selectiveInput[0].checked = true;
+    data.entries[entry.uid].selective = true;
+    setWIOriginalDataValue(data, entry.uid, 'selective', true);
+    selectiveInput.parent().hide();
+
+    // Character filter (direct init + lazy option population & Select2)
+    const characterFilterLabel = editTemplate.find('label[for="characterFilter"] > small');
+    const isExcludeInitial = Boolean(entry.characterFilter?.isExclude);
+    characterFilterLabel.text(isExcludeInitial ? 'Exclude Character(s)' : 'Filter to Character(s)');
+    const characterExclusionInput = editTemplate.find('input[name="character_exclusion"]');
+    characterExclusionInput.data('uid', entry.uid);
+    characterExclusionInput.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const value = $(this).prop('checked');
+        characterFilterLabel.text(value ? 'Exclude Character(s)' : 'Filter to Character(s)');
+        if (data.entries[uid].characterFilter) {
+            if (!value && data.entries[uid].characterFilter.names.length === 0 && data.entries[uid].characterFilter.tags.length === 0) {
+                delete data.entries[uid].characterFilter;
+            } else {
+                data.entries[uid].characterFilter.isExclude = value;
+            }
+        } else if (value) {
+            Object.assign(data.entries[uid], { characterFilter: { isExclude: true, names: [], tags: [] } });
+        }
+        if (data.entries[uid]?.characterFilter?.names?.length > 0) {
+            for (const charName of [...data.entries[uid].characterFilter.names]) {
+                if (!getContext().characters.find(x => x.avatar.replace(/\.[^/.]+$/, '') === charName)) {
+                    data.entries[uid].characterFilter.names = data.entries[uid].characterFilter.names.filter(x => x !== charName);
+                }
+            }
+        }
+        setWIOriginalDataValue(data, uid, 'character_filter', data.entries[uid].characterFilter);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    if (characterExclusionInput[0]) characterExclusionInput[0].checked = isExcludeInitial;
+
+    const characterFilter = editTemplate.find('select[name="characterFilter"]');
+    characterFilter.data('uid', entry.uid);
+    let characterFilterHydrated = false;
+    const hydrateCharacterFilter = (openAfter = false) => {
+        if (characterFilterHydrated) return;
+        characterFilterHydrated = true;
+        initCharacterFilterSelect2Helper(characterFilter);
+        fillCharacterAndTagOptionsHelper({ characterFilter, entry: data.entries[entry.uid] ?? entry });
+        if (openAfter && !isMobile() && characterFilter.data('select2')) {
+            characterFilter.select2('open');
+        }
+    };
+    const hasSavedCharFilter = Boolean(entry.characterFilter?.names?.length || entry.characterFilter?.tags?.length);
+    if (hasSavedCharFilter) {
+        hydrateCharacterFilter(false);
+    } else {
+        characterFilter.one('pointerdown mousedown focus', (event) => {
+            if (!isMobile()) event.preventDefault();
+            hydrateCharacterFilter(true);
+        });
+    }
+    handleCharacterFilterChangeHelper({ characterFilter, data, entry, name });
+
+    // Content (direct value assignment; no 100 KB synthetic input copy)
+    const counter = editTemplate.find('.world_entry_form_token_counter');
+    const countTokensDebounced = debounce(async function (counterEl, value) {
+        const numberOfTokens = await getTokenCountAsync(value);
+        $(counterEl).text(numberOfTokens);
+    }, debounce_timeout.relaxed);
+    const contentInputId = `world_entry_content_${entry.uid}`;
+    const contentInput = editTemplate.find('textarea[name="content"]');
+    contentInput.data('uid', entry.uid);
+    contentInput.attr('id', contentInputId);
+    contentInput[0].dataset.macros = ''; // active
+    contentInput.on('input', async function (_, { skipCount, noSave } = {}) {
+        const uid = $(this).data('uid');
+        const value = $(this).val();
+        data.entries[uid].content = value;
+        setWIOriginalDataValue(data, uid, 'content', data.entries[uid].content);
+        !noSave && await saveWorldInfo(name, data);
+        if (!skipCount) countTokensDebounced(counter, value);
+    });
+    contentInput[0].value = entry.content ?? '';
+    editTemplate.find('.editor_maximize').attr('data-for', contentInputId);
+
+    // Outlet name (direct init + lazy autocomplete on first focus)
+    const outletNameInput = editTemplate.find('input[name="outletName"]');
+    outletNameInput.data('uid', entry.uid);
+    outletNameInput.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const value = $(this).val();
+        data.entries[uid].outletName = value;
+        setWIOriginalDataValue(data, uid, 'extensions.outlet_name', data.entries[uid].outletName);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    outletNameInput[0].value = entry.outletName ?? '';
+    outletNameInput.one('focus', () => createEntryInputAutocomplete(outletNameInput, getOutletNameCallback(data), { allowMultiple: true }));
+
+    // Scan depth (direct init)
+    const scanDepthInput = editTemplate.find('input[name="scanDepth"]');
+    scanDepthInput.data('uid', entry.uid);
+    scanDepthInput.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const isEmpty = $(this).val() === '';
+        const value = Number($(this).val());
+        if (value < 0) {
+            $(this).val(0).trigger('input');
+            toastr.warning('Scan depth cannot be negative');
+            return;
+        }
+        if (value > MAX_SCAN_DEPTH) {
+            $(this).val(MAX_SCAN_DEPTH).trigger('input');
+            toastr.warning(`Scan depth cannot exceed ${MAX_SCAN_DEPTH}`);
+            return;
+        }
+        data.entries[uid].scanDepth = !isEmpty && !isNaN(value) && value >= 0 && value <= MAX_SCAN_DEPTH ? Math.floor(value) : null;
+        setWIOriginalDataValue(data, uid, 'extensions.scan_depth', data.entries[uid].scanDepth);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    scanDepthInput[0].value = entry.scanDepth === null || entry.scanDepth === undefined ? '' : String(entry.scanDepth);
+
+    // Group (direct init + lazy autocomplete on first focus)
+    const groupInput = editTemplate.find('input[name="group"]');
+    groupInput.data('uid', entry.uid);
+    groupInput.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const value = String($(this).val()).trim();
+        data.entries[uid].group = value;
+        setWIOriginalDataValue(data, uid, 'extensions.group', data.entries[uid].group);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    groupInput[0].value = entry.group ?? '';
+    groupInput.one('focus', () => createEntryInputAutocomplete(groupInput, getInclusionGroupCallback(data), { allowMultiple: true }));
+
+    // Inclusion priority (direct init)
+    const groupOverrideInput = editTemplate.find('input[name="groupOverride"]');
+    groupOverrideInput.data('uid', entry.uid);
+    groupOverrideInput.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const value = $(this).prop('checked');
+        data.entries[uid].groupOverride = value;
+        setWIOriginalDataValue(data, uid, 'extensions.group_override', data.entries[uid].groupOverride);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    if (groupOverrideInput[0]) groupOverrideInput[0].checked = Boolean(entry.groupOverride);
+
+    // Group weight
+    handleNumberInputHelper({
+        inputElem: editTemplate.find('input[name="groupWeight"]'),
+        entry, entryKey: 'groupWeight', data, name, min: 1, max: 10000, clamp: true,
+    });
+
+    // Sticky, cooldown, delay
+    handleNumberInputHelper({
+        inputElem: editTemplate.find('input[name="sticky"]'),
+        entry, entryKey: 'sticky', data, name, min: 1, max: 10000, clamp: false,
+    });
+    handleNumberInputHelper({
+        inputElem: editTemplate.find('input[name="cooldown"]'),
+        entry, entryKey: 'cooldown', data, name, min: 1, max: 10000, clamp: false,
+    });
+    handleNumberInputHelper({
+        inputElem: editTemplate.find('input[name="delay"]'),
+        entry, entryKey: 'delay', data, name, min: 1, max: 10000, clamp: false,
+    });
+
+    // Exclude/prevent recursion
+    handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'excludeRecursion', data, name });
+    handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'preventRecursion', data, name });
+
+    // Delay until recursion (direct init + explicit visibility class toggle)
+    const delayUntilRecursionInput = editTemplate.find('input[name="delay_until_recursion"]');
+    delayUntilRecursionInput.data('uid', entry.uid);
+    const delayUntilRecursionLevelInput = editTemplate.find('input[name="delayUntilRecursionLevel"]');
+    delayUntilRecursionLevelInput.data('uid', entry.uid);
+    delayUntilRecursionInput.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const toggled = $(this).prop('checked');
+        const value = toggled ? data.entries[uid].delayUntilRecursion || true : false;
+        if (!toggled) delayUntilRecursionLevelInput.val('');
+        headerEl.classList.toggle('tt-wi-delay-recursion', Boolean(toggled));
+        data.entries[uid].delayUntilRecursion = value;
+        setWIOriginalDataValue(data, uid, 'extensions.delay_until_recursion', data.entries[uid].delayUntilRecursion);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    const hasDelayUntilRecursion = Boolean(entry.delayUntilRecursion);
+    if (delayUntilRecursionInput[0]) delayUntilRecursionInput[0].checked = hasDelayUntilRecursion;
+    headerEl.classList.toggle('tt-wi-delay-recursion', hasDelayUntilRecursion);
+    delayUntilRecursionLevelInput.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const content = $(this).val();
+        const value = content === '' ? (typeof data.entries[uid].delayUntilRecursion === 'boolean' ? data.entries[uid].delayUntilRecursion : true)
+            : content === 1 ? true
+                : !isNaN(Number(content)) ? Number(content)
+                    : false;
+        data.entries[uid].delayUntilRecursion = value;
+        setWIOriginalDataValue(data, uid, 'extensions.delay_until_recursion', data.entries[uid].delayUntilRecursion);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    delayUntilRecursionLevelInput[0].value = ['number', 'string'].includes(typeof entry.delayUntilRecursion) ? String(entry.delayUntilRecursion) : '';
+
+    // Boolean selects
+    handleBooleanSelectHelper({ selectElem: editTemplate.find('select[name="caseSensitive"]'), entry, entryKey: 'caseSensitive', data, name });
+    handleBooleanSelectHelper({ selectElem: editTemplate.find('select[name="matchWholeWords"]'), entry, entryKey: 'matchWholeWords', data, name });
+    handleBooleanSelectHelper({ selectElem: editTemplate.find('select[name="useGroupScoring"]'), entry, entryKey: 'useGroupScoring', data, name });
+
+    // Match checkboxes
+    handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchPersonaDescription', data, name });
+    handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchCharacterDescription', data, name });
+    handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchCharacterPersonality', data, name });
+    handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchCharacterDepthPrompt', data, name });
+    handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchScenario', data, name });
+    handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchCreatorNotes', data, name });
+
+    // Automation ID (direct init + lazy autocomplete on first focus)
+    const automationIdInput = editTemplate.find('input[name="automationId"]');
+    automationIdInput.data('uid', entry.uid);
+    automationIdInput.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const value = $(this).val();
+        data.entries[uid].automationId = value;
+        setWIOriginalDataValue(data, uid, 'extensions.automation_id', data.entries[uid].automationId);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    automationIdInput[0].value = entry.automationId ?? '';
+    automationIdInput.one('focus', () => createEntryInputAutocomplete(automationIdInput, getAutomationIdCallback(data)));
+
+    // Generation Type Triggers (direct init + lazy Select2 when empty)
+    const generationTypeTriggers = editTemplate.find('select[name="triggers"]');
+    generationTypeTriggers.data('uid', entry.uid);
+    generationTypeTriggers.on('input change', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const value = $(this).val();
+        data.entries[uid].triggers = Array.isArray(value) ? value : [];
+        setWIOriginalDataValue(data, uid, 'extensions.triggers', data.entries[uid].triggers);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    const initialTriggers = Array.isArray(entry.triggers) ? entry.triggers : [];
+    const triggerSet = new Set(initialTriggers);
+    if (generationTypeTriggers[0] instanceof HTMLSelectElement) {
+        for (const opt of generationTypeTriggers[0].options) {
+            opt.selected = triggerSet.has(opt.value);
+        }
+    }
+    let triggersSelect2Hydrated = false;
+    const hydrateTriggersSelect2 = (openAfter = false) => {
+        if (triggersSelect2Hydrated || isMobile()) return;
+        triggersSelect2Hydrated = true;
+        generationTypeTriggers.select2({
+            placeholder: t`All types (default)`,
+            width: '100%',
+            closeOnSelect: false,
+            allowClear: true,
+        });
+        if (openAfter && generationTypeTriggers.data('select2')) {
+            generationTypeTriggers.select2('open');
+        }
+    };
+    if (!isMobile()) {
+        if (initialTriggers.length > 0) {
+            hydrateTriggersSelect2(false);
+        } else {
+            generationTypeTriggers.one('pointerdown mousedown focus', (event) => {
+                event.preventDefault();
+                hydrateTriggersSelect2(true);
+            });
+        }
+    }
+
+    // Ignore budget (direct init)
+    const ignoreBudgetInput = editTemplate.find('input[name="ignoreBudget"]');
+    ignoreBudgetInput.data('uid', entry.uid);
+    ignoreBudgetInput.on('input', async function (_, { noSave = false } = {}) {
+        const uid = $(this).data('uid');
+        const value = $(this).prop('checked');
+        data.entries[uid].ignoreBudget = value;
+        setWIOriginalDataValue(data, uid, 'extensions.ignore_budget', data.entries[uid].ignoreBudget);
+        !noSave && await saveWorldInfo(name, data);
+    });
+    if (ignoreBudgetInput[0]) ignoreBudgetInput[0].checked = Boolean(entry.ignoreBudget);
+
+    countTokensDebounced(counter, contentInput[0].value);
+
+    editNode.querySelectorAll('.inline-drawer-content').forEach((el) => {
+        if (el instanceof HTMLElement) el.style.display = 'none';
+    });
+    editOutletEl.appendChild(editNode);
+
+    const mountController = new AbortController();
+    state.contentEditorAbort = mountController;
+    drawerEl.addEventListener('inline-drawer-motion-complete', function (event) {
+        if (event.target === this && !isInlineDrawerOpen(this)) {
+            releaseWorldEntryEditor(state);
+            worldInfoVirtualList?.setRowExpanded(headerEl, false);
+        }
+    }, { signal: mountController.signal });
+    void mountCodeMirrorEditor(contentInput[0], {
+        signal: mountController.signal,
+        onChange: () => {
+            clearTimeout(state.contentCommitTimeout);
+            state.contentCommitTimeout = setTimeout(() => commitWorldEntryContent(state), debounce_timeout.relaxed);
+        },
+    }).then((editor) => {
+        if (mountController.signal.aborted) {
+            editor?.destroy();
+            return;
+        }
+        state.contentEditor = editor;
+        editor?.wrapper.addEventListener('focusout', (event) => {
+            if (event.relatedTarget instanceof Node && editor.wrapper.contains(event.relatedTarget)) return;
+            commitWorldEntryContent(state);
+        });
+    });
+}
+
+/**
+ * Synchronously materializes a collapsed World Info entry row using native cloning
+ * and container-delegated actions.
+ *
+ * @param {string} name
+ * @param {object} data
+ * @param {object} entry
+ * @param {{ isCustomOrder?: boolean }} [options]
+ * @returns {HTMLElement | null}
+ */
+function createWorldEntryElement(name, data, entry, { isCustomOrder = true } = {}) {
+    if (!data.entries[entry.uid]) return null;
+
+    if (typeof power_user.wi_key_input_plaintext === 'undefined') power_user.wi_key_input_plaintext = true;
+
+    const headerEl = /** @type {HTMLElement} */ (getWiEntryHeaderTemplate()[0].cloneNode(true));
+    headerEl.setAttribute('uid', String(entry.uid));
+    $(headerEl).data('uid', entry.uid);
+
+    if (!isCustomOrder) {
+        headerEl.querySelector('.drag-handle')?.remove();
+    }
+
+    const formEl = /** @type {HTMLFormElement} */ (headerEl.querySelector('.world_entry_form'));
+    const fields = formEl.elements;
+    const comment = /** @type {HTMLTextAreaElement} */ (fields.namedItem('comment'));
+    const order = /** @type {HTMLInputElement} */ (fields.namedItem('order'));
+    const probability = /** @type {HTMLInputElement} */ (fields.namedItem('probability'));
+    const depth = /** @type {HTMLInputElement} */ (fields.namedItem('depth'));
+    const position = /** @type {HTMLSelectElement} */ (fields.namedItem('position'));
+    const entryStateSelector = /** @type {HTMLSelectElement} */ (fields.namedItem('entryStateSelector'));
+    const positionDisplayEl = /** @type {HTMLElement | null} */ (headerEl.querySelector('.world_entry_form_position_value'));
+    const killSwitchEl = /** @type {HTMLElement | null} */ (headerEl.querySelector('div[name="entryKillSwitch"]'));
+    const moveButtonEl = /** @type {HTMLElement | null} */ (headerEl.querySelector('.move_entry_button'));
+    const editOutletEl = /** @type {HTMLElement} */ (headerEl.querySelector('.inline-drawer-outlet'));
+    const drawerEl = /** @type {HTMLElement} */ (headerEl.querySelector('.inline-drawer'));
+
+    const state = {
+        name,
+        data,
+        entry,
+        headerEl,
+        formEl,
+        comment,
+        order,
+        probability,
+        depth,
+        position,
+        entryStateSelector,
+        positionDisplayEl,
+        killSwitchEl,
+        editOutletEl,
+        drawerEl,
+        contentEditor: null,
+        contentCommitTimeout: null,
+        contentEditorAbort: null,
+    };
+    worldEntryRowState.set(headerEl, state);
+
+    setCommentPlaceholder(entry.key.join(', '), comment);
     comment.value = entry.comment ?? '';
     order.value = entry.order ?? '';
     probability.value = entry.probability ?? '';
@@ -3490,103 +4247,38 @@ function bindWorldEntryHeader(template, name, data, entry) {
     if (entry.position === undefined) entry.position = 0;
     const role = entry.position === world_info_position.atDepth ? String(entry.role ?? extension_prompt_roles.SYSTEM) : '';
     const option = position.querySelector(`option[value="${entry.position}"][data-role="${role}"]`);
-    if (option) option.selected = true;
+    if (option instanceof HTMLOptionElement) option.selected = true;
     entryStateSelector.value = entry.constant === true ? 'constant' : entry.vectorized === true ? 'vectorized' : 'normal';
 
-    function apply(input, original) {
-        const { value } = input;
-        const current = data.entries[uid];
-        function set(key, next) {
-            current[key] = next;
-            if (original) setValueByPath(original, originalWIDataKeyMap[key], next);
-        }
-
-        switch (input) {
-            case comment:
-                set('comment', value);
-                break;
-            case order:
-            case depth:
-                // Number inputs expose invalid values as an empty string, which historically means zero.
-                set(input === order ? 'order' : 'depth', Number(value));
-                break;
-            case probability: {
-                const number = Number(value);
-                const percent = Math.min(100, Math.max(0, number));
-                if (percent !== number) input.value = percent;
-                set('probability', percent);
-                break;
-            }
-            case position: {
-                const atDepth = Number(value) === world_info_position.atDepth;
-                depth.disabled = !atDepth;
-                depth.style.visibility = atDepth ? 'visible' : 'hidden';
-                set('position', Number(value) || 0);
-                set('role', atDepth ? Number(input.selectedOptions[0].dataset.role) : null);
-                if (original) original.position = current.position === 0 ? 'before_char' : 'after_char';
-                break;
-            }
-            case entryStateSelector:
-                if (value === 'constant' || value === 'normal' || value === 'vectorized') {
-                    set('constant', value === 'constant');
-                    set('vectorized', value === 'vectorized');
-                }
-                break;
-        }
-    }
-
     const controls = [comment, order, probability, depth, position, entryStateSelector];
-    const original = getOriginalWorldEntry(data, uid);
+    const original = getOriginalWorldEntry(data, entry.uid);
     for (const control of controls) {
-        if (control !== position || option) apply(control, original);
+        if (control !== position || option) {
+            applyHeaderControlValue(state, control, original);
+        }
     }
-    updatePosOrdDisplayHelper({ template, data, uid });
-    $([position, entryStateSelector]).on('click', event => event.stopPropagation());
-    $(controls).data('uid', uid).on('input', async function (_, { noSave = false, skipReset = false } = {}) {
-        apply(this, getOriginalWorldEntry(data, uid));
-        if (this === comment && !skipReset) fitTitles([comment]);
-        if (this === position || this === order) updatePosOrdDisplayHelper({ template, data, uid });
-        if (!noSave) await saveWorldInfo(name, data);
-    });
-}
+    updatePosOrdDisplayHelper({ displayEl: positionDisplayEl, data, uid: entry.uid });
 
-/**
- * Helper to handle kill switch toggle.
- * @param {object} params - Parameters for handling the kill switch toggle.
- * @param {JQuery<HTMLElement>} params.entryKillSwitch - The toggle element for the kill switch.
- * @param {object} params.entry - The entry object containing the state.
- * @param {object} params.data - The data object containing entries.
- * @param {string} params.name - The name of the world info to save changes to.
- * @param {JQuery<HTMLElement>} params.template - The template element for the entry.
- */
-function handleEntryKillSwitchHelper({ entryKillSwitch, entry, data, name, template }) {
-    function showActive(active) {
-        template.toggleClass('disabledWIEntry', !active);
-        entryKillSwitch.toggleClass('fa-toggle-off', !active);
-        entryKillSwitch.toggleClass('fa-toggle-on', active);
+    // Bind one shared input handler (supports both live input and jQuery triggerHandler).
+    $(controls).data('uid', entry.uid).on('input', onWorldEntryHeaderInput);
+
+    // Kill switch visual state (click handled by container delegation).
+    const isActive = !entry.disable;
+    headerEl.classList.toggle('disabledWIEntry', !isActive);
+    if (killSwitchEl) {
+        killSwitchEl.classList.toggle('fa-toggle-off', !isActive);
+        killSwitchEl.classList.toggle('fa-toggle-on', isActive);
+    }
+    if (moveButtonEl) {
+        moveButtonEl.setAttribute('data-uid', String(entry.uid));
+        moveButtonEl.setAttribute('data-current-world', name);
     }
 
-    entryKillSwitch.data('uid', entry.uid);
-    entryKillSwitch.on('click', async function () {
-        const uid = entry.uid;
-        data.entries[uid].disable = !data.entries[uid].disable;
-        const isActive = !data.entries[uid].disable;
-        setWIOriginalDataValue(data, uid, 'enabled', isActive);
-        showActive(isActive);
-        await saveWorldInfo(name, data);
+    headerEl.querySelectorAll('.inline-drawer-content').forEach((el) => {
+        if (el instanceof HTMLElement) el.style.display = 'none';
     });
-    showActive(!entry.disable);
-}
 
-/**
- * Update commentInput's placeholder.
- * @param {string} keys Text to display in commentInput's placeholder.
- * @param {JQuery<HTMLElement>} commentInput The comment input element.
- */
-function setCommentPlaceholder(keys, commentInput) {
-    // Limit placeholder text to avoid performance issues.
-    keys = keys.slice(0, MAX_COMMENT_LENGTH);
-    commentInput.attr('placeholder', (keys || t`Entry Title/Memo`));
+    return headerEl;
 }
 
 /**
@@ -3596,470 +4288,10 @@ function setCommentPlaceholder(keys, commentInput) {
  * @param {object} entry - The entry object to be edited.
  */
 export async function getWorldEntry(name, data, entry) {
-    if (!data.entries[entry.uid]) return;
-
-    const headerTemplate = getWiEntryHeaderTemplate().clone();
-    headerTemplate.data('uid', entry.uid);
-    headerTemplate.attr('uid', entry.uid);
-
-    if (typeof power_user.wi_key_input_plaintext === 'undefined') power_user.wi_key_input_plaintext = true;
-
-    bindWorldEntryHeader(headerTemplate, name, data, entry);
-
-    // Kill switch
-    handleEntryKillSwitchHelper({
-        entryKillSwitch: headerTemplate.find('div[name="entryKillSwitch"]'),
-        entry, data, name, template: headerTemplate,
-    });
-
-    // Duplicate/delete/move buttons
-    headerTemplate.find('.duplicate_entry_button').data('uid', entry.uid).on('click', async function () {
-        const uid = $(this).data('uid');
-        const entryDup = duplicateWorldInfoEntry(data, uid);
-        if (entryDup) {
-            await saveWorldInfo(name, data);
-            updateEditor(entryDup.uid);
-        }
-    });
-    headerTemplate.find('.delete_entry_button').data('uid', entry.uid).on('click', async function (e) {
-        e.stopPropagation();
-        const uid = $(this).data('uid');
-        const deleted = await deleteWorldInfoEntry(data, uid);
-        if (!deleted) return;
-        deleteWIOriginalDataValue(data, uid);
-        await saveWorldInfo(name, data);
-        updateEditor(navigation_option.previous);
-    });
-    headerTemplate.find('.move_entry_button').attr('data-uid', entry.uid).attr('data-current-world', name).on('click', async function (e) {
-        e.stopPropagation();
-        const sourceUid = $(this).attr('data-uid');
-        const sourceWorld = $(this).attr('data-current-world');
-        const sourceWorldInfo = await loadWorldInfo(sourceWorld);
-        if (!sourceWorldInfo) return;
-        const sourceName = sourceWorldInfo.entries[sourceUid]?.comment;
-        if (sourceName === undefined) return;
-        const select = document.createElement('select');
-        select.id = 'move_entry_target_select';
-        select.classList.add('text_pole', 'wide100p', 'marginTop10');
-        const defaultOption = document.createElement('option');
-        defaultOption.value = '';
-        defaultOption.textContent = `-- ${t`Select Target Lorebook`} --`;
-        select.appendChild(defaultOption);
-        let selectableWorldCount = 0;
-        world_names.forEach(worldName => {
-            if (worldName !== sourceWorld) {
-                const option = document.createElement('option');
-                option.value = world_names.indexOf(worldName).toString();
-                option.textContent = worldName;
-                select.appendChild(option);
-                selectableWorldCount++;
-            }
-        });
-        if (selectableWorldCount === 0) {
-            toastr.warning(t`There are no other lorebooks to move to.`);
-            return;
-        }
-        const wrapper = document.createElement('div');
-        wrapper.textContent = t`Move/Copy '${sourceName}' to:`;
-        const container = document.createElement('div');
-        container.appendChild(wrapper);
-        container.appendChild(select);
-        let selectedWorldIndex = -1;
-        select.addEventListener('change', function () {
-            selectedWorldIndex = this.value === '' ? -1 : Number(this.value);
-        });
-        const popup = new Popup(container, POPUP_TYPE.CONFIRM, '', {
-            cancelButton: t`Cancel`,
-            customButtons: [
-                { text: t`Move`, result: POPUP_RESULT.CUSTOM1 },
-                { text: t`Copy`, result: POPUP_RESULT.CUSTOM2 },
-            ],
-        });
-        popup.okButton.style.display = 'none'; // Hide the default OK button
-        const popupConfirm = await popup.show();
-        if (!popupConfirm) return;
-        if (selectedWorldIndex === -1) return;
-        const selectedValue = world_names[selectedWorldIndex];
-        if (!selectedValue) {
-            toastr.warning(t`Please select a target lorebook.`);
-            return;
-        }
-        const deleteOriginal = popupConfirm === POPUP_RESULT.CUSTOM1;
-        await moveWorldInfoEntry(sourceWorld, selectedValue, sourceUid, { deleteOriginal });
-    });
-
-    const editOutlet = headerTemplate.find('.inline-drawer-outlet');
-    let contentEditor = null;
-    let contentCommitTimeout = null;
-    /** @type {AbortController | null} */
-    let contentEditorAbort = null;
-    const commitContent = () => {
-        clearTimeout(contentCommitTimeout);
-        contentEditor?.flush({ input: true });
-    };
-    const drawer = headerTemplate.find('.inline-drawer').first();
-    drawer.on('inline-drawer-toggle', function (event) {
-        if (event.target !== this) return;
-        const open = event.originalEvent?.detail?.open;
-        if (open ?? isInlineDrawerOpen(this)) {
-            if (!contentEditorAbort) addEditorDrawerContent();
-            else contentEditor?.requestMeasure();
-        } else if (open === false) {
-            // Animated closes can reverse before the outlet disappears.
-            commitContent();
-        } else {
-            releaseEditor();
-        }
-    });
-
-    function releaseEditor() {
-        contentEditorAbort?.abort();
-        contentEditorAbort = null;
-        clearTimeout(contentCommitTimeout);
-        clearEntryList(editOutlet);
-        contentEditor = null;
-    }
-
-    function addEditorDrawerContent() {
-        const editTemplate = getWiEntryEditTemplate().clone();
-
-        // UID display
-        editTemplate.find('.world_entry_form_uid_value').text(`(UID: ${entry.uid})`);
-
-        // Key inputs
-        const keyInput = enableKeysInputHelper({ template: editTemplate, entry, entryPropName: 'key', originalDataValueName: 'keys', name, data });
-        const keySecondaryInput = enableKeysInputHelper({ template: editTemplate, entry, entryPropName: 'keysecondary', originalDataValueName: 'secondary_keys', name, data });
-        if (!keyInput.isFancy) initScrollHeight(keyInput.control);
-        if (!keySecondaryInput.isFancy) initScrollHeight(keySecondaryInput.control);
-
-        // Key input switch
-        editTemplate.find('.switch_input_type_icon').on('click', function () {
-            power_user.wi_key_input_plaintext = !power_user.wi_key_input_plaintext;
-            saveSettingsDebounced();
-            const uid = ($(this).parents('.world_entry')).data('uid');
-            updateEditor(uid, false);
-            $(`.world_entry[uid="${uid}"] .inline-drawer-icon`).trigger('click');
-        }).each((_, icon) => {
-            $(icon).attr('title', $(icon).data(power_user.wi_key_input_plaintext ? 'tooltip-on' : 'tooltip-off'));
-            $(icon).text($(icon).data(power_user.wi_key_input_plaintext ? 'icon-on' : 'icon-off'));
-        });
-
-        // Probability toggle
-        handleProbabilityToggleHelper({
-            probabilityToggle: editTemplate.find('input[name="useProbability"]'),
-            data, entry, name,
-            probabilityInput: headerTemplate.find('input[name="probability"]'),
-        });
-
-        // Comment toggle
-        const commentToggle = editTemplate.find('input[name="addMemo"]');
-        commentToggle.data('uid', entry.uid);
-        commentToggle.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const value = $(this).prop('checked');
-            const commentContainer = $(this).closest('.world_entry').find('.commentContainer');
-            data.entries[uid].addMemo = value;
-            !noSave && await saveWorldInfo(name, data);
-            value ? commentContainer.show() : commentContainer.hide();
-        });
-        commentToggle.prop('checked', true).trigger('input', { noSave: true });
-        commentToggle.parent().hide();
-
-        // Logic AND/NOT
-        const selectiveLogicDropdown = editTemplate.find('select[name="entryLogicType"]');
-        selectiveLogicDropdown.data('uid', entry.uid);
-        selectiveLogicDropdown.on('click', e => e.stopPropagation());
-        selectiveLogicDropdown.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const value = Number($(this).val());
-            data.entries[uid].selectiveLogic = !isNaN(value) ? value : world_info_logic.AND_ANY;
-            setWIOriginalDataValue(data, uid, 'selectiveLogic', data.entries[uid].selectiveLogic);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        editTemplate.find(`select[name="entryLogicType"] option[value=${entry.selectiveLogic}]`).prop('selected', true).trigger('input', { noSave: true });
-
-        // Selective
-        const selectiveInput = editTemplate.find('input[name="selective"]');
-        selectiveInput.data('uid', entry.uid);
-        selectiveInput.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const value = $(this).prop('checked');
-            data.entries[uid].selective = value;
-            setWIOriginalDataValue(data, uid, 'selective', data.entries[uid].selective);
-            !noSave && await saveWorldInfo(name, data);
-            const keysecondary = $(this).closest('.world_entry').find('.keysecondary');
-            const keysecondarytextpole = $(this).closest('.world_entry').find('.keysecondarytextpole');
-            const keyprimaryselect = $(this).closest('.world_entry').find('.keyprimaryselect');
-            const keyprimaryHeight = keyprimaryselect.outerHeight();
-            keysecondarytextpole.css('height', keyprimaryHeight + 'px');
-            value ? keysecondary.show() : keysecondary.hide();
-        });
-        selectiveInput.prop('checked', true).trigger('input', { noSave: true });
-        selectiveInput.parent().hide();
-
-        // Character filter
-        const characterFilterLabel = editTemplate.find('label[for="characterFilter"] > small');
-        characterFilterLabel.text(entry.characterFilter?.isExclude ? 'Exclude Character(s)' : 'Filter to Character(s)');
-        const characterExclusionInput = editTemplate.find('input[name="character_exclusion"]');
-        characterExclusionInput.data('uid', entry.uid);
-        characterExclusionInput.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const value = $(this).prop('checked');
-            characterFilterLabel.text(value ? 'Exclude Character(s)' : 'Filter to Character(s)');
-            if (data.entries[uid].characterFilter) {
-                if (!value && data.entries[uid].characterFilter.names.length === 0 && data.entries[uid].characterFilter.tags.length === 0) {
-                    delete data.entries[uid].characterFilter;
-                } else {
-                    data.entries[uid].characterFilter.isExclude = value;
-                }
-            } else if (value) {
-                Object.assign(data.entries[uid], { characterFilter: { isExclude: true, names: [], tags: [] } });
-            }
-            if (data.entries[uid]?.characterFilter?.names?.length > 0) {
-                for (const name of [...data.entries[uid].characterFilter.names]) {
-                    if (!getContext().characters.find(x => x.avatar.replace(/\.[^/.]+$/, '') === name)) {
-                        data.entries[uid].characterFilter.names = data.entries[uid].characterFilter.names.filter(x => x !== name);
-                    }
-                }
-            }
-            setWIOriginalDataValue(data, uid, 'character_filter', data.entries[uid].characterFilter);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        characterExclusionInput.prop('checked', entry.characterFilter?.isExclude ?? false).trigger('input', { noSave: true });
-
-        const characterFilter = editTemplate.find('select[name="characterFilter"]');
-        characterFilter.data('uid', entry.uid);
-        initCharacterFilterSelect2Helper(characterFilter);
-        fillCharacterAndTagOptionsHelper({ characterFilter, entry });
-        handleCharacterFilterChangeHelper({ characterFilter, data, entry, name });
-
-        // Content
-        const counter = editTemplate.find('.world_entry_form_token_counter');
-        const countTokensDebounced = debounce(async function (counter, value) {
-            const numberOfTokens = await getTokenCountAsync(value);
-            $(counter).text(numberOfTokens);
-        }, debounce_timeout.relaxed);
-        const contentInputId = `world_entry_content_${entry.uid}`;
-        const contentInput = editTemplate.find('textarea[name="content"]');
-        contentInput.data('uid', entry.uid);
-        contentInput.attr('id', contentInputId);
-        contentInput[0].dataset.macros = ''; // active
-        contentInput.on('input', async function (_, { skipCount, noSave } = {}) {
-            const uid = $(this).data('uid');
-            const value = $(this).val();
-            data.entries[uid].content = value;
-            setWIOriginalDataValue(data, uid, 'content', data.entries[uid].content);
-            !noSave && await saveWorldInfo(name, data);
-            if (!skipCount) countTokensDebounced(counter, value);
-        });
-        contentInput.val(entry.content).trigger('input', { skipCount: true, noSave: true });
-        editTemplate.find('.editor_maximize').attr('data-for', contentInputId);
-
-        // Outlet name
-        const outletNameInput = editTemplate.find('input[name="outletName"]');
-        outletNameInput.data('uid', entry.uid);
-        outletNameInput.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const value = $(this).val();
-            data.entries[uid].outletName = value;
-            setWIOriginalDataValue(data, uid, 'extensions.outlet_name', data.entries[uid].outletName);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        outletNameInput.val(entry.outletName ?? '').trigger('input', { noSave: true });
-        setTimeout(() => createEntryInputAutocomplete(outletNameInput, getOutletNameCallback(data), { allowMultiple: true }), 1);
-
-        // Scan depth
-        const scanDepthInput = editTemplate.find('input[name="scanDepth"]');
-        scanDepthInput.data('uid', entry.uid);
-        scanDepthInput.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const isEmpty = $(this).val() === '';
-            const value = Number($(this).val());
-            if (value < 0) {
-                $(this).val(0).trigger('input');
-                toastr.warning('Scan depth cannot be negative');
-                return;
-            }
-            if (value > MAX_SCAN_DEPTH) {
-                $(this).val(MAX_SCAN_DEPTH).trigger('input');
-                toastr.warning(`Scan depth cannot exceed ${MAX_SCAN_DEPTH}`);
-                return;
-            }
-            data.entries[uid].scanDepth = !isEmpty && !isNaN(value) && value >= 0 && value <= MAX_SCAN_DEPTH ? Math.floor(value) : null;
-            setWIOriginalDataValue(data, uid, 'extensions.scan_depth', data.entries[uid].scanDepth);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        scanDepthInput.val(entry.scanDepth ?? null).trigger('input', { noSave: true });
-
-        // Group
-        const groupInput = editTemplate.find('input[name="group"]');
-        groupInput.data('uid', entry.uid);
-        groupInput.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const value = String($(this).val()).trim();
-            data.entries[uid].group = value;
-            setWIOriginalDataValue(data, uid, 'extensions.group', data.entries[uid].group);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        groupInput.val(entry.group ?? '').trigger('input', { noSave: true });
-        setTimeout(() => createEntryInputAutocomplete(groupInput, getInclusionGroupCallback(data), { allowMultiple: true }), 1);
-
-        // Inclusion priority
-        const groupOverrideInput = editTemplate.find('input[name="groupOverride"]');
-        groupOverrideInput.data('uid', entry.uid);
-        groupOverrideInput.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const value = $(this).prop('checked');
-            data.entries[uid].groupOverride = value;
-            setWIOriginalDataValue(data, uid, 'extensions.group_override', data.entries[uid].groupOverride);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        groupOverrideInput.prop('checked', entry.groupOverride).trigger('input', { noSave: true });
-
-        // Group weight
-        handleNumberInputHelper({
-            inputElem: editTemplate.find('input[name="groupWeight"]'),
-            entry, entryKey: 'groupWeight', data, name, min: 1, max: 10000, clamp: true,
-        });
-
-        // Sticky, cooldown, delay
-        handleNumberInputHelper({
-            inputElem: editTemplate.find('input[name="sticky"]'),
-            entry, entryKey: 'sticky', data, name, min: 1, max: 10000, clamp: false,
-        });
-        handleNumberInputHelper({
-            inputElem: editTemplate.find('input[name="cooldown"]'),
-            entry, entryKey: 'cooldown', data, name, min: 1, max: 10000, clamp: false,
-        });
-        handleNumberInputHelper({
-            inputElem: editTemplate.find('input[name="delay"]'),
-            entry, entryKey: 'delay', data, name, min: 1, max: 10000, clamp: false,
-        });
-
-        // Exclude/prevent recursion
-        handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'excludeRecursion', data, name });
-        handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'preventRecursion', data, name });
-
-        // Delay until recursion
-        const delayUntilRecursionInput = editTemplate.find('input[name="delay_until_recursion"]');
-        delayUntilRecursionInput.data('uid', entry.uid);
-        const delayUntilRecursionLevelInput = editTemplate.find('input[name="delayUntilRecursionLevel"]');
-        delayUntilRecursionLevelInput.data('uid', entry.uid);
-        delayUntilRecursionInput.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const toggled = $(this).prop('checked');
-            const value = toggled ? data.entries[uid].delayUntilRecursion || true : false;
-            if (!toggled) delayUntilRecursionLevelInput.val('');
-            data.entries[uid].delayUntilRecursion = value;
-            setWIOriginalDataValue(data, uid, 'extensions.delay_until_recursion', data.entries[uid].delayUntilRecursion);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        delayUntilRecursionInput.prop('checked', entry.delayUntilRecursion).trigger('input', { noSave: true });
-        delayUntilRecursionLevelInput.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const content = $(this).val();
-            const value = content === '' ? (typeof data.entries[uid].delayUntilRecursion === 'boolean' ? data.entries[uid].delayUntilRecursion : true)
-                : content === 1 ? true
-                    : !isNaN(Number(content)) ? Number(content)
-                        : false;
-            data.entries[uid].delayUntilRecursion = value;
-            setWIOriginalDataValue(data, uid, 'extensions.delay_until_recursion', data.entries[uid].delayUntilRecursion);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        delayUntilRecursionLevelInput.val(['number', 'string'].includes(typeof entry.delayUntilRecursion) ? entry.delayUntilRecursion : '').trigger('input', { noSave: true });
-
-        // Boolean selects
-        handleBooleanSelectHelper({ selectElem: editTemplate.find('select[name="caseSensitive"]'), entry, entryKey: 'caseSensitive', data, name });
-        handleBooleanSelectHelper({ selectElem: editTemplate.find('select[name="matchWholeWords"]'), entry, entryKey: 'matchWholeWords', data, name });
-        handleBooleanSelectHelper({ selectElem: editTemplate.find('select[name="useGroupScoring"]'), entry, entryKey: 'useGroupScoring', data, name });
-
-        // Match checkboxes
-        handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchPersonaDescription', data, name });
-        handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchCharacterDescription', data, name });
-        handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchCharacterPersonality', data, name });
-        handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchCharacterDepthPrompt', data, name });
-        handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchScenario', data, name });
-        handleMatchCheckboxHelper({ template: editTemplate, entry, fieldName: 'matchCreatorNotes', data, name });
-
-        // Automation ID
-        const automationIdInput = editTemplate.find('input[name="automationId"]');
-        automationIdInput.data('uid', entry.uid);
-        automationIdInput.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const value = $(this).val();
-            data.entries[uid].automationId = value;
-            setWIOriginalDataValue(data, uid, 'extensions.automation_id', data.entries[uid].automationId);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        automationIdInput.val(entry.automationId ?? '').trigger('input', { noSave: true });
-        setTimeout(() => createEntryInputAutocomplete(automationIdInput, getAutomationIdCallback(data)), 1);
-
-        // Generation Type Triggers
-        const generationTypeTriggers = editTemplate.find('select[name="triggers"]');
-        generationTypeTriggers.data('uid', entry.uid);
-        generationTypeTriggers.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const value = $(this).val();
-            data.entries[uid].triggers = Array.isArray(value) ? value : [];
-            setWIOriginalDataValue(data, uid, 'extensions.triggers', data.entries[uid].triggers);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        if (!isMobile()) {
-            generationTypeTriggers.select2({
-                placeholder: t`All types (default)`,
-                width: '100%',
-                closeOnSelect: false,
-                allowClear: true,
-            });
-        }
-        generationTypeTriggers
-            .val(Array.isArray(entry.triggers) ? entry.triggers : [])
-            .trigger('input', { noSave: true })
-            .trigger('change');
-
-        // Ignore budget
-        const ignoreBudgetInput = editTemplate.find('input[name="ignoreBudget"]');
-        ignoreBudgetInput.data('uid', entry.uid);
-        ignoreBudgetInput.on('input', async function (_, { noSave = false } = {}) {
-            const uid = $(this).data('uid');
-            const value = $(this).prop('checked');
-            data.entries[uid].ignoreBudget = value;
-            setWIOriginalDataValue(data, uid, 'extensions.ignore_budget', data.entries[uid].ignoreBudget);
-            !noSave && await saveWorldInfo(name, data);
-        });
-        ignoreBudgetInput.prop('checked', entry.ignoreBudget ?? false).trigger('input', { noSave: true });
-
-        countTokensDebounced(counter, contentInput.val());
-
-        editTemplate.find('.inline-drawer-content').css('display', 'none');
-        editOutlet.append(editTemplate);
-        const mountController = new AbortController();
-        contentEditorAbort = mountController;
-        drawer[0].addEventListener('inline-drawer-motion-complete', function (event) {
-            if (event.target === this && !isInlineDrawerOpen(this)) releaseEditor();
-        }, { signal: mountController.signal });
-        void mountCodeMirrorEditor(contentInput[0], {
-            signal: mountController.signal,
-            onChange: () => {
-                clearTimeout(contentCommitTimeout);
-                contentCommitTimeout = setTimeout(commitContent, debounce_timeout.relaxed);
-            },
-        }).then(editor => {
-            if (mountController.signal.aborted) {
-                editor?.destroy();
-                return;
-            }
-            contentEditor = editor;
-            editor?.wrapper.addEventListener('focusout', event => {
-                if (event.relatedTarget instanceof Node && editor.wrapper.contains(event.relatedTarget)) return;
-                commitContent();
-            });
-        });
-    }
-
-    headerTemplate.find('.inline-drawer-content').css('display', 'none');
-
-    return headerTemplate;
+    const listEl = getWorldEntriesList()[0];
+    if (listEl) ensureWorldEntriesListDelegation(listEl);
+    const headerEl = createWorldEntryElement(name, data, entry, { isCustomOrder: true });
+    return headerEl ? $(headerEl) : undefined;
 }
 
 

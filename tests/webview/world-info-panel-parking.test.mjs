@@ -712,3 +712,58 @@ test('pending debounced search is cancelled on drawer close and slow book switch
     expect(worldInfo.worldInfoCache.get(bookA).entries[0].comment).toBe('Alpha PreSwitch Edit');
     expect(worldInfo.worldInfoCache.get(bookA).entries[0].disable).toBe(false);
 });
+
+test('large lorebook pages mount a bounded virtual window and keep expanded rows pinned across scroll', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+    const { ensureDrawerHydrated } = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
+    await ensureDrawerHydrated('WorldInfo');
+    const { setInlineDrawerOpen } = await load('scripts/drawers.js');
+    const { accountStorage } = await load('scripts/util/AccountStorage.js');
+    const render = createPaginationWaiter(window);
+
+    // Select page size 100 so a 100-entry book renders on a single virtualized page.
+    accountStorage.setItem('WI_PerPage', '100');
+    const drawer = window.document.getElementById('WorldInfo');
+    drawer.classList.replace('closedDrawer', 'openDrawer');
+    drawer.style.height = '600px';
+    drawer.style.overflowY = 'auto';
+    wi.initWorldInfo();
+
+    const entries = {};
+    for (let i = 0; i < 100; i += 1) {
+        entries[i] = {
+            ...structuredClone(wi.newWorldInfoEntryTemplate),
+            uid: i,
+            displayIndex: i,
+            order: 100 - i,
+            comment: `Virtual Entry ${i}`,
+            content: `Body ${i}`,
+        };
+    }
+    wi.worldInfoCache.set('BigBook', { entries });
+    await render(() => wi.showWorldEditor('BigBook'));
+
+    const list = window.document.getElementById('world_popup_entries_list');
+    const initialMounted = list.querySelectorAll('.world_entry');
+    expect(initialMounted.length).toBeGreaterThan(0);
+    expect(initialMounted.length).toBeLessThan(35);
+
+    // Expand entry 0, then scroll far down: entry 0 remains pinned and later entries materialize.
+    const firstRow = list.querySelector('.world_entry[uid="0"]');
+    expect(firstRow).not.toBeNull();
+    setInlineDrawerOpen(firstRow.querySelector('.inline-drawer'), true);
+    expect(firstRow.querySelector('.world_entry_edit')).not.toBeNull();
+
+    drawer.scrollTop = drawer.scrollHeight;
+    drawer.dispatchEvent(new window.Event('scroll'));
+    await new Promise(resolve => window.requestAnimationFrame(resolve));
+
+    expect(list.querySelector('.world_entry[uid="0"] .world_entry_edit')).not.toBeNull();
+    const afterScrollUids = Array.from(list.querySelectorAll('.world_entry')).map(el => Number(el.getAttribute('uid')));
+    expect(afterScrollUids.some(uid => uid > 50)).toBe(true);
+    expect(afterScrollUids.length).toBeLessThan(40);
+});
