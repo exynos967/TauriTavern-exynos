@@ -1,8 +1,9 @@
 import { isMobile } from '../../RossAscends-mods.js';
 import { getPreviewString } from './index.js';
-import { saveTtsProviderSettings } from './index.js';
-export { SystemTtsProvider };
 import { t } from '../../i18n.js';
+import { BaseTtsProvider } from './tts-provider-base.js';
+
+export { SystemTtsProvider };
 
 const SPEECH_SYNTHESIS_UNSUPPORTED_MESSAGE = 'Speech synthesis API is not supported in this WebView';
 
@@ -106,18 +107,11 @@ var speechUtteranceChunker = function (utt, settings, callback) {
     }, 0);
 };
 
-class SystemTtsProvider {
-    //########//
-    // Config //
-    //########//
-
-    // Static constants for the simulated default voice
+class SystemTtsProvider extends BaseTtsProvider {
     static BROWSER_DEFAULT_VOICE_ID = '__browser_default__';
     static BROWSER_DEFAULT_VOICE_NAME = 'System Default Voice';
 
-    settings;
     ready = false;
-    voices = [];
     separator = ' ... ';
 
     defaultSettings = {
@@ -126,42 +120,29 @@ class SystemTtsProvider {
         pitch: 1,
     };
 
+    get fieldsSchema() {
+        if (!getSpeechSynthesisApi()) return null;
+        return [
+            `<p>${t`Uses the voices provided by your operating system`}</p>`,
+            { type: 'range', id: 'system_tts_rate', key: 'rate', label: t`Rate:`, min: 0.1, max: 2, step: 0.01, wrap: false },
+            { type: 'range', id: 'system_tts_pitch', key: 'pitch', label: t`Pitch:`, min: 0, max: 2, step: 0.01, wrap: false },
+        ];
+    }
+
     get settingsHtml() {
         if (!getSpeechSynthesisApi()) {
             return t`Your browser or operating system doesn't support speech synthesis`;
         }
-
-        return '<p>' + t`Uses the voices provided by your operating system` + `</p>
-        <label for="system_tts_rate">` + t`Rate:` + ` <span id="system_tts_rate_output"></span></label>
-        <input id="system_tts_rate" type="range" value="${this.defaultSettings.rate}" min="0.1" max="2" step="0.01" />
-        <label for="system_tts_pitch">` + t`Pitch:` + ` <span id="system_tts_pitch_output"></span></label>
-        <input id="system_tts_pitch" type="range" value="${this.defaultSettings.pitch}" min="0" max="2" step="0.01" />`;
-    }
-
-    onSettingsChange() {
-        this.settings.rate = Number($('#system_tts_rate').val());
-        this.settings.pitch = Number($('#system_tts_pitch').val());
-        $('#system_tts_pitch_output').text(this.settings.pitch);
-        $('#system_tts_rate_output').text(this.settings.rate);
-        saveTtsProviderSettings();
+        return super.settingsHtml;
     }
 
     async loadSettings(settings) {
-        // Populate Provider UI given input settings
-        if (Object.keys(settings).length == 0) {
-            console.info('Using default TTS Provider settings');
-        }
-
-        // iOS should only allows speech synthesis trigged by user interaction
         const speechSynthesisApi = getSpeechSynthesisApi();
         if (isMobile() && speechSynthesisApi) {
             const { synth, Utterance } = speechSynthesisApi;
             let hasEnabledVoice = false;
-
             document.addEventListener('click', () => {
-                if (hasEnabledVoice) {
-                    return;
-                }
+                if (hasEnabledVoice) return;
                 const utterance = new Utterance(' . ');
                 utterance.volume = 0;
                 synth.speak(utterance);
@@ -169,37 +150,18 @@ class SystemTtsProvider {
             });
         }
 
-        // Only accept keys defined in defaultSettings
-        this.settings = this.defaultSettings;
-
-        for (const key in settings) {
-            if (key in this.settings) {
-                this.settings[key] = settings[key];
-            } else {
-                throw `Invalid setting passed to TTS Provider: ${key}`;
-            }
-        }
-
-        $('#system_tts_rate').val(this.settings.rate || this.defaultSettings.rate);
-        $('#system_tts_pitch').val(this.settings.pitch ?? this.defaultSettings.pitch);
-
-        // Trigger updates
-        $('#system_tts_rate').on('input', () => { this.onSettingsChange(); });
-        $('#system_tts_pitch').on('input', () => { this.onSettingsChange(); });
-
-        $('#system_tts_pitch_output').text(this.settings.pitch);
-        $('#system_tts_rate_output').text(this.settings.rate);
+        this.mergeSettings(settings);
+        this.settings.rate = this.settings.rate || this.defaultSettings.rate;
+        this.settings.pitch = this.settings.pitch ?? this.defaultSettings.pitch;
+        this.bindSchemaFields();
         console.debug('SystemTTS: Settings loaded');
     }
 
-    // Perform a simple readiness check by trying to fetch voiceIds
     async checkReady() {
         getRequiredSpeechSynthesisApi();
     }
 
-    async onRefreshClick() {
-        return;
-    }
+    async onRefreshClick() { return; }
 
     //#################//
     //  TTS Interfaces //

@@ -1,19 +1,24 @@
 import { getPreviewString, initVoiceMap, saveTtsProviderSettings } from './index.js';
-import { event_types, eventSource, getRequestHeaders } from '../../../script.js';
+import { getRequestHeaders } from '../../../script.js';
 import { SECRET_KEYS, secret_state } from '../../secrets.js';
 import { getBase64Async } from '../../utils.js';
+import { BaseTtsProvider } from './tts-provider-base.js';
 
 export { MiniMaxTtsProvider };
 
-class MiniMaxTtsProvider {
-    //########//
-    // Config //
-    //########//
+const MINIMAX_VOICE_LANGS = [
+    ['auto', 'Auto Detect'], ['Chinese', 'Chinese (中文)'], ['Chinese,Yue', 'Chinese, Yue (粤语)'],
+    ['English', 'English'], ['Arabic', 'Arabic (العربية)'], ['Russian', 'Russian (Русский)'],
+    ['Spanish', 'Spanish (Español)'], ['French', 'French (Français)'], ['Portuguese', 'Portuguese (Português)'],
+    ['German', 'German (Deutsch)'], ['Turkish', 'Turkish (Türkçe)'], ['Dutch', 'Dutch (Nederlands)'],
+    ['Ukrainian', 'Ukrainian (Українська)'], ['Vietnamese', 'Vietnamese (Tiếng Việt)'],
+    ['Indonesian', 'Indonesian (Bahasa Indonesia)'], ['Japanese', 'Japanese (日本語)'],
+    ['Italian', 'Italian (Italiano)'], ['Korean', 'Korean (한국어)'], ['Thai', 'Thai (ไทย)'],
+    ['Polish', 'Polish (Polski)'], ['Romanian', 'Romanian (Română)'], ['Greek', 'Greek (Ελληνικά)'],
+    ['Czech', 'Czech (Čeština)'], ['Finnish', 'Finnish (Suomi)'], ['Hindi', 'Hindi (हिन्दी)'],
+];
 
-    settings;
-    voices = [];
-    separator = ' . ';
-    audioElement = document.createElement('audio');
+class MiniMaxTtsProvider extends BaseTtsProvider {
 
     defaultSettings = {
         apiHost: 'https://api.minimax.io',
@@ -51,157 +56,49 @@ class MiniMaxTtsProvider {
     availableModels = [];
     availableVoices = [];
 
-    get settingsHtml() {
-        return `
-        <div class="minimax_tts_settings">
-            <div class="tts_block justifyCenter">
-                <div id="api_key_minimax" class="menu_button menu_button_icon manage-api-keys" data-key="api_key_minimax">
-                    <i class="fa-solid fa-key"></i>
-                    <span>Click to set API Key</span>
+    get fieldsSchema() {
+        const block = 'tts_block';
+        const fmtFixed1 = v => Number(v ?? 0).toFixed(1);
+        const langOptionsHtml = MINIMAX_VOICE_LANGS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+        return [{
+            type: 'section',
+            className: 'minimax_tts_settings',
+            fields: [
+                { type: 'secret', id: 'api_key_minimax', dataKey: 'api_key_minimax', buttonText: 'Click to set API Key', center: true },
+                {
+                    type: 'select', id: 'minimax_tts_api_host', key: 'apiHost', label: 'API Host', inputClass: 'text_pole', wrap: block,
+                    options: [['https://api.minimax.io', 'Official (api.minimax.io)'], ['https://api.minimaxi.com', 'Mainland China (api.minimaxi.com)']],
+                },
+                {
+                    type: 'select', id: 'minimax_tts_model', key: 'model', label: 'Model', inputClass: 'text_pole', wrap: block,
+                    options: MiniMaxTtsProvider.defaultModels.map(m => [m.id, m.name]),
+                },
+                '<div class="tts_block"><input id="minimax_connect" class="menu_button" type="button" value="Connect" /><input id="minimax_refresh" class="menu_button" type="button" value="Refresh" /></div>',
+                { type: 'range', id: 'minimax_tts_speed', key: 'speed', label: 'Speed:', min: this.defaultSettings.speed.min, max: this.defaultSettings.speed.max, step: this.defaultSettings.speed.step, parse: parseFloat, outputFormat: fmtFixed1, formatInput: v => (v && typeof v === 'object' ? v.default : v), wrap: block },
+                { type: 'range', id: 'minimax_tts_volume', key: 'volume', label: 'Volume:', min: this.defaultSettings.volume.min, max: this.defaultSettings.volume.max, step: this.defaultSettings.volume.step, parse: parseFloat, outputFormat: fmtFixed1, formatInput: v => (v && typeof v === 'object' ? v.default : v), wrap: block },
+                { type: 'range', id: 'minimax_tts_pitch', key: 'pitch', label: 'Pitch:', min: this.defaultSettings.pitch.min, max: this.defaultSettings.pitch.max, step: this.defaultSettings.pitch.step, parse: parseInt, formatInput: v => (v && typeof v === 'object' ? v.default : v), wrap: block },
+                { type: 'select', id: 'minimax_tts_format', key: 'format', label: 'Audio Format', inputClass: 'text_pole', options: [['mp3', 'MP3'], ['wav', 'WAV'], ['flac', 'FLAC']], wrap: block },
+                '<hr>',
+                { type: 'text', id: 'minimax_tts_custom_voice_id', key: 'customVoiceId', label: 'Custom Voice ID (for \'customVoice\' option)', placeholder: 'Enter custom voice ID from MiniMax platform', omitValue: true, wrap: block },
+                `<hr>
+                <div id="minimax_custom_voice_cloning" class="tts_block flexFlowColumn">
+                    <h4>Custom Voice Management</h4>
+                    <div class="tts_block wide100p"><input id="minimax_custom_voice_name" type="text" class="text_pole" placeholder="Voice Name"/></div>
+                    <div class="tts_block wide100p"><input id="minimax_custom_voice_id" type="text" class="text_pole" placeholder="Voice ID (from MiniMax platform)"/></div>
+                    <div class="tts_block wide100p"><select id="minimax_custom_voice_lang" class="text_pole">${langOptionsHtml}</select></div>
+                    <div class="tts_block"><input id="minimax_add_custom_voice" class="menu_button" type="button" value="Add Custom Voice"></div>
+                    <div id="minimax_custom_voices_list" style="margin-top: 10px;"></div>
                 </div>
-            </div>
-            <div class="tts_block">
-                <label for="minimax_tts_api_host">API Host</label>
-                <select id="minimax_tts_api_host" class="text_pole">
-                    <option value="https://api.minimax.io">Official (api.minimax.io)</option>
-                    <option value="https://api.minimaxi.com">Mainland China (api.minimaxi.com)</option>
-                </select>
-            </div>
-            <div class="tts_block">
-                <label for="minimax_tts_model">Model</label>
-                <select id="minimax_tts_model" class="text_pole">
-                    <option value="speech-2.8-hd">Speech 2.8 HD</option>
-                    <option value="speech-2.8-turbo">Speech 2.8 Turbo</option>
-                    <option value="speech-2.6-hd">Speech 2.6 HD</option>
-                    <option value="speech-2.6-turbo">Speech 2.6 Turbo</option>
-                    <option value="speech-02-hd">Speech-02-HD (High Quality)</option>
-                    <option value="speech-02-turbo">Speech-02-Turbo (Fast)</option>
-                    <option value="speech-01-hd">Speech-01-HD</option>
-                    <option value="speech-01-turbo">Speech-01-Turbo</option>
-                </select>
-            </div>
-            <div class="tts_block">
-                <input id="minimax_connect" class="menu_button" type="button" value="Connect" />
-                <input id="minimax_refresh" class="menu_button" type="button" value="Refresh" />
-            </div>
-
-            <div class="tts_block">
-                <label for="minimax_tts_speed">Speed: <span id="minimax_tts_speed_output"></span></label>
-                <input id="minimax_tts_speed" type="range" value="${this.defaultSettings.speed.default}" min="${this.defaultSettings.speed.min}" max="${this.defaultSettings.speed.max}" step="${this.defaultSettings.speed.step}" />
-            </div>
-            <div class="tts_block">
-                <label for="minimax_tts_volume">Volume: <span id="minimax_tts_volume_output"></span></label>
-                <input id="minimax_tts_volume" type="range" value="${this.defaultSettings.volume.default}" min="${this.defaultSettings.volume.min}" max="${this.defaultSettings.volume.max}" step="${this.defaultSettings.volume.step}" />
-            </div>
-            <div class="tts_block">
-                <label for="minimax_tts_pitch">Pitch: <span id="minimax_tts_pitch_output"></span></label>
-                <input id="minimax_tts_pitch" type="range" value="${this.defaultSettings.pitch.default}" min="${this.defaultSettings.pitch.min}" max="${this.defaultSettings.pitch.max}" step="${this.defaultSettings.pitch.step}" />
-            </div>
-            <div class="tts_block">
-                <label for="minimax_tts_format">Audio Format</label>
-                <select id="minimax_tts_format" class="text_pole">
-                    <option value="mp3">MP3</option>
-                    <option value="wav">WAV</option>
-                    <option value="flac">FLAC</option>
-                </select>
-            </div>
-
-            <hr>
-            <div class="tts_block">
-                <label for="minimax_tts_custom_voice_id">Custom Voice ID (for 'customVoice' option)</label>
-                <input id="minimax_tts_custom_voice_id" type="text" class="text_pole" placeholder="Enter custom voice ID from MiniMax platform"/>
-            </div>
-
-            <hr>
-            <div id="minimax_custom_voice_cloning" class="tts_block flexFlowColumn">
-                <h4>Custom Voice Management</h4>
-                <div class="tts_block wide100p">
-                    <input id="minimax_custom_voice_name" type="text" class="text_pole" placeholder="Voice Name"/>
-                </div>
-                <div class="tts_block wide100p">
-                    <input id="minimax_custom_voice_id" type="text" class="text_pole" placeholder="Voice ID (from MiniMax platform)"/>
-                </div>
-                <div class="tts_block wide100p">
-                    <select id="minimax_custom_voice_lang" class="text_pole">
-                        <option value="auto">Auto Detect</option>
-                        <option value="Chinese">Chinese (中文)</option>
-                        <option value="Chinese,Yue">Chinese, Yue (粤语)</option>
-                        <option value="English">English</option>
-                        <option value="Arabic">Arabic (العربية)</option>
-                        <option value="Russian">Russian (Русский)</option>
-                        <option value="Spanish">Spanish (Español)</option>
-                        <option value="French">French (Français)</option>
-                        <option value="Portuguese">Portuguese (Português)</option>
-                        <option value="German">German (Deutsch)</option>
-                        <option value="Turkish">Turkish (Türkçe)</option>
-                        <option value="Dutch">Dutch (Nederlands)</option>
-                        <option value="Ukrainian">Ukrainian (Українська)</option>
-                        <option value="Vietnamese">Vietnamese (Tiếng Việt)</option>
-                        <option value="Indonesian">Indonesian (Bahasa Indonesia)</option>
-                        <option value="Japanese">Japanese (日本語)</option>
-                        <option value="Italian">Italian (Italiano)</option>
-                        <option value="Korean">Korean (한국어)</option>
-                        <option value="Thai">Thai (ไทย)</option>
-                        <option value="Polish">Polish (Polski)</option>
-                        <option value="Romanian">Romanian (Română)</option>
-                        <option value="Greek">Greek (Ελληνικά)</option>
-                        <option value="Czech">Czech (Čeština)</option>
-                        <option value="Finnish">Finnish (Suomi)</option>
-                        <option value="Hindi">Hindi (हिन्दी)</option>
-                    </select>
-                </div>
-                <div class="tts_block">
-                    <input id="minimax_add_custom_voice" class="menu_button" type="button" value="Add Custom Voice">
-                </div>
-                <div id="minimax_custom_voices_list" style="margin-top: 10px;"></div>
-            </div>
-
-            <hr>
-            <div id="minimax_custom_model_management" class="tts_block flexFlowColumn">
-                <h4>Custom Model Management</h4>
-                <div class="tts_block wide100p">
-                    <input id="minimax_custom_model_id" type="text" class="text_pole" placeholder="Model ID"/>
-                </div>
-                <div class="tts_block wide100p">
-                    <input id="minimax_custom_model_name" type="text" class="text_pole" placeholder="Model Name"/>
-                </div>
-                <div class="tts_block">
-                    <input id="minimax_add_custom_model" class="menu_button" type="button" value="Add Custom Model">
-                </div>
-                <div id="minimax_custom_models_list" style="margin-top: 10px;"></div>
-            </div>
-        </div>
-        `;
-    }
-
-    constructor() {
-        this.handler = async function (/** @type {string} */ key) {
-            if (key !== SECRET_KEYS.MINIMAX) return;
-            $('#api_key_minimax').toggleClass('success', !!secret_state[SECRET_KEYS.MINIMAX]);
-            await this.onRefreshClick();
-        }.bind(this);
-    }
-
-    dispose() {
-        [event_types.SECRET_WRITTEN, event_types.SECRET_DELETED, event_types.SECRET_ROTATED].forEach(event => {
-            eventSource.removeListener(event, this.handler);
-        });
-    }
-
-    onSettingsChange() {
-        this.settings.apiHost = $('#minimax_tts_api_host').val();
-        this.settings.speed = parseFloat($('#minimax_tts_speed').val().toString());
-        this.settings.volume = parseFloat($('#minimax_tts_volume').val().toString());
-        this.settings.pitch = parseInt($('#minimax_tts_pitch').val().toString());
-        this.settings.model = $('#minimax_tts_model').find(':selected').val();
-        this.settings.format = $('#minimax_tts_format').find(':selected').val();
-        this.settings.customVoiceId = $('#minimax_tts_custom_voice_id').val();
-
-        $('#minimax_tts_speed_output').text(this.settings.speed.toFixed(1));
-        $('#minimax_tts_volume_output').text(this.settings.volume.toFixed(1));
-        $('#minimax_tts_pitch_output').text(this.settings.pitch);
-
-        saveTtsProviderSettings();
+                <hr>
+                <div id="minimax_custom_model_management" class="tts_block flexFlowColumn">
+                    <h4>Custom Model Management</h4>
+                    <div class="tts_block wide100p"><input id="minimax_custom_model_id" type="text" class="text_pole" placeholder="Model ID"/></div>
+                    <div class="tts_block wide100p"><input id="minimax_custom_model_name" type="text" class="text_pole" placeholder="Model Name"/></div>
+                    <div class="tts_block"><input id="minimax_add_custom_model" class="menu_button" type="button" value="Add Custom Model"></div>
+                    <div id="minimax_custom_models_list" style="margin-top: 10px;"></div>
+                </div>`,
+            ],
+        }];
     }
 
     addCustomModel() {
@@ -508,102 +405,57 @@ class MiniMaxTtsProvider {
             }
         }
 
-        $('#minimax_tts_api_host').val(this.settings.apiHost || 'https://api.minimax.io');
-        $('#minimax_tts_model').val(this.settings.model);
-        $('#minimax_tts_speed').val(this.settings.speed);
-        $('#minimax_tts_volume').val(this.settings.volume);
-        $('#minimax_tts_pitch').val(this.settings.pitch);
-        $('#minimax_tts_format').val(this.settings.format);
-        $('#minimax_tts_custom_voice_id').val(this.settings.customVoiceId);
+        this.settings.apiHost = this.settings.apiHost || 'https://api.minimax.io';
+        this.bindSchemaFields();
 
         $('#minimax_connect').on('click', () => {
-            try {
-                this.onConnectClick();
-            } catch (error) {
+            try { this.onConnectClick(); } catch (error) {
                 console.error('MiniMax TTS: Error in connect click handler:', error);
                 toastr.error(`Connection failed: ${error.message}`);
             }
         });
         $('#minimax_refresh').on('click', () => {
-            try {
-                this.onRefreshClick();
-            } catch (error) {
+            try { this.onRefreshClick(); } catch (error) {
                 console.error('MiniMax TTS: Error in refresh click handler:', error);
                 toastr.error(`Refresh failed: ${error.message}`);
             }
         });
-        $('#minimax_tts_api_host').on('change', this.onSettingsChange.bind(this));
-        $('#minimax_tts_speed').on('input', this.onSettingsChange.bind(this));
-        $('#minimax_tts_volume').on('input', this.onSettingsChange.bind(this));
-        $('#minimax_tts_pitch').on('input', this.onSettingsChange.bind(this));
-        $('#minimax_tts_model').on('change', this.onSettingsChange.bind(this));
-        $('#minimax_tts_format').on('change', this.onSettingsChange.bind(this));
-        $('#minimax_tts_custom_voice_id').on('input', this.onSettingsChange.bind(this));
-
-        // Custom model and voice event listeners
         $('#minimax_add_custom_model').on('click', () => {
-            try {
-                this.addCustomModel();
-            } catch (error) {
+            try { this.addCustomModel(); } catch (error) {
                 console.error('MiniMax TTS: Error adding custom model:', error);
                 toastr.error(`Failed to add custom model: ${error.message}`);
             }
         });
         $('#minimax_add_custom_voice').on('click', () => {
-            try {
-                this.addCustomVoice();
-            } catch (error) {
+            try { this.addCustomVoice(); } catch (error) {
                 console.error('MiniMax TTS: Error adding custom voice:', error);
                 toastr.error(`Failed to add custom voice: ${error.message}`);
             }
         });
 
-        // Keyboard event listeners
         const ENTER_KEY = 13;
         $('#minimax_custom_model_id, #minimax_custom_model_name').on('keypress', (e) => {
             if (e.which === ENTER_KEY) {
-                try {
-                    this.addCustomModel();
-                } catch (error) {
-                    console.error('MiniMax TTS: Error adding custom model via keyboard:', error);
-                    toastr.error(`Failed to add custom model: ${error.message}`);
-                }
+                try { this.addCustomModel(); } catch (error) { toastr.error(`Failed to add custom model: ${error.message}`); }
             }
         });
-
         $('#minimax_custom_voice_name, #minimax_custom_voice_id').on('keypress', (e) => {
             if (e.which === ENTER_KEY) {
-                try {
-                    this.addCustomVoice();
-                } catch (error) {
-                    console.error('MiniMax TTS: Error adding custom voice via keyboard:', error);
-                    toastr.error(`Failed to add custom voice: ${error.message}`);
-                }
+                try { this.addCustomVoice(); } catch (error) { toastr.error(`Failed to add custom voice: ${error.message}`); }
             }
         });
 
-        $('#minimax_tts_speed_output').text(this.settings.speed.toFixed(1));
-        $('#minimax_tts_volume_output').text(this.settings.volume.toFixed(1));
-        $('#minimax_tts_pitch_output').text(this.settings.pitch);
-
-        // Initialize custom configuration display
         this.updateCustomModelsDisplay();
         this.updateCustomVoicesDisplay();
-
-        // Update model selector to include custom models
         this.updateModelSelect(this.getAllModels());
 
-        // Initialize voice map for character voice assignment
         try {
             await initVoiceMap();
-        } catch (error) {
+        } catch {
             console.debug('MiniMax: Voice map initialization failed, but continuing');
         }
 
-        $('#api_key_minimax').toggleClass('success', !!secret_state[SECRET_KEYS.MINIMAX]);
-        [event_types.SECRET_WRITTEN, event_types.SECRET_DELETED, event_types.SECRET_ROTATED].forEach(event => {
-            eventSource.on(event, this.handler);
-        });
+        this.bindSecretKeys([{ key: SECRET_KEYS.MINIMAX, selector: '#api_key_minimax' }]);
 
         // Only check ready status when API credentials are available
         if (secret_state[SECRET_KEYS.MINIMAX]) {

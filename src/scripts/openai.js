@@ -3525,33 +3525,97 @@ async function showCustomModelManager(source) {
     return lastAddedModelId && draftModels.includes(lastAddedModelId) ? lastAddedModelId : null;
 }
 
+function populateSimpleChatModelList(source, models, options = {}) {
+    const control = chatCompletionModelControls[source];
+    const select = $(control.selector).empty();
+    if (options.placeholder) {
+        select.append(new Option(options.placeholder, ''));
+    }
+    const list = options.sortByName
+        ? [...models].sort((a, b) => (a?.name || a?.id || '').localeCompare(b?.name || b?.id || ''))
+        : models;
+    if (options.sortByName) {
+        model_list = list;
+    }
+    for (const model of list) {
+        const text = options.useName ? (model.name || model.id) : model.id;
+        const opt = $('<option>', { value: model.id, text });
+        if (options.attachModelData) {
+            opt.attr('data-model', JSON.stringify(model));
+        }
+        select.append(opt);
+    }
+
+    const fallback = options.fallback !== undefined ? options.fallback : (list[0]?.id || '');
+    const nextModel = chooseModelOrCurrentCustom(
+        source,
+        list.map(model => model.id),
+        oai_settings[control.settingKey],
+        fallback,
+    );
+    if (options.saveIfChanged && nextModel !== oai_settings[control.settingKey]) {
+        oai_settings[control.settingKey] = nextModel;
+        saveSettingsDebounced();
+    } else {
+        oai_settings[control.settingKey] = nextModel;
+    }
+    setModelSelectValue(source, oai_settings[control.settingKey]);
+}
+
 function saveModelList(data) {
     model_list = data.map((model) => ({ ...model }));
     model_list.sort((a, b) => a?.id && b?.id && a.id.localeCompare(b.id));
-    removeCustomModelOptionsForSource(oai_settings.chat_completion_source);
+    const source = oai_settings.chat_completion_source;
+    removeCustomModelOptionsForSource(source);
 
-    if (oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER) {
+    const SIMPLE_SOURCES = {
+        [chat_completion_sources.OPENCODE]: { placeholder: '-- Select a model --', fallback: '' },
+        [chat_completion_sources.MISTRALAI]: { filter: m => m?.capabilities?.completion_chat },
+        [chat_completion_sources.CHUTES]: {
+            transform: list => chutesSortBy(list.filter(m => typeof m.id === 'string' && !m.id.toLowerCase().includes('affine')), oai_settings.chutes_sort_models),
+            attachModelData: true,
+        },
+        [chat_completion_sources.NANOGPT]: {},
+        [chat_completion_sources.DEEPSEEK]: {},
+        [chat_completion_sources.POLLINATIONS]: {},
+        [chat_completion_sources.GROQ]: {},
+        [chat_completion_sources.SILICONFLOW]: {},
+        [chat_completion_sources.FIREWORKS]: { sortByName: true, useName: true },
+        [chat_completion_sources.WORKERS_AI]: {},
+        [chat_completion_sources.COMETAPI]: {
+            filter: m => !COMETAPI_IGNORE_PATTERNS.some(pattern => m.id.toLowerCase().includes(pattern)),
+            saveIfChanged: true,
+        },
+        [chat_completion_sources.XAI]: {},
+        [chat_completion_sources.MOONSHOT]: {},
+    };
+
+    const simpleSpec = SIMPLE_SOURCES[source];
+    if (simpleSpec) {
+        let list = model_list;
+        if (simpleSpec.transform) {
+            list = simpleSpec.transform(list);
+            model_list = list;
+        } else if (simpleSpec.filter) {
+            list = list.filter(simpleSpec.filter);
+        }
+        populateSimpleChatModelList(source, list, simpleSpec);
+        return;
+    }
+
+    if (source == chat_completion_sources.OPENROUTER) {
         model_list = openRouterSortBy(model_list, oai_settings.openrouter_sort_models);
-
         $('#model_openrouter_select').empty();
-
         if (true === oai_settings.openrouter_group_models) {
             appendOpenRouterOptions(openRouterGroupByVendor(model_list), oai_settings.openrouter_group_models);
         } else {
             appendOpenRouterOptions(model_list);
         }
-
         setModelSelectValue(chat_completion_sources.OPENROUTER, oai_settings.openrouter_model);
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.OPENAI) {
+    } else if (source == chat_completion_sources.OPENAI) {
         $('#openai_external_category').empty();
         model_list.forEach((model) => {
-            $('#openai_external_category').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
+            $('#openai_external_category').append($('<option>', { value: model.id, text: model.id }));
         });
         // Preserve explicit custom models even when the provider list does not include them.
         if (oai_settings.show_external_models) {
@@ -3563,160 +3627,47 @@ function saveModelList(data) {
             );
             setModelSelectValue(chat_completion_sources.OPENAI, model);
         }
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.OPENCODE) {
-        $('#model_opencode_select').empty().append(new Option('-- Select a model --', ''));
-        model_list.forEach(model => $('#model_opencode_select').append(new Option(model.id, model.id)));
-        oai_settings.opencode_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.OPENCODE,
-            model_list.map(model => model.id),
-            oai_settings.opencode_model,
-            '',
-        );
-        setModelSelectValue(chat_completion_sources.OPENCODE, oai_settings.opencode_model);
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.CUSTOM) {
-        $('.model_custom_select').empty();
-        $('.model_custom_select').append('<option value="">None</option>');
+    } else if (source == chat_completion_sources.CUSTOM) {
+        $('.model_custom_select').empty().append('<option value="">None</option>');
         model_list.forEach((model) => {
-            $('.model_custom_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                    selected: model.id == oai_settings.custom_model,
-                }));
+            $('.model_custom_select').append($('<option>', {
+                value: model.id,
+                text: model.id,
+                selected: model.id == oai_settings.custom_model,
+            }));
         });
-
         if (!oai_settings.custom_model && model_list.length > 0) {
             $('#model_custom_select').val(model_list[0].id).trigger('change');
         }
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.AIMLAPI) {
+    } else if (source == chat_completion_sources.AIMLAPI) {
         $('#model_aimlapi_select').empty();
         const chatModels = model_list.filter(m => m.type === 'chat-completion');
-
         appendAimlapiOptions(aimlapiGroupByVendor(chatModels));
-
         if (!oai_settings.aimlapi_model && chatModels.length > 0) {
             oai_settings.aimlapi_model = chatModels[0].id;
         }
-
         setModelSelectValue(chat_completion_sources.AIMLAPI, oai_settings.aimlapi_model);
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.MISTRALAI) {
-        $('#model_mistralai_select').empty();
-
-        const chatModels = model_list.filter(model => model?.capabilities?.completion_chat);
-
-        for (const model of chatModels) {
-            $('#model_mistralai_select').append(new Option(model.id, model.id));
-        }
-
-        oai_settings.mistralai_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.MISTRALAI,
-            chatModels.map(model => model.id),
-            oai_settings.mistralai_model,
-            chatModels[0]?.id || '',
+    } else if (source == chat_completion_sources.ELECTRONHUB) {
+        model_list = electronHubSortBy(
+            model_list.filter(model => model?.endpoints?.includes('/v1/chat/completions')),
+            oai_settings.electronhub_sort_models,
         );
-
-        setModelSelectValue(chat_completion_sources.MISTRALAI, oai_settings.mistralai_model);
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.ELECTRONHUB) {
-        model_list = model_list.filter(model => model?.endpoints?.includes('/v1/chat/completions'));
-
-        model_list = electronHubSortBy(model_list, oai_settings.electronhub_sort_models);
-
         $('#model_electronhub_select').empty();
-
         const groupedList = oai_settings.electronhub_group_models ? electronHubGroupByVendor(model_list) : model_list;
         appendElectronHubOptions(groupedList, oai_settings.electronhub_group_models);
-
         oai_settings.electronhub_model = chooseModelOrCurrentCustom(
             chat_completion_sources.ELECTRONHUB,
             model_list.map(model => model.id),
             oai_settings.electronhub_model,
             model_list[0]?.id || '',
         );
-
         setModelSelectValue(chat_completion_sources.ELECTRONHUB, oai_settings.electronhub_model);
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.CHUTES) {
-        model_list = model_list.filter(model => typeof model.id === 'string' && !model.id.toLowerCase().includes('affine'));
-
-        model_list = chutesSortBy(model_list, oai_settings.chutes_sort_models);
-
-        $('#model_chutes_select').empty();
-
-        for (const model of model_list) {
-            const option = $('<option>').val(model.id).text(model.id);
-            option.attr('data-model', JSON.stringify(model));
-            $('#model_chutes_select').append(option);
-        }
-
-        oai_settings.chutes_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.CHUTES,
-            model_list.map(model => model.id),
-            oai_settings.chutes_model,
-            model_list[0]?.id || '',
-        );
-
-        setModelSelectValue(chat_completion_sources.CHUTES, oai_settings.chutes_model);
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.NANOGPT) {
-        $('#model_nanogpt_select').empty();
-        model_list.forEach((model) => {
-            $('#model_nanogpt_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
-
-        oai_settings.nanogpt_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.NANOGPT,
-            model_list.map(model => model.id),
-            oai_settings.nanogpt_model,
-            model_list[0]?.id || '',
-        );
-
-        setModelSelectValue(chat_completion_sources.NANOGPT, oai_settings.nanogpt_model);
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.DEEPSEEK) {
-        $('#model_deepseek_select').empty();
-        model_list.forEach((model) => {
-            $('#model_deepseek_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
-
-        oai_settings.deepseek_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.DEEPSEEK,
-            model_list.map(model => model.id),
-            oai_settings.deepseek_model,
-            model_list[0]?.id || '',
-        );
-
-        setModelSelectValue(chat_completion_sources.DEEPSEEK, oai_settings.deepseek_model);
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.AWS_BEDROCK) {
+    } else if (source === chat_completion_sources.AWS_BEDROCK) {
         // Dynamic Bedrock catalog wins over the static <optgroup> placeholders
         // in index.html. The backend attaches TauriTavern Bedrock metadata to
         // every catalog entry; the UI only renders that contract instead of
         // re-implementing provider/model-family support checks in JavaScript.
-        const select = $('#model_aws_bedrock_select');
-        select.empty();
-
+        const select = $('#model_aws_bedrock_select').empty();
         const appendOption = (parent, model) => {
             const metadata = getAwsBedrockEntryMetadata(model);
             const supported = isAwsBedrockModelSupported(model);
@@ -3733,7 +3684,6 @@ function saveModelList(data) {
             }
             parent.append(option);
         };
-
         const groupBy = (entries, fn) => {
             const groups = new Map();
             entries.forEach(entry => {
@@ -3743,7 +3693,6 @@ function saveModelList(data) {
             });
             return groups;
         };
-
         const PROVIDER_LABELS = {
             anthropic: 'Anthropic (Claude)',
             amazon: 'Amazon (Nova / Titan)',
@@ -3753,46 +3702,26 @@ function saveModelList(data) {
             ai21: 'AI21',
             deepseek: 'DeepSeek',
         };
-        const providerLabel = (provider) => PROVIDER_LABELS[provider] || provider || 'Other';
-
+        const wiredOrder = ['anthropic', 'amazon', 'meta', 'mistral', 'cohere', 'ai21', 'deepseek'];
         const renderSection = (heading, entries) => {
             if (entries.length === 0) return;
             const byProvider = groupBy(entries, e => String(e.provider || 'unknown').toLowerCase());
-            // Wired providers (anthropic first, then the others alphabetically)
-            // float to the top so the working models are always visible without
-            // scrolling; unsupported providers stay at the bottom.
-            const wiredOrder = ['anthropic', 'amazon', 'meta', 'mistral', 'cohere', 'ai21', 'deepseek'];
             const rankOf = (provider) => {
                 const wired = wiredOrder.indexOf(provider);
                 return wired >= 0 ? wired : wiredOrder.length;
             };
-            const sortedProviders = [...byProvider.keys()].sort((a, b) => {
-                const ra = rankOf(a);
-                const rb = rankOf(b);
-                if (ra !== rb) return ra - rb;
-                return a.localeCompare(b);
-            });
+            const sortedProviders = [...byProvider.keys()].sort((a, b) => (rankOf(a) - rankOf(b)) || a.localeCompare(b));
             sortedProviders.forEach(provider => {
-                const group = $('<optgroup>').attr(
-                    'label',
-                    `${heading} — ${providerLabel(provider)}`,
-                );
+                const group = $('<optgroup>').attr('label', `${heading} — ${PROVIDER_LABELS[provider] || provider || 'Other'}`);
                 byProvider.get(provider).forEach(model => appendOption(group, model));
                 select.append(group);
             });
         };
 
-        const inferenceProfiles = model_list.filter(m => m?.source === 'inference-profile');
-        const foundationModels = model_list.filter(m => m?.source === 'foundation-model');
-        const ungrouped = model_list.filter(m => m?.source !== 'foundation-model' && m?.source !== 'inference-profile');
+        renderSection('Cross-region inference profiles', model_list.filter(m => m?.source === 'inference-profile'));
+        renderSection('Foundation models', model_list.filter(m => m?.source === 'foundation-model'));
+        model_list.filter(m => m?.source !== 'foundation-model' && m?.source !== 'inference-profile').forEach(model => appendOption(select, model));
 
-        renderSection('Cross-region inference profiles', inferenceProfiles);
-        renderSection('Foundation models', foundationModels);
-        ungrouped.forEach(model => appendOption(select, model));
-
-        // When picking a default, prefer a *supported* model so the first run
-        // works out-of-the-box. Falls back to anything if Anthropic isn't
-        // available in the user's region.
         const supportedIds = model_list.filter(isAwsBedrockModelSupported).map(m => m.id);
         const allIds = model_list.map(m => m.id);
         oai_settings.aws_bedrock_model = chooseModelOrCurrentCustom(
@@ -3801,223 +3730,37 @@ function saveModelList(data) {
             oai_settings.aws_bedrock_model,
             supportedIds[0] || allIds[0] || oai_settings.aws_bedrock_model || '',
         );
-
         setModelSelectValue(chat_completion_sources.AWS_BEDROCK, oai_settings.aws_bedrock_model);
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS) {
-        $('#model_pollinations_select').empty();
-        model_list.forEach((model) => {
-            $('#model_pollinations_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
-
-        oai_settings.pollinations_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.POLLINATIONS,
-            model_list.map(model => model.id),
-            oai_settings.pollinations_model,
-            model_list[0]?.id || '',
-        );
-
-        setModelSelectValue(chat_completion_sources.POLLINATIONS, oai_settings.pollinations_model);
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.MAKERSUITE) {
-        // Clear only the "Other" optgroup for dynamic models
+    } else if (source === chat_completion_sources.MAKERSUITE) {
         $('#google_other_models').empty();
-
-        // Get static model options that are already in the HTML
         const staticModels = [];
         $('#model_google_select option').each(function () {
             staticModels.push($(this).val());
         });
-
-        // Add dynamic models to the "Other" group
         model_list.forEach((model) => {
-            // Only add if not already in static list
             if (!staticModels.includes(model.id)) {
-                $('#google_other_models').append(
-                    $('<option>', {
-                        value: model.id,
-                        text: model.id,
-                    }));
+                $('#google_other_models').append($('<option>', { value: model.id, text: model.id }));
             }
         });
-
-        // Merge static models into model_list
         staticModels.forEach(modelId => {
             if (!model_list.some(model => model.id === modelId)) {
                 model_list.push({ id: modelId });
             }
         });
-
         oai_settings.google_model = chooseModelOrCurrentCustom(
             chat_completion_sources.MAKERSUITE,
             model_list.map(model => model.id),
             oai_settings.google_model,
             model_list[0]?.id || '',
         );
-
         setModelSelectValue(chat_completion_sources.MAKERSUITE, oai_settings.google_model);
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.GROQ) {
-        $('#model_groq_select').empty();
-        model_list.forEach((model) => {
-            $('#model_groq_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
-
-        oai_settings.groq_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.GROQ,
-            model_list.map(model => model.id),
-            oai_settings.groq_model,
-            model_list[0]?.id || '',
-        );
-
-        setModelSelectValue(chat_completion_sources.GROQ, oai_settings.groq_model);
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.SILICONFLOW) {
-        $('#model_siliconflow_select').empty();
-        model_list.forEach((model) => {
-            $('#model_siliconflow_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
-
-        oai_settings.siliconflow_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.SILICONFLOW,
-            model_list.map(model => model.id),
-            oai_settings.siliconflow_model,
-            model_list[0]?.id || '',
-        );
-
-        setModelSelectValue(chat_completion_sources.SILICONFLOW, oai_settings.siliconflow_model);
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.FIREWORKS) {
-        $('#model_fireworks_select').empty();
-        model_list.sort((a, b) => (a?.name || a?.id || '').localeCompare(b?.name || b?.id || ''));
-        model_list.forEach((model) => {
-            $('#model_fireworks_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.name || model.id,
-                }));
-        });
-
-        oai_settings.fireworks_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.FIREWORKS,
-            model_list.map(model => model.id),
-            oai_settings.fireworks_model,
-            model_list[0]?.id || '',
-        );
-
-        setModelSelectValue(chat_completion_sources.FIREWORKS, oai_settings.fireworks_model);
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.WORKERS_AI) {
-        $('#model_workers_ai_select').empty();
-        model_list.forEach((model) => {
-            $('#model_workers_ai_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
-
-        oai_settings.workers_ai_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.WORKERS_AI,
-            model_list.map(model => model.id),
-            oai_settings.workers_ai_model,
-            model_list[0]?.id || '',
-        );
-
-        setModelSelectValue(chat_completion_sources.WORKERS_AI, oai_settings.workers_ai_model);
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.COMETAPI) {
-        $('#model_cometapi_select').empty();
-
-        model_list.forEach((model) => {
-            const modelId = model.id.toLowerCase();
-            const isIgnoredModel = COMETAPI_IGNORE_PATTERNS.some(pattern => modelId.includes(pattern));
-
-            if (isIgnoredModel) {
-                return;
-            }
-
-            $('#model_cometapi_select').append(new Option(model.id, model.id));
-        });
-
-        const cometModels = model_list.filter(model => !COMETAPI_IGNORE_PATTERNS.some(pattern => model.id.toLowerCase().includes(pattern)));
-        const nextCometModel = chooseModelOrCurrentCustom(
-            chat_completion_sources.COMETAPI,
-            cometModels.map(model => model.id),
-            oai_settings.cometapi_model,
-            cometModels[0]?.id || '',
-        );
-        if (nextCometModel !== oai_settings.cometapi_model) {
-            oai_settings.cometapi_model = nextCometModel;
-            saveSettingsDebounced();
-        }
-
-        setModelSelectValue(chat_completion_sources.COMETAPI, oai_settings.cometapi_model);
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.AZURE_OPENAI) {
+    } else if (source == chat_completion_sources.AZURE_OPENAI) {
         const modelId = model_list?.[0]?.id || '';
         oai_settings.azure_openai_model = modelId;
-
         $('#azure_openai_model')
             .empty()
             .append(new Option(modelId || 'None', modelId || '', true, true))
             .trigger('change');
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.XAI) {
-        $('#model_xai_select').empty();
-        model_list.forEach((model) => {
-            $('#model_xai_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
-
-        oai_settings.xai_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.XAI,
-            model_list.map(model => model.id),
-            oai_settings.xai_model,
-            model_list[0]?.id || '',
-        );
-
-        setModelSelectValue(chat_completion_sources.XAI, oai_settings.xai_model);
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.MOONSHOT) {
-        $('#model_moonshot_select').empty();
-        model_list.forEach((model) => {
-            $('#model_moonshot_select').append(new Option(model.id, model.id));
-        });
-
-        oai_settings.moonshot_model = chooseModelOrCurrentCustom(
-            chat_completion_sources.MOONSHOT,
-            model_list.map(model => model.id),
-            oai_settings.moonshot_model,
-            model_list[0]?.id || '',
-        );
-
-        setModelSelectValue(chat_completion_sources.MOONSHOT, oai_settings.moonshot_model);
     }
 }
 
@@ -7333,317 +7076,261 @@ function getGeminiMaxTemp(model) {
     return 2.0;
 }
 
-/**
- * Get the maximum context size for the Mistral model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked Whether context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getMistralMaxContext(model, isUnlocked) {
+function lookupModelListContext(model, isUnlocked, fields, fallback, substringMap = null) {
     if (isUnlocked) {
         return unlocked_max;
     }
-
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.max_context_length;
-        if (contextLength) {
-            return contextLength;
+    if (Array.isArray(model_list) && model_list.length > 0 && fields.length > 0) {
+        const record = model_list.find(m => m.id === model);
+        for (const field of fields) {
+            if (record?.[field]) {
+                return record[field];
+            }
         }
     }
-
-    // Return context size if model found, otherwise default to 32k
-    return max_32k;
+    if (substringMap) {
+        return Object.entries(substringMap).find(([key]) => model.includes(key))?.[1] || fallback;
+    }
+    return fallback;
 }
 
-/**
- * Get the maximum context size for the Groq model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked Whether context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getGroqMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
+const GROQ_CONTEXT_MAP = {
+    'gemma2-9b-it': max_8k, 'llama-3.3-70b-versatile': max_128k, 'llama-3.1-8b-instant': max_128k,
+    'llama3-70b-8192': max_8k, 'llama3-8b-8192': max_8k, 'llama-guard-3-8b': max_8k,
+    'mixtral-8x7b-32768': max_32k, 'deepseek-r1-distill-llama-70b': max_128k, 'llama-3.3-70b-specdec': max_8k,
+    'llama-3.2-1b-preview': max_128k, 'llama-3.2-3b-preview': max_128k, 'llama-3.2-11b-vision-preview': max_128k,
+    'llama-3.2-90b-vision-preview': max_128k, 'qwen-2.5-32b': max_128k, 'deepseek-r1-distill-qwen-32b': max_128k,
+    'deepseek-r1-distill-llama-70b-specdec': max_128k, 'mistral-saba-24b': max_32k,
+    'meta-llama/llama-4-scout-17b-16e-instruct': max_128k, 'meta-llama/llama-4-maverick-17b-128e-instruct': max_128k,
+    'compound-beta': max_128k, 'compound-beta-mini': max_128k, 'qwen/qwen3-32b': max_128k,
+};
 
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.context_window;
-        if (contextLength) {
-            return contextLength;
-        }
-    }
+const ZAI_CONTEXT_MAP = {
+    'glm-5.4': max_1mil, 'glm-5.3-flash': max_1mil, 'glm-5.3': max_1mil, 'glm-5.2': max_1mil,
+    'glm-5.1': max_200k, 'glm-5-turbo': max_200k, 'glm-5v-turbo': max_200k, 'glm-5': max_200k,
+    'glm-4.7': max_200k, 'glm-4.7-flash': max_200k, 'glm-4.7-flashx': max_200k,
+    'glm-4.6v': max_128k, 'glm-4.6v-flash': max_128k, 'glm-4.6v-flashx': max_128k, 'glm-4.6': max_200k,
+    'glm-4.5': max_128k, 'glm-4-32b-0414-128k': max_128k, 'glm-4.5-air': max_128k,
+    'glm-4.5v': max_64k, 'autoglm-phone-multilingual': max_64k,
+};
 
-    const contextMap = {
-        'gemma2-9b-it': max_8k,
-        'llama-3.3-70b-versatile': max_128k,
-        'llama-3.1-8b-instant': max_128k,
-        'llama3-70b-8192': max_8k,
-        'llama3-8b-8192': max_8k,
-        'llama-guard-3-8b': max_8k,
-        'mixtral-8x7b-32768': max_32k,
-        'deepseek-r1-distill-llama-70b': max_128k,
-        'llama-3.3-70b-specdec': max_8k,
-        'llama-3.2-1b-preview': max_128k,
-        'llama-3.2-3b-preview': max_128k,
-        'llama-3.2-11b-vision-preview': max_128k,
-        'llama-3.2-90b-vision-preview': max_128k,
-        'qwen-2.5-32b': max_128k,
-        'deepseek-r1-distill-qwen-32b': max_128k,
-        'deepseek-r1-distill-llama-70b-specdec': max_128k,
-        'mistral-saba-24b': max_32k,
-        'meta-llama/llama-4-scout-17b-16e-instruct': max_128k,
-        'meta-llama/llama-4-maverick-17b-128e-instruct': max_128k,
-        'compound-beta': max_128k,
-        'compound-beta-mini': max_128k,
-        'qwen/qwen3-32b': max_128k,
-    };
+const SILICONFLOW_CONTEXT_MAP = {
+    'baidu/ERNIE-4.5-300B-A47B': max_128k, 'ByteDance-Seed/Seed-OSS-36B-Instruct': max_256k,
+    'deepseek-ai/DeepSeek-R1': max_128k, 'deepseek-ai/DeepSeek-V3': max_128k, 'deepseek-ai/DeepSeek-V3.1': max_128k,
+    'deepseek-ai/DeepSeek-V3.1-Terminus': max_128k, 'deepseek-ai/DeepSeek-V3.2-Exp': max_128k, 'deepseek-ai/deepseek-vl2': max_4k,
+    'inclusionAI/Ling-1T': max_128k, 'inclusionAI/Ling-flash-2.0': max_128k, 'inclusionAI/Ling-mini-2.0': max_128k,
+    'inclusionAI/Ring-1T': max_128k, 'inclusionAI/Ring-flash-2.0': max_128k,
+    'meta-llama/Llama-3.3-70B-Instruct': max_32k, 'meta-llama/Meta-Llama-3.1-8B-Instruct': max_32k,
+    'MiniMaxAI/MiniMax-M1-80k': max_128k, 'MiniMaxAI/MiniMax-M2': max_128k,
+    'moonshotai/Kimi-K2-Instruct': max_128k, 'moonshotai/Kimi-K2-Instruct-0905': max_256k, 'moonshotai/Kimi-K2-Thinking': max_256k,
+    'openai/gpt-oss-120b': max_128k, 'openai/gpt-oss-20b': max_128k,
+    'Qwen/Qwen3-235B-A22B-Instruct-2507': max_256k, 'Qwen/Qwen3-235B-A22B-Thinking-2507': max_256k,
+    'Qwen/Qwen3-30B-A3B-Instruct-2507': max_256k, 'Qwen/Qwen3-30B-A3B-Thinking-2507': max_256k,
+    'Qwen/Qwen3-VL-235B-A22B-Instruct': max_256k, 'Qwen/Qwen3-VL-235B-A22B-Thinking': max_256k,
+    'Qwen/Qwen3-VL-30B-A3B-Instruct': max_256k, 'Qwen/Qwen3-VL-30B-A3B-Thinking': max_256k,
+    'Qwen/Qwen3-VL-32B-Instruct': max_256k, 'Qwen/Qwen3-VL-32B-Thinking': max_256k,
+    'Qwen/Qwen3-VL-8B-Instruct': max_256k, 'Qwen/Qwen3-VL-8B-Thinking': max_256k,
+    'stepfun-ai/step3': max_64k, 'tencent/Hunyuan-A13B-Instruct': max_128k,
+    'zai-org/GLM-4.5': max_128k, 'zai-org/GLM-4.5-Air': max_128k, 'zai-org/GLM-4.5V': max_64k, 'zai-org/GLM-4.6': max_200k,
+};
 
-    // Return context size if model found, otherwise default to 128k
-    return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || max_128k;
-}
+const MOONSHOT_CONTEXT_MAP = {
+    'moonshot-v1-8k': max_8k, 'moonshot-v1-32k': max_32k, 'moonshot-v1-128k': max_128k, 'moonshot-v1-auto': max_128k,
+    'moonshot-v1-8k-vision-preview': max_8k, 'moonshot-v1-32k-vision-preview': max_32k, 'moonshot-v1-128k-vision-preview': max_128k,
+    'kimi-k2-0711-preview': max_32k, 'kimi-latest': max_256k, 'kimi-thinking-preview': max_32k,
+    'kimi-k2.5': max_256k, 'kimi-k2.6': max_256k, 'kimi-k2.7-code': max_256k, 'kimi-k2.7-code-highspeed': max_256k,
+    'kimi-k3': max_1mil, 'kimi-k2-0905-preview': max_256k, 'kimi-k2-turbo-preview': max_256k,
+    'kimi-k2-thinking': max_256k, 'kimi-k2-thinking-turbo': max_256k,
+};
 
-/**
- * Get the maximum context size for the Z.AI model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked If context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getZaiMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    const contextMap = {
-        'glm-5.4': max_1mil,
-        'glm-5.3-flash': max_1mil,
-        'glm-5.3': max_1mil,
-        'glm-5.2': max_1mil,
-        'glm-5.1': max_200k,
-        'glm-5-turbo': max_200k,
-        'glm-5v-turbo': max_200k,
-        'glm-5': max_200k,
-        'glm-4.7': max_200k,
-        'glm-4.7-flash': max_200k,
-        'glm-4.7-flashx': max_200k,
-        'glm-4.6v': max_128k,
-        'glm-4.6v-flash': max_128k,
-        'glm-4.6v-flashx': max_128k,
-        'glm-4.6': max_200k,
-        'glm-4.5': max_128k,
-        'glm-4-32b-0414-128k': max_128k,
-        'glm-4.5-air': max_128k,
-        'glm-4.5v': max_64k,
-        'autoglm-phone-multilingual': max_64k,
-    };
-
-    // Return context size if model found, otherwise default to 128k
-    return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || max_128k;
-}
-
-/**
- * Get the maximum context size for the SiliconFlow model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked Whether context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getSiliconflowMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    const contextMap = {
-        'baidu/ERNIE-4.5-300B-A47B': max_128k,
-        'ByteDance-Seed/Seed-OSS-36B-Instruct': max_256k,
-        'deepseek-ai/DeepSeek-R1': max_128k,
-        'deepseek-ai/DeepSeek-V3': max_128k,
-        'deepseek-ai/DeepSeek-V3.1': max_128k,
-        'deepseek-ai/DeepSeek-V3.1-Terminus': max_128k,
-        'deepseek-ai/DeepSeek-V3.2-Exp': max_128k,
-        'deepseek-ai/deepseek-vl2': max_4k,
-        'inclusionAI/Ling-1T': max_128k,
-        'inclusionAI/Ling-flash-2.0': max_128k,
-        'inclusionAI/Ling-mini-2.0': max_128k,
-        'inclusionAI/Ring-1T': max_128k,
-        'inclusionAI/Ring-flash-2.0': max_128k,
-        'meta-llama/Llama-3.3-70B-Instruct': max_32k,
-        'meta-llama/Meta-Llama-3.1-8B-Instruct': max_32k,
-        'MiniMaxAI/MiniMax-M1-80k': max_128k,
-        'MiniMaxAI/MiniMax-M2': max_128k,
-        'moonshotai/Kimi-K2-Instruct': max_128k,
-        'moonshotai/Kimi-K2-Instruct-0905': max_256k,
-        'moonshotai/Kimi-K2-Thinking': max_256k,
-        'openai/gpt-oss-120b': max_128k,
-        'openai/gpt-oss-20b': max_128k,
-        'Qwen/Qwen3-235B-A22B-Instruct-2507': max_256k,
-        'Qwen/Qwen3-235B-A22B-Thinking-2507': max_256k,
-        'Qwen/Qwen3-30B-A3B-Instruct-2507': max_256k,
-        'Qwen/Qwen3-30B-A3B-Thinking-2507': max_256k,
-        'Qwen/Qwen3-VL-235B-A22B-Instruct': max_256k,
-        'Qwen/Qwen3-VL-235B-A22B-Thinking': max_256k,
-        'Qwen/Qwen3-VL-30B-A3B-Instruct': max_256k,
-        'Qwen/Qwen3-VL-30B-A3B-Thinking': max_256k,
-        'Qwen/Qwen3-VL-32B-Instruct': max_256k,
-        'Qwen/Qwen3-VL-32B-Thinking': max_256k,
-        'Qwen/Qwen3-VL-8B-Instruct': max_256k,
-        'Qwen/Qwen3-VL-8B-Thinking': max_256k,
-        'stepfun-ai/step3': max_64k,
-        'tencent/Hunyuan-A13B-Instruct': max_128k,
-        'zai-org/GLM-4.5': max_128k,
-        'zai-org/GLM-4.5-Air': max_128k,
-        'zai-org/GLM-4.5V': max_64k,
-        'zai-org/GLM-4.6': max_200k,
-    };
-
-    // Return context size if model found, otherwise default to 32k
-    return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || max_32k;
-
-}
-
-/**
- * Get the maximum context size for the Moonshot model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked If context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getMoonshotMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const modelInfo = model_list.find((record) => record.id === model);
-        if (modelInfo?.context_length) {
-            return modelInfo.context_length;
-        }
-    }
-
-    const contextMap = {
-        'moonshot-v1-8k': max_8k,
-        'moonshot-v1-32k': max_32k,
-        'moonshot-v1-128k': max_128k,
-        'moonshot-v1-auto': max_128k,
-        'moonshot-v1-8k-vision-preview': max_8k,
-        'moonshot-v1-32k-vision-preview': max_32k,
-        'moonshot-v1-128k-vision-preview': max_128k,
-        'kimi-k2-0711-preview': max_32k,
-        'kimi-latest': max_256k,
-        'kimi-thinking-preview': max_32k,
-        'kimi-k2.5': max_256k,
-        'kimi-k2.6': max_256k,
-        'kimi-k2.7-code': max_256k,
-        'kimi-k2.7-code-highspeed': max_256k,
-        'kimi-k3': max_1mil,
-        'kimi-k2-0905-preview': max_256k,
-        'kimi-k2-turbo-preview': max_256k,
-        'kimi-k2-thinking': max_256k,
-        'kimi-k2-thinking-turbo': max_256k,
-    };
-
-    // Return context size if model found, otherwise default to 32k
-    return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || max_32k;
-}
-
-/**
- * Get the maximum context size for the Fireworks model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked Whether context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getFireworksMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    // First check if model info is available from model_list
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const modelInfo = model_list.find((record) => record.id === model);
-        if (modelInfo?.context_length) {
-            return modelInfo.context_length;
-        }
-        if (modelInfo?.context_window) {
-            return modelInfo.context_window;
-        }
-    }
-
-    return max_32k;
-}
-
-/**
- * Get the maximum context size for the Chutes model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked Whether context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getChutesMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    if (Array.isArray(model_list)) {
-        const modelInfo = model_list.find(m => m.id === model);
-        if (modelInfo?.context_length) {
-            return modelInfo.context_length;
-        }
-    }
-    return max_8k;
-}
-
-/**
- * Get the maximum context size for the ElectronHub model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked Whether context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getElectronHubMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    if (Array.isArray(model_list)) {
-        const modelInfo = model_list.find(m => m.id === model);
-        if (modelInfo?.tokens) {
-            return modelInfo.tokens;
-        }
-    }
-    return max_128k;
-}
-
-/**
- * Get the maximum context size for the NanoGPT model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked Whether context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getNanoGptMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    if (Array.isArray(model_list)) {
-        const modelInfo = model_list.find(m => m.id === model);
-        if (modelInfo?.context_length) {
-            return modelInfo.context_length;
-        }
-    }
-
-    return max_128k;
-}
-
-/**
- * Get the maximum context size for the Workers AI model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked Whether context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
 function getWorkersAiMaxContext(model, isUnlocked) {
     if (isUnlocked) {
         return unlocked_max;
     }
-
     const modelInfo = Array.isArray(model_list) && model_list.find(m => m.id === model);
     const contextProperty = Array.isArray(modelInfo?.properties) && modelInfo.properties.find(p => p.property_id === 'context_window');
-    const contextLength = contextProperty ? Number(contextProperty.value) : max_8k;
-    return contextLength || max_8k;
+    return (contextProperty ? Number(contextProperty.value) : max_8k) || max_8k;
+}
+
+const MODEL_SELECT_CHANGE_SPECS = {
+    model_claude_select: {
+        settingKey: 'claude_model',
+        normalize: (value) => {
+            if (value.includes('-v') && !isCustomModelValueForSource(chat_completion_sources.CLAUDE, value)) {
+                return value.replace('-v', '-');
+            }
+            if (value === '' || (value === 'claude-2' && !isCustomModelValueForSource(chat_completion_sources.CLAUDE, value))) {
+                return default_settings.claude_model;
+            }
+            return value;
+        },
+        syncDom: true,
+    },
+    model_openai_select: { settingKey: 'openai_model' },
+    model_opencode_select: { settingKey: 'opencode_model', ignoreEmpty: true },
+    model_openrouter_select: {
+        settingKey: 'openrouter_model',
+        source: chat_completion_sources.OPENROUTER,
+        requireLoadedModels: true,
+        onAfter: (value) => syncModelProviders('#openrouter_providers_chat', value),
+    },
+    model_ai21_select: {
+        settingKey: 'ai21_model',
+        normalize: (value) => {
+            if (value === '' || (value.startsWith('j2-') && !isCustomModelValueForSource(chat_completion_sources.AI21, value))) {
+                $('#model_ai21_select').val('jamba-large');
+                return 'jamba-large';
+            }
+            return value;
+        },
+    },
+    model_google_select: { settingKey: 'google_model', ignoreEmpty: true },
+    model_vertexai_select: { settingKey: 'vertexai_model' },
+    model_mistralai_select: { settingKey: 'mistralai_model', source: chat_completion_sources.MISTRALAI, requireLoadedModels: true, syncDom: true },
+    model_cohere_select: { settingKey: 'cohere_model' },
+    model_perplexity_select: { settingKey: 'perplexity_model' },
+    model_groq_select: { settingKey: 'groq_model', source: chat_completion_sources.GROQ, requireLoadedModels: true },
+    model_siliconflow_select: { settingKey: 'siliconflow_model', ignoreEmpty: true },
+    model_minimax_select: { settingKey: 'minimax_model', ignoreEmpty: true },
+    model_aws_bedrock_select: { settingKey: 'aws_bedrock_model', ignoreEmpty: true },
+    model_electronhub_select: { settingKey: 'electronhub_model', source: chat_completion_sources.ELECTRONHUB, requireLoadedModels: true },
+    model_chutes_select: { settingKey: 'chutes_model', source: chat_completion_sources.CHUTES, requireLoadedModels: true },
+    model_nanogpt_select: {
+        settingKey: 'nanogpt_model',
+        source: chat_completion_sources.NANOGPT,
+        requireLoadedModels: true,
+        onAfter: (value) => syncModelProviders('#nanogpt_provider', value),
+    },
+    model_deepseek_select: { settingKey: 'deepseek_model', ignoreEmpty: true },
+    model_custom_select: {
+        settingKey: 'custom_model',
+        skipIfEmptyNoReturn: true,
+        onAfter: (value) => $('#custom_model_id').val(value).trigger('input'),
+    },
+    model_pollinations_select: { settingKey: 'pollinations_model', skipIfEmptyNoReturn: true },
+    model_aimlapi_select: { settingKey: 'aimlapi_model', source: chat_completion_sources.AIMLAPI, requireLoadedModels: true },
+    model_xai_select: { settingKey: 'xai_model', ignoreEmpty: true },
+    model_moonshot_select: { settingKey: 'moonshot_model', source: chat_completion_sources.MOONSHOT, requireLoadedModels: true },
+    model_fireworks_select: { settingKey: 'fireworks_model', source: chat_completion_sources.FIREWORKS, requireLoadedModels: true },
+    model_cometapi_select: { settingKey: 'cometapi_model', ignoreEmpty: true },
+    azure_openai_model: { settingKey: 'azure_openai_model', ignoreEmpty: true },
+    model_zai_select: { settingKey: 'zai_model' },
+    model_workers_ai_select: { settingKey: 'workers_ai_model', source: chat_completion_sources.WORKERS_AI, requireLoadedModels: true },
+};
+
+function applyChatCompletionLimits({ maxContext, maxTemp, clampTemp = true, reverseProxyPlaceholder, onAfter }) {
+    if (maxContext !== undefined) {
+        $('#openai_max_context').attr('max', maxContext);
+    }
+    oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
+    $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
+
+    if (reverseProxyPlaceholder) {
+        $('#openai_reverse_proxy').attr('placeholder', reverseProxyPlaceholder);
+    }
+
+    if (clampTemp) {
+        oai_settings.temp_openai = Math.min(maxTemp, oai_settings.temp_openai);
+    }
+    $('#temp_openai').attr('max', maxTemp).val(oai_settings.temp_openai).trigger('input');
+    onAfter?.();
+}
+
+function getSourceLimitSpec(source, value) {
+    const unlocked = oai_settings.max_context_unlocked;
+    const S = chat_completion_sources;
+    switch (source) {
+        case S.MAKERSUITE:
+        case S.VERTEXAI: {
+            const isVertexClaude = source === S.VERTEXAI && isVertexAiClaudeModelId(value);
+            return {
+                maxContext: isVertexClaude ? getVertexAiClaudeMaxContext(value, unlocked) : getGeminiMaxContext(value, unlocked),
+                maxTemp: isVertexClaude ? claude_max_temp : getGeminiMaxTemp(value),
+            };
+        }
+        case S.OPENROUTER:
+            return {
+                maxContext: lookupModelListContext(oai_settings.openrouter_model, unlocked, ['context_length'], max_128k),
+                maxTemp: value && (value.includes('claude') || value.includes('palm-2')) ? claude_max_temp : oai_max_temp,
+                onAfter: calculateOpenRouterCost,
+            };
+        case S.CLAUDE:
+            return {
+                maxContext: unlocked ? unlocked_max : (isClaudeOneMillionContextModel(value) ? max_1mil : max_200k),
+                maxTemp: claude_max_temp,
+                reverseProxyPlaceholder: 'https://api.anthropic.com/v1',
+            };
+        case S.AZURE_OPENAI:
+        case S.OPENAI:
+            return { maxContext: getMaxContextOpenAI(value), maxTemp: oai_max_temp, reverseProxyPlaceholder: 'https://api.openai.com/v1' };
+        case S.MISTRALAI:
+            return { maxContext: lookupModelListContext(oai_settings.mistralai_model, unlocked, ['max_context_length'], max_32k), maxTemp: mistral_max_temp };
+        case S.COHERE: {
+            const m = oai_settings.cohere_model;
+            let maxContext = max_4k;
+            if (unlocked) maxContext = unlocked_max;
+            else if (['command-light-nightly', 'command-light', 'command'].includes(m)) maxContext = max_4k;
+            else if (m.includes('command-r') || ['c4ai-aya-23', 'c4ai-aya-expanse-32b', 'command-nightly', 'command-a-vision-07-2025'].includes(m)) maxContext = max_128k;
+            else if (m === 'command-a-03-2025') maxContext = max_256k;
+            else if (['c4ai-aya-23-8b', 'c4ai-aya-expanse-8b'].includes(m)) maxContext = max_8k;
+            else if (['c4ai-aya-vision-8b', 'c4ai-aya-vision-32b'].includes(m)) maxContext = max_16k;
+            return { maxContext, maxTemp: claude_max_temp, clampTemp: false };
+        }
+        case S.PERPLEXITY: {
+            const m = oai_settings.perplexity_model;
+            let maxContext = max_128k;
+            if (unlocked) maxContext = unlocked_max;
+            else if (['sonar', 'sonar-reasoning', 'sonar-reasoning-pro', 'r1-1776'].includes(m)) maxContext = 127000;
+            else if (m === 'sonar-pro') maxContext = 200000;
+            else if (m.includes('llama-3.1')) maxContext = m.includes('online') ? 128 * 1024 - 4000 : 128 * 1024;
+            return { maxContext, maxTemp: oai_max_temp };
+        }
+        case S.GROQ:
+            return { maxContext: lookupModelListContext(oai_settings.groq_model, unlocked, ['context_window'], max_128k, GROQ_CONTEXT_MAP), maxTemp: oai_max_temp };
+        case S.AI21:
+            return {
+                maxContext: unlocked ? unlocked_max : (oai_settings.ai21_model.startsWith('jamba-') ? max_256k : undefined),
+                maxTemp: oai_max_temp,
+                clampTemp: false,
+            };
+        case S.CUSTOM:
+        case S.OPENCODE:
+            return { maxContext: unlocked_max, maxTemp: oai_max_temp, clampTemp: false };
+        case S.CHUTES:
+            return { maxContext: lookupModelListContext(oai_settings.chutes_model, unlocked, ['context_length'], max_8k), maxTemp: oai_max_temp, onAfter: calculateChutesCost };
+        case S.ELECTRONHUB:
+            return { maxContext: lookupModelListContext(oai_settings.electronhub_model, unlocked, ['tokens'], max_128k), maxTemp: oai_max_temp, onAfter: calculateElectronHubCost };
+        case S.NANOGPT:
+            return { maxContext: lookupModelListContext(oai_settings.nanogpt_model, unlocked, ['context_length'], max_128k), maxTemp: oai_max_temp };
+        case S.POLLINATIONS:
+        case S.COMETAPI:
+            return { maxContext: unlocked ? unlocked_max : max_128k, maxTemp: oai_max_temp, clampTemp: false };
+        case S.DEEPSEEK:
+            return { maxContext: unlocked ? unlocked_max : max_1mil, maxTemp: oai_max_temp, clampTemp: false };
+        case S.WORKERS_AI:
+            return { maxContext: getWorkersAiMaxContext(oai_settings.workers_ai_model, unlocked), maxTemp: workers_ai_max_temp };
+        case S.XAI: {
+            const m = oai_settings.xai_model;
+            const maxContext = unlocked ? unlocked_max
+                : ['grok-4.5', 'grok-4.6', 'grok-4.7'].some(x => m.includes(x)) ? max_500k
+                    : ['grok-build', 'grok-code'].some(x => m.includes(x)) ? max_256k : max_1mil;
+            return { maxContext, maxTemp: oai_max_temp, clampTemp: false };
+        }
+        case S.MOONSHOT:
+            return { maxContext: lookupModelListContext(oai_settings.moonshot_model, unlocked, ['context_length'], max_32k, MOONSHOT_CONTEXT_MAP), maxTemp: claude_max_temp };
+        case S.FIREWORKS:
+            return { maxContext: lookupModelListContext(oai_settings.fireworks_model, unlocked, ['context_length', 'context_window'], max_32k), maxTemp: oai_max_temp };
+        case S.SILICONFLOW:
+            return { maxContext: lookupModelListContext(oai_settings.siliconflow_model, unlocked, [], max_32k, SILICONFLOW_CONTEXT_MAP), maxTemp: oai_max_temp };
+        case S.MINIMAX:
+            return { maxContext: unlocked ? unlocked_max : max_1mil, maxTemp: claude_max_temp };
+        case S.AWS_BEDROCK:
+            return { maxContext: unlocked ? unlocked_max : (isClaudeOneMillionContextModel(oai_settings.aws_bedrock_model) ? max_1mil : max_200k), maxTemp: claude_max_temp };
+        case S.ZAI:
+            return { maxContext: lookupModelListContext(oai_settings.zai_model, unlocked, [], max_128k, ZAI_CONTEXT_MAP), maxTemp: claude_max_temp };
+        default:
+            return null;
+    }
 }
 
 async function onModelChange() {
@@ -7653,510 +7340,47 @@ async function onModelChange() {
         return;
     }
 
-    // Skip setting the context size for sources that get it from external APIs
     const hasModelsLoaded = Array.isArray(model_list) && model_list.length > 0;
-
-    if ($(this).is('#model_claude_select')) {
-        if (value.includes('-v') && !isCustomModelValueForSource(chat_completion_sources.CLAUDE, value)) {
-            value = value.replace('-v', '-');
-        } else if (value === '' || (value === 'claude-2' && !isCustomModelValueForSource(chat_completion_sources.CLAUDE, value))) {
-            value = default_settings.claude_model;
-        }
-        console.log('Claude model changed to', value);
-        oai_settings.claude_model = value;
-        $('#model_claude_select').val(oai_settings.claude_model);
-
-    }
-
-    if ($(this).is('#model_openai_select')) {
-        console.log('OpenAI model changed to', value);
-        oai_settings.openai_model = value;
-    }
-
-    if ($(this).is('#model_opencode_select')) {
-        if (!value) {
-            console.debug('Null OpenCode model selected. Ignoring.');
-            return;
-        }
-        oai_settings.opencode_model = value;
-    }
-
-    if ($(this).is('#model_openrouter_select')) {
-        if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(chat_completion_sources.OPENROUTER, value))) {
-            console.debug('Null OR model selected. Ignoring.');
-            return;
-        }
-
-        console.log('OpenRouter model changed to', value);
-        oai_settings.openrouter_model = value;
-        syncModelProviders('#openrouter_providers_chat', value);
-    }
-
-    if ($(this).is('#model_ai21_select')) {
-        if (value === '' || (value.startsWith('j2-') && !isCustomModelValueForSource(chat_completion_sources.AI21, value))) {
-            value = 'jamba-large';
-            $('#model_ai21_select').val(value);
-        }
-
-        console.log('AI21 model changed to', value);
-        oai_settings.ai21_model = value;
-    }
-
-    if ($(this).is('#model_google_select')) {
-        if (!value) {
-            console.debug('Null Google model selected. Ignoring.');
-            return;
-        }
-
-        console.log('Google model changed to', value);
-        oai_settings.google_model = value;
-    }
-
-    if ($(this).is('#model_vertexai_select')) {
-        console.log('Vertex AI model changed to', value);
-        oai_settings.vertexai_model = value;
-    }
-
-    if ($(this).is('#model_mistralai_select')) {
-        if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(chat_completion_sources.MISTRALAI, value))) {
-            console.debug('Null MistralAI model selected. Ignoring.');
-            return;
-        }
-        console.log('MistralAI model changed to', value);
-        oai_settings.mistralai_model = value;
-        $('#model_mistralai_select').val(oai_settings.mistralai_model);
-    }
-
-    if ($(this).is('#model_cohere_select')) {
-        console.log('Cohere model changed to', value);
-        oai_settings.cohere_model = value;
-    }
-
-    if ($(this).is('#model_perplexity_select')) {
-        console.log('Perplexity model changed to', value);
-        oai_settings.perplexity_model = value;
-    }
-
-    if ($(this).is('#model_groq_select')) {
-        if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(chat_completion_sources.GROQ, value))) {
-            console.debug('Null Groq model selected. Ignoring.');
-            return;
-        }
-        console.log('Groq model changed to', value);
-        oai_settings.groq_model = value;
-    }
-
-    if ($(this).is('#model_siliconflow_select')) {
-        if (!value) {
-            console.debug('Null SiliconFlow model selected. Ignoring.');
-            return;
-        }
-        console.log('SiliconFlow model changed to', value);
-        oai_settings.siliconflow_model = value;
-    }
-
-    if ($(this).is('#model_minimax_select')) {
-        if (!value) {
-            console.debug('Null MiniMax model selected. Ignoring.');
-            return;
-        }
-        console.log('MiniMax model changed to', value);
-        oai_settings.minimax_model = value;
-    }
-
-    if ($(this).is('#model_aws_bedrock_select')) {
-        if (!value) {
-            console.debug('Null AWS Bedrock model selected. Ignoring.');
-            return;
-        }
-        console.log('AWS Bedrock model changed to', value);
-        oai_settings.aws_bedrock_model = value;
-    }
-
-    if ($(this).is('#model_electronhub_select')) {
-        if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(chat_completion_sources.ELECTRONHUB, value))) {
-            console.debug('Null ElectronHub model selected. Ignoring.');
-            return;
-        }
-        console.log('ElectronHub model changed to', value);
-        oai_settings.electronhub_model = value;
-    }
-
-    if ($(this).is('#model_chutes_select')) {
-        if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(chat_completion_sources.CHUTES, value))) {
-            console.debug('Null Chutes model selected. Ignoring.');
-            return;
-        }
-        console.log('Chutes model changed to', value);
-        oai_settings.chutes_model = value;
-    }
-
-    if ($(this).is('#model_nanogpt_select')) {
-        if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(chat_completion_sources.NANOGPT, value))) {
-            console.debug('Null NanoGPT model selected. Ignoring.');
-            return;
-        }
-
-        console.log('NanoGPT model changed to', value);
-        oai_settings.nanogpt_model = value;
-        syncModelProviders('#nanogpt_provider', value);
-    }
-
-    if ($(this).is('#model_deepseek_select')) {
-        if (!value) {
-            console.debug('Null DeepSeek model selected. Ignoring.');
-            return;
-        }
-
-        console.log('DeepSeek model changed to', value);
-        oai_settings.deepseek_model = value;
-    }
-
-    if (value && $(this).is('#model_custom_select')) {
-        console.log('Custom model changed to', value);
-        oai_settings.custom_model = value;
-        $('#custom_model_id').val(value).trigger('input');
-    }
-
-    if (value && $(this).is('#model_pollinations_select')) {
-        console.log('Pollinations model changed to', value);
-        oai_settings.pollinations_model = value;
-    }
-
-    if ($(this).is('#model_aimlapi_select')) {
-        if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(chat_completion_sources.AIMLAPI, value))) {
-            console.debug('Null AI/ML model selected. Ignoring.');
-            return;
-        }
-        console.log('AI/ML model changed to', value);
-        oai_settings.aimlapi_model = value;
-    }
-
-    if ($(this).is('#model_xai_select')) {
-        if (!value) {
-            console.debug('Null XAI model selected. Ignoring.');
-            return;
-        }
-        console.log('XAI model changed to', value);
-        oai_settings.xai_model = value;
-    }
-
-    if ($(this).is('#model_moonshot_select')) {
-        if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(chat_completion_sources.MOONSHOT, value))) {
-            console.debug('Null Moonshot model selected. Ignoring.');
-            return;
-        }
-        console.log('Moonshot model changed to', value);
-        oai_settings.moonshot_model = value;
-    }
-
-    if ($(this).is('#model_fireworks_select')) {
-        if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(chat_completion_sources.FIREWORKS, value))) {
-            console.debug('Null Fireworks model selected. Ignoring.');
-            return;
-        }
-        console.log('Fireworks model changed to', value);
-        oai_settings.fireworks_model = value;
-    }
-
-    if ($(this).is('#model_cometapi_select')) {
-        if (!value) {
-            console.debug('Null CometAPI model selected. Ignoring.');
-            return;
-        }
-        console.log('CometAPI model changed to', value);
-        oai_settings.cometapi_model = value;
-    }
-
-    if ($(this).is('#azure_openai_model')) {
-        if (!value) {
-            console.debug('Null Azure OpenAI model selected. Ignoring.');
-            return;
-        }
-        oai_settings.azure_openai_model = value;
-    }
-
-    if ($(this).is('#model_zai_select')) {
-        console.log('ZAI model changed to', value);
-        oai_settings.zai_model = value;
-    }
-
-    if ($(this).is('#model_workers_ai_select')) {
-        if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(chat_completion_sources.WORKERS_AI, value))) {
-            console.debug('Null Workers AI model selected. Ignoring.');
-            return;
-        }
-        console.log('Workers AI model changed to', value);
-        oai_settings.workers_ai_model = value;
-    }
-
-    if ([chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(oai_settings.chat_completion_source)) {
-        const isVertexClaude = oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI
-            && isVertexAiClaudeModelId(value);
-        const contextSize = isVertexClaude
-            ? getVertexAiClaudeMaxContext(value, oai_settings.max_context_unlocked)
-            : getGeminiMaxContext(value, oai_settings.max_context_unlocked);
-        const maxTemp = isVertexClaude ? claude_max_temp : getGeminiMaxTemp(value);
-        $('#openai_max_context').attr('max', contextSize);
-        oai_settings.temp_openai = Math.min(maxTemp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', maxTemp).val(oai_settings.temp_openai).trigger('input');
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else {
-            const model = model_list.find(m => m.id == oai_settings.openrouter_model);
-            if (model?.context_length) {
-                $('#openai_max_context').attr('max', model.context_length);
-            } else {
-                $('#openai_max_context').attr('max', max_128k);
+    const selectSpec = MODEL_SELECT_CHANGE_SPECS[this.id];
+    if (selectSpec) {
+        if (selectSpec.requireLoadedModels) {
+            if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(selectSpec.source, value))) {
+                console.debug(`Null ${selectSpec.settingKey} selected. Ignoring.`);
+                return;
             }
-        }
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-
-        if (value && (value.includes('claude') || value.includes('palm-2'))) {
-            oai_settings.temp_openai = Math.min(claude_max_temp, oai_settings.temp_openai);
-            $('#temp_openai').attr('max', claude_max_temp).val(oai_settings.temp_openai).trigger('input');
-        }
-        else {
-            oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
-            $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
+        } else if (selectSpec.ignoreEmpty && !value) {
+            console.debug(`Null ${selectSpec.settingKey} selected. Ignoring.`);
+            return;
         }
 
-        calculateOpenRouterCost();
+        if (!selectSpec.skipIfEmptyNoReturn || value) {
+            if (selectSpec.normalize) {
+                value = selectSpec.normalize(value);
+            }
+            oai_settings[selectSpec.settingKey] = value;
+            if (selectSpec.syncDom) {
+                $(this).val(value);
+            }
+            selectSpec.onAfter?.(value);
+        }
     }
 
-    if (oai_settings.chat_completion_source == chat_completion_sources.CLAUDE) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else if (isClaudeOneMillionContextModel(value)) {
-            $('#openai_max_context').attr('max', max_1mil);
-        } else if (/^claude-(3|opus|haiku|sonnet)/.test(value)) {
-            $('#openai_max_context').attr('max', max_200k);
-        } else {
-            $('#openai_max_context').attr('max', max_200k);
-        }
-
-        oai_settings.openai_max_context = Math.min(oai_settings.openai_max_context, Number($('#openai_max_context').attr('max')));
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-
-        $('#openai_reverse_proxy').attr('placeholder', 'https://api.anthropic.com/v1');
-
-        oai_settings.temp_openai = Math.min(claude_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', claude_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if ([chat_completion_sources.AZURE_OPENAI, chat_completion_sources.OPENAI].includes(oai_settings.chat_completion_source)) {
-        $('#openai_max_context').attr('max', getMaxContextOpenAI(value));
-        oai_settings.openai_max_context = Math.min(oai_settings.openai_max_context, Number($('#openai_max_context').attr('max')));
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-
-        $('#openai_reverse_proxy').attr('placeholder', 'https://api.openai.com/v1');
-
-        oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.MISTRALAI) {
-        const maxContext = getMistralMaxContext(oai_settings.mistralai_model, oai_settings.max_context_unlocked);
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(oai_settings.openai_max_context, Number($('#openai_max_context').attr('max')));
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(mistral_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', mistral_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.COHERE) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        }
-        else if (['command-light-nightly', 'command-light', 'command'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_4k);
-        }
-        else if (oai_settings.cohere_model.includes('command-r') || ['c4ai-aya-23', 'c4ai-aya-expanse-32b', 'command-nightly', 'command-a-vision-07-2025'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_128k);
-        }
-        else if (['command-a-03-2025'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_256k);
-        }
-        else if (['c4ai-aya-23-8b', 'c4ai-aya-expanse-8b'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_8k);
-        }
-        else if (['c4ai-aya-vision-8b', 'c4ai-aya-vision-32b'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_16k);
-        }
-        else {
-            $('#openai_max_context').attr('max', max_4k);
-        }
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        $('#temp_openai').attr('max', claude_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.PERPLEXITY) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        }
-        else if (['sonar', 'sonar-reasoning', 'sonar-reasoning-pro', 'r1-1776'].includes(oai_settings.perplexity_model)) {
-            $('#openai_max_context').attr('max', 127000);
-        }
-        else if (['sonar-pro'].includes(oai_settings.perplexity_model)) {
-            $('#openai_max_context').attr('max', 200000);
-        }
-        else if (oai_settings.perplexity_model.includes('llama-3.1')) {
-            const isOnline = oai_settings.perplexity_model.includes('online');
-            const contextSize = isOnline ? 128 * 1024 - 4000 : 128 * 1024;
-            $('#openai_max_context').attr('max', contextSize);
-        }
-        else {
-            $('#openai_max_context').attr('max', max_128k);
-        }
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.GROQ) {
-        const maxContext = getGroqMaxContext(oai_settings.groq_model, oai_settings.max_context_unlocked);
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.AI21) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else if (oai_settings.ai21_model.startsWith('jamba-')) {
-            $('#openai_max_context').attr('max', max_256k);
-        }
-
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if ([chat_completion_sources.CUSTOM, chat_completion_sources.OPENCODE].includes(oai_settings.chat_completion_source)) {
-        $('#openai_max_context').attr('max', unlocked_max);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.CHUTES) {
-        const maxContext = getChutesMaxContext(oai_settings.chutes_model, oai_settings.max_context_unlocked);
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-
-        calculateChutesCost();
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.ELECTRONHUB) {
-        const maxContext = getElectronHubMaxContext(oai_settings.electronhub_model, oai_settings.max_context_unlocked);
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-
-        calculateElectronHubCost();
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.NANOGPT) {
-        const maxContext = getNanoGptMaxContext(oai_settings.nanogpt_model, oai_settings.max_context_unlocked);
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else {
-            $('#openai_max_context').attr('max', max_128k);
-        }
-
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.DEEPSEEK) {
-        const maxContext = oai_settings.max_context_unlocked ? unlocked_max : max_1mil;
-        $('#openai_max_context').attr('max', maxContext);
-
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.WORKERS_AI) {
-        $('#openai_max_context').attr('max', getWorkersAiMaxContext(oai_settings.workers_ai_model, oai_settings.max_context_unlocked));
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(workers_ai_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', workers_ai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.COMETAPI) {
-        $('#openai_max_context').attr('max', oai_settings.max_context_unlocked ? unlocked_max : max_128k);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.XAI) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else if (['grok-4.5', 'grok-4.6', 'grok-4.7'].some(x => oai_settings.xai_model.includes(x))) {
-            $('#openai_max_context').attr('max', max_500k);
-        } else if (['grok-build', 'grok-code'].some(x => oai_settings.xai_model.includes(x))) {
-            $('#openai_max_context').attr('max', max_256k);
-        } else {
-            $('#openai_max_context').attr('max', max_1mil);
-        }
-
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.AIMLAPI) {
-        let maxContext;
-        if (oai_settings.max_context_unlocked) {
-            maxContext = unlocked_max;
-        } else {
-            const model = model_list.find(m => m.id === oai_settings.aimlapi_model);
-            maxContext = (model?.info?.contextLength ?? model?.context_length) || max_32k;
-            console.log('[AI/ML API] Model CTX:', model?.info?.contextLength);
-        }
-
-        $('#openai_max_context')
-            .prop('max', maxContext)
-            .val(Math.min(Number(oai_settings.openai_max_context), maxContext))
-            .trigger('input');
-
-        $('#temp_openai')
-            .prop('max', oai_max_temp)
-            .val(Number(oai_settings.temp_openai))
-            .trigger('input');
-
+    const source = oai_settings.chat_completion_source;
+    if (source === chat_completion_sources.AIMLAPI) {
+        const model = model_list.find(m => m.id === oai_settings.aimlapi_model);
+        const maxContext = oai_settings.max_context_unlocked ? unlocked_max : ((model?.info?.contextLength ?? model?.context_length) || max_32k);
+        $('#openai_max_context').prop('max', maxContext).val(Math.min(Number(oai_settings.openai_max_context), maxContext)).trigger('input');
+        $('#temp_openai').prop('max', oai_max_temp).val(Number(oai_settings.temp_openai)).trigger('input');
         oai_settings.openai_max_context = Number($('#openai_max_context').val());
         oai_settings.temp_openai = Number($('#temp_openai').val());
+    } else {
+        const limitSpec = getSourceLimitSpec(source, value);
+        if (limitSpec) {
+            applyChatCompletionLimits(limitSpec);
+        }
     }
 
-    if (oai_settings.chat_completion_source === chat_completion_sources.COHERE) {
+    if (source === chat_completion_sources.COHERE) {
         oai_settings.pres_pen_openai = Math.min(Math.max(0, oai_settings.pres_pen_openai), 1);
         $('#pres_pen_openai').attr('max', 1).attr('min', 0).val(oai_settings.pres_pen_openai).trigger('input');
         oai_settings.freq_pen_openai = Math.min(Math.max(0, oai_settings.freq_pen_openai), 1);
@@ -8166,78 +7390,12 @@ async function onModelChange() {
         $('#freq_pen_openai').attr('max', 2).attr('min', -2).val(oai_settings.freq_pen_openai).trigger('input');
     }
 
-    if (oai_settings.chat_completion_source === chat_completion_sources.MOONSHOT) {
-        const maxContext = getMoonshotMaxContext(oai_settings.moonshot_model, oai_settings.max_context_unlocked);
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(claude_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', claude_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.FIREWORKS) {
-        const maxContext = getFireworksMaxContext(oai_settings.fireworks_model, oai_settings.max_context_unlocked);
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.SILICONFLOW) {
-        const maxContext = getSiliconflowMaxContext(oai_settings.siliconflow_model, oai_settings.max_context_unlocked);
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', oai_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.MINIMAX) {
-        const maxContext = oai_settings.max_context_unlocked ? unlocked_max : max_1mil;
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(claude_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', claude_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source === chat_completion_sources.AWS_BEDROCK) {
-        const maxContext = oai_settings.max_context_unlocked
-            ? unlocked_max
-            : isClaudeOneMillionContextModel(oai_settings.aws_bedrock_model)
-                ? max_1mil
-                : max_200k;
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(claude_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', claude_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
-    if (oai_settings.chat_completion_source == chat_completion_sources.ZAI) {
-        const maxContext = getZaiMaxContext(oai_settings.zai_model, oai_settings.max_context_unlocked);
-        $('#openai_max_context').attr('max', maxContext);
-        oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
-        oai_settings.temp_openai = Math.min(claude_max_temp, oai_settings.temp_openai);
-        $('#temp_openai').attr('max', claude_max_temp).val(oai_settings.temp_openai).trigger('input');
-    }
-
     saveSettingsDebounced();
     updateFeatureSupportFlags();
     eventSource.emit(event_types.CHATCOMPLETION_MODEL_CHANGED, value);
 }
 
-async function onOpenrouterModelSortChange() {
-    await getStatusOpen();
-}
-
-async function onChutesModelSortChange() {
-    await getStatusOpen();
-}
-
-async function onElectronHubModelSortChange() {
+async function onModelSortChange() {
     await getStatusOpen();
 }
 
@@ -8390,109 +7548,35 @@ async function onConnectButtonClick(e) {
 }
 
 function toggleChatCompletionForms() {
-    applyCustomModelOptionsForSource(oai_settings.chat_completion_source);
+    const source = oai_settings.chat_completion_source;
+    applyCustomModelOptionsForSource(source);
 
-    if (oai_settings.chat_completion_source == chat_completion_sources.CLAUDE) {
-        $('#model_claude_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.OPENAI) {
-        if (oai_settings.show_external_models && (!Array.isArray(model_list) || model_list.length == 0)) {
-            // Wait until the models list is loaded so that we could show a proper saved model
+    const shouldSkipOpenAiTrigger = source == chat_completion_sources.OPENAI
+        && oai_settings.show_external_models
+        && (!Array.isArray(model_list) || model_list.length == 0);
+    if (!shouldSkipOpenAiTrigger) {
+        if (source === chat_completion_sources.POLLINATIONS) {
+            $('#pollinations_key_section').toggle(oai_settings.pollinations_endpoint === POLLINATIONS_ENDPOINT.AUTHENTICATED);
         }
-        else {
-            $('#model_openai_select').trigger('change');
+        const selectSelector = source === chat_completion_sources.CUSTOM
+            ? '#model_custom_select'
+            : chatCompletionModelControls[source]?.selector;
+        if (selectSelector) {
+            $(selectSelector).trigger('change');
         }
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.MAKERSUITE) {
-        $('#model_google_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.VERTEXAI) {
-        $('#model_vertexai_select').trigger('change');
-        // Update UI based on authentication mode
-        onVertexAIAuthModeChange.call($('#vertexai_auth_mode')[0]);
-    }
-    else if (oai_settings.chat_completion_source === chat_completion_sources.OPENCODE) {
-        $('#model_opencode_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER) {
-        $('#model_openrouter_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.AI21) {
-        $('#model_ai21_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.MISTRALAI) {
-        $('#model_mistralai_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.COHERE) {
-        $('#model_cohere_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.PERPLEXITY) {
-        $('#model_perplexity_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.GROQ) {
-        $('#model_groq_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.CHUTES) {
-        $('#model_chutes_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.SILICONFLOW) {
-        $('#model_siliconflow_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.MINIMAX) {
-        $('#model_minimax_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.AWS_BEDROCK) {
-        $('#model_aws_bedrock_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.ELECTRONHUB) {
-        $('#model_electronhub_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.NANOGPT) {
-        $('#model_nanogpt_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.CUSTOM) {
-        $('#model_custom_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.DEEPSEEK) {
-        $('#model_deepseek_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.AIMLAPI) {
-        $('#model_aimlapi_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.XAI) {
-        $('#model_xai_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.POLLINATIONS) {
-        $('#pollinations_key_section').toggle(oai_settings.pollinations_endpoint === POLLINATIONS_ENDPOINT.AUTHENTICATED);
-        $('#model_pollinations_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.MOONSHOT) {
-        $('#model_moonshot_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.FIREWORKS) {
-        $('#model_fireworks_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.COMETAPI) {
-        $('#model_cometapi_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.AZURE_OPENAI) {
-        $('#azure_openai_model').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.ZAI) {
-        $('#model_zai_select').trigger('change');
-    }
-    else if (oai_settings.chat_completion_source == chat_completion_sources.WORKERS_AI) {
-        $('#model_workers_ai_select').trigger('change');
+        if (source === chat_completion_sources.VERTEXAI) {
+            onVertexAIAuthModeChange.call($('#vertexai_auth_mode')[0]);
+        }
     }
 
     $('[data-source]').each(function () {
         const mode = $(this).data('source-mode');
         const validSources = $(this).data('source').split(',');
         const validCustomFormats = String($(this).data('custom-api-format') ?? '').split(',').filter(Boolean);
-        const matchesCustomFormat = oai_settings.chat_completion_source !== chat_completion_sources.CUSTOM
+        const matchesCustomFormat = source !== chat_completion_sources.CUSTOM
             || validCustomFormats.length === 0
             || validCustomFormats.includes(oai_settings.custom_api_format);
-        const matches = validSources.includes(oai_settings.chat_completion_source) && matchesCustomFormat;
+        const matches = validSources.includes(source) && matchesCustomFormat;
         $(this).toggle(mode !== 'except' ? matches : !matches);
     });
 
@@ -9182,140 +8266,162 @@ export function initOpenAI() {
         boundOpenAIScopes.add(scopeEl);
         const $q = (selector) => $(scopeEl).find(selector);
 
-    $q('#test_api_button').on('click', testApiConnection);
+        const RANGE_COUNTER_BINDINGS = [
+            ['#temp_openai', '#temp_counter_openai', 'temp_openai', 2],
+            ['#freq_pen_openai', '#freq_pen_counter_openai', 'freq_pen_openai', 2],
+            ['#pres_pen_openai', '#pres_pen_counter_openai', 'pres_pen_openai', 2],
+            ['#top_p_openai', '#top_p_counter_openai', 'top_p_openai', 2],
+            ['#top_k_openai', '#top_k_counter_openai', 'top_k_openai', 0],
+            ['#top_a_openai', '#top_a_counter_openai', 'top_a_openai', null],
+            ['#min_p_openai', '#min_p_counter_openai', 'min_p_openai', null],
+            ['#repetition_penalty_openai', '#repetition_penalty_counter_openai', 'repetition_penalty_openai', null],
+        ];
+        for (const [selector, counter, key, fixed] of RANGE_COUNTER_BINDINGS) {
+            $q(selector).on('input', function () {
+                const num = Number($(this).val());
+                oai_settings[key] = num;
+                $(counter).val(fixed === null ? num : num.toFixed(fixed));
+                saveSettingsDebounced();
+            });
+        }
 
-    $q('#temp_openai').on('input', function () {
-            oai_settings.temp_openai = Number($(this).val());
-            $('#temp_counter_openai').val(Number($(this).val()).toFixed(2));
-            saveSettingsDebounced();
-        });
+        const SIMPLE_CONTROL_BINDINGS = [
+            // [selector, settingKey, kind ('bool'|'str'|'num'|'trim'), event, afterFn]
+            ['#stream_toggle', 'stream_openai', 'bool', 'change', updateCustomEndpointPreview],
+            ['#use_sysprompt', 'use_sysprompt', 'bool', 'change'],
+            ['#claude_fast_mode', 'claude_fast_mode', 'bool', 'input change'],
+            ['#send_if_empty_textarea', 'send_if_empty', 'str', 'input'],
+            ['#impersonation_prompt_textarea', 'impersonation_prompt', 'str', 'input'],
+            ['#newchat_prompt_textarea', 'new_chat_prompt', 'str', 'input'],
+            ['#newgroupchat_prompt_textarea', 'new_group_chat_prompt', 'str', 'input'],
+            ['#newexamplechat_prompt_textarea', 'new_example_chat_prompt', 'str', 'input'],
+            ['#continue_nudge_prompt_textarea', 'continue_nudge_prompt', 'str', 'input'],
+            ['#wi_format_textarea', 'wi_format', 'str', 'input'],
+            ['#scenario_format_textarea', 'scenario_format', 'str', 'input'],
+            ['#personality_format_textarea', 'personality_format', 'str', 'input'],
+            ['#group_nudge_prompt_textarea', 'group_nudge_prompt', 'str', 'input'],
+            ['#openai_bypass_status_check', 'bypass_status_check', 'bool', 'input', getStatusOpen],
+            ['#openai_show_external_models', 'show_external_models', 'bool', 'input', () => $('#openai_external_category').toggle(oai_settings.show_external_models)],
+            ['#openai_proxy_access_key', 'proxy_password', 'str', 'input'],
+            ['#claude_assistant_prefill', 'assistant_prefill', 'str', 'input'],
+            ['#claude_assistant_impersonation', 'assistant_impersonation', 'str', 'input'],
+            ['#openrouter_use_fallback', 'openrouter_use_fallback', 'bool', 'input'],
+            ['#openrouter_group_models', 'openrouter_group_models', 'bool', 'input'],
+            ['#openrouter_sort_models', 'openrouter_sort_models', 'str', 'input'],
+            ['#openrouter_allow_fallbacks', 'openrouter_allow_fallbacks', 'bool', 'input', () => updateModelProvidersWarning('#openrouter_providers_chat')],
+            ['#openrouter_middleout', 'openrouter_middleout', 'str', 'input'],
+            ['#electronhub_sort_models', 'electronhub_sort_models', 'str', 'input'],
+            ['#chutes_sort_models', 'chutes_sort_models', 'str', 'input'],
+            ['#electronhub_group_models', 'electronhub_group_models', 'bool', 'input'],
+            ['#squash_system_messages', 'squash_system_messages', 'bool', 'input'],
+            ['#openai_media_inlining', 'media_inlining', 'bool', 'input', updateFeatureSupportFlags],
+            ['#openai_inline_image_quality', 'inline_image_quality', 'str', 'input'],
+            ['#continue_prefill', 'continue_prefill', 'bool', 'input'],
+            ['#openai_function_calling', 'function_calling', 'bool', 'input', updateFeatureSupportFlags],
+            ['#strip_old_tool_calls', 'strip_old_tool_calls', 'bool', 'input'],
+            ['#seed_openai', 'seed', 'num', 'input'],
+            ['#n_openai', 'n', 'num', 'input'],
+            ['#custom_api_url_text', 'custom_url', 'str', 'input', updateCustomEndpointPreview],
+            ['#custom_claude_prompt_caching', 'custom_claude_prompt_caching', 'bool', 'input'],
+            ['#custom_openai_responses_websocket', 'custom_openai_responses_websocket', 'bool', 'input'],
+            ['#custom_model_id', 'custom_model', 'str', 'input', updateCustomEndpointPreview],
+            ['#custom_prompt_post_processing', 'custom_prompt_post_processing', 'str', 'change', updateFeatureSupportFlags],
+            ['#names_behavior', 'names_behavior', 'num', 'input', setNamesBehaviorControls],
+            ['#azure_base_url', 'azure_base_url', 'str', 'input'],
+            ['#azure_deployment_name', 'azure_deployment_name', 'str', 'input'],
+            ['#azure_api_version', 'azure_api_version', 'str', 'input change'],
+            ['#continue_postifx', 'continue_postfix', 'str', 'input', setContinuePostfixControls],
+            ['#openai_show_thoughts', 'show_thoughts', 'bool', 'input', setToolReasoningControls],
+            ['#openai_reasoning_effort', 'reasoning_effort', 'str', 'input'],
+            ['#openai_verbosity', 'verbosity', 'str', 'input'],
+            ['#openai_enable_web_search', 'enable_web_search', 'bool', 'input', calculateOpenRouterCost],
+            ['#openai_request_images', 'request_images', 'bool', 'input'],
+            ['#request_image_resolution', 'request_image_resolution', 'str', 'input'],
+            ['#request_image_aspect_ratio', 'request_image_aspect_ratio', 'str', 'input'],
+            ['#nanogpt_payg_override', 'nanogpt_payg_override', 'bool', 'input'],
+            ['#bind_preset_to_connection', 'bind_preset_to_connection', 'bool', 'input'],
+            ['#vertexai_region', 'vertexai_region', 'str', 'input'],
+            ['#vertexai_express_project_id', 'vertexai_express_project_id', 'str', 'input'],
+            ['#zai_endpoint', 'zai_endpoint', 'str', 'input'],
+            ['#opencode_endpoint', 'opencode_endpoint', 'str', 'input'],
+            ['#opencode_api_format', 'opencode_api_format', 'str', 'input'],
+            ['#siliconflow_endpoint', 'siliconflow_endpoint', 'str', 'input'],
+            ['#pollinations_endpoint', 'pollinations_endpoint', 'str', 'input', () => $('#pollinations_key_section').toggle(oai_settings.pollinations_endpoint === POLLINATIONS_ENDPOINT.AUTHENTICATED)],
+            ['#minimax_endpoint', 'minimax_endpoint', 'str', 'input'],
+            ['#moonshot_endpoint', 'moonshot_endpoint', 'str', 'input'],
+            ['#aws_bedrock_use_custom_template', 'aws_bedrock_use_custom_template', 'bool', 'change', () => $('#aws_bedrock_custom_template_section').toggleClass('displayNone', !oai_settings.aws_bedrock_use_custom_template)],
+            ['#aws_bedrock_custom_template', 'aws_bedrock_custom_template', 'str', 'input'],
+            ['#aws_bedrock_custom_response_path', 'aws_bedrock_custom_response_path', 'trim', 'input'],
+            ['#aws_bedrock_custom_stream_path', 'aws_bedrock_custom_stream_path', 'trim', 'input'],
+            ['#workers_ai_account_id', 'workers_ai_account_id', 'str', 'input'],
+        ];
+        for (const [selector, key, kind, evt, afterFn] of SIMPLE_CONTROL_BINDINGS) {
+            $q(selector).on(evt, function () {
+                if (kind === 'bool') oai_settings[key] = !!$(this).prop('checked');
+                else if (kind === 'num') oai_settings[key] = Number($(this).val());
+                else if (kind === 'trim') oai_settings[key] = String($(this).val()).trim();
+                else oai_settings[key] = String($(this).val());
+                afterFn?.();
+                saveSettingsDebounced();
+            });
+        }
 
-    $q('#freq_pen_openai').on('input', function () {
-            oai_settings.freq_pen_openai = Number($(this).val());
-            $('#freq_pen_counter_openai').val(Number($(this).val()).toFixed(2));
-            saveSettingsDebounced();
-        });
+        const PROMPT_RESTORE_BINDINGS = [
+            ['#impersonation_prompt_restore', '#impersonation_prompt_textarea', 'impersonation_prompt', default_impersonation_prompt],
+            ['#newchat_prompt_restore', '#newchat_prompt_textarea', 'new_chat_prompt', default_new_chat_prompt],
+            ['#newgroupchat_prompt_restore', '#newgroupchat_prompt_textarea', 'new_group_chat_prompt', default_new_group_chat_prompt],
+            ['#newexamplechat_prompt_restore', '#newexamplechat_prompt_textarea', 'new_example_chat_prompt', default_new_example_chat_prompt],
+            ['#continue_nudge_prompt_restore', '#continue_nudge_prompt_textarea', 'continue_nudge_prompt', default_continue_nudge_prompt],
+            ['#wi_format_restore', '#wi_format_textarea', 'wi_format', default_wi_format],
+            ['#scenario_format_restore', '#scenario_format_textarea', 'scenario_format', default_scenario_format],
+            ['#personality_format_restore', '#personality_format_textarea', 'personality_format', default_personality_format],
+            ['#group_nudge_prompt_restore', '#group_nudge_prompt_textarea', 'group_nudge_prompt', default_group_nudge_prompt],
+        ];
+        for (const [btnSelector, textareaSelector, key, defaultVal] of PROMPT_RESTORE_BINDINGS) {
+            $q(btnSelector).on('click', function () {
+                oai_settings[key] = defaultVal;
+                $(textareaSelector).val(defaultVal);
+                saveSettingsDebounced();
+            });
+        }
 
-    $q('#pres_pen_openai').on('input', function () {
-            oai_settings.pres_pen_openai = Number($(this).val());
-            $('#pres_pen_counter_openai').val(Number($(this).val()).toFixed(2));
-            saveSettingsDebounced();
-        });
+        const RADIO_PRESET_BINDINGS = [
+            ['#character_names_none', 'names_behavior', character_names_behavior.NONE, setNamesBehaviorControls],
+            ['#character_names_default', 'names_behavior', character_names_behavior.DEFAULT, setNamesBehaviorControls],
+            ['#character_names_completion', 'names_behavior', character_names_behavior.COMPLETION, setNamesBehaviorControls],
+            ['#character_names_content', 'names_behavior', character_names_behavior.CONTENT, setNamesBehaviorControls],
+            ['#continue_postfix_none', 'continue_postfix', continue_postfix_types.NONE, setContinuePostfixControls],
+            ['#continue_postfix_space', 'continue_postfix', continue_postfix_types.SPACE, setContinuePostfixControls],
+            ['#continue_postfix_newline', 'continue_postfix', continue_postfix_types.NEWLINE, setContinuePostfixControls],
+            ['#continue_postfix_double_newline', 'continue_postfix', continue_postfix_types.DOUBLE_NEWLINE, setContinuePostfixControls],
+        ];
+        for (const [selector, key, val, syncFn] of RADIO_PRESET_BINDINGS) {
+            $q(selector).on('input', function () {
+                oai_settings[key] = val;
+                syncFn();
+                saveSettingsDebounced();
+            });
+        }
 
-    $q('#top_p_openai').on('input', function () {
-            oai_settings.top_p_openai = Number($(this).val());
-            $('#top_p_counter_openai').val(Number($(this).val()).toFixed(2));
-            saveSettingsDebounced();
-        });
+        const recalcAllCosts = () => {
+            calculateOpenRouterCost();
+            calculateElectronHubCost();
+            calculateChutesCost();
+        };
 
-    $q('#top_k_openai').on('input', function () {
-            oai_settings.top_k_openai = Number($(this).val());
-            $('#top_k_counter_openai').val(Number($(this).val()).toFixed(0));
-            saveSettingsDebounced();
-        });
-
-    $q('#top_a_openai').on('input', function () {
-            oai_settings.top_a_openai = Number($(this).val());
-            $('#top_a_counter_openai').val(Number($(this).val()));
-            saveSettingsDebounced();
-        });
-
-    $q('#min_p_openai').on('input', function () {
-            oai_settings.min_p_openai = Number($(this).val());
-            $('#min_p_counter_openai').val(Number($(this).val()));
-            saveSettingsDebounced();
-        });
-
-    $q('#repetition_penalty_openai').on('input', function () {
-            oai_settings.repetition_penalty_openai = Number($(this).val());
-            $('#repetition_penalty_counter_openai').val(Number($(this).val()));
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_max_context').on('input', function () {
+        $q('#test_api_button').on('click', testApiConnection);
+        $q('#openai_max_context').on('input', function () {
             oai_settings.openai_max_context = Number($(this).val());
             $('#openai_max_context_counter').val(`${$(this).val()}`);
-            calculateOpenRouterCost();
-            calculateElectronHubCost();
-            calculateChutesCost();
+            recalcAllCosts();
             saveSettingsDebounced();
         });
-
-    $q('#openai_max_tokens').on('input', function () {
+        $q('#openai_max_tokens').on('input', function () {
             oai_settings.openai_max_tokens = Number($(this).val());
-            calculateOpenRouterCost();
-            calculateElectronHubCost();
-            calculateChutesCost();
+            recalcAllCosts();
             saveSettingsDebounced();
         });
-
-    $q('#stream_toggle').on('change', function () {
-            oai_settings.stream_openai = !!$('#stream_toggle').prop('checked');
-            updateCustomEndpointPreview();
-            saveSettingsDebounced();
-        });
-
-    $q('#use_sysprompt').on('change', function () {
-            oai_settings.use_sysprompt = !!$('#use_sysprompt').prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#claude_fast_mode').on('input change', function () {
-            oai_settings.claude_fast_mode = !!$('#claude_fast_mode').prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#send_if_empty_textarea').on('input', function () {
-            oai_settings.send_if_empty = String($('#send_if_empty_textarea').val());
-            saveSettingsDebounced();
-        });
-
-    $q('#impersonation_prompt_textarea').on('input', function () {
-            oai_settings.impersonation_prompt = String($('#impersonation_prompt_textarea').val());
-            saveSettingsDebounced();
-        });
-
-    $q('#newchat_prompt_textarea').on('input', function () {
-            oai_settings.new_chat_prompt = String($('#newchat_prompt_textarea').val());
-            saveSettingsDebounced();
-        });
-
-    $q('#newgroupchat_prompt_textarea').on('input', function () {
-            oai_settings.new_group_chat_prompt = String($('#newgroupchat_prompt_textarea').val());
-            saveSettingsDebounced();
-        });
-
-    $q('#newexamplechat_prompt_textarea').on('input', function () {
-            oai_settings.new_example_chat_prompt = String($('#newexamplechat_prompt_textarea').val());
-            saveSettingsDebounced();
-        });
-
-    $q('#continue_nudge_prompt_textarea').on('input', function () {
-            oai_settings.continue_nudge_prompt = String($('#continue_nudge_prompt_textarea').val());
-            saveSettingsDebounced();
-        });
-
-    $q('#wi_format_textarea').on('input', function () {
-            oai_settings.wi_format = String($('#wi_format_textarea').val());
-            saveSettingsDebounced();
-        });
-
-    $q('#scenario_format_textarea').on('input', function () {
-            oai_settings.scenario_format = String($('#scenario_format_textarea').val());
-            saveSettingsDebounced();
-        });
-
-    $q('#personality_format_textarea').on('input', function () {
-            oai_settings.personality_format = String($('#personality_format_textarea').val());
-            saveSettingsDebounced();
-        });
-
-    $q('#group_nudge_prompt_textarea').on('input', function () {
-            oai_settings.group_nudge_prompt = String($('#group_nudge_prompt_textarea').val());
-            saveSettingsDebounced();
-        });
-
-    $q('#update_oai_preset').on('click', async function () {
+        $q('#update_oai_preset').on('click', async function () {
             const name = oai_settings.preset_settings_openai;
             try {
                 await saveOpenAIPreset(name, oai_settings, false);
@@ -9324,68 +8430,7 @@ export function initOpenAI() {
                 toastr.error(toUserFacingErrorText(error));
             }
         });
-
-    $q('#impersonation_prompt_restore').on('click', function () {
-            oai_settings.impersonation_prompt = default_impersonation_prompt;
-            $('#impersonation_prompt_textarea').val(oai_settings.impersonation_prompt);
-            saveSettingsDebounced();
-        });
-
-    $q('#newchat_prompt_restore').on('click', function () {
-            oai_settings.new_chat_prompt = default_new_chat_prompt;
-            $('#newchat_prompt_textarea').val(oai_settings.new_chat_prompt);
-            saveSettingsDebounced();
-        });
-
-    $q('#newgroupchat_prompt_restore').on('click', function () {
-            oai_settings.new_group_chat_prompt = default_new_group_chat_prompt;
-            $('#newgroupchat_prompt_textarea').val(oai_settings.new_group_chat_prompt);
-            saveSettingsDebounced();
-        });
-
-    $q('#newexamplechat_prompt_restore').on('click', function () {
-            oai_settings.new_example_chat_prompt = default_new_example_chat_prompt;
-            $('#newexamplechat_prompt_textarea').val(oai_settings.new_example_chat_prompt);
-            saveSettingsDebounced();
-        });
-
-    $q('#continue_nudge_prompt_restore').on('click', function () {
-            oai_settings.continue_nudge_prompt = default_continue_nudge_prompt;
-            $('#continue_nudge_prompt_textarea').val(oai_settings.continue_nudge_prompt);
-            saveSettingsDebounced();
-        });
-
-    $q('#wi_format_restore').on('click', function () {
-            oai_settings.wi_format = default_wi_format;
-            $('#wi_format_textarea').val(oai_settings.wi_format);
-            saveSettingsDebounced();
-        });
-
-    $q('#scenario_format_restore').on('click', function () {
-            oai_settings.scenario_format = default_scenario_format;
-            $('#scenario_format_textarea').val(oai_settings.scenario_format);
-            saveSettingsDebounced();
-        });
-
-    $q('#personality_format_restore').on('click', function () {
-            oai_settings.personality_format = default_personality_format;
-            $('#personality_format_textarea').val(oai_settings.personality_format);
-            saveSettingsDebounced();
-        });
-
-    $q('#group_nudge_prompt_restore').on('click', function () {
-            oai_settings.group_nudge_prompt = default_group_nudge_prompt;
-            $('#group_nudge_prompt_textarea').val(oai_settings.group_nudge_prompt);
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_bypass_status_check').on('input', function () {
-            oai_settings.bypass_status_check = !!$(this).prop('checked');
-            getStatusOpen();
-            saveSettingsDebounced();
-        });
-
-    $q('#chat_completion_source').on('change', function () {
+        $q('#chat_completion_source').on('change', function () {
             cancelStatusCheck('Chat Completion source changed');
             model_list = [];
             applyChatCompletionSourceSelection(String($(this).find(':selected').val()));
@@ -9397,442 +8442,80 @@ export function initOpenAI() {
             updateFeatureSupportFlags();
             eventSource.emit(event_types.CHATCOMPLETION_SOURCE_CHANGED, oai_settings.chat_completion_source);
         });
-
-    $q('#oai_max_context_unlocked').on('input', function (_e, data) {
+        $q('#oai_max_context_unlocked').on('input', function (_e, data) {
             oai_settings.max_context_unlocked = !!$(this).prop('checked');
             if (data?.source !== 'preset') {
                 $('#chat_completion_source').trigger('change');
             }
             saveSettingsDebounced();
         });
-
-    $q('#openai_show_external_models').on('input', function () {
-            oai_settings.show_external_models = !!$(this).prop('checked');
-            $('#openai_external_category').toggle(oai_settings.show_external_models);
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_proxy_access_key').on('input', function () {
-            oai_settings.proxy_password = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_proxy_access_key').on('copy cut', function (event) {
+        $q('#openai_proxy_access_key').on('copy cut', function (event) {
             if ($(this).hasClass('masked-secret')) {
                 event.preventDefault();
             }
         });
-
-    $q('#claude_assistant_prefill').on('input', function () {
-            oai_settings.assistant_prefill = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#claude_assistant_impersonation').on('input', function () {
-            oai_settings.assistant_impersonation = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#openrouter_use_fallback').on('input', function () {
-            oai_settings.openrouter_use_fallback = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#openrouter_group_models').on('input', function () {
-            oai_settings.openrouter_group_models = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#openrouter_sort_models').on('input', function () {
-            oai_settings.openrouter_sort_models = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#openrouter_allow_fallbacks').on('input', function () {
-            oai_settings.openrouter_allow_fallbacks = !!$(this).prop('checked');
-            updateModelProvidersWarning('#openrouter_providers_chat');
-            saveSettingsDebounced();
-        });
-
-    $q('#openrouter_middleout').on('input', function () {
-            oai_settings.openrouter_middleout = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#electronhub_sort_models').on('input', function () {
-            oai_settings.electronhub_sort_models = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#chutes_sort_models').on('input', function () {
-            oai_settings.chutes_sort_models = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#electronhub_group_models').on('input', function () {
-            oai_settings.electronhub_group_models = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#squash_system_messages').on('input', function () {
-            oai_settings.squash_system_messages = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_media_inlining').on('input', function () {
-            oai_settings.media_inlining = !!$(this).prop('checked');
-            updateFeatureSupportFlags();
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_inline_image_quality').on('input', function () {
-            oai_settings.inline_image_quality = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#continue_prefill').on('input', function () {
-            oai_settings.continue_prefill = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_function_calling').on('input', function () {
-            oai_settings.function_calling = !!$(this).prop('checked');
-            updateFeatureSupportFlags();
-            saveSettingsDebounced();
-        });
-
-    $q('#tool_call_recurse_limit').on('input', function () {
+        $q('#tool_call_recurse_limit').on('input', function () {
             oai_settings.tool_call_recurse_limit = Number($(this).val());
             $('#tool_call_recurse_limit_counter').val(oai_settings.tool_call_recurse_limit);
             ToolManager.RECURSE_LIMIT = oai_settings.tool_call_recurse_limit;
             saveSettingsDebounced();
         });
-
-    $q('#strip_old_tool_calls').on('input', function () {
-            oai_settings.strip_old_tool_calls = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#tool_reasoning_mode').on('input', function () {
+        $q('#tool_reasoning_mode').on('input', function () {
             oai_settings.tool_reasoning_mode = getToolReasoningMode({
                 ...oai_settings,
                 tool_reasoning_mode: String($(this).val()),
             });
             saveSettingsDebounced();
         });
-
-    $q('#seed_openai').on('input', function () {
-            oai_settings.seed = Number($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#n_openai').on('input', function () {
-            oai_settings.n = Number($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#custom_api_url_text').on('input', function () {
-            oai_settings.custom_url = String($(this).val());
-            updateCustomEndpointPreview();
-            saveSettingsDebounced();
-        });
-
-    $q('#custom_claude_prompt_caching').on('input', function () {
-            oai_settings.custom_claude_prompt_caching = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#custom_openai_responses_websocket').on('input', function () {
-            oai_settings.custom_openai_responses_websocket = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#custom_model_id').on('input', function () {
-            oai_settings.custom_model = String($(this).val());
-            updateCustomEndpointPreview();
-            saveSettingsDebounced();
-        });
-
-    $q('#custom_prompt_post_processing').on('change', function () {
-            oai_settings.custom_prompt_post_processing = String($(this).val());
-            updateFeatureSupportFlags();
-            saveSettingsDebounced();
-        });
-
-    $q('#names_behavior').on('input', function () {
-            oai_settings.names_behavior = Number($(this).val());
-            setNamesBehaviorControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#azure_base_url').on('input', function () {
-            oai_settings.azure_base_url = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#azure_deployment_name').on('input', function () {
-            oai_settings.azure_deployment_name = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#azure_api_version').on('input change', function () {
-            oai_settings.azure_api_version = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#character_names_none').on('input', function () {
-            oai_settings.names_behavior = character_names_behavior.NONE;
-            setNamesBehaviorControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#character_names_default').on('input', function () {
-            oai_settings.names_behavior = character_names_behavior.DEFAULT;
-            setNamesBehaviorControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#character_names_completion').on('input', function () {
-            oai_settings.names_behavior = character_names_behavior.COMPLETION;
-            setNamesBehaviorControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#character_names_content').on('input', function () {
-            oai_settings.names_behavior = character_names_behavior.CONTENT;
-            setNamesBehaviorControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#continue_postifx').on('input', function () {
-            oai_settings.continue_postfix = String($(this).val());
-            setContinuePostfixControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#continue_postfix_none').on('input', function () {
-            oai_settings.continue_postfix = continue_postfix_types.NONE;
-            setContinuePostfixControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#continue_postfix_space').on('input', function () {
-            oai_settings.continue_postfix = continue_postfix_types.SPACE;
-            setContinuePostfixControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#continue_postfix_newline').on('input', function () {
-            oai_settings.continue_postfix = continue_postfix_types.NEWLINE;
-            setContinuePostfixControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#continue_postfix_double_newline').on('input', function () {
-            oai_settings.continue_postfix = continue_postfix_types.DOUBLE_NEWLINE;
-            setContinuePostfixControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_show_thoughts').on('input', function () {
-            oai_settings.show_thoughts = !!$(this).prop('checked');
-            setToolReasoningControls();
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_reasoning_effort').on('input', function () {
-            oai_settings.reasoning_effort = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_verbosity').on('input', function () {
-            oai_settings.verbosity = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_enable_web_search').on('input', function () {
-            oai_settings.enable_web_search = !!$(this).prop('checked');
-            calculateOpenRouterCost();
-            saveSettingsDebounced();
-        });
-
-    $q('#openai_request_images').on('input', function () {
-            oai_settings.request_images = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#request_image_resolution').on('input', function () {
-            oai_settings.request_image_resolution = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#request_image_aspect_ratio').on('input', function () {
-            oai_settings.request_image_aspect_ratio = String($(this).val());
-            saveSettingsDebounced();
-        });
-
-    $q('#openrouter_providers_chat').on('change', function () {
+        $q('#openrouter_providers_chat').on('change', function () {
             const selectedProviders = $(this).val();
-
-            // Not a multiple select?
-            if (!Array.isArray(selectedProviders)) {
-                return;
-            }
-
+            if (!Array.isArray(selectedProviders)) return;
             oai_settings.openrouter_providers = selectedProviders;
-
             updateModelProvidersWarning('#openrouter_providers_chat');
             saveSettingsDebounced();
         });
-
-    $q('#openrouter_quantizations_chat').on('change', function () {
+        $q('#openrouter_quantizations_chat').on('change', function () {
             const selectedQuantizations = $(this).val();
-
-            // Not a multiple select?
-            if (!Array.isArray(selectedQuantizations)) {
-                return;
-            }
-
+            if (!Array.isArray(selectedQuantizations)) return;
             oai_settings.openrouter_quantizations = selectedQuantizations;
-
             saveSettingsDebounced();
         });
-
-    $q('#nanogpt_provider').on('change', function () {
+        $q('#nanogpt_provider').on('change', function () {
             oai_settings.nanogpt_provider = String($(this).val() || '');
             updateModelProvidersWarning('#nanogpt_provider');
             saveSettingsDebounced();
         });
-
-    $q('#nanogpt_payg_override').on('input', function () {
-            oai_settings.nanogpt_payg_override = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#bind_preset_to_connection').on('input', function () {
-            oai_settings.bind_preset_to_connection = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-    $q('#api_button_openai').on('click', onConnectButtonClick);
-    $q('#openai_reverse_proxy').on('input', onReverseProxyInput);
-    $q('#model_openai_select').on('change', onModelChange);
-    $q('#model_opencode_select').on('change', onModelChange);
-    $q('#model_claude_select').on('change', onModelChange);
-    $q('#model_google_select').on('change', onModelChange);
-    $q('#model_vertexai_select').on('change', onModelChange);
-    $q('#vertexai_auth_mode').on('change', onVertexAIAuthModeChange);
-    $q('#vertexai_region').on('input', function () {
-            oai_settings.vertexai_region = String($(this).val());
-            saveSettingsDebounced();
-        });
-    $q('#vertexai_express_project_id').on('input', function () {
-            oai_settings.vertexai_express_project_id = String($(this).val());
-            saveSettingsDebounced();
-        });
-    $q('#zai_endpoint').on('input', function () {
-            oai_settings.zai_endpoint = String($(this).val());
-            saveSettingsDebounced();
-        });
-    $q('#opencode_endpoint').on('input', function () {
-            oai_settings.opencode_endpoint = String($(this).val());
-            saveSettingsDebounced();
-        });
-    $q('#opencode_api_format').on('input', function () {
-            oai_settings.opencode_api_format = String($(this).val());
-            saveSettingsDebounced();
-        });
-    $q('#siliconflow_endpoint').on('input', function () {
-            oai_settings.siliconflow_endpoint = String($(this).val());
-            saveSettingsDebounced();
-        });
-    $q('#pollinations_endpoint').on('input', function () {
-            oai_settings.pollinations_endpoint = String($(this).val());
-            $('#pollinations_key_section').toggle(oai_settings.pollinations_endpoint === POLLINATIONS_ENDPOINT.AUTHENTICATED);
-            saveSettingsDebounced();
-        });
-
-    $q('#minimax_endpoint').on('input', function () {
-            oai_settings.minimax_endpoint = String($(this).val());
-            saveSettingsDebounced();
-        });
-    $q('#moonshot_endpoint').on('input', function () {
-            oai_settings.moonshot_endpoint = String($(this).val());
-            saveSettingsDebounced();
-        });
-    $q('#aws_bedrock_region').on('input', function () {
+        $q('#aws_bedrock_region').on('input', function () {
             oai_settings.aws_bedrock_region = String($(this).val()).trim() || AWS_BEDROCK_REGION_DEFAULT;
             saveSettingsDebounced();
         });
-    $q('#aws_bedrock_use_custom_template').on('change', function () {
-            const enabled = Boolean($(this).prop('checked'));
-            oai_settings.aws_bedrock_use_custom_template = enabled;
-            $('#aws_bedrock_custom_template_section').toggleClass('displayNone', !enabled);
-            saveSettingsDebounced();
-        });
-    $q('#aws_bedrock_custom_template').on('input', function () {
-            oai_settings.aws_bedrock_custom_template = String($(this).val());
-            saveSettingsDebounced();
-        });
-    $q('#aws_bedrock_custom_response_path').on('input', function () {
-            oai_settings.aws_bedrock_custom_response_path = String($(this).val()).trim();
-            saveSettingsDebounced();
-        });
-    $q('#aws_bedrock_custom_stream_path').on('input', function () {
-            oai_settings.aws_bedrock_custom_stream_path = String($(this).val()).trim();
-            saveSettingsDebounced();
-        });
-    $q('#workers_ai_account_id').on('input', function () {
-            oai_settings.workers_ai_account_id = String($(this).val());
-            saveSettingsDebounced();
-        });
-    $q('#vertexai_service_account_json').on('input', onVertexAIServiceAccountJsonChange);
-    $q('#vertexai_validate_service_account').on('click', onVertexAIValidateServiceAccount);
-    $q('#vertexai_clear_service_account').on('click', onVertexAIClearServiceAccount);
-    $q('#model_openrouter_select').on('change', onModelChange);
-    $q('#openrouter_group_models').on('change', onOpenrouterModelSortChange);
-    $q('#openrouter_sort_models').on('change', onOpenrouterModelSortChange);
-    $q('#chutes_sort_models').on('change', onChutesModelSortChange);
-    $q('#electronhub_group_models').on('change', onElectronHubModelSortChange);
-    $q('#electronhub_sort_models').on('change', onElectronHubModelSortChange);
-    $q('#model_ai21_select').on('change', onModelChange);
-    $q('#model_mistralai_select').on('change', onModelChange);
-    $q('#model_cohere_select').on('change', onModelChange);
-    $q('#model_perplexity_select').on('change', onModelChange);
-    $q('#model_groq_select').on('change', onModelChange);
-    $q('#model_chutes_select').on('change', onModelChange);
-    $q('#model_siliconflow_select').on('change', onModelChange);
-    $q('#model_minimax_select').on('change', onModelChange);
-    $q('#model_aws_bedrock_select').on('change', onModelChange);
-    $q('#model_electronhub_select').on('change', onModelChange);
-    $q('#model_nanogpt_select').on('change', onModelChange);
-    $q('#model_deepseek_select').on('change', onModelChange);
-    $q('#model_aimlapi_select').on('change', onModelChange);
-    $q('#model_custom_select').on('change', onModelChange);
-    $q('#model_xai_select').on('change', onModelChange);
-    $q('#model_pollinations_select').on('change', onModelChange);
-    $q('#model_cometapi_select').on('change', onModelChange);
-    $q('#model_moonshot_select').on('change', onModelChange);
-    $q('#model_fireworks_select').on('change', onModelChange);
-    $q('#azure_openai_model').on('change', onModelChange);
-    $q('#model_zai_select').on('change', onModelChange);
-    $q('#model_workers_ai_select').on('change', onModelChange);
-    $q('#settings_preset_openai').on('change', onSettingsPresetChange);
-    $q('#new_oai_preset').on('click', onNewPresetClick);
-    $q('#delete_oai_preset').on('click', onDeletePresetClick);
-    $q('#openai_logit_bias_preset').on('change', onLogitBiasPresetChange);
-    $q('#openai_logit_bias_new_preset').on('click', createNewLogitBiasPreset);
-    $q('#openai_logit_bias_new_entry').on('click', createNewLogitBiasEntry);
-    $q('#openai_logit_bias_import_file').on('input', onLogitBiasPresetImportFileChange);
-    $q('#openai_preset_import_file').on('input', onPresetImportFileChange);
-    $q('#export_oai_preset').on('click', onExportPresetClick);
-    $q('#openai_logit_bias_import_preset').on('click', onLogitBiasPresetImportClick);
-    $q('#openai_logit_bias_export_preset').on('click', onLogitBiasPresetExportClick);
-    $q('#openai_logit_bias_delete_preset').on('click', onLogitBiasPresetDeleteClick);
-    $q('#import_oai_preset').on('click', onImportPresetClick);
-    $q('#openai_proxy_access_key_show').on('click', onProxyAccessKeyShowClick);
-    $q('#customize_additional_parameters').on('click', onCustomizeParametersClick);
-    $q('#openai_proxy_preset').on('change', onProxyPresetChange);
+
+        const allModelSelectSelector = Object.keys(MODEL_SELECT_CHANGE_SPECS).map(id => `#${id}`).join(', ');
+        $q(allModelSelectSelector).on('change', onModelChange);
+
+        $q('#api_button_openai').on('click', onConnectButtonClick);
+        $q('#openai_reverse_proxy').on('input', onReverseProxyInput);
+        $q('#vertexai_auth_mode').on('change', onVertexAIAuthModeChange);
+        $q('#vertexai_service_account_json').on('input', onVertexAIServiceAccountJsonChange);
+        $q('#vertexai_validate_service_account').on('click', onVertexAIValidateServiceAccount);
+        $q('#vertexai_clear_service_account').on('click', onVertexAIClearServiceAccount);
+        $q('#openrouter_group_models, #openrouter_sort_models, #chutes_sort_models, #electronhub_group_models, #electronhub_sort_models').on('change', onModelSortChange);
+        $q('#settings_preset_openai').on('change', onSettingsPresetChange);
+        $q('#new_oai_preset').on('click', onNewPresetClick);
+        $q('#delete_oai_preset').on('click', onDeletePresetClick);
+        $q('#openai_logit_bias_preset').on('change', onLogitBiasPresetChange);
+        $q('#openai_logit_bias_new_preset').on('click', createNewLogitBiasPreset);
+        $q('#openai_logit_bias_new_entry').on('click', createNewLogitBiasEntry);
+        $q('#openai_logit_bias_import_file').on('input', onLogitBiasPresetImportFileChange);
+        $q('#openai_preset_import_file').on('input', onPresetImportFileChange);
+        $q('#export_oai_preset').on('click', onExportPresetClick);
+        $q('#openai_logit_bias_import_preset').on('click', onLogitBiasPresetImportClick);
+        $q('#openai_logit_bias_export_preset').on('click', onLogitBiasPresetExportClick);
+        $q('#openai_logit_bias_delete_preset').on('click', onLogitBiasPresetDeleteClick);
+        $q('#import_oai_preset').on('click', onImportPresetClick);
+        $q('#openai_proxy_access_key_show').on('click', onProxyAccessKeyShowClick);
+        $q('#customize_additional_parameters').on('click', onCustomizeParametersClick);
+        $q('#openai_proxy_preset').on('change', onProxyPresetChange);
     }
 
     onDrawerHydrated('left-nav-panel', (panel) => {
@@ -9844,45 +8527,24 @@ export function initOpenAI() {
         bindOpenAIControlsInScope(panel);
         applyCustomModelOptionsToAllSources();
         if (!isMobile()) {
-            $('#model_openrouter_select').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getOpenRouterModelTemplate,
-                matcher: textValueMatcher,
-            });
-            $('#model_aimlapi_select').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getAimlapiModelTemplate,
-            });
-            $('#model_electronhub_select').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getElectronHubModelTemplate,
-                matcher: textValueMatcher,
-            });
-            $('#model_chutes_select').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getChutesModelTemplate,
-                matcher: textValueMatcher,
-            });
-            $('#model_nanogpt_select').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getNanoGptModelTemplate,
-                matcher: textValueMatcher,
-            });
+            const SELECT2_MODEL_CONTROLS = [
+                ['#model_openrouter_select', getOpenRouterModelTemplate, textValueMatcher],
+                ['#model_aimlapi_select', getAimlapiModelTemplate, undefined],
+                ['#model_electronhub_select', getElectronHubModelTemplate, textValueMatcher],
+                ['#model_chutes_select', getChutesModelTemplate, textValueMatcher],
+                ['#model_nanogpt_select', getNanoGptModelTemplate, textValueMatcher],
+            ];
+            for (const [selector, templateResult, matcher] of SELECT2_MODEL_CONTROLS) {
+                const opts = {
+                    placeholder: t`Select a model`,
+                    searchInputPlaceholder: t`Search models...`,
+                    searchInputCssClass: 'text_pole',
+                    width: '100%',
+                    templateResult,
+                };
+                if (matcher) opts.matcher = matcher;
+                $(selector).select2(opts);
+            }
         }
         syncOpenAIDomInScope(panel);
     });

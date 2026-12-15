@@ -1,41 +1,26 @@
-import { getRequestHeaders } from '../../../script.js';
 import { POPUP_TYPE, callGenericPopup } from '../../popup.js';
 import { splitRecursive } from '../../utils.js';
-import { getPreviewString, saveTtsProviderSettings } from './index.js';
-import { initVoiceMap } from './index.js';
+import { getPreviewString, initVoiceMap, saveTtsProviderSettings } from './index.js';
+import { BaseTtsProvider } from './tts-provider-base.js';
 
 export { NovelTtsProvider };
 
-class NovelTtsProvider {
-    //########//
-    // Config //
-    //########//
+const NOVEL_VOICES = [
+    'Ligeia', 'Aini', 'Orea', 'Claea', 'Lim', 'Aurae', 'Naia', 'Aulon', 'Elei', 'Ogma', 'Raid', 'Pega', 'Lam',
+];
 
-    settings;
-    voices = [];
-    separator = ' . ';
-    audioElement = document.createElement('audio');
-
+class NovelTtsProvider extends BaseTtsProvider {
     defaultSettings = {
         voiceMap: {},
         customVoices: [],
     };
 
-    /**
-     * Perform any text processing before passing to TTS engine.
-     * @param {string} text Input text
-     * @returns {string} Processed text
-     */
     processText(text) {
-        // Novel reads tilde as a word. Replace with full stop
-        text = text.replace(/~/g, '.');
-        // Novel reads asterisk as a word. Remove it
-        text = text.replace(/\*/g, '');
-        return text;
+        return text.replace(/~/g, '.').replace(/\*/g, '');
     }
 
     get settingsHtml() {
-        let html = `
+        return `
         <div class="novel_tts_hints">
             <div>Use NovelAI's TTS engine.</div>
             <div>
@@ -46,170 +31,71 @@ class NovelTtsProvider {
         </div>
         <label for="tts-novel-custom-voices-add">Custom Voices</label>
         <div class="tts_custom_voices">
-            <select id="tts-novel-custom-voices-select"><select>
+            <select id="tts-novel-custom-voices-select"></select>
             <i id="tts-novel-custom-voices-add" class="tts-button fa-solid fa-plus fa-xl success" title="Add"></i>
             <i id="tts-novel-custom-voices-delete" class="tts-button fa-solid fa-xmark fa-xl failure" title="Delete"></i>
-        </div>
-        `;
-        return html;
+        </div>`;
     }
 
-
-    // Add a new Novel custom voice to provider
     async addCustomVoice() {
-        const voiceName = await callGenericPopup('Custom Voice name:',  POPUP_TYPE.INPUT);
+        const voiceName = await callGenericPopup('Custom Voice name:', POPUP_TYPE.INPUT);
         this.settings.customVoices.push(voiceName);
         this.populateCustomVoices();
-        initVoiceMap(); // Update TTS extension voiceMap
+        initVoiceMap();
         saveTtsProviderSettings();
     }
 
-    // Delete selected custom voice from provider
     deleteCustomVoice() {
         const selected = $('#tts-novel-custom-voices-select').find(':selected').val();
         const voiceIndex = this.settings.customVoices.indexOf(selected);
-
-        if (voiceIndex !== -1) {
-            this.settings.customVoices.splice(voiceIndex, 1);
-        }
+        if (voiceIndex !== -1) this.settings.customVoices.splice(voiceIndex, 1);
         this.populateCustomVoices();
-        initVoiceMap(); // Update TTS extension voiceMap
+        initVoiceMap();
         saveTtsProviderSettings();
     }
 
-    // Create the UI dropdown list of voices in provider
     populateCustomVoices() {
-        let voiceSelect = $('#tts-novel-custom-voices-select');
-        voiceSelect.empty();
-        this.settings.customVoices.forEach(voice => {
-            voiceSelect.append(`<option>${voice}</option>`);
-        });
+        const voiceSelect = $('#tts-novel-custom-voices-select').empty();
+        this.settings.customVoices.forEach(voice => voiceSelect.append(`<option>${voice}</option>`));
     }
 
     async loadSettings(settings) {
-        // Populate Provider UI given input settings
-        if (Object.keys(settings).length == 0) {
-            console.info('Using default TTS Provider settings');
-        }
-        $('#tts-novel-custom-voices-add').on('click', () => (this.addCustomVoice()));
-        $('#tts-novel-custom-voices-delete').on('click', () => (this.deleteCustomVoice()));
-
-        // Only accept keys defined in defaultSettings
-        this.settings = this.defaultSettings;
-
-        for (const key in settings) {
-            if (key in this.settings) {
-                this.settings[key] = settings[key];
-            } else {
-                throw `Invalid setting passed to TTS Provider: ${key}`;
-            }
-        }
-
+        this.mergeSettings(settings);
+        $('#tts-novel-custom-voices-add').on('click', () => this.addCustomVoice());
+        $('#tts-novel-custom-voices-delete').on('click', () => this.deleteCustomVoice());
         this.populateCustomVoices();
         await this.checkReady();
         console.debug('NovelTTS: Settings loaded');
     }
 
-    // Perform a simple readiness check by trying to fetch voiceIds
-    // Doesnt really do much for Novel, not seeing a good way to test this at the moment.
-    async checkReady() {
-        await this.fetchTtsVoiceObjects();
-    }
-
-    async onRefreshClick() {
-        return;
-    }
-
-    //#################//
-    //  TTS Interfaces //
-    //#################//
+    async onRefreshClick() { return; }
 
     async getVoice(voiceName) {
-        if (!voiceName) {
-            throw 'TTS Voice name not provided';
-        }
-
+        if (!voiceName) throw 'TTS Voice name not provided';
         return { name: voiceName, voice_id: voiceName, lang: 'en-US', preview_url: false };
     }
 
-    /**
-     * Generate TTS audio for the given text using the specified voice.
-     * @param {string} text Text to generate
-     * @param {string} voiceId Voice ID
-     * @returns {AsyncGenerator<Response>} Audio response generator
-     */
     generateTts(text, voiceId) {
         return this.fetchTtsGeneration(text, voiceId);
     }
 
-    //###########//
-    // API CALLS //
-    //###########//
     async fetchTtsVoiceObjects() {
-        let voices = [
-            { name: 'Ligeia', voice_id: 'Ligeia', lang: 'en-US', preview_url: false },
-            { name: 'Aini', voice_id: 'Aini', lang: 'en-US', preview_url: false },
-            { name: 'Orea', voice_id: 'Orea', lang: 'en-US', preview_url: false },
-            { name: 'Claea', voice_id: 'Claea', lang: 'en-US', preview_url: false },
-            { name: 'Lim', voice_id: 'Lim', lang: 'en-US', preview_url: false },
-            { name: 'Aurae', voice_id: 'Aurae', lang: 'en-US', preview_url: false },
-            { name: 'Naia', voice_id: 'Naia', lang: 'en-US', preview_url: false },
-            { name: 'Aulon', voice_id: 'Aulon', lang: 'en-US', preview_url: false },
-            { name: 'Elei', voice_id: 'Elei', lang: 'en-US', preview_url: false },
-            { name: 'Ogma', voice_id: 'Ogma', lang: 'en-US', preview_url: false },
-            { name: 'Raid', voice_id: 'Raid', lang: 'en-US', preview_url: false },
-            { name: 'Pega', voice_id: 'Pega', lang: 'en-US', preview_url: false },
-            { name: 'Lam', voice_id: 'Lam', lang: 'en-US', preview_url: false },
-        ];
-
-        // Add in custom voices to the map
-        let addVoices = this.settings.customVoices.map(voice =>
-            ({ name: voice, voice_id: voice, lang: 'en-US', preview_url: false }),
-        );
-        voices = voices.concat(addVoices);
-
-        return voices;
+        return [...NOVEL_VOICES, ...this.settings.customVoices].map(name => ({
+            name,
+            voice_id: name,
+            lang: 'en-US',
+            preview_url: false,
+        }));
     }
 
-
     async previewTtsVoice(id) {
-        this.audioElement.pause();
-        this.audioElement.currentTime = 0;
-
-        const text = getPreviewString('en-US');
-        for await (const response of this.generateTts(text, id)) {
-            const audio = await response.blob();
-            const url = URL.createObjectURL(audio);
-            await new Promise(resolve => {
-                const audioElement = new Audio();
-                audioElement.src = url;
-                audioElement.play();
-                audioElement.onended = () => resolve();
-            });
-            URL.revokeObjectURL(url);
-        }
+        await this.playAudioGenerator(this.generateTts(getPreviewString('en-US'), id));
     }
 
     async* fetchTtsGeneration(inputText, voiceId) {
-        const MAX_LENGTH = 1000;
         console.info(`Generating new TTS for voice_id ${voiceId}`);
-        const chunks = splitRecursive(inputText, MAX_LENGTH);
-        for (const chunk of chunks) {
-            const response = await fetch('/api/novelai/generate-voice',
-                {
-                    method: 'POST',
-                    headers: getRequestHeaders(),
-                    body: JSON.stringify({
-                        'text': chunk,
-                        'voice': voiceId,
-                    }),
-                },
-            );
-            if (!response.ok) {
-                toastr.error(response.statusText, 'TTS Generation Failed');
-                throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-            }
-            yield response;
+        for (const chunk of splitRecursive(inputText, 1000)) {
+            yield await this.postTtsApi('/api/novelai/generate-voice', { text: chunk, voice: voiceId });
         }
     }
 }

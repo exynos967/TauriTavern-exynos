@@ -12,15 +12,17 @@ import { textValueMatcher } from './utils.js';
 import { getNanoGptModelProviders, getOpenRouterModelProviders, getOpenRouterProviders } from '../tauri-bridge.js';
 import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
-let mancerModels = [];
-let togetherModels = [];
-let infermaticAIModels = [];
-let dreamGenModels = [];
-let vllmModels = [];
-let aphroditeModels = [];
+const providerModelLists = {
+    mancer: [],
+    togetherai: [],
+    infermaticai: [],
+    dreamgen: [],
+    vllm: [],
+    aphrodite: [],
+    tabby: [],
+    llamacpp: [],
+};
 let featherlessModels = [];
-let tabbyModels = [];
-let llamacppModels = [];
 export let openRouterModels = [];
 
 // Model select handlers normally reconnect immediately; profile replay defers that to the final validation.
@@ -177,127 +179,95 @@ export function updateModelProvidersWarning(selector) {
     $(warning).toggleClass('displayNone', !unserved || fallsBack);
 }
 
-export async function loadOllamaModels(data) {
+/**
+ * Generic table-driven loader for text-completion provider model dropdowns.
+ * @param {object} cfg
+ * @param {string} cfg.label
+ * @param {string} cfg.select
+ * @param {string} cfg.settingKey
+ * @param {string} [cfg.storeKey]
+ * @param {'id' | 'name' | null} [cfg.sortBy]
+ * @param {boolean} [cfg.prependEmpty]
+ * @param {(model: any) => boolean} [cfg.filter]
+ * @param {(model: any) => string} [cfg.getText]
+ * @param {(models: any[]) => void} [cfg.onStore]
+ * @param {() => void} [cfg.onAfter]
+ * @param {any} data
+ */
+function populateTextGenModelSelect(cfg, data) {
     if (!Array.isArray(data)) {
-        console.error('Invalid Ollama models data', data);
+        console.error(`Invalid ${cfg.label} models data`, data);
         return;
     }
 
-    if (!data.find(x => x.id === textgen_settings.ollama_model)) {
-        textgen_settings.ollama_model = data[0]?.id || '';
+    if (cfg.sortBy === 'id') {
+        data.sort((a, b) => a.id.localeCompare(b.id));
+    } else if (cfg.sortBy === 'name') {
+        data.sort((a, b) => a.name.localeCompare(b.name));
     }
 
-    $('#ollama_model').empty();
+    if (cfg.prependEmpty) {
+        data.unshift({ id: '' });
+    }
+
+    if (cfg.storeKey) {
+        providerModelLists[cfg.storeKey] = data;
+    }
+    cfg.onStore?.(data);
+
+    if (!data.find(x => x.id === textgen_settings[cfg.settingKey])) {
+        textgen_settings[cfg.settingKey] = data[0]?.id || '';
+    }
+
+    const $select = $(cfg.select).empty();
+    const getText = cfg.getText || (m => m.id);
     for (const model of data) {
+        if (cfg.filter && !cfg.filter(model)) {
+            continue;
+        }
         const option = document.createElement('option');
         option.value = model.id;
-        option.text = model.name;
-        option.selected = model.id === textgen_settings.ollama_model;
-        $('#ollama_model').append(option);
+        option.text = getText(model);
+        option.selected = model.id === textgen_settings[cfg.settingKey];
+        $select.append(option);
     }
+
+    cfg.onAfter?.();
+}
+
+export async function loadOllamaModels(data) {
+    populateTextGenModelSelect({ label: 'Ollama', select: '#ollama_model', settingKey: 'ollama_model', getText: m => m.name }, data);
 }
 
 export async function loadTabbyModels(data) {
-    if (!Array.isArray(data)) {
-        console.error('Invalid Tabby models data', data);
-        return;
-    }
-
-    tabbyModels = data;
-    tabbyModels.sort((a, b) => a.id.localeCompare(b.id));
-    tabbyModels.unshift({ id: '' });
-
-    if (!tabbyModels.find(x => x.id === textgen_settings.tabby_model)) {
-        textgen_settings.tabby_model = tabbyModels[0]?.id || '';
-    }
-
-    $('#tabby_model').empty();
-    for (const model of tabbyModels) {
-        const option = document.createElement('option');
-        option.value = model.id;
-        option.text = model.id;
-        option.selected = model.id === textgen_settings.tabby_model;
-        $('#tabby_model').append(option);
-    }
+    populateTextGenModelSelect({ label: 'Tabby', select: '#tabby_model', settingKey: 'tabby_model', storeKey: 'tabby', sortBy: 'id', prependEmpty: true }, data);
 }
 
 export async function loadLlamaCppModels(data) {
-    if (!Array.isArray(data)) {
-        console.error('Invalid llama.cpp models data', data);
-        return;
-    }
-
-    llamacppModels = data;
-    llamacppModels.sort((a, b) => a.id.localeCompare(b.id));
-    llamacppModels.unshift({ id: '' });
-
-    if (!llamacppModels.find(x => x.id === textgen_settings.llamacpp_model)) {
-        textgen_settings.llamacpp_model = llamacppModels[0]?.id || '';
-    }
-
-    $('#llamacpp_model').empty();
-    for (const model of llamacppModels) {
-        const option = document.createElement('option');
-        option.value = model.id;
-        option.text = model.id;
-        option.selected = model.id === textgen_settings.llamacpp_model;
-        $('#llamacpp_model').append(option);
-    }
+    populateTextGenModelSelect({ label: 'llama.cpp', select: '#llamacpp_model', settingKey: 'llamacpp_model', storeKey: 'llamacpp', sortBy: 'id', prependEmpty: true }, data);
 }
 
 export async function loadTogetherAIModels(data) {
-    if (!Array.isArray(data)) {
-        console.error('Invalid Together AI models data', data);
-        return;
-    }
-
-    data.sort((a, b) => a.id.localeCompare(b.id));
-    togetherModels = data;
-
-    if (!data.find(x => x.id === textgen_settings.togetherai_model)) {
-        textgen_settings.togetherai_model = data[0]?.id || '';
-    }
-
-    $('#model_togetherai_select').empty();
-    for (const model of data) {
-        // Hey buddy, I think you've got the wrong door.
-        if (model.type === 'image') {
-            continue;
-        }
-
-        const option = document.createElement('option');
-        option.value = model.id;
-        option.text = model.display_name;
-        option.selected = model.id === textgen_settings.togetherai_model;
-        $('#model_togetherai_select').append(option);
-    }
+    populateTextGenModelSelect({
+        label: 'Together AI',
+        select: '#model_togetherai_select',
+        settingKey: 'togetherai_model',
+        storeKey: 'togetherai',
+        sortBy: 'id',
+        filter: m => m.type !== 'image',
+        getText: m => m.display_name,
+    }, data);
 }
 
 export async function loadInfermaticAIModels(data) {
-    if (!Array.isArray(data)) {
-        console.error('Invalid Infermatic AI models data', data);
-        return;
-    }
-
-    data.sort((a, b) => a.id.localeCompare(b.id));
-    infermaticAIModels = data;
-
-    if (!data.find(x => x.id === textgen_settings.infermaticai_model)) {
-        textgen_settings.infermaticai_model = data[0]?.id || '';
-    }
-
-    $('#model_infermaticai_select').empty();
-    for (const model of data) {
-        if (model.display_type === 'image') {
-            continue;
-        }
-
-        const option = document.createElement('option');
-        option.value = model.id;
-        option.text = model.id;
-        option.selected = model.id === textgen_settings.infermaticai_model;
-        $('#model_infermaticai_select').append(option);
-    }
+    populateTextGenModelSelect({
+        label: 'Infermatic AI',
+        select: '#model_infermaticai_select',
+        settingKey: 'infermaticai_model',
+        storeKey: 'infermaticai',
+        sortBy: 'id',
+        filter: m => m.display_type !== 'image',
+    }, data);
 }
 
 export function loadGenericModels(data) {
@@ -307,9 +277,7 @@ export function loadGenericModels(data) {
     }
 
     data.sort((a, b) => a.id.localeCompare(b.id));
-    const dataList = $('#generic_model_fill');
-    dataList.empty();
-
+    const dataList = $('#generic_model_fill').empty();
     for (const model of data) {
         const option = document.createElement('option');
         option.value = model.id;
@@ -319,123 +287,47 @@ export function loadGenericModels(data) {
 }
 
 export async function loadDreamGenModels(data) {
-    if (!Array.isArray(data)) {
-        console.error('Invalid DreamGen models data', data);
-        return;
-    }
-
-    dreamGenModels = data;
-
-    if (!data.find(x => x.id === textgen_settings.dreamgen_model)) {
-        textgen_settings.dreamgen_model = data[0]?.id || '';
-    }
-
-    $('#model_dreamgen_select').empty();
-    for (const model of data) {
-        if (model.display_type === 'image') {
-            continue;
-        }
-
-        const option = document.createElement('option');
-        option.value = model.id;
-        option.text = model.id;
-        option.selected = model.id === textgen_settings.dreamgen_model;
-        $('#model_dreamgen_select').append(option);
-    }
+    populateTextGenModelSelect({
+        label: 'DreamGen',
+        select: '#model_dreamgen_select',
+        settingKey: 'dreamgen_model',
+        storeKey: 'dreamgen',
+        filter: m => m.display_type !== 'image',
+    }, data);
 }
 
 export async function loadMancerModels(data) {
-    if (!Array.isArray(data)) {
-        console.error('Invalid Mancer models data', data);
-        return;
-    }
-
-    data.sort((a, b) => a.name.localeCompare(b.name));
-    mancerModels = data;
-
-    if (!data.find(x => x.id === textgen_settings.mancer_model)) {
-        textgen_settings.mancer_model = data[0]?.id || '';
-    }
-
-    $('#mancer_model').empty();
-    for (const model of data) {
-        const option = document.createElement('option');
-        option.value = model.id;
-        option.text = model.name;
-        option.selected = model.id === textgen_settings.mancer_model;
-        $('#mancer_model').append(option);
-    }
+    populateTextGenModelSelect({
+        label: 'Mancer',
+        select: '#mancer_model',
+        settingKey: 'mancer_model',
+        storeKey: 'mancer',
+        sortBy: 'name',
+        getText: m => m.name,
+    }, data);
 }
 
 export async function loadOpenRouterModels(data) {
-    if (!Array.isArray(data)) {
-        console.error('Invalid OpenRouter models data', data);
-        return;
-    }
-
-    data.sort((a, b) => a.name.localeCompare(b.name));
-    openRouterModels = data;
-
-    if (!data.find(x => x.id === textgen_settings.openrouter_model)) {
-        textgen_settings.openrouter_model = data[0]?.id || '';
-    }
-
-    $('#openrouter_model').empty();
-    for (const model of data) {
-        const option = document.createElement('option');
-        option.value = model.id;
-        option.text = model.name;
-        option.selected = model.id === textgen_settings.openrouter_model;
-        $('#openrouter_model').append(option);
-    }
-
-    // Calculate the cost of the selected model + update on settings change
-    calculateOpenRouterCost();
-    syncModelProviders('#openrouter_providers_text', textgen_settings.openrouter_model);
+    populateTextGenModelSelect({
+        label: 'OpenRouter',
+        select: '#openrouter_model',
+        settingKey: 'openrouter_model',
+        sortBy: 'name',
+        getText: m => m.name,
+        onStore: (models) => { openRouterModels = models; },
+        onAfter: () => {
+            calculateOpenRouterCost();
+            syncModelProviders('#openrouter_providers_text', textgen_settings.openrouter_model);
+        },
+    }, data);
 }
 
 export async function loadVllmModels(data) {
-    if (!Array.isArray(data)) {
-        console.error('Invalid vLLM models data', data);
-        return;
-    }
-
-    vllmModels = data;
-
-    if (!data.find(x => x.id === textgen_settings.vllm_model)) {
-        textgen_settings.vllm_model = data[0]?.id || '';
-    }
-
-    $('#vllm_model').empty();
-    for (const model of data) {
-        const option = document.createElement('option');
-        option.value = model.id;
-        option.text = model.id;
-        option.selected = model.id === textgen_settings.vllm_model;
-        $('#vllm_model').append(option);
-    }
+    populateTextGenModelSelect({ label: 'vLLM', select: '#vllm_model', settingKey: 'vllm_model', storeKey: 'vllm' }, data);
 }
 
 export async function loadAphroditeModels(data) {
-    if (!Array.isArray(data)) {
-        console.error('Invalid Aphrodite models data', data);
-        return;
-    }
-
-    aphroditeModels = data;
-
-    if (!data.find(x => x.id === textgen_settings.aphrodite_model)) {
-        textgen_settings.aphrodite_model = data[0]?.id || '';
-    }
-
-    $('#aphrodite_model').empty();
-    for (const model of data) {
-        const option = document.createElement('option');
-        option.value = model.id;
-        option.text = model.id;
-        option.selected = model.id === textgen_settings.aphrodite_model;
-        $('#aphrodite_model').append(option);
-    }
+    populateTextGenModelSelect({ label: 'Aphrodite', select: '#aphrodite_model', settingKey: 'aphrodite_model', storeKey: 'aphrodite' }, data);
 }
 
 export async function loadFeatherlessModels(data) {
@@ -700,88 +592,24 @@ onDrawerHydrated('rm_api_block', function () {
         this.setAttribute('aria-pressed', String(featherlessIsGridView));
     });
 });
-function onMancerModelSelect() {
-    const modelId = String($('#mancer_model').val());
-    textgen_settings.mancer_model = modelId;
-    reconnectTextGenIfValidationAllowed();
-
-    const limits = mancerModels.find(x => x.id === modelId)?.limits;
-    applyModelContextLength(limits.context);
-}
-
-function onTogetherModelSelect() {
-    const modelName = String($('#model_togetherai_select').val());
-    textgen_settings.togetherai_model = modelName;
-    reconnectTextGenIfValidationAllowed();
-    const model = togetherModels.find(x => x.id === modelName);
-    applyModelContextLength(model.context_length);
-}
-
-function onInfermaticAIModelSelect() {
-    const modelName = String($('#model_infermaticai_select').val());
-    textgen_settings.infermaticai_model = modelName;
-    reconnectTextGenIfValidationAllowed();
-    const model = infermaticAIModels.find(x => x.id === modelName);
-    applyModelContextLength(model.context_length);
-}
-
-function onDreamGenModelSelect() {
-    const modelName = String($('#model_dreamgen_select').val());
-    textgen_settings.dreamgen_model = modelName;
-    reconnectTextGenIfValidationAllowed();
-    // TODO(DreamGen): Consider retuning max_tokens from API and setting it here.
-}
-
-function onOllamaModelSelect() {
-    const modelId = String($('#ollama_model').val());
-    textgen_settings.ollama_model = modelId;
-    reconnectTextGenIfValidationAllowed();
-}
-
-function onTabbyModelSelect() {
-    const modelId = String($('#tabby_model').val());
-    textgen_settings.tabby_model = modelId;
-    reconnectTextGenIfValidationAllowed();
-}
-
-function onLlamaCppModelSelect() {
-    const modelId = String($('#llamacpp_model').val());
-    textgen_settings.llamacpp_model = modelId;
-    reconnectTextGenIfValidationAllowed();
-}
-
-function onOpenRouterModelSelect() {
-    const modelId = String($('#openrouter_model').val());
-    textgen_settings.openrouter_model = modelId;
-    reconnectTextGenIfValidationAllowed();
-    const model = openRouterModels.find(x => x.id === modelId);
-    syncModelProviders('#openrouter_providers_text', modelId);
-    applyModelContextLength(model.context_length);
-}
-
-function onVllmModelSelect() {
-    const modelId = String($('#vllm_model').val());
-    textgen_settings.vllm_model = modelId;
-    reconnectTextGenIfValidationAllowed();
-}
-
-function onAphroditeModelSelect() {
-    const modelId = String($('#aphrodite_model').val());
-    textgen_settings.aphrodite_model = modelId;
-    reconnectTextGenIfValidationAllowed();
+function createIdModelTemplate(getModels) {
+    return function (option) {
+        const model = getModels().find(x => x.id === option?.element?.value);
+        if (!option.id || !model) {
+            return option.text;
+        }
+        return $((`<div class="flex-container flexFlowColumn"><div><strong>${DOMPurify.sanitize(model.id)}</strong></div></div>`));
+    };
 }
 
 function getMancerModelTemplate(option) {
-    const model = mancerModels.find(x => x.id === option?.element?.value);
-
+    const model = providerModelLists.mancer.find(x => x.id === option?.element?.value);
     if (!option.id || !model) {
         return option.text;
     }
-
     const creditsPerPrompt = (model.limits?.context - model.limits?.completion) * model.pricing?.prompt;
     const creditsPerCompletion = model.limits?.completion * model.pricing?.completion;
     const creditsTotal = Math.round(creditsPerPrompt + creditsPerCompletion).toFixed(0);
-
     return $((`
         <div class="flex-container flexFlowColumn">
             <div><strong>${DOMPurify.sanitize(model.name)}</strong> | <span>${model.limits?.context} ctx</span> / <span>${model.limits?.completion} res</span> | <small>Credits per request (max): ${creditsTotal}</small></div>
@@ -790,12 +618,10 @@ function getMancerModelTemplate(option) {
 }
 
 function getTogetherModelTemplate(option) {
-    const model = togetherModels.find(x => x.id === option?.element?.value);
-
+    const model = providerModelLists.togetherai.find(x => x.id === option?.element?.value);
     if (!option.id || !model) {
         return option.text;
     }
-
     return $((`
         <div class="flex-container flexFlowColumn">
             <div><strong>${DOMPurify.sanitize(model.id)}</strong> | <span>${model.context_length || '???'} tokens</span></div>
@@ -804,46 +630,14 @@ function getTogetherModelTemplate(option) {
     `));
 }
 
-function getInfermaticAIModelTemplate(option) {
-    const model = infermaticAIModels.find(x => x.id === option?.element?.value);
-
-    if (!option.id || !model) {
-        return option.text;
-    }
-
-    return $((`
-        <div class="flex-container flexFlowColumn">
-            <div><strong>${DOMPurify.sanitize(model.id)}</strong></div>
-        </div>
-    `));
-}
-
-function getDreamGenModelTemplate(option) {
-    const model = dreamGenModels.find(x => x.id === option?.element?.value);
-
-    if (!option.id || !model) {
-        return option.text;
-    }
-
-    return $((`
-        <div class="flex-container flexFlowColumn">
-            <div><strong>${DOMPurify.sanitize(model.id)}</strong></div>
-        </div>
-    `));
-}
-
 function getOpenRouterModelTemplate(option) {
     const model = openRouterModels.find(x => x.id === option?.element?.value);
-
     if (!option.id || !model) {
         return option.text;
     }
-
-    let tokens_dollar = Number(1 / (1000 * model.pricing?.prompt));
-    let tokens_rounded = (Math.round(tokens_dollar * 1000) / 1000).toFixed(0);
-
+    const tokens_dollar = Number(1 / (1000 * model.pricing?.prompt));
+    const tokens_rounded = (Math.round(tokens_dollar * 1000) / 1000).toFixed(0);
     const price = 0 === Number(model.pricing?.prompt) ? 'Free' : `${tokens_rounded}k t/$ `;
-
     return $((`
         <div class="flex-container flexFlowColumn" title="${DOMPurify.sanitize(model.id)}">
             <div><strong>${DOMPurify.sanitize(model.name)}</strong> | ${model.context_length} ctx | <small>${price}</small></div>
@@ -851,33 +645,66 @@ function getOpenRouterModelTemplate(option) {
     `));
 }
 
-function getVllmModelTemplate(option) {
-    const model = vllmModels.find(x => x.id === option?.element?.value);
-
-    if (!option.id || !model) {
-        return option.text;
-    }
-
-    return $((`
-        <div class="flex-container flexFlowColumn">
-            <div><strong>${DOMPurify.sanitize(model.id)}</strong></div>
-        </div>
-    `));
-}
-
-function getAphroditeModelTemplate(option) {
-    const model = aphroditeModels.find(x => x.id === option?.element?.value);
-
-    if (!option.id || !model) {
-        return option.text;
-    }
-
-    return $((`
-        <div class="flex-container flexFlowColumn">
-            <div><strong>${DOMPurify.sanitize(model.id)}</strong></div>
-        </div>
-    `));
-}
+const TEXTGEN_MODEL_SELECT_SPECS = [
+    {
+        select: '#mancer_model',
+        settingKey: 'mancer_model',
+        onSelect: (id) => applyModelContextLength(providerModelLists.mancer.find(x => x.id === id)?.limits.context),
+        select2: { templateResult: getMancerModelTemplate },
+    },
+    {
+        select: '#model_togetherai_select',
+        settingKey: 'togetherai_model',
+        onSelect: (id) => applyModelContextLength(providerModelLists.togetherai.find(x => x.id === id).context_length),
+        select2: { templateResult: getTogetherModelTemplate },
+    },
+    {
+        select: '#model_infermaticai_select',
+        settingKey: 'infermaticai_model',
+        onSelect: (id) => applyModelContextLength(providerModelLists.infermaticai.find(x => x.id === id).context_length),
+        select2: { templateResult: createIdModelTemplate(() => providerModelLists.infermaticai) },
+    },
+    {
+        select: '#model_dreamgen_select',
+        settingKey: 'dreamgen_model',
+        select2: { templateResult: createIdModelTemplate(() => providerModelLists.dreamgen) },
+    },
+    {
+        select: '#ollama_model',
+        settingKey: 'ollama_model',
+        select2: {},
+    },
+    {
+        select: '#tabby_model',
+        settingKey: 'tabby_model',
+        select2: { placeholderLoaded: true, allowClear: true },
+    },
+    {
+        select: '#llamacpp_model',
+        settingKey: 'llamacpp_model',
+        select2: { placeholderLoaded: true, allowClear: true },
+    },
+    {
+        select: '#openrouter_model',
+        settingKey: 'openrouter_model',
+        onSelect: (id) => {
+            const model = openRouterModels.find(x => x.id === id);
+            syncModelProviders('#openrouter_providers_text', id);
+            applyModelContextLength(model.context_length);
+        },
+        select2: { templateResult: getOpenRouterModelTemplate, matcher: textValueMatcher },
+    },
+    {
+        select: '#vllm_model',
+        settingKey: 'vllm_model',
+        select2: { templateResult: createIdModelTemplate(() => providerModelLists.vllm) },
+    },
+    {
+        select: '#aphrodite_model',
+        settingKey: 'aphrodite_model',
+        select2: { templateResult: createIdModelTemplate(() => providerModelLists.aphrodite) },
+    },
+];
 
 async function downloadOllamaModel() {
     try {
@@ -1044,7 +871,7 @@ export function getCurrentOpenRouterModelTokenizer() {
 
 export function getCurrentDreamGenModelTokenizer() {
     const modelId = textgen_settings.dreamgen_model;
-    const model = dreamGenModels.find(x => x.id === modelId);
+    const model = providerModelLists.dreamgen.find(x => x.id === modelId);
     if (model.id.startsWith('lucid-v1-medium') || model.id.startsWith('lucid-v1-base')) {
         return tokenizers.MISTRAL;
     } else if (model.id.startsWith('lucid-v1-extra-large') || model.id.startsWith('lucid-v1-max')) {
@@ -1056,94 +883,32 @@ export function getCurrentDreamGenModelTokenizer() {
 
 export function initTextGenModels() {
     onDrawerHydrated('rm_api_block', () => {
-        $('#mancer_model').on('change', onMancerModelSelect);
-        $('#model_togetherai_select').on('change', onTogetherModelSelect);
-        $('#model_infermaticai_select').on('change', onInfermaticAIModelSelect);
-        $('#model_dreamgen_select').on('change', onDreamGenModelSelect);
-        $('#ollama_model').on('change', onOllamaModelSelect);
-        $('#openrouter_model').on('change', onOpenRouterModelSelect);
+        for (const spec of TEXTGEN_MODEL_SELECT_SPECS) {
+            $(spec.select).on('change', () => {
+                const modelId = String($(spec.select).val());
+                textgen_settings[spec.settingKey] = modelId;
+                reconnectTextGenIfValidationAllowed();
+                spec.onSelect?.(modelId);
+            });
+        }
         $('#ollama_download_model').on('click', downloadOllamaModel);
-        $('#vllm_model').on('change', onVllmModelSelect);
-        $('#aphrodite_model').on('change', onAphroditeModelSelect);
         $('#tabby_download_model').on('click', downloadTabbyModel);
-        $('#tabby_model').on('change', onTabbyModelSelect);
-        $('#llamacpp_model').on('change', onLlamaCppModelSelect);
         $('#featherless_model').on('change', () => onFeatherlessModelSelect(String($('#featherless_model').val())));
 
         const providersSelect = $('.openrouter_providers');
         const nanoGptProvidersSelect = $('#nanogpt_provider');
 
         if (!isMobile()) {
-            $('#mancer_model').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getMancerModelTemplate,
-            });
-            $('#model_togetherai_select').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getTogetherModelTemplate,
-            });
-            $('#ollama_model').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-            });
-            $('#tabby_model').select2({
-                placeholder: t`[Currently loaded]`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                allowClear: true,
-            });
-            $('#llamacpp_model').select2({
-                placeholder: t`[Currently loaded]`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                allowClear: true,
-            });
-            $('#model_infermaticai_select').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getInfermaticAIModelTemplate,
-            });
-            $('#model_dreamgen_select').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getDreamGenModelTemplate,
-            });
-            $('#openrouter_model').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getOpenRouterModelTemplate,
-                matcher: textValueMatcher,
-            });
-            $('#vllm_model').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getVllmModelTemplate,
-            });
-            $('#aphrodite_model').select2({
-                placeholder: t`Select a model`,
-                searchInputPlaceholder: t`Search models...`,
-                searchInputCssClass: 'text_pole',
-                width: '100%',
-                templateResult: getAphroditeModelTemplate,
-            });
+            for (const spec of TEXTGEN_MODEL_SELECT_SPECS) {
+                const { placeholderLoaded, ...extra } = spec.select2;
+                $(spec.select).select2({
+                    placeholder: placeholderLoaded ? t`[Currently loaded]` : t`Select a model`,
+                    searchInputPlaceholder: t`Search models...`,
+                    searchInputCssClass: 'text_pole',
+                    width: '100%',
+                    ...extra,
+                });
+            }
             $('.openrouter_quantizations').select2({
                 closeOnSelect: false,
                 placeholder: t`Select quantizations. No selection = all quantizations.`,

@@ -1,14 +1,42 @@
-import { event_types, eventSource, getRequestHeaders } from '../../../script.js';
+import { getRequestHeaders } from '../../../script.js';
 import { SECRET_KEYS, secret_state } from '../../secrets.js';
-import { getPreviewString, saveTtsProviderSettings } from './index.js';
+import { getPreviewString } from './index.js';
+import { BaseTtsProvider } from './tts-provider-base.js';
 
 export { ChutesTtsProvider };
 
-class ChutesTtsProvider {
-    settings;
-    voices = [];
+const KOKORO_VOICES = [
+    ['af_alloy', 'Alloy (Female)', 'en-US'], ['af_aoede', 'Aoede (Female)', 'en-US'],
+    ['af_bella', 'Bella (Female)', 'en-US'], ['af_heart', 'Heart (Female) - Default', 'en-US'],
+    ['af_jessica', 'Jessica (Female)', 'en-US'], ['af_kore', 'Kore (Female)', 'en-US'],
+    ['af_nicole', 'Nicole (Female)', 'en-US'], ['af_nova', 'Nova (Female)', 'en-US'],
+    ['af_river', 'River (Female)', 'en-US'], ['af_sarah', 'Sarah (Female)', 'en-US'],
+    ['af_sky', 'Sky (Female)', 'en-US'], ['am_adam', 'Adam (Male)', 'en-US'],
+    ['am_echo', 'Echo (Male)', 'en-US'], ['am_eric', 'Eric (Male)', 'en-US'],
+    ['am_fenrir', 'Fenrir (Male)', 'en-US'], ['am_liam', 'Liam (Male)', 'en-US'],
+    ['am_michael', 'Michael (Male)', 'en-US'], ['am_onyx', 'Onyx (Male)', 'en-US'],
+    ['am_puck', 'Puck (Male)', 'en-US'], ['am_santa', 'Santa (Male)', 'en-US'],
+    ['bf_alice', 'Alice (British Female)', 'en-GB'], ['bf_emma', 'Emma (British Female)', 'en-GB'],
+    ['bf_isabella', 'Isabella (British Female)', 'en-GB'], ['bf_lily', 'Lily (British Female)', 'en-GB'],
+    ['bm_daniel', 'Daniel (British Male)', 'en-GB'], ['bm_fable', 'Fable (British Male)', 'en-GB'],
+    ['bm_george', 'George (British Male)', 'en-GB'], ['bm_lewis', 'Lewis (British Male)', 'en-GB'],
+    ['ef_dora', 'Dora (European Female)', 'es-ES'], ['em_alex', 'Alex (European Male)', 'es-ES'],
+    ['em_santa', 'Santa (European Male)', 'es-ES'], ['ff_siwis', 'Siwis (French Female)', 'fr-FR'],
+    ['hf_alpha', 'Alpha (Hindi Female)', 'hi-IN'], ['hf_beta', 'Beta (Hindi Female)', 'hi-IN'],
+    ['hm_omega', 'Omega (Hindi Male)', 'hi-IN'], ['hm_psi', 'Psi (Hindi Male)', 'hi-IN'],
+    ['if_sara', 'Sara (Italian Female)', 'it-IT'], ['im_nicola', 'Nicola (Italian Male)', 'it-IT'],
+    ['jf_alpha', 'Alpha (Japanese Female)', 'ja-JP'], ['jf_gongitsune', 'Gongitsune (Japanese Female)', 'ja-JP'],
+    ['jf_nezumi', 'Nezumi (Japanese Female)', 'ja-JP'], ['jf_tebukuro', 'Tebukuro (Japanese Female)', 'ja-JP'],
+    ['jm_kumo', 'Kumo (Japanese Male)', 'ja-JP'], ['pf_dora', 'Dora (Portuguese Female)', 'pt-PT'],
+    ['pm_alex', 'Alex (Portuguese Male)', 'pt-PT'], ['pm_santa', 'Santa (Portuguese Male)', 'pt-PT'],
+    ['zf_xiaobei', 'Xiaobei (Chinese Female)', 'zh-CN'], ['zf_xiaoni', 'Xiaoni (Chinese Female)', 'zh-CN'],
+    ['zf_xiaoxiao', 'Xiaoxiao (Chinese Female)', 'zh-CN'], ['zf_xiaoyi', 'Xiaoyi (Chinese Female)', 'zh-CN'],
+    ['zm_yunjian', 'Yunjian (Chinese Male)', 'zh-CN'], ['zm_yunxi', 'Yunxi (Chinese Male)', 'zh-CN'],
+    ['zm_yunxia', 'Yunxia (Chinese Male)', 'zh-CN'], ['zm_yunyang', 'Yunyang (Chinese Male)', 'zh-CN'],
+].map(([voice_id, name, lang]) => ({ name, voice_id, lang }));
+
+class ChutesTtsProvider extends BaseTtsProvider {
     models = [];
-    separator = ' . ';
 
     defaultSettings = {
         voiceMap: {},
@@ -16,188 +44,53 @@ class ChutesTtsProvider {
         speed: 1,
     };
 
-    get settingsHtml() {
-        let html = `
-        <div class="flex-container alignItemsCenter">
-            <div class="flex1">Chutes TTS API</div>
-            <div id="chutes_tts_key" class="menu_button menu_button_icon manage-api-keys" data-key="api_key_chutes">
-                <i class="fa-solid fa-key"></i>
-                <span>API Key</span>
-            </div>
-        </div>
-        <div class="flex-container flexFlowColumn">
-            <div class="flex1">
-                <label for="chutes_tts_model">Model</label>
-                <select id="chutes_tts_model" class="text_pole"></select>
-            </div>
-            <div>
-                <label for="chutes_tts_speed">Speed <span id="chutes_tts_speed_output"></span></label>
-                <input type="range" id="chutes_tts_speed" value="1" min="0.25" max="3" step="0.05">
-            </div>
-        </div>`;
-        return html;
-    }
-
-    constructor() {
-        this.handler = async function (/** @type {string} */ key) {
-            if (key !== SECRET_KEYS.CHUTES) return;
-            $('#chutes_tts_key').toggleClass('success', !!secret_state[SECRET_KEYS.CHUTES]);
-            await this.onRefreshClick();
-        }.bind(this);
-    }
-
-    dispose() {
-        [event_types.SECRET_WRITTEN, event_types.SECRET_DELETED, event_types.SECRET_ROTATED].forEach(event => {
-            eventSource.removeListener(event, this.handler);
-        });
-    }
-
-    onSettingsChange() {
-        this.settings.model = $('#chutes_tts_model').val();
-        this.settings.speed = Number($('#chutes_tts_speed').val());
-        saveTtsProviderSettings();
+    get fieldsSchema() {
+        return [
+            { type: 'secret', id: 'chutes_tts_key', dataKey: 'api_key_chutes', leftText: 'Chutes TTS API' },
+            {
+                type: 'section',
+                className: 'flex-container flexFlowColumn',
+                fields: [
+                    { type: 'select', id: 'chutes_tts_model', key: 'model', label: 'Model', inputClass: 'text_pole', wrap: 'flex1', options: [['kokoro', 'Kokoro']] },
+                    { type: 'range', id: 'chutes_tts_speed', key: 'speed', label: 'Speed', min: 0.25, max: 3, step: 0.05 },
+                ],
+            },
+        ];
     }
 
     async loadSettings(settings) {
         if (Object.keys(settings).length === 0) {
             Object.assign(settings, this.defaultSettings);
         }
-
         this.settings = settings;
-
         if (!this.settings.voiceMap) {
             this.settings.voiceMap = {};
         }
 
-        // Update UI
-        $('#chutes_tts_model').val(this.settings.model);
-        $('#chutes_tts_speed').val(this.settings.speed);
-        $('#chutes_tts_speed_output').text(this.settings.speed);
-
-        $('#chutes_tts_key').toggleClass('success', !!secret_state[SECRET_KEYS.CHUTES]);
-        [event_types.SECRET_WRITTEN, event_types.SECRET_DELETED, event_types.SECRET_ROTATED].forEach(event => {
-            eventSource.on(event, this.handler);
-        });
-
+        this.bindSecretKeys([{ key: SECRET_KEYS.CHUTES, selector: '#chutes_tts_key' }]);
         await this.checkReady();
-
-        $('#chutes_tts_model').on('change', () => this.onSettingsChange());
-        $('#chutes_tts_speed').on('input', () => {
-            const value = $('#chutes_tts_speed').val();
-            $('#chutes_tts_speed_output').text(String(value));
-            this.onSettingsChange();
-        });
+        this.bindSchemaFields();
     }
 
     async checkReady() {
-        await this.updateModels();
-        if (this.models.length === 0) {
-            // No models available
-        }
-        await this.updateVoices();
-    }
-
-    async onRefreshClick() {
-        return await this.checkReady();
-    }
-
-    async updateModels() {
-        // For Chutes TTS, we always use the Kokoro model currently.
         this.models = ['kokoro'];
-
-        $('#chutes_tts_model').empty();
-        $('#chutes_tts_model').append($('<option>').val('kokoro').text('Kokoro'));
-        $('#chutes_tts_model').val('kokoro');
-
+        $('#chutes_tts_model').empty().append($('<option>').val('kokoro').text('Kokoro')).val('kokoro');
         this.settings.model = 'kokoro';
-    }
-
-    async updateVoices() {
-        // Kokoro voices list
-        const kokoroVoices = [
-            { id: 'af_alloy', name: 'Alloy (Female)', lang: 'en-US' },
-            { id: 'af_aoede', name: 'Aoede (Female)', lang: 'en-US' },
-            { id: 'af_bella', name: 'Bella (Female)', lang: 'en-US' },
-            { id: 'af_heart', name: 'Heart (Female) - Default', lang: 'en-US' },
-            { id: 'af_jessica', name: 'Jessica (Female)', lang: 'en-US' },
-            { id: 'af_kore', name: 'Kore (Female)', lang: 'en-US' },
-            { id: 'af_nicole', name: 'Nicole (Female)', lang: 'en-US' },
-            { id: 'af_nova', name: 'Nova (Female)', lang: 'en-US' },
-            { id: 'af_river', name: 'River (Female)', lang: 'en-US' },
-            { id: 'af_sarah', name: 'Sarah (Female)', lang: 'en-US' },
-            { id: 'af_sky', name: 'Sky (Female)', lang: 'en-US' },
-            { id: 'am_adam', name: 'Adam (Male)', lang: 'en-US' },
-            { id: 'am_echo', name: 'Echo (Male)', lang: 'en-US' },
-            { id: 'am_eric', name: 'Eric (Male)', lang: 'en-US' },
-            { id: 'am_fenrir', name: 'Fenrir (Male)', lang: 'en-US' },
-            { id: 'am_liam', name: 'Liam (Male)', lang: 'en-US' },
-            { id: 'am_michael', name: 'Michael (Male)', lang: 'en-US' },
-            { id: 'am_onyx', name: 'Onyx (Male)', lang: 'en-US' },
-            { id: 'am_puck', name: 'Puck (Male)', lang: 'en-US' },
-            { id: 'am_santa', name: 'Santa (Male)', lang: 'en-US' },
-            { id: 'bf_alice', name: 'Alice (British Female)', lang: 'en-GB' },
-            { id: 'bf_emma', name: 'Emma (British Female)', lang: 'en-GB' },
-            { id: 'bf_isabella', name: 'Isabella (British Female)', lang: 'en-GB' },
-            { id: 'bf_lily', name: 'Lily (British Female)', lang: 'en-GB' },
-            { id: 'bm_daniel', name: 'Daniel (British Male)', lang: 'en-GB' },
-            { id: 'bm_fable', name: 'Fable (British Male)', lang: 'en-GB' },
-            { id: 'bm_george', name: 'George (British Male)', lang: 'en-GB' },
-            { id: 'bm_lewis', name: 'Lewis (British Male)', lang: 'en-GB' },
-            { id: 'ef_dora', name: 'Dora (European Female)', lang: 'es-ES' },
-            { id: 'em_alex', name: 'Alex (European Male)', lang: 'es-ES' },
-            { id: 'em_santa', name: 'Santa (European Male)', lang: 'es-ES' },
-            { id: 'ff_siwis', name: 'Siwis (French Female)', lang: 'fr-FR' },
-            { id: 'hf_alpha', name: 'Alpha (Hindi Female)', lang: 'hi-IN' },
-            { id: 'hf_beta', name: 'Beta (Hindi Female)', lang: 'hi-IN' },
-            { id: 'hm_omega', name: 'Omega (Hindi Male)', lang: 'hi-IN' },
-            { id: 'hm_psi', name: 'Psi (Hindi Male)', lang: 'hi-IN' },
-            { id: 'if_sara', name: 'Sara (Italian Female)', lang: 'it-IT' },
-            { id: 'im_nicola', name: 'Nicola (Italian Male)', lang: 'it-IT' },
-            { id: 'jf_alpha', name: 'Alpha (Japanese Female)', lang: 'ja-JP' },
-            { id: 'jf_gongitsune', name: 'Gongitsune (Japanese Female)', lang: 'ja-JP' },
-            { id: 'jf_nezumi', name: 'Nezumi (Japanese Female)', lang: 'ja-JP' },
-            { id: 'jf_tebukuro', name: 'Tebukuro (Japanese Female)', lang: 'ja-JP' },
-            { id: 'jm_kumo', name: 'Kumo (Japanese Male)', lang: 'ja-JP' },
-            { id: 'pf_dora', name: 'Dora (Portuguese Female)', lang: 'pt-PT' },
-            { id: 'pm_alex', name: 'Alex (Portuguese Male)', lang: 'pt-PT' },
-            { id: 'pm_santa', name: 'Santa (Portuguese Male)', lang: 'pt-PT' },
-            { id: 'zf_xiaobei', name: 'Xiaobei (Chinese Female)', lang: 'zh-CN' },
-            { id: 'zf_xiaoni', name: 'Xiaoni (Chinese Female)', lang: 'zh-CN' },
-            { id: 'zf_xiaoxiao', name: 'Xiaoxiao (Chinese Female)', lang: 'zh-CN' },
-            { id: 'zf_xiaoyi', name: 'Xiaoyi (Chinese Female)', lang: 'zh-CN' },
-            { id: 'zm_yunjian', name: 'Yunjian (Chinese Male)', lang: 'zh-CN' },
-            { id: 'zm_yunxi', name: 'Yunxi (Chinese Male)', lang: 'zh-CN' },
-            { id: 'zm_yunxia', name: 'Yunxia (Chinese Male)', lang: 'zh-CN' },
-            { id: 'zm_yunyang', name: 'Yunyang (Chinese Male)', lang: 'zh-CN' },
-        ];
-
-        this.voices = kokoroVoices.map(v => ({
-            name: v.name,
-            voice_id: v.id,
-            lang: v.lang,
-        }));
+        this.voices = KOKORO_VOICES;
     }
 
     async getVoice(voiceName) {
         if (this.voices.length === 0) {
-            await this.updateVoices();
+            this.voices = KOKORO_VOICES;
         }
         const voice = this.voices.find(v => v.name === voiceName || v.voice_id === voiceName);
         return voice || this.voices.find(v => v.voice_id === 'af_heart');
     }
 
-    async generateTts(text, voiceId) {
-        const response = await this.fetchTtsGeneration(text, voiceId);
-        return response;
-    }
-
     async fetchTtsGeneration(text, voiceId) {
-        const apiKey = secret_state[SECRET_KEYS.CHUTES];
-
-        if (!apiKey) {
+        if (!secret_state[SECRET_KEYS.CHUTES]) {
             throw new Error('No Chutes API key found');
         }
-
         const response = await fetch('/api/openai/chutes/generate-voice', {
             method: 'POST',
             headers: getRequestHeaders(),
@@ -207,27 +100,20 @@ class ChutesTtsProvider {
                 speed: this.settings.speed || 1,
             }),
         });
-
         if (!response.ok) {
-            const error = await response.text();
-            throw new Error(`Chutes TTS failed: ${error}`);
+            throw new Error(`Chutes TTS failed: ${await response.text()}`);
         }
-
         return response;
     }
 
     async fetchTtsVoiceObjects() {
         if (this.voices.length === 0) {
-            await this.updateVoices();
+            this.voices = KOKORO_VOICES;
         }
-
-        const voiceIds = this.voices
-            .map(voice => ({ name: voice.name, voice_id: voice.voice_id, preview_url: false }));
-        return voiceIds;
+        return this.voices.map(voice => ({ name: voice.name, voice_id: voice.voice_id, preview_url: false }));
     }
 
     async previewTtsVoice(voiceId) {
-        const text = getPreviewString(voiceId);
-        await this.generateTts(text, voiceId);
+        await this.generateTts(getPreviewString(voiceId), voiceId);
     }
 }

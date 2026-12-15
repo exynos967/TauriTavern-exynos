@@ -156,9 +156,12 @@ export function ensureDrawerHydrated(panelId) {
     }
 
     const promise = (async () => {
-        const [html] = await Promise.all([
+        const [html, , apiFormsMod] = await Promise.all([
             fetchDrawerPartialHtml(partialName),
             preloadDrawerAssets(panelId),
+            panelId === 'rm_api_block'
+                ? import('../../../../scripts/api-forms-renderer.js')
+                : Promise.resolve(null),
         ]);
 
         // Re-check element presence in case document changed during fetch.
@@ -170,6 +173,7 @@ export function ensureDrawerHydrated(panelId) {
         const template = document.createElement('template');
         template.innerHTML = html;
         const fragment = document.importNode(template.content, true);
+        apiFormsMod?.renderApiFormsInFragment(fragment);
         applyLocaleToContainer(fragment);
 
         for (const placeholder of Array.from(panel.querySelectorAll('[data-tt-lazy-placeholder]'))) {

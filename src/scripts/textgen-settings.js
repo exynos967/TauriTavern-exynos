@@ -578,7 +578,7 @@ function syncTextGenRmApiDom() {
     showSamplerControls(textgenerationwebui_settings.type);
 }
 
-function syncTextGenLeftNavDom() {
+function syncTextGenLeftNavDom(adjustments = []) {
     if (!textGenSettingsLoaded || !isDrawerHydrated('left-nav-panel')) {
         return;
     }
@@ -597,7 +597,7 @@ function syncTextGenLeftNavDom() {
 
     for (const i of setting_names) {
         const value = textgenerationwebui_settings[i];
-        setSettingByName(i, value, []);
+        setSettingByName(i, value, adjustments);
     }
 
     showSamplerControls(textgenerationwebui_settings.type);
@@ -625,25 +625,7 @@ export async function loadTextGenSettings(data, loadedSettings, adjustments = []
     textgenerationwebui_settings.type = textCompletionTypes.resolve(textgenerationwebui_settings.type);
     textGenSettingsLoaded = true;
 
-    if (isDrawerHydrated('left-nav-panel')) {
-        $('#settings_preset_textgenerationwebui').empty();
-        for (const name of textgenerationwebui_preset_names) {
-            const option = document.createElement('option');
-            option.value = name;
-            option.innerText = name;
-            $('#settings_preset_textgenerationwebui').append(option);
-        }
-        if (textgenerationwebui_settings.preset) {
-            $('#settings_preset_textgenerationwebui').val(textgenerationwebui_settings.preset);
-        }
-        for (const i of setting_names) {
-            const value = textgenerationwebui_settings[i];
-            setSettingByName(i, value, adjustments);
-        }
-        showSamplerControls(textgenerationwebui_settings.type);
-        BIAS_CACHE.delete(BIAS_KEY);
-        displayLogitBias(textgenerationwebui_settings.logit_bias, BIAS_KEY);
-    }
+    syncTextGenLeftNavDom(adjustments);
     syncTextGenRmApiDom();
 
     registerDebugFunction('change-mancer-url', 'Change Mancer base URL', 'Change Mancer API server base URL', () => {
@@ -656,54 +638,80 @@ export async function loadTextGenSettings(data, loadedSettings, adjustments = []
     });
 }
 
-/**
- * Sorts the sampler items by the given order.
- * @param {any[]} orderArray Sampler order array.
- */
-function sortKoboldItemsByOrder(orderArray) {
-    console.debug('Preset samplers order: ' + orderArray);
-    const $draggableItems = $('#koboldcpp_order');
+const SAMPLER_ORDER_CONFIGS = {
+    sampler_order: { containerId: 'koboldcpp_order', resetId: 'koboldcpp_default_order', attr: 'id', defaults: KOBOLDCPP_ORDER, insertMissing: false },
+    samplers: { containerId: 'llamacpp_samplers_sortable', resetId: 'llamacpp_samplers_default_order', attr: 'name', defaults: LLAMACPP_DEFAULT_ORDER, insertMissing: true },
+    sampler_priority: { containerId: 'sampler_priority_container', resetId: 'textgenerationwebui_default_order', attr: 'name', defaults: OOBA_DEFAULT_ORDER, insertMissing: true },
+    samplers_priorities: { containerId: 'sampler_priority_container_aphrodite', resetId: 'aphrodite_default_order', attr: 'name', defaults: APHRODITE_DEFAULT_ORDER, insertMissing: true },
+};
 
-    for (let i = 0; i < orderArray.length; i++) {
-        const index = orderArray[i];
-        const $item = $draggableItems.find(`[data-id="${index}"]`).detach();
-        $draggableItems.append($item);
+/**
+ * Sorts sampler items in a container by the given order array.
+ * @param {string} settingKey
+ * @param {any[]} orderArray
+ */
+function sortSamplerItemsByOrder(settingKey, orderArray) {
+    const cfg = SAMPLER_ORDER_CONFIGS[settingKey];
+    console.debug('Preset samplers order: ', orderArray);
+    const $container = $(`#${cfg.containerId}`);
+    for (const itemKey of orderArray) {
+        const $item = $container.find(`[data-${cfg.attr}="${itemKey}"]`).detach();
+        $container.append($item);
     }
 }
 
-function sortLlamacppItemsByOrder(orderArray) {
-    console.debug('Preset samplers order: ', orderArray);
-    const $container = $('#llamacpp_samplers_sortable');
-
-    orderArray.forEach((name) => {
-        const $item = $container.find(`[data-name="${name}"]`).detach();
-        $container.append($item);
-    });
+function saveSamplerOrder(settingKey) {
+    const cfg = SAMPLER_ORDER_CONFIGS[settingKey];
+    textgenerationwebui_settings[settingKey] = $(`#${cfg.containerId}`).children().map((_, item) => $(item).data(cfg.attr)).get();
+    saveSettingsDebounced();
 }
 
-function sortOobaItemsByOrder(orderArray) {
-    console.debug('Preset samplers order: ', orderArray);
-    const $container = $('#sampler_priority_container');
+const TEXTGEN_STATUS_HANDLERS = {
+    [MANCER]: { load: loadMancerModels, status: () => textgenerationwebui_settings.mancer_model },
+    [TOGETHERAI]: { load: loadTogetherAIModels, status: () => textgenerationwebui_settings.togetherai_model },
+    [OLLAMA]: { load: loadOllamaModels, status: () => textgenerationwebui_settings.ollama_model || t`Connected` },
+    [INFERMATICAI]: { load: loadInfermaticAIModels, status: () => textgenerationwebui_settings.infermaticai_model },
+    [DREAMGEN]: { load: loadDreamGenModels, status: () => textgenerationwebui_settings.dreamgen_model },
+    [OPENROUTER]: { load: loadOpenRouterModels, status: () => textgenerationwebui_settings.openrouter_model },
+    [VLLM]: { load: loadVllmModels, status: () => textgenerationwebui_settings.vllm_model },
+    [APHRODITE]: { load: loadAphroditeModels, status: () => textgenerationwebui_settings.aphrodite_model },
+    [FEATHERLESS]: { load: loadFeatherlessModels, status: () => textgenerationwebui_settings.featherless_model },
+    [TABBY]: { load: loadTabbyModels, status: (data) => textgenerationwebui_settings.tabby_model || data?.result },
+    [LLAMACPP]: { load: loadLlamaCppModels, status: (data) => textgenerationwebui_settings.llamacpp_model || data?.result || t`Connected` },
+    [GENERIC]: { load: loadGenericModels, status: (data) => textgenerationwebui_settings.generic_model || data?.result || t`Connected` },
+};
 
-    orderArray.forEach((name) => {
-        const $item = $container.find(`[data-name="${name}"]`).detach();
-        $container.append($item);
-    });
-}
+const TEXTGEN_API_KEY_INPUTS = [
+    ['api_key_mancer', SECRET_KEYS.MANCER],
+    ['api_key_vllm', SECRET_KEYS.VLLM],
+    ['api_key_aphrodite', SECRET_KEYS.APHRODITE],
+    ['api_key_tabby', SECRET_KEYS.TABBY],
+    ['api_key_togetherai', SECRET_KEYS.TOGETHERAI],
+    ['api_key_ooba', SECRET_KEYS.OOBA],
+    ['api_key_infermaticai', SECRET_KEYS.INFERMATICAI],
+    ['api_key_dreamgen', SECRET_KEYS.DREAMGEN],
+    ['api_key_openrouter-tg', SECRET_KEYS.OPENROUTER],
+    ['api_key_koboldcpp', SECRET_KEYS.KOBOLDCPP],
+    ['api_key_llamacpp', SECRET_KEYS.LLAMACPP],
+    ['api_key_featherless', SECRET_KEYS.FEATHERLESS],
+    ['api_key_huggingface', SECRET_KEYS.HUGGINGFACE],
+    ['api_key_generic', SECRET_KEYS.GENERIC],
+];
 
-/**
- * Sorts the Aphrodite sampler items by the given order.
- * @param {string[]} orderArray Sampler order array.
- */
-function sortAphroditeItemsByOrder(orderArray) {
-    console.debug('Preset samplers order: ', orderArray);
-    const $container = $('#sampler_priority_container_aphrodite');
-
-    orderArray.forEach((name) => {
-        const $item = $container.find(`[data-name="${name}"]`).detach();
-        $container.append($item);
-    });
-}
+const TEXTGEN_MODEL_SETTING_KEYS = {
+    [OOBA]: { key: 'custom_model', optional: true },
+    [GENERIC]: { key: 'generic_model', optional: true },
+    [MANCER]: { key: 'mancer_model' },
+    [TOGETHERAI]: { key: 'togetherai_model' },
+    [INFERMATICAI]: { key: 'infermaticai_model' },
+    [DREAMGEN]: { key: 'dreamgen_model' },
+    [OPENROUTER]: { key: 'openrouter_model' },
+    [VLLM]: { key: 'vllm_model' },
+    [APHRODITE]: { key: 'aphrodite_model' },
+    [FEATHERLESS]: { key: 'featherless_model' },
+    [TABBY]: { key: 'tabby_model', optional: true },
+    [LLAMACPP]: { key: 'llamacpp_model', optional: true },
+};
 
 async function getStatusTextgen() {
     const url = '/api/backends/text-completions/status';
@@ -737,42 +745,10 @@ async function getStatusTextgen() {
 
         const data = await response.json();
 
-        if (textgenerationwebui_settings.type === textgen_types.MANCER) {
-            loadMancerModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.mancer_model);
-        } else if (textgenerationwebui_settings.type === textgen_types.TOGETHERAI) {
-            loadTogetherAIModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.togetherai_model);
-        } else if (textgenerationwebui_settings.type === textgen_types.OLLAMA) {
-            loadOllamaModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.ollama_model || t`Connected`);
-        } else if (textgenerationwebui_settings.type === textgen_types.INFERMATICAI) {
-            loadInfermaticAIModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.infermaticai_model);
-        } else if (textgenerationwebui_settings.type === textgen_types.DREAMGEN) {
-            loadDreamGenModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.dreamgen_model);
-        } else if (textgenerationwebui_settings.type === textgen_types.OPENROUTER) {
-            loadOpenRouterModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.openrouter_model);
-        } else if (textgenerationwebui_settings.type === textgen_types.VLLM) {
-            loadVllmModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.vllm_model);
-        } else if (textgenerationwebui_settings.type === textgen_types.APHRODITE) {
-            loadAphroditeModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.aphrodite_model);
-        } else if (textgenerationwebui_settings.type === textgen_types.FEATHERLESS) {
-            loadFeatherlessModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.featherless_model);
-        } else if (textgenerationwebui_settings.type === textgen_types.TABBY) {
-            loadTabbyModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.tabby_model || data?.result);
-        } else if (textgenerationwebui_settings.type === textgen_types.LLAMACPP) {
-            loadLlamaCppModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.llamacpp_model || data?.result || t`Connected`);
-        } else if (textgenerationwebui_settings.type === textgen_types.GENERIC) {
-            loadGenericModels(data?.data);
-            setOnlineStatus(textgenerationwebui_settings.generic_model || data?.result || t`Connected`);
+        const statusHandler = TEXTGEN_STATUS_HANDLERS[textgenerationwebui_settings.type];
+        if (statusHandler) {
+            statusHandler.load(data?.data);
+            setOnlineStatus(statusHandler.status(data));
         } else {
             setOnlineStatus(data?.result);
         }
@@ -914,26 +890,14 @@ export function initTextGenSettings() {
                     : t`Banned tokens/strings are NOT being sent in the request.`);
         });
 
-        initSortableList(document.getElementById('koboldcpp_order'), saveKoboldSamplingOrder);
-
-        $('#koboldcpp_default_order').on('click', function () {
-            textgenerationwebui_settings.sampler_order = KOBOLDCPP_ORDER;
-            sortKoboldItemsByOrder(textgenerationwebui_settings.sampler_order);
-            saveSettingsDebounced();
-        });
-
-        initSortableList(document.getElementById('llamacpp_samplers_sortable'), saveLlamacppSamplingOrder);
-
-        $('#llamacpp_samplers_default_order').on('click', function () {
-            sortLlamacppItemsByOrder(LLAMACPP_DEFAULT_ORDER);
-            textgenerationwebui_settings.samplers = LLAMACPP_DEFAULT_ORDER;
-            console.log('Default samplers order loaded:', textgenerationwebui_settings.samplers);
-            saveSettingsDebounced();
-        });
-
-        initSortableList(document.getElementById('sampler_priority_container'), saveOobaSamplingOrder);
-
-        initSortableList(document.getElementById('sampler_priority_container_aphrodite'), saveAphroditeSamplingOrder);
+        for (const [settingKey, cfg] of Object.entries(SAMPLER_ORDER_CONFIGS)) {
+            initSortableList(document.getElementById(cfg.containerId), () => saveSamplerOrder(settingKey));
+            $(`#${cfg.resetId}`).on('click', function () {
+                textgenerationwebui_settings[settingKey] = cfg.defaults;
+                sortSamplerItemsByOrder(settingKey, cfg.defaults);
+                saveSettingsDebounced();
+            });
+        }
 
         $('#tabby_json_schema').on('input', function () {
             const json_schema_string = String($(this).val());
@@ -948,20 +912,6 @@ export function initTextGenSettings() {
                 textgenerationwebui_settings.json_schema = null;
             }
 
-            saveSettingsDebounced();
-        });
-
-        $('#textgenerationwebui_default_order').on('click', function () {
-            sortOobaItemsByOrder(OOBA_DEFAULT_ORDER);
-            textgenerationwebui_settings.sampler_priority = OOBA_DEFAULT_ORDER;
-            console.log('Default samplers order loaded:', textgenerationwebui_settings.sampler_priority);
-            saveSettingsDebounced();
-        });
-
-        $('#aphrodite_default_order').on('click', function () {
-            sortAphroditeItemsByOrder(APHRODITE_DEFAULT_ORDER);
-            textgenerationwebui_settings.samplers_priorities = APHRODITE_DEFAULT_ORDER;
-            console.log('Default samplers order loaded:', textgenerationwebui_settings.samplers_priorities);
             saveSettingsDebounced();
         });
 
@@ -1115,29 +1065,12 @@ export function initTextGenSettings() {
 
             try {
                 await readSecretState();
-                const keys = [
-                    { id: 'api_key_mancer', secret: SECRET_KEYS.MANCER },
-                    { id: 'api_key_vllm', secret: SECRET_KEYS.VLLM },
-                    { id: 'api_key_aphrodite', secret: SECRET_KEYS.APHRODITE },
-                    { id: 'api_key_tabby', secret: SECRET_KEYS.TABBY },
-                    { id: 'api_key_togetherai', secret: SECRET_KEYS.TOGETHERAI },
-                    { id: 'api_key_ooba', secret: SECRET_KEYS.OOBA },
-                    { id: 'api_key_infermaticai', secret: SECRET_KEYS.INFERMATICAI },
-                    { id: 'api_key_dreamgen', secret: SECRET_KEYS.DREAMGEN },
-                    { id: 'api_key_openrouter-tg', secret: SECRET_KEYS.OPENROUTER },
-                    { id: 'api_key_koboldcpp', secret: SECRET_KEYS.KOBOLDCPP },
-                    { id: 'api_key_llamacpp', secret: SECRET_KEYS.LLAMACPP },
-                    { id: 'api_key_featherless', secret: SECRET_KEYS.FEATHERLESS },
-                    { id: 'api_key_huggingface', secret: SECRET_KEYS.HUGGINGFACE },
-                    { id: 'api_key_generic', secret: SECRET_KEYS.GENERIC },
-                ];
-
-                for (const key of keys) {
+                for (const [id, secret] of TEXTGEN_API_KEY_INPUTS) {
                     // Lazy drawers may omit inputs for unmounted or inactive API forms.
-                    const rawValue = $(`#${key.id}`).val();
+                    const rawValue = $(`#${id}`).val();
                     const keyValue = typeof rawValue === 'string' ? rawValue.trim() : '';
                     if (keyValue.length) {
-                        await writeSecret(key.secret, keyValue);
+                        await writeSecret(secret, keyValue);
                     }
                 }
 
@@ -1245,34 +1178,14 @@ function setSettingByName(setting, value, adjustments) {
         return;
     }
 
-    if ('sampler_order' === setting) {
-        value = Array.isArray(value) ? value : KOBOLDCPP_ORDER;
-        sortKoboldItemsByOrder(value);
-        textgenerationwebui_settings.sampler_order = value;
-        return;
-    }
-
-    if ('sampler_priority' === setting) {
-        value = Array.isArray(value) ? value : OOBA_DEFAULT_ORDER;
-        insertMissingArrayItems(OOBA_DEFAULT_ORDER, value);
-        sortOobaItemsByOrder(value);
-        textgenerationwebui_settings.sampler_priority = value;
-        return;
-    }
-
-    if ('samplers_priorities' === setting) {
-        value = Array.isArray(value) ? value : APHRODITE_DEFAULT_ORDER;
-        insertMissingArrayItems(APHRODITE_DEFAULT_ORDER, value);
-        sortAphroditeItemsByOrder(value);
-        textgenerationwebui_settings.samplers_priorities = value;
-        return;
-    }
-
-    if ('samplers' === setting) {
-        value = Array.isArray(value) ? value : LLAMACPP_DEFAULT_ORDER;
-        insertMissingArrayItems(LLAMACPP_DEFAULT_ORDER, value);
-        sortLlamacppItemsByOrder(value);
-        textgenerationwebui_settings.samplers = value;
+    const orderCfg = SAMPLER_ORDER_CONFIGS[setting];
+    if (orderCfg) {
+        value = Array.isArray(value) ? value : orderCfg.defaults;
+        if (orderCfg.insertMissing) {
+            insertMissingArrayItems(orderCfg.defaults, value);
+        }
+        sortSamplerItemsByOrder(setting, value);
+        textgenerationwebui_settings[setting] = value;
         return;
     }
 
@@ -1488,56 +1401,22 @@ function toIntArray(string) {
  */
 export function getTextGenModel(settings = null) {
     settings = settings ?? textgenerationwebui_settings;
-    switch (settings.type) {
-        case OOBA:
-            if (settings.custom_model) {
-                return settings.custom_model;
-            }
-            break;
-        case GENERIC:
-            if (settings.generic_model) {
-                return settings.generic_model;
-            }
-            break;
-        case MANCER:
-            return settings.mancer_model;
-        case TOGETHERAI:
-            return settings.togetherai_model;
-        case INFERMATICAI:
-            return settings.infermaticai_model;
-        case DREAMGEN:
-            return settings.dreamgen_model;
-        case OPENROUTER:
-            return settings.openrouter_model;
-        case VLLM:
-            return settings.vllm_model;
-        case APHRODITE:
-            return settings.aphrodite_model;
-        case OLLAMA:
-            if (!settings.ollama_model) {
-                toastr.error(t`No Ollama model selected.`, 'Text Completion API');
-                throw new Error('No Ollama model selected');
-            }
-            return settings.ollama_model;
-        case FEATHERLESS:
-            return settings.featherless_model;
-        case HUGGINGFACE:
-            return 'tgi';
-        case TABBY:
-            if (settings.tabby_model) {
-                return settings.tabby_model;
-            }
-            break;
-        case LLAMACPP:
-            if (settings.llamacpp_model) {
-                return settings.llamacpp_model;
-            }
-            break;
-        default:
-            return undefined;
+    if (settings.type === OLLAMA) {
+        if (!settings.ollama_model) {
+            toastr.error(t`No Ollama model selected.`, 'Text Completion API');
+            throw new Error('No Ollama model selected');
+        }
+        return settings.ollama_model;
     }
-
-    return undefined;
+    if (settings.type === HUGGINGFACE) {
+        return 'tgi';
+    }
+    const entry = TEXTGEN_MODEL_SETTING_KEYS[settings.type];
+    if (!entry) {
+        return undefined;
+    }
+    const model = settings[entry.key];
+    return entry.optional ? (model || undefined) : model;
 }
 
 export function isJsonSchemaSupported() {
@@ -1870,24 +1749,4 @@ export async function getTextGenGenerationData(finalPrompt, maxTokens, isImperso
     const params = createTextGenGenerationData(textgenerationwebui_settings, model, finalPrompt, maxTokens, isImpersonate, isContinue, cfgValues, type);
     await eventSource.emit(event_types.TEXT_COMPLETION_SETTINGS_READY, params);
     return params;
-}
-
-function saveKoboldSamplingOrder() {
-    textgenerationwebui_settings.sampler_order = $('#koboldcpp_order').children().map((_, item) => $(item).data('id')).get();
-    saveSettingsDebounced();
-}
-
-function saveLlamacppSamplingOrder() {
-    textgenerationwebui_settings.samplers = $('#llamacpp_samplers_sortable').children().map((_, item) => $(item).data('name')).get();
-    saveSettingsDebounced();
-}
-
-function saveOobaSamplingOrder() {
-    textgenerationwebui_settings.sampler_priority = $('#sampler_priority_container').children().map((_, item) => $(item).data('name')).get();
-    saveSettingsDebounced();
-}
-
-function saveAphroditeSamplingOrder() {
-    textgenerationwebui_settings.samplers_priorities = $('#sampler_priority_container_aphrodite').children().map((_, item) => $(item).data('name')).get();
-    saveSettingsDebounced();
 }
