@@ -2140,30 +2140,24 @@ export async function showMoreMessages(messagesToLoad = null) {
     if (shouldUseBoundedChatSurface()) {
         throw new Error('Show More is unavailable while bounded ChatSurface is active');
     }
-    const mountedMessageIds = chatSurface.getMountedMessageIds();
-    const firstDisplayedMesId = mountedMessageIds[0];
-    let messageId = Number(firstDisplayedMesId);
-    let count = messagesToLoad || power_user.chat_truncation || Number.MAX_SAFE_INTEGER;
-
-    // If there are no messages displayed, or the message somehow has no mesid, we default to one higher than last message id,
-    // so the first "new" message being shown will be the last available message
-    if (isNaN(messageId)) {
-        messageId = getLastMessageId() + 1;
-    }
-
-    console.debug('Inserting messages before', messageId, 'count', count, 'chat length', chat.length);
-    const prevHeight = getChatScrollHeight();
+    const [firstMounted] = chatSurface.getMountedMessageIds();
+    const messageId = firstMounted ?? getLastMessageId() + 1;
     const showMoreButton = $('#show_more_messages');
+    // A reply may be mounted before the initial page. Count clicks from the earlier page boundary.
+    const pendingStart = messagesToLoad === null ? showMoreButton.data('ttPendingPageStart') : undefined;
+    const boundary = Math.min(messageId, pendingStart ?? messageId);
+    const count = messagesToLoad || power_user.chat_truncation || Number.MAX_SAFE_INTEGER;
+    const firstId = Math.max(0, boundary - count);
     const isButtonInView = isElementInViewport(showMoreButton[0]);
+    const prevHeight = isButtonInView ? getChatScrollHeight() : 0;
 
-    const firstId = clamp(messageId - count, 0, Infinity);
-    const nextIds = new Set(mountedMessageIds);
+    console.debug('Inserting messages before', messageId, 'count', messageId - firstId, 'chat length', chat.length);
+    // reconcileMounted retains the existing rows by mount key and orders the complete projection.
+    const includeMessageIds = [];
     for (let id = firstId; id < messageId; id += 1) {
-        nextIds.add(id);
+        includeMessageIds.push(id);
     }
-    chatSurface.reconcileMounted({
-        includeMessageIds: [...nextIds].sort((left, right) => left - right),
-    });
+    chatSurface.reconcileMounted({ includeMessageIds });
 
     refreshActiveSwipeButtons();
 
@@ -2190,17 +2184,21 @@ export async function printMessages({ frontendSourceHandoffEvent = null } = {}) 
         ? frontendSourceHandoffEvent
         : null;
 
-    let startIndex = 0;
     const count = power_user.chat_truncation || Number.MAX_SAFE_INTEGER;
-
-    if (shouldUseBoundedChatSurface()) {
-        $('#show_more_messages').remove();
-    } else if (chat.length > count) {
-        startIndex = chat.length - count;
-        chatElement.append('<div id="show_more_messages">Show more messages</div>');
+    const startIndex = !shouldUseBoundedChatSurface() && chat.length > count ? chat.length - count : 0;
+    let more = $('#show_more_messages');
+    if (startIndex > 0) {
+        if (!more.length) more = $('<div id="show_more_messages">Show more messages</div>').prependTo(chatElement);
+        more.data('ttPendingPageStart', startIndex);
+    } else {
+        more.remove();
     }
 
-    await redisplayChat({ startIndex, fade: false, frontendSourceHandoffEvent: effectiveHandoffEvent });
+    try {
+        await redisplayChat({ startIndex, fade: false, frontendSourceHandoffEvent: effectiveHandoffEvent });
+    } finally {
+        more.removeData('ttPendingPageStart');
+    }
     if (!isCurrent()) return;
 
     scrollChatToBottom({ waitForFrame: true });

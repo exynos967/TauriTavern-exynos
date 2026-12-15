@@ -94,6 +94,34 @@ test('a pending batch cannot mount old content after the chat is reset', async (
     expect(window.document.querySelector('#chat .mes_reasoning').textContent).toBe('New thought');
 });
 
+for (const withReply of [false, true]) {
+    test(`Show More reaches past the pending page ${withReply ? 'after a new reply mounts' : 'before any rows mount'}`, async () => {
+        const { window, script, power_user } = await openFrontend();
+        power_user.chat_truncation = 2;
+        script.chat.push(...['A', 'B', 'C', 'D', 'E'].map(text => message(text)));
+        const opening = script.printMessages();
+        const root = window.document.querySelector('#chat');
+        const rowIds = () => [...root.querySelectorAll(':scope > .mes')].map(row => Number(row.getAttribute('mesid')));
+        let tail;
+        if (withReply) {
+            const reply = message('Reply');
+            script.chat.push(reply);
+            tail = script.addOneMessage(reply, { scroll: false })[0];
+        }
+        await Promise.all([opening, script.showMoreMessages()]);
+        expect(rowIds()).toEqual(withReply ? [1, 2, 3, 4, 5] : [1, 2, 3, 4]);
+        if (withReply) expect(root.querySelector('.last_mes')).toBe(tail);
+        const more = root.querySelector('#show_more_messages');
+        expect(more).not.toBeNull();
+        await script.printMessages();
+        expect(root.querySelectorAll('#show_more_messages')).toHaveLength(1);
+        expect(root.querySelector('#show_more_messages')).toBe(more);
+        await script.showMoreMessages();
+        expect(rowIds()).toEqual(withReply ? [0, 1, 2, 3, 4, 5] : [0, 1, 2, 3, 4]);
+        expect(root.querySelector('#show_more_messages')).toBeNull();
+    });
+}
+
 test('Show More during the initial render keeps the expanded prefix and its mounted rows', async () => {
     const { window, script, power_user } = await openFrontend();
     power_user.chat_truncation = 2;
