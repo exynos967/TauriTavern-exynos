@@ -236,3 +236,34 @@ test('DOM adapter batches projection writes and rejects unauthorized root mutati
     expect(faults[0].message).toMatch(/committed DOM projection is inconsistent/);
     adapter.dispose();
 });
+
+test('bounded remeasurement preserves retained labels and spacers but still detects noncanonical message IDs', () => {
+    const root = document.createElement('div');
+    document.body.append(root);
+    const adapter = createChatDomAdapter({ root, onUnauthorizedMutation: error => { throw error; } });
+    const entries = [3, 10].map(messageId => ({
+        messageId, element: createMessageElement(messageId, { mes: String(messageId) }),
+    }));
+    const layout = {
+        projection: { indices: [3, 10] }, viewportMessageIds: [3], tailMessageId: 10,
+        topSpacer: { present: true, height: 120 }, middleSpacer: { present: true, height: 360 },
+    };
+    adapter.enableBoundedLayout();
+    adapter.commit({ removed: [], desired: entries });
+    adapter.commitBoundedLayout(layout);
+    const observer = new MutationObserver(() => {});
+    observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['mesid', 'data-tt-virtual-index'] });
+    adapter.commit({ removed: [], desired: entries });
+    adapter.commitBoundedLayout({ ...layout, topSpacer: { present: true, height: 135 } });
+    expect(observer.takeRecords()).toHaveLength(0);
+    expect(root.firstElementChild.style.height).toBe('135px');
+    observer.disconnect();
+
+    entries[0].element.setAttribute('mesid', '03');
+    expect(() => adapter.commitBoundedLayout(layout)).toThrow(/inconsistent/);
+    entries[0].element.querySelector('.mesIDDisplay').textContent = '#99';
+    adapter.commit({ removed: [], desired: entries });
+    expect(entries[0].element.getAttribute('mesid')).toBe('3');
+    expect(entries[0].element.querySelector('.mesIDDisplay').textContent).toBe('#3');
+    adapter.dispose();
+});

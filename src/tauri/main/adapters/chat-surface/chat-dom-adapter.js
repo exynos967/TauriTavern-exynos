@@ -7,7 +7,7 @@ const CHAT_END_MESSAGES = 3;
 
 /** @param {HTMLElement} root */
 function directMessages(root) {
-    return /** @type {HTMLElement[]} */ ([...root.querySelectorAll(':scope > .mes')]);
+    return /** @type {HTMLElement[]} */ (Array.from(root.children).filter(child => child.classList.contains('mes')));
 }
 
 /** A direct child of the bounded chat that ChatSurface does not own, named by its tag, id and classes. */
@@ -141,10 +141,13 @@ export function createChatDomAdapter({
 
     /** @param {HTMLElement} element @param {number} messageId */
     function setMessageId(element, messageId) {
-        element.setAttribute('mesid', String(messageId));
+        const id = String(messageId);
+        if (element.getAttribute('mesid') !== id) {
+            element.setAttribute('mesid', id);
+        }
         const display = element.querySelector('.mesIDDisplay');
-        if (display instanceof HTMLElement) {
-            display.textContent = `#${messageId}`;
+        if (display instanceof HTMLElement && display.textContent !== `#${id}`) {
+            display.textContent = `#${id}`;
         }
     }
 
@@ -354,7 +357,10 @@ export function createChatDomAdapter({
             if (!element) {
                 throw new Error(`ChatSurface bounded layout is missing message ${messageId}`);
             }
-            element.setAttribute('data-tt-virtual-index', String(messageId));
+            const index = String(messageId);
+            if (element.getAttribute('data-tt-virtual-index') !== index) {
+                element.setAttribute('data-tt-virtual-index', index);
+            }
         }
 
         const firstMessage = byMessageId.get(layout.projection.indices[0]);
@@ -367,17 +373,19 @@ export function createChatDomAdapter({
             }
             const element = requireSpacer(kind);
             element.style.height = `${definition.height}px`;
-            root.insertBefore(element, before);
+            if (element.parentElement !== root || element.nextSibling !== before) {
+                root.insertBefore(element, before);
+            }
         };
         commitSpacer('top', layout.topSpacer, firstMessage ?? null);
 
         const tail = layout.tailMessageId === null ? null : byMessageId.get(layout.tailMessageId);
         commitSpacer('middle', layout.middleSpacer, tail ?? null);
-        assertBoundedLayout(layout);
+        assertBoundedLayout(layout, byMessageId);
     }
 
-    /** @param {any} layout */
-    function assertBoundedLayout(layout) {
+    /** @param {any} layout @param {Map<number, HTMLElement>} byMessageId */
+    function assertBoundedLayout(layout, byMessageId) {
         const flow = [...root.children].filter(child => !child.matches('.style-pins'));
         const expected = [];
         if (layout.topSpacer.present) {
@@ -388,7 +396,8 @@ export function createChatDomAdapter({
             if (layout.middleSpacer.present && messageId === layout.tailMessageId && !viewportIds.has(messageId)) {
                 expected.push(middleSpacer);
             }
-            expected.push(root.querySelector(`:scope > .mes[mesid="${messageId}"]`));
+            const element = byMessageId.get(messageId);
+            expected.push(element?.classList.contains('mes') && element.getAttribute('mesid') === String(messageId) ? element : null);
         }
         if (
             flow.length !== expected.length
