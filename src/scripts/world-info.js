@@ -14,7 +14,7 @@ import { isInlineDrawerOpen, subscribeDrawerState } from './drawers.js';
 
 import { saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, create_save, createOrEditCharacter, name1, getOneCharacter, select_selected_character } from '../script.js';
 import { extension_prompt_roles } from './extension-prompts.js';
-import { download, debounce, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, getSortableDelay, escapeRegex, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
+import { download, debounce, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, getSortableDelay, escapeRegex, navigation_option, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
 import { extension_settings, getContext } from './extensions.js';
 import { isMobile } from './RossAscends-mods.js';
 import { FILTER_TYPES, FilterHelper } from './filters.js';
@@ -2374,13 +2374,14 @@ function getWIElement(name) {
  * @returns {any[]} Data with backfilled fields
  */
 function addMissingWorldInfoFields(data) {
+    const defaults = Object.entries(newWorldInfoEntryTemplate);
     data.forEach((entry) => {
         // Add missing fields from the template
-        Object.entries(newWorldInfoEntryTemplate).forEach(([key, value]) => {
+        for (const [key, value] of defaults) {
             if (!Object.hasOwn(entry, key)) {
-                entry[key] = structuredClone(value);
+                entry[key] = value && typeof value === 'object' ? structuredClone(value) : value;
             }
-        });
+        }
 
         // Ensure that the key is always an array
         if (!Array.isArray(entry.key)) {
@@ -2592,42 +2593,22 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
     // Before printing the WI, we check if we should enable/disable search sorting
     verifyWorldInfoSearchSortRule();
 
-    function getDataArray(callback) {
-        // Convert the data.entries object into an array
-        let entriesArray = Object.keys(data.entries).map(uid => {
-            const entry = data.entries[uid];
-            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-                return null;
-            }
-            entry.displayIndex = entry.displayIndex ?? entry.uid;
-            return entry;
-        }).filter(entry => entry !== null);
-
-        // Apply the filter and do the chosen sorting
-        entriesArray = addMissingWorldInfoFields(entriesArray);
-        entriesArray = worldInfoFilter.applyFilters(entriesArray);
-        entriesArray = sortWorldInfoEntries(entriesArray);
-
-        // Cache keys
-        const keys = entriesArray.flatMap(entry => [...entry.key, ...entry.keysecondary]);
-        updateWorldEntryKeyOptionsCache(keys, { reset: true });
-
-        // Run the callback for printing this
-        typeof callback === 'function' && callback(entriesArray);
-        return entriesArray;
-    }
+    // Page selection and the pagination plugin must consume the same filtered order.
+    const validEntries = Object.values(data.entries).filter(entry => entry && typeof entry === 'object' && !Array.isArray(entry));
+    for (const entry of validEntries) entry.displayIndex ??= entry.uid;
+    const entries = sortWorldInfoEntries(worldInfoFilter.applyFilters(addMissingWorldInfoFields(validEntries)));
+    const keys = entries.flatMap(entry => [...entry.key, ...entry.keysecondary]);
+    updateWorldEntryKeyOptionsCache(keys, { reset: true });
 
     const paginationSettings = { storageKey: 'WI_PerPage', defaultPageSize: 25 };
     let startPage = navigation === navigation_option.previous ? undefined : 1;
-
-    if (typeof navigation === 'number' && Number(navigation) >= 0) {
-        const entries = getDataArray();
-        const uidIndex = entries.findIndex(x => x.uid === navigation);
-        startPage = getPageForItem(uidIndex, paginationSettings);
-    } else if (navigation === navigation_option.none && typeof requestedPage === 'number' && Number.isFinite(requestedPage) && requestedPage >= 1) {
-        const entries = getDataArray();
-        const maxPage = entries.length > 0 ? getPageForItem(entries.length - 1, paginationSettings) : 1;
-        startPage = Math.min(Math.max(1, Math.floor(requestedPage)), maxPage);
+    let targetUid = typeof navigation === 'number' && navigation >= 0 ? String(navigation) : null;
+    if (targetUid !== null) {
+        const uidIndex = entries.findIndex(entry => String(entry.uid) === targetUid);
+        startPage = getPageForItem(Math.max(0, uidIndex), paginationSettings);
+    } else if (navigation === navigation_option.none && Number.isFinite(requestedPage) && requestedPage >= 1) {
+        const maxPage = getPageForItem(Math.max(0, entries.length - 1), paginationSettings);
+        startPage = Math.min(Math.floor(requestedPage), maxPage);
     }
 
     worldEditorActiveRequest = { name, page: startPage ?? 1 };
@@ -2635,13 +2616,15 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
     initPagination($('#world_info_pagination'), {
         ...paginationSettings,
         sizeChangerOptions: [10, 25, 50, 100, 500, 1000],
-        dataSource: getDataArray,
+        dataSource: entries,
         pageNumber: startPage,
         callback: async function (/** @type {object[]} */ page, /** @type {{ pageNumber?: number } | undefined} */ pagination) {
             if (activeSession !== worldEditorSessionGeneration || displayGeneration !== worldEditorDisplayGeneration) {
                 return;
             }
             const renderGeneration = ++worldEditorRenderGeneration;
+            const jumpTo = targetUid;
+            targetUid = null;
             const pageNum = Number(pagination?.pageNumber) || startPage || 1;
             worldEditorActiveRequest = { name, page: pageNum };
             const isCurrentRender = () => activeSession === worldEditorSessionGeneration
@@ -2684,30 +2667,18 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
                 worldEntriesList.append(keywordHeaders);
                 worldEntriesList.append(blocks);
                 blocks.forEach(block => entryWaker.observe(block[0]));
+                if (jumpTo !== null) {
+                    const target = blocks.find(block => block.attr('uid') === jumpTo);
+                    if (target?.[0].isConnected) {
+                        $('#WorldInfo').scrollTop(target.offset().top - worldEntriesList.offset().top);
+                        if (flashOnNav) flashHighlight(target);
+                    }
+                }
             } catch (error) {
                 console.error('Error while rendering WI entries:', error);
             }
         },
     });
-
-    if (typeof navigation === 'number' && Number(navigation) >= 0) {
-        const selector = `[uid="${navigation}"]`;
-        waitUntilCondition(() => worldEntriesList.find(selector).length > 0).finally(() => {
-            const element = worldEntriesList.find(selector);
-
-            if (element.length === 0) {
-                console.log(`Could not find element for uid ${navigation}`);
-                return;
-            }
-            if (!element[0].isConnected) return;
-
-            const elementOffset = element.offset();
-            const parentOffset = element.parent().offset();
-            const scrollOffset = elementOffset.top - parentOffset.top;
-            $('#WorldInfo').scrollTop(scrollOffset);
-            if (flashOnNav) flashHighlight(element);
-        });
-    }
 
     $('#world_popup_new').off('click').on('click', () => {
         const entry = createWorldInfoEntry(name, data);
