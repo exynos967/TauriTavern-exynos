@@ -2292,7 +2292,7 @@ export async function showWorldEditor(name, options = {}) {
 
 /**
  * @param {string} name
- * @param {{ pageNumber?: number; entry?: { uid: number; data: object; flash: boolean } }} options
+ * @param {{ pageNumber?: number; entry?: { uid: number; flash: boolean } }} options
  */
 async function renderWorldInfoEditor(name, { pageNumber, entry }) {
     const index = world_names?.indexOf(name) ?? -1;
@@ -2317,7 +2317,7 @@ async function renderWorldInfoEditor(name, { pageNumber, entry }) {
     }
 
     try {
-        const data = entry?.data ?? await loadWorldInfo(name);
+        const data = await loadWorldInfo(name);
         if (sessionGeneration !== worldEditorSessionGeneration) return false;
         await displayWorldEntries(name, data, entry?.uid ?? navigation_option.none, entry?.flash ?? true, { pageNumber, sessionGeneration });
         return sessionGeneration === worldEditorSessionGeneration;
@@ -6215,14 +6215,14 @@ export async function openWorldInfoEntry(worldName, uid, options = {}) {
     }
 
     const generation = ++entryNavigationGeneration;
-    const wiData = await loadWorldInfo(normalizedWorldName);
+    if (!worldInfoCache.has(normalizedWorldName)) await loadWorldInfo(normalizedWorldName);
     if (generation !== entryNavigationGeneration) return false;
-    if (!wiData || !('entries' in wiData) || !Object.hasOwn(wiData.entries, String(normalizedUid))) {
-        return false;
-    }
+    // Validate without cloning the book. Teardown must flush the current draft before we take the edit snapshot.
+    const exists = worldInfoCache.getPart(normalizedWorldName, data => data?.entries && Object.hasOwn(data.entries, normalizedUid));
+    if (!exists) return false;
 
     return renderWorldInfoEditor(normalizedWorldName, {
-        entry: { uid: normalizedUid, data: wiData, flash: options.flash !== false },
+        entry: { uid: normalizedUid, flash: options.flash !== false },
     });
 }
 

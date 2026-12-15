@@ -1,4 +1,5 @@
 import { expect, onTestFinished, test } from '@rstest/core';
+import { EditorView } from '@codemirror/view';
 import { createFrontend, createPaginationWaiter } from '../helpers/frontend.mjs';
 
 test('editing a reattached lorebook does not overwrite changes made while detached', async () => {
@@ -67,6 +68,55 @@ test('a programmatically opened book releases its page and restores without a dr
     expect(list.querySelector('textarea[name="comment"]').value).toBe('Preview title');
 });
 
+function waitForContentEditor(window, drawer, getMountedCodeMirrorEditor) {
+    return new Promise(resolve => {
+        const observer = new window.MutationObserver(() => {
+            const editor = getMountedCodeMirrorEditor(drawer.querySelector('textarea[name="content"]'));
+            if (editor) {
+                observer.disconnect();
+                resolve(editor);
+            }
+        });
+        observer.observe(drawer, { childList: true, subtree: true });
+    });
+}
+
+test('a same-book entry jump keeps unflushed CodeMirror edits on the next save', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+    const { setInlineDrawerOpen } = await load('scripts/drawers.js');
+    const cm = await load('scripts/tauri/codemirror-editor.js');
+    cm.initializeCodeMirrorEditor({ codemirror_editor_enabled: true });
+    const render = createPaginationWaiter(window);
+    let saved;
+    window.fetch = async (url, init) => {
+        if (url === '/api/settings/get') return new window.Response(JSON.stringify({ world_names: ['Book'] }));
+        if (url !== '/api/worldinfo/edit') throw new Error(`Unexpected request: ${url}`);
+        saved = JSON.parse(init.body).data;
+        return new window.Response('{}');
+    };
+    await wi.updateWorldInfoList();
+    const entry = uid => ({ ...structuredClone(wi.newWorldInfoEntryTemplate), uid, content: 'Lore' });
+    wi.worldInfoCache.set('Book', { entries: { 0: entry(0), 1: entry(1) } });
+    await render(() => wi.showWorldEditor('Book'));
+    const list = window.document.getElementById('world_popup_entries_list');
+    const drawer = list.querySelector('[uid="0"] .inline-drawer');
+    const mounted = waitForContentEditor(window, drawer, cm.getMountedCodeMirrorEditor);
+    setInlineDrawerOpen(drawer, true);
+    const { wrapper } = await mounted;
+    const view = EditorView.findFromDOM((wrapper.shadowRoot ?? wrapper).querySelector('.cm-editor'));
+    view.dispatch({ changes: { from: 4, insert: ' edited' } });
+    expect(drawer.querySelector('textarea[name="content"]').value).toBe('Lore');
+    await render(() => wi.openWorldInfoEntry('Book', 1, { flash: false }));
+    await window.jQuery(list).find('[uid="1"] input[name="order"]').val('101').triggerHandler('input');
+    await wi.flushWorldInfoSaves();
+    expect(saved.entries[1].order).toBe(101);
+    expect(saved.entries[0].content).toBe('Lore edited');
+});
+
 test('reversing a close keeps the live lore editor and a completed close releases it', async () => {
     const { window, load, startHost, close } = await createFrontend();
     onTestFinished(close);
@@ -80,16 +130,7 @@ test('reversing a close keeps the live lore editor and a completed close release
     const row = await wi.getWorldEntry('Book', { entries: { 0: entry } }, entry);
     window.document.getElementById('world_popup_entries_list').append(row[0]);
     const drawer = row[0].querySelector('.inline-drawer');
-    const mounted = new Promise(resolve => {
-        const observer = new window.MutationObserver(() => {
-            const editor = getMountedCodeMirrorEditor(drawer.querySelector('textarea[name="content"]'));
-            if (editor) {
-                observer.disconnect();
-                resolve(editor);
-            }
-        });
-        observer.observe(drawer, { childList: true, subtree: true });
-    });
+    const mounted = waitForContentEditor(window, drawer, getMountedCodeMirrorEditor);
     setInlineDrawerOpen(drawer, true);
     const editor = await mounted;
     await Promise.resolve();
