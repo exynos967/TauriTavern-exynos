@@ -41,6 +41,13 @@ test('render transaction preserves JS-Slash-Runner wrappers when frontend blocks
     expect(wrapper.dataset.ttRuntimeMoving).toBe('1');
     await Promise.resolve();
     expect(wrapper.dataset.ttRuntimeMoving).toBeUndefined();
+
+    // A participant can replace initially identical source before the lease is committed.
+    const changed = prepareMesTextHtmlPreservingEmbeddedRuntimes(message, escapedCode(frontend));
+    changed.content.querySelector('code').textContent = '<body>updated</body>';
+    changed.commit();
+    expect(mesText.contains(wrapper)).toBe(false);
+    expect(mesText.querySelector('code').textContent).toBe('<body>updated</body>');
 });
 
 test('render transaction preserves LittleWhiteBox wrappers and finalizes the new <pre>', async () => {

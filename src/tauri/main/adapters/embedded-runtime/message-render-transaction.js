@@ -27,7 +27,7 @@ function normalizeLineEndings(text) {
  * @returns {boolean}
  */
 function isFrontendCode(text) {
-    const source = normalizeLineEndings(text).trim();
+    const source = text.trim();
     const lower = source.toLowerCase();
     if (
         lower.includes('html>') ||
@@ -93,9 +93,6 @@ function extractFrontendBlocks(root) {
             continue;
         }
         const text = extractPreCodeText(pre);
-        if (!text.trim()) {
-            continue;
-        }
         if (!isFrontendCode(text)) {
             continue;
         }
@@ -164,6 +161,20 @@ export function holdsEmbeddedRuntimeWrappers(mesText) {
     return mesText.querySelector(`${JSR_WRAPPER_SELECTOR}, ${LWB_WRAPPER_SELECTOR}`) !== null;
 }
 
+/** @param {HTMLElement} target @param {HTMLElement} staging */
+function matchRuntimeWrappers(target, staging) {
+    if (!target.firstElementChild || !holdsEmbeddedRuntimeWrappers(target)) return null;
+    const existing = extractFrontendBlocks(target);
+    const preserved = getPreservedWrappers(target, existing.pres, existing.blocks);
+    if (!preserved.length) return null;
+
+    // Participants can change staged nodes between preparation and commit.
+    const next = extractFrontendBlocks(staging);
+    if (existing.blocks.length !== next.blocks.length ||
+        existing.blocks.some((block, index) => block !== next.blocks[index])) return null;
+    return { preserved, committedPres: next.pres };
+}
+
 /**
  * Replaces `.mes_text` HTML while preserving already-rendered iframe runtimes
  * (JS-Slash-Runner: `div.TH-render`, LittleWhiteBox: `.xiaobaix-iframe-wrapper`)
@@ -212,9 +223,8 @@ export function prepareMesTextHtmlPreservingEmbeddedRuntimes(messageElement, htm
     const stagingMesText = /** @type {HTMLElement} */ (mesText.cloneNode(false));
     stagingMesText.innerHTML = String(html ?? '');
 
-    const { pres: nextPres } = extractFrontendBlocks(stagingMesText);
     if (frontendSourceHandoffEvent !== null) {
-        markFrontendSourceHandoff(nextPres, frontendSourceHandoffEvent);
+        markFrontendSourceHandoff(extractFrontendBlocks(stagingMesText).pres, frontendSourceHandoffEvent);
     }
 
     let committed = false;
@@ -227,19 +237,14 @@ export function prepareMesTextHtmlPreservingEmbeddedRuntimes(messageElement, htm
 
         // ChatSurface closes managed content leases before commit. Taking this
         // snapshot now preserves only legacy wrappers which still have an owner.
-        const { blocks: existingBlocks, pres: existingPres } = extractFrontendBlocks(targetMesText);
-        const preserved = getPreservedWrappers(targetMesText, existingPres, existingBlocks);
-        const { blocks: nextBlocks, pres: committedPres } = extractFrontendBlocks(stagingMesText);
-        const canPreserve = preserved.length > 0 &&
-            nextBlocks.length === existingBlocks.length &&
-            existingBlocks.every((block, index) => block === nextBlocks[index]);
-
-        if (!canPreserve) {
+        const match = matchRuntimeWrappers(targetMesText, stagingMesText);
+        if (!match) {
             syncElementAttributes(targetMesText, stagingMesText);
             targetMesText.replaceChildren(...stagingMesText.childNodes);
             return targetMesText;
         }
 
+        const { preserved, committedPres } = match;
         const stash = document.createElement('div');
         stash.className = 'tt-runtime-stash';
         stash.style.display = 'none';
