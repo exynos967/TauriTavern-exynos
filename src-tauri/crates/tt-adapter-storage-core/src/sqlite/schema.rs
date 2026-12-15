@@ -74,7 +74,8 @@ CREATE TRIGGER IF NOT EXISTS trg_chat_messages_ad AFTER DELETE ON chat_messages 
     VALUES ('delete', old.id, old.mes, old.name);
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_chat_messages_au AFTER UPDATE ON chat_messages BEGIN
+CREATE TRIGGER IF NOT EXISTS trg_chat_messages_au AFTER UPDATE ON chat_messages
+WHEN old.mes IS NOT new.mes OR old.name IS NOT new.name BEGIN
     INSERT INTO chat_messages_fts(chat_messages_fts, rowid, mes, name)
     VALUES ('delete', old.id, old.mes, old.name);
     INSERT INTO chat_messages_fts(rowid, mes, name) VALUES (new.id, new.mes, new.name);
@@ -248,7 +249,11 @@ CREATE TRIGGER IF NOT EXISTS trg_world_info_entries_ad AFTER DELETE ON world_inf
     VALUES ('delete', old.id, old.comment, old.keys_text, old.secondary_keys_text, old.content);
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_world_info_entries_au AFTER UPDATE ON world_info_entries BEGIN
+CREATE TRIGGER IF NOT EXISTS trg_world_info_entries_au AFTER UPDATE ON world_info_entries
+WHEN old.comment IS NOT new.comment
+  OR old.keys_text IS NOT new.keys_text
+  OR old.secondary_keys_text IS NOT new.secondary_keys_text
+  OR old.content IS NOT new.content BEGIN
     INSERT INTO world_info_entries_fts(world_info_entries_fts, rowid, comment, keys_text, secondary_keys_text, content)
     VALUES ('delete', old.id, old.comment, old.keys_text, old.secondary_keys_text, old.content);
     INSERT INTO world_info_entries_fts(rowid, comment, keys_text, secondary_keys_text, content)

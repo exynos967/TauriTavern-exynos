@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,7 @@ use tt_adapter_storage_core::sqlite::migration::{
     file_mtime_ms, has_legacy_flat_data, is_flat_migration_completed, migrate_core_flat_data_in_tx,
     read_utf8_json_file, sha256_hex, sorted_json_files,
 };
-use tt_adapter_storage_core::sqlite::rusqlite::{Transaction, params};
+use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, Transaction, params};
 use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
 use tt_domain::errors::DomainError;
 
@@ -125,8 +125,8 @@ pub fn import_flat_directory_overlay(
     })
 }
 
-/// Inserts or replaces a world info document (preserving exact UTF-8 `raw_json`)
-/// along with its indexed entries for fast query & FTS5 search.
+/// Inserts or incrementally updates a world info document (preserving exact UTF-8 `raw_json`)
+/// along with its indexed entries. Unchanged entries skip SQL/FTS5 writes completely.
 pub fn upsert_world_info_in_tx(
     tx: &Transaction<'_>,
     name: &str,
@@ -135,8 +135,130 @@ pub fn upsert_world_info_in_tx(
 ) -> Result<usize, DomainError> {
     let parsed = parse_world_info_for_sqlite(name, raw_bytes)?;
 
-    tx.execute("DELETE FROM world_infos WHERE name = ?1", [name])
-        .map_err(|e| map_sqlite_error("Clear existing world_info row", e))?;
+    let exists = tx
+        .query_row("SELECT 1 FROM world_infos WHERE name = ?1", [name], |_| {
+            Ok(true)
+        })
+        .optional()
+        .map_err(|e| map_sqlite_error("Check existing world_info row", e))?
+        .unwrap_or(false);
+
+    if exists {
+        tx.execute(
+            "UPDATE world_infos
+             SET display_name = ?1,
+                 extensions_raw = ?2,
+                 raw_json = ?3,
+                 entry_count = ?4,
+                 updated_at_ms = ?5
+             WHERE name = ?6",
+            params![
+                parsed.display_name,
+                parsed.extensions_raw,
+                parsed.raw_json,
+                parsed.entries.len() as i64,
+                updated_at_ms,
+                name,
+            ],
+        )
+        .map_err(|e| map_sqlite_error("Update world_info row", e))?;
+
+        let mut existing_entries = HashMap::<String, (String, i64)>::new();
+        {
+            let mut select_stmt = tx
+                .prepare_cached(
+                    "SELECT uid, entry_raw_json, entry_order
+                     FROM world_info_entries
+                     WHERE world_name = ?1",
+                )
+                .map_err(|e| map_sqlite_error("Prepare world_info_entries diff scan", e))?;
+            let rows = select_stmt
+                .query_map([name], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|e| map_sqlite_error("Scan existing world_info_entries", e))?;
+            for row in rows {
+                let (uid, raw, order) =
+                    row.map_err(|e| map_sqlite_error("Read existing world_info_entry", e))?;
+                existing_entries.insert(uid, (raw, order));
+            }
+        }
+
+        let mut update_stmt = tx
+            .prepare_cached(
+                "UPDATE world_info_entries
+                 SET comment = ?1,
+                     keys_text = ?2,
+                     secondary_keys_text = ?3,
+                     content = ?4,
+                     entry_raw_json = ?5,
+                     entry_order = ?6
+                 WHERE world_name = ?7 AND uid = ?8",
+            )
+            .map_err(|e| map_sqlite_error("Prepare world_info_entries update", e))?;
+        let mut insert_stmt = tx
+            .prepare_cached(
+                "INSERT INTO world_info_entries
+                    (world_name, uid, comment, keys_text, secondary_keys_text, content, entry_raw_json, entry_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(|e| map_sqlite_error("Prepare world_info_entries insert", e))?;
+
+        for entry in &parsed.entries {
+            match existing_entries.remove(&entry.uid) {
+                Some((prev_raw, prev_order))
+                    if prev_raw == entry.entry_raw_json && prev_order == entry.entry_order =>
+                {
+                    continue;
+                }
+                Some(_) => {
+                    update_stmt
+                        .execute(params![
+                            entry.comment,
+                            entry.keys_text,
+                            entry.secondary_keys_text,
+                            entry.content,
+                            entry.entry_raw_json,
+                            entry.entry_order,
+                            name,
+                            entry.uid,
+                        ])
+                        .map_err(|e| map_sqlite_error("Update changed world_info_entry", e))?;
+                }
+                None => {
+                    insert_stmt
+                        .execute(params![
+                            name,
+                            entry.uid,
+                            entry.comment,
+                            entry.keys_text,
+                            entry.secondary_keys_text,
+                            entry.content,
+                            entry.entry_raw_json,
+                            entry.entry_order,
+                        ])
+                        .map_err(|e| map_sqlite_error("Insert new world_info_entry", e))?;
+                }
+            }
+        }
+
+        if !existing_entries.is_empty() {
+            let mut delete_stmt = tx
+                .prepare_cached("DELETE FROM world_info_entries WHERE world_name = ?1 AND uid = ?2")
+                .map_err(|e| map_sqlite_error("Prepare world_info_entries delete", e))?;
+            for removed_uid in existing_entries.keys() {
+                delete_stmt
+                    .execute(params![name, removed_uid])
+                    .map_err(|e| map_sqlite_error("Delete removed world_info_entry", e))?;
+            }
+        }
+
+        return Ok(parsed.entries.len());
+    }
 
     tx.execute(
         "INSERT INTO world_infos (name, display_name, extensions_raw, raw_json, entry_count, updated_at_ms)

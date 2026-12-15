@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use chrono::Utc;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -480,7 +480,8 @@ fn copy_dir_recursive(
     Ok(())
 }
 
-/// Inserts or replaces one parsed chat (header + messages) inside an active SQLite transaction.
+/// Inserts or incrementally updates one parsed chat (header + messages) inside an active SQLite transaction.
+/// Unchanged message rows are left untouched so FTS5 trigram indexes and WAL pages avoid full rebuilds.
 pub fn upsert_parsed_chat_in_tx(
     tx: &Transaction<'_>,
     kind: &str,
@@ -489,41 +490,158 @@ pub fn upsert_parsed_chat_in_tx(
     parsed: &ParsedChatPayload,
     mtime_ms: i64,
 ) -> Result<i64, DomainError> {
-    // Delete any existing chat row (cascade deletes old messages + FTS entries cleanly).
-    tx.execute(
-        "DELETE FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-        params![kind, owner_key, file_name],
-    )
-    .map_err(|error| map_sqlite_error("Failed to clear existing chat row during upsert", error))?;
+    let existing_chat_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+            params![kind, owner_key, file_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| {
+            map_sqlite_error("Failed to check existing chat row during upsert", error)
+        })?;
 
-    tx.execute(
-        "INSERT INTO chats (
-            kind, owner_key, file_name, integrity, chat_id_hash,
-            header_raw, chat_metadata_raw, message_count,
-            last_message_preview, last_message_full, last_message_date,
-            last_message_epoch_ms, byte_size, revision, created_at_ms, updated_at_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?14)",
-        params![
-            kind,
-            owner_key,
-            file_name,
-            parsed.integrity,
-            parsed.chat_id_hash,
-            parsed.header_raw,
-            parsed.chat_metadata_raw,
-            parsed.messages.len() as i64,
-            parsed.last_message_preview,
-            parsed.last_message_full,
-            parsed.last_message_date,
-            mtime_ms,
-            parsed.byte_size,
-            mtime_ms,
-        ],
-    )
-    .map_err(|error| map_sqlite_error("Failed to insert chat row", error))?;
+    let chat_id = if let Some(chat_id) = existing_chat_id {
+        tx.execute(
+            "UPDATE chats
+             SET integrity = ?1,
+                 chat_id_hash = ?2,
+                 header_raw = ?3,
+                 chat_metadata_raw = ?4,
+                 message_count = ?5,
+                 last_message_preview = ?6,
+                 last_message_full = ?7,
+                 last_message_date = ?8,
+                 last_message_epoch_ms = ?9,
+                 byte_size = ?10,
+                 updated_at_ms = ?11
+             WHERE id = ?12",
+            params![
+                parsed.integrity,
+                parsed.chat_id_hash,
+                parsed.header_raw,
+                parsed.chat_metadata_raw,
+                parsed.messages.len() as i64,
+                parsed.last_message_preview,
+                parsed.last_message_full,
+                parsed.last_message_date,
+                mtime_ms,
+                parsed.byte_size,
+                mtime_ms,
+                chat_id,
+            ],
+        )
+        .map_err(|error| map_sqlite_error("Failed to update chat row", error))?;
 
-    let chat_id = tx.last_insert_rowid();
-    {
+        let mut existing_rows = HashMap::<i64, String>::new();
+        {
+            let mut select_stmt = tx
+                .prepare_cached("SELECT msg_idx, raw_json FROM chat_messages WHERE chat_id = ?1")
+                .map_err(|error| {
+                    map_sqlite_error("Failed to prepare chat_messages diff scan", error)
+                })?;
+            let rows = select_stmt
+                .query_map([chat_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| {
+                    map_sqlite_error("Failed to scan existing chat_messages", error)
+                })?;
+            for row in rows {
+                let (idx, raw) = row.map_err(|error| {
+                    map_sqlite_error("Failed to read existing chat_message", error)
+                })?;
+                existing_rows.insert(idx, raw);
+            }
+        }
+
+        let new_len = parsed.messages.len() as i64;
+        if existing_rows.keys().any(|&idx| idx >= new_len) {
+            tx.execute(
+                "DELETE FROM chat_messages WHERE chat_id = ?1 AND msg_idx >= ?2",
+                params![chat_id, new_len],
+            )
+            .map_err(|error| map_sqlite_error("Failed to delete truncated chat_messages", error))?;
+        }
+
+        let mut update_stmt = tx
+            .prepare_cached(
+                "UPDATE chat_messages
+                 SET role = ?1, name = ?2, send_date = ?3, mes = ?4, raw_json = ?5
+                 WHERE chat_id = ?6 AND msg_idx = ?7",
+            )
+            .map_err(|error| map_sqlite_error("Failed to prepare chat_messages update", error))?;
+        let mut insert_stmt = tx
+            .prepare_cached(
+                "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(|error| map_sqlite_error("Failed to prepare chat_messages insert", error))?;
+
+        for msg in &parsed.messages {
+            match existing_rows.get(&msg.msg_idx) {
+                Some(prev_raw) if prev_raw == &msg.raw_json => continue,
+                Some(_) => {
+                    update_stmt
+                        .execute(params![
+                            msg.role,
+                            msg.name,
+                            msg.send_date,
+                            msg.mes,
+                            msg.raw_json,
+                            chat_id,
+                            msg.msg_idx,
+                        ])
+                        .map_err(|error| {
+                            map_sqlite_error("Failed to update changed chat_message row", error)
+                        })?;
+                }
+                None => {
+                    insert_stmt
+                        .execute(params![
+                            chat_id,
+                            msg.msg_idx,
+                            msg.role,
+                            msg.name,
+                            msg.send_date,
+                            msg.mes,
+                            msg.raw_json,
+                        ])
+                        .map_err(|error| {
+                            map_sqlite_error("Failed to insert appended chat_message row", error)
+                        })?;
+                }
+            }
+        }
+        chat_id
+    } else {
+        tx.execute(
+            "INSERT INTO chats (
+                kind, owner_key, file_name, integrity, chat_id_hash,
+                header_raw, chat_metadata_raw, message_count,
+                last_message_preview, last_message_full, last_message_date,
+                last_message_epoch_ms, byte_size, revision, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?14)",
+            params![
+                kind,
+                owner_key,
+                file_name,
+                parsed.integrity,
+                parsed.chat_id_hash,
+                parsed.header_raw,
+                parsed.chat_metadata_raw,
+                parsed.messages.len() as i64,
+                parsed.last_message_preview,
+                parsed.last_message_full,
+                parsed.last_message_date,
+                mtime_ms,
+                parsed.byte_size,
+                mtime_ms,
+            ],
+        )
+        .map_err(|error| map_sqlite_error("Failed to insert chat row", error))?;
+
+        let chat_id = tx.last_insert_rowid();
         let mut stmt = tx
             .prepare_cached(
                 "INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
@@ -542,7 +660,9 @@ pub fn upsert_parsed_chat_in_tx(
             ])
             .map_err(|error| map_sqlite_error("Failed to insert chat_message row", error))?;
         }
-    }
+        chat_id
+    };
+
     Ok(chat_id)
 }
 
