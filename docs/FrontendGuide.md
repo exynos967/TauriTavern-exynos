@@ -186,6 +186,7 @@ src/
 - 外部 renderer 通过 `window.__TAURITAVERN__.api.chatSurface.registerParticipant()` 接入，不直接控制投影，也不依赖伪造消息事件。
 - 异步模板通过独立的 `registerContentProcessor()` 准备显示 HTML；`content-preparation.js` 保存消息内容结果，滚动重挂载不重复求值。manifest `hooks.chatSurface` 在首次投影前完成注册，内容结果通过既有同步事务交给 participant。
 - 同步与批量格式化共用一条链路，对外只交付最终 HTML；正文与 reasoning 共用 ChatSurface 内容刷新。核心通过 `finalizeMessageContent()` 等待内容提交后发送消息事件，`commitContent()` 只提交已准备内容。
+- 批量渲染先格式化正文，再用同一时间预算准备确认要替换的楼层的 reasoning。准备结果只用于本批；挂载时核对消息对象与显示文本。推测的虚拟列表候选不预跑 reasoning，正文扩展处理器也不接收 reasoning。
 - renderer 在入口只调用一次 `isManagedOwnershipRequired()`：`true` 时只启用 participant owner，`false` 时只启用原 static owner；API 是否存在和当前 DOM 形状都不能替代该决策。
 - 结构 reconcile 与纯 range projection 分离：前者只在 canonical `chat[]` 结构改变时 O(N) 执行，后者携带 epoch/revision token 并保持 O(M)。
 - 批量渲染、刷新和聊天加载共用结构快照的 epoch。切换聊天后，即使复用了同一个 `chat[]`，上个 epoch 的格式化结果也不能挂载、滚动新聊天或再次发送加载事件。

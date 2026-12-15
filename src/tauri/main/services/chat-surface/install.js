@@ -23,10 +23,10 @@ export const CHAT_LAYOUT_CHANGED_EVENT = 'sillytavern:chat-layout-changed';
  * @param {{
  *   root: HTMLElement;
  *   getMessages: () => any[];
- *   prepareMaterializeOptions: (input: { messages: any[]; messageIds: number[]; isCurrent: () => boolean }) => Promise<Map<number, any>>;
+ *   prepareMaterializeOptions: (input: { messages: any[]; messageIds: number[]; detailIds?: number[]; isCurrent: () => boolean }) => Promise<Map<number, any>>;
  *   materializeMessage: (input: any) => any;
  *   formatMessageContent: (message: any, messageId: number) => string;
- *   refreshMessageDetails: (element: HTMLElement) => void;
+ *   refreshMessageDetails: (element: HTMLElement, materializeOptions: any) => void;
  *   prepareContentTransaction: (element: HTMLElement, html: string) => { content: HTMLElement; commit: () => unknown };
  *   emitEvent: (event: string, messageId: number, ...args: any[]) => Promise<void>;
  *   syncMountedViewState: (messageIds: readonly number[]) => void;
@@ -126,8 +126,9 @@ export function installChatSurfaceRuntime({
             const element = activeController.getMessageElement(messageId);
             // A display refresh never replaces an editor or a superseded message.
             if (getMessages()[messageId] !== message || !canRefresh(message, element)) continue;
-            activeController.updateContent(element, prepareContentTransaction(element, contents.get(messageId).messageHtml));
-            refreshMessageDetails(element);
+            const options = contents.get(messageId);
+            activeController.updateContent(element, prepareContentTransaction(element, options.messageHtml));
+            refreshMessageDetails(element, options);
         }
         await contentPreparation.ready(messageIds);
     }
@@ -197,7 +198,8 @@ export function installChatSurfaceRuntime({
         const messageIds = managed
             ? [...new Set([...replaceMessageIds, ...bounded.materializationCandidates(messages.length)])]
             : replaceMessageIds;
-        const materializeOptionsByMessageId = await prepareMaterializeOptions({ messages, messageIds, isCurrent });
+        // Bounded geometry can discard speculative tail candidates. Only prepare details for known replacements.
+        const materializeOptionsByMessageId = await prepareMaterializeOptions({ messages, messageIds, detailIds: replaceMessageIds, isCurrent });
         if (!isCurrent()) return null;
 
         prepareRuntimeAdmission(managed);

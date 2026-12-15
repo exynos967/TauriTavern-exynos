@@ -175,6 +175,23 @@ test('refresh applies a late formatter hook to already displayed body and reason
     expect(window.document.querySelector('#chat .mes_reasoning').textContent).toMatch(/late hook/);
 });
 
+test('a translation arriving during batch preparation replaces the old sanitized thought', async () => {
+    const { window, script, formatter } = await openFrontend();
+    const item = message('Answer', { reasoning: 'Original' });
+    script.chat.push(item);
+    formatter.addHook((html, context) => {
+        if (context.isReasoning && html.includes('Original')) {
+            window.queueMicrotask(() => { item.extra.reasoning_display_text = '**Translated**'; });
+        }
+        return html + '<script>bad()</script>';
+    });
+    await script.printMessages();
+    const thought = window.document.querySelector('#chat .mes_reasoning');
+    expect(thought.querySelector('strong')?.textContent).toBe('Translated');
+    expect(thought.querySelector('script')).toBeNull();
+    expect(item.extra.reasoning).toBe('Original');
+});
+
 test('reasoning opens when content arrives and respects manual collapse during streaming', async () => {
     const { window, script, power_user, load } = await openFrontend();
     const { ReasoningHandler } = (await load('scripts/reasoning.js'));

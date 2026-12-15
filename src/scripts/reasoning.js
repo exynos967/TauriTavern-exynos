@@ -262,15 +262,26 @@ export function isHiddenReasoningModel() {
     return isHidden;
 }
 
+function formatReasoningHtml(text, messageId) {
+    return messageFormatting(text, '', false, false, messageId, {}, true);
+}
+
+/** Prepare only for the current batch, never for a subsequent edit or remount. */
+export function prepareReasoningDisplay(message, messageId) {
+    const text = trimSpaces(message?.extra?.reasoning_display_text ?? message?.extra?.reasoning);
+    return text ? { message, text, html: formatReasoningHtml(text, messageId) } : null;
+}
+
 /**
  * Updates the Reasoning UI for a specific message
  * @param {number|JQuery<HTMLElement>|HTMLElement} messageIdOrElement The message ID or the message element
  * @param {Object} [options={}] - Optional arguments
  * @param {boolean} [options.reset=false] - Whether to reset state, and not take the current mess properties (for example when swiping)
+ * @param {ReturnType<typeof prepareReasoningDisplay>} [options.preparedReasoning]
  */
-export function updateReasoningUI(messageIdOrElement, { reset = false } = {}) {
+export function updateReasoningUI(messageIdOrElement, options = {}) {
     const handler = new ReasoningHandler();
-    handler.initHandleMessage(messageIdOrElement, { reset });
+    handler.initHandleMessage(messageIdOrElement, options);
 }
 
 
@@ -356,8 +367,9 @@ export class ReasoningHandler {
      * @param {number|JQuery<HTMLElement>|HTMLElement} messageIdOrElement - The message ID or the message element
      * @param {Object} [options={}] - Optional arguments
      * @param {boolean} [options.reset=false] - Whether to reset state of the handler, and not take the current mess properties (for example when swiping)
+     * @param {ReturnType<typeof prepareReasoningDisplay>} [options.preparedReasoning]
      */
-    initHandleMessage(messageIdOrElement, { reset = false } = {}) {
+    initHandleMessage(messageIdOrElement, { reset = false, preparedReasoning } = {}) {
         /** @type {HTMLElement} */
         const messageElement = typeof messageIdOrElement === 'number'
             ? document.querySelector(`#chat [mesid="${messageIdOrElement}"]`)
@@ -403,7 +415,7 @@ export class ReasoningHandler {
             this.endTime = null;
         }
 
-        this.updateDom(messageId);
+        this.updateDom(messageId, { preparedReasoning });
     }
 
     /**
@@ -577,8 +589,9 @@ export class ReasoningHandler {
      * @param {number} messageId - The ID of the message to update
      * @param {object} [options] - Rendering options
      * @param {boolean} [options.final=false] - Whether this is the final reasoning render
+     * @param {ReturnType<typeof prepareReasoningDisplay>} [options.preparedReasoning]
      */
-    updateDom(messageId, { final = false } = {}) {
+    updateDom(messageId, { final = false, preparedReasoning } = {}) {
         this.#checkDomElements(messageId);
 
         // Main CSS class to show this message includes reasoning
@@ -601,7 +614,9 @@ export class ReasoningHandler {
             this.#stream.content.prepare(this.messageReasoningContentDom, blocks, { fadeIn: power_user.stream_fade_in })?.commit();
             this.#writtenText = null;
         } else if (final || reasoningText !== this.#writtenText) {
-            const displayReasoning = messageFormatting(reasoningText, '', false, false, messageId, {}, true);
+            const displayReasoning = preparedReasoning && preparedReasoning.message === chat[messageId] && preparedReasoning.text === reasoningText
+                ? preparedReasoning.html
+                : formatReasoningHtml(reasoningText, messageId);
             if (power_user.stream_fade_in) {
                 applyStreamFadeIn(this.messageReasoningContentDom, displayReasoning);
             } else {

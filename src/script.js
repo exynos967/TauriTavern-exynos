@@ -396,7 +396,7 @@ import { initServerHistory } from './scripts/server-history.js';
 import { initSettingsSearch } from './scripts/setting-search.js';
 import { initBulkEdit } from './scripts/bulk-edit.js';
 import { getContext } from './scripts/st-context.js';
-import { extractReasoningFromData, extractReasoningSignatureFromData, initReasoning, parseReasoningInSwipes, PromptReasoning, ReasoningHandler, removeReasoningFromString, updateReasoningUI } from './scripts/reasoning.js';
+import { extractReasoningFromData, extractReasoningSignatureFromData, initReasoning, parseReasoningInSwipes, prepareReasoningDisplay, PromptReasoning, ReasoningHandler, removeReasoningFromString, updateReasoningUI } from './scripts/reasoning.js';
 import { accountStorage } from './scripts/util/AccountStorage.js';
 import { initWelcomeScreen, openPermanentAssistantChat, openPermanentAssistantCard, getPermanentAssistantAvatar } from './scripts/welcome-screen.js';
 import { initDataMaid } from './scripts/data-maid.js';
@@ -786,6 +786,7 @@ const chatSurface = installChatSurfaceRuntime({
         frontendSourceHandoffEvent,
         adjustMediaScroll: materializeOptions?.adjustMediaScroll ?? SCROLL_BEHAVIOR.NONE,
         messageHtml: materializeOptions?.messageHtml,
+        preparedReasoning: materializeOptions?.preparedReasoning,
         transient: materializeOptions?.transient,
     }),
     syncMountedViewState: syncMountedChatViewState,
@@ -3504,10 +3505,10 @@ function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
 /**
  * Batch formatting uses the same preparation and completion as messageFormatting.
  * Only regex execution is asynchronous; no partial formatting state escapes.
- * @param {{ messages: ChatMessage[]; messageIds: number[]; isCurrent: () => boolean }} input
- * @returns {Promise<Map<number, { messageHtml: string }>>}
+ * @param {{ messages: ChatMessage[]; messageIds: number[]; detailIds?: number[]; isCurrent: () => boolean }} input
+ * @returns {Promise<Map<number, { messageHtml: string; preparedReasoning?: ReturnType<typeof prepareReasoningDisplay> }>>}
  */
-async function prepareMessageContent({ messages, messageIds, isCurrent }) {
+async function prepareMessageContent({ messages, messageIds, detailIds = messageIds, isCurrent }) {
     const entries = messageIds.map(messageId => {
         const message = messages[messageId];
         const html = getToolMessageHTML(message, messageId);
@@ -3520,16 +3521,27 @@ async function prepareMessageContent({ messages, messageIds, isCurrent }) {
     const results = new Map();
     let regexIndex = 0;
     let start = performance.now();
-    for (const { messageId, html, input } of entries) {
-        if (!isCurrent()) break;
+    async function prepareEach(items, prepare) {
+        for (const item of items) {
+            if (!isCurrent()) return;
+            prepare(item);
+            if (performance.now() - start > 8) {
+                await delay(0);
+                start = performance.now();
+            }
+        }
+    }
+
+    await prepareEach(entries, ({ messageId, html, input }) => {
         results.set(messageId, {
             messageHtml: html ?? finishMessageFormatting(input, input?.regex ? texts[regexIndex++] : input?.text),
         });
-        if (performance.now() - start > 8) {
-            await delay(0);
-            start = performance.now();
-        }
-    }
+    });
+    // Keep body hooks ahead of reasoning hooks, but do not parse every long thought in one DOM commit.
+    await prepareEach(detailIds, messageId => {
+        const prepared = prepareReasoningDisplay(messages[messageId], messageId);
+        if (prepared) results.get(messageId).preparedReasoning = prepared;
+    });
     return results;
 }
 
@@ -3674,10 +3686,11 @@ export function addOneMessage(mes, { type = undefined, insertAfter = null, scrol
  * @param {SCROLL_BEHAVIOR} [options.adjustMediaScroll=SCROLL_BEHAVIOR.NONE] Scroll behavior option passed to appendMediaToMessage.
  * @param {string|null} [options.frontendSourceHandoffEvent=null] Event after which detached frontend source cover is released.
  * @param {string} [options.messageHtml] Fully formatted message body.
+ * @param {ReturnType<typeof prepareReasoningDisplay>} [options.preparedReasoning]
  * @param {boolean} [options.transient=false] Whether to defer content processors and runtimes.
  * @returns {JQuery<HTMLElement>} Rendered HTMLElement.
  */
-export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement = messageTemplate.clone(), adjustMediaScroll = SCROLL_BEHAVIOR.NONE, frontendSourceHandoffEvent = null, messageHtml, transient = false } = {}) {
+export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement = messageTemplate.clone(), adjustMediaScroll = SCROLL_BEHAVIOR.NONE, frontendSourceHandoffEvent = null, messageHtml, preparedReasoning, transient = false } = {}) {
     let avatarImg = getThumbnailUrl('persona', user_avatar);
 
     //for non-user messages
@@ -3741,7 +3754,7 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
         messageElement.find('.mes_bias').html(bias);
     }
 
-    updateReasoningUI(messageElement);
+    updateReasoningUI(messageElement, { preparedReasoning });
     updateToolCallUI(messageElement, messageId);
 
     if (power_user.timestamp_model_icon && mes.extra?.api) {
