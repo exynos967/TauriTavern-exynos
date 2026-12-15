@@ -1,14 +1,32 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 use tt_domain::errors::DomainError;
 
 use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 
-use super::map_sqlite_error;
+use super::{map_sqlite_error, now_epoch_ms};
 
 pub const SCHEMA_VERSION: i64 = 2;
+pub const META_V1_KV_UPGRADE_CONFLICTS: &str = "chat_store_kv_v1_conflicts";
+
+/// Preserved v1→v2 `chat_store_kv` collision that could not be provably
+/// disambiguated (e.g., edited after migration or lacking a trusted local backup).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatStoreKvUpgradeConflict {
+    pub owner_identity: String,
+    pub namespace: String,
+    pub entry_key: String,
+    pub candidate_owners: Vec<String>,
+    pub raw_json: String,
+    pub updated_at_ms: i64,
+    pub backup_candidates: Option<BTreeMap<String, String>>,
+    pub reason: String,
+    pub recorded_at_ms: i64,
+}
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -99,6 +117,19 @@ CREATE TABLE IF NOT EXISTS chat_store_kv (
 
 CREATE INDEX IF NOT EXISTS idx_chat_store_kv_owner
     ON chat_store_kv(scope_kind, owner_key, owner_identity);
+
+CREATE TABLE IF NOT EXISTS chat_store_kv_v1_conflicts (
+    owner_identity TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    entry_key TEXT NOT NULL,
+    candidate_owners_json TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    backup_candidates_json TEXT,
+    reason TEXT NOT NULL,
+    recorded_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (owner_identity, namespace, entry_key)
+);
 
 CREATE TABLE IF NOT EXISTS chat_backups (
     file_name TEXT PRIMARY KEY,
@@ -350,7 +381,7 @@ CREATE TABLE IF NOT EXISTS agent_persistent_state_manifests (
 );
 "#;
 
-pub(super) fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError> {
+pub(super) fn apply_migrations(conn: &mut Connection, db_path: &Path) -> Result<(), DomainError> {
     let current_version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| map_sqlite_error("Failed to read SQLite user_version", error))?;
@@ -374,7 +405,7 @@ pub(super) fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError>
         tx.execute_batch(SCHEMA_V1_SQL)
             .map_err(|error| map_sqlite_error("Failed to apply SQLite schema", error))?;
     } else if current_version < 2 {
-        migrate_v1_to_v2_in_tx(&tx)?;
+        migrate_v1_to_v2_in_tx(&tx, db_path)?;
     }
 
     tx.execute(
@@ -391,14 +422,36 @@ pub(super) fn apply_migrations(conn: &mut Connection) -> Result<(), DomainError>
     Ok(())
 }
 
+struct LegacyV1KvRow {
+    scope_kind: String,
+    owner_identity: String,
+    namespace: String,
+    entry_key: String,
+    raw_json: String,
+    updated_at_ms: i64,
+}
+
+struct BackupKvEntry {
+    raw_json: String,
+    mtime_ms: i64,
+}
+
+type BackupKvKey = (String, String, String);
+type BackupKvIndex = BTreeMap<BackupKvKey, BTreeMap<String, BackupKvEntry>>;
+
 /// Upgrades a v1 database to v2:
 /// - Adds `owner_key` to `chat_store_kv` primary key so character chat stores
-///   are strictly isolated by `(owner_key, integrity)` and never collide across
-///   characters that imported chats sharing an integrity UUID.
-/// - If a pre-migration flat backup directory is recorded in `schema_meta` and
-///   still exists on disk, restores exact per-character `.tauritavern` store
-///   values from the backup to heal any cross-character overwrites from v1.
-fn migrate_v1_to_v2_in_tx(tx: &Transaction<'_>) -> Result<(), DomainError> {
+///   are strictly isolated by `(owner_key, integrity)`.
+/// - Non-colliding rows (`group` or character integrities owned by <=1 character)
+///   ALWAYS treat the current v1 database as the sole source of truth and never
+///   read or revert from legacy backups.
+/// - Colliding character rows (`>=2` distinct characters sharing `integrity`)
+///   are NEVER broadcast/copied across owners. Per-owner values are restored from
+///   backup ONLY when a trusted local backup under `<data_root>/_tauritavern/legacy-flat-backup-*`
+///   proves exact pre-collision provenance and no post-migration edit occurred.
+///   Any ambiguous collision is preserved verbatim in `chat_store_kv_v1_conflicts`
+///   and explicitly reported in `schema_meta[chat_store_kv_v1_conflicts]`.
+fn migrate_v1_to_v2_in_tx(tx: &Transaction<'_>, db_path: &Path) -> Result<(), DomainError> {
     tx.execute_batch(
         "CREATE TABLE chat_store_kv_v2 (
              scope_kind TEXT NOT NULL CHECK(scope_kind IN ('character', 'group')),
@@ -410,47 +463,270 @@ fn migrate_v1_to_v2_in_tx(tx: &Transaction<'_>) -> Result<(), DomainError> {
              updated_at_ms INTEGER NOT NULL,
              PRIMARY KEY (scope_kind, owner_key, owner_identity, namespace, entry_key)
          );
-         INSERT INTO chat_store_kv_v2
-             (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
-         SELECT scope_kind, '', owner_identity, namespace, entry_key, raw_json, updated_at_ms
-         FROM chat_store_kv
-         WHERE scope_kind = 'group';
-         INSERT OR IGNORE INTO chat_store_kv_v2
-             (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
-         SELECT kv.scope_kind, c.owner_key, kv.owner_identity, kv.namespace, kv.entry_key, kv.raw_json, kv.updated_at_ms
-         FROM chat_store_kv kv
-         JOIN (
-             SELECT DISTINCT owner_key, integrity
-             FROM chats
-             WHERE kind = 'character' AND integrity IS NOT NULL AND integrity != ''
-         ) c ON c.integrity = kv.owner_identity
-         WHERE kv.scope_kind = 'character';
-         INSERT OR IGNORE INTO chat_store_kv_v2
-             (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
-         SELECT kv.scope_kind, '', kv.owner_identity, kv.namespace, kv.entry_key, kv.raw_json, kv.updated_at_ms
-         FROM chat_store_kv kv
-         WHERE kv.scope_kind = 'character'
-           AND NOT EXISTS (
-               SELECT 1 FROM chats c
-               WHERE c.kind = 'character' AND c.integrity = kv.owner_identity
-           );",
+         CREATE TABLE IF NOT EXISTS chat_store_kv_v1_conflicts (
+             owner_identity TEXT NOT NULL,
+             namespace TEXT NOT NULL,
+             entry_key TEXT NOT NULL,
+             candidate_owners_json TEXT NOT NULL,
+             raw_json TEXT NOT NULL,
+             updated_at_ms INTEGER NOT NULL,
+             backup_candidates_json TEXT,
+             reason TEXT NOT NULL,
+             recorded_at_ms INTEGER NOT NULL,
+             PRIMARY KEY (owner_identity, namespace, entry_key)
+         );",
     )
-    .map_err(|error| map_sqlite_error("Failed to upgrade chat_store_kv to v2", error))?;
+    .map_err(|error| map_sqlite_error("Failed to prepare chat_store_kv v2 tables", error))?;
 
-    // Recover any cross-character colliding values from the legacy flat backup if available.
-    let backup_dir: Option<String> = tx
-        .query_row(
-            "SELECT value FROM schema_meta WHERE key = 'flat_migration_backup_dir'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| map_sqlite_error("Failed to read migration backup dir", error))?;
-    if let Some(dir) = backup_dir {
-        let backup_chats = Path::new(&dir).join("default-user").join("chats");
-        if backup_chats.is_dir() {
-            recover_character_store_from_backup_in_tx(tx, &backup_chats)?;
+    // Map each character integrity to its sorted distinct owner keys in current `chats`.
+    let mut owners_by_integrity = BTreeMap::<String, Vec<String>>::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT DISTINCT integrity, owner_key
+                 FROM chats
+                 WHERE kind = 'character' AND integrity IS NOT NULL AND integrity != ''
+                 ORDER BY integrity ASC, owner_key ASC",
+            )
+            .map_err(|error| {
+                map_sqlite_error("Failed to query character chat integrities", error)
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| {
+                map_sqlite_error("Failed to scan character chat integrities", error)
+            })?;
+        for row in rows {
+            let (integrity, owner_key) = row.map_err(|error| {
+                map_sqlite_error("Failed to read character chat integrity row", error)
+            })?;
+            owners_by_integrity
+                .entry(integrity)
+                .or_default()
+                .push(owner_key);
         }
+    }
+
+    // Load all existing v1 chat_store_kv rows (current DB is truth for which keys exist).
+    let mut legacy_rows = Vec::<LegacyV1KvRow>::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms
+                 FROM chat_store_kv
+                 ORDER BY scope_kind ASC, owner_identity ASC, namespace ASC, entry_key ASC",
+            )
+            .map_err(|error| map_sqlite_error("Failed to read legacy v1 chat_store_kv", error))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(LegacyV1KvRow {
+                    scope_kind: row.get(0)?,
+                    owner_identity: row.get(1)?,
+                    namespace: row.get(2)?,
+                    entry_key: row.get(3)?,
+                    raw_json: row.get(4)?,
+                    updated_at_ms: row.get(5)?,
+                })
+            })
+            .map_err(|error| map_sqlite_error("Failed to scan legacy v1 chat_store_kv", error))?;
+        for row in rows {
+            legacy_rows.push(row.map_err(|error| {
+                map_sqlite_error("Failed to decode legacy v1 chat_store_kv row", error)
+            })?);
+        }
+    }
+
+    // Only consult a trusted local backup if there is at least one colliding character row.
+    let has_any_collision = legacy_rows.iter().any(|row| {
+        row.scope_kind == "character"
+            && owners_by_integrity
+                .get(&row.owner_identity)
+                .is_some_and(|owners| owners.len() > 1)
+    });
+    let trusted_backup_index = if has_any_collision {
+        resolve_trusted_local_backup_dir(tx, db_path)?
+            .and_then(|backup_root| load_backup_character_store_index(&backup_root).ok())
+    } else {
+        None
+    };
+
+    let mut conflicts = Vec::<ChatStoreKvUpgradeConflict>::new();
+    let now_ms = now_epoch_ms();
+
+    for row in legacy_rows {
+        if row.scope_kind == "group" {
+            tx.execute(
+                "INSERT INTO chat_store_kv_v2
+                    (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                 VALUES ('group', '', ?1, ?2, ?3, ?4, ?5)",
+                params![
+                    row.owner_identity,
+                    row.namespace,
+                    row.entry_key,
+                    row.raw_json,
+                    row.updated_at_ms
+                ],
+            )
+            .map_err(|error| map_sqlite_error("Failed to migrate group chat_store_kv row", error))?;
+            continue;
+        }
+
+        let owners = owners_by_integrity
+            .get(&row.owner_identity)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        if owners.len() <= 1 {
+            // Non-colliding: current DB is the sole source of truth.
+            let owner_key = owners.first().map(String::as_str).unwrap_or("");
+            tx.execute(
+                "INSERT INTO chat_store_kv_v2
+                    (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                 VALUES ('character', ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    owner_key,
+                    row.owner_identity,
+                    row.namespace,
+                    row.entry_key,
+                    row.raw_json,
+                    row.updated_at_ms
+                ],
+            )
+            .map_err(|error| {
+                map_sqlite_error("Failed to migrate non-colliding character chat_store_kv row", error)
+            })?;
+            continue;
+        }
+
+        // Colliding integrity across >= 2 characters: only recover when a trusted local
+        // backup proves exact pre-collision provenance and no post-migration edit occurred.
+        let owner_set: BTreeSet<&str> = owners.iter().map(String::as_str).collect();
+        let backup_key = (
+            row.owner_identity.clone(),
+            row.namespace.clone(),
+            row.entry_key.clone(),
+        );
+        let matching_backup_entries: Option<BTreeMap<String, &BackupKvEntry>> =
+            trusted_backup_index.as_ref().and_then(|index| {
+                let per_owner = index.get(&backup_key)?;
+                let filtered: BTreeMap<String, &BackupKvEntry> = per_owner
+                    .iter()
+                    .filter(|(owner, _)| owner_set.contains(owner.as_str()))
+                    .map(|(owner, entry)| (owner.clone(), entry))
+                    .collect();
+                if filtered.is_empty() {
+                    None
+                } else {
+                    Some(filtered)
+                }
+            });
+
+        let provably_unedited_from_backup =
+            matching_backup_entries.as_ref().is_some_and(|entries| {
+                entries.values().any(|entry| {
+                    entry.raw_json == row.raw_json && row.updated_at_ms <= entry.mtime_ms
+                })
+            });
+
+        if provably_unedited_from_backup && let Some(entries) = matching_backup_entries {
+            for (owner_key, entry) in entries {
+                tx.execute(
+                    "INSERT INTO chat_store_kv_v2
+                        (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                     VALUES ('character', ?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        owner_key,
+                        row.owner_identity,
+                        row.namespace,
+                        row.entry_key,
+                        entry.raw_json,
+                        entry.mtime_ms
+                    ],
+                )
+                .map_err(|error| {
+                    map_sqlite_error("Failed to recover disambiguated chat_store_kv row", error)
+                })?;
+            }
+        } else {
+            let (reason, backup_candidates) = match matching_backup_entries {
+                Some(entries) => (
+                    "post_migration_edit_ambiguous".to_string(),
+                    Some(
+                        entries
+                            .into_iter()
+                            .map(|(owner, entry)| (owner, entry.raw_json.clone()))
+                            .collect::<BTreeMap<String, String>>(),
+                    ),
+                ),
+                None => ("missing_or_untrusted_backup".to_string(), None),
+            };
+            let conflict = ChatStoreKvUpgradeConflict {
+                owner_identity: row.owner_identity,
+                namespace: row.namespace,
+                entry_key: row.entry_key,
+                candidate_owners: owners.to_vec(),
+                raw_json: row.raw_json,
+                updated_at_ms: row.updated_at_ms,
+                backup_candidates,
+                reason,
+                recorded_at_ms: now_ms,
+            };
+            let owners_json = serde_json::to_string(&conflict.candidate_owners).map_err(|e| {
+                DomainError::InternalError(format!("Failed to serialize conflict owners: {e}"))
+            })?;
+            let backup_json = conflict
+                .backup_candidates
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| {
+                    DomainError::InternalError(format!(
+                        "Failed to serialize conflict backup candidates: {e}"
+                    ))
+                })?;
+            tx.execute(
+                "INSERT OR REPLACE INTO chat_store_kv_v1_conflicts (
+                    owner_identity, namespace, entry_key, candidate_owners_json,
+                    raw_json, updated_at_ms, backup_candidates_json, reason, recorded_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    conflict.owner_identity,
+                    conflict.namespace,
+                    conflict.entry_key,
+                    owners_json,
+                    conflict.raw_json,
+                    conflict.updated_at_ms,
+                    backup_json,
+                    conflict.reason,
+                    conflict.recorded_at_ms,
+                ],
+            )
+            .map_err(|error| {
+                map_sqlite_error(
+                    "Failed to preserve ambiguous v1 chat_store_kv conflict",
+                    error,
+                )
+            })?;
+            conflicts.push(conflict);
+        }
+    }
+
+    if !conflicts.is_empty() {
+        let summary_json = serde_json::to_string(&conflicts).map_err(|e| {
+            DomainError::InternalError(format!("Failed to serialize v1 KV conflict report: {e}"))
+        })?;
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+            params![META_V1_KV_UPGRADE_CONFLICTS, summary_json],
+        )
+        .map_err(|error| map_sqlite_error("Failed to record v1 KV upgrade conflicts", error))?;
+        tracing::error!(
+            conflict_count = conflicts.len(),
+            "Preserved {} ambiguous v1 chat_store_kv collision(s) in chat_store_kv_v1_conflicts instead of silently copying or overwriting",
+            conflicts.len()
+        );
     }
 
     tx.execute_batch(
@@ -464,17 +740,51 @@ fn migrate_v1_to_v2_in_tx(tx: &Transaction<'_>) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn recover_character_store_from_backup_in_tx(
+/// Validates that `schema_meta[flat_migration_backup_dir]` points to an actual local
+/// `legacy-flat-backup-*` directory directly inside THIS library's `_tauritavern/` root.
+/// Rejects foreign absolute paths carried inside imported Data Archives.
+fn resolve_trusted_local_backup_dir(
     tx: &Transaction<'_>,
-    backup_chats_dir: &Path,
-) -> Result<(), DomainError> {
-    let dir_owner_map = backup_chats_dir
-        .parent()
-        .and_then(Path::parent)
-        .and_then(|backup_root| resolve_legacy_chat_dir_owner_map(backup_root).ok())
-        .map(|(map, _)| map)
-        .unwrap_or_default();
-    let entries = fs::read_dir(backup_chats_dir).map_err(|error| {
+    db_path: &Path,
+) -> Result<Option<PathBuf>, DomainError> {
+    let backup_dir: Option<String> = tx
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'flat_migration_backup_dir'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| map_sqlite_error("Failed to read migration backup dir", error))?;
+    let Some(raw_dir) = backup_dir else {
+        return Ok(None);
+    };
+    let Some(private_root) = db_path.parent() else {
+        return Ok(None);
+    };
+    let Ok(canon_private) = fs::canonicalize(private_root) else {
+        return Ok(None);
+    };
+    let Ok(canon_backup) = fs::canonicalize(Path::new(&raw_dir)) else {
+        return Ok(None);
+    };
+    let is_direct_child = canon_backup.parent() == Some(canon_private.as_path());
+    let has_expected_prefix = canon_backup
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("legacy-flat-backup-"));
+    if !is_direct_child || !has_expected_prefix || !canon_backup.join("default-user/chats").is_dir()
+    {
+        return Ok(None);
+    }
+    Ok(Some(canon_backup))
+}
+
+fn load_backup_character_store_index(backup_root: &Path) -> Result<BackupKvIndex, DomainError> {
+    let backup_chats_dir = backup_root.join("default-user").join("chats");
+    let (dir_owner_map, _) = resolve_legacy_chat_dir_owner_map(backup_root)?;
+    let mut index = BackupKvIndex::new();
+
+    let entries = fs::read_dir(&backup_chats_dir).map_err(|error| {
         DomainError::InternalError(format!(
             "Failed to read backup chats directory {}: {}",
             backup_chats_dir.display(),
@@ -492,22 +802,25 @@ fn recover_character_store_from_backup_in_tx(
         let Some(raw_dir_name) = char_dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if raw_dir_name.starts_with('.') {
+            continue;
+        }
         let owner_key = dir_owner_map
             .get(raw_dir_name)
             .map(String::as_str)
-            .unwrap_or(raw_dir_name);
+            .unwrap_or(raw_dir_name)
+            .to_string();
         let store_root = char_dir.join(".tauritavern");
         if !store_root.is_dir() {
             continue;
         }
-        let identities = fs::read_dir(&store_root).map_err(|error| {
+        for id_entry in fs::read_dir(&store_root).map_err(|error| {
             DomainError::InternalError(format!(
                 "Failed to read backup chat store {}: {}",
                 store_root.display(),
                 error
             ))
-        })?;
-        for id_entry in identities {
+        })? {
             let id_entry = id_entry.map_err(|error| {
                 DomainError::InternalError(format!("Failed to read backup store id: {error}"))
             })?;
@@ -518,14 +831,13 @@ fn recover_character_store_from_backup_in_tx(
             let Some(owner_identity) = id_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let namespaces = fs::read_dir(&id_path).map_err(|error| {
+            for ns_entry in fs::read_dir(&id_path).map_err(|error| {
                 DomainError::InternalError(format!(
                     "Failed to read backup store namespace dir {}: {}",
                     id_path.display(),
                     error
                 ))
-            })?;
-            for ns_entry in namespaces {
+            })? {
                 let ns_entry = ns_entry.map_err(|error| {
                     DomainError::InternalError(format!("Failed to read backup store ns: {error}"))
                 })?;
@@ -536,14 +848,13 @@ fn recover_character_store_from_backup_in_tx(
                 let Some(namespace) = ns_path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                let kv_files = fs::read_dir(&ns_path).map_err(|error| {
+                for kv_entry in fs::read_dir(&ns_path).map_err(|error| {
                     DomainError::InternalError(format!(
                         "Failed to read backup store kv dir {}: {}",
                         ns_path.display(),
                         error
                     ))
-                })?;
-                for kv_entry in kv_files {
+                })? {
                     let kv_entry = kv_entry.map_err(|error| {
                         DomainError::InternalError(format!(
                             "Failed to read backup store file entry: {error}"
@@ -558,30 +869,39 @@ fn recover_character_store_from_backup_in_tx(
                     let Some(entry_key) = kv_path.file_stem().and_then(|s| s.to_str()) else {
                         continue;
                     };
-                    let Ok(raw) = fs::read_to_string(&kv_path) else {
-                        continue;
-                    };
-                    if serde_json::from_str::<serde_json::Value>(&raw).is_err() {
-                        continue;
-                    }
+                    let raw_json = fs::read_to_string(&kv_path).map_err(|error| {
+                        DomainError::InternalError(format!(
+                            "Failed to read backup store file {}: {}",
+                            kv_path.display(),
+                            error
+                        ))
+                    })?;
+                    let _: serde::de::IgnoredAny =
+                        serde_json::from_str(&raw_json).map_err(|error| {
+                            DomainError::InvalidData(format!(
+                                "Invalid JSON in backup store file {}: {}",
+                                kv_path.display(),
+                                error
+                            ))
+                        })?;
                     let mtime_ms = fs::metadata(&kv_path)
                         .ok()
                         .and_then(|m| m.modified().ok())
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
-                    tx.execute(
-                        "INSERT OR REPLACE INTO chat_store_kv_v2
-                            (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
-                         VALUES ('character', ?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![owner_key, owner_identity, namespace, entry_key, raw, mtime_ms],
-                    )
-                    .map_err(|error| {
-                        map_sqlite_error("Failed to recover backup chat_store_kv row", error)
-                    })?;
+                    let key = (
+                        owner_identity.to_string(),
+                        namespace.to_string(),
+                        entry_key.to_string(),
+                    );
+                    index
+                        .entry(key)
+                        .or_default()
+                        .insert(owner_key.clone(), BackupKvEntry { raw_json, mtime_ms });
                 }
             }
         }
     }
-    Ok(())
+    Ok(index)
 }

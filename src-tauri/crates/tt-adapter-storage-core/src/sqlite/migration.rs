@@ -2052,8 +2052,12 @@ mod tests {
         assert_eq!(read_kv(&library, "Alice"), r#"{"from":"alice"}"#);
         assert_eq!(read_kv(&library, "Bob"), r#"{"from":"bob"}"#);
 
-        // 2. Simulate an already-migrated v1 DB where Bob overwrote Alice's KV entry,
-        // then reopen with v2 and verify backup recovery restores Alice's exact value.
+        // 2. Simulate an already-migrated v1 DB where Bob overwrote Alice's KV entry
+        // (with timestamp matching pre-edit migration), then reopen with v2 and verify
+        // trusted local backup recovery restores Alice's exact value without conflicts.
+        let bob_backup_mtime = file_mtime_ms(
+            &backup_dir.join("default-user/chats/Bob/.tauritavern/dup-id/ext/state.json"),
+        );
         library
             .with_write(|conn| {
                 conn.execute_batch(
@@ -2067,12 +2071,16 @@ mod tests {
                          updated_at_ms INTEGER NOT NULL,
                          PRIMARY KEY (scope_kind, owner_identity, namespace, entry_key)
                      );
-                     INSERT INTO chat_store_kv
-                         (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
-                     VALUES ('character', 'dup-id', 'ext', 'state', '{\"from\":\"bob\"}', 1);
                      PRAGMA user_version = 1;",
                 )
                 .map_err(|e| map_sqlite_error("downgrade to v1", e))?;
+                conn.execute(
+                    "INSERT INTO chat_store_kv
+                         (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                     VALUES ('character', 'dup-id', 'ext', 'state', '{\"from\":\"bob\"}', ?1)",
+                    [bob_backup_mtime],
+                )
+                .map_err(|e| map_sqlite_error("seed v1 collision", e))?;
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('flat_migration_backup_dir', ?1)",
                     [backup_dir.display().to_string()],
@@ -2086,6 +2094,242 @@ mod tests {
         let upgraded = SqliteLibrary::open(root).expect("reopen and upgrade v1->v2");
         assert_eq!(read_kv(&upgraded, "Alice"), r#"{"from":"alice"}"#);
         assert_eq!(read_kv(&upgraded, "Bob"), r#"{"from":"bob"}"#);
+        assert!(upgraded.unresolved_v1_kv_conflicts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn v1_to_v2_upgrade_preserves_non_colliding_edits_and_quarantines_unprovable_collisions() {
+        use crate::sqlite::schema::META_V1_KV_UPGRADE_CONFLICTS;
+
+        let read_kv_opt =
+            |lib: &SqliteLibrary, owner: &str, id: &str, key: &str| -> Option<String> {
+                lib.with_read(|conn| {
+                    conn.query_row(
+                        "SELECT raw_json FROM chat_store_kv
+                     WHERE scope_kind = 'character' AND owner_key = ?1 AND owner_identity = ?2
+                       AND namespace = 'ext' AND entry_key = ?3",
+                        params![owner, id, key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("read kv opt", e))
+                })
+                .expect("read kv opt")
+            };
+
+        // Case A: Single character (non-colliding) edited value A -> B and deleted key D in v1.
+        // Upgrade MUST keep B and MUST NOT resurrect D from the initial backup.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let user = root.join("default-user");
+            fs::create_dir_all(user.join("chats/Solo/.tauritavern/solo-id/ext")).unwrap();
+            fs::write(
+                user.join("chats/Solo/c1.jsonl"),
+                "{\"chat_metadata\":{\"integrity\":\"solo-id\"}}\n{\"name\":\"Solo\",\"mes\":\"hi\"}\n",
+            )
+            .unwrap();
+            fs::write(
+                user.join("chats/Solo/.tauritavern/solo-id/ext/state.json"),
+                r#"{"v":"A"}"#,
+            )
+            .unwrap();
+            fs::write(
+                user.join("chats/Solo/.tauritavern/solo-id/ext/removed.json"),
+                r#"{"v":"D"}"#,
+            )
+            .unwrap();
+
+            let lib = SqliteLibrary::open(root).unwrap();
+            let (backup_dir, _) = migrate_core_only_if_needed(&lib).unwrap().unwrap();
+            lib.with_write(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE chat_store_kv;
+                     CREATE TABLE chat_store_kv (
+                         scope_kind TEXT NOT NULL CHECK(scope_kind IN ('character', 'group')),
+                         owner_identity TEXT NOT NULL,
+                         namespace TEXT NOT NULL,
+                         entry_key TEXT NOT NULL,
+                         raw_json TEXT NOT NULL,
+                         updated_at_ms INTEGER NOT NULL,
+                         PRIMARY KEY (scope_kind, owner_identity, namespace, entry_key)
+                     );
+                     INSERT INTO chat_store_kv
+                         (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                     VALUES ('character', 'solo-id', 'ext', 'state', '{\"v\":\"B\"}', 9999999999999);
+                     PRAGMA user_version = 1;",
+                )
+                .map_err(|e| map_sqlite_error("downgrade solo to v1", e))?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('flat_migration_backup_dir', ?1)",
+                    [backup_dir.display().to_string()],
+                )
+                .map_err(|e| map_sqlite_error("set backup dir", e))?;
+                Ok(())
+            })
+            .unwrap();
+            lib.close_all_connections().unwrap();
+
+            let upgraded = SqliteLibrary::open(root).unwrap();
+            assert_eq!(
+                read_kv_opt(&upgraded, "Solo", "solo-id", "state").as_deref(),
+                Some(r#"{"v":"B"}"#)
+            );
+            assert_eq!(read_kv_opt(&upgraded, "Solo", "solo-id", "removed"), None);
+            assert!(upgraded.unresolved_v1_kv_conflicts().unwrap().is_empty());
+        }
+
+        // Case B: Two characters share integrity, backup exists, but v1 value was edited post-migration.
+        // Upgrade MUST NOT overwrite with stale backup and MUST NOT copy to both characters;
+        // it must quarantine & report the ambiguous collision explicitly.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let user = root.join("default-user");
+            fs::create_dir_all(user.join("chats/Alice/.tauritavern/dup-id/ext")).unwrap();
+            fs::create_dir_all(user.join("chats/Bob/.tauritavern/dup-id/ext")).unwrap();
+            for ch in ["Alice", "Bob"] {
+                fs::write(
+                    user.join(format!("chats/{ch}/c1.jsonl")),
+                    format!(
+                        "{{\"chat_metadata\":{{\"integrity\":\"dup-id\"}}}}\n{{\"name\":\"{ch}\",\"mes\":\"hi\"}}\n"
+                    ),
+                )
+                .unwrap();
+            }
+            fs::write(
+                user.join("chats/Alice/.tauritavern/dup-id/ext/state.json"),
+                r#"{"from":"alice"}"#,
+            )
+            .unwrap();
+            fs::write(
+                user.join("chats/Bob/.tauritavern/dup-id/ext/state.json"),
+                r#"{"from":"bob"}"#,
+            )
+            .unwrap();
+
+            let lib = SqliteLibrary::open(root).unwrap();
+            let (backup_dir, _) = migrate_core_only_if_needed(&lib).unwrap().unwrap();
+            lib.with_write(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE chat_store_kv;
+                     CREATE TABLE chat_store_kv (
+                         scope_kind TEXT NOT NULL CHECK(scope_kind IN ('character', 'group')),
+                         owner_identity TEXT NOT NULL,
+                         namespace TEXT NOT NULL,
+                         entry_key TEXT NOT NULL,
+                         raw_json TEXT NOT NULL,
+                         updated_at_ms INTEGER NOT NULL,
+                         PRIMARY KEY (scope_kind, owner_identity, namespace, entry_key)
+                     );
+                     INSERT INTO chat_store_kv
+                         (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                     VALUES ('character', 'dup-id', 'ext', 'state', '{\"from\":\"edited-in-v1\"}', 9999999999999);
+                     PRAGMA user_version = 1;",
+                )
+                .map_err(|e| map_sqlite_error("downgrade edited collision", e))?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('flat_migration_backup_dir', ?1)",
+                    [backup_dir.display().to_string()],
+                )
+                .map_err(|e| map_sqlite_error("set backup dir", e))?;
+                Ok(())
+            })
+            .unwrap();
+            lib.close_all_connections().unwrap();
+
+            let upgraded = SqliteLibrary::open(root).unwrap();
+            assert_eq!(read_kv_opt(&upgraded, "Alice", "dup-id", "state"), None);
+            assert_eq!(read_kv_opt(&upgraded, "Bob", "dup-id", "state"), None);
+            let conflicts = upgraded.unresolved_v1_kv_conflicts().unwrap();
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].reason, "post_migration_edit_ambiguous");
+            assert_eq!(conflicts[0].raw_json, r#"{"from":"edited-in-v1"}"#);
+            assert_eq!(conflicts[0].candidate_owners, vec!["Alice", "Bob"]);
+            assert!(conflicts[0].backup_candidates.is_some());
+            assert!(
+                upgraded
+                    .get_meta(META_V1_KV_UPGRADE_CONFLICTS)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // Case C: Two characters share integrity, with NO backup OR an untrusted foreign backup path
+        // (e.g. carried inside an imported Data Archive). Upgrade MUST reject the foreign path,
+        // NOT broadcast the value to both characters, and preserve the conflict explicitly.
+        {
+            let foreign_temp = tempfile::tempdir().unwrap();
+            let foreign_backup = foreign_temp.path().join("legacy-flat-backup-foreign");
+            fs::create_dir_all(
+                foreign_backup.join("default-user/chats/Alice/.tauritavern/dup-id/ext"),
+            )
+            .unwrap();
+            fs::create_dir_all(
+                foreign_backup.join("default-user/chats/Bob/.tauritavern/dup-id/ext"),
+            )
+            .unwrap();
+            fs::write(
+                foreign_backup.join("default-user/chats/Alice/.tauritavern/dup-id/ext/state.json"),
+                r#"{"from":"foreign-alice"}"#,
+            )
+            .unwrap();
+            fs::write(
+                foreign_backup.join("default-user/chats/Bob/.tauritavern/dup-id/ext/state.json"),
+                r#"{"from":"foreign-bob"}"#,
+            )
+            .unwrap();
+            let foreign_mtime = file_mtime_ms(
+                &foreign_backup.join("default-user/chats/Bob/.tauritavern/dup-id/ext/state.json"),
+            );
+
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let lib = SqliteLibrary::open(root).unwrap();
+            lib.with_write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO chats (kind, owner_key, file_name, integrity, header_raw, created_at_ms, updated_at_ms)
+                     VALUES ('character', 'Alice', 'c1', 'dup-id', '{}', 1, 1),
+                            ('character', 'Bob', 'c1', 'dup-id', '{}', 1, 1);
+                     DROP TABLE chat_store_kv;
+                     CREATE TABLE chat_store_kv (
+                         scope_kind TEXT NOT NULL CHECK(scope_kind IN ('character', 'group')),
+                         owner_identity TEXT NOT NULL,
+                         namespace TEXT NOT NULL,
+                         entry_key TEXT NOT NULL,
+                         raw_json TEXT NOT NULL,
+                         updated_at_ms INTEGER NOT NULL,
+                         PRIMARY KEY (scope_kind, owner_identity, namespace, entry_key)
+                     );
+                     PRAGMA user_version = 1;",
+                )
+                .map_err(|e| map_sqlite_error("seed foreign backup collision", e))?;
+                conn.execute(
+                    "INSERT INTO chat_store_kv
+                         (scope_kind, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
+                     VALUES ('character', 'dup-id', 'ext', 'state', '{\"from\":\"foreign-bob\"}', ?1)",
+                    [foreign_mtime],
+                )
+                .map_err(|e| map_sqlite_error("insert foreign collision kv", e))?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('flat_migration_backup_dir', ?1)",
+                    [foreign_backup.display().to_string()],
+                )
+                .map_err(|e| map_sqlite_error("set foreign backup path", e))?;
+                Ok(())
+            })
+            .unwrap();
+            lib.close_all_connections().unwrap();
+
+            let upgraded = SqliteLibrary::open(root).unwrap();
+            assert_eq!(read_kv_opt(&upgraded, "Alice", "dup-id", "state"), None);
+            assert_eq!(read_kv_opt(&upgraded, "Bob", "dup-id", "state"), None);
+            let conflicts = upgraded.unresolved_v1_kv_conflicts().unwrap();
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].reason, "missing_or_untrusted_backup");
+            assert_eq!(conflicts[0].raw_json, r#"{"from":"foreign-bob"}"#);
+            assert!(conflicts[0].backup_candidates.is_none());
+        }
     }
 
     #[test]

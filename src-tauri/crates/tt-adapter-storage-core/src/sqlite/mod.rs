@@ -91,7 +91,7 @@ fn open_writer_connection(db_path: &Path) -> Result<Connection, DomainError> {
         )
     })?;
     configure_writer_connection(&conn)?;
-    schema::apply_migrations(&mut conn)?;
+    schema::apply_migrations(&mut conn, db_path)?;
     Ok(conn)
 }
 
@@ -422,6 +422,79 @@ impl SqliteLibrary {
         })
         .await
         .map_err(|error| DomainError::InternalError(format!("SQLite tx task failed: {}", error)))?
+    }
+
+    /// Returns any unresolved v1→v2 `chat_store_kv` collisions preserved during schema upgrade.
+    pub fn unresolved_v1_kv_conflicts(
+        &self,
+    ) -> Result<Vec<schema::ChatStoreKvUpgradeConflict>, DomainError> {
+        self.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT owner_identity, namespace, entry_key, candidate_owners_json,
+                            raw_json, updated_at_ms, backup_candidates_json, reason, recorded_at_ms
+                     FROM chat_store_kv_v1_conflicts
+                     ORDER BY owner_identity ASC, namespace ASC, entry_key ASC",
+                )
+                .map_err(|error| {
+                    map_sqlite_error("Failed to prepare v1 KV conflict query", error)
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
+                    ))
+                })
+                .map_err(|error| map_sqlite_error("Failed to scan v1 KV conflicts", error))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (
+                    owner_identity,
+                    namespace,
+                    entry_key,
+                    candidate_owners_json,
+                    raw_json,
+                    updated_at_ms,
+                    backup_candidates_json,
+                    reason,
+                    recorded_at_ms,
+                ) =
+                    row.map_err(|error| map_sqlite_error("Failed to read v1 KV conflict", error))?;
+                let candidate_owners: Vec<String> = serde_json::from_str(&candidate_owners_json)
+                    .map_err(|e| {
+                        DomainError::InvalidData(format!("Invalid conflict owners JSON: {e}"))
+                    })?;
+                let backup_candidates = backup_candidates_json
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|e| {
+                        DomainError::InvalidData(format!(
+                            "Invalid conflict backup candidates JSON: {e}"
+                        ))
+                    })?;
+                out.push(schema::ChatStoreKvUpgradeConflict {
+                    owner_identity,
+                    namespace,
+                    entry_key,
+                    candidate_owners,
+                    raw_json,
+                    updated_at_ms,
+                    backup_candidates,
+                    reason,
+                    recorded_at_ms,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// Reads a value from `schema_meta`.
