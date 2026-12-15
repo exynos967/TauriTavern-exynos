@@ -96,15 +96,29 @@ function tryNormalizePlainSafeProseHtml(html) {
 let sharedInertSanitizeDoc = null;
 
 /**
- * Returns a single persistent inert HTMLDocument (no browsing context, no script/resource loading)
- * so repeated message sanitization avoids allocating a fresh offscreen HTMLDocument per message.
+ * Returns the main document's standard WHATWG associated inert template HTMLDocument
+ * (already instantiated once at HTML parse time, with no browsing context and no
+ * script/subresource loading), falling back to a single inert `createHTMLDocument('')`
+ * only in non-HTML test stubs where `<template>` lacks an inert ownerDocument.
+ * Avoids allocating extra offscreen HTMLDocument objects on first message sanitization.
  * @returns {Document | null}
  */
 function getInertSanitizeDocument() {
     if (sharedInertSanitizeDoc) {
         return sharedInertSanitizeDoc;
     }
-    if (typeof document === 'undefined' || !document.implementation?.createHTMLDocument) {
+    if (typeof document === 'undefined') {
+        return null;
+    }
+    if (typeof document.createElement === 'function') {
+        const template = document.createElement('template');
+        const templateDoc = template?.content?.ownerDocument;
+        if (templateDoc && templateDoc !== document) {
+            sharedInertSanitizeDoc = templateDoc;
+            return sharedInertSanitizeDoc;
+        }
+    }
+    if (!document.implementation?.createHTMLDocument) {
         return null;
     }
     sharedInertSanitizeDoc = document.implementation.createHTMLDocument('');
