@@ -52,7 +52,7 @@ pub async fn get_character(
             name
         )))?;
     Ok(tauri::ipc::Response::new(
-        tauri::ipc::InvokeResponseBody::Json(json.as_ref().clone()),
+        tauri::ipc::InvokeResponseBody::Json(Arc::unwrap_or_clone(json)),
     ))
 }
 
