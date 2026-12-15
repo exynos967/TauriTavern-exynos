@@ -74,8 +74,34 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
             .unwrap();
         archive.start_file("chats/Alice/chat1.jsonl", opts).unwrap();
         archive
-            .write_all(b"{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"is_user\":false,\"mes\":\"Hello from flat backup\"}\n")
+            .write_all(b"{\"chat_metadata\":{\"integrity\":\"integ-alice\"}}\n{\"name\":\"Alice\",\"is_user\":false,\"mes\":\"Hello from flat backup\"}\n")
             .unwrap();
+        archive
+            .start_file("chats/Alice/.tauritavern/integ-alice/ext1/state.json", opts)
+            .unwrap();
+        archive.write_all(br#"{"progress":42}"#).unwrap();
+        archive.start_file("group chats/grp1.jsonl", opts).unwrap();
+        archive
+            .write_all(b"{\"chat_metadata\":{}}\n{\"name\":\"Bob\",\"mes\":\"Group msg\"}\n")
+            .unwrap();
+        archive
+            .start_file("group chats/.tauritavern/grp1/ext1/flag.json", opts)
+            .unwrap();
+        archive.write_all(br#"{"group_flag":true}"#).unwrap();
+        archive
+            .start_file("backups/chat_Alice_20260101.jsonl", opts)
+            .unwrap();
+        archive
+            .write_all(b"{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"Backup line\"}\n")
+            .unwrap();
+        archive
+            .start_file("backups/settings_default-user_20260101.json", opts)
+            .unwrap();
+        archive.write_all(br#"{"snapshot_marker":1}"#).unwrap();
+        archive
+            .start_file("tauritavern-settings.json", opts)
+            .unwrap();
+        archive.write_all(br#"{"safe_mode":false}"#).unwrap();
         archive.start_file("worlds/Lore.json", opts).unwrap();
         archive
             .write_all(br#"{"entries":{"0":{"uid":0,"comment":"Citadel","key":["citadel"],"content":"Ancient walls"}}}"#)
@@ -156,7 +182,27 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
         .collect();
     assert!(names.contains(&"settings.json".to_string()), "{names:?}");
     assert!(
+        names.contains(&"tauritavern-settings.json".to_string()),
+        "{names:?}"
+    );
+    assert!(
         names.contains(&"chats/Alice/chat1.jsonl".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"chats/Alice/.tauritavern/integ-alice/ext1/state.json".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"group chats/.tauritavern/grp1/ext1/flag.json".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"backups/chat_Alice_20260101.jsonl.zst".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"backups/settings_default-user_20260101.json".to_string()),
         "{names:?}"
     );
     assert!(names.contains(&"worlds/Lore.json".to_string()), "{names:?}");
@@ -167,6 +213,63 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
     let exported_chat =
         std::io::read_to_string(reader.by_name("chats/Alice/chat1.jsonl").unwrap()).unwrap();
     assert!(exported_chat.contains("Hello from flat backup"));
+    drop(reader);
+
+    // 3. Round-trip re-import of the materialized user backup into a clean SQLite data_root
+    //    must restore chats, .tauritavern KV, chat backups, settings snapshots, and worlds.
+    let restored_root = temp.path().join("restored-data");
+    std::fs::create_dir_all(restored_root.join("default-user")).unwrap();
+    let restored_lib = SqliteLibrary::open(&restored_root).expect("open restored sqlite");
+    let restored_import_lib = Arc::clone(&restored_lib);
+    let restore_executor = FileDataArchiveExecutor {
+        prepare_user_data: prepare_imported_user_data,
+        read_personas: tt_adapter_media::persona_cards::read_personas,
+        export_user_structured_files: None,
+        validate_staged_sqlite: Some(Arc::new(
+            tt_adapter_storage_core::sqlite::verify_sqlite_file_integrity,
+        )),
+        finalize_imported_storage: Some(Arc::new(move |d_root, has_sqlite_db| {
+            assert!(!has_sqlite_db);
+            restored_import_lib.reopen_and_verify()?;
+            let (_report, migrated_files) =
+                import_flat_directory_overlay(&restored_import_lib, d_root)?;
+            cleanup_migrated_files_strict(d_root, &migrated_files)?;
+            Ok(())
+        })),
+    };
+    restore_executor
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: restored_root.clone(),
+                archive_path: backup_zip,
+                workspace_root: temp.path().join("workspace-restore"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .expect("round-trip restore user backup into clean SQLite");
+
+    let (kv_count, backup_count, snap_count, secret_count): (i64, i64, i64, i64) = restored_lib
+        .with_read(|conn| {
+            let kv = conn
+                .query_row("SELECT COUNT(*) FROM chat_store_kv", [], |r| r.get(0))
+                .unwrap();
+            let b = conn
+                .query_row("SELECT COUNT(*) FROM chat_backups", [], |r| r.get(0))
+                .unwrap();
+            let s = conn
+                .query_row("SELECT COUNT(*) FROM settings_snapshots", [], |r| r.get(0))
+                .unwrap();
+            let sec = conn
+                .query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0))
+                .unwrap();
+            Ok((kv, b, s, sec))
+        })
+        .unwrap();
+    assert_eq!(
+        (kv_count, backup_count, snap_count, secret_count),
+        (2, 1, 1, 0)
+    );
 }
 
 #[test]

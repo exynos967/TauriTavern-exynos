@@ -13,10 +13,14 @@ const SECTION_KEYS: [&str; 5] = ["appearance", "presets", "layout", "persona_sta
 /// Materializes SillyTavern-compatible user backup files directly from `SqliteLibrary`
 /// via thin export codecs without creating temporary flat shadow files on disk.
 ///
-/// Returned entries are `(relative_path_inside_user_dir, utf8_bytes)`:
+/// Returned entries are `(relative_path_inside_user_dir, utf8_or_binary_bytes)`:
 /// - `settings.json` (merged from `settings_sections` + prompt-manager repair + personas)
+/// - `tauritavern-settings.json` & `settings/dynamic-theme.json` (from `native_settings`)
 /// - `chats/<owner_key>/<file_name>.jsonl`
+/// - `chats/<owner_key>/.tauritavern/<owner_identity>/<namespace>/<entry_key>.json`
 /// - `group chats/<file_name>.jsonl`
+/// - `group chats/.tauritavern/<owner_identity>/<namespace>/<entry_key>.json`
+/// - `backups/<chat_backup>.jsonl[.zst]` & `backups/settings_*.json` / `snapshots/*.json`
 /// - `worlds/<name>.json`
 /// - `groups/<id>.json`
 /// - `themes/<name>.json`
@@ -58,6 +62,24 @@ pub fn export_user_structured_files(
             repair_prompt_manager_settings(&mut settings_doc);
             insert_personas(&mut settings_doc, &personas)?;
             files.push(("settings.json".to_owned(), settings_doc.to_pretty_vec()));
+        }
+
+        // 1b. Native settings stored under `default-user/`
+        for (key, rel_path) in [
+            ("tauritavern", "tauritavern-settings.json"),
+            ("dynamic_theme", "settings/dynamic-theme.json"),
+        ] {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT raw_json FROM native_settings WHERE key = ?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| map_sqlite_error("Export native_settings", e))?;
+            if let Some(raw) = raw {
+                files.push((rel_path.to_owned(), raw.into_bytes()));
+            }
         }
 
         // 2. Character & group chats as standard `.jsonl`
@@ -108,6 +130,95 @@ pub fn export_user_structured_files(
                     format!("chats/{owner_key}/{jsonl_name}")
                 };
                 files.push((rel_path, out.into_bytes()));
+            }
+        }
+
+        // 2b. Per-chat `.tauritavern` extension KV (`chat_store_kv`)
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json
+                     FROM chat_store_kv
+                     ORDER BY scope_kind ASC, owner_key ASC, owner_identity ASC, namespace ASC, entry_key ASC",
+                )
+                .map_err(|e| map_sqlite_error("Prepare export chat_store_kv", e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(|e| map_sqlite_error("Query export chat_store_kv", e))?;
+            for row in rows {
+                let (scope_kind, owner_key, owner_identity, namespace, entry_key, raw) =
+                    row.map_err(|e| map_sqlite_error("Read export chat_store_kv", e))?;
+                let rel_path = if scope_kind == "group" {
+                    format!("group chats/.tauritavern/{owner_identity}/{namespace}/{entry_key}.json")
+                } else {
+                    format!("chats/{owner_key}/.tauritavern/{owner_identity}/{namespace}/{entry_key}.json")
+                };
+                files.push((rel_path, raw.into_bytes()));
+            }
+        }
+
+        // 2c. Chat backups (`default-user/backups/chat_*.jsonl[.zst]`)
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT file_name, format, payload
+                     FROM chat_backups
+                     ORDER BY file_name ASC",
+                )
+                .map_err(|e| map_sqlite_error("Prepare export chat_backups", e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .map_err(|e| map_sqlite_error("Query export chat_backups", e))?;
+            for row in rows {
+                let (file_name, format, payload) =
+                    row.map_err(|e| map_sqlite_error("Read export chat_backup", e))?;
+                let rel_path = if format == "zstd" && !file_name.ends_with(".zst") {
+                    format!("backups/{file_name}.zst")
+                } else {
+                    format!("backups/{file_name}")
+                };
+                files.push((rel_path, payload));
+            }
+        }
+
+        // 2d. Settings snapshots (`default-user/backups/settings_*.json` or `snapshots/*.json`)
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, raw_json
+                     FROM settings_snapshots
+                     ORDER BY id ASC",
+                )
+                .map_err(|e| map_sqlite_error("Prepare export settings_snapshots", e))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| map_sqlite_error("Query export settings_snapshots", e))?;
+            for row in rows {
+                let (id, raw) =
+                    row.map_err(|e| map_sqlite_error("Read export settings_snapshot", e))?;
+                let rel_path = if id.starts_with("settings_") && id.ends_with(".json") {
+                    format!("backups/{id}")
+                } else if id.ends_with(".json") {
+                    format!("snapshots/{id}")
+                } else {
+                    format!("snapshots/{id}.json")
+                };
+                files.push((rel_path, raw.into_bytes()));
             }
         }
 
