@@ -51,6 +51,36 @@ test('legacy attachment aliases follow each message without duplicating saved da
     });
 });
 
+test('media auto-scroll counts each attachment once and stops at a chat reset', async () => {
+    const { window, script, power_user } = await openFrontend();
+    power_user.auto_scroll_chat_to_bottom = true;
+    power_user.waifuMode = false;
+    const root = window.document.getElementById('chat');
+    root.style.cssText = 'height: 80px; display: block; overflow: auto; scroll-behavior: auto';
+    const frame = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+    const mount = () => {
+        root.innerHTML = '<div class="mes_block" style="height:600px"><video></video><video></video></div>';
+        root.scrollTop = 0;
+        return root.querySelectorAll('video');
+    };
+    const [first, second] = mount();
+    script.scrollOnMediaLoad();
+    first.dispatchEvent(new window.Event('loadeddata'));
+    first.dispatchEvent(new window.Event('error'));
+    await frame();
+    expect(root.scrollTop).toBe(0);
+    second.dispatchEvent(new window.Event('error'));
+    await frame();
+    expect(root.scrollTop).toBeGreaterThan(0);
+
+    script.scrollOnMediaLoad();
+    script.resetChatSurfaceView({ includeAuxiliary: true });
+    mount();
+    for (const old of [first, second]) old.dispatchEvent(new window.Event('loadeddata'));
+    await frame();
+    expect(root.scrollTop).toBe(0);
+});
+
 test('sync and batch formatting produce the same sanitized HTML, including empty regex results', async () => {
     const { window, script, extension_settings, formatter, load } = await openFrontend();
     const { regex_placement } = (await load('scripts/extensions/regex/engine.js'));

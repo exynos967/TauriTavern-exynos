@@ -2199,7 +2199,7 @@ export async function printMessages({ frontendSourceHandoffEvent = null } = {}) 
     await redisplayChat({ startIndex, fade: false, frontendSourceHandoffEvent: effectiveHandoffEvent });
 
     scrollChatToBottom({ waitForFrame: true });
-    delay(debounce_timeout.short).then(() => scrollOnMediaLoad());
+    scrollOnMediaLoad({ defer: true });
 }
 
 /**
@@ -2239,40 +2239,53 @@ export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = 
     console.info(`Rendered ${result.replaceMessageIds.length} messages in ${((performance.now() - t1) / 1000).toFixed(3)} seconds.`);
 }
 
-export function scrollOnMediaLoad() {
-    const started = Date.now();
-    const media = chatElement.find('.mes_block img, .mes_block video, .mes_block audio').toArray();
-    let mediaLoaded = 0;
+let mediaScrollTimer;
+let mediaScrollController;
 
-    for (const currentElement of media) {
-        if (currentElement instanceof HTMLImageElement) {
-            if (currentElement.complete) {
-                incrementAndCheck();
-            } else {
-                currentElement.addEventListener('load', incrementAndCheck);
-                currentElement.addEventListener('error', incrementAndCheck);
-            }
-        }
-        if (currentElement instanceof HTMLMediaElement) {
-            if (currentElement.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-                incrementAndCheck();
-            } else {
-                currentElement.addEventListener('loadeddata', incrementAndCheck);
-                currentElement.addEventListener('error', incrementAndCheck);
-            }
-        }
+function cancelMediaScroll() {
+    clearTimeout(mediaScrollTimer);
+    mediaScrollController?.abort();
+    mediaScrollController = null;
+}
+
+/**
+ * One wait belongs to the current chat, even if an attachment reports both load and error.
+ * @param {{ defer?: boolean }} [options] Wait for pending media blocks to join the DOM.
+ */
+export function scrollOnMediaLoad(options) {
+    cancelMediaScroll();
+    if (options?.defer) {
+        mediaScrollTimer = setTimeout(scrollOnMediaLoad, debounce_timeout.short);
+        return;
     }
 
-    function incrementAndCheck() {
-        const MAX_DELAY = 1000; // 1 second
-        if ((Date.now() - started) > MAX_DELAY) {
-            return;
-        }
-        mediaLoaded++;
-        if (mediaLoaded === media.length) {
-            scrollChatToBottom({ waitForFrame: true });
+    const media = chatElement[0].querySelectorAll('.mes_block img, .mes_block video, .mes_block audio');
+    if (!media.length) return;
+    const pending = new Set();
+    for (const element of media) {
+        if (element instanceof HTMLImageElement ? !element.complete : element.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+            pending.add(element);
         }
     }
+    if (!pending.size) {
+        scrollChatToBottom({ waitForFrame: true });
+        return;
+    }
+
+    const maxWait = 1000;
+    const deadline = Date.now() + maxWait;
+    mediaScrollController = new AbortController();
+    const { signal } = mediaScrollController;
+    function settled(event) {
+        if (!pending.delete(event.currentTarget) || pending.size) return;
+        cancelMediaScroll();
+        if (Date.now() <= deadline) scrollChatToBottom({ waitForFrame: true });
+    }
+    for (const element of pending) {
+        element.addEventListener(element instanceof HTMLImageElement ? 'load' : 'loadeddata', settled, { signal });
+        element.addEventListener('error', settled, { signal });
+    }
+    mediaScrollTimer = setTimeout(cancelMediaScroll, maxWait);
 }
 
 /**
@@ -3123,15 +3136,11 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
     const mediaBlocks = [];
     const mediaPromises = [];
 
-    const chatHeight = (hasMedia || hasFiles) ? getChatScrollHeight() : 0;
-    const scrollPosition = (hasMedia || hasFiles) ? getChatScrollTop() : 0;
+    const shouldScroll = (hasMedia || hasFiles) && scrollBehavior !== SCROLL_BEHAVIOR.NONE;
+    const chatHeight = shouldScroll && scrollBehavior !== SCROLL_BEHAVIOR.KEEP ? getChatScrollHeight() : 0;
+    const scrollPosition = shouldScroll ? getChatScrollTop() : 0;
     const doAdjustScroll = () => {
-        if (!hasMedia && !hasFiles) {
-            return;
-        }
-        if (scrollBehavior === SCROLL_BEHAVIOR.NONE) {
-            return;
-        }
+        if (!shouldScroll || !chatElement[0].contains(messageElement[0])) return;
         if (scrollBehavior === SCROLL_BEHAVIOR.KEEP) {
             setChatScrollTop(scrollPosition);
             return;
@@ -3785,7 +3794,13 @@ function shouldCountMessageTokens() {
     return power_user.message_token_count_enabled || power_user.message_token_rate_enabled;
 }
 
-let requestId = null;
+let chatBottomFrame = null;
+
+function cancelChatBottomFrame() {
+    // Animation frame IDs can wrap to zero.
+    if (chatBottomFrame !== null) cancelAnimationFrame(chatBottomFrame);
+    chatBottomFrame = null;
+}
 
 /**
  * Scrolls the chat to the bottom if configured to do so.
@@ -3809,13 +3824,10 @@ export function scrollChatToBottom({ waitForFrame } = {}) {
         }
 
         setChatScrollTop(position);
-        requestId = null;
+        chatBottomFrame = null;
     };
 
-    // Do not check truthiness. requestId can loop to zero.
-    if (requestId !== null) {
-        cancelAnimationFrame(requestId);
-    }
+    cancelChatBottomFrame();
 
     if (!waitForFrame) {
         doScroll();
@@ -3825,7 +3837,7 @@ export function scrollChatToBottom({ waitForFrame } = {}) {
     // This prevents layout thrashing.
     // https://developer.mozilla.org/en-US/docs/Web/API/Window/requestAnimationFrame#return_value
     // https://gist.github.com/paulirish/5d52fb081b3570c81e3a#file-what-forces-layout-md
-    requestId = requestAnimationFrame(() => doScroll());
+    chatBottomFrame = requestAnimationFrame(doScroll);
 }
 
 /**
@@ -11381,6 +11393,8 @@ function reconcileMountedChatSurface(options = {}) {
 }
 
 export function resetChatSurfaceView({ includeAuxiliary = false } = {}) {
+    cancelMediaScroll();
+    cancelChatBottomFrame();
     stylePinProjectionState = null;
     swipeableMessageId = null;
     lastFinalFormattedMessage = null;
