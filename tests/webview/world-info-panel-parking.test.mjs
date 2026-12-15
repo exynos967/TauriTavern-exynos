@@ -38,6 +38,29 @@ test('editing a reattached lorebook does not overwrite changes made while detach
     expect(saved.entries[0].order).toBe(101);
 });
 
+test('a programmatically opened book releases its page and restores without a dropdown selection', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+    const render = createPaginationWaiter(window);
+    const drawer = window.document.getElementById('WorldInfo');
+    const list = window.document.getElementById('world_popup_entries_list');
+    drawer.classList.replace('closedDrawer', 'openDrawer');
+    wi.initWorldInfo();
+    wi.worldInfoCache.set('Preview', { entries: {
+        0: { ...structuredClone(wi.newWorldInfoEntryTemplate), uid: 0, comment: 'Preview title' },
+    } });
+    await render(() => wi.showWorldEditor('Preview'));
+    expect(list.querySelector('.world_entry')).not.toBeNull();
+    drawer.classList.replace('openDrawer', 'closedDrawer');
+    await new Promise(resolve => window.queueMicrotask(resolve));
+    expect(list.childElementCount).toBe(0);
+    await render(() => drawer.classList.replace('closedDrawer', 'openDrawer'));
+    expect(list.querySelector('textarea[name="comment"]').value).toBe('Preview title');
+});
+
 test('closing and reopening the WorldInfo drawer restores the selected page and clamps when entries shrink', async () => {
     const { window, load, startHost, close } = await createFrontend();
     onTestFinished(close);

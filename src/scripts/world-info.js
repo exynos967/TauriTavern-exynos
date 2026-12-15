@@ -2182,8 +2182,7 @@ let worldEditorRenderGeneration = 0;
 /** Tracks the latest active/in-flight WorldInfo editor target so closing mid-render still parks it. */
 /** @type {{ name: string; page: number } | null} */
 let worldEditorActiveRequest = null;
-let worldEditorRenderInFlight = false;
-/** @type {{ name: string; page: number } | null} */
+/** @type {{ name: string; page: number; listed: boolean } | null} */
 let suspendedWorldEditorState = null;
 
 const debouncedWorldInfoSearch = debounce((searchQuery, scheduledSession) => {
@@ -2197,16 +2196,13 @@ function cancelPendingWorldInfoSearch() {
     cancelDebounce(debouncedWorldInfoSearch);
 }
 
-function advanceWorldEditorSession({ clearSuspended = true } = {}) {
+function advanceWorldEditorSession() {
     cancelPendingWorldInfoSearch();
     worldEditorSessionGeneration += 1;
     worldEditorDisplayGeneration += 1;
     worldEditorRenderGeneration += 1;
-    worldEditorRenderInFlight = false;
     updateEditor = noopUpdateEditor;
-    if (clearSuspended) {
-        suspendedWorldEditorState = null;
-    }
+    suspendedWorldEditorState = null;
     return worldEditorSessionGeneration;
 }
 
@@ -2273,7 +2269,6 @@ function flushPreviousWorldInfo(previousName) {
 
 function handleWorldEditorLoadFailure(name, error) {
     worldEditorActiveRequest = null;
-    worldEditorRenderInFlight = false;
     updateEditor = noopUpdateEditor;
     teardownWorldEditorSurface({ bindNullHandlers: true, hideList: true });
     console.error(error);
@@ -2310,7 +2305,6 @@ async function renderWorldInfoEditor(name, options = {}) {
         flushPreviousWorldInfo(previousName);
     }
     worldEditorActiveRequest = { name: worldName, page: 1 };
-    worldEditorRenderInFlight = true;
 
     let data;
     try {
@@ -2367,7 +2361,11 @@ export async function showWorldEditor(name, options = {}) {
         ? Math.floor(options.pageNumber)
         : 1;
     worldEditorActiveRequest = { name, page: requestedPage };
-    worldEditorRenderInFlight = true;
+    const index = world_names?.indexOf(name) ?? -1;
+    const selection = index < 0 ? '' : String(index);
+    if ($('#world_editor_select').val() !== selection) {
+        $('#world_editor_select').val(selection).trigger('change.select2');
+    }
 
     let wiData;
     try {
@@ -2615,7 +2613,6 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
     if (!data || !('entries' in data)) {
         updateEditor = noopUpdateEditor;
         worldEditorActiveRequest = null;
-        worldEditorRenderInFlight = false;
         teardownWorldEditorSurface({ bindNullHandlers: true, hideList: true });
         return;
     }
@@ -2709,7 +2706,6 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
             const renderGeneration = ++worldEditorRenderGeneration;
             const pageNum = Number(pagination?.pageNumber) || startPage || 1;
             worldEditorActiveRequest = { name, page: pageNum };
-            worldEditorRenderInFlight = true;
             const isCurrentRender = () => activeSession === worldEditorSessionGeneration
                 && displayGeneration === worldEditorDisplayGeneration
                 && renderGeneration === worldEditorRenderGeneration;
@@ -2752,10 +2748,6 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
                 blocks.forEach(block => entryWaker.observe(block[0]));
             } catch (error) {
                 console.error('Error while rendering WI entries:', error);
-            } finally {
-                if (isCurrentRender()) {
-                    worldEditorRenderInFlight = false;
-                }
             }
         },
     });
@@ -6623,43 +6615,22 @@ export function initWorldInfo() {
             }
             wasClosed = isClosed;
             if (isClosed) {
-                const selectedIndex = String($('#world_editor_select').find(':selected').val() ?? '');
-                const activeName = selectedIndex !== '' ? (world_names?.[Number(selectedIndex)] ?? null) : null;
-                const previousName = worldEditorActiveRequest?.name ?? activeName;
-                const hasMountedOrPending = worldEntriesList[0]?.childElementCount > 0
-                    || worldEditorRenderInFlight
-                    || Boolean(activeName && worldEditorActiveRequest?.name === activeName);
-                const pagination = $('#world_info_pagination');
-                const paginationPage = pagination.data('pagination')?.initialized
-                    ? Number(pagination.pagination('getSelectedPageNum'))
-                    : 0;
-                const trackedPage = worldEditorActiveRequest?.name === activeName
-                    ? worldEditorActiveRequest.page
-                    : 1;
-                if (activeName && hasMountedOrPending) {
-                    const currentPage = paginationPage >= 1 ? paginationPage : (trackedPage >= 1 ? trackedPage : 1);
-                    teardownWorldEditorSurface({ bindNullHandlers: false, hideList: false });
-                    // Invalidate current editor session, pending debounced search, and any in-flight render before clearing.
-                    advanceWorldEditorSession({ clearSuspended: false });
-                    // Keep the applied search filter aligned with the visible input without triggering a render while closed.
-                    syncWorldInfoSearchFilterFromInput();
-                    worldEditorActiveRequest = null;
-                    suspendedWorldEditorState = { name: activeName, page: currentPage };
-                    flushPreviousWorldInfo(previousName);
-                } else {
-                    advanceWorldEditorSession({ clearSuspended: false });
-                    syncWorldInfoSearchFilterFromInput();
-                    worldEditorActiveRequest = null;
-                    suspendedWorldEditorState = null;
+                // The editor can also be opened directly, without a corresponding dropdown option.
+                const active = worldEditorActiveRequest;
+                if (active) {
+                    teardownWorldEditorSurface();
                 }
-            } else if (suspendedWorldEditorState && worldEntriesList[0]?.childElementCount === 0) {
-                const { name: worldToRestore, page: pageToRestore } = suspendedWorldEditorState;
-                suspendedWorldEditorState = null;
+                advanceWorldEditorSession();
                 syncWorldInfoSearchFilterFromInput();
-                const selectedIndex = String($('#world_editor_select').find(':selected').val() ?? '');
-                const selectedName = selectedIndex !== '' ? (world_names?.[Number(selectedIndex)] ?? null) : null;
-                if (selectedName === worldToRestore) {
-                    void showWorldEditor(worldToRestore, { pageNumber: pageToRestore });
+                worldEditorActiveRequest = null;
+                suspendedWorldEditorState = active && { ...active, listed: Boolean(world_names?.includes(active.name)) };
+                flushPreviousWorldInfo(active?.name);
+            } else if (suspendedWorldEditorState && worldEntriesList[0]?.childElementCount === 0) {
+                const { name, page, listed } = suspendedWorldEditorState;
+                suspendedWorldEditorState = null;
+                const selected = $('#world_editor_select').val();
+                if ((!listed && selected === '') || world_names?.[selected] === name) {
+                    void showWorldEditor(name, { pageNumber: page });
                 }
             }
         });
