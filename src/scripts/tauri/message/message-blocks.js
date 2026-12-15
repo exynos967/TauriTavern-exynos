@@ -36,10 +36,11 @@ const TAG = /<!--[\s\S]*?(?:-->|$)|<(\/?)([A-Za-z][\w:-]*)(?:[^>"']|"[^"]*"|'[^'
  * @returns {string[]}
  */
 export function splitMessageBlocks(text, spans) {
-    if (LINK_DEFINITION.test(text)) {
+    if (!text.includes('\n') || LINK_DEFINITION.test(text)) {
         return [text];
     }
     const { starts, fences } = scanLines(text);
+    if (!starts.length) return [text];
     const blocks = [];
     let from = 0;
     for (const start of outsideSpans(outsideHtml(text, starts, fences), spans)) {
@@ -103,15 +104,19 @@ function scanLines(text) {
  * @param {Array<[number, number]>} fences
  */
 function outsideHtml(text, starts, fences) {
+    if (!text.includes('<')) return starts;
     /** @type {string[]} */
     const open = [];
+    // Tags and non-overlapping fences both arrive in source order.
+    let fenceIndex = 0;
     /** @param {number} from */
     const nextTag = from => {
         TAG.lastIndex = from;
         for (let tag; (tag = TAG.exec(text));) {
             const at = tag.index;
-            const fence = fences.find(([fenceStart, fenceEnd]) => fenceStart <= at && at < fenceEnd);
-            if (!fence) return tag;
+            while (fenceIndex < fences.length && fences[fenceIndex][1] <= at) fenceIndex++;
+            const fence = fences[fenceIndex];
+            if (!fence || at < fence[0]) return tag;
             TAG.lastIndex = fence[1];
         }
         return null;
@@ -134,7 +139,7 @@ function outsideHtml(text, starts, fences) {
         return end;
     };
     let reach = 0;
-    let tag = starts.length ? nextTag(0) : null;
+    let tag = nextTag(0);
     return starts.filter(start => {
         for (; tag && tag.index < start; tag = nextTag(reach)) {
             reach = apply(tag);
@@ -166,6 +171,7 @@ function rawTextEnd(text, name, from) {
  * @param {Array<[number, number]>} spans
  */
 function outsideSpans(starts, spans) {
+    if (!spans.length) return starts;
     const sorted = spans.slice().sort((a, b) => a[0] - b[0]);
     let next = 0;
     let reach = -1;
