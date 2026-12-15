@@ -1086,13 +1086,12 @@ export function timestampsForList(count) {
 function parseTimestamp(timestamp) {
     if (!timestamp) return moment.invalid();
 
-    // Retain native range validation for Date and legacy Unix timestamps.
-    if (timestamp instanceof Date) {
-        timestamp = timestamp.toISOString();
-    } else if (typeof timestamp === 'number' || /^\d+$/.test(timestamp)) {
+    // Avoid toISOString() on invalid dates: one bad timestamp must not abort the entire list.
+    if (timestamp instanceof Date) return moment(timestamp).locale(getCurrentLocale());
+    if (typeof timestamp === 'number' || /^\d+$/.test(timestamp)) {
         const unixTime = Number(timestamp);
         if (!Number.isFinite(unixTime) || unixTime < 0) return moment.invalid();
-        timestamp = new Date(unixTime).toISOString();
+        return moment(unixTime).locale(getCurrentLocale());
     }
 
     // Only canonical UTC strings round-trip exactly; other formats still use strict ISO parsing.
@@ -1106,6 +1105,7 @@ function parseTimestamp(timestamp) {
     // ISO 8601
     const iso = moment(timestamp, moment.ISO_8601, true);
     if (iso.isValid()) return iso.locale(getCurrentLocale());
+    if (typeof timestamp !== 'string') return moment.invalid();
 
     let dtFmt = [];
 

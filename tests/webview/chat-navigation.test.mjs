@@ -297,6 +297,27 @@ async function clickRecent() {
     expect(handles.size, 'Chat reads must close their file handles').toBe(0);
 }
 
+test('an out-of-range timestamp cannot hide the rest of the chat history', async () => {
+    await reset('character');
+    await openExplicit('default-chat');
+    const fetch = window.fetch;
+    window.fetch = async (url, options) => url === '/api/chats/search'
+        ? window.Response.json([
+            { file_name: 'valid', last_mes: '2026-01-01T12:00:00Z' },
+            { file_name: 'out-of-range', last_mes: 8640000000000001 },
+        ])
+        : fetch(url, options);
+    try {
+        await main.setChatHistoryOpen(true);
+        const list = window.document.getElementById('select_chat_div');
+        expect([...list.children].map(row => row.dataset.file)).toEqual(['valid', 'out-of-range']);
+        expect(errors).toEqual([]);
+    } finally {
+        await main.setChatHistoryOpen(false);
+        window.fetch = fetch;
+    }
+});
+
 test('closing history releases both lists and old searches cannot replace a reopened panel', async () => {
     await reset('character');
     await openExplicit('default-chat');
