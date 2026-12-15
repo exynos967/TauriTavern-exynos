@@ -1,18 +1,25 @@
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tt_adapter_storage_core::file_system::persist_bytes_file_blocking;
 use tt_adapter_storage_core::sqlite::migration::{
-    CoreMigrationSummary, META_FLAT_MIGRATION_BACKUP_DIR, META_FLAT_MIGRATION_REPORT,
-    META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED, MigrationMode, create_legacy_flat_backup,
-    file_mtime_ms, has_legacy_flat_data, is_flat_migration_completed, migrate_core_flat_data_in_tx,
-    read_utf8_json_file, sha256_hex, sorted_json_files,
+    CoreMigrationOptions, CoreMigrationSummary, META_FLAT_MIGRATION_BACKUP_DIR,
+    META_FLAT_MIGRATION_PENDING_CLEANUP, META_FLAT_MIGRATION_REPORT, META_FLAT_MIGRATION_STATE,
+    MIGRATION_STATE_CLEANUP_PENDING, MIGRATION_STATE_COMPLETED, MigrationMode,
+    cleanup_migrated_files_strict, create_legacy_flat_backup, existing_dir, existing_file,
+    file_mtime_ms, has_legacy_flat_data, migrate_core_flat_data_in_tx,
+    migrate_core_flat_data_in_tx_with_options, probe_path_metadata, read_dir_entries_sorted,
+    read_utf8_json_file, record_migrated_file, sha256_hex, sorted_json_files,
 };
 use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, Transaction, params};
 use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
 use tt_domain::errors::DomainError;
+use uuid::Uuid;
 
 use crate::png_card_metadata::read_character_data_from_png;
 use crate::repositories::character_card_codec::{
@@ -43,33 +50,149 @@ pub struct FullMigrationReport {
     pub backup_dir: Option<String>,
 }
 
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Runs the complete single-transaction flat→SQLite migration (both `storage-core`
 /// and `storage-userdata`) on first startup when legacy flat data exists.
 ///
 /// Guarantees:
-/// - Full backup created under `<data_root>/_tauritavern/legacy-flat-backup-<ts>/` before writing.
-/// - Single `IMMEDIATE` transaction covers all domains with count + SHA-256 verification.
-/// - On any failure, the transaction rolls back cleanly and legacy files remain untouched.
+/// - Full backup (including `User Avatars/` and `settings.json`) is created BEFORE
+///   mutating any user file or SQLite table.
+/// - Legacy Persona conversion runs strictly in a temporary staging directory;
+///   live `User Avatars/` and `settings.json` remain byte-for-byte untouched on any
+///   conversion or SQLite migration failure.
+/// - Single `IMMEDIATE` transaction covers all domains with full count + SHA-256
+///   verification before staged avatars are published and committed.
+/// - Only exact verified migrated files are removed; any cleanup failure keeps state
+///   at `cleanup_pending` and retries cleanly on next startup without losing DB rows.
 pub fn run_full_flat_migration_if_needed(
     library: &SqliteLibrary,
 ) -> Result<Option<FullMigrationReport>, DomainError> {
-    if is_flat_migration_completed(library)? {
-        return Ok(None);
+    run_full_flat_migration_if_needed_with_personas(library, |_, _| Ok(()))
+}
+
+/// Same as [`run_full_flat_migration_if_needed`] with a staged persona converter
+/// callback `(staged_user_root, live_user_root) -> Result<(), DomainError>`.
+pub fn run_full_flat_migration_if_needed_with_personas<F>(
+    library: &SqliteLibrary,
+    stage_personas: F,
+) -> Result<Option<FullMigrationReport>, DomainError>
+where
+    F: FnOnce(&Path, &Path) -> Result<(), DomainError>,
+{
+    let data_root = library.data_root().to_path_buf();
+
+    match library.get_meta(META_FLAT_MIGRATION_STATE)?.as_deref() {
+        Some(MIGRATION_STATE_COMPLETED) => return Ok(None),
+        Some(MIGRATION_STATE_CLEANUP_PENDING) => {
+            let pending_json = library
+                .get_meta(META_FLAT_MIGRATION_PENDING_CLEANUP)?
+                .ok_or_else(|| {
+                    DomainError::InternalError(
+                        "Interrupted SQLite migration is missing pending cleanup manifest"
+                            .to_string(),
+                    )
+                })?;
+            let pending_files: Vec<String> = serde_json::from_str(&pending_json).map_err(|e| {
+                DomainError::InternalError(format!(
+                    "Failed to parse pending migration cleanup manifest: {e}"
+                ))
+            })?;
+            cleanup_migrated_files_strict(&data_root, &pending_files)?;
+            library.with_tx(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                    params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED],
+                )
+                .map_err(|e| map_sqlite_error("Record migration completion state", e))?;
+                tx.execute(
+                    "DELETE FROM schema_meta WHERE key = ?1",
+                    params![META_FLAT_MIGRATION_PENDING_CLEANUP],
+                )
+                .map_err(|e| map_sqlite_error("Clear pending migration cleanup manifest", e))?;
+                Ok(())
+            })?;
+            if let Err(error) = library.checkpoint_truncate(false) {
+                tracing::warn!("Failed to truncate SQLite WAL after migration resume: {error}");
+            }
+            let saved_report = library
+                .get_meta(META_FLAT_MIGRATION_REPORT)?
+                .and_then(|json| serde_json::from_str::<FullMigrationReport>(&json).ok());
+            return Ok(saved_report);
+        }
+        _ => {}
     }
 
-    let data_root = library.data_root().to_path_buf();
-    if !has_legacy_flat_data(&data_root) {
+    if !has_legacy_flat_data(&data_root)? {
         library.set_meta(META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED)?;
         return Ok(None);
     }
 
+    // 1. Snapshot ALL legacy structured files + User Avatars BEFORE any mutation.
     let backup_dir = create_legacy_flat_backup(&data_root)?;
     let backup_str = backup_dir.display().to_string();
 
-    let report = library.with_tx(|tx| {
-        let core = migrate_core_flat_data_in_tx(tx, &data_root, MigrationMode::StartupAutoMigrate)?;
-        let (userdata, world_info_digest) =
+    // 2. Run legacy Persona conversion strictly inside an isolated staging directory.
+    let staging_root = data_root
+        .join("_tauritavern")
+        .join(format!(".migration-staging-{}", Uuid::new_v4().simple()));
+    let _staging_guard = StagingDirGuard(staging_root.clone());
+
+    let live_user_root = data_root.join("default-user");
+    let live_settings_path = live_user_root.join("settings.json");
+    let mut staged_settings_override: Option<PathBuf> = None;
+    let mut staged_avatars_dir: Option<PathBuf> = None;
+    if existing_file(&live_settings_path)? {
+        let staged_user_root = staging_root.join("default-user");
+        fs::create_dir_all(&staged_user_root).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to create persona migration staging dir {}: {}",
+                staged_user_root.display(),
+                error
+            ))
+        })?;
+        let staged_settings = staged_user_root.join("settings.json");
+        fs::copy(&live_settings_path, &staged_settings).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to stage settings.json for persona conversion: {}",
+                error
+            ))
+        })?;
+        stage_personas(&staged_user_root, &live_user_root)?;
+        staged_settings_override = Some(staged_settings);
+
+        let candidate_avatars = staged_user_root.join("User Avatars");
+        if existing_dir(&candidate_avatars)? {
+            staged_avatars_dir = Some(candidate_avatars);
+        }
+    }
+
+    // 3. Migrate & verify all core + userdata records inside one SQLite transaction,
+    // publishing staged User Avatars only after SQL verification passes and rolling
+    // them back from backup if publish or commit fails.
+    let live_avatars_dir = live_user_root.join("User Avatars");
+    let backup_avatars_dir = backup_dir.join("default-user").join("User Avatars");
+    let mut touched_avatar_names: Vec<OsString> = Vec::new();
+
+    let tx_result = library.with_tx(|tx| {
+        let core_options = CoreMigrationOptions {
+            settings_json_override: staged_settings_override.as_deref(),
+        };
+        let (core, mut migrated_files) = migrate_core_flat_data_in_tx_with_options(
+            tx,
+            &data_root,
+            MigrationMode::StartupAutoMigrate,
+            &core_options,
+        )?;
+        let (userdata, world_info_digest, userdata_files) =
             migrate_userdata_flat_data_in_tx(tx, &data_root, MigrationMode::StartupAutoMigrate)?;
+        migrated_files.extend(userdata_files);
 
         let report = FullMigrationReport {
             core,
@@ -78,11 +201,19 @@ pub fn run_full_flat_migration_if_needed(
             backup_dir: Some(backup_str.clone()),
         };
 
+        let pending_json = serde_json::to_string(&migrated_files).map_err(|e| {
+            DomainError::InternalError(format!("Failed to serialize pending cleanup manifest: {e}"))
+        })?;
         tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-            params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED],
+            params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_CLEANUP_PENDING],
         )
-        .map_err(|e| map_sqlite_error("Record migration completion state", e))?;
+        .map_err(|e| map_sqlite_error("Record cleanup_pending migration state", e))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+            params![META_FLAT_MIGRATION_PENDING_CLEANUP, pending_json],
+        )
+        .map_err(|e| map_sqlite_error("Record pending migration cleanup manifest", e))?;
         tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
             params![META_FLAT_MIGRATION_BACKUP_DIR, backup_str],
@@ -95,33 +226,167 @@ pub fn run_full_flat_migration_if_needed(
         )
         .map_err(|e| map_sqlite_error("Record migration report JSON", e))?;
 
-        Ok(report)
+        if let Some(ref staged_avatars) = staged_avatars_dir {
+            publish_staged_avatars(
+                staged_avatars,
+                &live_avatars_dir,
+                &backup_avatars_dir,
+                &mut touched_avatar_names,
+            )?;
+        }
+
+        Ok((report, migrated_files))
+    });
+
+    let (report, migrated_files) = match tx_result {
+        Ok(output) => output,
+        Err(error) => {
+            if !touched_avatar_names.is_empty() {
+                restore_avatars_from_backup(
+                    &live_avatars_dir,
+                    &backup_avatars_dir,
+                    &touched_avatar_names,
+                );
+            }
+            return Err(error);
+        }
+    };
+
+    // 4. Strictly delete ONLY the verified migrated flat files. Any error leaves
+    // `schema_meta[flat_migration_state] = cleanup_pending` for clean startup retry.
+    cleanup_migrated_files_strict(&data_root, &migrated_files)?;
+
+    // 5. Mark migration completed and drop the pending cleanup manifest.
+    library.with_tx(|tx| {
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+            params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED],
+        )
+        .map_err(|e| map_sqlite_error("Record migration completion state", e))?;
+        tx.execute(
+            "DELETE FROM schema_meta WHERE key = ?1",
+            params![META_FLAT_MIGRATION_PENDING_CLEANUP],
+        )
+        .map_err(|e| map_sqlite_error("Clear pending migration cleanup manifest", e))?;
+        Ok(())
     })?;
+
+    if let Err(error) = library.checkpoint_truncate(false) {
+        tracing::warn!("Failed to truncate SQLite WAL after migration: {error}");
+    }
 
     Ok(Some(report))
 }
 
+fn publish_staged_avatars(
+    staged_avatars_dir: &Path,
+    live_avatars_dir: &Path,
+    backup_avatars_dir: &Path,
+    touched_avatar_names: &mut Vec<OsString>,
+) -> Result<(), DomainError> {
+    let entries = read_dir_entries_sorted(staged_avatars_dir)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(live_avatars_dir).map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to create live User Avatars dir {}: {}",
+            live_avatars_dir.display(),
+            error
+        ))
+    })?;
+
+    for src in entries {
+        let Some(meta) = probe_path_metadata(&src)? else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(file_name) = src.file_name().map(OsString::from) else {
+            continue;
+        };
+        let bytes = match fs::read(&src) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                restore_avatars_from_backup(
+                    live_avatars_dir,
+                    backup_avatars_dir,
+                    touched_avatar_names,
+                );
+                touched_avatar_names.clear();
+                return Err(DomainError::InternalError(format!(
+                    "Failed to read staged avatar {}: {}",
+                    src.display(),
+                    error
+                )));
+            }
+        };
+        let dst = live_avatars_dir.join(&file_name);
+        touched_avatar_names.push(file_name);
+        if let Err(error) = persist_bytes_file_blocking(&dst, &bytes) {
+            restore_avatars_from_backup(live_avatars_dir, backup_avatars_dir, touched_avatar_names);
+            touched_avatar_names.clear();
+            return Err(error);
+        }
+    }
+
+    Ok(())
+}
+
+fn restore_avatars_from_backup(
+    live_avatars_dir: &Path,
+    backup_avatars_dir: &Path,
+    touched_avatar_names: &[OsString],
+) {
+    for file_name in touched_avatar_names {
+        let live_path = live_avatars_dir.join(file_name);
+        let backup_path = backup_avatars_dir.join(file_name);
+        if backup_path.is_file() {
+            if let Ok(original_bytes) = fs::read(&backup_path) {
+                let _ = persist_bytes_file_blocking(&live_path, &original_bytes);
+            }
+        } else {
+            let _ = fs::remove_file(&live_path);
+        }
+    }
+    if !backup_avatars_dir.is_dir() {
+        match fs::remove_dir(live_avatars_dir) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    || error.kind() == ErrorKind::DirectoryNotEmpty
+                    || error.raw_os_error() == Some(145) => {}
+            Err(_) => {}
+        }
+    }
+}
+
 /// Imports a normalized legacy flat directory (e.g., from a legacy SillyTavern or
 /// pre-SQLite TauriTavern Data Archive) into an existing `SqliteLibrary` as an
-/// atomic overlay transaction.
+/// atomic overlay transaction, returning the report and exact migrated file list.
 pub fn import_flat_directory_overlay(
     library: &SqliteLibrary,
     normalized_root: &Path,
-) -> Result<FullMigrationReport, DomainError> {
+) -> Result<(FullMigrationReport, Vec<String>), DomainError> {
     library.with_tx(|tx| {
-        let core =
+        let (core, mut migrated_files) =
             migrate_core_flat_data_in_tx(tx, normalized_root, MigrationMode::ArchiveOverlayImport)?;
-        let (userdata, world_info_digest) = migrate_userdata_flat_data_in_tx(
+        let (userdata, world_info_digest, userdata_files) = migrate_userdata_flat_data_in_tx(
             tx,
             normalized_root,
             MigrationMode::ArchiveOverlayImport,
         )?;
-        Ok(FullMigrationReport {
-            core,
-            userdata,
-            world_info_digest,
-            backup_dir: None,
-        })
+        migrated_files.extend(userdata_files);
+        Ok((
+            FullMigrationReport {
+                core,
+                userdata,
+                world_info_digest,
+                backup_dir: None,
+            },
+            migrated_files,
+        ))
     })
 }
 
@@ -303,29 +568,23 @@ pub fn migrate_userdata_flat_data_in_tx(
     tx: &Transaction<'_>,
     source_root: &Path,
     mode: MigrationMode,
-) -> Result<(UserdataMigrationCounts, String), DomainError> {
+) -> Result<(UserdataMigrationCounts, String, Vec<String>), DomainError> {
     let default_user = source_root.join("default-user");
     let private_root = source_root.join("_tauritavern");
     let mut counts = UserdataMigrationCounts::default();
     let mut expected_world_hashes = BTreeMap::<String, String>::new();
+    let mut migrated_files = Vec::<String>::new();
 
     // 1. World infos (`default-user/worlds/*.json`, strict lowercase `.json`, exact whitespace preserved)
     let worlds_dir = default_user.join("worlds");
-    if worlds_dir.is_dir() {
-        let mut world_files: Vec<PathBuf> = fs::read_dir(&worlds_dir)
-            .map_err(|e| DomainError::InternalError(format!("Failed to read worlds dir: {e}")))?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.ends_with(".json"))
-            })
-            .collect();
-        world_files.sort();
-
-        for file_path in world_files {
+    if existing_dir(&worlds_dir)? {
+        for file_path in read_dir_entries_sorted(&worlds_dir)? {
+            let Some(meta) = probe_path_metadata(&file_path)? else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
             let Some(file_name) = file_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -346,6 +605,7 @@ pub fn migrate_userdata_flat_data_in_tx(
                     e
                 ))
             })?;
+            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
             expected_world_hashes.insert(name.to_string(), sha256_hex(&bytes));
             counts.world_infos += 1;
             counts.world_info_entries += entry_count;
@@ -354,21 +614,19 @@ pub fn migrate_userdata_flat_data_in_tx(
 
     // 2. Character PNG metadata index (physical PNG files stay on disk untouched)
     let characters_dir = default_user.join("characters");
-    if characters_dir.is_dir() {
-        let mut pngs: Vec<PathBuf> = fs::read_dir(&characters_dir)
-            .map_err(|e| DomainError::InternalError(format!("Failed to read characters dir: {e}")))?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-            })
-            .collect();
-        pngs.sort();
-
-        for png_path in pngs {
+    if existing_dir(&characters_dir)? {
+        for png_path in read_dir_entries_sorted(&characters_dir)? {
+            let Some(meta) = probe_path_metadata(&png_path)? else {
+                continue;
+            };
+            if !meta.is_file()
+                || !png_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            {
+                continue;
+            }
             let Some(avatar) = png_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -397,13 +655,9 @@ pub fn migrate_userdata_flat_data_in_tx(
                 .get("chat")
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned);
-            let meta = fs::metadata(&png_path).ok();
-            let png_size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
-            let png_mtime_ms = meta.as_ref().map(file_modified_millis).unwrap_or(0);
-            let png_ctime_ms = meta
-                .as_ref()
-                .and_then(file_ctime_millis)
-                .unwrap_or(png_mtime_ms);
+            let png_size = meta.len() as i64;
+            let png_mtime_ms = file_modified_millis(&meta);
+            let png_ctime_ms = file_ctime_millis(&meta).unwrap_or(png_mtime_ms);
             let stem = png_path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -459,7 +713,7 @@ pub fn migrate_userdata_flat_data_in_tx(
 
     // 3. Agent profiles (`_tauritavern/agent-profiles/profiles/*.json`)
     let profiles_dir = private_root.join("agent-profiles").join("profiles");
-    if profiles_dir.is_dir() {
+    if existing_dir(&profiles_dir)? {
         for file_path in sorted_json_files(&profiles_dir)? {
             let Some(id) = file_path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
@@ -472,14 +726,21 @@ pub fn migrate_userdata_flat_data_in_tx(
                 params![id, raw, mtime_ms],
             )
             .map_err(|e| map_sqlite_error("Insert agent_profile", e))?;
+            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
             counts.agent_profiles += 1;
         }
     }
 
     // 4. Agent workspaces structured data (`_tauritavern/agent-workspaces/`)
     let ws_root = private_root.join("agent-workspaces");
-    if ws_root.is_dir() {
-        migrate_agent_workspaces_in_tx(tx, &ws_root, &mut counts)?;
+    if existing_dir(&ws_root)? {
+        migrate_agent_workspaces_in_tx(
+            tx,
+            &ws_root,
+            source_root,
+            &mut counts,
+            &mut migrated_files,
+        )?;
     }
 
     // 5. Verification gate for world_info raw byte SHA-256 & counts
@@ -494,18 +755,20 @@ pub fn migrate_userdata_flat_data_in_tx(
         verify_userdata_migration_in_tx(tx, &counts, &expected_world_hashes)?;
     }
 
-    Ok((counts, world_info_digest))
+    Ok((counts, world_info_digest, migrated_files))
 }
 
 fn migrate_agent_workspaces_in_tx(
     tx: &Transaction<'_>,
     ws_root: &Path,
+    source_root: &Path,
     counts: &mut UserdataMigrationCounts,
+    migrated_files: &mut Vec<String>,
 ) -> Result<(), DomainError> {
     let sessions_root = ws_root.join("sessions");
-    if sessions_root.is_dir() {
+    if existing_dir(&sessions_root)? {
         let profile_path = sessions_root.join("profile.json");
-        if profile_path.is_file() {
+        if existing_file(&profile_path)? {
             let raw = read_utf8_json_file(&profile_path)?;
             let mtime_ms = file_mtime_ms(&profile_path);
             tx.execute(
@@ -514,23 +777,21 @@ fn migrate_agent_workspaces_in_tx(
                 params![raw, mtime_ms],
             )
             .map_err(|e| map_sqlite_error("Insert agent_session_meta", e))?;
+            record_migrated_file(migrated_files, source_root, &profile_path)?;
         }
 
-        let mut session_dirs: Vec<PathBuf> = fs::read_dir(&sessions_root)
-            .map_err(|e| {
-                DomainError::InternalError(format!("Failed to read agent sessions dir: {e}"))
-            })?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| path.is_dir())
-            .collect();
-        session_dirs.sort();
-
-        for session_dir in session_dirs {
+        for session_dir in read_dir_entries_sorted(&sessions_root)? {
+            let Some(meta) = probe_path_metadata(&session_dir)? else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
             let Some(session_id) = session_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             let session_file = session_dir.join("session.json");
-            if session_file.is_file() {
+            if existing_file(&session_file)? {
                 let raw = read_utf8_json_file(&session_file)?;
                 let mtime_ms = file_mtime_ms(&session_file);
                 tx.execute(
@@ -539,17 +800,19 @@ fn migrate_agent_workspaces_in_tx(
                     params![session_id, raw, mtime_ms],
                 )
                 .map_err(|e| map_sqlite_error("Insert agent_session", e))?;
+                record_migrated_file(migrated_files, source_root, &session_file)?;
                 counts.agent_sessions += 1;
 
                 let history_file = session_dir.join("history.jsonl");
-                if history_file.is_file() {
+                if existing_file(&history_file)? {
                     counts.agent_session_messages +=
                         import_agent_session_history_in_tx(tx, session_id, &history_file)?;
+                    record_migrated_file(migrated_files, source_root, &history_file)?;
                 }
             }
 
             let runs_dir = session_dir.join("runs");
-            if runs_dir.is_dir() {
+            if existing_dir(&runs_dir)? {
                 import_agent_runs_dir_in_tx(
                     tx,
                     "session",
@@ -557,29 +820,28 @@ fn migrate_agent_workspaces_in_tx(
                     Some(session_id),
                     &runs_dir,
                     ws_root,
+                    source_root,
                     counts,
+                    migrated_files,
                 )?;
             }
         }
     }
 
     let chats_root = ws_root.join("chats");
-    if chats_root.is_dir() {
-        let mut chat_dirs: Vec<PathBuf> = fs::read_dir(&chats_root)
-            .map_err(|e| {
-                DomainError::InternalError(format!("Failed to read agent chats dir: {e}"))
-            })?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| path.is_dir())
-            .collect();
-        chat_dirs.sort();
-
-        for chat_dir in chat_dirs {
+    if existing_dir(&chats_root)? {
+        for chat_dir in read_dir_entries_sorted(&chats_root)? {
+            let Some(meta) = probe_path_metadata(&chat_dir)? else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
             let Some(workspace_key) = chat_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             let runs_dir = chat_dir.join("runs");
-            if runs_dir.is_dir() {
+            if existing_dir(&runs_dir)? {
                 import_agent_runs_dir_in_tx(
                     tx,
                     "chat",
@@ -587,27 +849,25 @@ fn migrate_agent_workspaces_in_tx(
                     None,
                     &runs_dir,
                     ws_root,
+                    source_root,
                     counts,
+                    migrated_files,
                 )?;
             }
             let persistent_dir = chat_dir.join("persistent-states");
-            if persistent_dir.is_dir() {
-                let mut state_dirs: Vec<PathBuf> = fs::read_dir(&persistent_dir)
-                    .map_err(|e| {
-                        DomainError::InternalError(format!(
-                            "Failed to read persistent-states dir: {e}"
-                        ))
-                    })?
-                    .filter_map(|entry| entry.ok().map(|e| e.path()))
-                    .filter(|path| path.is_dir())
-                    .collect();
-                state_dirs.sort();
-                for state_dir in state_dirs {
+            if existing_dir(&persistent_dir)? {
+                for state_dir in read_dir_entries_sorted(&persistent_dir)? {
+                    let Some(state_meta) = probe_path_metadata(&state_dir)? else {
+                        continue;
+                    };
+                    if !state_meta.is_dir() {
+                        continue;
+                    }
                     let Some(state_id) = state_dir.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
                     let manifest_file = state_dir.join("manifest.json");
-                    if manifest_file.is_file() {
+                    if existing_file(&manifest_file)? {
                         let raw = read_utf8_json_file(&manifest_file)?;
                         let mtime_ms = file_mtime_ms(&manifest_file);
                         tx.execute(
@@ -619,6 +879,7 @@ fn migrate_agent_workspaces_in_tx(
                         .map_err(|e| {
                             map_sqlite_error("Insert agent_persistent_state_manifest", e)
                         })?;
+                        // Physical persistent-state files (including manifest.json) stay on disk.
                         counts.agent_persistent_state_manifests += 1;
                     }
                 }
@@ -676,6 +937,7 @@ fn import_agent_session_history_in_tx(
     Ok(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_agent_runs_dir_in_tx(
     tx: &Transaction<'_>,
     scope_kind: &str,
@@ -683,21 +945,22 @@ fn import_agent_runs_dir_in_tx(
     session_id: Option<&str>,
     runs_dir: &Path,
     ws_root: &Path,
+    source_root: &Path,
     counts: &mut UserdataMigrationCounts,
+    migrated_files: &mut Vec<String>,
 ) -> Result<(), DomainError> {
-    let mut run_dirs: Vec<PathBuf> = fs::read_dir(runs_dir)
-        .map_err(|e| DomainError::InternalError(format!("Failed to read runs dir: {e}")))?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.is_dir())
-        .collect();
-    run_dirs.sort();
-
-    for run_dir in run_dirs {
+    for run_dir in read_dir_entries_sorted(runs_dir)? {
+        let Some(meta) = probe_path_metadata(&run_dir)? else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
         let Some(run_id) = run_dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let run_file = run_dir.join("run.json");
-        if !run_file.is_file() {
+        if !existing_file(&run_file)? {
             continue;
         }
         let raw_json = read_utf8_json_file(&run_file)?;
@@ -728,12 +991,21 @@ fn import_agent_runs_dir_in_tx(
             .join("index")
             .join("run-summaries")
             .join(format!("{run_id}.json"));
-        let summary_json = optional_json_file(&summary_path)?;
-        let checkpoint_json = optional_json_file(&run_dir.join("checkpoints/latest.json"))?;
-        let manifest_json = optional_json_file(&run_dir.join("manifest.json"))?;
-        let input_prompt_json = optional_json_file(&run_dir.join("input/prompt_snapshot.json"))?;
-        let input_profile_json = optional_json_file(&run_dir.join("input/resolved_profile.json"))?;
-        let input_persist_json = optional_json_file(&run_dir.join("input/persist_snapshot.json"))?;
+        let checkpoint_path = run_dir.join("checkpoints/latest.json");
+        let manifest_path = run_dir.join("manifest.json");
+        let input_prompt_path = run_dir.join("input/prompt_snapshot.json");
+        let input_profile_path = run_dir.join("input/resolved_profile.json");
+        let input_persist_path = run_dir.join("input/persist_snapshot.json");
+
+        let summary_json = optional_json_file(&summary_path, source_root, migrated_files)?;
+        let checkpoint_json = optional_json_file(&checkpoint_path, source_root, migrated_files)?;
+        let manifest_json = optional_json_file(&manifest_path, source_root, migrated_files)?;
+        let input_prompt_json =
+            optional_json_file(&input_prompt_path, source_root, migrated_files)?;
+        let input_profile_json =
+            optional_json_file(&input_profile_path, source_root, migrated_files)?;
+        let input_persist_json =
+            optional_json_file(&input_persist_path, source_root, migrated_files)?;
 
         tx.execute("DELETE FROM agent_runs WHERE run_id = ?1", [run_id])
             .map_err(|e| map_sqlite_error("Clear existing agent_run", e))?;
@@ -762,10 +1034,11 @@ fn import_agent_runs_dir_in_tx(
             ],
         )
         .map_err(|e| map_sqlite_error("Insert agent_run", e))?;
+        record_migrated_file(migrated_files, source_root, &run_file)?;
         counts.agent_runs += 1;
 
         let events_file = run_dir.join("events.jsonl");
-        if events_file.is_file() {
+        if existing_file(&events_file)? {
             let text = fs::read_to_string(&events_file).map_err(|e| {
                 DomainError::InternalError(format!("Failed to read {}: {e}", events_file.display()))
             })?;
@@ -802,10 +1075,11 @@ fn import_agent_runs_dir_in_tx(
                     .map_err(|e| map_sqlite_error("Insert agent_run_event", e))?;
                 counts.agent_run_events += 1;
             }
+            record_migrated_file(migrated_files, source_root, &events_file)?;
         }
 
         let inv_dir = run_dir.join("invocations");
-        if inv_dir.is_dir() {
+        if existing_dir(&inv_dir)? {
             for inv_path in sorted_json_files(&inv_dir)? {
                 let Some(inv_id) = inv_path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
@@ -817,12 +1091,13 @@ fn import_agent_runs_dir_in_tx(
                     params![run_id, inv_id, raw],
                 )
                 .map_err(|e| map_sqlite_error("Insert agent_run_invocation", e))?;
+                record_migrated_file(migrated_files, source_root, &inv_path)?;
                 counts.agent_run_invocations += 1;
             }
         }
 
         let tasks_dir = run_dir.join("tasks");
-        if tasks_dir.is_dir() {
+        if existing_dir(&tasks_dir)? {
             for task_path in sorted_json_files(&tasks_dir)? {
                 let Some(task_id) = task_path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
@@ -834,6 +1109,7 @@ fn import_agent_runs_dir_in_tx(
                     params![run_id, task_id, raw],
                 )
                 .map_err(|e| map_sqlite_error("Insert agent_run_task", e))?;
+                record_migrated_file(migrated_files, source_root, &task_path)?;
                 counts.agent_run_tasks += 1;
             }
         }
@@ -842,12 +1118,35 @@ fn import_agent_runs_dir_in_tx(
     Ok(())
 }
 
-fn optional_json_file(path: &Path) -> Result<Option<String>, DomainError> {
-    if path.is_file() {
-        Ok(Some(read_utf8_json_file(path)?))
+fn optional_json_file(
+    path: &Path,
+    source_root: &Path,
+    migrated_files: &mut Vec<String>,
+) -> Result<Option<String>, DomainError> {
+    if existing_file(path)? {
+        let raw = read_utf8_json_file(path)?;
+        record_migrated_file(migrated_files, source_root, path)?;
+        Ok(Some(raw))
     } else {
         Ok(None)
     }
+}
+
+fn verify_userdata_table_count(
+    tx: &Transaction<'_>,
+    table: &str,
+    expected: usize,
+) -> Result<(), DomainError> {
+    let sql = format!("SELECT COUNT(*) FROM {table}");
+    let actual: i64 = tx
+        .query_row(&sql, [], |r| r.get(0))
+        .map_err(|e| map_sqlite_error(&format!("Verify {table} count"), e))?;
+    if actual as usize != expected {
+        return Err(DomainError::InternalError(format!(
+            "SQLite userdata migration count verification mismatch for {table}: expected {expected}, got {actual}"
+        )));
+    }
+    Ok(())
 }
 
 fn verify_userdata_migration_in_tx(
@@ -855,42 +1154,25 @@ fn verify_userdata_migration_in_tx(
     expected: &UserdataMigrationCounts,
     expected_world_hashes: &BTreeMap<String, String>,
 ) -> Result<(), DomainError> {
-    let actual_worlds: i64 = tx
-        .query_row("SELECT COUNT(*) FROM world_infos", [], |r| r.get(0))
-        .map_err(|e| map_sqlite_error("Verify world_infos count", e))?;
-    let actual_entries: i64 = tx
-        .query_row("SELECT COUNT(*) FROM world_info_entries", [], |r| r.get(0))
-        .map_err(|e| map_sqlite_error("Verify world_info_entries count", e))?;
-    let actual_chars: i64 = tx
-        .query_row("SELECT COUNT(*) FROM characters", [], |r| r.get(0))
-        .map_err(|e| map_sqlite_error("Verify characters count", e))?;
-    let actual_runs: i64 = tx
-        .query_row("SELECT COUNT(*) FROM agent_runs", [], |r| r.get(0))
-        .map_err(|e| map_sqlite_error("Verify agent_runs count", e))?;
-    let actual_events: i64 = tx
-        .query_row("SELECT COUNT(*) FROM agent_run_events", [], |r| r.get(0))
-        .map_err(|e| map_sqlite_error("Verify agent_run_events count", e))?;
-
-    if actual_worlds as usize != expected.world_infos
-        || actual_entries as usize != expected.world_info_entries
-        || actual_chars as usize != expected.characters
-        || actual_runs as usize != expected.agent_runs
-        || actual_events as usize != expected.agent_run_events
-    {
-        return Err(DomainError::InternalError(format!(
-            "SQLite userdata migration count verification mismatch: expected ({}, {}, {}, {}, {}), got ({}, {}, {}, {}, {})",
-            expected.world_infos,
-            expected.world_info_entries,
-            expected.characters,
-            expected.agent_runs,
-            expected.agent_run_events,
-            actual_worlds,
-            actual_entries,
-            actual_chars,
-            actual_runs,
-            actual_events,
-        )));
-    }
+    verify_userdata_table_count(tx, "world_infos", expected.world_infos)?;
+    verify_userdata_table_count(tx, "world_info_entries", expected.world_info_entries)?;
+    verify_userdata_table_count(tx, "characters", expected.characters)?;
+    verify_userdata_table_count(tx, "agent_profiles", expected.agent_profiles)?;
+    verify_userdata_table_count(tx, "agent_sessions", expected.agent_sessions)?;
+    verify_userdata_table_count(
+        tx,
+        "agent_session_messages",
+        expected.agent_session_messages,
+    )?;
+    verify_userdata_table_count(tx, "agent_runs", expected.agent_runs)?;
+    verify_userdata_table_count(tx, "agent_run_events", expected.agent_run_events)?;
+    verify_userdata_table_count(tx, "agent_run_invocations", expected.agent_run_invocations)?;
+    verify_userdata_table_count(tx, "agent_run_tasks", expected.agent_run_tasks)?;
+    verify_userdata_table_count(
+        tx,
+        "agent_persistent_state_manifests",
+        expected.agent_persistent_state_manifests,
+    )?;
 
     // Verify every world_info document retained exact byte-for-byte SHA-256 fidelity.
     let mut stmt = tx
@@ -926,6 +1208,7 @@ fn verify_userdata_migration_in_tx(
 mod tests {
     use super::*;
     use crate::png_card_metadata::write_character_data_to_png;
+    use tt_adapter_storage_core::sqlite::migration::is_flat_migration_completed;
 
     fn minimal_png_with_card(card_json: &str) -> Vec<u8> {
         let mut png_bytes = Vec::new();

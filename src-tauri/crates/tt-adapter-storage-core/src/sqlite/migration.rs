@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use chrono::Utc;
@@ -23,7 +23,16 @@ use super::{SqliteLibrary, map_sqlite_error, now_epoch_ms};
 pub const META_FLAT_MIGRATION_STATE: &str = "flat_migration_state";
 pub const META_FLAT_MIGRATION_BACKUP_DIR: &str = "flat_migration_backup_dir";
 pub const META_FLAT_MIGRATION_REPORT: &str = "flat_migration_report";
+pub const META_FLAT_MIGRATION_PENDING_CLEANUP: &str = "flat_migration_pending_cleanup";
+pub const MIGRATION_STATE_CLEANUP_PENDING: &str = "cleanup_pending";
 pub const MIGRATION_STATE_COMPLETED: &str = "completed";
+
+#[derive(Clone, Debug, Default)]
+pub struct CoreMigrationOptions<'a> {
+    /// Optional staged replacement for `default-user/settings.json` (for example,
+    /// after staged legacy Persona extraction into `User Avatars/`).
+    pub settings_json_override: Option<&'a Path>,
+}
 
 const SETTINGS_SECTION_FILES: [(&str, &str); 5] = [
     ("appearance", APPEARANCE_FILE),
@@ -256,9 +265,107 @@ pub fn parse_chat_jsonl_records(bytes: &[u8]) -> Result<ParsedChatPayload, Domai
     })
 }
 
+/// Probes filesystem metadata for `path`, treating only `NotFound` as absent and
+/// propagating every other I/O error (such as permission denied or broken mounts).
+pub fn probe_path_metadata(path: &Path) -> Result<Option<fs::Metadata>, DomainError> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(DomainError::InternalError(format!(
+            "Failed to inspect path {}: {}",
+            path.display(),
+            error
+        ))),
+    }
+}
+
+/// Returns `Ok(true)` if `path` exists and is a directory, `Ok(false)` if absent,
+/// and fails fast on non-directory collisions or I/O errors.
+pub fn existing_dir(path: &Path) -> Result<bool, DomainError> {
+    match probe_path_metadata(path)? {
+        None => Ok(false),
+        Some(meta) if meta.is_dir() => Ok(true),
+        Some(_) => Err(DomainError::InvalidData(format!(
+            "Expected directory at {}, found non-directory",
+            path.display()
+        ))),
+    }
+}
+
+/// Returns `Ok(true)` if `path` exists and is a regular file, `Ok(false)` if absent,
+/// and fails fast on non-file collisions or I/O errors.
+pub fn existing_file(path: &Path) -> Result<bool, DomainError> {
+    match probe_path_metadata(path)? {
+        None => Ok(false),
+        Some(meta) if meta.is_file() => Ok(true),
+        Some(_) => Err(DomainError::InvalidData(format!(
+            "Expected file at {}, found non-file",
+            path.display()
+        ))),
+    }
+}
+
+/// Reads and deterministically sorts all direct child paths in `dir`, propagating
+/// both directory open errors and per-entry enumeration errors.
+pub fn read_dir_entries_sorted(dir: &Path) -> Result<Vec<PathBuf>, DomainError> {
+    let entries = fs::read_dir(dir).map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to read directory {}: {}",
+            dir.display(),
+            error
+        ))
+    })?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to enumerate directory {}: {}",
+                dir.display(),
+                error
+            ))
+        })?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Records a migrated file path as a normalized forward-slash path relative to `source_root`.
+pub fn record_migrated_file(
+    migrated_files: &mut Vec<String>,
+    source_root: &Path,
+    file_path: &Path,
+) -> Result<(), DomainError> {
+    let rel = file_path.strip_prefix(source_root).map_err(|error| {
+        DomainError::InternalError(format!(
+            "Migrated file {} is outside root {}: {}",
+            file_path.display(),
+            source_root.display(),
+            error
+        ))
+    })?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => {
+                return Err(DomainError::InvalidData(format!(
+                    "Invalid relative migrated path {}",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    if !parts.is_empty() {
+        migrated_files.push(parts.join("/"));
+    }
+    Ok(())
+}
+
 /// Detects whether `data_root` contains any legacy structured flat files that should
-/// be migrated into SQLite.
-pub fn has_legacy_flat_data(data_root: &Path) -> bool {
+/// be migrated into SQLite, failing fast on unreadable directories or path-type errors.
+pub fn has_legacy_flat_data(data_root: &Path) -> Result<bool, DomainError> {
     let default_user = data_root.join("default-user");
     let private_root = data_root.join("_tauritavern");
 
@@ -272,8 +379,10 @@ pub fn has_legacy_flat_data(data_root: &Path) -> bool {
         default_user.join("settings/persona-state.json"),
         default_user.join("settings/dynamic-theme.json"),
     ];
-    if direct_files.iter().any(|path| path.is_file()) {
-        return true;
+    for path in direct_files {
+        if existing_file(&path)? {
+            return Ok(true);
+        }
     }
 
     let structured_dirs = [
@@ -294,31 +403,61 @@ pub fn has_legacy_flat_data(data_root: &Path) -> bool {
         private_root.join("extension-store"),
     ];
 
-    structured_dirs.iter().any(|dir| dir_has_any_file(dir))
-}
-
-fn dir_has_any_file(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            return true;
-        }
-        if path.is_dir() && dir_has_any_file(&path) {
-            return true;
+    for dir in structured_dirs {
+        if dir_has_any_file(&dir)? {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
-/// Creates a complete backup of legacy structured flat files before migration under
-/// `<data_root>/_tauritavern/legacy-flat-backup-<timestamp>-<short_id>/`.
+fn dir_has_any_file(dir: &Path) -> Result<bool, DomainError> {
+    if !existing_dir(dir)? {
+        return Ok(false);
+    }
+    let entries = fs::read_dir(dir).map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to read directory {}: {}",
+            dir.display(),
+            error
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to enumerate directory {}: {}",
+                dir.display(),
+                error
+            ))
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to inspect entry {}: {}",
+                path.display(),
+                error
+            ))
+        })?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_file() {
+            return Ok(true);
+        }
+        if file_type.is_dir() && dir_has_any_file(&path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Creates a complete backup of legacy structured flat files and `User Avatars/`
+/// before migration under `<data_root>/_tauritavern/legacy-flat-backup-<timestamp>-<short_id>/`.
 ///
-/// Physical media directories (`User Avatars`, `backgrounds`, `assets`, `user/images`,
-/// `user/files`, `extensions/third-party`, `_css`) and `characters/*.png` pixel files
-/// are never touched or duplicated.
+/// `User Avatars/` is snapshotted so staged legacy Persona conversion can be rolled
+/// back byte-for-byte on failure. Unrelated physical media (`backgrounds`, `assets`,
+/// `user/images`, `user/files`, `extensions/third-party`, `_css`) and `characters/*.png`
+/// are never modified.
 pub fn create_legacy_flat_backup(data_root: &Path) -> Result<PathBuf, DomainError> {
     let ts = Utc::now().format("%Y%m%d-%H%M%S");
     let short_id = &Uuid::new_v4().simple().to_string()[..8];
@@ -338,16 +477,19 @@ pub fn create_legacy_flat_backup(data_root: &Path) -> Result<PathBuf, DomainErro
         "default-user/tauritavern-settings.json",
         "default-user/secrets.json",
         "default-user/user/cache/chat_aliases_v1.json",
+        "default-user/user/cache/character_shallow_index_v1.json",
+        "default-user/user/cache/chat_summary_index_v1.json",
     ];
     for rel in single_files {
         let src = data_root.join(rel);
-        if src.is_file() {
+        if existing_file(&src)? {
             let dst = backup_root.join(rel);
             copy_single_file(&src, &dst)?;
         }
     }
 
     let structured_dirs = [
+        "default-user/User Avatars",
         "default-user/settings",
         "default-user/chats",
         "default-user/group chats",
@@ -364,20 +506,23 @@ pub fn create_legacy_flat_backup(data_root: &Path) -> Result<PathBuf, DomainErro
     ];
     for rel in structured_dirs {
         let src = data_root.join(rel);
-        if src.is_dir() {
+        if existing_dir(&src)? {
             copy_dir_recursive(&src, &backup_root.join(rel), &|_| true)?;
         }
     }
 
     // For extension-store, back up structured `kv/` trees only (skip binary `blobs/`).
     let ext_store = data_root.join("_tauritavern/extension-store");
-    if ext_store.is_dir()
-        && let Ok(namespaces) = fs::read_dir(&ext_store)
-    {
-        for entry in namespaces.flatten() {
-            let ns_path = entry.path();
+    if existing_dir(&ext_store)? {
+        for ns_path in read_dir_entries_sorted(&ext_store)? {
+            let Some(meta) = probe_path_metadata(&ns_path)? else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
             let kv_dir = ns_path.join("kv");
-            if kv_dir.is_dir() {
+            if existing_dir(&kv_dir)? {
                 let rel = kv_dir.strip_prefix(data_root).unwrap_or(&kv_dir);
                 copy_dir_recursive(&kv_dir, &backup_root.join(rel), &|_| true)?;
             }
@@ -386,7 +531,7 @@ pub fn create_legacy_flat_backup(data_root: &Path) -> Result<PathBuf, DomainErro
 
     // For agent-workspaces, back up JSON/JSONL structured records (leave physical workspace trees in place).
     let agent_ws = data_root.join("_tauritavern/agent-workspaces");
-    if agent_ws.is_dir() {
+    if existing_dir(&agent_ws)? {
         copy_dir_recursive(
             &agent_ws,
             &backup_root.join("_tauritavern/agent-workspaces"),
@@ -668,49 +813,61 @@ pub fn upsert_parsed_chat_in_tx(
 
 /// Migrates all `tt-adapter-storage-core` structured flat files from `source_root`
 /// into SQLite inside the caller's transaction, verifying record counts and digests
-/// before returning.
+/// before returning the summary and the exact list of migrated relative file paths.
 pub fn migrate_core_flat_data_in_tx(
     tx: &Transaction<'_>,
     source_root: &Path,
     mode: MigrationMode,
-) -> Result<CoreMigrationSummary, DomainError> {
+) -> Result<(CoreMigrationSummary, Vec<String>), DomainError> {
+    migrate_core_flat_data_in_tx_with_options(
+        tx,
+        source_root,
+        mode,
+        &CoreMigrationOptions::default(),
+    )
+}
+
+/// Same as [`migrate_core_flat_data_in_tx`] with optional staged overrides (e.g.,
+/// staged persona-converted `settings.json`).
+pub fn migrate_core_flat_data_in_tx_with_options(
+    tx: &Transaction<'_>,
+    source_root: &Path,
+    mode: MigrationMode,
+    options: &CoreMigrationOptions<'_>,
+) -> Result<(CoreMigrationSummary, Vec<String>), DomainError> {
     let default_user = source_root.join("default-user");
     let private_root = source_root.join("_tauritavern");
     let mut counts = CoreMigrationCounts::default();
     let mut expected_chat_digests: Vec<String> = Vec::new();
+    let mut migrated_files: Vec<String> = Vec::new();
+    let mut chat_backup_keys = BTreeSet::<String>::new();
+    let mut settings_snapshot_keys = BTreeSet::<String>::new();
 
     // 1. Character chats + per-chat extension store
     let chats_dir = default_user.join("chats");
-    if chats_dir.is_dir() {
-        let mut char_dirs: Vec<PathBuf> = fs::read_dir(&chats_dir)
-            .map_err(|e| DomainError::InternalError(format!("Failed to read chats dir: {e}")))?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| path.is_dir())
-            .collect();
-        char_dirs.sort();
-
-        for char_dir in char_dirs {
+    if existing_dir(&chats_dir)? {
+        for char_dir in read_dir_entries_sorted(&chats_dir)? {
+            let Some(meta) = probe_path_metadata(&char_dir)? else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
             let Some(owner_key) = char_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             if owner_key.starts_with('.') {
                 continue;
             }
-            let mut chat_files: Vec<PathBuf> = fs::read_dir(&char_dir)
-                .map_err(|e| {
-                    DomainError::InternalError(format!(
-                        "Failed to read character chat dir {}: {e}",
-                        char_dir.display()
-                    ))
-                })?
-                .filter_map(|entry| entry.ok().map(|e| e.path()))
-                .filter(|path| {
-                    path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                })
-                .collect();
-            chat_files.sort();
-
-            for file_path in chat_files {
+            for file_path in read_dir_entries_sorted(&char_dir)? {
+                let Some(entry_meta) = probe_path_metadata(&file_path)? else {
+                    continue;
+                };
+                if !entry_meta.is_file()
+                    || file_path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                {
+                    continue;
+                }
                 let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
@@ -729,6 +886,7 @@ pub fn migrate_core_flat_data_in_tx(
                 })?;
                 let mtime_ms = file_mtime_ms(&file_path);
                 upsert_parsed_chat_in_tx(tx, "character", owner_key, stem, &parsed, mtime_ms)?;
+                record_migrated_file(&mut migrated_files, source_root, &file_path)?;
                 counts.character_chats += 1;
                 counts.chat_messages += parsed.messages.len();
                 expected_chat_digests.push(format!(
@@ -742,28 +900,32 @@ pub fn migrate_core_flat_data_in_tx(
 
             // Per-chat extension store: `<char_dir>/.tauritavern/<integrity>/<ns>/<key>.json`
             let store_root = char_dir.join(".tauritavern");
-            if store_root.is_dir() {
-                counts.chat_store_entries +=
-                    import_chat_store_tree_in_tx(tx, "character", owner_key, &store_root, mode)?;
+            if existing_dir(&store_root)? {
+                counts.chat_store_entries += import_chat_store_tree_in_tx(
+                    tx,
+                    "character",
+                    owner_key,
+                    &store_root,
+                    source_root,
+                    mode,
+                    &mut migrated_files,
+                )?;
             }
         }
     }
 
     // 2. Group chats + group chat extension store
     let group_chats_dir = default_user.join("group chats");
-    if group_chats_dir.is_dir() {
-        let mut files: Vec<PathBuf> = fs::read_dir(&group_chats_dir)
-            .map_err(|e| {
-                DomainError::InternalError(format!("Failed to read group chats dir: {e}"))
-            })?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| {
-                path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-            })
-            .collect();
-        files.sort();
-
-        for file_path in files {
+    if existing_dir(&group_chats_dir)? {
+        for file_path in read_dir_entries_sorted(&group_chats_dir)? {
+            let Some(entry_meta) = probe_path_metadata(&file_path)? else {
+                continue;
+            };
+            if !entry_meta.is_file()
+                || file_path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+            {
+                continue;
+            }
             let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -782,6 +944,7 @@ pub fn migrate_core_flat_data_in_tx(
             })?;
             let mtime_ms = file_mtime_ms(&file_path);
             upsert_parsed_chat_in_tx(tx, "group", "", stem, &parsed, mtime_ms)?;
+            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
             counts.group_chats += 1;
             counts.chat_messages += parsed.messages.len();
             expected_chat_digests.push(format!(
@@ -793,23 +956,29 @@ pub fn migrate_core_flat_data_in_tx(
         }
 
         let store_root = group_chats_dir.join(".tauritavern");
-        if store_root.is_dir() {
-            counts.chat_store_entries +=
-                import_chat_store_tree_in_tx(tx, "group", "", &store_root, mode)?;
+        if existing_dir(&store_root)? {
+            counts.chat_store_entries += import_chat_store_tree_in_tx(
+                tx,
+                "group",
+                "",
+                &store_root,
+                source_root,
+                mode,
+                &mut migrated_files,
+            )?;
         }
     }
 
     // 3. Chat backups + Settings snapshots (`default-user/backups/` & legacy `snapshots/`)
     let backups_dir = default_user.join("backups");
-    if backups_dir.is_dir() {
-        let mut files: Vec<PathBuf> = fs::read_dir(&backups_dir)
-            .map_err(|e| DomainError::InternalError(format!("Failed to read backups dir: {e}")))?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| path.is_file())
-            .collect();
-        files.sort();
-
-        for file_path in files {
+    if existing_dir(&backups_dir)? {
+        for file_path in read_dir_entries_sorted(&backups_dir)? {
+            let Some(entry_meta) = probe_path_metadata(&file_path)? else {
+                continue;
+            };
+            if !entry_meta.is_file() {
+                continue;
+            }
             let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -825,15 +994,17 @@ pub fn migrate_core_flat_data_in_tx(
                     params![name, mtime_ms, raw],
                 )
                 .map_err(|e| map_sqlite_error("Failed to insert settings_snapshot", e))?;
-                counts.settings_snapshots += 1;
+                record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+                settings_snapshot_keys.insert(name.to_string());
             } else if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
-                import_chat_backup_file_in_tx(tx, &file_path, name)?;
-                counts.chat_backups += 1;
+                let logical_name = import_chat_backup_file_in_tx(tx, &file_path, name)?;
+                record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+                chat_backup_keys.insert(logical_name);
             }
         }
     }
     let legacy_snapshots_dir = default_user.join("snapshots");
-    if legacy_snapshots_dir.is_dir() {
+    if existing_dir(&legacy_snapshots_dir)? {
         for file_path in sorted_json_files(&legacy_snapshots_dir)? {
             let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -846,38 +1017,58 @@ pub fn migrate_core_flat_data_in_tx(
                 params![name, mtime_ms, raw],
             )
             .map_err(|e| map_sqlite_error("Failed to insert legacy settings_snapshot", e))?;
-            counts.settings_snapshots += 1;
+            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+            settings_snapshot_keys.insert(name.to_string());
         }
     }
+    counts.chat_backups = chat_backup_keys.len();
+    counts.settings_snapshots = settings_snapshot_keys.len();
 
     // 4. User settings 5-sections (exact raw bytes preserved) + native settings
     let mut section_digests = [[0u8; 32]; 5];
     let mut any_section = false;
     for (idx, (section_key, rel_path)) in SETTINGS_SECTION_FILES.iter().enumerate() {
-        let file_path = default_user.join(rel_path);
-        if file_path.is_file() {
-            let bytes = fs::read(&file_path).map_err(|e| {
+        let live_file_path = default_user.join(rel_path);
+        let source_file_path = if *rel_path == CORE_FILE {
+            options
+                .settings_json_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| live_file_path.clone())
+        } else {
+            live_file_path.clone()
+        };
+        let live_exists = existing_file(&live_file_path)?;
+        let source_exists = if source_file_path == live_file_path {
+            live_exists
+        } else {
+            existing_file(&source_file_path)?
+        };
+        if source_exists {
+            let bytes = fs::read(&source_file_path).map_err(|e| {
                 DomainError::InternalError(format!(
                     "Failed to read settings section {}: {e}",
-                    file_path.display()
+                    source_file_path.display()
                 ))
             })?;
             let text = String::from_utf8(bytes).map_err(|e| {
                 DomainError::InvalidData(format!(
                     "Settings section {} is not valid UTF-8: {e}",
-                    file_path.display()
+                    source_file_path.display()
                 ))
             })?;
             let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
             section_digests[idx] = digest;
             let hex = sha256_hex(text.as_bytes());
-            let mtime_ms = file_mtime_ms(&file_path);
+            let mtime_ms = file_mtime_ms(&source_file_path);
             tx.execute(
                 "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![section_key, text, hex, mtime_ms],
             )
             .map_err(|e| map_sqlite_error("Failed to insert settings_section", e))?;
+            if live_exists {
+                record_migrated_file(&mut migrated_files, source_root, &live_file_path)?;
+            }
             counts.settings_sections += 1;
             any_section = true;
         } else {
@@ -905,7 +1096,7 @@ pub fn migrate_core_flat_data_in_tx(
         ("dynamic_theme", "settings/dynamic-theme.json"),
     ] {
         let file_path = default_user.join(rel_path);
-        if file_path.is_file() {
+        if existing_file(&file_path)? {
             let raw = read_utf8_json_file(&file_path)?;
             let mtime_ms = file_mtime_ms(&file_path);
             tx.execute(
@@ -914,6 +1105,7 @@ pub fn migrate_core_flat_data_in_tx(
                 params![key, raw, mtime_ms],
             )
             .map_err(|e| map_sqlite_error("Failed to insert native_settings", e))?;
+            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
             counts.native_settings += 1;
         }
     }
@@ -922,21 +1114,27 @@ pub fn migrate_core_flat_data_in_tx(
     counts.groups = import_named_json_dir_in_tx(
         tx,
         &default_user.join("groups"),
+        source_root,
         "INSERT OR REPLACE INTO groups (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+        &mut migrated_files,
     )?;
     counts.themes = import_named_json_dir_in_tx(
         tx,
         &default_user.join("themes"),
+        source_root,
         "INSERT OR REPLACE INTO themes (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+        &mut migrated_files,
     )?;
     counts.quick_replies = import_named_json_dir_in_tx(
         tx,
         &default_user.join("QuickReplies"),
+        source_root,
         "INSERT OR REPLACE INTO quick_replies (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+        &mut migrated_files,
     )?;
 
     let secrets_path = default_user.join("secrets.json");
-    if secrets_path.is_file() {
+    if existing_file(&secrets_path)? {
         let raw = read_utf8_json_file(&secrets_path)?;
         let mtime_ms = file_mtime_ms(&secrets_path);
         tx.execute(
@@ -944,6 +1142,7 @@ pub fn migrate_core_flat_data_in_tx(
             params![raw, mtime_ms],
         )
         .map_err(|e| map_sqlite_error("Failed to insert secrets", e))?;
+        record_migrated_file(&mut migrated_files, source_root, &secrets_path)?;
         counts.secrets = 1;
     }
 
@@ -951,17 +1150,21 @@ pub fn migrate_core_flat_data_in_tx(
     counts.prompt_cache = import_named_json_dir_in_tx(
         tx,
         &private_root.join("prompt-cache"),
+        source_root,
         "INSERT OR REPLACE INTO prompt_cache (cache_key, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+        &mut migrated_files,
     )?;
     counts.llm_connections = import_named_json_dir_in_tx(
         tx,
         &private_root.join("llm-connections").join("connections"),
+        source_root,
         "INSERT OR REPLACE INTO llm_connections (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+        &mut migrated_files,
     )?;
 
     let mcp_root = private_root.join("mcp");
     let mcp_regs = mcp_root.join("registrations");
-    if mcp_regs.is_dir() {
+    if existing_dir(&mcp_regs)? {
         let mcp_cats = mcp_root.join("catalogs");
         for file_path in sorted_json_files(&mcp_regs)? {
             let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
@@ -969,8 +1172,10 @@ pub fn migrate_core_flat_data_in_tx(
             };
             let raw = read_utf8_json_file(&file_path)?;
             let catalog_path = mcp_cats.join(format!("{stem}.json"));
-            let catalog_json = if catalog_path.is_file() {
-                Some(read_utf8_json_file(&catalog_path)?)
+            let catalog_json = if existing_file(&catalog_path)? {
+                let catalog_raw = read_utf8_json_file(&catalog_path)?;
+                record_migrated_file(&mut migrated_files, source_root, &catalog_path)?;
+                Some(catalog_raw)
             } else {
                 None
             };
@@ -981,13 +1186,30 @@ pub fn migrate_core_flat_data_in_tx(
                 params![stem, raw, catalog_json, mtime_ms],
             )
             .map_err(|e| map_sqlite_error("Failed to insert mcp_server", e))?;
+            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
             counts.mcp_servers += 1;
         }
     }
 
     let ext_store_root = private_root.join("extension-store");
-    if ext_store_root.is_dir() {
-        counts.extension_kv = import_extension_kv_tree_in_tx(tx, &ext_store_root)?;
+    if existing_dir(&ext_store_root)? {
+        counts.extension_kv =
+            import_extension_kv_tree_in_tx(tx, &ext_store_root, source_root, &mut migrated_files)?;
+    }
+
+    // Legacy runtime cache files superseded by SQLite indexes
+    if mode == MigrationMode::StartupAutoMigrate {
+        let cache_dir = default_user.join("user").join("cache");
+        for cache_name in [
+            "character_shallow_index_v1.json",
+            "chat_summary_index_v1.json",
+            "chat_aliases_v1.json",
+        ] {
+            let cache_path = cache_dir.join(cache_name);
+            if existing_file(&cache_path)? {
+                record_migrated_file(&mut migrated_files, source_root, &cache_path)?;
+            }
+        }
     }
 
     // 7. Verification gate inside transaction before committing
@@ -1002,11 +1224,31 @@ pub fn migrate_core_flat_data_in_tx(
         )?;
     }
 
-    Ok(CoreMigrationSummary {
-        counts,
-        settings_revision_sha256,
-        chat_integrity_digest,
-    })
+    Ok((
+        CoreMigrationSummary {
+            counts,
+            settings_revision_sha256,
+            chat_integrity_digest,
+        },
+        migrated_files,
+    ))
+}
+
+fn verify_table_count_in_tx(
+    tx: &Connection,
+    table_label: &str,
+    sql: &str,
+    expected: usize,
+) -> Result<(), DomainError> {
+    let actual: i64 = tx
+        .query_row(sql, [], |r| r.get(0))
+        .map_err(|e| map_sqlite_error(&format!("Verify {table_label} count"), e))?;
+    if actual as usize != expected {
+        return Err(DomainError::InternalError(format!(
+            "SQLite migration count verification mismatch for {table_label}: expected {expected}, got {actual}"
+        )));
+    }
+    Ok(())
 }
 
 fn verify_core_migration_in_tx(
@@ -1015,36 +1257,92 @@ fn verify_core_migration_in_tx(
     expected_settings_rev: Option<&str>,
     expected_chat_digest: &str,
 ) -> Result<(), DomainError> {
-    let actual_char_chats: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM chats WHERE kind = 'character'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| map_sqlite_error("Verify character chats count", e))?;
-    let actual_group_chats: i64 = tx
-        .query_row("SELECT COUNT(*) FROM chats WHERE kind = 'group'", [], |r| {
-            r.get(0)
-        })
-        .map_err(|e| map_sqlite_error("Verify group chats count", e))?;
-    let actual_messages: i64 = tx
-        .query_row("SELECT COUNT(*) FROM chat_messages", [], |r| r.get(0))
-        .map_err(|e| map_sqlite_error("Verify chat messages count", e))?;
-
-    if actual_char_chats as usize != expected.character_chats
-        || actual_group_chats as usize != expected.group_chats
-        || actual_messages as usize != expected.chat_messages
-    {
-        return Err(DomainError::InternalError(format!(
-            "SQLite chat migration count verification mismatch: expected ({}, {}, {}), got ({}, {}, {})",
-            expected.character_chats,
-            expected.group_chats,
-            expected.chat_messages,
-            actual_char_chats,
-            actual_group_chats,
-            actual_messages
-        )));
-    }
+    verify_table_count_in_tx(
+        tx,
+        "chats(character)",
+        "SELECT COUNT(*) FROM chats WHERE kind = 'character'",
+        expected.character_chats,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "chats(group)",
+        "SELECT COUNT(*) FROM chats WHERE kind = 'group'",
+        expected.group_chats,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "chat_messages",
+        "SELECT COUNT(*) FROM chat_messages",
+        expected.chat_messages,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "chat_store_kv",
+        "SELECT COUNT(*) FROM chat_store_kv",
+        expected.chat_store_entries,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "chat_backups",
+        "SELECT COUNT(*) FROM chat_backups",
+        expected.chat_backups,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "settings_sections",
+        "SELECT COUNT(*) FROM settings_sections",
+        expected.settings_sections,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "native_settings",
+        "SELECT COUNT(*) FROM native_settings",
+        expected.native_settings,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "settings_snapshots",
+        "SELECT COUNT(*) FROM settings_snapshots",
+        expected.settings_snapshots,
+    )?;
+    verify_table_count_in_tx(tx, "groups", "SELECT COUNT(*) FROM groups", expected.groups)?;
+    verify_table_count_in_tx(tx, "themes", "SELECT COUNT(*) FROM themes", expected.themes)?;
+    verify_table_count_in_tx(
+        tx,
+        "quick_replies",
+        "SELECT COUNT(*) FROM quick_replies",
+        expected.quick_replies,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "secrets",
+        "SELECT COUNT(*) FROM secrets",
+        expected.secrets,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "prompt_cache",
+        "SELECT COUNT(*) FROM prompt_cache",
+        expected.prompt_cache,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "llm_connections",
+        "SELECT COUNT(*) FROM llm_connections",
+        expected.llm_connections,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "mcp_servers",
+        "SELECT COUNT(*) FROM mcp_servers",
+        expected.mcp_servers,
+    )?;
+    verify_table_count_in_tx(
+        tx,
+        "extension_kv",
+        "SELECT COUNT(*) FROM extension_kv",
+        expected.extension_kv,
+    )?;
 
     let mut stmt = tx
         .prepare(
@@ -1119,58 +1417,26 @@ fn import_chat_store_tree_in_tx(
     scope_kind: &str,
     owner_key: &str,
     store_root: &Path,
+    source_root: &Path,
     mode: MigrationMode,
+    migrated_files: &mut Vec<String>,
 ) -> Result<usize, DomainError> {
     let mut inserted = 0usize;
-    let owners = fs::read_dir(store_root).map_err(|error| {
-        DomainError::InternalError(format!(
-            "Failed to read chat store directory {}: {}",
-            store_root.display(),
-            error
-        ))
-    })?;
-    let mut owner_paths = Vec::new();
-    for entry in owners {
-        let entry = entry.map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to enumerate chat store directory {}: {}",
-                store_root.display(),
-                error
-            ))
-        })?;
-        owner_paths.push(entry.path());
-    }
-    owner_paths.sort();
-
-    for owner_path in owner_paths {
-        if !owner_path.is_dir() {
+    for owner_path in read_dir_entries_sorted(store_root)? {
+        let Some(owner_meta) = probe_path_metadata(&owner_path)? else {
+            continue;
+        };
+        if !owner_meta.is_dir() {
             continue;
         }
         let Some(owner_identity) = owner_path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let namespaces = fs::read_dir(&owner_path).map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to read chat store namespace dir {}: {}",
-                owner_path.display(),
-                error
-            ))
-        })?;
-        let mut ns_paths = Vec::new();
-        for entry in namespaces {
-            let entry = entry.map_err(|error| {
-                DomainError::InternalError(format!(
-                    "Failed to enumerate chat store namespace dir {}: {}",
-                    owner_path.display(),
-                    error
-                ))
-            })?;
-            ns_paths.push(entry.path());
-        }
-        ns_paths.sort();
-
-        for ns_path in ns_paths {
-            if !ns_path.is_dir() {
+        for ns_path in read_dir_entries_sorted(&owner_path)? {
+            let Some(ns_meta) = probe_path_metadata(&ns_path)? else {
+                continue;
+            };
+            if !ns_meta.is_dir() {
                 continue;
             }
             let Some(namespace) = ns_path.file_name().and_then(|n| n.to_str()) else {
@@ -1216,6 +1482,7 @@ fn import_chat_store_tree_in_tx(
                     }
                     other => map_sqlite_error("Failed to insert chat_store_kv", other),
                 })?;
+                record_migrated_file(migrated_files, source_root, &file_path)?;
                 inserted += 1;
             }
         }
@@ -1227,7 +1494,7 @@ fn import_chat_backup_file_in_tx(
     tx: &Transaction<'_>,
     file_path: &Path,
     file_name: &str,
-) -> Result<(), DomainError> {
+) -> Result<String, DomainError> {
     let raw_bytes = fs::read(file_path).map_err(|e| {
         DomainError::InternalError(format!(
             "Failed to read chat backup {}: {e}",
@@ -1305,32 +1572,35 @@ fn import_chat_backup_file_in_tx(
         ],
     )
     .map_err(|e| map_sqlite_error("Failed to insert chat_backup", e))?;
-    Ok(())
+    Ok(logical_name.to_string())
 }
 
 fn import_extension_kv_tree_in_tx(
     tx: &Transaction<'_>,
     ext_store_root: &Path,
+    source_root: &Path,
+    migrated_files: &mut Vec<String>,
 ) -> Result<usize, DomainError> {
     let mut inserted = 0usize;
-    let Ok(namespaces) = fs::read_dir(ext_store_root) else {
-        return Ok(0);
-    };
-    for ns_entry in namespaces.flatten() {
-        let ns_path = ns_entry.path();
+    for ns_path in read_dir_entries_sorted(ext_store_root)? {
+        let Some(ns_meta) = probe_path_metadata(&ns_path)? else {
+            continue;
+        };
+        if !ns_meta.is_dir() {
+            continue;
+        }
         let kv_root = ns_path.join("kv");
-        if !kv_root.is_dir() {
+        if !existing_dir(&kv_root)? {
             continue;
         }
         let Some(namespace) = ns_path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Ok(tables) = fs::read_dir(&kv_root) else {
-            continue;
-        };
-        for table_entry in tables.flatten() {
-            let table_path = table_entry.path();
-            if !table_path.is_dir() {
+        for table_path in read_dir_entries_sorted(&kv_root)? {
+            let Some(table_meta) = probe_path_metadata(&table_path)? else {
+                continue;
+            };
+            if !table_meta.is_dir() {
                 continue;
             }
             let Some(table_name) = table_path.file_name().and_then(|n| n.to_str()) else {
@@ -1349,6 +1619,7 @@ fn import_extension_kv_tree_in_tx(
                     params![namespace, table_name, entry_key, raw, mtime_ms],
                 )
                 .map_err(|e| map_sqlite_error("Failed to insert extension_kv", e))?;
+                record_migrated_file(migrated_files, source_root, &file_path)?;
                 inserted += 1;
             }
         }
@@ -1359,9 +1630,11 @@ fn import_extension_kv_tree_in_tx(
 fn import_named_json_dir_in_tx(
     tx: &Transaction<'_>,
     dir: &Path,
+    source_root: &Path,
     sql: &str,
+    migrated_files: &mut Vec<String>,
 ) -> Result<usize, DomainError> {
-    if !dir.is_dir() {
+    if !existing_dir(dir)? {
         return Ok(0);
     }
     let mut count = 0usize;
@@ -1373,20 +1646,22 @@ fn import_named_json_dir_in_tx(
         let mtime_ms = file_mtime_ms(&file_path);
         tx.execute(sql, params![stem, raw, mtime_ms])
             .map_err(|e| map_sqlite_error("Failed to insert named JSON row", e))?;
+        record_migrated_file(migrated_files, source_root, &file_path)?;
         count += 1;
     }
     Ok(count)
 }
 
 pub fn sorted_json_files(dir: &Path) -> Result<Vec<PathBuf>, DomainError> {
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| {
-            DomainError::InternalError(format!("Failed to read directory {}: {e}", dir.display()))
-        })?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("json"))
-        .collect();
-    files.sort();
+    let mut files = Vec::new();
+    for path in read_dir_entries_sorted(dir)? {
+        let Some(meta) = probe_path_metadata(&path)? else {
+            continue;
+        };
+        if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("json") {
+            files.push(path);
+        }
+    }
     Ok(files)
 }
 
@@ -1417,7 +1692,7 @@ pub fn migrate_core_only_if_needed(
     if is_flat_migration_completed(library)? {
         return Ok(None);
     }
-    if !has_legacy_flat_data(library.data_root()) {
+    if !has_legacy_flat_data(library.data_root())? {
         library.set_meta(META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED)?;
         return Ok(None);
     }
@@ -1426,7 +1701,7 @@ pub fn migrate_core_only_if_needed(
     let data_root = library.data_root().to_path_buf();
     let backup_str = backup_dir.display().to_string();
     let summary = library.with_tx(|tx| {
-        let summary =
+        let (summary, _migrated_files) =
             migrate_core_flat_data_in_tx(tx, &data_root, MigrationMode::StartupAutoMigrate)?;
         tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
@@ -1450,139 +1725,107 @@ pub fn migrate_core_only_if_needed(
     Ok(Some((backup_dir, summary)))
 }
 
-/// Removes migrated structured flat files after a verified flat→SQLite migration
-/// or legacy flat archive overlay import so `library.db` remains the single source
-/// of truth (zero second-truth shadow files).
-///
-/// Physical media (`characters/*.png`, `User Avatars/`, `backgrounds/`, `assets/`,
-/// `user/`, presets, `extensions/`, `vectors/`, `databases/`, `skills/`,
-/// `extension-store/blobs/`, physical agent `workspace/` & `persistent-states/`,
-/// and `_tauritavern/legacy-flat-backup-*`) are NEVER touched.
-pub fn cleanup_migrated_flat_structured_files(data_root: &Path) {
-    let default_user = data_root.join("default-user");
-    let private_root = data_root.join("_tauritavern");
-
-    let remove_file = |p: PathBuf| {
-        if p.is_file() {
-            let _ = fs::remove_file(&p);
-        }
-    };
-    let remove_dir = |p: PathBuf| {
-        if p.is_dir() {
-            let _ = fs::remove_dir_all(&p);
-        }
-    };
-
-    // Structured user directories & files migrated into SQLite
-    for dir_name in [
-        "chats",
-        "group chats",
-        "worlds",
-        "groups",
-        "themes",
-        "QuickReplies",
-        "backups",
-        "settings",
-    ] {
-        remove_dir(default_user.join(dir_name));
+fn validate_relative_cleanup_path(rel: &str) -> Result<PathBuf, DomainError> {
+    let path = Path::new(rel);
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return Err(DomainError::InvalidData(format!(
+            "Invalid cleanup relative path: {rel}"
+        )));
     }
-    for file_name in [
-        "settings.json",
-        "tauritavern-settings.json",
-        "dynamic-theme.json",
-        "secrets.json",
-    ] {
-        remove_file(default_user.join(file_name));
-    }
-
-    // Legacy runtime cache files replaced by SQLite indexes
-    let cache_dir = default_user.join("user").join("cache");
-    for cache_file in [
-        "character_shallow_index_v1.json",
-        "chat_summary_index_v1.json",
-        "chat_aliases_v1.json",
-    ] {
-        remove_file(cache_dir.join(cache_file));
-    }
-
-    // Structured `_tauritavern/` directories migrated into SQLite (blobs & physical workspaces preserved)
-    for dir_name in ["prompt-cache", "llm-connections", "mcp", "agent-profiles"] {
-        remove_dir(private_root.join(dir_name));
-    }
-    // Remove only JSON KV subdirectories in `extension-store/<ns>/kv/` while preserving `blobs/`.
-    let ext_store = private_root.join("extension-store");
-    if ext_store.is_dir()
-        && let Ok(namespaces) = fs::read_dir(&ext_store)
-    {
-        for ns_entry in namespaces.flatten() {
-            let ns_path = ns_entry.path();
-            if ns_path.is_dir() {
-                remove_dir(ns_path.join("kv"));
-                remove_dir(ns_path.join("json"));
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            _ => {
+                return Err(DomainError::InvalidData(format!(
+                    "Disallowed path component in cleanup manifest: {rel}"
+                )));
             }
         }
     }
-
-    // Clean structured JSON/JSONL records in `agent-workspaces/` while preserving physical `workspace/` and `persistent-states/` files.
-    let ws_root = private_root.join("agent-workspaces");
-    if ws_root.is_dir() {
-        remove_dir(ws_root.join("index"));
-        let sessions_dir = ws_root.join("sessions");
-        if sessions_dir.is_dir() {
-            remove_file(sessions_dir.join("profile.json"));
-            if let Ok(entries) = fs::read_dir(&sessions_dir) {
-                for entry in entries.flatten() {
-                    let sdir = entry.path();
-                    if sdir.is_dir() {
-                        remove_file(sdir.join("session.json"));
-                        remove_file(sdir.join("history.jsonl"));
-                        cleanup_migrated_run_records(&sdir.join("runs"));
-                    }
-                }
-            }
-        }
-        let chats_dir = ws_root.join("chats");
-        if chats_dir.is_dir()
-            && let Ok(entries) = fs::read_dir(&chats_dir)
-        {
-            for entry in entries.flatten() {
-                let cdir = entry.path();
-                if cdir.is_dir() {
-                    cleanup_migrated_run_records(&cdir.join("runs"));
-                }
-            }
-        }
-    }
+    Ok(normalized)
 }
 
-fn cleanup_migrated_run_records(runs_dir: &Path) {
-    if !runs_dir.is_dir() {
-        return;
+/// Removes ONLY the exact flat files verified and imported into SQLite, failing
+/// fast on any removal error other than `NotFound` (idempotent on retry), and then
+/// prunes empty parent directories without ever calling `remove_dir_all`.
+pub fn cleanup_migrated_files_strict(
+    data_root: &Path,
+    relative_files: &[String],
+) -> Result<(), DomainError> {
+    if relative_files.is_empty() {
+        return Ok(());
     }
-    if let Ok(entries) = fs::read_dir(runs_dir) {
-        for entry in entries.flatten() {
-            let rdir = entry.path();
-            if !rdir.is_dir() {
-                continue;
+
+    let protected_roots: BTreeSet<PathBuf> = [
+        data_root.to_path_buf(),
+        data_root.join("default-user"),
+        data_root.join("_tauritavern"),
+        data_root.join("default-user").join("user"),
+        data_root.join("default-user").join("user").join("cache"),
+        data_root.join("_tauritavern").join("extension-store"),
+        data_root.join("_tauritavern").join("agent-workspaces"),
+    ]
+    .into_iter()
+    .collect();
+
+    let mut unique_files = BTreeSet::<String>::new();
+    for rel in relative_files {
+        unique_files.insert(rel.clone());
+    }
+
+    let mut candidate_dirs = BTreeSet::<PathBuf>::new();
+    for rel in &unique_files {
+        let safe_rel = validate_relative_cleanup_path(rel)?;
+        let target = data_root.join(&safe_rel);
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(DomainError::InternalError(format!(
+                    "Failed to remove migrated flat file {}: {}",
+                    target.display(),
+                    error
+                )));
             }
-            for f in ["run.json", "events.jsonl", "manifest.json"] {
-                let p = rdir.join(f);
-                if p.is_file() {
-                    let _ = fs::remove_file(p);
-                }
+        }
+
+        let mut current = target.parent();
+        while let Some(dir) = current {
+            if protected_roots.contains(dir) || !dir.starts_with(data_root) {
+                break;
             }
-            for d in ["invocations", "tasks", "checkpoints"] {
-                let p = rdir.join(d);
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(p);
-                }
-            }
-            let persist_snap = rdir.join("input").join("persist_snapshot.json");
-            if persist_snap.is_file() {
-                let _ = fs::remove_file(persist_snap);
+            candidate_dirs.insert(dir.to_path_buf());
+            current = dir.parent();
+        }
+    }
+
+    let mut dirs_deepest_first: Vec<PathBuf> = candidate_dirs.into_iter().collect();
+    dirs_deepest_first.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| b.cmp(a))
+    });
+
+    for dir in dirs_deepest_first {
+        match fs::remove_dir(&dir) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    || error.kind() == ErrorKind::DirectoryNotEmpty
+                    || error.raw_os_error() == Some(145) => {}
+            Err(error) => {
+                return Err(DomainError::InternalError(format!(
+                    "Failed to prune empty migrated directory {}: {}",
+                    dir.display(),
+                    error
+                )));
             }
         }
     }
+
+    Ok(())
 }
 
 #[cfg(test)]

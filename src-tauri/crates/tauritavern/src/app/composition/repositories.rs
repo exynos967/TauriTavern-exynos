@@ -22,14 +22,13 @@ use tt_adapter_provider_http::{
     HttpTtsRepository,
 };
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
-use tt_adapter_storage_core::sqlite::migration::cleanup_migrated_flat_structured_files;
 use tt_adapter_storage_core::{
     DataDirectory, FileAssetRepository, FileGrantRepository, SqliteChatRepository,
     SqliteExtensionStoreRepository, SqliteGroupRepository, SqliteLlmConnectionRepository,
     SqliteMcpServerRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
     SqliteSecretRepository, SqliteSettingsRepository, SqliteThemeRepository,
 };
-use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed;
+use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed_with_personas;
 use tt_adapter_storage_userdata::{
     FileSkillRepository, FileSpriteRepository, SqliteAgentProfileRepository, SqliteAgentRepository,
     SqliteCharacterRepository, SqliteWorldInfoRepository,
@@ -137,38 +136,28 @@ pub(in crate::app::composition) struct AppRepositories {
 }
 
 /// Opens the primary SQLite WAL library and, on first upgrade from a legacy flat
-/// directory, migrates legacy personas into PNG chunks, backs up legacy files,
-/// runs the single-transaction flat→SQLite migration, and cleans migrated shadow files.
+/// directory, creates a full backup first, stages legacy Persona conversion, runs
+/// the verified single-transaction flat→SQLite migration, publishes staged avatars
+/// with rollback protection, and strictly removes only verified migrated shadow files.
 pub(in crate::app::composition) async fn open_and_migrate_sqlite_library(
     data_directory: &DataDirectory,
 ) -> Result<Arc<SqliteLibrary>, DomainError> {
     let data_root = data_directory.root().to_path_buf();
-    let user_root = data_directory.default_user().to_path_buf();
 
     tokio::task::spawn_blocking(move || -> Result<Arc<SqliteLibrary>, DomainError> {
         let library = SqliteLibrary::open(&data_root)?;
-        if !tt_adapter_storage_core::sqlite::migration::is_flat_migration_completed(&library)? {
-            // Migrate legacy personas out of flat settings.json into User Avatars PNG chunks
-            // before flat settings.json is migrated into SQLite and removed.
-            if user_root.join("settings.json").is_file() {
-                tt_adapter_media::persona_cards::migrate_personas(&user_root, &user_root)?;
-            }
-            if let Some(report) = run_full_flat_migration_if_needed(&library)? {
-                tracing::info!(
-                    chats = report.core.counts.character_chats + report.core.counts.group_chats,
-                    messages = report.core.counts.chat_messages,
-                    worlds = report.userdata.world_infos,
-                    characters = report.userdata.characters,
-                    backup_dir = report.backup_dir.as_deref().unwrap_or(""),
-                    "Completed lossless flat-to-SQLite primary storage migration"
-                );
-                cleanup_migrated_flat_structured_files(&data_root);
-                // Flush the one-time bulk migration WAL back into `library.db` so
-                // subsequent cold starts do not inherit a multi-megabyte WAL recovery.
-                if let Err(error) = library.checkpoint_truncate(false) {
-                    tracing::warn!("Failed to truncate SQLite WAL after migration: {error}");
-                }
-            }
+        if let Some(report) = run_full_flat_migration_if_needed_with_personas(
+            &library,
+            tt_adapter_media::persona_cards::migrate_personas,
+        )? {
+            tracing::info!(
+                chats = report.core.counts.character_chats + report.core.counts.group_chats,
+                messages = report.core.counts.chat_messages,
+                worlds = report.userdata.world_infos,
+                characters = report.userdata.characters,
+                backup_dir = report.backup_dir.as_deref().unwrap_or(""),
+                "Completed lossless flat-to-SQLite primary storage migration"
+            );
         }
         Ok(library)
     })
@@ -484,4 +473,281 @@ pub(super) async fn build(
         remote_embedding_repository,
         local_embedding_repository,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tt_adapter_storage_core::sqlite::map_sqlite_error;
+    use tt_adapter_storage_core::sqlite::migration::{
+        META_FLAT_MIGRATION_PENDING_CLEANUP, META_FLAT_MIGRATION_STATE,
+        MIGRATION_STATE_CLEANUP_PENDING, MIGRATION_STATE_COMPLETED, is_flat_migration_completed,
+    };
+
+    fn minimal_1x1_png() -> Vec<u8> {
+        let mut png_bytes = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        image::ImageEncoder::write_image(
+            encoder,
+            &[12u8, 34, 56, 255],
+            1,
+            1,
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("encode 1x1 png");
+        png_bytes
+    }
+
+    #[tokio::test]
+    async fn startup_migration_preserves_persona_and_settings_on_bad_world_info_and_recovers_on_retry()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = DataDirectory::new(temp.path().to_path_buf());
+        let user_root = data_dir.default_user();
+        fs::create_dir_all(user_root.join("User Avatars")).unwrap();
+        fs::create_dir_all(user_root.join("worlds")).unwrap();
+        fs::create_dir_all(user_root.join("chats/Alice")).unwrap();
+
+        let original_avatar = minimal_1x1_png();
+        let avatar_path = user_root.join("User Avatars/me.png");
+        fs::write(&avatar_path, &original_avatar).unwrap();
+
+        let original_settings = serde_json::json!({
+            "username": "Captain",
+            "power_user": {
+                "personas": { "me.png": "Captain" },
+                "persona_descriptions": { "me.png": { "description": "Starfleet" } }
+            }
+        })
+        .to_string();
+        let settings_path = user_root.join("settings.json");
+        fs::write(&settings_path, &original_settings).unwrap();
+
+        let chat_path = user_root.join("chats/Alice/c1.jsonl");
+        fs::write(
+            &chat_path,
+            "{\"chat_metadata\":{\"integrity\":\"integ-1\"}}\n{\"name\":\"Alice\",\"mes\":\"Hi\"}\n",
+        )
+        .unwrap();
+
+        // Corrupt world info (missing required `entries`) must fail the transaction.
+        let world_path = user_root.join("worlds/Broken.json");
+        fs::write(&world_path, r#"{"name":"Broken"}"#).unwrap();
+
+        // Unrelated non-migrated file must never be deleted by targeted cleanup.
+        let untouched_path = user_root.join("worlds/Unrelated.TXT");
+        fs::write(&untouched_path, b"keep-me-exact").unwrap();
+
+        // 1. First real startup attempt must fail fast and preserve original bytes.
+        let err = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect_err("bad world info must fail startup migration");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+
+        assert_eq!(
+            fs::read(&avatar_path).unwrap(),
+            original_avatar,
+            "live User Avatars/me.png must remain byte-for-byte unchanged on rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            original_settings,
+            "live settings.json must remain byte-for-byte unchanged on rollback"
+        );
+
+        // Verify the automatic pre-migration backup captured the original User Avatars and settings.
+        let backups: Vec<_> = fs::read_dir(data_dir.root().join("_tauritavern"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("legacy-flat-backup-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected one pre-migration backup");
+        let backup_root = backups[0].path();
+        assert_eq!(
+            fs::read(backup_root.join("default-user/User Avatars/me.png")).unwrap(),
+            original_avatar
+        );
+        assert_eq!(
+            fs::read_to_string(backup_root.join("default-user/settings.json")).unwrap(),
+            original_settings
+        );
+
+        // 2. Fix the broken world info and retry real startup entry.
+        fs::write(
+            &world_path,
+            r#"{"name":"Fixed","entries":{"0":{"uid":0,"comment":"OK","key":["ok"],"content":"valid"}}}"#,
+        )
+        .unwrap();
+
+        let library = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect("retry startup migration after fixing bad world info");
+        assert!(is_flat_migration_completed(&library).unwrap());
+
+        // Persona was embedded into User Avatars/me.png and stripped from SQLite settings.
+        let personas = tt_adapter_media::persona_cards::read_personas(user_root).unwrap();
+        assert_eq!(
+            personas.get("me.png").and_then(|p| p.name.as_deref()),
+            Some("Captain")
+        );
+        let core_settings: String = library
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT raw_json FROM settings_sections WHERE section = 'core'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("read core settings", e))
+            })
+            .unwrap();
+        assert!(!core_settings.contains("\"personas\""));
+
+        // Migrated files were cleaned up strictly; unrelated file stayed byte-for-byte intact.
+        assert!(!settings_path.exists());
+        assert!(!chat_path.exists());
+        assert!(!world_path.exists());
+        assert_eq!(fs::read(&untouched_path).unwrap(), b"keep-me-exact");
+    }
+
+    #[tokio::test]
+    async fn startup_migration_fails_fast_on_unreadable_or_invalid_structured_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = DataDirectory::new(temp.path().to_path_buf());
+        let user_root = data_dir.default_user();
+        fs::create_dir_all(user_root).unwrap();
+
+        // Replace structured directory `chats` with a regular file so directory enumeration fails.
+        let chats_path = user_root.join("chats");
+        fs::write(&chats_path, b"not-a-directory").unwrap();
+
+        let err = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect_err("non-directory structured path must fail fast instead of looking empty");
+        assert!(matches!(err, DomainError::InvalidData(_)));
+
+        let reopened = SqliteLibrary::open(data_dir.root()).unwrap();
+        assert!(!is_flat_migration_completed(&reopened).unwrap());
+        drop(reopened);
+
+        // Fix into a valid directory with a chat and retry cleanly.
+        fs::remove_file(&chats_path).unwrap();
+        fs::create_dir_all(chats_path.join("Alice")).unwrap();
+        fs::write(
+            chats_path.join("Alice/c1.jsonl"),
+            "{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"ok\"}\n",
+        )
+        .unwrap();
+
+        let library = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect("retry after fixing structured directory");
+        assert!(is_flat_migration_completed(&library).unwrap());
+        assert!(!chats_path.join("Alice/c1.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn startup_migration_resumes_interrupted_cleanup_strictly_without_losing_data() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = DataDirectory::new(temp.path().to_path_buf());
+        let user_root = data_dir.default_user();
+        fs::create_dir_all(user_root.join("worlds")).unwrap();
+        fs::create_dir_all(user_root.join("chats/Alice")).unwrap();
+
+        let lore_path = user_root.join("worlds/Lore.json");
+        fs::write(
+            &lore_path,
+            r#"{"entries":{"0":{"uid":0,"comment":"C","key":["k"],"content":"v"}}}"#,
+        )
+        .unwrap();
+        let chat_path = user_root.join("chats/Alice/c1.jsonl");
+        fs::write(
+            &chat_path,
+            "{\"chat_metadata\":{\"integrity\":\"id-1\"}}\n{\"name\":\"Alice\",\"mes\":\"kept\"}\n",
+        )
+        .unwrap();
+
+        // Block deletion of `worlds/Lore.json` deterministically during cleanup while still
+        // allowing backup and SQLite migration reads (`FILE_SHARE_READ = 1`, no `FILE_SHARE_DELETE`).
+        #[cfg(windows)]
+        let blocker = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&lore_path)
+                .expect("block deletion of Lore.json on Windows")
+        };
+        #[cfg(not(windows))]
+        let _blocker_dir = {
+            use std::os::unix::fs::PermissionsExt;
+            let worlds_dir = user_root.join("worlds");
+            fs::set_permissions(&worlds_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            worlds_dir
+        };
+
+        // First run fails during cleanup, leaves state at `cleanup_pending`, and retains DB data.
+        let err = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect_err("blocked file cleanup must fail fast");
+        assert!(matches!(err, DomainError::InternalError(_)));
+        assert!(lore_path.is_file());
+
+        let mid = SqliteLibrary::open(data_dir.root()).unwrap();
+        assert_eq!(
+            mid.get_meta(META_FLAT_MIGRATION_STATE).unwrap().as_deref(),
+            Some(MIGRATION_STATE_CLEANUP_PENDING)
+        );
+        assert!(
+            mid.get_meta(META_FLAT_MIGRATION_PENDING_CLEANUP)
+                .unwrap()
+                .is_some()
+        );
+        drop(mid);
+
+        // Release blocker and retry real startup entry.
+        #[cfg(windows)]
+        drop(blocker);
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&_blocker_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let library = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect("retry startup resumes cleanup and completes");
+        assert_eq!(
+            library
+                .get_meta(META_FLAT_MIGRATION_STATE)
+                .unwrap()
+                .as_deref(),
+            Some(MIGRATION_STATE_COMPLETED)
+        );
+        assert!(
+            library
+                .get_meta(META_FLAT_MIGRATION_PENDING_CLEANUP)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!lore_path.exists());
+        assert!(!chat_path.exists());
+
+        let (chat_count, world_count): (i64, i64) = library
+            .with_read(|conn| {
+                let c = conn
+                    .query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("count chats", e))?;
+                let w = conn
+                    .query_row("SELECT COUNT(*) FROM world_infos", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("count worlds", e))?;
+                Ok((c, w))
+            })
+            .unwrap();
+        assert_eq!((chat_count, world_count), (1, 1));
+    }
 }

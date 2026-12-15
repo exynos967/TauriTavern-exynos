@@ -53,7 +53,7 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
     use std::sync::Arc;
     use tt_adapter_storage_core::sqlite::SqliteLibrary;
     use tt_adapter_storage_core::sqlite::export::export_user_structured_files;
-    use tt_adapter_storage_core::sqlite::migration::cleanup_migrated_flat_structured_files;
+    use tt_adapter_storage_core::sqlite::migration::cleanup_migrated_files_strict;
     use tt_adapter_storage_userdata::sqlite_migration::import_flat_directory_overlay;
     use tt_ports::data_archive::UserBackupArchiveExecutionRequest;
 
@@ -105,8 +105,8 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
                 import_lib.reopen_and_verify()
             } else {
                 import_lib.reopen_and_verify()?;
-                import_flat_directory_overlay(&import_lib, d_root)?;
-                cleanup_migrated_flat_structured_files(d_root);
+                let (_report, migrated_files) = import_flat_directory_overlay(&import_lib, d_root)?;
+                cleanup_migrated_files_strict(d_root, &migrated_files)?;
                 Ok(())
             }
         })),

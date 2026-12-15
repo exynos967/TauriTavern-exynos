@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_core::sqlite::migration::{
-    cleanup_migrated_flat_structured_files, has_legacy_flat_data,
+    cleanup_migrated_files_strict, has_legacy_flat_data,
 };
 use tt_adapter_storage_userdata::sqlite_migration::import_flat_directory_overlay;
 use tt_application::services::character_service::CharacterService;
@@ -43,9 +43,10 @@ impl DataChangeReconciler for ServiceCacheReconciler {
             library.reopen_and_verify()?;
             let data_root = library.data_root().to_path_buf();
             // If an external peer synced legacy flat files alongside SQLite, absorb them atomically.
-            if has_legacy_flat_data(&data_root) {
-                import_flat_directory_overlay(&library, &data_root)?;
-                cleanup_migrated_flat_structured_files(&data_root);
+            if has_legacy_flat_data(&data_root)? {
+                let (_report, migrated_files) =
+                    import_flat_directory_overlay(&library, &data_root)?;
+                cleanup_migrated_files_strict(&data_root, &migrated_files)?;
             }
             Ok(())
         })
