@@ -286,7 +286,9 @@ impl SqliteLibrary {
         Ok(())
     }
 
-    /// Executes a read-only closure on a pooled WAL reader connection.
+    /// Executes a read-only closure inside a `DEFERRED` snapshot transaction on a
+    /// pooled WAL reader connection so multi-statement queries observe a single
+    /// point-in-time WAL snapshot even under concurrent writes.
     pub fn with_read<T, F>(&self, f: F) -> Result<T, DomainError>
     where
         F: FnOnce(&Connection) -> Result<T, DomainError>,
@@ -298,7 +300,7 @@ impl SqliteLibrary {
             pool.pop()
         };
 
-        let conn = match conn {
+        let mut conn = match conn {
             Some(conn) => conn,
             None => {
                 // Ensure DB file & schema exist before opening a READ_ONLY handle.
@@ -307,9 +309,19 @@ impl SqliteLibrary {
             }
         };
 
-        let result = f(&conn);
+        let result = {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(|error| {
+                    map_sqlite_error("Failed to begin SQLite read snapshot transaction", error)
+                })?;
+            // `Transaction` derefs to `Connection` and rolls back on drop,
+            // releasing the WAL read mark before returning `conn` to the pool.
+            f(&tx)
+        };
 
         if result.is_ok()
+            && conn.is_autocommit()
             && let Ok(mut pool) = self.readers.lock()
             && pool.len() < MAX_READ_POOL
         {
@@ -821,5 +833,113 @@ mod tests {
             library.get_meta("k2").expect("read k2"),
             Some("v2_in_wal".to_string())
         );
+    }
+
+    #[test]
+    fn with_read_isolates_multi_statement_snapshot_from_concurrent_write() {
+        use std::sync::Barrier;
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open library");
+
+        // Seed revision 1 of a chat with message "v1-msg".
+        let now = now_epoch_ms();
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO chats (kind, owner_key, file_name, header_raw, message_count, revision, created_at_ms, updated_at_ms)
+                     VALUES ('character', 'Alice', 'snap-chat', '{\"rev\":1}', 1, 1, ?1, ?1)",
+                    [now],
+                )
+                .map_err(|e| map_sqlite_error("insert chat", e))?;
+                let chat_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, mes, raw_json)
+                     VALUES (?1, 0, 'assistant', 'Alice', 'v1-msg', '{\"mes\":\"v1-msg\"}')",
+                    [chat_id],
+                )
+                .map_err(|e| map_sqlite_error("insert v1 msg", e))?;
+                Ok(())
+            })
+            .expect("seed rev 1");
+
+        let header_read = Arc::new(Barrier::new(2));
+        let write_committed = Arc::new(Barrier::new(2));
+        let lib_writer = Arc::clone(&library);
+        let hr_w = Arc::clone(&header_read);
+        let wc_w = Arc::clone(&write_committed);
+
+        let writer_thread = std::thread::spawn(move || {
+            hr_w.wait();
+            lib_writer
+                .with_tx(|tx| {
+                    tx.execute(
+                        "UPDATE chats SET header_raw = '{\"rev\":2}', revision = 2 WHERE file_name = 'snap-chat'",
+                        [],
+                    )
+                    .map_err(|e| map_sqlite_error("update rev 2", e))?;
+                    tx.execute(
+                        "UPDATE chat_messages SET mes = 'v2-msg', raw_json = '{\"mes\":\"v2-msg\"}' WHERE msg_idx = 0",
+                        [],
+                    )
+                    .map_err(|e| map_sqlite_error("update v2 msg", e))?;
+                    Ok(())
+                })
+                .expect("commit rev 2");
+            wc_w.wait();
+        });
+
+        let (rev, mes): (i64, String) = library
+            .with_read(|conn| {
+                let (chat_id, rev): (i64, i64) = conn
+                    .query_row(
+                        "SELECT id, revision FROM chats WHERE file_name = 'snap-chat'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read rev", e))?;
+                // Let the writer commit rev 2 BEFORE our second SELECT in this closure.
+                header_read.wait();
+                write_committed.wait();
+                let mes: String = conn
+                    .query_row(
+                        "SELECT mes FROM chat_messages WHERE chat_id = ?1 AND msg_idx = 0",
+                        [chat_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read msg", e))?;
+                Ok((rev, mes))
+            })
+            .expect("snapshot read");
+
+        writer_thread.join().expect("join writer");
+        assert_eq!(rev, 1);
+        assert_eq!(
+            mes, "v1-msg",
+            "second SELECT in with_read must observe the exact same rev-1 snapshot as the first SELECT"
+        );
+
+        // A fresh read now sees rev 2 consistently.
+        let (rev2, mes2): (i64, String) = library
+            .with_read(|conn| {
+                let (chat_id, rev): (i64, i64) = conn
+                    .query_row(
+                        "SELECT id, revision FROM chats WHERE file_name = 'snap-chat'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read rev2", e))?;
+                let mes: String = conn
+                    .query_row(
+                        "SELECT mes FROM chat_messages WHERE chat_id = ?1 AND msg_idx = 0",
+                        [chat_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read msg2", e))?;
+                Ok((rev, mes))
+            })
+            .expect("fresh read");
+        assert_eq!(rev2, 2);
+        assert_eq!(mes2, "v2-msg");
     }
 }

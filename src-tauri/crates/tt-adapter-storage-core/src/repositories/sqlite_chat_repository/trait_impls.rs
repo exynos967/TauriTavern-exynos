@@ -1185,4 +1185,111 @@ mod tests {
         let backups = repo.list_chat_backup_catalog().await.unwrap();
         assert_eq!(backups.len(), 1);
     }
+
+    #[tokio::test]
+    async fn pagination_staleness_and_cold_swipe_snapshot_stay_consistent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = SqliteChatRepository::new(
+            lib,
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+        let target = ChatTarget::Character {
+            character_id: "Alice".to_string(),
+            file_name: "snap-pagination".to_string(),
+        };
+
+        let rev1 = concat!(
+            r#"{"user_name":"User","character_name":"Alice","chat_metadata":{"integrity":"snap-1"}}"#,
+            "\n",
+            r#"{"name":"User","is_user":true,"mes":"m0","send_date":"2026-01-01"}"#,
+            "\n",
+            r#"{"name":"Alice","is_user":false,"mes":"m1-a","swipe_id":0,"swipes":["m1-a","m1-cold-secret"],"send_date":"2026-01-01"}"#,
+            "\n",
+            r#"{"name":"User","is_user":true,"mes":"m2","send_date":"2026-01-01"}"#,
+            "\n"
+        );
+        commit_bytes(
+            &repo,
+            target.clone(),
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            rev1.as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let tail = repo
+            .get_chat_payload_tail_lines("Alice", "snap-pagination", 1)
+            .await
+            .unwrap();
+        let swipe_src = repo.open_swipe_source(target.clone()).await.unwrap();
+
+        // Concurrent save updates the chat to rev 2.
+        let rev2 = concat!(
+            r#"{"user_name":"User","character_name":"Alice","chat_metadata":{"integrity":"snap-1"}}"#,
+            "\n",
+            r#"{"name":"User","is_user":true,"mes":"m0-changed","send_date":"2026-01-02"}"#,
+            "\n",
+            r#"{"name":"Alice","is_user":false,"mes":"m1-new","swipe_id":0,"swipes":["m1-new","m1-other"],"send_date":"2026-01-02"}"#,
+            "\n",
+            r#"{"name":"User","is_user":true,"mes":"m2-new","send_date":"2026-01-02"}"#,
+            "\n"
+        );
+        commit_bytes(
+            &repo,
+            target.clone(),
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            rev2.as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        // Stale cursor from rev 1 MUST be rejected instead of mixing rev 2 rows.
+        let stale_err = repo
+            .get_chat_payload_before_lines("Alice", "snap-pagination", tail.cursor, 2)
+            .await
+            .unwrap_err();
+        assert!(matches!(stale_err, DomainError::InvalidData(_)));
+
+        // Meanwhile the cold swipe source opened at rev 1 still holds rev 1's exact swipe payload.
+        let mut proj_reader = Arc::clone(&swipe_src).projection(9);
+        let mut projected = Vec::new();
+        loop {
+            let chunk = proj_reader.read_chunk(4096).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            projected.extend_from_slice(&chunk);
+        }
+        commit_bytes(
+            &repo,
+            target,
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: Some(ColdSwipeCommitSource {
+                    id: 9,
+                    source: swipe_src,
+                }),
+            },
+            &projected,
+        )
+        .await
+        .unwrap();
+        let restored = String::from_utf8(
+            repo.get_chat_payload_bytes("Alice", "snap-pagination")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(restored.contains("m1-cold-secret"));
+        assert!(!restored.contains("m1-other"));
+    }
 }
