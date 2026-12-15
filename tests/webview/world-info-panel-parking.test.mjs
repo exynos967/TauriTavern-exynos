@@ -292,9 +292,10 @@ test('pending debounced search is cancelled on drawer close and slow book switch
 
     const bookA = 'BookAlpha';
     const bookB = 'BookBeta';
-    const savedTargets = [];
-    const slowBookBLoad = Promise.withResolvers();
-    let delayBookB = false;
+    const savedRecords = [];
+    let slowBookBLoad = null;
+    let bookBMode = 'ok';
+    const toastrErrors = [];
 
     const origFetch = window.fetch.bind(window);
     window.fetch = async (url, init) => {
@@ -311,8 +312,16 @@ test('pending debounced search is cancelled on drawer close and slow book switch
                 });
             }
             if (name === bookB) {
-                if (delayBookB) {
-                    await slowBookBLoad.promise;
+                if (slowBookBLoad) {
+                    const gate = slowBookBLoad;
+                    slowBookBLoad = null;
+                    await gate.promise;
+                }
+                if (bookBMode === 'fail') {
+                    return new window.Response(JSON.stringify({ error: 'simulated BookBeta read failure' }), {
+                        status: 500,
+                        headers: { 'Content-Type': 'application/json' },
+                    });
                 }
                 return new window.Response(JSON.stringify(makeBook('Beta', 3)), {
                     headers: { 'Content-Type': 'application/json' },
@@ -321,12 +330,23 @@ test('pending debounced search is cancelled on drawer close and slow book switch
         }
         if (url === '/api/worldinfo/edit') {
             const payload = JSON.parse(init.body);
-            savedTargets.push(payload.name);
+            savedRecords.push({
+                name: payload.name,
+                comment0: payload.data?.entries?.[0]?.comment,
+                disable0: payload.data?.entries?.[0]?.disable,
+                entryCount: Object.keys(payload.data?.entries ?? {}).length,
+            });
             return new window.Response(JSON.stringify({ ok: true }), {
                 headers: { 'Content-Type': 'application/json' },
             });
         }
         return origFetch(url, init);
+    };
+
+    const origToastrError = window.toastr.error.bind(window.toastr);
+    window.toastr.error = (...args) => {
+        toastrErrors.push(args.map(arg => String(arg ?? '')).join(' '));
+        return origToastrError(...args);
     };
 
     // Intercept 300ms debounce timers deterministically without wall-clock sleeps.
@@ -388,9 +408,17 @@ test('pending debounced search is cancelled on drawer close and slow book switch
     });
     expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(4);
 
-    // 2. Type a search term in Book A, then switch via #world_editor_select to slow-loading Book B before 300ms.
+    // 2. Edit Book A (dirty, not yet flushed), type a search term, then switch via #world_editor_select
+    //    to slow-loading Book B before 300ms.
+    const alphaCommentBeforeSwitch = window.document.querySelector('#world_popup_entries_list .world_entry textarea[name="comment"]');
+    expect(alphaCommentBeforeSwitch).not.toBeNull();
+    alphaCommentBeforeSwitch.value = 'Alpha PreSwitch Edit';
+    $(alphaCommentBeforeSwitch).trigger('input');
+
     worldInfo.worldInfoCache.delete(bookB);
-    delayBookB = true;
+    bookBMode = 'fail';
+    const failingBookBGate = Promise.withResolvers();
+    slowBookBLoad = failingBookBGate;
     $('#world_info_search').val('Alpha Entry 2').trigger('input');
     expect(capturedSearchTimers.length).toBe(2);
     const switchTimer = capturedSearchTimers[1];
@@ -399,13 +427,72 @@ test('pending debounced search is cancelled on drawer close and slow book switch
     $('#world_editor_select').val('1').trigger('change');
     expect(switchTimer.cleared).toBe(true);
 
-    // Even if the old debounced callback or filter notification fires while Book B is still loading,
-    // it must NOT cancel Book B or render Book A.
+    // 2a. Pending state: Book A's DOM list and toolbar are torn down synchronously at switch start,
+    //     while Book A's pre-switch edit flushes cleanly to Book A.
+    expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(0);
+    await worldInfo.flushWorldInfoSaves();
+    expect(savedRecords).toEqual([
+        { name: bookA, comment0: 'Alpha PreSwitch Edit', disable0: false, entryCount: 4 },
+    ]);
+
+    // While Book B is still pending, stale inputs, toolbar clicks, and stale debounce callbacks
+    // must NOT write to Book A or remount Book A.
+    alphaCommentBeforeSwitch.value = 'Alpha Mutated During Pending';
+    $(alphaCommentBeforeSwitch).trigger('input');
+    $('#world_popup_new').trigger('click');
+    $('#world_backfill_memos').trigger('click');
     switchTimer.fn(...switchTimer.args);
     await new Promise(resolve => window.queueMicrotask(resolve));
+    await worldInfo.flushWorldInfoSaves();
+    expect(savedRecords.length).toBe(1);
+    expect(worldInfo.worldInfoCache.get(bookA).entries[0].comment).toBe('Alpha PreSwitch Edit');
+    expect(window.document.getElementById('world_popup_entries_list').childElementCount).toBe(0);
+
+    // 2b. Failure state: Book B load fails (HTTP 500) -> busy state clears, explicit error is shown,
+    //     Book A is never writable, and closing/reopening the drawer does not stay stuck or resurrect Book A.
+    failingBookBGate.resolve();
+    await new Promise(resolve => window.queueMicrotask(resolve));
+    await new Promise(resolve => window.requestAnimationFrame(resolve));
+    expect(toastrErrors.some(msg => msg.includes('simulated BookBeta read failure'))).toBe(true);
+    expect(window.document.getElementById('world_popup_entries_list').childElementCount).toBe(0);
+    $('#world_popup_new').trigger('click');
+    await worldInfo.flushWorldInfoSaves();
+    expect(savedRecords.length).toBe(1);
+
+    drawer.classList.remove('openDrawer');
+    drawer.classList.add('closedDrawer');
+    await new Promise(resolve => window.queueMicrotask(resolve));
+    drawer.classList.remove('closedDrawer');
+    drawer.classList.add('openDrawer');
+    await new Promise(resolve => window.queueMicrotask(resolve));
+    await new Promise(resolve => window.requestAnimationFrame(resolve));
+    expect(window.document.getElementById('world_popup_entries_list').childElementCount).toBe(0);
+
+    // Stale failing load from an older session must NOT clobber or toast over a newer valid session.
+    const errorCountBeforeStaleFail = toastrErrors.length;
+    const staleFailGate = Promise.withResolvers();
+    bookBMode = 'fail';
+    slowBookBLoad = staleFailGate;
+    const staleFailPromise = worldInfo.showWorldEditor(bookB);
+    $('#world_editor_select').val('0');
+    await waitForPagination(() => worldInfo.showWorldEditor(bookA));
+    expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(4);
+    staleFailGate.resolve();
+    await staleFailPromise;
+    await new Promise(resolve => window.queueMicrotask(resolve));
+    expect(toastrErrors.length).toBe(errorCountBeforeStaleFail);
+    expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(4);
+
+    // 2c. Success state: switching to Book B succeeds -> renders Book B and edits save strictly to Book B.
+    worldInfo.worldInfoCache.delete(bookB);
+    bookBMode = 'ok';
+    const succeedingBookBGate = Promise.withResolvers();
+    slowBookBLoad = succeedingBookBGate;
+    $('#world_editor_select').val('1').trigger('change');
+    expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(0);
 
     await waitForPagination(() => {
-        slowBookBLoad.resolve();
+        succeedingBookBGate.resolve();
     });
 
     const betaTitles = Array.from(
@@ -414,12 +501,20 @@ test('pending debounced search is cancelled on drawer close and slow book switch
     expect(betaTitles.length).toBe(3);
     expect(betaTitles.every(title => title.startsWith('Beta '))).toBe(true);
 
-    // Toggling an entry in the rendered editor must save to Book B, never Book A.
+    // Editing title and toggling an entry in the rendered editor must save strictly to Book B, never Book A.
+    const betaComment = window.document.querySelector('#world_popup_entries_list .world_entry textarea[name="comment"]');
+    expect(betaComment).not.toBeNull();
+    betaComment.value = 'Beta Edited';
+    $(betaComment).trigger('input');
     const killSwitch = window.document.querySelector('#world_popup_entries_list .world_entry .killSwitch');
     expect(killSwitch).not.toBeNull();
     $(killSwitch).trigger('click');
     await worldInfo.flushWorldInfoSaves();
-    expect(savedTargets).toEqual([bookB]);
+    expect(savedRecords.slice(1)).toEqual([
+        { name: bookB, comment0: 'Beta Edited', disable0: true, entryCount: 3 },
+    ]);
+    expect(worldInfo.worldInfoCache.get(bookB).entries[0].comment).toBe('Beta Edited');
     expect(worldInfo.worldInfoCache.get(bookB).entries[0].disable).toBe(true);
+    expect(worldInfo.worldInfoCache.get(bookA).entries[0].comment).toBe('Alpha PreSwitch Edit');
     expect(worldInfo.worldInfoCache.get(bookA).entries[0].disable).toBe(false);
 });
