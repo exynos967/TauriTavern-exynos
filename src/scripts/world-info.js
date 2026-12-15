@@ -41,6 +41,7 @@ import { prepareWorldInfoEntries } from './world-info-entry-prepare.js';
 import { getMountedCodeMirrorEditor, mountCodeMirrorEditor } from './tauri/codemirror-editor.js';
 import { createWorldInfoVirtualList } from './tauri/world-info/virtual-entry-list.js';
 import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
+import { ensureJQueryUiLoaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
 
 export { flushWorldInfoSaves, loadWorldInfo, saveWorldInfo, worldInfoCache };
 
@@ -3081,7 +3082,11 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
     }
 
     const isCustomSortOrder = $('#world_info_sort_order').find(':selected').data('rule') === 'custom';
-    if (isCustomSortOrder && typeof worldEntriesList.sortable === 'function') {
+    const attachCustomSortable = () => {
+        if (typeof worldEntriesList.sortable !== 'function') return;
+        if (worldEntriesList.sortable('instance') !== undefined) {
+            worldEntriesList.sortable('destroy');
+        }
         worldEntriesList.sortable({
             items: '.world_entry',
             delay: getSortableDelay(),
@@ -3109,6 +3114,17 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
                 await saveWorldInfo(name, data);
             },
         });
+    };
+    if (isCustomSortOrder) {
+        if (typeof worldEntriesList.sortable === 'function') {
+            attachCustomSortable();
+        } else {
+            void ensureJQueryUiLoaded().then(() => {
+                if ($('#world_info_sort_order').find(':selected').data('rule') === 'custom' && worldEntriesList[0]?.isConnected) {
+                    attachCustomSortable();
+                }
+            });
+        }
     }
 }
 
@@ -4398,7 +4414,13 @@ function getOutletNameCallback(data) {
  * @param {object} [options={}] - Optional arguments
  * @param {boolean} [options.allowMultiple=false] - Whether to allow multiple comma-separated values
  */
-function createEntryInputAutocomplete(input, callback, { allowMultiple = false } = {}) {
+async function createEntryInputAutocomplete(input, callback, { allowMultiple = false } = {}) {
+    if (typeof $.fn.autocomplete !== 'function') {
+        await ensureJQueryUiLoaded();
+        if (!input[0]?.isConnected) {
+            return;
+        }
+    }
     const handleSelect = (event, ui) => {
         // Prevent default autocomplete select, so we can manually set the value
         event.preventDefault();
@@ -4426,9 +4448,13 @@ function createEntryInputAutocomplete(input, callback, { allowMultiple = false }
         select: handleSelect,
     });
 
-    $(input).on('focus click', function () {
+    const triggerSearch = () => {
         $(input).autocomplete('search', allowMultiple ? String($(input).val()).split(/,\s*/).pop() : String($(input).val()));
-    });
+    };
+    $(input).on('focus click', triggerSearch);
+    if (document.activeElement === input[0]) {
+        triggerSearch();
+    }
 }
 
 
@@ -6842,35 +6868,53 @@ export function initWorldInfo() {
             updateEditor(navigation_option.none);
         });
 
-        // Not needed on mobile
+        // Not needed on mobile. Hydrate header Select2 widgets on first interaction so opening
+        // World Info and typing into entry filters stay free of synchronous Select2 layout work;
+        // native <select> handles programmatic .val().trigger('change') immediately.
         if (!isMobile()) {
-            $('#world_editor_select').select2({
-                placeholder: t`--- Pick to Edit ---`,
-                searchInputPlaceholder: t`Search...`,
-                allowClear: true,
-                closeOnSelect: true,
-                multiple: false,
-            });
+            let headerSelect2Initialized = false;
+            const initHeaderSelect2 = (event) => {
+                if (headerSelect2Initialized || typeof $.fn.select2 !== 'function') return;
+                const $editorSelect = $('#world_editor_select');
+                const $worldInfoSelect = $('#world_info');
+                if (!$editorSelect.length || !$worldInfoSelect.length) return;
+                headerSelect2Initialized = true;
 
-            $('#world_info').select2({
-                width: '100%',
-                placeholder: t`No Worlds active. Click here to select.`,
-                allowClear: true,
-                closeOnSelect: false,
-            });
+                $editorSelect.select2({
+                    placeholder: t`--- Pick to Edit ---`,
+                    searchInputPlaceholder: t`Search...`,
+                    allowClear: true,
+                    closeOnSelect: true,
+                    multiple: false,
+                });
 
-            // Subscribe world loading to the select2 multiselect items (We need to target the specific select2 control)
-            select2ChoiceClickSubscribe($('#world_info'), target => {
-                const name = $(target).text();
-                const selectedIndex = world_names.indexOf(name);
-                const alreadySelectedInEditor = $('#world_editor_select option:selected').text() === name;
-                if (selectedIndex !== -1 && !alreadySelectedInEditor) {
-                    $('#world_editor_select').val(selectedIndex).trigger('change');
-                    console.log('Quick selection of world', name);
-                } else {
-                    console.warn('lets not reload an already loaded list yes?');
+                $worldInfoSelect.select2({
+                    width: '100%',
+                    placeholder: t`No Worlds active. Click here to select.`,
+                    allowClear: true,
+                    closeOnSelect: false,
+                });
+
+                // Subscribe world loading to the select2 multiselect items (We need to target the specific select2 control)
+                select2ChoiceClickSubscribe($worldInfoSelect, target => {
+                    const name = $(target).text();
+                    const selectedIndex = world_names.indexOf(name);
+                    const alreadySelectedInEditor = $('#world_editor_select option:selected').text() === name;
+                    if (selectedIndex !== -1 && !alreadySelectedInEditor) {
+                        $('#world_editor_select').val(selectedIndex).trigger('change');
+                        console.log('Quick selection of world', name);
+                    } else {
+                        console.warn('lets not reload an already loaded list yes?');
+                    }
+                }, { buttonStyle: true, closeDrawer: true });
+
+                if (event && (event.type === 'pointerdown' || event.type === 'mousedown') && event.currentTarget instanceof HTMLElement) {
+                    event.preventDefault();
+                    $(event.currentTarget).select2('open');
                 }
-            }, { buttonStyle: true, closeDrawer: true });
+            };
+
+            $('#world_editor_select, #world_info').one('pointerdown mousedown focus', initHeaderSelect2);
         }
 
         // Suggestion menus stay where they opened, so scrolling the list closes them.

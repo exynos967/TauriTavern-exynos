@@ -29,9 +29,14 @@ export const hook_order = {
 class MessageFormatterRegistry {
     /** @type {Map<string, { fn: MessageFormattingHook; order: number }[]>} */
     #hooks = new Map(Object.values(formatting_stage).map(stage => [stage, []]));
+    #epoch = 0;
 
     stage = formatting_stage;
     order = hook_order;
+
+    get epoch() {
+        return this.#epoch;
+    }
 
     /**
      * Registers a display transform, in ascending order within its stage.
@@ -45,11 +50,19 @@ class MessageFormatterRegistry {
         if (fn.constructor?.name === 'AsyncFunction') throw new TypeError('MessageFormatter: hooks must be synchronous');
         if (!this.#hooks.has(stage)) throw new RangeError(`MessageFormatter: unknown stage '${stage}'`);
         this.#hooks.get(stage).push({ fn, order });
+        this.#epoch += 1;
     }
 
     /** @param {string} stage */
     hasHooks(stage) {
         return Boolean(this.#hooks.get(stage)?.length);
+    }
+
+    hasAnyHooks() {
+        for (const bucket of this.#hooks.values()) {
+            if (bucket.length > 0) return true;
+        }
+        return false;
     }
 
     /**

@@ -71,6 +71,35 @@ const observer = new MutationObserver(mutations => {
 });
 
 /**
+ * Splits a CSS selector list on top-level commas only, preserving commas inside
+ * functional pseudo-classes (`:is(...)`, `:where(...)`, `:not(...)`, `:has(...)`) and `[...]`.
+ * @param {string} selectorText
+ * @returns {string[]}
+ */
+function splitTopLevelSelectors(selectorText) {
+    if (!selectorText.includes(',')) {
+        return [selectorText];
+    }
+    const result = [];
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let start = 0;
+    for (let i = 0; i < selectorText.length; i += 1) {
+        const ch = selectorText.charCodeAt(i);
+        if (ch === 40) parenDepth += 1; // (
+        else if (ch === 41 && parenDepth > 0) parenDepth -= 1; // )
+        else if (ch === 91) bracketDepth += 1; // [
+        else if (ch === 93 && bracketDepth > 0) bracketDepth -= 1; // ]
+        else if (ch === 44 && parenDepth === 0 && bracketDepth === 0) { // ,
+            result.push(selectorText.slice(start, i));
+            start = i + 1;
+        }
+    }
+    result.push(selectorText.slice(start));
+    return result;
+}
+
+/**
  * Generates dynamic focus styles based on the given stylesheet, taking its hover styles as reference
  *
  * @param {CSSStyleSheet} styleSheet - The stylesheet to process
@@ -120,10 +149,10 @@ function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
                 const hasFocus = selectorText.includes(':focus');
                 if (!hasHover && !hasFocus) continue;
 
-                const selectors = selectorText.split(',');
+                const selectors = splitTopLevelSelectors(selectorText);
                 for (let j = 0; j < selectors.length; j += 1) {
                     const selector = selectors[j].trim();
-                    if (!selector) continue;
+                    if (!selector || selector.includes('::-webkit-')) continue;
                     const isHover = selector.includes(':hover');
                     const isFocus = selector.includes(':focus');
                     if (isHover && isFocus) {
@@ -180,6 +209,8 @@ function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
     }
 
     const targetStyleSheet = getDynamicStyleSheet({ fromExtension });
+    /** @type {string[]} */
+    const cssChunks = [];
     for (const [rule, { selectors, wrappers }] of groupedByRule) {
         const focusSelector = selectors.join(', ');
         let focusRule = `${focusSelector} { ${rule.style.cssText} }`;
@@ -192,11 +223,22 @@ function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
                 return inner;
             }, focusRule);
         }
+        cssChunks.push(focusRule);
+    }
 
-        try {
-            targetStyleSheet.insertRule(focusRule, targetStyleSheet.cssRules.length);
-        } catch (e) {
-            console.warn('Failed to insert focus rule:', e);
+    if (cssChunks.length > 0) {
+        const ownerNode = targetStyleSheet.ownerNode;
+        if (ownerNode instanceof HTMLStyleElement) {
+            // Single text-node append avoids N incremental RuleSet rebuilds from repeated insertRule().
+            ownerNode.appendChild(document.createTextNode(`\n${cssChunks.join('\n')}`));
+        } else {
+            for (const focusRule of cssChunks) {
+                try {
+                    targetStyleSheet.insertRule(focusRule, targetStyleSheet.cssRules.length);
+                } catch (e) {
+                    console.warn('Failed to insert focus rule:', e);
+                }
+            }
         }
     }
 }
@@ -229,13 +271,40 @@ function getDynamicStyleSheet({ fromExtension = false } = {}) {
 }
 
 function processExistingStylesheets() {
-    Array.from(document.styleSheets).forEach(sheet => {
-        try {
-            applyDynamicFocusStyles(sheet, { fromExtension: isExtensionStylesheetHref(sheet.href) });
-        } catch (e) {
-            console.warn('Failed to process stylesheet on initial load:', e);
+    const queue = Array.from(document.styleSheets);
+    let cursor = 0;
+
+    /** @param {{ timeRemaining?: () => number }} [deadline] */
+    const drainChunk = (deadline) => {
+        const start = performance.now();
+        while (cursor < queue.length) {
+            const sheet = queue[cursor++];
+            try {
+                applyDynamicFocusStyles(sheet, { fromExtension: isExtensionStylesheetHref(sheet.href) });
+            } catch (e) {
+                console.warn('Failed to process stylesheet on initial load:', e);
+            }
+            const elapsed = performance.now() - start;
+            const remaining = typeof deadline?.timeRemaining === 'function' ? deadline.timeRemaining() : 12 - elapsed;
+            if (elapsed >= 10 || remaining <= 4) {
+                break;
+            }
         }
-    });
+        if (cursor < queue.length) {
+            scheduleChunk();
+        }
+    };
+
+    const scheduleChunk = () => {
+        if (typeof requestIdleCallback === 'function') {
+            // Omit short timeout so style mirroring yields to active user gestures (scrolling, typing).
+            requestIdleCallback(drainChunk);
+        } else {
+            setTimeout(() => drainChunk(), 32);
+        }
+    };
+
+    scheduleChunk();
 }
 
 /**
@@ -248,9 +317,7 @@ export function initDynamicStyles() {
         subtree: true,
     });
 
-    // Defer the initial stylesheet scan past first paint so startup main-thread TBT stays low.
-    const schedule = typeof requestAnimationFrame === 'function'
-        ? (cb) => requestAnimationFrame(() => setTimeout(cb, 0))
-        : (cb) => setTimeout(cb, 0);
-    schedule(processExistingStylesheets);
+    // Defer the initial stylesheet scan to chunked idle slices so neither cold startup
+    // nor interactive scroll frames incur a long task.
+    processExistingStylesheets();
 }

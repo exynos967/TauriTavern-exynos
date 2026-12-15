@@ -22,7 +22,6 @@ async function preloadDrawerAssets(panelId) {
         case 'WorldInfo':
             await Promise.all([
                 ensureSelect2Loaded(),
-                ensureJQueryUiLoaded(),
                 ensureStylesheetLoaded('css/world-info.css'),
             ]);
             return;

@@ -380,7 +380,7 @@ import { initCustomSelectedSamplers, validateDisabledSamplers } from './scripts/
 import { DragAndDropHandler } from './scripts/dragdrop.js';
 import { initializeShareTargetImport } from './scripts/share-target-import.js';
 import { INTERACTABLE_CONTROL_CLASS, initKeyboard } from './scripts/keyboard.js';
-import { CONTROL_SHELL_CLASS } from './scripts/legacy-controls.js';
+import { CONTROL_SHELL_CLASS, preinitializeLegacyControlsSubtree } from './scripts/legacy-controls.js';
 import { initDynamicStyles } from './scripts/dynamic-styles.js';
 import { initInputMarkdown } from './scripts/input-md-formatting.js';
 import { AbortReason } from './scripts/util/AbortReason.js';
@@ -706,6 +706,8 @@ let exportPopper = Popper.createPopper(document.getElementById('export_button'),
 
 // Saved here for performance reasons
 const messageTemplate = getRowTemplate('#message_template .mes', '.mes, .flex-container, .mes_buttons, .extraMesButtons, .mes_edit_buttons');
+messageTemplate[0]?.querySelector('.mes_reasoning_details')?.setAttribute('data-state', 'none');
+preinitializeLegacyControlsSubtree(messageTemplate[0]);
 export const chatElement = $('#chat');
 
 /** @type {Promise<boolean> | null} */
@@ -800,7 +802,10 @@ const chatSurface = installChatSurfaceRuntime({
 });
 
 export const finalizeMessageContent = chatSurface.finishContent;
-export const refreshChatContent = chatSurface.refreshContent;
+export function refreshChatContent(...args) {
+    invalidateMessageFormattingCache();
+    return chatSurface.refreshContent(...args);
+}
 
 let dialogueResolve = null;
 let dialogueCloseStop = false;
@@ -972,6 +977,7 @@ export function reloadMarkdownProcessor() {
     // Inject the dinkus extension after creating the converter
     // Maybe move this into power_user init?
     converter.addExtension(markdownExclusionExt(), 'exclusion');
+    invalidateMessageFormattingCache();
 
     return converter;
 }
@@ -1603,7 +1609,11 @@ export async function selectCharacterById(id, { switchMenu = true, chatFile } = 
                     toastr.warning(error.message, t`Chat opened, but the character's current chat could not be saved.`);
                 });
             }
-            focusChatInput(ChatInputFocusIntent.NAVIGATION);
+            requestAnimationFrame(() => {
+                if (!selected_group && String(this_chid) === String(id)) {
+                    focusChatInput(ChatInputFocusIntent.NAVIGATION);
+                }
+            });
         }
     } else {
         //if clicked on character that was already selected
@@ -2665,6 +2675,54 @@ let cachedCharNamePrefixKey = '';
 let cachedCharNamePrefixRe = null;
 /** @type {{ message: any; messageId: number; depth: number | undefined; text: string; name: string; isSystem: boolean; isUser: boolean; html: string } | null} */
 let lastFinalFormattedMessage = null;
+let messageFormattingCacheEpoch = 0;
+/**
+ * Bounded per-message formatted HTML cache keyed by `ChatMessage` identity so virtualized
+ * chat scrolling does not re-run Showdown + DOMPurify on unchanged messages during remounts.
+ * Automatically invalidated via WeakMap GC, epoch bumps, and config signature checks.
+ * @type {WeakMap<object, { sig: string; html: string }>}
+ */
+const formattedMessageHtmlCache = new WeakMap();
+/** @type {Map<string, string>} */
+const formattedTimestampCache = new Map();
+const MAX_FORMATTED_TIMESTAMP_CACHE = 256;
+
+export function invalidateMessageFormattingCache() {
+    messageFormattingCacheEpoch += 1;
+    lastFinalFormattedMessage = null;
+}
+
+/** @param {string | number | Date | undefined} sendDate */
+function formatMessageTimestampCached(sendDate) {
+    if (sendDate === undefined || sendDate === null || sendDate === '') {
+        return '';
+    }
+    const key = `${moment.locale()}\0${typeof sendDate === 'string' ? sendDate : String(sendDate)}`;
+    const cached = formattedTimestampCache.get(key);
+    if (cached !== undefined) {
+        return cached;
+    }
+    const momentDate = timestampToMoment(sendDate);
+    const formatted = momentDate.isValid() ? momentDate.format('LL LT') : '';
+    if (formattedTimestampCache.size >= MAX_FORMATTED_TIMESTAMP_CACHE) {
+        formattedTimestampCache.clear();
+    }
+    formattedTimestampCache.set(key, formatted);
+    return formatted;
+}
+
+/**
+ * Builds a compact cache signature capturing all formatting-affecting settings and depth.
+ * @param {number} messageId
+ * @param {number | undefined} depth
+ * @param {string} text
+ * @param {string} name
+ * @param {boolean} isSystem
+ * @param {boolean} isUser
+ */
+function buildMessageFormatCacheSignature(messageId, depth, text, name, isSystem, isUser) {
+    return `${messageFormattingCacheEpoch}|${MessageFormatter.epoch}|${messageId}|${depth ?? -1}|${isSystem ? 1 : 0}|${isUser ? 1 : 0}|${power_user.encode_tags ? 1 : 0}|${power_user.auto_fix_generated_markdown ? 1 : 0}|${power_user.allow_name2_display ? 1 : 0}|${power_user.show_user_prompt_bias ? 1 : 0}|${power_user.user_prompt_bias || ''}|${power_user.reasoning?.prefix || ''}|${power_user.reasoning?.suffix || ''}|${name || ''}\0${text}`;
+}
 
 /** @type {DOMPurify.Config} */
 const DEFAULT_MESSAGE_SANITIZE_CONFIG = Object.freeze({
@@ -2957,6 +3015,9 @@ function insertSVGIcon(mes, extra) {
  * @param {boolean} [options.rerenderMessage=true] Whether to re-render the message content (inside <c>.mes_text</c>)
  */
 export function updateMessageBlock(messageId, message, { rerenderMessage = true } = {}) {
+    if (message && typeof message === 'object') {
+        formattedMessageHtmlCache.delete(message);
+    }
     const messageElement = chatElement.find(`[mesid="${messageId}"]`);
     if (messageElement.length === 0) {
         return;
@@ -3378,6 +3439,10 @@ export function addCopyToCodeBlocks(messageElement) {
         if (!codeBlock || !(codeBlock instanceof HTMLElement)) {
             continue;
         }
+        // Skip code blocks already hidden and claimed by interactive HTML preview.
+        if (codeBlock.parentElement?.hidden === true) {
+            continue;
+        }
 
         if (codeBlock.querySelector('.code-copy')) {
             continue;
@@ -3471,12 +3536,13 @@ function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
         return toolHtml;
     }
     const args = getMessageFormattingArgs(message, messageId);
+    const depth = getNonSystemDepth(messageId);
     const cached = lastFinalFormattedMessage;
     if (
         cached
         && cached.message === message
         && cached.messageId === messageId
-        && cached.depth === getNonSystemDepth(messageId)
+        && cached.depth === depth
         && cached.text === args[0]
         && cached.name === args[1]
         && Boolean(cached.isSystem) === Boolean(args[2])
@@ -3485,7 +3551,25 @@ function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
         lastFinalFormattedMessage = null;
         return cached.html;
     }
-    return messageFormatting(...args);
+    const text = args[0];
+    const canCache = Boolean(message && typeof message === 'object')
+        && typeof text === 'string'
+        && !text.includes('{{')
+        && !hasOwnKeys(args[5])
+        && !MessageFormatter.hasAnyHooks();
+    let cacheSig = '';
+    if (canCache) {
+        cacheSig = buildMessageFormatCacheSignature(messageId, depth, text, args[1], Boolean(args[2]), Boolean(args[3]));
+        const entry = formattedMessageHtmlCache.get(message);
+        if (entry && entry.sig === cacheSig) {
+            return entry.html;
+        }
+    }
+    const html = messageFormatting(...args);
+    if (canCache) {
+        formattedMessageHtmlCache.set(message, { sig: cacheSig, html });
+    }
+    return html;
 }
 
 /**
@@ -3499,7 +3583,8 @@ async function prepareMessageContent({ messages, messageIds, detailIds = message
         const message = messages[messageId];
         const html = getToolMessageHTML(message, messageId);
         const input = html === null ? prepareMessageFormatting(...getMessageFormattingArgs(message, messageId)) : null;
-        return { messageId, html, input };
+        const capturedDepth = input?.regex ? input.regex.params.depth : getNonSystemDepth(messageId);
+        return { messageId, message, html, input, capturedDepth };
     });
     const requests = entries.filter(entry => entry.input?.regex)
         .map(({ input }) => ({ rawString: input.text, ...input.regex }));
@@ -3518,10 +3603,24 @@ async function prepareMessageContent({ messages, messageIds, detailIds = message
         }
     }
 
-    await prepareEach(entries, ({ messageId, html, input }) => {
-        results.set(messageId, {
-            messageHtml: html ?? finishMessageFormatting(input, input?.regex ? texts[regexIndex++] : input?.text),
-        });
+    await prepareEach(entries, ({ messageId, message, html, input, capturedDepth }) => {
+        const messageHtml = html ?? finishMessageFormatting(input, input?.regex ? texts[regexIndex++] : input?.text);
+        if (
+            html === null
+            && input
+            && message
+            && messages[messageId] === message
+            && typeof message === 'object'
+            && typeof input.sourceText === 'string'
+            && !input.sourceText.includes('{{')
+            && !hasOwnKeys(input.sanitizerOverrides)
+            && !MessageFormatter.hasAnyHooks()
+        ) {
+            const { ch_name, isSystem, isUser } = input.context;
+            const sig = buildMessageFormatCacheSignature(messageId, capturedDepth, input.sourceText, ch_name, Boolean(isSystem), Boolean(isUser));
+            formattedMessageHtmlCache.set(message, { sig, html: messageHtml });
+        }
+        results.set(messageId, { messageHtml });
     });
     // Keep body hooks ahead of reasoning hooks, but do not parse every long thought in one DOM commit.
     await prepareEach(detailIds, messageId => {
@@ -3675,7 +3774,11 @@ export function addOneMessage(mes, { type = undefined, insertAfter = null, scrol
  * @param {boolean} [options.transient=false] Whether to defer content processors and runtimes.
  * @returns {JQuery<HTMLElement>} Rendered HTMLElement.
  */
-export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement = messageTemplate.clone(), adjustMediaScroll = SCROLL_BEHAVIOR.NONE, messageHtml, preparedReasoning, transient = false } = {}) {
+export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement, adjustMediaScroll = SCROLL_BEHAVIOR.NONE, messageHtml, preparedReasoning, transient = false } = {}) {
+    const isFreshTemplate = messageElement === undefined;
+    if (isFreshTemplate) {
+        messageElement = messageTemplate.clone();
+    }
     let avatarImg = getThumbnailUrl('persona', user_avatar);
 
     //for non-user messages
@@ -3697,70 +3800,117 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
         // Special case for persona images.
         avatarImg = mes.force_avatar;
     }
-    const momentDate = timestampToMoment(mes.send_date);
-    const timestamp = momentDate.isValid() ? momentDate.format('LL LT') : '';
+    const timestamp = formatMessageTimestampCached(mes.send_date);
     const messageHTML = messageHtml ?? getMessageTextHTML(mes, { messageId });
     const bookmarkLink = mes?.extra?.bookmark_link;
     const tokenCount = mes.extra?.token_count;
     const { timerValue, timerTitle, tokenRate } = formatGenerationTimer(mes.gen_started, mes.gen_finished, mes.extra?.token_count, mes.extra?.reasoning_duration, mes.extra?.time_to_first_token);
 
-    messageElement.attr({
-        'mesid': messageId,
-        'swipeid': mes.swipe_id ?? 0,
-        'ch_name': mes.name,
-        'is_user': mes.is_user,
-        'is_system': !!mes.is_system,
-        'bookmark_link': bookmarkLink,
-        'force_avatar': !!mes.force_avatar,
-        'timestamp': timestamp,
-        // ...(type ?? { type }),
-        'type': mes.extra?.type ?? '',
-    });
-
-    messageElement.find('.avatar img').attr('src', avatarImg);
-    messageElement.find('.ch_name .name_text').text(mes.name);
-    messageElement.find('.timestamp').text(timestamp).attr('title', `${mes.extra?.api ? mes.extra.api + ' - ' : ''}${mes.extra?.model ?? ''}`);
-    messageElement.find('.mesIDDisplay').text(`#${messageId}`);
     const root = messageElement[0];
+    root.setAttribute('mesid', String(messageId));
+    root.setAttribute('swipeid', String(mes.swipe_id ?? 0));
+    root.setAttribute('ch_name', String(mes.name ?? ''));
+    root.setAttribute('is_user', String(Boolean(mes.is_user)));
+    root.setAttribute('is_system', String(!!mes.is_system));
+    if (bookmarkLink !== undefined && bookmarkLink !== null) {
+        root.setAttribute('bookmark_link', String(bookmarkLink));
+    } else if (!isFreshTemplate) {
+        root.removeAttribute('bookmark_link');
+    }
+    root.setAttribute('force_avatar', String(!!mes.force_avatar));
+    root.setAttribute('timestamp', timestamp);
+    root.setAttribute('type', String(mes.extra?.type ?? ''));
+
+    const avatarEl = root.querySelector('.avatar img');
+    if (avatarEl instanceof HTMLImageElement) {
+        avatarEl.setAttribute('src', avatarImg);
+        avatarEl.addEventListener('error', function () {
+            this.style.display = 'none';
+            if (this.parentElement) {
+                this.parentElement.innerHTML = '<div class="missing-avatar fa-solid fa-user-slash"></div>';
+            }
+        }, { once: true });
+    }
     const author = root.querySelector('.name_text');
+    if (author) author.textContent = mes.name ?? '';
+    const timestampEl = root.querySelector('.timestamp');
+    if (timestampEl) {
+        timestampEl.textContent = timestamp;
+        timestampEl.setAttribute('title', `${mes.extra?.api ? mes.extra.api + ' - ' : ''}${mes.extra?.model ?? ''}`);
+    }
     const number = root.querySelector('.mesIDDisplay');
+    if (number) number.textContent = `#${messageId}`;
     setAriaRelation(root, 'labelledby', author, number);
     const actions = root.querySelector('.extraMesButtons');
     setAriaRelation(root.querySelector('.extraMesButtonsHint'), 'controls', actions);
     setAriaRelation(root.querySelector('.del_checkbox'), 'describedby', author, number);
-    tokenCount && messageElement.find('.tokenCounterDisplay').text(`${tokenCount}t`);
-    mes.title && messageElement.attr('title', mes.title);
-    timerValue && messageElement.find('.mes_timer').attr('title', timerTitle).text(timerValue);
-    updateMessageGenerationInfo(messageElement[0], mes, tokenRate);
+    if (tokenCount) {
+        const tokenEl = root.querySelector('.tokenCounterDisplay');
+        if (tokenEl) tokenEl.textContent = `${tokenCount}t`;
+    }
+    if (mes.title) root.setAttribute('title', mes.title);
+    if (timerValue) {
+        const timerEl = root.querySelector('.mes_timer');
+        if (timerEl) {
+            timerEl.setAttribute('title', timerTitle);
+            timerEl.textContent = timerValue;
+        }
+    }
+    updateMessageGenerationInfo(root, mes, tokenRate);
     bookmarkLink && updateBookmarkDisplay(messageElement);
 
-    if (mes.extra?.bias !== '') {
-        const bias = messageFormatting(mes.extra?.bias, '', false, false, -1, {}, false);
-        messageElement.find('.mes_bias').html(bias);
+    if (mes.extra?.bias) {
+        const bias = messageFormatting(mes.extra.bias, '', false, false, -1, {}, false);
+        const biasEl = root.querySelector('.mes_bias');
+        if (biasEl) biasEl.innerHTML = bias;
     }
 
-    updateReasoningUI(messageElement, { preparedReasoning });
-    updateToolCallUI(messageElement, messageId);
+    const hasReasoningState = Boolean(
+        preparedReasoning
+        || mes.extra?.reasoning
+        || mes.extra?.reasoning_duration
+        || mes.extra?.reasoning_display_text,
+    );
+    if (!isFreshTemplate || hasReasoningState) {
+        updateReasoningUI(messageElement, { preparedReasoning });
+    }
+    if (!isFreshTemplate || pendingToolInvocations.has(chat[messageId])) {
+        updateToolCallUI(messageElement, messageId);
+    }
 
     if (power_user.timestamp_model_icon && mes.extra?.api) {
         insertSVGIcon(messageElement, mes.extra);
     }
 
-    messageElement.toggleClass('smallSysMes', mes?.extra?.isSmallSys === true || mes.role === 'tool');
-    messageElement.toggleClass('toolCall', mes.role === 'tool' || Array.isArray(mes?.extra?.tool_invocations));
-    messageElement.attr('data-message-role', mes.role === 'tool' ? 'tool' : null);
+    const isSmallSys = mes?.extra?.isSmallSys === true || mes.role === 'tool';
+    const isToolCall = mes.role === 'tool' || Array.isArray(mes?.extra?.tool_invocations);
+    if (isSmallSys || !isFreshTemplate) root.classList.toggle('smallSysMes', isSmallSys);
+    if (isToolCall || !isFreshTemplate) root.classList.toggle('toolCall', isToolCall);
+    if (mes.role === 'tool') {
+        root.setAttribute('data-message-role', 'tool');
+    } else if (!isFreshTemplate) {
+        root.removeAttribute('data-message-role');
+    }
 
     updateMessageItemizedPromptButton(mes, { messageId, messageElement });
 
-    messageElement.find('.avatar img').on('error', function () {
-        $(this).hide();
-        $(this).parent().html('<div class="missing-avatar fa-solid fa-user-slash"></div>');
-    });
-
-    appendMediaToMessage(mes, messageElement, adjustMediaScroll);
+    const extra = mes.extra;
+    const hasExtraMediaOrFiles = Boolean(
+        extra && (
+            (Array.isArray(extra.media) && extra.media.length > 0)
+            || (Array.isArray(extra.files) && extra.files.length > 0)
+            || (Array.isArray(extra.image_swipes) && extra.image_swipes.length > 0)
+            || Object.getOwnPropertyDescriptor(extra, 'image')?.enumerable
+            || Object.getOwnPropertyDescriptor(extra, 'video')?.enumerable
+            || Object.getOwnPropertyDescriptor(extra, 'file')?.enumerable
+        ),
+    );
+    if (!isFreshTemplate || hasExtraMediaOrFiles || adjustMediaScroll !== SCROLL_BEHAVIOR.NONE) {
+        appendMediaToMessage(mes, messageElement, adjustMediaScroll);
+    }
     const replaceContent = transient ? replaceTransientMesTextHtmlWithRuntimePolicy : replaceMesTextHtmlWithRuntimePolicy;
     replaceContent(
-        /** @type {HTMLElement} */ (messageElement[0]),
+        /** @type {HTMLElement} */ (root),
         messageHTML,
     );
     // Set the swipes counter for all non-user messages.
@@ -11385,12 +11535,16 @@ export function resetChatSurfaceView({ includeAuxiliary = false } = {}) {
     invalidateMessageDepths();
     stylePinProjectionState = null;
     swipeableMessageId = null;
-    lastFinalFormattedMessage = null;
+    invalidateMessageFormattingCache();
     resetMessageStyleRegistry();
     return chatSurface.resetEpoch({ includeAuxiliary });
 }
 
 export function rerenderChatMessage(messageId) {
+    const target = chat[messageId];
+    if (target && typeof target === 'object') {
+        formattedMessageHtmlCache.delete(target);
+    }
     return chatSurface.rerenderMessage(messageId);
 }
 

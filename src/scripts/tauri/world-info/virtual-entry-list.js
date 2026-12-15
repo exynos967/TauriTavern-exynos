@@ -23,19 +23,14 @@ const MIN_LIST_WINDOW_PX = 400;
  */
 
 /**
- * Measures an element's block size including vertical margins.
+ * Reads an element's vertical margins once.
  * @param {HTMLElement} element
- * @param {number} fallback
  */
-function measureRowHeight(element, fallback) {
-    const rectHeight = element.getBoundingClientRect().height;
-    if (!Number.isFinite(rectHeight) || rectHeight <= 0) {
-        return fallback;
-    }
+function readRowVerticalMargin(element) {
     const style = getComputedStyle(element);
     const marginTop = Number.parseFloat(style.marginTop || '0') || 0;
     const marginBottom = Number.parseFloat(style.marginBottom || '0') || 0;
-    return rectHeight + marginTop + marginBottom;
+    return marginTop + marginBottom;
 }
 
 /**
@@ -97,6 +92,30 @@ export function createWorldInfoVirtualList({
     let marginResizeObserver = null;
     let isReconciling = false;
     let pendingReconcile = false;
+    /** @type {number | null} */
+    let cachedRowMargin = null;
+    /** @type {WeakMap<HTMLElement, number>} */
+    const observedBlockSizes = new WeakMap();
+
+    /**
+     * Measures a row's block size including vertical margins, preferring ResizeObserver borderBoxSize
+     * and cached vertical margin to avoid repeated getBoundingClientRect/getComputedStyle thrashing.
+     * @param {HTMLElement} element
+     * @param {number} fallback
+     */
+    function measureRowHeight(element, fallback) {
+        let rectHeight = observedBlockSizes.get(element);
+        if (rectHeight === undefined) {
+            rectHeight = element.getBoundingClientRect().height;
+        }
+        if (!Number.isFinite(rectHeight) || rectHeight <= 0) {
+            return fallback;
+        }
+        if (cachedRowMargin === null) {
+            cachedRowMargin = readRowVerticalMargin(element);
+        }
+        return rectHeight + cachedRowMargin;
+    }
 
     /** @param {'top' | 'bottom' | 'gap'} kind */
     function createSpacer(kind) {
@@ -164,7 +183,12 @@ export function createWorldInfoVirtualList({
             for (const entry of entries) {
                 const target = entry.target;
                 if (target instanceof HTMLElement && target.isConnected) {
+                    const borderBox = entry.borderBoxSize?.[0];
+                    if (borderBox && Number.isFinite(borderBox.blockSize) && borderBox.blockSize > 0) {
+                        observedBlockSizes.set(target, borderBox.blockSize);
+                    }
                     virtualizer.measureElement(target);
+                    observedBlockSizes.delete(target);
                 }
             }
         });
@@ -314,6 +338,7 @@ export function createWorldInfoVirtualList({
         createRowFn = null;
         onUnmountRowFn = null;
         onRowMountedFn = null;
+        cachedRowMargin = null;
     }
 
     /**
@@ -390,7 +415,14 @@ export function createWorldInfoVirtualList({
             pinnedJumpIndex = jumpIndex;
         }
 
-        const initialScrollMargin = computeScrollMargin();
+        const initialScrollRect = effectiveScrollEl.getBoundingClientRect();
+        const initialScrollMargin = (effectiveScrollEl === listElement || !listElement.isConnected || initialScrollRect.height <= 0)
+            ? 0
+            : Math.max(0, Math.round(
+                (listElement.getBoundingClientRect().top - initialScrollRect.top)
+                + effectiveScrollEl.scrollTop
+                + (headerAnchor && headerAnchor.isConnected ? headerAnchor.getBoundingClientRect().height : 0),
+            ));
 
         /**
          * Custom range extractor merging visible viewport items with pinned active rows
@@ -428,15 +460,16 @@ export function createWorldInfoVirtualList({
             scrollMargin: initialScrollMargin,
             rangeExtractor,
             observeElementRect: (/** @type {any} */ instance, /** @type {(rect: { width: number; height: number }) => void} */ cb) => {
+                let firstReport = true;
                 /** @param {{ width?: number; height?: number } | null | undefined} rect */
                 const reportRect = (rect) => {
-                    const margin = computeScrollMargin();
+                    const margin = firstReport ? initialScrollMargin : computeScrollMargin();
+                    firstReport = false;
                     const rawHeight = rect?.height ?? 0;
                     const effectiveHeight = Math.max(rawHeight, margin + MIN_LIST_WINDOW_PX);
                     cb({ width: rect?.width ?? 0, height: effectiveHeight });
                 };
-                const initialRect = effectiveScrollEl.getBoundingClientRect();
-                reportRect({ width: initialRect.width, height: initialRect.height });
+                reportRect({ width: initialScrollRect.width, height: initialScrollRect.height });
                 return observeElementRect(instance, reportRect);
             },
             observeElementOffset: (/** @type {any} */ instance, /** @type {(offset: number, isScrolling: boolean) => void} */ cb) => observeElementOffset(

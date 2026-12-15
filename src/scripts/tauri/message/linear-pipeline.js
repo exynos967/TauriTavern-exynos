@@ -7,6 +7,90 @@ const SAFE_CODE_LANG_RE = /^[A-Za-z0-9_-]+$/;
 const UNSAFE_INPLACE_HTML_RE = /<(?:form|math|noscript|template)\b/i;
 const FENCE_PLACEHOLDER_RE = /<pre data-tt-code-fence="(\d+)"><\/pre>/g;
 const STYLE_CLOSE_RE = /<\/style>/gi;
+const PLAIN_SAFE_PROSE_TAGS = new Set([
+    'p', 'em', 'strong', 'q', 'del', 'u', 'b', 'i', 's',
+    'blockquote', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+]);
+const PLAIN_SAFE_VOID_TAGS = new Set(['br', 'hr']);
+
+/**
+ * Verifies in one linear pass that `html` consists solely of balanced, attribute-free
+ * standard prose tags (no raw attributes, scripts, links, media, styles, comments, or
+ * unknown elements). Returns HTML5-normalized string on match, or `null` to fall back
+ * to full DOMPurify sanitization.
+ *
+ * @param {string} html
+ * @returns {string | null}
+ */
+function tryNormalizePlainSafeProseHtml(html) {
+    /** @type {string[]} */
+    const stack = [];
+    let out = '';
+    let copiedUntil = 0;
+    let i = 0;
+    const len = html.length;
+
+    while (i < len) {
+        const lt = html.indexOf('<', i);
+        if (lt === -1) break;
+        const gt = html.indexOf('>', lt + 1);
+        if (gt === -1) return null;
+
+        // Reject nested '<' inside a tag token.
+        const nextLt = html.indexOf('<', lt + 1);
+        if (nextLt !== -1 && nextLt < gt) return null;
+
+        let raw = html.slice(lt + 1, gt);
+        if (!raw) return null;
+
+        let isClosing = false;
+        if (raw.charCodeAt(0) === 47) { // /
+            isClosing = true;
+            raw = raw.slice(1);
+        }
+
+        let isSelfClosing = false;
+        if (!isClosing && raw.endsWith('/')) {
+            isSelfClosing = true;
+            raw = raw.slice(0, -1).trimEnd();
+        }
+
+        // Strict ASCII lowercase tag name with zero attributes or whitespace.
+        for (let k = 0; k < raw.length; k += 1) {
+            const c = raw.charCodeAt(k);
+            const isLower = c >= 97 && c <= 122;
+            const isDigit = k > 0 && c >= 48 && c <= 57;
+            if (!isLower && !isDigit) return null;
+        }
+
+        if (PLAIN_SAFE_VOID_TAGS.has(raw)) {
+            if (isClosing) return null;
+            if (isSelfClosing) {
+                if (lt > copiedUntil) out += html.slice(copiedUntil, lt);
+                out += `<${raw}>`;
+                copiedUntil = gt + 1;
+            }
+            i = gt + 1;
+            continue;
+        }
+
+        if (!PLAIN_SAFE_PROSE_TAGS.has(raw) || isSelfClosing) {
+            return null;
+        }
+
+        if (isClosing) {
+            if (stack.length === 0 || stack.pop() !== raw) return null;
+        } else {
+            stack.push(raw);
+        }
+        i = gt + 1;
+    }
+
+    if (stack.length !== 0) return null;
+    if (copiedUntil === 0) return html;
+    if (copiedUntil < len) out += html.slice(copiedUntil);
+    return out;
+}
 
 /** @type {Document | null} */
 let sharedInertSanitizeDoc = null;
@@ -484,6 +568,18 @@ export function sanitizeMessageHtml(html, config) {
     }
     if (!html.includes('<')) {
         return html;
+    }
+    if (
+        config.MESSAGE_SANITIZE === true
+        && !config.FORBID_TAGS
+        && !config.ALLOWED_TAGS
+        && !config.FORBID_ATTR
+        && !config.ALLOWED_ATTR
+    ) {
+        const plainSafe = tryNormalizePlainSafeProseHtml(html);
+        if (plainSafe !== null) {
+            return plainSafe;
+        }
     }
     if (UNSAFE_INPLACE_HTML_RE.test(html)) {
         return String(DOMPurify.sanitize(html, config));

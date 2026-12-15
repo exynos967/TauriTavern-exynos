@@ -172,18 +172,18 @@ export function createBoundedChatSurface({
         });
     }
 
-    /** @param {any} nextLayout @param {ReturnType<typeof virtual.geometry>} geometry @param {boolean} suspended */
-    function finishProjection(nextLayout, geometry, suspended) {
+    /** @param {any} nextLayout @param {ReturnType<typeof virtual.geometry>} geometry @param {boolean} suspended @param {boolean} [onlyUnmeasured] */
+    function finishProjection(nextLayout, geometry, suspended, onlyUnmeasured = false) {
         domAdapter.commitBoundedLayout(nextLayout);
         layout = nextLayout;
         onProjectionCommitted(nextLayout.projection.indices);
-        const measuredGeometry = virtual.measure(domAdapter.directMessages());
+        const measuredGeometry = virtual.measure(domAdapter.directMessages(), { onlyUnmeasured });
         runtimeDemand = createRuntimeDemand(measuredGeometry.count === geometry.count ? measuredGeometry : geometry);
         controller.setRuntimeDemand({ messageIds: runtimeDemand, suspended });
     }
 
-    /** @param {{ replaceMessageIds?: number[]; materializeOptionsByMessageId?: Map<number, any>; skipUnchanged?: boolean }} [options] */
-    function commitCurrentGeometry({ replaceMessageIds = [], materializeOptionsByMessageId = new Map(), skipUnchanged = false } = {}) {
+    /** @param {{ replaceMessageIds?: number[]; materializeOptionsByMessageId?: Map<number, any>; skipUnchanged?: boolean; onlyUnmeasured?: boolean }} [options] */
+    function commitCurrentGeometry({ replaceMessageIds = [], materializeOptionsByMessageId = new Map(), skipUnchanged = false, onlyUnmeasured = false } = {}) {
         assertOperational();
         virtual.refreshMetrics();
         const geometry = virtual.geometry();
@@ -199,7 +199,7 @@ export function createBoundedChatSurface({
             replaceMessageIds,
             materializeOptionsByMessageId,
         });
-        finishProjection(nextLayout, geometry, false);
+        finishProjection(nextLayout, geometry, false, onlyUnmeasured && replaceMessageIds.length === 0);
         return nextLayout;
     }
 
@@ -286,7 +286,7 @@ export function createBoundedChatSurface({
                     measurementRefreshPending = false;
                     commitMeasurementRefresh();
                 } else {
-                    commitCurrentGeometry({ skipUnchanged: true });
+                    commitCurrentGeometry({ skipUnchanged: true, onlyUnmeasured: true });
                     if (followingTail) virtual.scrollToEnd();
                 }
                 state = 'settled';
@@ -322,9 +322,9 @@ export function createBoundedChatSurface({
             virtual.scrollToEnd();
             followingTail = true;
             virtual.setMode('normal');
-            commitCurrentGeometry({ materializeOptionsByMessageId });
+            commitCurrentGeometry({ materializeOptionsByMessageId, onlyUnmeasured: true });
             if (followingTail) virtual.scrollToEnd();
-            commitCurrentGeometry({ materializeOptionsByMessageId, skipUnchanged: true });
+            commitCurrentGeometry({ materializeOptionsByMessageId, skipUnchanged: true, onlyUnmeasured: true });
             pendingGeometry = null;
             domAdapter.root.removeAttribute('data-tt-chat-bootstrap');
             state = 'settled';

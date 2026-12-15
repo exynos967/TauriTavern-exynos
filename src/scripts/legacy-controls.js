@@ -44,10 +44,29 @@ const structuralRoles = [
     ['#toast-container .toast', 'status'],
 ];
 const structuralSelectors = structuralRoles.map(([selector]) => selector).join(',');
-const nativeControls = 'button,input,select,textarea,a[href],area[href],summary,iframe,object,embed,audio[controls],video[controls]';
+// Narrow selector used when initializing freshly mounted `.mes` subtrees if no third-party
+// custom interactable selectors have been registered. Avoids scanning rich `.mes_text` HTML
+// against unrelated global selectors (`#options`, `#extensionsMenu`, `#userList`, etc.).
+const mesSubtreeSelectors = [
+    '.interactable', '.custom_interactable', '.menu_button', '.right_menu_button',
+    '.drawer-icon', '.inline-drawer-icon', '.mes_button',
+    '.extraMesButtons>div:not(.mes_button)', '.swipe_left', '.swipe_right',
+    '.stscript_btn', '.avatar_load_preview', '.tag .tag_remove',
+    '.jg-menu', '.jg-menu .jg-button',
+].join(',');
+const SIMPLE_NATIVE_TAGS = new Set(['button', 'input', 'select', 'textarea', 'summary', 'iframe', 'object', 'embed']);
+const FORM_DISABLEABLE_TAGS = new Set(['button', 'fieldset', 'input', 'optgroup', 'option', 'select', 'textarea']);
+const SPECIAL_FALLBACK_CLASSES = [
+    'extension_container', 'bg_example', 'userSelect', 'jg-menu', 'toast',
+    'tag_view_list_tags', 'secretKeyManagerList', 'dataMaidCategoryContent', 'bg_list',
+    'tag_view_item', 'secretKeyManagerItem', 'dataMaidItem',
+];
+let hasCustomInteractableSelectors = false;
 const initializedDocuments = new WeakSet();
 const inferredRoles = new WeakMap();
 const addedTabIndices = new WeakSet();
+/** @type {WeakMap<Element, { role?: string | null; className?: string | null }>} */
+const selfWrittenAttrs = new WeakMap();
 
 /** @param {Element} control */
 export function isKeyboardInteractable(control) {
@@ -61,8 +80,9 @@ export function isKeyboardInteractable(control) {
  * @returns {boolean}
  */
 export function isControlDisabled(control) {
-    if (control.matches(':disabled') || control.classList.contains(DISABLED_CONTROL_CLASS)
-        || control.getAttribute('aria-disabled') === 'true') {
+    if (control.classList.contains(DISABLED_CONTROL_CLASS)
+        || control.getAttribute('aria-disabled') === 'true'
+        || (FORM_DISABLEABLE_TAGS.has(control.localName) && control.matches(':disabled'))) {
         return true;
     }
     const associatedControl = control.localName === 'label'
@@ -71,27 +91,68 @@ export function isControlDisabled(control) {
 }
 
 /** @param {Element} control */
-function isEditable(control) {
-    const editable = control.closest('[contenteditable]');
-    return editable !== null && editable.getAttribute('contenteditable') !== 'false';
+function isNativeControl(control) {
+    const tag = control.localName;
+    if (SIMPLE_NATIVE_TAGS.has(tag)) return true;
+    if ((tag === 'a' || tag === 'area') && control.hasAttribute('href')) return true;
+    if ((tag === 'audio' || tag === 'video') && control.hasAttribute('controls')) return true;
+    return false;
+}
+
+/**
+ * Single ancestor walk computing editable, native-action wrapper, and `.not_focusable` flags
+ * without invoking three separate CSS selector engine `closest()` passes per control.
+ * @param {Element} control
+ */
+function inspectAncestors(control) {
+    let editable = false;
+    let editableResolved = false;
+    let inNativeAction = false;
+    let notFocusable = false;
+    const checkNativeAction = control.localName !== 'label';
+
+    for (let el = control; el !== null; el = el.parentElement) {
+        if (!editableResolved && el.hasAttribute('contenteditable')) {
+            editableResolved = true;
+            editable = el.getAttribute('contenteditable') !== 'false';
+        }
+        if (!notFocusable && el.classList.contains(NOT_FOCUSABLE_CONTROL_CLASS)) {
+            notFocusable = true;
+        }
+        if (checkNativeAction && !inNativeAction && el !== control) {
+            const tag = el.localName;
+            if (tag === 'button' || tag === 'summary' || (tag === 'a' && el.hasAttribute('href'))) {
+                inNativeAction = true;
+            }
+        }
+        if (editableResolved && notFocusable && (!checkNativeAction || inNativeAction)) {
+            break;
+        }
+    }
+    return { editable, inNativeAction, notFocusable };
 }
 
 /** @param {Element} control */
-function isNativeActionContent(control) {
-    // Old icon classes can remain inside a native trigger without creating a
-    // second action. Labels retain their explicit form-control proxy behavior.
-    return control.localName !== 'label' && Boolean(control.parentElement?.closest('button,a[href],summary'));
-}
-
-/** @param {Element} control */
-function allowsLegacySemantics(control) {
-    return !control.matches(nativeControls)
-        && !control.classList.contains(CONTROL_SHELL_CLASS) && !isEditable(control) && !isNativeActionContent(control);
+function allowsLegacySemantics(control, ancestors = inspectAncestors(control)) {
+    return !isNativeControl(control)
+        && !control.classList.contains(CONTROL_SHELL_CLASS)
+        && !ancestors.editable
+        && !ancestors.inNativeAction;
 }
 
 /** @param {Element} control */
 function needsLegacyActivation(control) {
     return isKeyboardInteractable(control) && allowsLegacySemantics(control);
+}
+
+/** @param {Element} control */
+function hasSpecialFallbackMarker(control) {
+    if (control.id === 'userList') return true;
+    const cl = control.classList;
+    for (let i = 0; i < SPECIAL_FALLBACK_CLASSES.length; i += 1) {
+        if (cl.contains(SPECIAL_FALLBACK_CLASSES[i])) return true;
+    }
+    return false;
 }
 
 /**
@@ -103,6 +164,9 @@ function getFallbackRole(control, interactable) {
     // leaves labels, headings, images and native controls with their own meaning.
     const tag = control.localName;
     if (tag !== 'div' && tag !== 'span' && tag !== 'i' && tag !== 'a') return null;
+    if (!hasSpecialFallbackMarker(control)) {
+        return interactable ? 'button' : null;
+    }
     // Menu groups are layout, even when an extension opts the wrapper into focus.
     if (control.matches('#extensionsMenu .extension_container')) return null;
     for (const [selector, role] of structuralRoles) {
@@ -111,21 +175,37 @@ function getFallbackRole(control, interactable) {
     return interactable && !control.matches(rowSelectors) ? 'button' : null;
 }
 
+/** @param {Element} control @param {'role' | 'className'} key @param {string | null} value */
+function recordSelfWrite(control, key, value) {
+    let entry = selfWrittenAttrs.get(control);
+    if (!entry) {
+        entry = {};
+        selfWrittenAttrs.set(control, entry);
+    }
+    entry[key] = value;
+}
+
 /** @param {Element} control */
 function syncControl(control) {
     const interactable = isKeyboardInteractable(control);
     const previousRole = inferredRoles.get(control);
     const currentRole = control.getAttribute('role');
     const infer = currentRole === null || currentRole === previousRole;
+    const isStructural = !interactable && infer && hasSpecialFallbackMarker(control) && control.matches(structuralSelectors);
+    const ancestors = (interactable || isStructural) ? inspectAncestors(control) : null;
     // Both role and keyboard activation depend on the same editable/native ancestors.
-    const eligible = (interactable || (infer && control.matches(structuralSelectors))) && allowsLegacySemantics(control);
+    const eligible = Boolean(ancestors) && allowsLegacySemantics(control, ancestors);
     if (infer) {
         const fallbackRole = eligible ? getFallbackRole(control, interactable) : null;
         if (fallbackRole) {
-            if (currentRole !== fallbackRole) control.setAttribute('role', fallbackRole);
+            if (currentRole !== fallbackRole) {
+                control.setAttribute('role', fallbackRole);
+                recordSelfWrite(control, 'role', fallbackRole);
+            }
             inferredRoles.set(control, fallbackRole);
         } else if (previousRole) {
             control.removeAttribute('role');
+            recordSelfWrite(control, 'role', null);
             inferredRoles.delete(control);
         }
     } else {
@@ -135,6 +215,7 @@ function syncControl(control) {
     if (!interactable) return;
     if (!control.classList.contains(INTERACTABLE_CONTROL_CLASS)) {
         control.classList.add(INTERACTABLE_CONTROL_CLASS);
+        recordSelfWrite(control, 'className', control.getAttribute('class'));
     }
     if (!eligible) {
         if (addedTabIndices.has(control) && control.getAttribute('tabindex') === '0') {
@@ -144,7 +225,7 @@ function syncControl(control) {
         return;
     }
 
-    if (isControlDisabled(control) || control.closest(`.${NOT_FOCUSABLE_CONTROL_CLASS}`)) {
+    if (isControlDisabled(control) || ancestors.notFocusable) {
         if (control.hasAttribute('tabindex')) {
             control.setAttribute('data-original-tabindex', control.getAttribute('tabindex'));
             control.removeAttribute('tabindex');
@@ -159,10 +240,42 @@ function syncControl(control) {
 /** @param {Element|Document} root */
 function initializeSubtree(root) {
     if (isElement(root)) {
-        syncControl(root);
+        const isMes = root.classList.contains('mes');
+        if (!isMes) {
+            syncControl(root);
+        }
         if (root.childElementCount === 0) return;
+        if (isMes && !hasCustomInteractableSelectors) {
+            if (isHTMLElement(root) && root.dataset.ttLegacyChromeReady === '1') {
+                const mesText = root.querySelector('.mes_text');
+                if (mesText && mesText.childElementCount > 0) {
+                    mesText.querySelectorAll(mesSubtreeSelectors).forEach(syncControl);
+                }
+                const mediaWrapper = root.querySelector('.mes_media_wrapper');
+                if (mediaWrapper && mediaWrapper.childElementCount > 0) {
+                    mediaWrapper.querySelectorAll(mesSubtreeSelectors).forEach(syncControl);
+                }
+                return;
+            }
+            root.querySelectorAll(mesSubtreeSelectors).forEach(syncControl);
+            return;
+        }
     }
     root.querySelectorAll(`${interactableSelectors},${structuralSelectors}`).forEach(syncControl);
+}
+
+/**
+ * Pre-stamps static legacy control attributes on a detached template subtree (such as `#message_template`)
+ * so cloned elements enter the document already conforming and avoid per-clone attribute mutations.
+ * @param {Element | null | undefined} root
+ */
+export function preinitializeLegacyControlsSubtree(root) {
+    if (isElement(root)) {
+        initializeSubtree(root);
+        if (isHTMLElement(root) && root.classList.contains('mes')) {
+            root.dataset.ttLegacyChromeReady = '1';
+        }
+    }
 }
 
 /**
@@ -175,6 +288,7 @@ export function registerInteractableType(selector, { disabledByDefault = false, 
     // break every later scan.
     const controls = document.querySelectorAll(selector);
     interactableSelectors += `,${selector}`;
+    hasCustomInteractableSelectors = true;
     for (const control of controls) {
         if (disabledByDefault) control.classList.add(DISABLED_CONTROL_CLASS);
         if (notFocusableByDefault) control.classList.add(NOT_FOCUSABLE_CONTROL_CLASS);
@@ -213,6 +327,18 @@ export function initLegacyControls() {
         },
         onAttribute(control, attrName, oldValue) {
             if (!control.isConnected || !doc.body.contains(control)) return;
+            const selfWritten = selfWrittenAttrs.get(control);
+            if (selfWritten) {
+                if (attrName === 'role' && 'role' in selfWritten) {
+                    const expected = selfWritten.role;
+                    delete selfWritten.role;
+                    if (control.getAttribute('role') === expected) return;
+                } else if (attrName === 'class' && 'className' in selfWritten) {
+                    const expected = selfWritten.className;
+                    delete selfWritten.className;
+                    if (control.getAttribute('class') === expected) return;
+                }
+            }
             if (attrName === 'class') {
                 const nextClass = control.getAttribute('class');
                 if (nextClass === oldValue) return;

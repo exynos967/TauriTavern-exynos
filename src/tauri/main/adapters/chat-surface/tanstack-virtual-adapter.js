@@ -27,15 +27,16 @@ function readLayoutMetrics(root) {
     });
 }
 
-/** @param {HTMLElement} element @param {ResizeObserverEntry | undefined} entry */
-function measureMessage(element, entry) {
-    const borderBox = entry?.borderBoxSize?.[0];
-    const blockSize = borderBox
-        ? borderBox.blockSize
-        : element.getBoundingClientRect().height;
+/** @param {HTMLElement} element */
+function hasInlineBlockMargin(element) {
+    const s = element.style;
+    return Boolean(s.margin || s.marginTop || s.marginBottom || s.marginBlock || s.marginBlockStart || s.marginBlockEnd);
+}
+
+/** @param {HTMLElement} element */
+function readMessageMargin(element) {
     const style = getComputedStyle(element);
-    return requirePixelValue(blockSize, 'message block size')
-        + requirePixelValue(style.marginBlockStart || style.marginTop, 'message margin start')
+    return requirePixelValue(style.marginBlockStart || style.marginTop, 'message margin start')
         + requirePixelValue(style.marginBlockEnd || style.marginBottom, 'message margin end');
 }
 
@@ -135,6 +136,34 @@ export function createTanStackVirtualAdapter({
     let pendingProgrammaticOffset = null;
     /** @type {(() => void) | null} */
     let unmount = null;
+    /** @type {number | null} */
+    let cachedMesMargin = null;
+    /** @type {Map<HTMLElement, number> | null} */
+    let batchedHeights = null;
+    /** @type {WeakSet<HTMLElement>} */
+    let measuredElements = new WeakSet();
+    let lastObservedWidth = -1;
+
+    /** @type {typeof observeElementRect} */
+    const trackingObserveElementRect = (instance, cb) => observeElementRect(instance, (rect) => {
+        if (lastObservedWidth !== -1 && rect.width !== lastObservedWidth) {
+            measuredElements = new WeakSet();
+        }
+        lastObservedWidth = rect.width;
+        cb(rect);
+    });
+
+    /** @param {HTMLElement} element @param {ResizeObserverEntry | undefined} entry */
+    function measureMessage(element, entry) {
+        const borderBox = entry?.borderBoxSize?.[0];
+        const blockSize = borderBox
+            ? borderBox.blockSize
+            : (batchedHeights?.has(element) ? batchedHeights.get(element) : element.getBoundingClientRect().height);
+        const margin = hasInlineBlockMargin(element)
+            ? readMessageMargin(element)
+            : (cachedMesMargin ?? (cachedMesMargin = readMessageMargin(element)));
+        return requirePixelValue(blockSize, 'message block size') + margin;
+    }
 
     /** @type {import('@tanstack/virtual-core').VirtualizerOptions<HTMLElement, HTMLElement>['scrollToFn']} */
     const trackedScrollToFn = (offset, options, instance) => {
@@ -202,7 +231,7 @@ export function createTanStackVirtualAdapter({
             isScrollingResetDelay: CHAT_VIRTUAL_SCROLL_RESET_DELAY_MS,
             useScrollendEvent: true,
             useAnimationFrameWithResizeObserver: false,
-            observeElementRect,
+            observeElementRect: trackingObserveElementRect,
             observeElementOffset,
             scrollToFn: trackedScrollToFn,
             measureElement: measureMessage,
@@ -247,6 +276,8 @@ export function createTanStackVirtualAdapter({
         }
         keys = nextKeys;
         metrics = readLayoutMetrics(root);
+        cachedMesMargin = null;
+        measuredElements = new WeakSet();
         if (forcedIndex !== null && forcedIndex >= keys.length) {
             forcedIndex = null;
             mode = 'tail';
@@ -256,6 +287,7 @@ export function createTanStackVirtualAdapter({
 
     function refreshMetrics() {
         const next = readLayoutMetrics(root);
+        cachedMesMargin = null;
         if (
             next.paddingStart !== metrics.paddingStart
             || next.paddingEnd !== metrics.paddingEnd
@@ -269,6 +301,7 @@ export function createTanStackVirtualAdapter({
 
     function invalidateMeasurements() {
         refreshMetrics();
+        measuredElements = new WeakSet();
         virtualizer.measure();
         return metrics;
     }
@@ -336,16 +369,43 @@ export function createTanStackVirtualAdapter({
         });
     }
 
-    /** @param {Iterable<HTMLElement>} elements */
-    function measure(elements) {
+    /** @param {Iterable<HTMLElement>} elements @param {{ onlyUnmeasured?: boolean }} [options] */
+    function measure(elements, { onlyUnmeasured = false } = {}) {
+        /** @type {HTMLElement[]} */
+        const list = [];
         for (const element of elements) {
-            if (!(element instanceof HTMLElement) || !element.matches('.mes')) {
+            if (!(element instanceof HTMLElement) || !element.classList.contains('mes')) {
                 throw new TypeError('Chat virtualizer can only measure message elements');
             }
-            virtualizer.measureElement(element);
+            if (!onlyUnmeasured || !measuredElements.has(element)) {
+                list.push(element);
+            }
         }
-        virtualizer.measureElement(null);
-        virtualizer._willUpdate();
+        if (list.length === 0) {
+            virtualizer.measureElement(null);
+            virtualizer._willUpdate();
+            return geometry();
+        }
+        // Pure read pass before virtualizer.measureElement writes scroll adjustments,
+        // preventing N-way read/write forced synchronous layout thrashing per frame.
+        const heights = new Map();
+        for (const element of list) {
+            heights.set(element, element.getBoundingClientRect().height);
+            if (cachedMesMargin === null && !hasInlineBlockMargin(element)) {
+                cachedMesMargin = readMessageMargin(element);
+            }
+        }
+        batchedHeights = heights;
+        try {
+            for (const element of list) {
+                virtualizer.measureElement(element);
+                measuredElements.add(element);
+            }
+            virtualizer.measureElement(null);
+            virtualizer._willUpdate();
+        } finally {
+            batchedHeights = null;
+        }
         return geometry();
     }
 
@@ -401,6 +461,10 @@ export function createTanStackVirtualAdapter({
         mode = 'tail';
         forcedIndex = null;
         metrics = Object.freeze({ paddingStart: 0, paddingEnd: 0, gap: 0 });
+        cachedMesMargin = null;
+        batchedHeights = null;
+        measuredElements = new WeakSet();
+        lastObservedWidth = -1;
         latestRange = null;
         pendingProgrammaticOffset = null;
         virtualizer.setOptions(createOptions(keys));
