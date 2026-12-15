@@ -364,6 +364,92 @@ fn validate_utf8_json(path: &str, bytes: &[u8]) -> Result<String, DomainError> {
     Ok(text)
 }
 
+fn logical_mutation_key(relative_path: &str) -> String {
+    match parse_sync_target(relative_path) {
+        Some(SyncTarget::ChatBackup { file_name }) => {
+            let logical = file_name.strip_suffix(".zst").unwrap_or(file_name);
+            format!("chat_backup:{logical}")
+        }
+        _ => format!("path:{relative_path}"),
+    }
+}
+
+/// Coalesces mutations targeting the same logical SQLite record (notably `.jsonl`
+/// and `.jsonl.zst` physical variants of the same `chat_backups` row during Mirror
+/// sync) so an alternate-extension delete never wipes out a freshly received upsert.
+fn coalesce_sync_mutations(mutations: &[SyncProjectedMutation]) -> Vec<usize> {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct LogicalState<'a> {
+        // Maps exact physical relative_path -> (batch_idx, modified_ms)
+        active_upserts: BTreeMap<&'a str, (usize, u64)>,
+        // Last delete index seen for this logical key
+        last_delete_idx: Option<usize>,
+    }
+
+    let mut by_key = BTreeMap::<String, LogicalState<'_>>::new();
+    for (idx, mutation) in mutations.iter().enumerate() {
+        match mutation {
+            SyncProjectedMutation::Upsert {
+                relative_path,
+                modified_ms,
+                ..
+            } => {
+                let key = logical_mutation_key(relative_path);
+                let state = by_key.entry(key).or_default();
+                state
+                    .active_upserts
+                    .insert(relative_path.as_str(), (idx, *modified_ms));
+            }
+            SyncProjectedMutation::Delete { relative_path } => {
+                let key = logical_mutation_key(relative_path);
+                let state = by_key.entry(key).or_default();
+                // Deleting the exact same physical path cancels an earlier upsert of that exact path,
+                // while leaving any upsert of an alternate physical variant (e.g. .jsonl vs .jsonl.zst) intact.
+                state.active_upserts.remove(relative_path.as_str());
+                state.last_delete_idx = Some(idx);
+            }
+        }
+    }
+
+    let mut selected = Vec::<usize>::with_capacity(by_key.len());
+    for state in by_key.into_values() {
+        if !state.active_upserts.is_empty() {
+            // Pick final authoritative source: newest modified_ms, preferring canonical `.zst` then later batch idx.
+            let winner_idx = state
+                .active_upserts
+                .into_iter()
+                .max_by_key(|(path, (idx, modified_ms))| {
+                    (*modified_ms, path.ends_with(".zst"), *idx)
+                })
+                .map(|(_, (idx, _))| idx)
+                .expect("non-empty active_upserts");
+            selected.push(winner_idx);
+        } else if let Some(del_idx) = state.last_delete_idx {
+            selected.push(del_idx);
+        }
+    }
+
+    // Apply `agent_runs/run.json` upserts before child rows (`events`, `invocations`, `tasks`), then deletes.
+    selected.sort_by_key(|&idx| {
+        let priority = match &mutations[idx] {
+            SyncProjectedMutation::Upsert { relative_path, .. } => {
+                match parse_sync_target(relative_path) {
+                    Some(SyncTarget::AgentRunFile {
+                        kind: AgentRunFileKind::RunJson,
+                        ..
+                    }) => 0u8,
+                    _ => 1u8,
+                }
+            }
+            SyncProjectedMutation::Delete { .. } => 2u8,
+        };
+        (priority, idx)
+    });
+    selected
+}
+
 impl SyncPrimaryStorageProjection for SqliteSyncProjection {
     fn owns_sync_path(&self, relative_path: &str) -> bool {
         parse_sync_target(relative_path).is_some()
@@ -778,20 +864,7 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
         let _read_lease =
             (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
 
-        // Apply `agent_runs/run.json` upserts before child rows (`events`, `invocations`, `tasks`).
-        let mut ordered_indices: Vec<usize> = (0..mutations.len()).collect();
-        ordered_indices.sort_by_key(|&idx| match &mutations[idx] {
-            SyncProjectedMutation::Upsert { relative_path, .. } => {
-                match parse_sync_target(relative_path) {
-                    Some(SyncTarget::AgentRunFile {
-                        kind: AgentRunFileKind::RunJson,
-                        ..
-                    }) => 0u8,
-                    _ => 1u8,
-                }
-            }
-            SyncProjectedMutation::Delete { .. } => 2u8,
-        });
+        let ordered_indices = coalesce_sync_mutations(mutations);
 
         self.library.with_tx(|tx| {
             for idx in ordered_indices {
@@ -1734,5 +1807,123 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(group_overlay_err, DomainError::InvalidData(_)));
+    }
+
+    #[test]
+    fn mirror_chat_backup_coalesces_physical_extensions_and_is_idempotent() {
+        use tt_adapter_storage_core::sqlite::migration::sha256_hex;
+        use tt_adapter_storage_core::sqlite::rusqlite::OptionalExtension;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+        let read_backup_meta = |name: &str| -> Option<(String, String)> {
+            lib.with_read(|conn| {
+                conn.query_row(
+                    "SELECT content_sig, last_message_preview FROM chat_backups WHERE file_name = ?1",
+                    [name],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read backup", e))
+            })
+            .expect("query backup")
+        };
+
+        let v1 = "{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"backup-v1\"}\n";
+        let v2 = "{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"backup-v2-plain\"}\n";
+        let v3 = "{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"backup-v3-zst\"}\n";
+
+        // Produce authentic `.jsonl.zst` payload for v3 via SQLite projection on a staging DB.
+        let staging = tempfile::tempdir().expect("staging");
+        let staging_lib = SqliteLibrary::open(staging.path()).expect("open staging");
+        let staging_proj = SqliteSyncProjection::new(Arc::clone(&staging_lib));
+        staging_proj
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/backups/chat_Alice_2026.jsonl".to_string(),
+                    bytes: v3.as_bytes().to_vec(),
+                    modified_ms: 3_000,
+                }],
+                true,
+            )
+            .unwrap();
+        let v3_zst = staging_proj
+            .project_selected(&|rel| rel.starts_with("default-user/backups/"), true)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.relative_path == "default-user/backups/chat_Alice_2026.jsonl.zst")
+            .expect("projected zst")
+            .bytes;
+
+        // Seed initial backup in SQLite (stored compressed and projected as `.jsonl.zst`).
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/backups/chat_Alice_2026.jsonl".to_string(),
+                    bytes: v1.as_bytes().to_vec(),
+                    modified_ms: 1_000,
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            read_backup_meta("chat_Alice_2026.jsonl"),
+            Some((sha256_hex(v1.as_bytes()), "backup-v1".to_string()))
+        );
+
+        // 1. Mirror from legacy peer: sends `.jsonl` AND deletes `.jsonl.zst` in the same batch.
+        let mirror_to_plain = vec![
+            SyncProjectedMutation::Upsert {
+                relative_path: "default-user/backups/chat_Alice_2026.jsonl".to_string(),
+                bytes: v2.as_bytes().to_vec(),
+                modified_ms: 2_000,
+            },
+            SyncProjectedMutation::Delete {
+                relative_path: "default-user/backups/chat_Alice_2026.jsonl.zst".to_string(),
+            },
+        ];
+        projection.apply_mutations(&mirror_to_plain, true).unwrap();
+        assert_eq!(
+            read_backup_meta("chat_Alice_2026.jsonl"),
+            Some((sha256_hex(v2.as_bytes()), "backup-v2-plain".to_string())),
+            "mirror delete of .jsonl.zst must not wipe freshly upserted .jsonl backup"
+        );
+
+        // Repeat identical Mirror batch -> idempotent, backup still intact.
+        projection.apply_mutations(&mirror_to_plain, true).unwrap();
+        assert_eq!(
+            read_backup_meta("chat_Alice_2026.jsonl"),
+            Some((sha256_hex(v2.as_bytes()), "backup-v2-plain".to_string()))
+        );
+
+        // 2. Mirror back in opposite direction: sends `.jsonl.zst` AND deletes `.jsonl`.
+        let mirror_to_zst = vec![
+            SyncProjectedMutation::Delete {
+                relative_path: "default-user/backups/chat_Alice_2026.jsonl".to_string(),
+            },
+            SyncProjectedMutation::Upsert {
+                relative_path: "default-user/backups/chat_Alice_2026.jsonl.zst".to_string(),
+                bytes: v3_zst,
+                modified_ms: 3_000,
+            },
+        ];
+        projection.apply_mutations(&mirror_to_zst, true).unwrap();
+        assert_eq!(
+            read_backup_meta("chat_Alice_2026.jsonl"),
+            Some((sha256_hex(v3.as_bytes()), "backup-v3-zst".to_string()))
+        );
+
+        // 3. Pure delete with no upsert removes the logical backup cleanly.
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Delete {
+                    relative_path: "default-user/backups/chat_Alice_2026.jsonl.zst".to_string(),
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(read_backup_meta("chat_Alice_2026.jsonl"), None);
     }
 }
