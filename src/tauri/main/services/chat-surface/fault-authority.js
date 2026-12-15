@@ -5,6 +5,13 @@ function toError(value) {
     return value instanceof Error ? value : new Error(String(value));
 }
 
+/** @param {string} message @param {unknown} cause */
+export function errorWithCause(message, cause) {
+    const error = /** @type {Error & { cause?: unknown }} */ (new Error(message));
+    error.cause = cause;
+    return error;
+}
+
 export function createChatSurfaceFaultAuthority() {
     /** @type {Error | null} */
     let current = null;

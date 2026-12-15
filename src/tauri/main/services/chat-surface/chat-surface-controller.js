@@ -19,16 +19,9 @@ import {
     createDetachedParticipantContext,
 } from './participant-lifecycle.js';
 import { createRuntimeAdmission } from './runtime-admission.js';
-import { createChatSurfaceFaultAuthority } from './fault-authority.js';
+import { createChatSurfaceFaultAuthority, errorWithCause } from './fault-authority.js';
 
 /** @typedef {ReturnType<import('../../adapters/chat-surface/chat-dom-adapter.js').createChatDomAdapter>} ChatDomAdapter */
-
-/** @param {string} message @param {unknown} cause */
-function errorWithCause(message, cause) {
-    const error = /** @type {Error & { cause?: unknown }} */ (new Error(message));
-    error.cause = cause;
-    return error;
-}
 
 /** @param {any} result */
 function normalizeMaterializedElement(result) {
@@ -372,7 +365,6 @@ export function createChatSurfaceController({
         } catch (error) {
             throw setFault(error);
         }
-        assertHealthy();
     }
 
     const projectionEntrypoints = createProjectionEntrypoints({

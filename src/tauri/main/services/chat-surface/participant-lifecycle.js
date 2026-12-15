@@ -1,13 +1,7 @@
 // @ts-check
 
 import { requireMessageContent } from './message-residency.js';
-
-/** @param {string} message @param {unknown} cause */
-function errorWithCause(message, cause) {
-    const error = /** @type {Error & { cause?: unknown }} */ (new Error(message));
-    error.cause = cause;
-    return error;
-}
+import { errorWithCause } from './fault-authority.js';
 
 /** @param {unknown} value @returns {value is PromiseLike<unknown>} */
 function isThenable(value) {
