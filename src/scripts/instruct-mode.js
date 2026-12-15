@@ -9,6 +9,7 @@ import {
     context_presets,
 } from './power-user.js';
 import { onlyUnique, regexFromString, resetScrollHeight } from './utils.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 /**
  * @type {InstructSettings[]} Instruct mode presets.
@@ -109,12 +110,12 @@ function migrateInstructModeSettings(settings) {
  * Loads instruct mode settings from the given data object.
  * @param {object} data Settings data object.
  */
-export async function loadInstructMode(data) {
-    if (data.instruct !== undefined) {
-        instruct_presets = data.instruct;
-    }
+let instructControlsBound = false;
 
-    migrateInstructModeSettings(power_user.instruct);
+function syncInstructModeDom() {
+    if (!isDrawerHydrated('AdvancedFormatting')) {
+        return;
+    }
 
     $('#instruct_enabled').parent().find('i').toggleClass('toggleEnabled', !!power_user.instruct.enabled);
     $('#instructSettingsBlock, #InstructSequencesColumn').toggleClass('disabled', !power_user.instruct.enabled);
@@ -134,19 +135,23 @@ export async function loadInstructMode(data) {
             $element.val(power_user.instruct[control.property]);
         }
 
-        $element.on('input', async function () {
-            power_user.instruct[control.property] = control.isCheckbox ? !!$(this).prop('checked') : $(this).val();
-            if (!CSS.supports('field-sizing', 'content') && $(this).is('textarea')) {
-                await resetScrollHeight($(this));
-            }
-            saveSettingsDebounced();
-        });
+        if (!instructControlsBound) {
+            $element.on('input', async function () {
+                power_user.instruct[control.property] = control.isCheckbox ? !!$(this).prop('checked') : $(this).val();
+                if (!CSS.supports('field-sizing', 'content') && $(this).is('textarea')) {
+                    await resetScrollHeight($(this));
+                }
+                saveSettingsDebounced();
+            });
+        }
 
         if (control.trigger) {
             $element.trigger('input');
         }
     });
+    instructControlsBound = true;
 
+    $('#instruct_presets').empty();
     instruct_presets.forEach((preset) => {
         const name = preset.name;
         const option = document.createElement('option');
@@ -155,6 +160,15 @@ export async function loadInstructMode(data) {
         option.selected = name === power_user.instruct.preset;
         $('#instruct_presets').append(option);
     });
+}
+
+export async function loadInstructMode(data) {
+    if (data.instruct !== undefined) {
+        instruct_presets = data.instruct;
+    }
+
+    migrateInstructModeSettings(power_user.instruct);
+    syncInstructModeDom();
 }
 
 /**
@@ -187,7 +201,15 @@ export function selectContextPreset(preset, { quiet = false, isAuto = false } = 
 
     // If context template is not already selected, select it
     if (preset !== power_user.context.preset) {
-        $('#context_presets').val(preset).trigger('change');
+        if (isDrawerHydrated('AdvancedFormatting')) {
+            $('#context_presets').val(preset).trigger('change');
+        } else {
+            const found = context_presets.find(x => x.name === preset);
+            if (found) {
+                power_user.context.preset = preset;
+                Object.assign(power_user.context, found);
+            }
+        }
         !quiet && toastr.info(`Context Template: "${preset}" ${isAuto ? 'auto-' : ''}selected`);
     }
 
@@ -212,7 +234,20 @@ export function selectInstructPreset(preset, { quiet = false, isAuto = false } =
 
     // If instruct preset is not already selected, select it
     if (preset !== power_user.instruct.preset) {
-        $('#instruct_presets').val(preset).trigger('change');
+        if (isDrawerHydrated('AdvancedFormatting')) {
+            $('#instruct_presets').val(preset).trigger('change');
+        } else {
+            const found = instruct_presets.find(x => x.name === preset);
+            if (found) {
+                migrateInstructModeSettings(found);
+                power_user.instruct.preset = String(preset);
+                controls.forEach(control => {
+                    if (found[control.property] !== undefined) {
+                        power_user.instruct[control.property] = found[control.property];
+                    }
+                });
+            }
+        }
         !quiet && toastr.info(`Instruct Template: "${preset}" ${isAuto ? 'auto-' : ''}selected`);
     }
 
@@ -800,87 +835,91 @@ export function getInstructMacros(env, settings = power_user) {
 }
 
 jQuery(() => {
-    $('#instruct_system_same_as_user').on('input', function () {
-        const state = !!$(this).prop('checked');
-        if (state) {
-            $('#instruct_system_sequence_block').addClass('disabled');
-            $('#instruct_system_suffix_block').addClass('disabled');
-            $('#instruct_system_sequence').prop('readOnly', true);
-            $('#instruct_system_suffix').prop('readOnly', true);
-        } else {
-            $('#instruct_system_sequence_block').removeClass('disabled');
-            $('#instruct_system_suffix_block').removeClass('disabled');
-            $('#instruct_system_sequence').prop('readOnly', false);
-            $('#instruct_system_suffix').prop('readOnly', false);
-        }
+    onDrawerHydrated('AdvancedFormatting', () => {
+        $('#instruct_system_same_as_user').on('input', function () {
+            const state = !!$(this).prop('checked');
+            if (state) {
+                $('#instruct_system_sequence_block').addClass('disabled');
+                $('#instruct_system_suffix_block').addClass('disabled');
+                $('#instruct_system_sequence').prop('readOnly', true);
+                $('#instruct_system_suffix').prop('readOnly', true);
+            } else {
+                $('#instruct_system_sequence_block').removeClass('disabled');
+                $('#instruct_system_suffix_block').removeClass('disabled');
+                $('#instruct_system_sequence').prop('readOnly', false);
+                $('#instruct_system_suffix').prop('readOnly', false);
+            }
 
-    });
+        });
 
-    $('#instruct_enabled').on('change', function () {
-        //color toggle for the main switch
-        $('#instruct_enabled').parent().find('i').toggleClass('toggleEnabled', !!power_user.instruct.enabled);
-        $('#instructSettingsBlock, #InstructSequencesColumn').toggleClass('disabled', !power_user.instruct.enabled);
+        $('#instruct_enabled').on('change', function () {
+            //color toggle for the main switch
+            $('#instruct_enabled').parent().find('i').toggleClass('toggleEnabled', !!power_user.instruct.enabled);
+            $('#instructSettingsBlock, #InstructSequencesColumn').toggleClass('disabled', !power_user.instruct.enabled);
 
-        if (!power_user.instruct.bind_to_context) {
-            return;
-        }
+            if (!power_user.instruct.bind_to_context) {
+                return;
+            }
 
-        // When instruct mode gets enabled, select context template matching selected instruct preset
-        if (power_user.instruct.enabled) {
-            selectMatchingContextTemplate(power_user.instruct.preset);
-        }
-    });
+            // When instruct mode gets enabled, select context template matching selected instruct preset
+            if (power_user.instruct.enabled) {
+                selectMatchingContextTemplate(power_user.instruct.preset);
+            }
+        });
 
-    $('#instruct_derived').on('change', function () {
-        $('#instruct_derived').parent().find('i').toggleClass('toggleEnabled', !!power_user.instruct_derived);
-    });
+        $('#instruct_derived').on('change', function () {
+            $('#instruct_derived').parent().find('i').toggleClass('toggleEnabled', !!power_user.instruct_derived);
+        });
 
-    $('#instruct_bind_to_context').on('change', function () {
-        $('#instruct_bind_to_context').parent().find('i').toggleClass('toggleEnabled', !!power_user.instruct.bind_to_context);
-    });
+        $('#instruct_bind_to_context').on('change', function () {
+            $('#instruct_bind_to_context').parent().find('i').toggleClass('toggleEnabled', !!power_user.instruct.bind_to_context);
+        });
 
-    $('#instruct_presets').on('change', function () {
-        const name = String($(this).find(':selected').val());
-        const preset = instruct_presets.find(x => x.name === name);
+        $('#instruct_presets').on('change', function () {
+            const name = String($(this).find(':selected').val());
+            const preset = instruct_presets.find(x => x.name === name);
 
-        if (!preset) {
-            return;
-        }
+            if (!preset) {
+                return;
+            }
 
-        migrateInstructModeSettings(preset);
+            migrateInstructModeSettings(preset);
 
-        power_user.instruct.preset = String(name);
-        controls.forEach(control => {
-            if (preset[control.property] !== undefined) {
-                power_user.instruct[control.property] = preset[control.property];
-                const $element = $(`#${control.id}`);
+            power_user.instruct.preset = String(name);
+            controls.forEach(control => {
+                if (preset[control.property] !== undefined) {
+                    power_user.instruct[control.property] = preset[control.property];
+                    const $element = $(`#${control.id}`);
 
-                if (control.isCheckbox) {
-                    $element.prop('checked', power_user.instruct[control.property]).trigger('input');
-                } else if ($element.is('select')) {
-                    const value = power_user.instruct[control.property];
-                    $element.val(value);
-                    $element.filter(`[value="${value}"]`).prop('checked', true).trigger('input');
-                } else {
-                    $element.val(power_user.instruct[control.property]);
-                    $element.trigger('input');
+                    if (control.isCheckbox) {
+                        $element.prop('checked', power_user.instruct[control.property]).trigger('input');
+                    } else if ($element.is('select')) {
+                        const value = power_user.instruct[control.property];
+                        $element.val(value);
+                        $element.filter(`[value="${value}"]`).prop('checked', true).trigger('input');
+                    } else {
+                        $element.val(power_user.instruct[control.property]);
+                        $element.trigger('input');
+                    }
                 }
+            });
+
+            if (power_user.instruct.bind_to_context) {
+                // Select matching context template
+                selectMatchingContextTemplate(name);
             }
+
+            updateBindModelTemplatesState();
         });
 
-        if (power_user.instruct.bind_to_context) {
-            // Select matching context template
-            selectMatchingContextTemplate(name);
+        if (!CSS.supports('field-sizing', 'content')) {
+            $('#InstructSequencesColumn details').on('toggle', function () {
+                if ($(this).prop('open')) {
+                    resetScrollHeight($(this).find('textarea'));
+                }
+            });
         }
 
-        updateBindModelTemplatesState();
+        syncInstructModeDom();
     });
-
-    if (!CSS.supports('field-sizing', 'content')) {
-        $('#InstructSequencesColumn details').on('toggle', function () {
-            if ($(this).prop('open')) {
-                resetScrollHeight($(this).find('textarea'));
-            }
-        });
-    }
 });

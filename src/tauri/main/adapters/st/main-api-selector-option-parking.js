@@ -3,6 +3,7 @@
 import { eventSource, event_types } from '../../../../scripts/events.js';
 import { getActiveIosPolicyCapabilities } from '../../../../scripts/tauritavern/ios-policy.js';
 import { translateSillyTavern } from './sillytavern-i18n.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../../services/drawer-runtime/drawer-hydrator.js';
 
 const CHAT_COMPLETION_API = 'openai';
 const TEXT_COMPLETION_API = 'textgenerationwebui';
@@ -11,6 +12,8 @@ const HORDE_API = 'koboldhorde';
 const REMOVED_MAIN_API_LABELS = {
     novel: 'NovelAI',
     kobold: 'KoboldAI',
+    textgenerationwebui: 'Text Completion',
+    koboldhorde: 'KoboldAI Horde',
 };
 
 /** @type {boolean} */
@@ -50,6 +53,9 @@ function getAvailableMainApis() {
  * @param {Set<string>} available
  */
 function parkUnavailableOptions(available) {
+    if (!isDrawerHydrated('rm_api_block')) {
+        return;
+    }
     const select = mustGetMainApiSelect();
     parkedOptions ??= document.createDocumentFragment();
 
@@ -110,5 +116,8 @@ export function installMainApiOptionParking() {
     installed = true;
 
     eventSource.on(event_types.SETTINGS_LOADED_BEFORE, selectAvailableMainApi);
+    onDrawerHydrated('rm_api_block', () => {
+        parkUnavailableOptions(getAvailableMainApis());
+    });
     syncMainApiOptionParking();
 }

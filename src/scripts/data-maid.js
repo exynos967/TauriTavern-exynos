@@ -4,6 +4,7 @@ import { t } from './i18n.js';
 import { callGenericPopup, Popup, POPUP_TYPE } from './popup.js';
 import { renderTemplateAsync } from './templates.js';
 import { humanFileSize, timestampToMoment } from './utils.js';
+import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 /**
  * @typedef {object} DataMaidReportResult
@@ -394,11 +395,13 @@ class DataMaidDialog {
 }
 
 export function initDataMaid() {
-    const dataMaidButton = document.getElementById('data_maid_button');
-    if (!dataMaidButton) {
-        console.warn('Data Maid button not found');
-        return;
-    }
+    onDrawerHydrated('user-settings-block', () => {
+        const dataMaidButton = document.getElementById('data_maid_button');
+        if (!dataMaidButton) {
+            console.warn('Data Maid button not found');
+            return;
+        }
 
-    dataMaidButton.addEventListener('click', () => new DataMaidDialog().open());
+        dataMaidButton.addEventListener('click', () => new DataMaidDialog().open());
+    });
 }

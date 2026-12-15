@@ -11,14 +11,15 @@ import { enumTypes, SlashCommandEnumValue } from './slash-commands/SlashCommandE
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { renderTemplateAsync } from './templates.js';
 import { isTrueBoolean, resetScrollHeight } from './utils.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 export let system_prompts = [];
 
-const $enabled = $('#sysprompt_enabled');
-const $select = $('#sysprompt_select');
-const $content = $('#sysprompt_content');
-const $postHistory = $('#sysprompt_post_history');
-const $contentBlock = $('#SystemPromptBlock');
+const getEnabled = () => $('#sysprompt_enabled');
+const getSelect = () => $('#sysprompt_select');
+const getContent = () => $('#sysprompt_content');
+const getPostHistory = () => $('#sysprompt_post_history');
+const getContentBlock = () => $('#SystemPromptBlock');
 
 async function migrateSystemPromptFromInstructMode() {
     if ('system_prompt' in power_user.instruct) {
@@ -47,13 +48,18 @@ async function migrateSystemPromptFromInstructMode() {
  * Loads sysprompt settings from the given data object.
  * @param {object} data Settings data object.
  */
-export async function loadSystemPrompts(data) {
-    if (data.sysprompt !== undefined) {
-        system_prompts = data.sysprompt;
+async function syncSystemPromptDom() {
+    if (!isDrawerHydrated('AdvancedFormatting')) {
+        return;
     }
 
-    await migrateSystemPromptFromInstructMode();
+    const $select = getSelect();
+    const $enabled = getEnabled();
+    const $content = getContent();
+    const $postHistory = getPostHistory();
+
     toggleSystemPromptDisabledControls();
+    $select.empty();
 
     for (const prompt of system_prompts) {
         $('<option>').val(prompt.name).text(prompt.name).appendTo($select);
@@ -66,6 +72,15 @@ export async function loadSystemPrompts(data) {
     if (!CSS.supports('field-sizing', 'content')) {
         await resetScrollHeight($content);
     }
+}
+
+export async function loadSystemPrompts(data) {
+    if (data.sysprompt !== undefined) {
+        system_prompts = data.sysprompt;
+    }
+
+    await migrateSystemPromptFromInstructMode();
+    await syncSystemPromptDom();
 }
 
 /**
@@ -96,8 +111,8 @@ export async function checkForSystemPromptInInstructTemplate(name, template) {
 }
 
 function toggleSystemPromptDisabledControls() {
-    $enabled.parent().find('i').toggleClass('toggleEnabled', !!power_user.sysprompt.enabled);
-    $contentBlock.toggleClass('disabled', !power_user.sysprompt.enabled);
+    getEnabled().parent().find('i').toggleClass('toggleEnabled', !!power_user.sysprompt.enabled);
+    getContentBlock().toggleClass('disabled', !power_user.sysprompt.enabled);
 }
 
 /**
@@ -107,7 +122,7 @@ function toggleSystemPromptDisabledControls() {
  */
 function setSystemPromptStateCallback(state) {
     power_user.sysprompt.enabled = state;
-    $enabled.prop('checked', state);
+    getEnabled().prop('checked', state);
     toggleSystemPromptDisabledControls();
     saveSettingsDebounced();
     return '';
@@ -148,49 +163,69 @@ function selectSystemPromptCallback(args, name) {
         foundName = result[0].item;
     }
 
-    $select.val(foundName).trigger('change');
+    if (isDrawerHydrated('AdvancedFormatting')) {
+        getSelect().val(foundName).trigger('change');
+    } else {
+        const prompt = system_prompts.find(p => p.name === foundName);
+        if (prompt) {
+            power_user.sysprompt.enabled = true;
+            power_user.sysprompt.name = foundName;
+            power_user.sysprompt.content = prompt.content || '';
+            power_user.sysprompt.post_history = prompt.post_history || '';
+            saveSettingsDebounced();
+        }
+    }
     !quiet && toastr.success(`System prompt "${foundName}" selected`);
     return foundName;
 }
 
 export function initSystemPrompts() {
-    $enabled.on('input', function () {
-        power_user.sysprompt.enabled = !!$(this).prop('checked');
-        toggleSystemPromptDisabledControls();
-        saveSettingsDebounced();
-    });
+    onDrawerHydrated('AdvancedFormatting', () => {
+        const $enabled = getEnabled();
+        const $select = getSelect();
+        const $content = getContent();
+        const $postHistory = getPostHistory();
 
-    $select.on('change', async function () {
-        if (!power_user.sysprompt.enabled) {
-            $enabled.prop('checked', true).trigger('input');
-        }
+        $enabled.on('input', function () {
+            power_user.sysprompt.enabled = !!$(this).prop('checked');
+            toggleSystemPromptDisabledControls();
+            saveSettingsDebounced();
+        });
 
-        const name = String($(this).val());
-        const prompt = system_prompts.find(p => p.name === name);
-        if (prompt) {
-            $content.val(prompt.content || '');
-            $postHistory.val(prompt.post_history || '');
-
-            if (!CSS.supports('field-sizing', 'content')) {
-                await resetScrollHeight($content);
-                await resetScrollHeight($postHistory);
+        $select.on('change', async function () {
+            if (!power_user.sysprompt.enabled) {
+                $enabled.prop('checked', true).trigger('input');
             }
 
-            power_user.sysprompt.name = name;
-            power_user.sysprompt.content = prompt.content || '';
-            power_user.sysprompt.post_history = prompt.post_history || '';
-        }
-        saveSettingsDebounced();
-    });
+            const name = String($(this).val());
+            const prompt = system_prompts.find(p => p.name === name);
+            if (prompt) {
+                $content.val(prompt.content || '');
+                $postHistory.val(prompt.post_history || '');
 
-    $content.on('input', function () {
-        power_user.sysprompt.content = String($(this).val());
-        saveSettingsDebounced();
-    });
+                if (!CSS.supports('field-sizing', 'content')) {
+                    await resetScrollHeight($content);
+                    await resetScrollHeight($postHistory);
+                }
 
-    $postHistory.on('input', function () {
-        power_user.sysprompt.post_history = String($(this).val());
-        saveSettingsDebounced();
+                power_user.sysprompt.name = name;
+                power_user.sysprompt.content = prompt.content || '';
+                power_user.sysprompt.post_history = prompt.post_history || '';
+            }
+            saveSettingsDebounced();
+        });
+
+        $content.on('input', function () {
+            power_user.sysprompt.content = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+        $postHistory.on('input', function () {
+            power_user.sysprompt.post_history = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+        void syncSystemPromptDom();
     });
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({

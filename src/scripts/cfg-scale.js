@@ -12,6 +12,7 @@ import { selected_group } from './group-chats.js';
 import { getCharaFilename, delay, toggleDrawer } from './utils.js';
 import { isInlineDrawerOpen } from './drawers.js';
 import { power_user } from './power-user.js';
+import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const extensionName = 'cfg';
 const defaultSettings = {
@@ -112,11 +113,13 @@ function setChatCfg(tempValue, setting) {
 }
 
 // TODO: Only change CFG when character is selected
-function onCfgMenuItemClick() {
+async function onCfgMenuItemClick() {
     if (!selected_group && this_chid === undefined) {
         toastr.warning('Select a character before trying to configure CFG', '', { timeOut: 2000 });
         return;
     }
+
+    await ensureDrawerHydrated('movingDivs');
 
     //show CFG config if it's hidden
     if ($('#cfgConfig').css('display') !== 'flex') {
@@ -153,6 +156,9 @@ function onCfgMenuItemClick() {
 }
 
 async function onChatChanged() {
+    if (!isDrawerHydrated('movingDivs')) {
+        return;
+    }
     loadSettings();
     await modifyCharaHtml();
 }
@@ -212,6 +218,16 @@ function loadSettings() {
     }
 }
 
+function syncGlobalCfgDom() {
+    if (!isDrawerHydrated('movingDivs') || !extension_settings.cfg?.global) {
+        return;
+    }
+    $('#global_cfg_guidance_scale').val(extension_settings.cfg.global.guidance_scale);
+    $('#global_cfg_guidance_scale_counter').val(extension_settings.cfg.global.guidance_scale.toFixed(2));
+    $('#global_cfg_negative_prompt').val(extension_settings.cfg.global.negative_prompt);
+    $('#global_cfg_positive_prompt').val(extension_settings.cfg.global.positive_prompt);
+}
+
 // Load initial extension settings
 async function initialLoadSettings() {
     // Create the settings if they don't exist
@@ -222,10 +238,7 @@ async function initialLoadSettings() {
     }
 
     // Set global CFG values on load
-    $('#global_cfg_guidance_scale').val(extension_settings.cfg.global.guidance_scale);
-    $('#global_cfg_guidance_scale_counter').val(extension_settings.cfg.global.guidance_scale.toFixed(2));
-    $('#global_cfg_negative_prompt').val(extension_settings.cfg.global.negative_prompt);
-    $('#global_cfg_positive_prompt').val(extension_settings.cfg.global.positive_prompt);
+    syncGlobalCfgDom();
 }
 
 function migrateSettings() {
@@ -273,100 +286,106 @@ function migrateSettings() {
 
 // This function is called when the extension is loaded
 export function initCfg() {
-    $('#CFGClose').on('click', function () {
-        $('#cfgConfig').transition({
-            opacity: 0,
-            duration: animation_duration,
-            easing: 'ease-in-out',
-        });
-        setTimeout(function () { $('#cfgConfig').hide(); }, animation_duration);
-    });
-
-    $('#chat_cfg_guidance_scale').on('input', function () {
-        const numberValue = Number($(this).val());
-        const success = setChatCfg(numberValue, settingType.guidance_scale);
-        if (success) {
-            $('#chat_cfg_guidance_scale_counter').val(numberValue.toFixed(2));
-        }
-    });
-
-    $('#chat_cfg_negative_prompt').on('input', function () {
-        setChatCfg($(this).val(), settingType.negative_prompt);
-    });
-
-    $('#chat_cfg_positive_prompt').on('input', function () {
-        setChatCfg($(this).val(), settingType.positive_prompt);
-    });
-
-    $('#chara_cfg_guidance_scale').on('input', function () {
-        const value = $(this).val();
-        const success = setCharCfg(value, settingType.guidance_scale);
-        if (success) {
-            $('#chara_cfg_guidance_scale_counter').val(Number(value).toFixed(2));
-        }
-    });
-
-    $('#chara_cfg_negative_prompt').on('input', function () {
-        setCharCfg($(this).val(), settingType.negative_prompt);
-    });
-
-    $('#chara_cfg_positive_prompt').on('input', function () {
-        setCharCfg($(this).val(), settingType.positive_prompt);
-    });
-
-    $('#global_cfg_guidance_scale').on('input', function () {
-        extension_settings.cfg.global.guidance_scale = Number($(this).val());
-        $('#global_cfg_guidance_scale_counter').val(extension_settings.cfg.global.guidance_scale.toFixed(2));
-        saveSettingsDebounced();
-    });
-
-    $('#global_cfg_negative_prompt').on('input', function () {
-        extension_settings.cfg.global.negative_prompt = $(this).val();
-        saveSettingsDebounced();
-    });
-
-    $('#global_cfg_positive_prompt').on('input', function () {
-        extension_settings.cfg.global.positive_prompt = $(this).val();
-        saveSettingsDebounced();
-    });
-
-    $('input[name="cfg_prompt_combine"]').on('input', function () {
-        const values = $('#cfgConfig').find('input[name="cfg_prompt_combine"]')
-            .filter(':checked')
-            .map(function () { return Number($(this).val()); })
-            .get()
-            .filter((e) => !Number.isNaN(e)) || [];
-
-        chat_metadata[metadataKeys.prompt_combine] = values;
-        saveMetadataDebounced();
-    });
-
-    $('#cfg_prompt_insertion_depth').on('input', function () {
-        chat_metadata[metadataKeys.prompt_insertion_depth] = Number($(this).val());
-        saveMetadataDebounced();
-    });
-
-    $('#cfg_prompt_separator').on('input', function () {
-        chat_metadata[metadataKeys.prompt_separator] = $(this).val();
-        saveMetadataDebounced();
-    });
-
-    $('#groupchat_cfg_use_chara').on('input', function () {
-        const checked = !!$(this).prop('checked');
-        chat_metadata[metadataKeys.groupchat_individual_chars] = checked;
-
-        if (checked) {
-            toastr.info('You can edit character CFG values in their respective character chats.');
-        }
-
-        saveMetadataDebounced();
-    });
-
     initialLoadSettings();
 
     if (extension_settings.cfg) {
         migrateSettings();
     }
+
+    onDrawerHydrated('movingDivs', () => {
+        $('#CFGClose').on('click', function () {
+            $('#cfgConfig').transition({
+                opacity: 0,
+                duration: animation_duration,
+                easing: 'ease-in-out',
+            });
+            setTimeout(function () { $('#cfgConfig').hide(); }, animation_duration);
+        });
+
+        $('#chat_cfg_guidance_scale').on('input', function () {
+            const numberValue = Number($(this).val());
+            const success = setChatCfg(numberValue, settingType.guidance_scale);
+            if (success) {
+                $('#chat_cfg_guidance_scale_counter').val(numberValue.toFixed(2));
+            }
+        });
+
+        $('#chat_cfg_negative_prompt').on('input', function () {
+            setChatCfg($(this).val(), settingType.negative_prompt);
+        });
+
+        $('#chat_cfg_positive_prompt').on('input', function () {
+            setChatCfg($(this).val(), settingType.positive_prompt);
+        });
+
+        $('#chara_cfg_guidance_scale').on('input', function () {
+            const value = $(this).val();
+            const success = setCharCfg(value, settingType.guidance_scale);
+            if (success) {
+                $('#chara_cfg_guidance_scale_counter').val(Number(value).toFixed(2));
+            }
+        });
+
+        $('#chara_cfg_negative_prompt').on('input', function () {
+            setCharCfg($(this).val(), settingType.negative_prompt);
+        });
+
+        $('#chara_cfg_positive_prompt').on('input', function () {
+            setCharCfg($(this).val(), settingType.positive_prompt);
+        });
+
+        $('#global_cfg_guidance_scale').on('input', function () {
+            extension_settings.cfg.global.guidance_scale = Number($(this).val());
+            $('#global_cfg_guidance_scale_counter').val(extension_settings.cfg.global.guidance_scale.toFixed(2));
+            saveSettingsDebounced();
+        });
+
+        $('#global_cfg_negative_prompt').on('input', function () {
+            extension_settings.cfg.global.negative_prompt = $(this).val();
+            saveSettingsDebounced();
+        });
+
+        $('#global_cfg_positive_prompt').on('input', function () {
+            extension_settings.cfg.global.positive_prompt = $(this).val();
+            saveSettingsDebounced();
+        });
+
+        $('input[name="cfg_prompt_combine"]').on('input', function () {
+            const values = $('#cfgConfig').find('input[name="cfg_prompt_combine"]')
+                .filter(':checked')
+                .map(function () { return Number($(this).val()); })
+                .get()
+                .filter((e) => !Number.isNaN(e)) || [];
+
+            chat_metadata[metadataKeys.prompt_combine] = values;
+            saveMetadataDebounced();
+        });
+
+        $('#cfg_prompt_insertion_depth').on('input', function () {
+            chat_metadata[metadataKeys.prompt_insertion_depth] = Number($(this).val());
+            saveMetadataDebounced();
+        });
+
+        $('#cfg_prompt_separator').on('input', function () {
+            chat_metadata[metadataKeys.prompt_separator] = $(this).val();
+            saveMetadataDebounced();
+        });
+
+        $('#groupchat_cfg_use_chara').on('input', function () {
+            const checked = !!$(this).prop('checked');
+            chat_metadata[metadataKeys.groupchat_individual_chars] = checked;
+
+            if (checked) {
+                toastr.info('You can edit character CFG values in their respective character chats.');
+            }
+
+            saveMetadataDebounced();
+        });
+
+        syncGlobalCfgDom();
+        loadSettings();
+        void modifyCharaHtml();
+    });
 
     $('#option_toggle_CFG').on('click', onCfgMenuItemClick);
 

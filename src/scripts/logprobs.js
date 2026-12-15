@@ -15,10 +15,11 @@ import { decodeTextTokens, getTokenizerBestMatch } from './tokenizers.js';
 import { power_user } from './power-user.js';
 import { callGenericPopup, POPUP_TYPE } from './popup.js';
 import { t } from './i18n.js';
+import { ensureDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const TINTS = 4;
 const MAX_MESSAGE_LOGPROBS = 100;
-const REROLL_BUTTON = $('#logprobsReroll');
+const getRerollButton = () => $('#logprobsReroll');
 
 /**
  * Tuple of a candidate token and its logarithm of probability of being chosen
@@ -99,10 +100,11 @@ function renderAlternativeTokensView() {
 
     const prefix = continueFrom || '';
     const tokenSpans = [];
-    REROLL_BUTTON.toggle(!!prefix);
+    const rerollButton = getRerollButton();
+    rerollButton.toggle(!!prefix);
 
     if (prefix) {
-        REROLL_BUTTON.off('click').on('click', () => onPrefixClicked(prefix.length));
+        rerollButton.off('click').on('click', () => onPrefixClicked(prefix.length));
 
         let cumulativeOffset = 0;
         const words = prefix.split(/\s+/);
@@ -329,7 +331,8 @@ function addGeneration(prompt) {
  * the logprobs view, such as clicking the Token Probabilities menu item or the
  * close button.
  */
-function onToggleLogprobsPanel() {
+async function onToggleLogprobsPanel() {
+    await ensureDrawerHydrated('movingDivs');
     const logprobsViewer = $('#logprobsViewer');
 
     // largely copied from CFGScale toggle
@@ -601,9 +604,11 @@ function convertTokenIdLogprobsToText(input) {
 }
 
 export function initLogprobs() {
-    REROLL_BUTTON.hide();
     const debouncedRender = debounce(renderAlternativeTokensView);
-    $('#logprobsViewerClose').on('click', onToggleLogprobsPanel);
+    onDrawerHydrated('movingDivs', () => {
+        getRerollButton().hide();
+        $('#logprobsViewerClose').on('click', onToggleLogprobsPanel);
+    });
     $('#option_toggle_logprobs').on('click', onToggleLogprobsPanel);
     eventSource.on(event_types.CHAT_CHANGED, debouncedRender);
     eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, debouncedRender);

@@ -1,5 +1,7 @@
 import { getActiveIosPolicyActivationReport } from './ios-policy.js';
 import { syncMainApiOptionParking } from '../../tauri/main/adapters/st/main-api-selector-option-parking.js';
+import { resolveTemplateContainer } from '../templates.js';
+import { onDrawerHydrated } from '../../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const STYLE_ID = 'tt-ios-policy-ui-projection';
 
@@ -94,68 +96,80 @@ export function applyIosPolicyUiProjection() {
         }
 
         const onboardingTemplate = document.getElementById('onboarding_template');
-        const onboardingScope = onboardingTemplate instanceof HTMLTemplateElement
-            ? onboardingTemplate.content
-            : document;
-        const onboardingRoot = onboardingTemplate instanceof HTMLTemplateElement
-            ? requireElement('.onboarding', onboardingScope)
+        const resolvedOnboardingTemplate = resolveTemplateContainer(onboardingTemplate);
+        const onboardingRoot = resolvedOnboardingTemplate
+            ? requireElement('.onboarding', resolvedOnboardingTemplate.content)
             : requireElement('#onboarding_template .onboarding');
         hideElement(requireElement('ul.justifyLeft.marginTopBot5', onboardingRoot));
         hideElement(requireElement('.textAlignCenter', onboardingRoot));
     }
 
     if (caps.prompts?.nsfw_prompt === false) {
-        const textarea = requireElement('#nsfw_prompt_quick_edit_textarea');
-        const container = textarea.closest('.range-block');
-        if (!(container instanceof HTMLElement)) {
-            throw new Error('[TauriTavern][iOSPolicy] NSFW prompt container not found');
-        }
-        hideElement(container);
+        onDrawerHydrated('left-nav-panel', () => {
+            const textarea = requireElement('#nsfw_prompt_quick_edit_textarea');
+            const container = textarea.closest('.range-block');
+            if (!(container instanceof HTMLElement)) {
+                throw new Error('[TauriTavern][iOSPolicy] NSFW prompt container not found');
+            }
+            hideElement(container);
+        });
     }
 
     if (caps.prompts?.jailbreak_prompt === false) {
-        const textarea = requireElement('#jailbreak_prompt_quick_edit_textarea');
-        const container = textarea.closest('.range-block');
-        if (!(container instanceof HTMLElement)) {
-            throw new Error('[TauriTavern][iOSPolicy] Jailbreak prompt container not found');
-        }
-        hideElement(container);
+        onDrawerHydrated('left-nav-panel', () => {
+            const textarea = requireElement('#jailbreak_prompt_quick_edit_textarea');
+            const container = textarea.closest('.range-block');
+            if (!(container instanceof HTMLElement)) {
+                throw new Error('[TauriTavern][iOSPolicy] Jailbreak prompt container not found');
+            }
+            hideElement(container);
+        });
 
-        const preferJailbreak = requireElement('#prefer_character_jailbreak');
-        const label = preferJailbreak.closest('label');
-        if (!(label instanceof HTMLElement)) {
-            throw new Error('[TauriTavern][iOSPolicy] Jailbreak preference label not found');
-        }
-        hideElement(label);
+        onDrawerHydrated('user-settings-block', () => {
+            const preferJailbreak = requireElement('#prefer_character_jailbreak');
+            const label = preferJailbreak.closest('label');
+            if (!(label instanceof HTMLElement)) {
+                throw new Error('[TauriTavern][iOSPolicy] Jailbreak preference label not found');
+            }
+            hideElement(label);
+        });
     }
 
     if (caps.llm?.endpoint_overrides === false) {
-        const reverseProxyUrl = requireElement('#openai_reverse_proxy');
-        const reverseProxyDrawer = reverseProxyUrl.closest('.inline-drawer');
-        if (!(reverseProxyDrawer instanceof HTMLElement)) {
-            throw new Error('[TauriTavern][iOSPolicy] Reverse proxy drawer not found');
-        }
-        hideElement(reverseProxyDrawer);
-        hideElement(requireElement('#ReverseProxyWarningMessage'));
-        hideElement(requireElement('#ReverseProxyWarningMessage2'));
-        hideElement(requireElement('#custom_form'));
+        onDrawerHydrated('rm_api_block', () => {
+            const reverseProxyUrl = requireElement('#openai_reverse_proxy');
+            const reverseProxyDrawer = reverseProxyUrl.closest('.inline-drawer');
+            if (!(reverseProxyDrawer instanceof HTMLElement)) {
+                throw new Error('[TauriTavern][iOSPolicy] Reverse proxy drawer not found');
+            }
+            hideElement(reverseProxyDrawer);
+            hideElement(requireElement('#ReverseProxyWarningMessage'));
+            hideElement(requireElement('#ReverseProxyWarningMessage2'));
+            hideElement(requireElement('#custom_form'));
+        });
     }
 
     if (caps.llm?.chat_completion_features?.web_search === false) {
-        const checkbox = requireElement('#openai_enable_web_search');
-        const container = checkbox.closest('.range-block');
-        if (!(container instanceof HTMLElement)) {
-            throw new Error('[TauriTavern][iOSPolicy] Web search settings container not found');
-        }
-        hideElement(container);
+        onDrawerHydrated('left-nav-panel', () => {
+            const checkbox = requireElement('#openai_enable_web_search');
+            const container = checkbox.closest('.range-block');
+            if (!(container instanceof HTMLElement)) {
+                throw new Error('[TauriTavern][iOSPolicy] Web search settings container not found');
+            }
+            hideElement(container);
+        });
     }
 
     if (caps.llm?.chat_completion_features?.request_images === false) {
-        hideElement(requireElement('#request_images_block'));
+        onDrawerHydrated('left-nav-panel', () => {
+            hideElement(requireElement('#request_images_block'));
+        });
     }
 
     if (caps.ai?.image_generation === false) {
-        hideElement(requireElement('#bg_chat_hint'));
+        onDrawerHydrated('Backgrounds', () => {
+            hideElement(requireElement('#bg_chat_hint'));
+        });
     }
 
     syncMainApiOptionParking();

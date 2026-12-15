@@ -373,14 +373,6 @@ function addLanguagesToDropdown() {
     if (uiSelect instanceof HTMLSelectElement) {
         populateLanguageSelect(uiSelect);
     }
-
-    const onboardingTpl = document.getElementById('onboarding_template');
-    const onboardingSelect = onboardingTpl instanceof HTMLTemplateElement
-        ? onboardingTpl.content.querySelector('#onboarding_ui_language_select')
-        : document.getElementById('onboarding_ui_language_select');
-    if (onboardingSelect instanceof HTMLSelectElement) {
-        populateLanguageSelect(onboardingSelect);
-    }
 }
 
 export async function initLocales() {
@@ -392,6 +384,11 @@ export async function initLocales() {
         listener();
     }
     addLanguagesToDropdown();
+    document.addEventListener('tt-drawer-hydrated', (event) => {
+        if (event instanceof CustomEvent && event.detail?.panelId === 'user-settings-block') {
+            addLanguagesToDropdown();
+        }
+    });
     await updateSecretDisplayAfterLocaleApplied();
 
     $(document).on('change', '#ui_language_select, #onboarding_ui_language_select', async function () {

@@ -36,6 +36,7 @@ import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { t } from './i18n.js';
 import { openWorldInfoEditor, world_names } from './world-info.js';
 import { cloneTemplateElement, renderTemplateAsync } from './templates.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 import { saveMetadataDebounced } from './extensions.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { restorePersonasFromBackup, UNNAMED_PERSONA } from './persona-restore.js';
@@ -310,7 +311,7 @@ export async function getUserAvatars(doRender = true, openPageAt = '') {
         userAvatars = await loadPersonaSnapshot(power_user);
     }
 
-    if (doRender) renderUserAvatars(openPageAt);
+    if (doRender && isDrawerHydrated('PersonaManagement')) renderUserAvatars(openPageAt);
     return userAvatars;
 }
 
@@ -2736,78 +2737,10 @@ function registerPersonaSlashCommands() {
  */
 export async function initPersonas() {
     registerPersonaSlashCommands();
-    $('#persona_delete_button').on('click', deleteUserAvatar);
-    $('#lock_persona_default').on('click', () => togglePersonaLock('default'));
-    $('#lock_user_name').on('click', () => togglePersonaLock('chat'));
-    $('#lock_persona_to_char').on('click', () => togglePersonaLock('character'));
-    $('#create_dummy_persona').on('click', createDummyPersona);
-    $('#persona_description').on('input', onPersonaDescriptionInput);
-    $('#persona_description_position').on('input', onPersonaDescriptionPositionInput);
-    $('#persona_depth_value').on('input', onPersonaDescriptionDepthValueInput);
-    $('#persona_depth_role').on('input', onPersonaDescriptionDepthRoleInput);
-    $('#persona_lore_button').on('click', onPersonaLoreButtonClick);
-    addLongPressEvent('#persona_lore_button', function () {
-        onPersonaLoreButtonClick({ shiftKey: true, altKey: false });
-    });
-    $('#persona-management-dropdown').on('change', async function () {
-        const target = $(this).find(':selected').attr('id');
-        $(this).prop('selectedIndex', 0);
-        switch (target) {
-            case 'persona_lorebook_link':
-                await onPersonaLoreButtonClick({ shiftKey: true, altKey: false });
-                break;
-        }
-    });
-    $('#personas_backup').on('click', onBackupPersonas);
-    $('#personas_restore').on('click', () => $('#personas_restore_input').trigger('click'));
-    $('#personas_restore_input').on('change', onPersonasRestoreInput);
-    $('#persona_sort_order').val(power_user.persona_sort_order).on('input', function () {
-        const value = String($(this).val());
-        // Save sort order, but do not save search sorting, as this is a temporary sorting option
-        if (value !== 'search') power_user.persona_sort_order = value;
-        renderUserAvatars(user_avatar);
-        saveSettingsDebounced();
-    });
-    $('#persona_grid_toggle').on('click', () => {
-        const state = accountStorage.getItem(GRID_STORAGE_KEY) === 'true';
-        accountStorage.setItem(GRID_STORAGE_KEY, String(!state));
-        switchPersonaGridView();
-    });
-
-    const debouncedPersonaSearch = debounce((searchQuery) => {
-        personasFilter.setFilterData(FILTER_TYPES.PERSONA_SEARCH, searchQuery);
-    });
-
-    $('#persona_search_bar').on('input', function () {
-        const searchQuery = String($(this).val());
-        debouncedPersonaSearch(searchQuery);
-    });
-
-    $('#sync_name_button').on('click', syncUserNameToPersona);
-    $('#avatar_upload_file').on('change', changeUserAvatar);
-
     $(document).on('click', '#user_avatar_block .avatar-container', async function () {
         const imgfile = $(this).attr('data-avatar-id');
         await setUserAvatar(imgfile);
     });
-
-    $('#persona_rename_button').on('click', () => renamePersona(user_avatar));
-
-    $('#persona_duplicate_button').on('click', async () => {
-        const avatarId = await duplicatePersona(user_avatar);
-        if (avatarId) document.querySelector(`#user_avatar_block [data-avatar-id="${CSS.escape(avatarId)}"] > .sr-only`)?.focus();
-    });
-
-    $('#persona_set_image_button').on('click', function () {
-        if (!user_avatar) {
-            console.log('no imgfile');
-            return;
-        }
-
-        $('#avatar_upload_overwrite').val(user_avatar);
-        $('#avatar_upload_file').trigger('click');
-    });
-
     $('#char_connections_button').on('click', showCharConnections);
 
     eventSource.on(event_types.CHARACTER_MANAGEMENT_DROPDOWN, (target) => {
@@ -2817,5 +2750,77 @@ export async function initPersonas() {
     });
     eventSource.on(event_types.CHAT_CHANGED, updatePersonaUIStates);
     eventSource.on(event_types.CHAT_CHANGED, loadPersonaForCurrentChat);
-    switchPersonaGridView();
+
+    onDrawerHydrated('PersonaManagement', () => {
+        $('#persona_delete_button').on('click', deleteUserAvatar);
+        $('#lock_persona_default').on('click', () => togglePersonaLock('default'));
+        $('#lock_user_name').on('click', () => togglePersonaLock('chat'));
+        $('#lock_persona_to_char').on('click', () => togglePersonaLock('character'));
+        $('#create_dummy_persona').on('click', createDummyPersona);
+        $('#persona_description').on('input', onPersonaDescriptionInput);
+        $('#persona_description_position').on('input', onPersonaDescriptionPositionInput);
+        $('#persona_depth_value').on('input', onPersonaDescriptionDepthValueInput);
+        $('#persona_depth_role').on('input', onPersonaDescriptionDepthRoleInput);
+        $('#persona_lore_button').on('click', onPersonaLoreButtonClick);
+        addLongPressEvent('#persona_lore_button', function () {
+            onPersonaLoreButtonClick({ shiftKey: true, altKey: false });
+        });
+        $('#persona-management-dropdown').on('change', async function () {
+            const target = $(this).find(':selected').attr('id');
+            $(this).prop('selectedIndex', 0);
+            switch (target) {
+                case 'persona_lorebook_link':
+                    await onPersonaLoreButtonClick({ shiftKey: true, altKey: false });
+                    break;
+            }
+        });
+        $('#personas_backup').on('click', onBackupPersonas);
+        $('#personas_restore').on('click', () => $('#personas_restore_input').trigger('click'));
+        $('#personas_restore_input').on('change', onPersonasRestoreInput);
+        $('#persona_sort_order').val(power_user.persona_sort_order).on('input', function () {
+            const value = String($(this).val());
+            // Save sort order, but do not save search sorting, as this is a temporary sorting option
+            if (value !== 'search') power_user.persona_sort_order = value;
+            renderUserAvatars(user_avatar);
+            saveSettingsDebounced();
+        });
+        $('#persona_grid_toggle').on('click', () => {
+            const state = accountStorage.getItem(GRID_STORAGE_KEY) === 'true';
+            accountStorage.setItem(GRID_STORAGE_KEY, String(!state));
+            switchPersonaGridView();
+        });
+
+        const debouncedPersonaSearch = debounce((searchQuery) => {
+            personasFilter.setFilterData(FILTER_TYPES.PERSONA_SEARCH, searchQuery);
+        });
+
+        $('#persona_search_bar').on('input', function () {
+            const searchQuery = String($(this).val());
+            debouncedPersonaSearch(searchQuery);
+        });
+
+        $('#sync_name_button').on('click', syncUserNameToPersona);
+        $('#avatar_upload_file').on('change', changeUserAvatar);
+        $('#persona_rename_button').on('click', () => renamePersona(user_avatar));
+
+        $('#persona_duplicate_button').on('click', async () => {
+            const avatarId = await duplicatePersona(user_avatar);
+            if (avatarId) document.querySelector(`#user_avatar_block [data-avatar-id="${CSS.escape(avatarId)}"] > .sr-only`)?.focus();
+        });
+
+        $('#persona_set_image_button').on('click', function () {
+            if (!user_avatar) {
+                console.log('no imgfile');
+                return;
+            }
+
+            $('#avatar_upload_overwrite').val(user_avatar);
+            $('#avatar_upload_file').trigger('click');
+        });
+
+        $('#your_name').text(name1);
+        setPersonaDescription();
+        switchPersonaGridView();
+        renderUserAvatars(user_avatar);
+    });
 }

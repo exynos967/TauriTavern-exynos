@@ -33,6 +33,7 @@ import { applySavedModelProviders, getCurrentDreamGenModelTokenizer, getCurrentO
 import { ENCODE_TOKENIZERS, TEXTGEN_TOKENIZERS, TOKENIZER_SUPPORTED_KEY, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
 import { AbortReason } from './util/AbortReason.js';
 import { onlyUnique, arraysEqual, isObject } from './utils.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 export const textgen_types = {
     OOBA: 'ooba',
@@ -327,7 +328,7 @@ export const setting_names = [
     'adaptive_decay',
 ];
 
-const DYNATEMP_BLOCK = document.getElementById('dynatemp_block_ooba');
+const DYNATEMP_SUPPORTED_TYPES = ['ooba', 'mancer', 'koboldcpp', 'tabby', 'llamacpp', 'aphrodite'];
 
 export function validateTextGenUrl() {
     const selector = SERVER_INPUTS[textgenerationwebui_settings.type];
@@ -556,31 +557,33 @@ function calculateLogitBias(settings = null) {
     return result;
 }
 
-export async function loadTextGenSettings(data, loadedSettings, adjustments = []) {
-    await loadApiSelectedSamplers();
-    textgenerationwebui_presets = convertPresets(data.textgenerationwebui_presets);
-    textgenerationwebui_preset_names = data.textgenerationwebui_preset_names ?? [];
-    Object.assign(textgenerationwebui_settings, loadedSettings.textgenerationwebui_settings ?? {});
+let textGenSettingsLoaded = false;
 
-    if (loadedSettings.api_server_textgenerationwebui) {
-        for (const type of Object.keys(SERVER_INPUTS)) {
-            textgenerationwebui_settings.server_urls[type] = loadedSettings.api_server_textgenerationwebui;
-        }
-        delete loadedSettings.api_server_textgenerationwebui;
+function syncTextGenRmApiDom() {
+    if (!textGenSettingsLoaded || !isDrawerHydrated('rm_api_block')) {
+        return;
     }
 
     for (const [type, selector] of Object.entries(SERVER_INPUTS)) {
         const control = $(selector);
-        control.val(textgenerationwebui_settings.server_urls[type] ?? '').on('input', function () {
+        control.val(textgenerationwebui_settings.server_urls[type] ?? '').off('input.ttTextGenUrl').on('input.ttTextGenUrl', function () {
             textgenerationwebui_settings.server_urls[type] = String($(this).val()).trim();
             saveSettingsDebounced();
         });
     }
 
-    if (loadedSettings.api_use_mancer_webui) {
-        textgenerationwebui_settings.type = MANCER;
+    $('#textgen_type').val(textgenerationwebui_settings.type);
+    applySavedModelProviders('#openrouter_providers_text', textgenerationwebui_settings.openrouter_providers);
+    $('#openrouter_quantizations_text').val(textgenerationwebui_settings.openrouter_quantizations).trigger('change');
+    showSamplerControls(textgenerationwebui_settings.type);
+}
+
+function syncTextGenLeftNavDom() {
+    if (!textGenSettingsLoaded || !isDrawerHydrated('left-nav-panel')) {
+        return;
     }
 
+    $('#settings_preset_textgenerationwebui').empty();
     for (const name of textgenerationwebui_preset_names) {
         const option = document.createElement('option');
         option.value = name;
@@ -594,16 +597,54 @@ export async function loadTextGenSettings(data, loadedSettings, adjustments = []
 
     for (const i of setting_names) {
         const value = textgenerationwebui_settings[i];
-        setSettingByName(i, value, adjustments);
+        setSettingByName(i, value, []);
     }
 
-    textgenerationwebui_settings.type = textCompletionTypes.resolve(textgenerationwebui_settings.type);
-    $('#textgen_type').val(textgenerationwebui_settings.type);
-    applySavedModelProviders('#openrouter_providers_text', textgenerationwebui_settings.openrouter_providers);
-    $('#openrouter_quantizations_text').val(textgenerationwebui_settings.openrouter_quantizations).trigger('change');
     showSamplerControls(textgenerationwebui_settings.type);
     BIAS_CACHE.delete(BIAS_KEY);
     displayLogitBias(textgenerationwebui_settings.logit_bias, BIAS_KEY);
+}
+
+export async function loadTextGenSettings(data, loadedSettings, adjustments = []) {
+    await loadApiSelectedSamplers();
+    textgenerationwebui_presets = convertPresets(data.textgenerationwebui_presets);
+    textgenerationwebui_preset_names = data.textgenerationwebui_preset_names ?? [];
+    Object.assign(textgenerationwebui_settings, loadedSettings.textgenerationwebui_settings ?? {});
+
+    if (loadedSettings.api_server_textgenerationwebui) {
+        for (const type of Object.keys(SERVER_INPUTS)) {
+            textgenerationwebui_settings.server_urls[type] = loadedSettings.api_server_textgenerationwebui;
+        }
+        delete loadedSettings.api_server_textgenerationwebui;
+    }
+
+    if (loadedSettings.api_use_mancer_webui) {
+        textgenerationwebui_settings.type = MANCER;
+    }
+
+    textgenerationwebui_settings.type = textCompletionTypes.resolve(textgenerationwebui_settings.type);
+    textGenSettingsLoaded = true;
+
+    if (isDrawerHydrated('left-nav-panel')) {
+        $('#settings_preset_textgenerationwebui').empty();
+        for (const name of textgenerationwebui_preset_names) {
+            const option = document.createElement('option');
+            option.value = name;
+            option.innerText = name;
+            $('#settings_preset_textgenerationwebui').append(option);
+        }
+        if (textgenerationwebui_settings.preset) {
+            $('#settings_preset_textgenerationwebui').val(textgenerationwebui_settings.preset);
+        }
+        for (const i of setting_names) {
+            const value = textgenerationwebui_settings[i];
+            setSettingByName(i, value, adjustments);
+        }
+        showSamplerControls(textgenerationwebui_settings.type);
+        BIAS_CACHE.delete(BIAS_KEY);
+        displayLogitBias(textgenerationwebui_settings.logit_bias, BIAS_KEY);
+    }
+    syncTextGenRmApiDom();
 
     registerDebugFunction('change-mancer-url', 'Change Mancer base URL', 'Change Mancer API server base URL', () => {
         const result = prompt(`Enter Mancer base URL\nDefault: ${MANCER_SERVER_DEFAULT}`, MANCER_SERVER);
@@ -825,171 +866,6 @@ async function getStatusTextgen() {
 }
 
 export function initTextGenSettings() {
-    $('#send_banned_tokens_textgenerationwebui').on('change', function () {
-        const checked = !!$(this).prop('checked');
-        toggleBannedStringsKillSwitch(checked,
-            checked
-                ? t`Banned tokens/strings are being sent in the request.`
-                : t`Banned tokens/strings are NOT being sent in the request.`);
-    });
-
-    initSortableList(document.getElementById('koboldcpp_order'), saveKoboldSamplingOrder);
-
-    $('#koboldcpp_default_order').on('click', function () {
-        textgenerationwebui_settings.sampler_order = KOBOLDCPP_ORDER;
-        sortKoboldItemsByOrder(textgenerationwebui_settings.sampler_order);
-        saveSettingsDebounced();
-    });
-
-    initSortableList(document.getElementById('llamacpp_samplers_sortable'), saveLlamacppSamplingOrder);
-
-    $('#llamacpp_samplers_default_order').on('click', function () {
-        sortLlamacppItemsByOrder(LLAMACPP_DEFAULT_ORDER);
-        textgenerationwebui_settings.samplers = LLAMACPP_DEFAULT_ORDER;
-        console.log('Default samplers order loaded:', textgenerationwebui_settings.samplers);
-        saveSettingsDebounced();
-    });
-
-    initSortableList(document.getElementById('sampler_priority_container'), saveOobaSamplingOrder);
-
-    initSortableList(document.getElementById('sampler_priority_container_aphrodite'), saveAphroditeSamplingOrder);
-
-    $('#tabby_json_schema').on('input', function () {
-        const json_schema_string = String($(this).val());
-
-        if (json_schema_string) {
-            try {
-                textgenerationwebui_settings.json_schema = JSON.parse(json_schema_string);
-            } catch {
-                textgenerationwebui_settings.json_schema = null;
-            }
-        } else {
-            textgenerationwebui_settings.json_schema = null;
-        }
-
-        saveSettingsDebounced();
-    });
-
-    $('#textgenerationwebui_default_order').on('click', function () {
-        sortOobaItemsByOrder(OOBA_DEFAULT_ORDER);
-        textgenerationwebui_settings.sampler_priority = OOBA_DEFAULT_ORDER;
-        console.log('Default samplers order loaded:', textgenerationwebui_settings.sampler_priority);
-        saveSettingsDebounced();
-    });
-
-    $('#aphrodite_default_order').on('click', function () {
-        sortAphroditeItemsByOrder(APHRODITE_DEFAULT_ORDER);
-        textgenerationwebui_settings.samplers_priorities = APHRODITE_DEFAULT_ORDER;
-        console.log('Default samplers order loaded:', textgenerationwebui_settings.samplers_priorities);
-        saveSettingsDebounced();
-    });
-
-    $('#textgen_type').on('change', function () {
-        const type = String($(this).val());
-        textgenerationwebui_settings.type = type;
-
-        if ([VLLM, APHRODITE, INFERMATICAI].includes(textgenerationwebui_settings.type)) {
-            $('#mirostat_mode_textgenerationwebui').attr('step', 2); //Aphro disallows mode 1
-            $('#do_sample_textgenerationwebui').prop('checked', true); //Aphro should always do sample; 'otherwise set temp to 0 to mimic no sample'
-            $('#ban_eos_token_textgenerationwebui').prop('checked', false); //Aphro should not ban EOS, just ignore it; 'add token '2' to ban list do to this'
-            //special handling for vLLM/Aphrodite topK -1 disable state
-            $('#top_k_textgenerationwebui').attr('min', -1);
-            if ($('#top_k_textgenerationwebui').val() === '0' || textgenerationwebui_settings.top_k === 0) {
-                $('#top_k_textgenerationwebui').val('-1');
-            }
-        } else {
-            $('#mirostat_mode_textgenerationwebui').attr('step', 1);
-            //undo special vLLM/Aphrodite setup for topK
-            $('#top_k_textgenerationwebui').attr('min', 0);
-            if ($('#top_k_textgenerationwebui').val() === '-1' || textgenerationwebui_settings.top_k === -1) {
-                $('#top_k_textgenerationwebui').val('0');
-            }
-        }
-        $('#mirostat_mode_textgenerationwebui, #top_k_textgenerationwebui').trigger('input');
-
-        showSamplerControls(type);
-        setOnlineStatus('no_connection');
-        BIAS_CACHE.delete(BIAS_KEY);
-
-        $('#main_api').trigger('change');
-
-        if (!isConnectionValidationSuspended() && (!SERVER_INPUTS[type] || textgenerationwebui_settings.server_urls[type])) {
-            $('#api_button_textgenerationwebui').trigger('click');
-        }
-
-        saveSettingsDebounced();
-    });
-
-    $('#settings_preset_textgenerationwebui').on('change', async function () {
-        const presetName = $(this).val();
-        await selectPreset(presetName);
-        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'textgenerationwebui', name: presetName });
-    });
-
-    $('#samplerResetButton').off('click').on('click', function () {
-        const inputs = {
-            'temp_textgenerationwebui': 1,
-            'top_k_textgenerationwebui': [INFERMATICAI, APHRODITE, VLLM].includes(textgenerationwebui_settings.type) ? -1 : 0,
-            'top_p_textgenerationwebui': 1,
-            'min_p_textgenerationwebui': 0,
-            'rep_pen_textgenerationwebui': 1,
-            'rep_pen_range_textgenerationwebui': 0,
-            'rep_pen_decay_textgenerationwebui': 0,
-            'dynatemp_textgenerationwebui': false,
-            'seed_textgenerationwebui': -1,
-            'ban_eos_token_textgenerationwebui': false,
-            'do_sample_textgenerationwebui': true,
-            'add_bos_token_textgenerationwebui': true,
-            'temperature_last_textgenerationwebui': true,
-            'skip_special_tokens_textgenerationwebui': true,
-            'include_reasoning_textgenerationwebui': true,
-            'top_a_textgenerationwebui': 0,
-            'top_a_counter_textgenerationwebui': 0,
-            'mirostat_mode_textgenerationwebui': 0,
-            'mirostat_tau_textgenerationwebui': 5,
-            'mirostat_eta_textgenerationwebui': 0.1,
-            'tfs_textgenerationwebui': 1,
-            'epsilon_cutoff_textgenerationwebui': 0,
-            'eta_cutoff_textgenerationwebui': 0,
-            'encoder_rep_pen_textgenerationwebui': 1,
-            'freq_pen_textgenerationwebui': 0,
-            'presence_pen_textgenerationwebui': 0,
-            'skew_textgenerationwebui': 0,
-            'no_repeat_ngram_size_textgenerationwebui': 0,
-            'speculative_ngram_textgenerationwebui': false,
-            'min_length_textgenerationwebui': 0,
-            'num_beams_textgenerationwebui': 1,
-            'length_penalty_textgenerationwebui': 1,
-            'penalty_alpha_textgenerationwebui': 0,
-            'typical_p_textgenerationwebui': 1, // Added entry
-            'guidance_scale_textgenerationwebui': 1,
-            'smoothing_factor_textgenerationwebui': 0,
-            'smoothing_curve_textgenerationwebui': 1,
-            'dry_allowed_length_textgenerationwebui': 2,
-            'dry_multiplier_textgenerationwebui': 0,
-            'dry_base_textgenerationwebui': 1.75,
-            'dry_penalty_last_n_textgenerationwebui': 0,
-            'xtc_threshold_textgenerationwebui': 0.1,
-            'xtc_probability_textgenerationwebui': 0,
-            'nsigma_textgenerationwebui': 0,
-            'min_keep_textgenerationwebui': 0,
-            'adaptive_target_textgenerationwebui': -0.01,
-            'adaptive_decay_textgenerationwebui': 0.9,
-        };
-
-        for (const [id, value] of Object.entries(inputs)) {
-            const inputElement = $(`#${id}`);
-            const valueToSet = typeof value === 'boolean' ? String(value) : value;
-            if (inputElement.prop('type') === 'checkbox') {
-                inputElement.prop('checked', value).trigger('input');
-            } else if (inputElement.prop('type') === 'number') {
-                inputElement.val(valueToSet).trigger('input');
-            } else {
-                inputElement.val(valueToSet).trigger('input');
-            }
-        }
-    });
-
     const onTextGenSettingInput = function () {
         const isCheckbox = this.type === 'checkbox';
         const isText = this.type === 'text' || this.tagName === 'TEXTAREA';
@@ -1020,78 +896,262 @@ export function initTextGenSettings() {
         onDocumentInput(`#${elementId}`, onTextGenSettingInput);
     }
 
-    $('#textgen_logit_bias_new_entry').on('click', () => createNewLogitBiasEntry(textgenerationwebui_settings.logit_bias, BIAS_KEY));
-
-    $('#openrouter_providers_text').on('change', function () {
-        const selectedProviders = $(this).val();
-
-        // Not a multiple select?
-        if (!Array.isArray(selectedProviders)) {
-            return;
+    const stampSettingIds = (scopeEl) => {
+        for (const i of setting_names) {
+            const elementId = `${i}_textgenerationwebui`;
+            scopeEl.querySelector(`#${CSS.escape(elementId)}`)?.setAttribute('x-setting-id', i);
         }
+    };
 
-        textgenerationwebui_settings.openrouter_providers = selectedProviders;
+    onDrawerHydrated('left-nav-panel', (panel) => {
+        stampSettingIds(panel);
 
-        updateModelProvidersWarning('#openrouter_providers_text');
-        saveSettingsDebounced();
-    });
+        $('#send_banned_tokens_textgenerationwebui').on('change', function () {
+            const checked = !!$(this).prop('checked');
+            toggleBannedStringsKillSwitch(checked,
+                checked
+                    ? t`Banned tokens/strings are being sent in the request.`
+                    : t`Banned tokens/strings are NOT being sent in the request.`);
+        });
 
-    $('#openrouter_allow_fallbacks_textgenerationwebui').on('input', function () {
-        updateModelProvidersWarning('#openrouter_providers_text');
-    });
+        initSortableList(document.getElementById('koboldcpp_order'), saveKoboldSamplingOrder);
 
-    $('#openrouter_quantizations_text').on('change', function () {
-        const selectedQuantizations = $(this).val();
+        $('#koboldcpp_default_order').on('click', function () {
+            textgenerationwebui_settings.sampler_order = KOBOLDCPP_ORDER;
+            sortKoboldItemsByOrder(textgenerationwebui_settings.sampler_order);
+            saveSettingsDebounced();
+        });
 
-        // Not a multiple select?
-        if (!Array.isArray(selectedQuantizations)) {
-            return;
-        }
+        initSortableList(document.getElementById('llamacpp_samplers_sortable'), saveLlamacppSamplingOrder);
 
-        textgenerationwebui_settings.openrouter_quantizations = selectedQuantizations;
+        $('#llamacpp_samplers_default_order').on('click', function () {
+            sortLlamacppItemsByOrder(LLAMACPP_DEFAULT_ORDER);
+            textgenerationwebui_settings.samplers = LLAMACPP_DEFAULT_ORDER;
+            console.log('Default samplers order loaded:', textgenerationwebui_settings.samplers);
+            saveSettingsDebounced();
+        });
 
-        saveSettingsDebounced();
-    });
+        initSortableList(document.getElementById('sampler_priority_container'), saveOobaSamplingOrder);
 
-    $('#api_button_textgenerationwebui').on('click', async function (e) {
-        if (isConnectionValidationSuspended()) return;
+        initSortableList(document.getElementById('sampler_priority_container_aphrodite'), saveAphroditeSamplingOrder);
 
-        try {
-            await readSecretState();
-            const keys = [
-                { id: 'api_key_mancer', secret: SECRET_KEYS.MANCER },
-                { id: 'api_key_vllm', secret: SECRET_KEYS.VLLM },
-                { id: 'api_key_aphrodite', secret: SECRET_KEYS.APHRODITE },
-                { id: 'api_key_tabby', secret: SECRET_KEYS.TABBY },
-                { id: 'api_key_togetherai', secret: SECRET_KEYS.TOGETHERAI },
-                { id: 'api_key_ooba', secret: SECRET_KEYS.OOBA },
-                { id: 'api_key_infermaticai', secret: SECRET_KEYS.INFERMATICAI },
-                { id: 'api_key_dreamgen', secret: SECRET_KEYS.DREAMGEN },
-                { id: 'api_key_openrouter-tg', secret: SECRET_KEYS.OPENROUTER },
-                { id: 'api_key_koboldcpp', secret: SECRET_KEYS.KOBOLDCPP },
-                { id: 'api_key_llamacpp', secret: SECRET_KEYS.LLAMACPP },
-                { id: 'api_key_featherless', secret: SECRET_KEYS.FEATHERLESS },
-                { id: 'api_key_huggingface', secret: SECRET_KEYS.HUGGINGFACE },
-                { id: 'api_key_generic', secret: SECRET_KEYS.GENERIC },
-            ];
+        $('#tabby_json_schema').on('input', function () {
+            const json_schema_string = String($(this).val());
 
-            for (const key of keys) {
-                // Lazy drawers may omit inputs for unmounted or inactive API forms.
-                const rawValue = $(`#${key.id}`).val();
-                const keyValue = typeof rawValue === 'string' ? rawValue.trim() : '';
-                if (keyValue.length) {
-                    await writeSecret(key.secret, keyValue);
+            if (json_schema_string) {
+                try {
+                    textgenerationwebui_settings.json_schema = JSON.parse(json_schema_string);
+                } catch {
+                    textgenerationwebui_settings.json_schema = null;
                 }
+            } else {
+                textgenerationwebui_settings.json_schema = null;
             }
 
-            validateTextGenUrl();
-            startStatusLoading();
             saveSettingsDebounced();
-            await getStatusTextgen();
-        } catch (error) {
-            toastr.error(toUserFacingErrorText(error));
-            resultCheckStatus();
-        }
+        });
+
+        $('#textgenerationwebui_default_order').on('click', function () {
+            sortOobaItemsByOrder(OOBA_DEFAULT_ORDER);
+            textgenerationwebui_settings.sampler_priority = OOBA_DEFAULT_ORDER;
+            console.log('Default samplers order loaded:', textgenerationwebui_settings.sampler_priority);
+            saveSettingsDebounced();
+        });
+
+        $('#aphrodite_default_order').on('click', function () {
+            sortAphroditeItemsByOrder(APHRODITE_DEFAULT_ORDER);
+            textgenerationwebui_settings.samplers_priorities = APHRODITE_DEFAULT_ORDER;
+            console.log('Default samplers order loaded:', textgenerationwebui_settings.samplers_priorities);
+            saveSettingsDebounced();
+        });
+
+        $('#settings_preset_textgenerationwebui').on('change', async function () {
+            const presetName = $(this).val();
+            await selectPreset(presetName);
+            await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'textgenerationwebui', name: presetName });
+        });
+
+        $('#samplerResetButton').off('click').on('click', function () {
+            const inputs = {
+                'temp_textgenerationwebui': 1,
+                'top_k_textgenerationwebui': [INFERMATICAI, APHRODITE, VLLM].includes(textgenerationwebui_settings.type) ? -1 : 0,
+                'top_p_textgenerationwebui': 1,
+                'min_p_textgenerationwebui': 0,
+                'rep_pen_textgenerationwebui': 1,
+                'rep_pen_range_textgenerationwebui': 0,
+                'rep_pen_decay_textgenerationwebui': 0,
+                'dynatemp_textgenerationwebui': false,
+                'seed_textgenerationwebui': -1,
+                'ban_eos_token_textgenerationwebui': false,
+                'do_sample_textgenerationwebui': true,
+                'add_bos_token_textgenerationwebui': true,
+                'temperature_last_textgenerationwebui': true,
+                'skip_special_tokens_textgenerationwebui': true,
+                'include_reasoning_textgenerationwebui': true,
+                'top_a_textgenerationwebui': 0,
+                'top_a_counter_textgenerationwebui': 0,
+                'mirostat_mode_textgenerationwebui': 0,
+                'mirostat_tau_textgenerationwebui': 5,
+                'mirostat_eta_textgenerationwebui': 0.1,
+                'tfs_textgenerationwebui': 1,
+                'epsilon_cutoff_textgenerationwebui': 0,
+                'eta_cutoff_textgenerationwebui': 0,
+                'encoder_rep_pen_textgenerationwebui': 1,
+                'freq_pen_textgenerationwebui': 0,
+                'presence_pen_textgenerationwebui': 0,
+                'skew_textgenerationwebui': 0,
+                'no_repeat_ngram_size_textgenerationwebui': 0,
+                'speculative_ngram_textgenerationwebui': false,
+                'min_length_textgenerationwebui': 0,
+                'num_beams_textgenerationwebui': 1,
+                'length_penalty_textgenerationwebui': 1,
+                'penalty_alpha_textgenerationwebui': 0,
+                'typical_p_textgenerationwebui': 1, // Added entry
+                'guidance_scale_textgenerationwebui': 1,
+                'smoothing_factor_textgenerationwebui': 0,
+                'smoothing_curve_textgenerationwebui': 1,
+                'dry_allowed_length_textgenerationwebui': 2,
+                'dry_multiplier_textgenerationwebui': 0,
+                'dry_base_textgenerationwebui': 1.75,
+                'dry_penalty_last_n_textgenerationwebui': 0,
+                'xtc_threshold_textgenerationwebui': 0.1,
+                'xtc_probability_textgenerationwebui': 0,
+                'nsigma_textgenerationwebui': 0,
+                'min_keep_textgenerationwebui': 0,
+                'adaptive_target_textgenerationwebui': -0.01,
+                'adaptive_decay_textgenerationwebui': 0.9,
+            };
+
+            for (const [id, value] of Object.entries(inputs)) {
+                const inputElement = $(`#${id}`);
+                const valueToSet = typeof value === 'boolean' ? String(value) : value;
+                if (inputElement.prop('type') === 'checkbox') {
+                    inputElement.prop('checked', value).trigger('input');
+                } else if (inputElement.prop('type') === 'number') {
+                    inputElement.val(valueToSet).trigger('input');
+                } else {
+                    inputElement.val(valueToSet).trigger('input');
+                }
+            }
+        });
+
+        $('#textgen_logit_bias_new_entry').on('click', () => createNewLogitBiasEntry(textgenerationwebui_settings.logit_bias, BIAS_KEY));
+
+        syncTextGenLeftNavDom();
+    });
+
+    onDrawerHydrated('rm_api_block', (panel) => {
+        stampSettingIds(panel);
+
+        $('#textgen_type').on('change', function () {
+            const type = String($(this).val());
+            textgenerationwebui_settings.type = type;
+
+            if ([VLLM, APHRODITE, INFERMATICAI].includes(textgenerationwebui_settings.type)) {
+                $('#mirostat_mode_textgenerationwebui').attr('step', 2); //Aphro disallows mode 1
+                $('#do_sample_textgenerationwebui').prop('checked', true); //Aphro should always do sample; 'otherwise set temp to 0 to mimic no sample'
+                $('#ban_eos_token_textgenerationwebui').prop('checked', false); //Aphro should not ban EOS, just ignore it; 'add token '2' to ban list do to this'
+                //special handling for vLLM/Aphrodite topK -1 disable state
+                $('#top_k_textgenerationwebui').attr('min', -1);
+                if ($('#top_k_textgenerationwebui').val() === '0' || textgenerationwebui_settings.top_k === 0) {
+                    $('#top_k_textgenerationwebui').val('-1');
+                }
+            } else {
+                $('#mirostat_mode_textgenerationwebui').attr('step', 1);
+                //undo special vLLM/Aphrodite setup for topK
+                $('#top_k_textgenerationwebui').attr('min', 0);
+                if ($('#top_k_textgenerationwebui').val() === '-1' || textgenerationwebui_settings.top_k === -1) {
+                    $('#top_k_textgenerationwebui').val('0');
+                }
+            }
+            $('#mirostat_mode_textgenerationwebui, #top_k_textgenerationwebui').trigger('input');
+
+            showSamplerControls(type);
+            setOnlineStatus('no_connection');
+            BIAS_CACHE.delete(BIAS_KEY);
+
+            $('#main_api').trigger('change');
+
+            if (!isConnectionValidationSuspended() && (!SERVER_INPUTS[type] || textgenerationwebui_settings.server_urls[type])) {
+                $('#api_button_textgenerationwebui').trigger('click');
+            }
+
+            saveSettingsDebounced();
+        });
+
+        $('#openrouter_providers_text').on('change', function () {
+            const selectedProviders = $(this).val();
+
+            // Not a multiple select?
+            if (!Array.isArray(selectedProviders)) {
+                return;
+            }
+
+            textgenerationwebui_settings.openrouter_providers = selectedProviders;
+
+            updateModelProvidersWarning('#openrouter_providers_text');
+            saveSettingsDebounced();
+        });
+
+        $('#openrouter_allow_fallbacks_textgenerationwebui').on('input', function () {
+            updateModelProvidersWarning('#openrouter_providers_text');
+        });
+
+        $('#openrouter_quantizations_text').on('change', function () {
+            const selectedQuantizations = $(this).val();
+
+            // Not a multiple select?
+            if (!Array.isArray(selectedQuantizations)) {
+                return;
+            }
+
+            textgenerationwebui_settings.openrouter_quantizations = selectedQuantizations;
+
+            saveSettingsDebounced();
+        });
+
+        $('#api_button_textgenerationwebui').on('click', async function (e) {
+            if (isConnectionValidationSuspended()) return;
+
+            try {
+                await readSecretState();
+                const keys = [
+                    { id: 'api_key_mancer', secret: SECRET_KEYS.MANCER },
+                    { id: 'api_key_vllm', secret: SECRET_KEYS.VLLM },
+                    { id: 'api_key_aphrodite', secret: SECRET_KEYS.APHRODITE },
+                    { id: 'api_key_tabby', secret: SECRET_KEYS.TABBY },
+                    { id: 'api_key_togetherai', secret: SECRET_KEYS.TOGETHERAI },
+                    { id: 'api_key_ooba', secret: SECRET_KEYS.OOBA },
+                    { id: 'api_key_infermaticai', secret: SECRET_KEYS.INFERMATICAI },
+                    { id: 'api_key_dreamgen', secret: SECRET_KEYS.DREAMGEN },
+                    { id: 'api_key_openrouter-tg', secret: SECRET_KEYS.OPENROUTER },
+                    { id: 'api_key_koboldcpp', secret: SECRET_KEYS.KOBOLDCPP },
+                    { id: 'api_key_llamacpp', secret: SECRET_KEYS.LLAMACPP },
+                    { id: 'api_key_featherless', secret: SECRET_KEYS.FEATHERLESS },
+                    { id: 'api_key_huggingface', secret: SECRET_KEYS.HUGGINGFACE },
+                    { id: 'api_key_generic', secret: SECRET_KEYS.GENERIC },
+                ];
+
+                for (const key of keys) {
+                    // Lazy drawers may omit inputs for unmounted or inactive API forms.
+                    const rawValue = $(`#${key.id}`).val();
+                    const keyValue = typeof rawValue === 'string' ? rawValue.trim() : '';
+                    if (keyValue.length) {
+                        await writeSecret(key.secret, keyValue);
+                    }
+                }
+
+                validateTextGenUrl();
+                startStatusLoading();
+                saveSettingsDebounced();
+                await getStatusTextgen();
+            } catch (error) {
+                toastr.error(toUserFacingErrorText(error));
+                resultCheckStatus();
+            }
+        });
+
+        syncTextGenRmApiDom();
     });
 }
 
@@ -1491,7 +1551,8 @@ export function isJsonSchemaSupported() {
  */
 function isDynamicTemperatureSupported(settings = null) {
     settings = settings ?? textgenerationwebui_settings;
-    return settings.dynatemp && DYNATEMP_BLOCK?.dataset?.tgType?.includes(settings.type);
+    const dynatempTypes = document.getElementById('dynatemp_block_ooba')?.dataset?.tgType;
+    return settings.dynatemp && (dynatempTypes ? dynatempTypes.includes(settings.type) : DYNATEMP_SUPPORTED_TYPES.includes(settings.type));
 }
 
 /**

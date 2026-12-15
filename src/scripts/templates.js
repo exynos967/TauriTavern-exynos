@@ -10,13 +10,15 @@ import { invoke } from '../tauri-bridge.js';
 const TEMPLATE_CACHE = new Map();
 
 /**
- * Tracks inert `<template>` roots and detached imported template prototypes
- * whose contents have already been localized.
+ * Tracks parsed inert template roots (from `<template>` or `<script type="text/html">`)
+ * and detached imported template prototypes whose contents have already been localized.
  * @type {WeakMap<Node, string>}
  */
 const LOCALIZED_TEMPLATES = new WeakMap();
 /** @type {Set<Node>} */
 const CAPTURED_TEMPLATES = new Set();
+/** @type {WeakMap<HTMLScriptElement, HTMLTemplateElement>} */
+const PARSED_SCRIPT_TEMPLATES = new WeakMap();
 
 onLocaleApplied(() => {
     const lang = document.documentElement.lang || '';
@@ -40,8 +42,30 @@ function ensureTemplateLocalized(root) {
 }
 
 /**
- * Resolves a DOM template element, importing from inert `<template>.content` into `document`
- * so `ownerDocument.defaultView` is always the live Window (required by jQuery/Select2/CodeMirror).
+ * Resolves a `<template>` or lazy `<script type="text/html">` element into an `HTMLTemplateElement`.
+ * Script-backed templates allocate zero child DOM nodes until first access.
+ * @param {Element | null} root
+ * @returns {HTMLTemplateElement | null}
+ */
+export function resolveTemplateContainer(root) {
+    if (root instanceof HTMLTemplateElement) {
+        return root;
+    }
+    if (root instanceof HTMLScriptElement && root.type === 'text/html') {
+        let parsed = PARSED_SCRIPT_TEMPLATES.get(root);
+        if (!parsed) {
+            parsed = document.createElement('template');
+            parsed.innerHTML = root.textContent || '';
+            PARSED_SCRIPT_TEMPLATES.set(root, parsed);
+        }
+        return parsed;
+    }
+    return null;
+}
+
+/**
+ * Resolves a DOM template element, importing from inert `<template>.content` (or `<script type="text/html">`)
+ * into `document` so `ownerDocument.defaultView` is always the live Window (required by jQuery/Select2/CodeMirror).
  * @param {string} templateSelector e.g. '#character_template' or 'character_template'
  * @param {string | null} [childSelector] Optional selector inside the template
  * @returns {JQuery<HTMLElement>}
@@ -53,13 +77,14 @@ export function queryTemplateElement(templateSelector, childSelector = null) {
         return /** @type {JQuery<HTMLElement>} */ ($());
     }
 
-    if (root instanceof HTMLTemplateElement) {
-        ensureTemplateLocalized(root);
+    const templateRoot = resolveTemplateContainer(root);
+    if (templateRoot) {
+        ensureTemplateLocalized(templateRoot);
         if (!childSelector) {
-            const imported = document.importNode(root.content, true);
+            const imported = document.importNode(templateRoot.content, true);
             return /** @type {JQuery<HTMLElement>} */ ($(imported));
         }
-        const match = root.content.querySelector(childSelector);
+        const match = templateRoot.content.querySelector(childSelector);
         if (!match) {
             return /** @type {JQuery<HTMLElement>} */ ($());
         }
@@ -78,7 +103,7 @@ export function queryTemplateElement(templateSelector, childSelector = null) {
 }
 
 /**
- * Clones a child element from a `<template>` (or legacy template container) into `document`.
+ * Clones a child element from a `<template>` / `<script type="text/html">` (or legacy container) into `document`.
  * @param {string} templateSelector e.g. '#character_template' or 'character_template'
  * @param {string} childSelector
  * @returns {JQuery<HTMLElement>}
@@ -90,9 +115,10 @@ export function cloneTemplateElement(templateSelector, childSelector) {
         return /** @type {JQuery<HTMLElement>} */ ($());
     }
 
-    if (root instanceof HTMLTemplateElement) {
-        ensureTemplateLocalized(root);
-        const match = root.content.querySelector(childSelector);
+    const templateRoot = resolveTemplateContainer(root);
+    if (templateRoot) {
+        ensureTemplateLocalized(templateRoot);
+        const match = templateRoot.content.querySelector(childSelector);
         return /** @type {JQuery<HTMLElement>} */ (match ? $(document.importNode(match, true)) : $());
     }
 
@@ -102,7 +128,7 @@ export function cloneTemplateElement(templateSelector, childSelector) {
 
 /**
  * Drop source indentation once in known flex and select containers before cloning many rows.
- * Supports both inert `<template>` roots (`#template_id .child`) and live template elements.
+ * Supports inert `<template>` / `<script type="text/html">` roots (`#template_id .child`) and live template elements.
  * @param {string} selector
  * @param {string} containers
  */
@@ -110,10 +136,10 @@ export function getRowTemplate(selector, containers) {
     let template;
     const match = typeof selector === 'string' ? selector.match(/^#([^\s]+)\s+([\s\S]+)$/) : null;
     if (match) {
-        const root = document.getElementById(match[1]);
-        if (root instanceof HTMLTemplateElement) {
-            ensureTemplateLocalized(root);
-            const target = root.content.querySelector(match[2]);
+        const templateRoot = resolveTemplateContainer(document.getElementById(match[1]));
+        if (templateRoot) {
+            ensureTemplateLocalized(templateRoot);
+            const target = templateRoot.content.querySelector(match[2]);
             if (target) {
                 const imported = document.importNode(target, true);
                 CAPTURED_TEMPLATES.add(imported);

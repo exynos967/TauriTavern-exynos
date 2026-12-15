@@ -1,6 +1,7 @@
 import { saveSettingsDebounced } from '../script.js';
 import { power_user } from './power-user.js';
 import { isValidUrl } from './utils.js';
+import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 /**
  * @param {{ term: string; }} request
@@ -81,6 +82,8 @@ function onServerConnectClick() {
 }
 
 export function initServerHistory() {
-    $('[data-server-history]').each(createServerAutocomplete);
+    onDrawerHydrated('rm_api_block', () => {
+        $('[data-server-history]').each(createServerAutocomplete);
+    });
     $(document).on('click', '[data-server-connect]', onServerConnectClick);
 }

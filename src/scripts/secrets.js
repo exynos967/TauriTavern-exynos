@@ -17,6 +17,7 @@ import { textgen_types } from './textgen-settings.js';
 import { hostPlatform } from './util/host-identity.js';
 import { copyText, isTrueBoolean } from './utils.js';
 import { toUserFacingErrorText } from './util/user-facing-error.js';
+import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 export const SECRET_KEYS = {
     HORDE: 'api_key_horde',
@@ -1079,8 +1080,15 @@ function registerSecretSlashCommands() {
 }
 
 export async function initSecrets() {
-    $(Object.values(INPUT_MAP).concat('input[type="password"], .masked-secret').join(',')).attr('data-tt-sensitive', '');
-    $('#viewSecrets').on('click', viewSecrets);
+    const syncSecretsDom = () => {
+        $(Object.values(INPUT_MAP).concat('input[type="password"], .masked-secret').join(',')).attr('data-tt-sensitive', '');
+        $('#viewSecrets').off('click.ttSecrets').on('click.ttSecrets', viewSecrets);
+        $('.openrouter_authorize').off('click.ttSecrets').on('click.ttSecrets', authorizeOpenRouter);
+        updateSecretDisplay();
+        updateInputDataLists();
+    };
+    syncSecretsDom();
+    onDrawerHydrated('rm_api_block', syncSecretsDom);
     $(document).on('click', '.manage-api-keys', async function () {
         const key = $(this).data('key');
         if (!key || !Object.values(SECRET_KEYS).includes(key)) {
@@ -1116,6 +1124,5 @@ export async function initSecrets() {
         const warningElement = $(`[data-for="${id}"]`);
         warningElement.toggle(value.length > 0);
     });
-    $('.openrouter_authorize').on('click', authorizeOpenRouter);
     registerSecretSlashCommands();
 }

@@ -153,7 +153,19 @@ function mountCharacterEmbedButton(): void {
 }
 
 export function mountEmbeddedAssetButtons(): void {
-    mountPresetEmbedButtons();
+    const leftNav = document.getElementById('left-nav-panel');
+    if (leftNav?.hasAttribute('data-tt-lazy-drawer')) {
+        const onHydrated = (event: Event): void => {
+            const detail = event instanceof CustomEvent ? (event.detail as { panelId?: unknown } | null) : null;
+            if (detail?.panelId === 'left-nav-panel') {
+                document.removeEventListener('tt-drawer-hydrated', onHydrated);
+                mountPresetEmbedButtons();
+            }
+        };
+        document.addEventListener('tt-drawer-hydrated', onHydrated);
+    } else {
+        mountPresetEmbedButtons();
+    }
     mountCharacterEmbedButton();
 }
 

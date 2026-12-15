@@ -3,6 +3,7 @@ import { POPUP_RESULT, POPUP_TYPE, callGenericPopup } from './popup.js';
 import { renderTemplateAsync } from './templates.js';
 import { ensureImageFormatSupported, getBase64Async, humanFileSize } from './utils.js';
 import { flushLifecycleState } from '../tauri/main/services/lifecycle/lifecycle-flush-service.js';
+import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 /**
  * @type {import('../../src/users.js').UserViewModel} Logged in user
@@ -938,8 +939,10 @@ jQuery(() => {
     $('#account_button').on('click', () => {
         openUserProfile();
     });
-    $('#settings_snapshots_button').on('click', () => {
-        viewSettingsSnapshots();
+    onDrawerHydrated('user-settings-block', () => {
+        $('#settings_snapshots_button').on('click', () => {
+            viewSettingsSnapshots();
+        });
     });
     setInterval(async () => {
         if (currentUser) {

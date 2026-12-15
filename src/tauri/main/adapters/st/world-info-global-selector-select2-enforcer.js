@@ -2,6 +2,7 @@
 
 import { eventSource, event_types } from '../../../../scripts/events.js';
 import { t } from '../../../../scripts/i18n.js';
+import { onDrawerHydrated } from '../../services/drawer-runtime/drawer-hydrator.js';
 
 /** @type {boolean} */
 let installed = false;
@@ -60,5 +61,7 @@ export function installWorldInfoGlobalSelectorSelect2Enforcer() {
     }
     installed = true;
 
-    eventSource.on(event_types.APP_READY, enforceWorldInfoGlobalSelect2);
+    eventSource.on(event_types.APP_READY, () => {
+        onDrawerHydrated('WorldInfo', enforceWorldInfoGlobalSelect2);
+    });
 }

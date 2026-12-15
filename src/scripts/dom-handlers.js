@@ -91,6 +91,7 @@ export function keepFocus(getItems, keyOf, write) {
  * @param {string} group Localized source name supplied by the feature.
  */
 export function restoreNumericInput(input, value, adjustments, group) {
+    if (!input) return;
     if (!Number.isFinite(value)) throw new Error(`Cannot restore a non-finite value for ${input.id}`);
     const min = input.min === '' ? (input.type === 'range' ? 0 : -Infinity) : Number(input.min);
     const max = input.max === '' ? (input.type === 'range' ? 100 : Infinity) : Number(input.max);
@@ -181,6 +182,11 @@ export function initDomHandlers() {
     }
 
     document.querySelectorAll(COUNTERS).forEach(syncCounter);
+    document.addEventListener('tt-drawer-hydrated', (event) => {
+        if (event.target instanceof HTMLElement) {
+            event.target.querySelectorAll(COUNTERS).forEach(syncCounter);
+        }
+    });
     $(document).on('focusin', COUNTERS, function () { syncCounter(this); });
     onDocumentInput(COUNTERS, function () {
         if (!validationMessages.has(this)) return;

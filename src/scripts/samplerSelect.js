@@ -13,6 +13,7 @@ import { localforage } from '../lib.js';
 import { t, translate } from './i18n.js';
 import { escapeHtml } from './utils.js';
 import { getControlName } from './dom-handlers.js';
+import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const forcedOnColoring = 'color: #89db35;';
 const forcedOffColoring = 'color: #e84f62;';
@@ -454,7 +455,9 @@ export function isSamplerManualPriorityEnabled(tcApiType = '') {
 
 export async function initCustomSelectedSamplers() {
     await saveSettingsDebounced();
-    $('#samplerSelectButton').off('click').on('click', showSamplerSelectPopup);
+    onDrawerHydrated('left-nav-panel', () => {
+        $('#samplerSelectButton').off('click').on('click', showSamplerSelectPopup);
+    });
 }
 
 // Goal 4: filter hidden samplers from API output

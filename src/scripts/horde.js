@@ -15,6 +15,7 @@ import { autoSelectInstructPreset } from './instruct-mode.js';
 import { t } from './i18n.js';
 import { kai_settings } from './kai-settings.js';
 import EventSourceStream from './sse-stream.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 export {
     MIN_LENGTH,
@@ -274,14 +275,21 @@ export async function getHordeModels(force) {
     setContextSizePreview();
 }
 
+function syncHordeSettingsDom() {
+    if (!isDrawerHydrated('rm_api_block')) {
+        return;
+    }
+    $('#horde_auto_adjust_response_length').prop('checked', horde_settings.auto_adjust_response_length);
+    $('#horde_auto_adjust_context_length').prop('checked', horde_settings.auto_adjust_context_length);
+    $('#horde_trusted_workers_only').prop('checked', horde_settings.trusted_workers_only);
+}
+
 export function loadHordeSettings(settings) {
     if (settings.horde_settings) {
         Object.assign(horde_settings, settings.horde_settings);
     }
 
-    $('#horde_auto_adjust_response_length').prop('checked', horde_settings.auto_adjust_response_length);
-    $('#horde_auto_adjust_context_length').prop('checked', horde_settings.auto_adjust_context_length);
-    $('#horde_trusted_workers_only').prop('checked', horde_settings.trusted_workers_only);
+    syncHordeSettingsDom();
 }
 
 async function showKudos() {
@@ -374,71 +382,75 @@ function getHordeModelTemplate(option) {
 }
 
 export function initHorde() {
-    $('#horde_model').on('mousedown change', async function (e) {
-        console.log('Horde model change', e);
-        const modelValue = $('#horde_model').val();
-        horde_settings.models = Array.isArray(modelValue) ? modelValue : [];
-        console.log('Updated Horde models', horde_settings.models);
+    onDrawerHydrated('rm_api_block', () => {
+        $('#horde_model').on('mousedown change', async function (e) {
+            console.log('Horde model change', e);
+            const modelValue = $('#horde_model').val();
+            horde_settings.models = Array.isArray(modelValue) ? modelValue : [];
+            console.log('Updated Horde models', horde_settings.models);
 
-        // Try select instruct preset
-        autoSelectInstructPreset(horde_settings.models.join(' '));
-        if (horde_settings.models.length) {
-            adjustHordeGenerationParams(max_context, amount_gen);
-        } else {
-            $('#adjustedHordeParams').text(t`Context` + ': --, ' + t`Response` + ': --');
-        }
-
-        saveSettingsDebounced();
-    });
-
-    $('#horde_auto_adjust_response_length').on('input', function () {
-        horde_settings.auto_adjust_response_length = !!$(this).prop('checked');
-        setContextSizePreview();
-        saveSettingsDebounced();
-    });
-
-    $('#horde_auto_adjust_context_length').on('input', function () {
-        horde_settings.auto_adjust_context_length = !!$(this).prop('checked');
-        setContextSizePreview();
-        saveSettingsDebounced();
-    });
-
-    $('#horde_trusted_workers_only').on('input', function () {
-        horde_settings.trusted_workers_only = !!$(this).prop('checked');
-        setContextSizePreview();
-        saveSettingsDebounced();
-    });
-
-    $('#horde_api_key_button').on('click', async function () {
-        try {
-            await readSecretState();
-            const key = String($('#horde_api_key').val()).trim();
-            if (!key && !secret_state[SECRET_KEYS.HORDE]) {
-                toastr.warning(t`Please enter your Horde API key`);
-                return;
+            // Try select instruct preset
+            autoSelectInstructPreset(horde_settings.models.join(' '));
+            if (horde_settings.models.length) {
+                adjustHordeGenerationParams(max_context, amount_gen);
+            } else {
+                $('#adjustedHordeParams').text(t`Context` + ': --, ' + t`Response` + ': --');
             }
-            if (key) await writeSecret(SECRET_KEYS.HORDE, key);
-            await getStatusHorde();
-        } catch (error) {
-            toastr.error(toUserFacingErrorText(error));
-        }
-    });
 
-    $('#horde_refresh').on('click', () => getHordeModels(true));
-    $('#horde_kudos').on('click', showKudos);
-
-    // Not needed on mobile
-    if (!isMobile()) {
-        $('#horde_model').select2({
-            width: '100%',
-            placeholder: t`Select Horde models`,
-            allowClear: true,
-            closeOnSelect: false,
-            templateSelection: function (data) {
-                // Customize the pillbox text by shortening the full text
-                return data.id;
-            },
-            templateResult: getHordeModelTemplate,
+            saveSettingsDebounced();
         });
-    }
+
+        $('#horde_auto_adjust_response_length').on('input', function () {
+            horde_settings.auto_adjust_response_length = !!$(this).prop('checked');
+            setContextSizePreview();
+            saveSettingsDebounced();
+        });
+
+        $('#horde_auto_adjust_context_length').on('input', function () {
+            horde_settings.auto_adjust_context_length = !!$(this).prop('checked');
+            setContextSizePreview();
+            saveSettingsDebounced();
+        });
+
+        $('#horde_trusted_workers_only').on('input', function () {
+            horde_settings.trusted_workers_only = !!$(this).prop('checked');
+            setContextSizePreview();
+            saveSettingsDebounced();
+        });
+
+        $('#horde_api_key_button').on('click', async function () {
+            try {
+                await readSecretState();
+                const key = String($('#horde_api_key').val()).trim();
+                if (!key && !secret_state[SECRET_KEYS.HORDE]) {
+                    toastr.warning(t`Please enter your Horde API key`);
+                    return;
+                }
+                if (key) await writeSecret(SECRET_KEYS.HORDE, key);
+                await getStatusHorde();
+            } catch (error) {
+                toastr.error(toUserFacingErrorText(error));
+            }
+        });
+
+        $('#horde_refresh').on('click', () => getHordeModels(true));
+        $('#horde_kudos').on('click', showKudos);
+
+        // Not needed on mobile
+        if (!isMobile()) {
+            $('#horde_model').select2({
+                width: '100%',
+                placeholder: t`Select Horde models`,
+                allowClear: true,
+                closeOnSelect: false,
+                templateSelection: function (data) {
+                    // Customize the pillbox text by shortening the full text
+                    return data.id;
+                },
+                templateResult: getHordeModelTemplate,
+            });
+        }
+
+        syncHordeSettingsDom();
+    });
 }

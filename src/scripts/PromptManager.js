@@ -23,6 +23,7 @@ import {
 } from './prompt-manager-order-utils.js';
 import { createLatestTaskScheduler } from './util/latest-task-scheduler.js';
 import { getMountedCodeMirrorEditor, mountCodeMirrorEditor } from './tauri/codemirror-editor.js';
+import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 function debouncePromise(func, delay) {
     let timeoutId;
@@ -569,7 +570,9 @@ class PromptManager {
         this.tokenHandler = this.tokenHandler || new TokenHandler(() => { throw new Error('Token handler not set'); });
         this.serviceSettings = serviceSettings;
         this.containerElement = document.getElementById(this.configuration.containerIdentifier);
-        this.#observeVisibility();
+        if (this.containerElement) {
+            this.#observeVisibility();
+        }
 
         if ('global' === this.configuration.promptOrder.strategy) this.activeCharacter = { id: this.configuration.promptOrder.dummyId };
 
@@ -590,29 +593,25 @@ class PromptManager {
         };
 
         // Open edit form and load selected prompt
-        this.handleEdit = (event) => {
-            this.clearEditForm();
-            this.clearInspectForm();
-
+        this.handleEdit = async (event) => {
             const promptID = event.target.closest('.' + this.configuration.prefix + 'prompt_manager_prompt').dataset.pmIdentifier;
             const prompt = this.getPromptById(promptID);
-
+            await ensureDrawerHydrated(this.configuration.prefix + 'prompt_manager_popup');
+            this.clearEditForm();
+            this.clearInspectForm();
             this.loadPromptIntoEditForm(prompt);
-
             this.showPopup();
         };
 
         // Open edit form and load selected prompt
-        this.handleInspect = (event) => {
-            this.clearEditForm();
-            this.clearInspectForm();
-
+        this.handleInspect = async (event) => {
             const promptID = event.target.closest('.' + this.configuration.prefix + 'prompt_manager_prompt').dataset.pmIdentifier;
             if (true === this.messages.hasItemWithIdentifier(promptID)) {
                 const messages = this.messages.getItemByIdentifier(promptID);
-
+                await ensureDrawerHydrated(this.configuration.prefix + 'prompt_manager_popup');
+                this.clearEditForm();
+                this.clearInspectForm();
                 this.loadMessagesIntoInspectForm(messages);
-
                 this.showPopup('inspect');
             }
         };
@@ -757,7 +756,7 @@ class PromptManager {
         };
 
         // Create new prompt, then save it to settings and close form.
-        this.handleNewPrompt = (event) => {
+        this.handleNewPrompt = async (event) => {
             const prompt = {
                 identifier: this.getUuidv4(),
                 name: '',
@@ -765,6 +764,7 @@ class PromptManager {
                 content: '',
             };
 
+            await ensureDrawerHydrated(this.configuration.prefix + 'prompt_manager_popup');
             this.loadPromptIntoEditForm(prompt);
             this.showPopup();
         };
@@ -862,44 +862,69 @@ class PromptManager {
                 });
         };
 
-        // Fill quick edit fields for the first time
-        if ('global' === this.configuration.promptOrder.strategy) {
-            const saveQuickEdit = (textarea) => {
-                const promptId = textarea.dataset.pmPrompt;
-                const prompt = this.getPromptById(promptId);
-
-                prompt.content = textarea.value;
-
-                // Update edit form if present
-                // @see https://developer.mozilla.org/en-US/docs/Web/API/HTMLElement/offsetParent
-                const popupEditFormPrompt = /** @type {HTMLTextAreaElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_prompt'));
-                if (popupEditFormPrompt.offsetParent) {
-                    popupEditFormPrompt.value = prompt.content;
-                    getMountedCodeMirrorEditor(popupEditFormPrompt)?.reset();
-                }
-
-                this.log('Saved prompt: ' + promptId);
-                this.saveServiceSettings().then(() => this.render());
-            };
-
-            for (const identifier of ['main', 'nsfw', 'jailbreak']) {
-                const textarea = /** @type {HTMLTextAreaElement} */(document.getElementById(this.updateQuickEdit(identifier, this.getPromptById(identifier))));
-                textarea.addEventListener('blur', () => {
-                    if (!getMountedCodeMirrorEditor(textarea)) saveQuickEdit(textarea);
-                });
-                textarea.addEventListener('focus', () => {
-                    void mountCodeMirrorEditor(textarea).then(editor => {
-                        if (!editor) return;
-                        editor.wrapper.addEventListener('focusout', event => {
-                            if (event.relatedTarget instanceof Node && editor.wrapper.contains(event.relatedTarget)) return;
-                            editor.flush();
-                            saveQuickEdit(textarea);
-                            editor.destroy();
-                        });
-                        editor.focus();
-                    });
-                });
+        // Fill quick edit fields & bind left-nav controls on hydration
+        const bindLeftNavPromptControls = () => {
+            this.containerElement = document.getElementById(this.configuration.containerIdentifier);
+            if (this.containerElement && !this.#visibilityObserver) {
+                this.#observeVisibility();
             }
+
+            if ('global' === this.configuration.promptOrder.strategy) {
+                const saveQuickEdit = (textarea) => {
+                    const promptId = textarea.dataset.pmPrompt;
+                    const prompt = this.getPromptById(promptId);
+
+                    prompt.content = textarea.value;
+
+                    // Update edit form if present
+                    // @see https://developer.mozilla.org/en-US/docs/Web/API/HTMLElement/offsetParent
+                    const popupEditFormPrompt = /** @type {HTMLTextAreaElement | null} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_prompt'));
+                    if (popupEditFormPrompt?.offsetParent) {
+                        popupEditFormPrompt.value = prompt.content;
+                        getMountedCodeMirrorEditor(popupEditFormPrompt)?.reset();
+                    }
+
+                    this.log('Saved prompt: ' + promptId);
+                    this.saveServiceSettings().then(() => this.render());
+                };
+
+                for (const identifier of ['main', 'nsfw', 'jailbreak']) {
+                    const textarea = /** @type {HTMLTextAreaElement | null} */(document.getElementById(this.updateQuickEdit(identifier, this.getPromptById(identifier))));
+                    if (!textarea) continue;
+                    textarea.addEventListener('blur', () => {
+                        if (!getMountedCodeMirrorEditor(textarea)) saveQuickEdit(textarea);
+                    });
+                    textarea.addEventListener('focus', () => {
+                        void mountCodeMirrorEditor(textarea).then(editor => {
+                            if (!editor) return;
+                            editor.wrapper.addEventListener('focusout', event => {
+                                if (event.relatedTarget instanceof Node && editor.wrapper.contains(event.relatedTarget)) return;
+                                editor.flush();
+                                saveQuickEdit(textarea);
+                                editor.destroy();
+                            });
+                            editor.focus();
+                        });
+                    });
+                }
+            }
+
+            // Trigger re-render when token settings are changed
+            document.getElementById('openai_max_context')?.addEventListener('change', (event) => {
+                if (!(event.target instanceof HTMLInputElement)) return;
+                this.serviceSettings.openai_max_context = event.target.value;
+                if (this.activeCharacter) this.renderDebounced();
+            });
+
+            document.getElementById('openai_max_tokens')?.addEventListener('change', () => {
+                if (this.activeCharacter) this.renderDebounced();
+            });
+        };
+
+        if (this.containerElement) {
+            bindLeftNavPromptControls();
+        } else {
+            onDrawerHydrated('left-nav-panel', bindLeftNavPromptControls);
         }
 
         // Re-render when chat history changes.
@@ -936,40 +961,34 @@ class PromptManager {
             this.saveServiceSettings().then(() => this.renderDebounced());
         });
 
-        // Trigger re-render when token settings are changed
-        document.getElementById('openai_max_context').addEventListener('change', (event) => {
-            if (!(event.target instanceof HTMLInputElement)) return;
-            this.serviceSettings.openai_max_context = event.target.value;
-            if (this.activeCharacter) this.renderDebounced();
-        });
+        // Prepare prompt edit form buttons on popup hydration
+        const popupDrawerId = this.configuration.prefix + 'prompt_manager_popup';
+        const bindPopupControls = () => {
+            const injectionPositionField = document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_injection_position');
+            if (!injectionPositionField) return;
+            injectionPositionField.addEventListener('change', event => this.handleInjectionPositionChange(event));
+            this.#formElement('prompt_manager_popup_entry_form_role').addEventListener('change', () => void this.#handleEditorRoleChange());
+            this.#formElement('prompt_manager_popup_entry_form_name').addEventListener('input', () => this.#validateEntryFields());
+            this.#formElement('prompt_manager_popup_entry_form_fields').addEventListener('input', () => this.#validateEntryFields());
+            this.#formElement('prompt_manager_popup_entry_form_tool_call_id').addEventListener('change', () => this.#answerToolCall());
+            this.#formElement('prompt_manager_popup_entry_fields_block').addEventListener('inline-drawer-toggle', () => this.#mountFieldsEditor());
+            document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_save').addEventListener('click', this.handleSavePrompt);
+            document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_reset').addEventListener('click', this.handleResetPrompt);
 
-        document.getElementById('openai_max_tokens').addEventListener('change', (event) => {
-            if (this.activeCharacter) this.renderDebounced();
-        });
-
-        // Prepare prompt edit form buttons
-        const injectionPositionField = document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_injection_position');
-        injectionPositionField.addEventListener('change', event => this.handleInjectionPositionChange(event));
-        this.#formElement('prompt_manager_popup_entry_form_role').addEventListener('change', () => void this.#handleEditorRoleChange());
-        this.#formElement('prompt_manager_popup_entry_form_name').addEventListener('input', () => this.#validateEntryFields());
-        this.#formElement('prompt_manager_popup_entry_form_fields').addEventListener('input', () => this.#validateEntryFields());
-        this.#formElement('prompt_manager_popup_entry_form_tool_call_id').addEventListener('change', () => this.#answerToolCall());
-        this.#formElement('prompt_manager_popup_entry_fields_block').addEventListener('inline-drawer-toggle', () => this.#mountFieldsEditor());
-        document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_save').addEventListener('click', this.handleSavePrompt);
-        document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_reset').addEventListener('click', this.handleResetPrompt);
-
-        // The popup is a drawer, so the app also closes it when it closes every open drawer. However it closes, its
-        // forms reset, and they start that way.
-        const popup = this.#formElement('prompt_manager_popup');
-        const resetClosedPopup = () => {
-            if (isTopLevelDrawerOpen(popup)) return;
-            this.clearEditForm();
-            this.clearInspectForm();
+            // The popup is a drawer, so the app also closes it when it closes every open drawer. However it closes, its
+            // forms reset, and they start that way.
+            const popup = this.#formElement('prompt_manager_popup');
+            const resetClosedPopup = () => {
+                if (isTopLevelDrawerOpen(popup)) return;
+                this.clearEditForm();
+                this.clearInspectForm();
+            };
+            subscribeDrawerState(popup, resetClosedPopup);
+            resetClosedPopup();
+            this.#formElement('prompt_manager_popup_entry_form_close').addEventListener('click', () => this.hidePopup());
+            this.#formElement('prompt_manager_popup_close_button').addEventListener('click', () => this.hidePopup());
         };
-        subscribeDrawerState(popup, resetClosedPopup);
-        resetClosedPopup();
-        this.#formElement('prompt_manager_popup_entry_form_close').addEventListener('click', () => this.hidePopup());
-        this.#formElement('prompt_manager_popup_close_button').addEventListener('click', () => this.hidePopup());
+        onDrawerHydrated(popupDrawerId, bindPopupControls);
 
         // Re-render prompt manager on openai preset change
         eventSource.on(event_types.OAI_PRESET_CHANGED_AFTER, () => {
@@ -1003,7 +1022,7 @@ class PromptManager {
     }
 
     async #renderPromptManagerUi() {
-        if (!this.#isVisible) {
+        if (!this.containerElement || !this.#isVisible) {
             this.#uiStale = true;
             return;
         }
@@ -1651,7 +1670,10 @@ class PromptManager {
      */
     updateQuickEdit(identifier, prompt) {
         const elementId = `${identifier}_prompt_quick_edit_textarea`;
-        const textarea = /** @type {HTMLTextAreaElement} */(document.getElementById(elementId));
+        const textarea = /** @type {HTMLTextAreaElement | null} */(document.getElementById(elementId));
+        if (!textarea || !prompt) {
+            return elementId;
+        }
         textarea.value = prompt.content;
         getMountedCodeMirrorEditor(textarea)?.reset();
 
@@ -1931,6 +1953,7 @@ class PromptManager {
      */
     clearEditForm() {
         const editArea = document.getElementById(this.configuration.prefix + 'prompt_manager_popup_edit');
+        if (!editArea) return;
         editArea.style.display = 'none';
 
         const nameField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_name'));
@@ -1984,6 +2007,7 @@ class PromptManager {
 
     clearInspectForm() {
         const inspectArea = document.getElementById(this.configuration.prefix + 'prompt_manager_popup_inspect');
+        if (!inspectArea) return;
         inspectArea.style.display = 'none';
         const messageList = document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_inspect_list');
         messageList.innerHTML = '';
@@ -2520,8 +2544,15 @@ class PromptManager {
      * @returns {void}
      */
     showPopup(area = 'edit') {
+        const popupId = this.configuration.prefix + 'prompt_manager_popup';
+        if (!isDrawerHydrated(popupId)) {
+            void ensureDrawerHydrated(popupId).then(() => this.showPopup(area));
+            return;
+        }
         const areaElement = document.getElementById(this.configuration.prefix + 'prompt_manager_popup_' + area);
-        areaElement.style.display = 'flex';
+        if (areaElement) {
+            areaElement.style.display = 'flex';
+        }
         setTopLevelDrawerOpen(this.#formElement('prompt_manager_popup'), true);
     }
 
@@ -2530,7 +2561,10 @@ class PromptManager {
      * @returns {void}
      */
     hidePopup() {
-        setTopLevelDrawerOpen(this.#formElement('prompt_manager_popup'), false);
+        const popup = document.getElementById(this.configuration.prefix + 'prompt_manager_popup');
+        if (popup) {
+            setTopLevelDrawerOpen(popup, false);
+        }
     }
 
     /**

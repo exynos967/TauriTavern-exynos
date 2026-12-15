@@ -8,6 +8,7 @@ import { oai_settings, settingsToUpdate } from '../../openai.js';
 import { DRAWERS, EXCLUDED_PRESET_KEYS, PANEL_SCOPE, PAYLOAD_KEYS, SOURCE_SPECIFIC_MAX_SOURCES } from './catalog.js';
 import { parseParams, serializeParams } from './json-view.js';
 import { getOmittedParams, setParamOmitted } from './omission.js';
+import { onDrawerHydrated } from '../../../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const INACTIVE_CLASS = 'tt-gp-inactive';
 const STYLE_ID = 'tauritavern-generation-params-style';
@@ -193,6 +194,12 @@ function fieldTypeOf({ control }) {
 }
 
 export function installGenerationParamsPanel() {
+    onDrawerHydrated('left-nav-panel', () => {
+        installGenerationParamsPanelDom();
+    });
+}
+
+function installGenerationParamsPanelDom() {
     const entries = resolveEntries();
     const anchor = entries[0]?.block;
     if (!anchor?.parentElement) {

@@ -23,6 +23,7 @@ import { autoSelectInstructPreset } from './instruct-mode.js';
 import {
     power_user,
 } from './power-user.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 import { getEventSourceStream } from './sse-stream.js';
 import { versionCompare } from './utils.js';
 
@@ -98,6 +99,32 @@ function selectKoboldGuiPreset() {
         .trigger('change');
 }
 
+let koboldSettingsLoaded = false;
+
+function syncKoboldLeftNavDom() {
+    if (!koboldSettingsLoaded || !isDrawerHydrated('left-nav-panel')) {
+        return;
+    }
+
+    $('#settings_preset').empty();
+    $('#settings_preset').append('<option value="gui">GUI KoboldAI Settings</option>');
+    for (const [item, i] of Object.entries(koboldai_setting_names)) {
+        $('#settings_preset').append(`<option value=${i}>${item}</option>`);
+    }
+
+    if (kai_settings.preset_settings == 'gui') {
+        selectKoboldGuiPreset();
+    } else if (typeof koboldai_setting_names[kai_settings.preset_settings] !== 'undefined') {
+        $(`#settings_preset option[value=${koboldai_setting_names[kai_settings.preset_settings]}]`)
+            .attr('selected', 'true');
+    } else {
+        kai_settings.preset_settings = 'gui';
+        selectKoboldGuiPreset();
+    }
+
+    loadKoboldSettingsFromPreset(kai_settings, []);
+}
+
 export function loadKoboldSettings(data, preset, settings, adjustments = []) {
     koboldai_setting_names = data.koboldai_setting_names;
     koboldai_settings = data.koboldai_settings;
@@ -105,31 +132,22 @@ export function loadKoboldSettings(data, preset, settings, adjustments = []) {
         koboldai_settings[i] = JSON.parse(item);
     });
 
-    $('#settings_preset').empty();
-    $('#settings_preset').append('<option value="gui">GUI KoboldAI Settings</option>');
     const names = {};
     koboldai_setting_names.forEach(function (item, i, arr) {
         names[item] = i;
-        $('#settings_preset').append(`<option value=${i}>${item}</option>`);
     });
     koboldai_setting_names = names;
 
     kai_settings.preset_settings = preset.preset_settings ?? settings.preset_settings;
     kai_settings.api_server = preset.api_server ?? settings.api_server;
 
-    if (kai_settings.preset_settings == 'gui') {
-        selectKoboldGuiPreset();
-    } else {
-        if (typeof koboldai_setting_names[kai_settings.preset_settings] !== 'undefined') {
-            $(`#settings_preset option[value=${koboldai_setting_names[kai_settings.preset_settings]}]`)
-                .attr('selected', 'true');
-        } else {
-            kai_settings.preset_settings = 'gui';
-            selectKoboldGuiPreset();
-        }
+    if (kai_settings.preset_settings != 'gui' && typeof koboldai_setting_names[kai_settings.preset_settings] === 'undefined') {
+        kai_settings.preset_settings = 'gui';
     }
 
+    koboldSettingsLoaded = true;
     loadKoboldSettingsFromPreset(preset, adjustments);
+    syncKoboldLeftNavDom();
 
     //Load the API server URL from settings
     $('#api_url_text').val(kai_settings.api_server);
@@ -465,64 +483,73 @@ export function initKoboldSettings() {
         });
     });
 
-    $('#api_button').on('click', function () {
-        if (isConnectionValidationSuspended()) return;
-        if ($('#api_url_text').val() === '') return;
+    onDrawerHydrated('rm_api_block', () => {
+        $('#api_button').on('click', function () {
+            if (isConnectionValidationSuspended()) return;
+            if ($('#api_url_text').val() === '') return;
 
-        const value = formatKoboldUrl(String($('#api_url_text').val()).trim());
-        if (!value) {
-            toastr.error('Please enter a valid URL.');
-            return;
+            const value = formatKoboldUrl(String($('#api_url_text').val()).trim());
+            if (!value) {
+                toastr.error('Please enter a valid URL.');
+                return;
+            }
+            $('#api_url_text').val(value);
+            kai_settings.api_server = value;
+            startStatusLoading();
+            saveSettingsDebounced();
+            getStatusKobold();
+        });
+        if (koboldSettingsLoaded) {
+            $('#api_url_text').val(kai_settings.api_server);
         }
-        $('#api_url_text').val(value);
-        kai_settings.api_server = value;
-        startStatusLoading();
-        saveSettingsDebounced();
-        getStatusKobold();
     });
 
-    $('#streaming_kobold').on('input', function () {
-        const value = !!$(this).prop('checked');
-        kai_settings.streaming_kobold = value;
-        saveSettingsDebounced();
-    });
+    onDrawerHydrated('left-nav-panel', () => {
+        $('#streaming_kobold').on('input', function () {
+            const value = !!$(this).prop('checked');
+            kai_settings.streaming_kobold = value;
+            saveSettingsDebounced();
+        });
 
-    $('#use_default_badwordsids').on('input', function () {
-        const value = !!$(this).prop('checked');
-        kai_settings.use_default_badwordsids = value;
-        saveSettingsDebounced();
-    });
+        $('#use_default_badwordsids').on('input', function () {
+            const value = !!$(this).prop('checked');
+            kai_settings.use_default_badwordsids = value;
+            saveSettingsDebounced();
+        });
 
-    initSortableList(document.getElementById('kobold_order'), saveSamplingOrder);
+        initSortableList(document.getElementById('kobold_order'), saveSamplingOrder);
 
-    $('#samplers_order_recommended').on('click', function () {
-        kai_settings.sampler_order = KOBOLDCPP_ORDER;
-        sortItemsByOrder(kai_settings.sampler_order);
-        saveSettingsDebounced();
-    });
+        $('#samplers_order_recommended').on('click', function () {
+            kai_settings.sampler_order = KOBOLDCPP_ORDER;
+            sortItemsByOrder(kai_settings.sampler_order);
+            saveSettingsDebounced();
+        });
 
-    $('#settings_preset').on('change', async function () {
-        const selected = $(this).find(':selected');
-        if (selected.val() != 'gui') {
-            kai_settings.preset_settings = selected.text();
-            const preset = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
-            const adjustments = [];
-            setGenerationParamsFromPreset(preset, adjustments);
-            loadKoboldSettingsFromPreset(preset, adjustments);
-            showNumericAdjustments(adjustments);
-            $('#kobold_api-settings').find('input').prop('disabled', false);
-            $('#kobold_api-settings').css('opacity', 1.0);
-            setSortableListEnabled(document.getElementById('kobold_order'), true);
-        } else {
-            kai_settings.preset_settings = 'gui';
+        $('#settings_preset').on('change', async function () {
+            const selected = $(this).find(':selected');
+            if (selected.val() != 'gui') {
+                kai_settings.preset_settings = selected.text();
+                const preset = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
+                const adjustments = [];
+                setGenerationParamsFromPreset(preset, adjustments);
+                loadKoboldSettingsFromPreset(preset, adjustments);
+                showNumericAdjustments(adjustments);
+                $('#kobold_api-settings').find('input').prop('disabled', false);
+                $('#kobold_api-settings').css('opacity', 1.0);
+                setSortableListEnabled(document.getElementById('kobold_order'), true);
+            } else {
+                kai_settings.preset_settings = 'gui';
 
-            $('#kobold_api-settings').find('input').prop('disabled', true);
-            $('#kobold_api-settings').css('opacity', 0.5);
+                $('#kobold_api-settings').find('input').prop('disabled', true);
+                $('#kobold_api-settings').css('opacity', 0.5);
 
-            setSortableListEnabled(document.getElementById('kobold_order'), false);
-        }
-        saveSettingsDebounced();
-        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'kobold', name: kai_settings.preset_settings });
+                setSortableListEnabled(document.getElementById('kobold_order'), false);
+            }
+            saveSettingsDebounced();
+            await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'kobold', name: kai_settings.preset_settings });
+        });
+
+        syncKoboldLeftNavDom();
     });
 }
 

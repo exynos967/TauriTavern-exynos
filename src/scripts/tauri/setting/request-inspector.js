@@ -4,6 +4,7 @@ import { writeClipboardText } from '../../../tauri-bridge.js';
 import { ensureStylesheet, showMountedPanelPopup } from './panel-popup.js';
 import { runOrPopup, runTaskOrPopup, showErrorPopup } from './setting-panel/popup-utils.js';
 import { openFullscreenTextViewer } from './text-viewer-popup.js';
+import { onDrawerHydrated } from '../../../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const STYLE_ID = 'tauritavern-request-inspector-style';
 const POPUP_CLASS = 'tt-request-inspector-popup';
@@ -81,9 +82,11 @@ export async function openRequestInspector({ select }) {
 
 /** The Prompt Manager rebuilds its header, so the button is found when clicked. */
 export function installRequestPreviewButton() {
-    document.getElementById('completion_prompt_manager').addEventListener('click', (event) => {
-        if (event.target instanceof Element && event.target.closest(PREVIEW_BUTTON_SELECTOR)) {
-            runOrPopup(() => openRequestInspector({ select: 'preview' }));
-        }
+    onDrawerHydrated('left-nav-panel', () => {
+        document.getElementById('completion_prompt_manager')?.addEventListener('click', (event) => {
+            if (event.target instanceof Element && event.target.closest(PREVIEW_BUTTON_SELECTOR)) {
+                runOrPopup(() => openRequestInspector({ select: 'preview' }));
+            }
+        });
     });
 }

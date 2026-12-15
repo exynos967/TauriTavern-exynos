@@ -10,6 +10,7 @@ import {
 import { formatBytes } from './format-bytes.js';
 import { ensureStylesheet, showMountedPanelPopup } from './panel-popup.js';
 import { runOrPopup, runTaskOrPopup } from './setting-panel/popup-utils.js';
+import { onDrawerHydrated } from '../../../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const WEB_STORAGE_STYLE_ID = 'tauritavern-web-storage-style';
 
@@ -95,7 +96,9 @@ function showCleanupReport(report) {
  * @param {Promise<import('../../../tauri/main/services/web-storage/web-storage.js').WebStorageCleanupReport | null>} cleanup
  */
 export async function installWebStorage(cleanup) {
-    document.getElementById('web_storage_button').addEventListener('click', () => runOrPopup(openWebStorageManager));
+    onDrawerHydrated('user-settings-block', () => {
+        document.getElementById('web_storage_button')?.addEventListener('click', () => runOrPopup(openWebStorageManager));
+    });
 
     try {
         const report = await cleanup;

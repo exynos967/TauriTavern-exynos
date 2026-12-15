@@ -1,6 +1,7 @@
 // @ts-check
 
 import { translateSillyTavern } from './sillytavern-i18n.js';
+import { onDrawerHydrated } from '../../services/drawer-runtime/drawer-hydrator.js';
 
 /**
  * @typedef {object} HostAvailability
@@ -61,16 +62,18 @@ function createHostAvailability({ selectId, keyOf, noticeKey, notice }) {
         }
         availableKeys = keys;
 
-        const select = document.getElementById(selectId);
-        if (!(select instanceof HTMLSelectElement)) {
-            throw new Error(`HostAvailability(#${selectId}): <select> not found`);
-        }
-        for (const option of Array.from(select.options)) {
-            if (!isAvailable(option.value)) {
-                removedLabels.set(option.value, option.text);
-                option.remove();
+        onDrawerHydrated('rm_api_block', () => {
+            const select = document.getElementById(selectId);
+            if (!(select instanceof HTMLSelectElement)) {
+                throw new Error(`HostAvailability(#${selectId}): <select> not found`);
             }
-        }
+            for (const option of Array.from(select.options)) {
+                if (!isAvailable(option.value)) {
+                    removedLabels.set(option.value, option.text);
+                    option.remove();
+                }
+            }
+        });
     }
 
     return { install, isAvailable, resolve };

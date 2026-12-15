@@ -44,8 +44,19 @@ import { sanitizePortableAgentProfilePackage } from './tauritavern/agent/agent-p
 import { retargetAgentProfilesAfterPresetRename } from './tauritavern/agent/profile-preset-sync.js';
 import { retargetPresetSkillsAfterRename } from './tauritavern/agent/skill-scope-sync.js';
 import { download, ensurePlainObject, equalsIgnoreCaseAndAccents, getSanitizedFilename, parseJsonFile, waitUntilCondition } from './utils.js';
+import { ensureDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const presetManagers = {};
+
+const BUILTIN_PRESET_MANAGERS = [
+    { apiId: 'kobold', selectId: 'settings_preset', drawerId: 'left-nav-panel' },
+    { apiId: 'openai', selectId: 'settings_preset_openai', drawerId: 'left-nav-panel' },
+    { apiId: 'textgenerationwebui', selectId: 'settings_preset_textgenerationwebui', drawerId: 'left-nav-panel' },
+    { apiId: 'context', selectId: 'context_presets', drawerId: 'AdvancedFormatting' },
+    { apiId: 'instruct', selectId: 'instruct_presets', drawerId: 'AdvancedFormatting' },
+    { apiId: 'sysprompt', selectId: 'sysprompt_select', drawerId: 'AdvancedFormatting' },
+    { apiId: 'reasoning', selectId: 'reasoning_select', drawerId: 'AdvancedFormatting' },
+];
 
 function buildPortablePresetForExport(preset) {
     const exportPreset = structuredClone(preset);
@@ -113,19 +124,70 @@ export function getPresetManager(apiId = '') {
  * Registers preset managers for all select elements with data-preset-manager-for attribute.
  */
 function registerPresetManagers() {
+    for (const { apiId, selectId, drawerId } of BUILTIN_PRESET_MANAGERS) {
+        const selectEl = document.getElementById(selectId);
+        const manager = new PresetManager(selectEl ? $(selectEl) : $(), apiId, selectId, drawerId);
+        presetManagers[apiId] = manager;
+        if (!selectEl) {
+            onDrawerHydrated(drawerId, () => {
+                const hydratedSelect = document.getElementById(selectId);
+                if (hydratedSelect) {
+                    manager.select = $(hydratedSelect);
+                }
+            });
+        }
+    }
+
     $('select[data-preset-manager-for]').each((_, e) => {
         const forData = $(e).data('preset-manager-for');
         for (const apiId of forData.split(',')) {
-            console.debug(`Registering preset manager for API: ${apiId}`);
-            presetManagers[apiId] = new PresetManager($(e), apiId);
+            if (!presetManagers[apiId]) {
+                console.debug(`Registering preset manager for API: ${apiId}`);
+                presetManagers[apiId] = new PresetManager($(e), apiId, e.id || null, null);
+            } else {
+                presetManagers[apiId].select = $(e);
+            }
         }
     });
 }
 
 class PresetManager {
-    constructor(select, apiId) {
+    constructor(select, apiId, selectId = null, drawerId = null) {
         this.select = select;
         this.apiId = apiId;
+        this.selectId = selectId;
+        this.drawerId = drawerId;
+    }
+
+    hasMountedSelectOptions() {
+        return Boolean(
+            this.select
+            && this.select.length > 0
+            && this.select[0]?.isConnected
+            && this.select.find('option').length > 0,
+        );
+    }
+
+    getInMemorySelectedPresetName() {
+        switch (this.apiId) {
+            case 'openai':
+                return oai_settings.preset_settings_openai || '';
+            case 'textgenerationwebui':
+                return textgen_settings.preset_settings || '';
+            case 'koboldhorde':
+            case 'kobold':
+                return kai_settings.preset_settings || '';
+            case 'context':
+                return power_user.context.preset || '';
+            case 'instruct':
+                return power_user.instruct.preset || '';
+            case 'sysprompt':
+                return power_user.sysprompt.name || '';
+            case 'reasoning':
+                return power_user.reasoning.name || '';
+            default:
+                return '';
+        }
     }
 
     static masterSections = {
@@ -388,7 +450,11 @@ class PresetManager {
      * @returns {string[]} List of preset names
      */
     getAllPresets() {
-        return $(this.select).find('option').map((_, el) => el.text).toArray();
+        if (this.hasMountedSelectOptions()) {
+            return $(this.select).find('option').map((_, el) => el.text).toArray();
+        }
+        const { preset_names } = this.getPresetList();
+        return Array.isArray(preset_names) ? [...preset_names] : Object.keys(preset_names);
     }
 
     /**
@@ -397,9 +463,16 @@ class PresetManager {
      * @returns {any} Preset value
      */
     findPreset(name) {
-        return $(this.select).find('option').filter(function () {
-            return $(this).text() === name;
-        }).val();
+        if (this.hasMountedSelectOptions()) {
+            return $(this.select).find('option').filter(function () {
+                return $(this).text() === name;
+            }).val();
+        }
+        const { preset_names } = this.getPresetList();
+        if (Array.isArray(preset_names)) {
+            return preset_names.includes(name) ? name : undefined;
+        }
+        return preset_names[name] !== undefined ? String(preset_names[name]) : undefined;
     }
 
     /**
@@ -407,7 +480,11 @@ class PresetManager {
      * @returns {any} Selected preset value
      */
     getSelectedPreset() {
-        return $(this.select).find('option:selected').val();
+        if (this.hasMountedSelectOptions()) {
+            return $(this.select).find('option:selected').val();
+        }
+        const name = this.getInMemorySelectedPresetName();
+        return this.isKeyedApi() ? name : this.findPreset(name);
     }
 
     /**
@@ -415,7 +492,10 @@ class PresetManager {
      * @returns {string} Selected preset name
      */
     getSelectedPresetName() {
-        return $(this.select).find('option:selected').text();
+        if (this.hasMountedSelectOptions()) {
+            return $(this.select).find('option:selected').text();
+        }
+        return this.getInMemorySelectedPresetName();
     }
 
     /**
@@ -425,6 +505,9 @@ class PresetManager {
      * @returns {Promise<void>}
      */
     async selectPreset(value) {
+        if (!this.hasMountedSelectOptions() && this.drawerId) {
+            await ensureDrawerHydrated(this.drawerId);
+        }
         const option = $(this.select).filter(function () {
             return $(this).val() === value;
         });
@@ -441,15 +524,14 @@ class PresetManager {
      * @param {boolean} [options.skipUpdate=false] If true, skips updating the preset list after saving.
      */
     async updatePreset(option = { skipUpdate: false }) {
-        const selected = $(this.select).find('option:selected');
-        console.log(selected);
+        const selectedVal = this.getSelectedPreset();
+        const name = this.getSelectedPresetName();
 
-        if (selected.val() == 'gui') {
+        if (selectedVal == 'gui') {
             toastr.info(t`Cannot update GUI preset`);
             return;
         }
 
-        const name = selected.text();
         await this.savePreset(name, null, option);
 
         const successToast = !this.isAdvancedFormatting() ? t`Preset updated` : t`Template updated`;

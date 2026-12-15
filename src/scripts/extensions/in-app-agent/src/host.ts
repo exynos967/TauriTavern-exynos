@@ -4,6 +4,12 @@ import { isMobileHost } from '../../../util/host-identity.js';
 import type { createInAppAgentController } from './controller';
 import { tr } from './i18n';
 
+const DEFAULT_REASONING_EFFORT_SOURCES = [
+    'openai', 'opencode', 'custom', 'claude', 'aws_bedrock', 'xai', 'makersuite', 'vertexai',
+    'aimlapi', 'openrouter', 'moonshot', 'pollinations', 'perplexity', 'cometapi', 'electronhub',
+    'azure_openai', 'chutes', 'nanogpt', 'deepseek', 'zai', 'minimax', 'fireworks',
+];
+
 const CONTENT_WIDTH = { namespace: 'in-app-agent', key: 'contentWidthPercent' };
 const SELECTION_KEY = 'tauritavern:in_app_agent_current_session';
 
@@ -120,9 +126,8 @@ export async function createAssistantActions(api: TauriTavernHostApi, context: A
     // Its own DOMPurify instance, so hooks the page adds do not apply.
     const purify = lib.DOMPurify(window);
     purify.setConfig({ USE_PROFILES: { html: true }, FORBID_TAGS: ['img', 'video', 'audio', 'iframe', 'style', 'form', 'input', 'button'] });
-    // SillyTavern's preset panel declares which sources accept a reasoning effort.
-    const effortSources = document.getElementById('openai_reasoning_effort_block')?.dataset.source?.split(',');
-    if (!effortSources) throw new Error('in-app-agent: reasoning effort sources are unavailable');
+    // SillyTavern's preset panel declares which sources accept a reasoning effort; fall back to the same list while #left-nav-panel is lazy-unhydrated.
+    const effortSources = document.getElementById('openai_reasoning_effort_block')?.dataset.source?.split(',') ?? DEFAULT_REASONING_EFFORT_SOURCES;
     return {
         skill,
         models: createModelTargets(context),
@@ -153,9 +158,16 @@ export async function createAssistantActions(api: TauriTavernHostApi, context: A
             preset.openai_max_context = tokens;
             if (manager.getSelectedPresetName() !== name) return;
             const slider = document.getElementById('openai_max_context');
-            if (!(slider instanceof HTMLInputElement)) throw new Error('in-app-agent: the context length slider is unavailable');
-            slider.value = String(tokens);
-            slider.dispatchEvent(new Event('input', { bubbles: true }));
+            if (slider instanceof HTMLInputElement) {
+                slider.value = String(tokens);
+                slider.dispatchEvent(new Event('input', { bubbles: true }));
+            } else {
+                const openaiUrl = '/scripts/openai.js';
+                const openaiModule = await import(openaiUrl /* webpackIgnore: true */) as { oai_settings?: { openai_max_context?: number } };
+                if (openaiModule?.oai_settings) {
+                    openaiModule.oai_settings.openai_max_context = tokens;
+                }
+            }
         },
         contentWidthPercent,
         saveContentWidth: (value: number) => store.setJson({ ...CONTENT_WIDTH, value }),

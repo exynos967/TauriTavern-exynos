@@ -31,7 +31,14 @@ export function installAssistantDrawer(drawers: DrawerState) {
         mount,
         getSnapshot: () => state,
         subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-        setMode(next: typeof mode) { mode = next; panel.dataset.ttAssistant = mode; update(); },
+        setMode(next: typeof mode) {
+            mode = next;
+            panel.dataset.ttAssistant = mode;
+            if (mode === 'advanced') {
+                panel.dispatchEvent(new CustomEvent('tt-drawer-need-hydrate', { bubbles: true }));
+            }
+            update();
+        },
         close() { if (drawers.isTopLevelDrawerOpen(panel)) toggle.click(); },
         setActivity(activity: 'working' | 'unread' | '') {
             icon.dataset.ttAssistantActivity = activity;

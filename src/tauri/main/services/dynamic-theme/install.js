@@ -81,7 +81,7 @@ export function installDynamicTheme() {
             }
 
             if (dynamicTheme.themeEnabled) {
-                assertSillyTavernThemeAvailable(targetTheme);
+                await assertSillyTavernThemeAvailable(targetTheme);
             }
             if (dynamicTheme.wallpaperEnabled) {
                 await assertSillyTavernGlobalBackgroundAvailable(targetWallpaper);

@@ -29,7 +29,7 @@ import { debounce_timeout } from './constants.js';
 import { INTERACTABLE_CONTROL_CLASS, makeKeyboardInteractable } from './keyboard.js';
 import { CONTROL_SHELL_CLASS } from './legacy-controls.js';
 import { commonEnumProviders } from './slash-commands/SlashCommandCommonEnumsProvider.js';
-import { queryTemplateElement, renderTemplateAsync } from './templates.js';
+import { cloneTemplateElement, renderTemplateAsync } from './templates.js';
 import { t, translate } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { enumTypes, SlashCommandEnumValue } from './slash-commands/SlashCommandEnumValue.js';
@@ -60,9 +60,6 @@ export {
 const CHARACTER_FILTER_SELECTOR = '#rm_characters_block .rm_tag_filter';
 const GROUP_FILTER_SELECTOR = '#rm_group_add_members_header ~ .rm_tag_controls .rm_tag_filter';
 const GROUP_MEMBERS_FILTER_SELECTOR = '.rm_group_members_header ~ .rm_tag_controls .rm_tag_filter';
-const TAG_TEMPLATE = queryTemplateElement('#tag_template', '.tag');
-const FOLDER_TEMPLATE = queryTemplateElement('#bogus_folder_template', '.bogus_folder_select');
-const VIEW_TAG_TEMPLATE = queryTemplateElement('#tag_view_template', '.tag_view_item');
 
 /**
  * Gets the context information (selector and search input) for a filter helper.
@@ -514,7 +511,7 @@ function getTagBlock(tag, entities, hidden = 0, isUseless = false) {
 
     const tagFolder = TAG_FOLDER_TYPES[tag.folder_type];
 
-    const template = FOLDER_TEMPLATE.clone();
+    const template = cloneTemplateElement('#bogus_folder_template', '.bogus_folder_select');
     template.addClass(tagFolder.class);
     template.attr({ 'tagid': tag.id, 'id': `BogusFolder${tag.id}` });
     template.find('.avatar').css({ 'background-color': tag.color, 'color': tag.color2 }).attr('title', `[Folder] ${tag.name}`);
@@ -1307,7 +1304,7 @@ function appendTagToList(listElement, tag, { removable = false, isFilter = false
         return;
     }
 
-    let tagElement = TAG_TEMPLATE.clone();
+    let tagElement = cloneTemplateElement('#tag_template', '.tag');
     tagElement.attr('id', tag.id);
 
     //tagElement.css('color', 'var(--SmartThemeBodyColor)');
@@ -1976,7 +1973,7 @@ function onTagCreateClick() {
  * @param {number} count Count of characters/groups using this tag
  */
 function appendViewTagToList(list, tag, count) {
-    const template = VIEW_TAG_TEMPLATE.clone();
+    const template = cloneTemplateElement('#tag_view_template', '.tag_view_item');
     template.attr('id', tag.id);
     template.find('.tag_view_counter_value').text(count);
     template.find('.tag_view_name').text(tag.name);

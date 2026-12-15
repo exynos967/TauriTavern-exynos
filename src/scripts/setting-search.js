@@ -1,3 +1,5 @@
+import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
+
 /**
  * Search for settings that match the search string and highlight them.
  */
@@ -50,5 +52,7 @@ function removeHighlighting() {
 }
 
 export function initSettingsSearch() {
-    $('#settingsSearch').on('input change', searchSettings);
+    onDrawerHydrated('user-settings-block', () => {
+        $('#settingsSearch').on('input change', searchSettings);
+    });
 }

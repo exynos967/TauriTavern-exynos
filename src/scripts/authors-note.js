@@ -22,6 +22,7 @@ import { t } from './i18n.js';
 import { macros, MacroCategory } from './macros/macro-system.js';
 import { MacrosParser } from './macros.js';
 import { power_user } from './power-user.js';
+import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 export var shouldWIAddPrompt = false;
 
@@ -41,7 +42,13 @@ const chara_note_position = {
 
 function setNoteTextCommand(_, text) {
     if (text) {
-        $('#extension_floating_prompt').val(text).trigger('input');
+        chat_metadata[metadata_keys.prompt] = text;
+        if (isDrawerHydrated('movingDivs')) {
+            $('#extension_floating_prompt').val(text);
+            setMainPromptTokenCounterDebounced(text);
+        }
+        updateSettings();
+        saveMetadataDebounced();
         toastr.success(t`Author's Note text updated`);
     }
     return chat_metadata[metadata_keys.prompt];
@@ -56,7 +63,13 @@ function setNoteDepthCommand(_, text) {
             return;
         }
 
-        $('#extension_floating_depth').val(Math.abs(value)).trigger('input');
+        const absValue = Math.abs(value);
+        chat_metadata[metadata_keys.depth] = absValue;
+        if (isDrawerHydrated('movingDivs')) {
+            $('#extension_floating_depth').val(absValue);
+        }
+        updateSettings();
+        saveMetadataDebounced();
         toastr.success(t`Author's Note depth updated`);
     }
     return chat_metadata[metadata_keys.depth];
@@ -71,7 +84,13 @@ function setNoteIntervalCommand(_, text) {
             return;
         }
 
-        $('#extension_floating_interval').val(Math.abs(value)).trigger('input');
+        const absValue = Math.abs(value);
+        chat_metadata[metadata_keys.interval] = absValue;
+        if (isDrawerHydrated('movingDivs')) {
+            $('#extension_floating_interval').val(absValue);
+        }
+        updateSettings();
+        saveMetadataDebounced();
         toastr.success(t`Author's Note frequency updated`);
     }
     return chat_metadata[metadata_keys.interval];
@@ -94,7 +113,12 @@ function setNotePositionCommand(_, text) {
             return;
         }
 
-        $(`input[name="extension_floating_position"][value="${position}"]`).prop('checked', true).trigger('input').trigger('change');
+        chat_metadata[metadata_keys.position] = position;
+        if (isDrawerHydrated('movingDivs')) {
+            $(`input[name="extension_floating_position"][value="${position}"]`).prop('checked', true);
+        }
+        updateSettings();
+        saveMetadataDebounced();
         toastr.info(t`Author's Note position updated`);
     }
     return Object.keys(validPositions).find(key => validPositions[key] == chat_metadata[metadata_keys.position]);
@@ -115,7 +139,11 @@ function setNoteRoleCommand(_, text) {
             return;
         }
 
-        $('#extension_floating_role').val(Math.abs(role)).trigger('input');
+        chat_metadata[metadata_keys.role] = Math.abs(role);
+        if (isDrawerHydrated('movingDivs')) {
+            $('#extension_floating_role').val(Math.abs(role));
+        }
+        updateSettings();
         toastr.info(t`Author's Note role updated`);
     }
     return Object.keys(validRoles).find(key => validRoles[key] == chat_metadata[metadata_keys.role]);
@@ -295,6 +323,9 @@ function loadSettings() {
     chat_metadata[metadata_keys.position] = chat_metadata[metadata_keys.position] ?? extension_settings.note.defaultPosition ?? DEFAULT_POSITION;
     chat_metadata[metadata_keys.depth] = chat_metadata[metadata_keys.depth] ?? extension_settings.note.defaultDepth ?? DEFAULT_DEPTH;
     chat_metadata[metadata_keys.role] = chat_metadata[metadata_keys.role] ?? extension_settings.note.defaultRole ?? DEFAULT_ROLE;
+    if (!isDrawerHydrated('movingDivs')) {
+        return;
+    }
     $('#extension_floating_prompt').val(chat_metadata[metadata_keys.prompt]);
     $('#extension_floating_interval').val(chat_metadata[metadata_keys.interval]);
     $('#extension_floating_allow_wi_scan').prop('checked', extension_settings.note.allowWIScan ?? false);
@@ -361,7 +392,8 @@ export function setFloatingPrompt() {
     const shouldAddPrompt = messagesTillInsertion == 0;
     shouldWIAddPrompt = shouldAddPrompt;
 
-    let prompt = shouldAddPrompt ? $('#extension_floating_prompt').val() : '';
+    const domPrompt = $('#extension_floating_prompt').val();
+    let prompt = shouldAddPrompt ? (domPrompt !== undefined ? domPrompt : (chat_metadata[metadata_keys.prompt] ?? '')) : '';
     if (shouldAddPrompt && extension_settings.note.chara && getContext().characterId !== undefined) {
         const charaNote = extension_settings.note.chara.find((e) => e.name === getCharaFilename());
 
@@ -391,11 +423,13 @@ export function setFloatingPrompt() {
     $('#extension_floating_counter').text(shouldAddPrompt ? '0' : messagesTillInsertion);
 }
 
-function onANMenuItemClick() {
+async function onANMenuItemClick() {
     if (!selected_group && this_chid === undefined) {
         toastr.warning(t`Select a character before trying to use Author's Note`, '', { timeOut: 2000 });
         return;
     }
+
+    await ensureDrawerHydrated('movingDivs');
 
     //show AN if it's hidden
     const $ANcontainer = $('#floatingPrompt');
@@ -434,9 +468,10 @@ function onANMenuItemClick() {
     $('#options').stop().fadeOut(animation_duration);
 }
 
-async function onChatChanged() {
-    loadSettings();
-    setFloatingPrompt();
+async function syncAuthorsNoteTokenCounters() {
+    if (!isDrawerHydrated('movingDivs')) {
+        return;
+    }
     const context = getContext();
 
     // Disable the chara note if in a group
@@ -460,6 +495,12 @@ async function onChatChanged() {
     $('#extension_floating_default_token_counter').text(defaultIdx >= 0 ? counts[defaultIdx] : 0);
 }
 
+async function onChatChanged() {
+    loadSettings();
+    setFloatingPrompt();
+    await syncAuthorsNoteTokenCounters();
+}
+
 function onAllowWIScanCheckboxChanged() {
     extension_settings.note.allowWIScan = !!$(this).prop('checked');
     updateSettings();
@@ -470,27 +511,32 @@ function onAllowWIScanCheckboxChanged() {
  */
 // Inserts the extension first since it's statically imported
 export function initAuthorsNote() {
-    $('#extension_floating_prompt').on('input', onExtensionFloatingPromptInput);
-    $('#extension_floating_interval').on('input', onExtensionFloatingIntervalInput);
-    $('#extension_floating_depth').on('input', onExtensionFloatingDepthInput);
-    $('#extension_floating_chara').on('input', onExtensionFloatingCharaPromptInput);
-    $('#extension_use_floating_chara').on('input', onExtensionFloatingCharaCheckboxChanged);
-    $('#extension_floating_default').on('input', onExtensionFloatingDefaultInput);
-    $('#extension_default_depth').on('input', onDefaultDepthInput);
-    $('#extension_default_interval').on('input', onDefaultIntervalInput);
-    $('#extension_floating_allow_wi_scan').on('input', onAllowWIScanCheckboxChanged);
-    $('#extension_floating_role').on('input', onExtensionFloatingRoleInput);
-    $('#extension_default_role').on('input', onExtensionDefaultRoleInput);
-    $('input[name="extension_floating_position"]').on('change', onExtensionFloatingPositionInput);
-    $('input[name="extension_default_position"]').on('change', onDefaultPositionInput);
-    $('input[name="extension_floating_char_position"]').on('change', onExtensionFloatingCharPositionInput);
-    $('#ANClose').on('click', function () {
-        $('#floatingPrompt').transition({
-            opacity: 0,
-            duration: animation_duration,
-            easing: 'ease-in-out',
+    onDrawerHydrated('movingDivs', () => {
+        $('#extension_floating_prompt').on('input', onExtensionFloatingPromptInput);
+        $('#extension_floating_interval').on('input', onExtensionFloatingIntervalInput);
+        $('#extension_floating_depth').on('input', onExtensionFloatingDepthInput);
+        $('#extension_floating_chara').on('input', onExtensionFloatingCharaPromptInput);
+        $('#extension_use_floating_chara').on('input', onExtensionFloatingCharaCheckboxChanged);
+        $('#extension_floating_default').on('input', onExtensionFloatingDefaultInput);
+        $('#extension_default_depth').on('input', onDefaultDepthInput);
+        $('#extension_default_interval').on('input', onDefaultIntervalInput);
+        $('#extension_floating_allow_wi_scan').on('input', onAllowWIScanCheckboxChanged);
+        $('#extension_floating_role').on('input', onExtensionFloatingRoleInput);
+        $('#extension_default_role').on('input', onExtensionDefaultRoleInput);
+        $('input[name="extension_floating_position"]').on('change', onExtensionFloatingPositionInput);
+        $('input[name="extension_default_position"]').on('change', onDefaultPositionInput);
+        $('input[name="extension_floating_char_position"]').on('change', onExtensionFloatingCharPositionInput);
+        $('#ANClose').on('click', function () {
+            $('#floatingPrompt').transition({
+                opacity: 0,
+                duration: animation_duration,
+                easing: 'ease-in-out',
+            });
+            setTimeout(function () { $('#floatingPrompt').hide(); }, animation_duration);
         });
-        setTimeout(function () { $('#floatingPrompt').hide(); }, animation_duration);
+        loadSettings();
+        setFloatingPrompt();
+        void syncAuthorsNoteTokenCounters();
     });
     $('#option_toggle_AN').on('click', onANMenuItemClick);
 

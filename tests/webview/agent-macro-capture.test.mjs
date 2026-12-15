@@ -19,6 +19,8 @@ window.__TAURI__.core.invoke = async (command, args, options) => {
 
 await startHost();
 const script = (await load('script.js'));
+const { ensureDrawerHydrated } = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
+await ensureDrawerHydrated('movingDivs');
 const { power_user, persona_description_positions } = (await load('scripts/power-user.js'));
 const { extension_settings } = (await load('scripts/extensions.js'));
 const openai = (await load('scripts/openai.js'));

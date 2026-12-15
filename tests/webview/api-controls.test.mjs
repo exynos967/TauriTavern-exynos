@@ -7,6 +7,8 @@ await startHost();
 await load('script.js');
 const $ = window.jQuery;
 const script = (await load('script.js'));
+const { ensureDrawerHydrated } = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
+await Promise.all([ensureDrawerHydrated('left-nav-panel'), ensureDrawerHydrated('rm_api_block')]);
 const hostAvailability = await load('tauri/main/adapters/st/host-availability.js');
 hostAvailability.chatCompletionSources.install('all');
 hostAvailability.textCompletionTypes.install('all');

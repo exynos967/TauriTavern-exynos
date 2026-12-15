@@ -58,6 +58,8 @@ test('a programmatically opened book releases its page and restores without a dr
     await startHost();
     await load('script.js');
     const wi = await load('scripts/world-info.js');
+    const { ensureDrawerHydrated } = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
+    await ensureDrawerHydrated('WorldInfo');
     const render = createPaginationWaiter(window);
     const drawer = window.document.getElementById('WorldInfo');
     const list = window.document.getElementById('world_popup_entries_list');
@@ -136,6 +138,8 @@ test('reversing a close keeps the live lore editor and a completed close release
     await startHost();
     await load('script.js');
     const wi = await load('scripts/world-info.js');
+    const { ensureDrawerHydrated } = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
+    await ensureDrawerHydrated('WorldInfo');
     const { setInlineDrawerOpen, toggleInlineDrawer } = await load('scripts/drawers.js');
     const { initializeCodeMirrorEditor, getMountedCodeMirrorEditor } = await load('scripts/tauri/codemirror-editor.js');
     initializeCodeMirrorEditor({ codemirror_editor_enabled: true });

@@ -14,6 +14,7 @@ import { deleteMediaFromServer } from './chats.js';
 import { consumeStartupPrefetch, startStartupPrefetch } from './tauri/startup/startup-prefetch-registry.js';
 import { buildThumbnailUrl } from '../tauri/main/context/asset-path-helpers.js';
 import { cloneTemplateElement } from './templates.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const BG_METADATA_KEY = 'custom_background';
 const LIST_METADATA_KEY = 'chat_backgrounds';
@@ -950,6 +951,10 @@ export function prefetchBackgrounds() {
 export async function getBackgrounds() {
     const payload = await consumeStartupPrefetch(STARTUP_BACKGROUNDS_PREFETCH_KEY, loadBackgroundsPayload);
     await applyBackgroundsPayload(payload);
+
+    if (!isDrawerHydrated('Backgrounds')) {
+        return;
+    }
 
     // Render only filtered images if inside a folder, otherwise all
     renderSystemBackgrounds(getFilteredImages());
@@ -2042,12 +2047,6 @@ export function initBackgrounds() {
         helpString: 'Automatically changes the background based on the chat context using the AI request prompt',
     }));
 
-    $('#background_fitting').on('input', function () {
-        background_settings.fitting = String($(this).val());
-        setFittingClass(background_settings.fitting);
-        saveSettingsDebounced();
-    });
-
     $('#background_thumbnails_animation').on('input', async function () {
         background_settings.animation = !!$(this).prop('checked');
         saveSettingsDebounced();
@@ -2057,16 +2056,29 @@ export function initBackgrounds() {
         await onChatChanged();
     });
 
-    Object.values(BG_TABS).forEach(tabId => {
-        setupScrollToTop({
-            scrollContainerId: tabId,
-            buttonId: 'bg-scroll-top',
-            drawerId: 'Backgrounds',
-        });
-    });
+    onDrawerHydrated('Backgrounds', () => {
+        $('#background_fitting').val(background_settings.fitting);
+        $('#bg-sort').val(background_settings.sortOrder);
 
-    $('#bg_tabs').tabs();
-    $('#bg_tabs').on('tabsactivate', () => updateGroupFolderControlsVisibility());
-    updateGroupFolderControlsVisibility();
-    syncGroupSelectionUi();
+        $('#background_fitting').on('input', function () {
+            background_settings.fitting = String($(this).val());
+            setFittingClass(background_settings.fitting);
+            saveSettingsDebounced();
+        });
+
+        Object.values(BG_TABS).forEach(tabId => {
+            setupScrollToTop({
+                scrollContainerId: tabId,
+                buttonId: 'bg-scroll-top',
+                drawerId: 'Backgrounds',
+            });
+        });
+
+        $('#bg_tabs').tabs();
+        $('#bg_tabs').on('tabsactivate', () => updateGroupFolderControlsVisibility());
+        updateGroupFolderControlsVisibility();
+        syncGroupSelectionUi();
+        renderSystemBackgrounds(getFilteredImages());
+        highlightSelectedBackground();
+    });
 }

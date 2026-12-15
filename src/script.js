@@ -343,7 +343,8 @@ import {
     getInstructStoppingSequences,
     getInstructMacroValues,
 } from './scripts/instruct-mode.js';
-import { getCurrentLocale, initLocales, t, translate } from './scripts/i18n.js';
+import { getCurrentLocale, initLocales, populateLanguageSelect, t, translate } from './scripts/i18n.js';
+import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from './tauri/main/services/drawer-runtime/drawer-hydrator.js';
 import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, initTokenizers, saveTokenCache, warmTokenizerCache } from './scripts/tokenizers.js';
 import {
     user_avatar,
@@ -947,6 +948,9 @@ async function getClientVersion() {
 
         $('#version_display').text(displayVersion);
         $('#version_display_welcome').text(displayVersion);
+        onDrawerHydrated('user-settings-block', () => {
+            $('#version_display').text(displayVersion);
+        });
     } catch (err) {
         console.error('Couldn\'t get client version', err);
     }
@@ -1271,13 +1275,17 @@ async function firstLoadInit() {
         initTags();
         initBookmarks();
         primeUserAvatarsSnapshot(bootstrapMetadata.avatars);
-        await getUserAvatars(true, user_avatar);
+        await getUserAvatars(isDrawerHydrated('PersonaManagement'), user_avatar);
         const appliedCharacters = await applyCharactersSnapshot(bootstrapMetadata.characters);
         if (!appliedCharacters) {
             return;
         }
         applyGroupsSnapshot(bootstrapMetadata.groups);
-        await printCharacters(true);
+        if (isTopLevelDrawerOpen(document.getElementById('right-nav-panel'))) {
+            await printCharacters(true);
+        } else {
+            characterListNeedsInitialPrint = true;
+        }
         await getBackgrounds();
         initBackgrounds();
         initAuthorsNote();
@@ -1709,7 +1717,10 @@ function getCharacterBlock(item, id) {
  *
  * @param {boolean} fullRefresh - If true, the list is fully refreshed and the navigation is being reset
  */
+let characterListNeedsInitialPrint = false;
+
 export async function printCharacters(fullRefresh = false) {
+    characterListNeedsInitialPrint = false;
     const renderIntent = characterListRenderIntent;
     characterListRenderIntent = {};
     fullRefresh ||= renderIntent.resetPage;
@@ -9447,9 +9458,7 @@ export async function openCharacterChat(fileName, avatar = characters[this_chid]
 
 ////////// OPTIMZED MAIN API CHANGE FUNCTION ////////////
 
-export function changeMainAPI(api = null) {
-    const selectedVal = api ?? $('#main_api').val();
-    //console.log(selectedVal);
+function syncMainApiPanelsDom(selectedVal) {
     const apiElements = {
         'koboldhorde': {
             apiStreaming: $('#NULL_SELECTOR'),
@@ -9479,13 +9488,9 @@ export function changeMainAPI(api = null) {
             amountGenElem: $('#amount_gen_block'),
         },
     };
-    //console.log('--- apiElements--- ');
-    //console.log(apiElements);
 
-    //first, disable everything so the old elements stop showing
     for (const apiName in apiElements) {
         const apiObj = apiElements[apiName];
-        //do not hide items to then proceed to immediately show them.
         if (selectedVal === apiName) {
             continue;
         }
@@ -9496,9 +9501,10 @@ export function changeMainAPI(api = null) {
         apiObj.apiStreaming.css('display', 'none');
     }
 
-    //then, find and enable the active item.
-    //This is split out of the loop so that different apis can share settings divs
-    let activeItem = apiElements[selectedVal];
+    const activeItem = apiElements[selectedVal];
+    if (!activeItem) {
+        return;
+    }
 
     activeItem.apiStreaming.css('display', 'block');
     activeItem.apiSettings.css('display', 'block');
@@ -9516,7 +9522,6 @@ export function changeMainAPI(api = null) {
         activeItem.amountGenElem.css('opacity', 1.0);
     }
 
-    //custom because streaming has been moved up under response tokens, which exists inside common settings block
     if (selectedVal === 'novel') {
         $('#ai_module_block_novel').css('display', 'block');
     } else {
@@ -9525,14 +9530,16 @@ export function changeMainAPI(api = null) {
 
     $('#prompt_cost_block').toggle(selectedVal === 'textgenerationwebui' && textgen_settings.type === textgen_types.OPENROUTER);
 
-    // Hide common settings for OpenAI
-    console.debug('value?', selectedVal);
     if (selectedVal == 'openai') {
-        console.debug('hiding settings?');
         $('#common-gen-settings-block').css('display', 'none');
     } else {
         $('#common-gen-settings-block').css('display', 'block');
     }
+}
+
+export function changeMainAPI(api = null) {
+    const selectedVal = api ?? $('#main_api').val() ?? main_api;
+    syncMainApiPanelsDom(selectedVal);
 
     main_api = selectedVal;
     document.body.dataset.mainApi = selectedVal;
@@ -9561,6 +9568,7 @@ export function setUserName(value, { toastPersonaNameChange = true } = {}) {
 
 async function doOnboarding(avatarId) {
     const template = cloneTemplateElement('#onboarding_template', '.onboarding');
+    populateLanguageSelect(template.find('#onboarding_ui_language_select')[0]);
     let userName = await callGenericPopup(template, POPUP_TYPE.INPUT, currentUser?.name || name1, { wider: true, cancelButton: false });
 
     if (userName) {
@@ -13054,12 +13062,21 @@ export async function doNavbarIconClick() {
     if (!drawerWasOpenAlready) {
         const openDrawers = document.querySelectorAll('.drawer-content.openDrawer:not(.pinnedOpen)');
         for (const openPanel of openDrawers) setTopLevelDrawerOpen(openPanel, false);
+        const skipAssistantBackedHydrate = panel.id === 'AdvancedFormatting' && panel.dataset.ttAssistant === 'assistant';
+        const hydratePromise = panel.hasAttribute('data-tt-lazy-drawer') && !skipAssistantBackedHydrate
+            ? ensureDrawerHydrated(panel.id)
+            : Promise.resolve(panel);
         if (openDrawers.length && animation_duration) {
-            await delay(animation_duration);
+            await Promise.all([delay(animation_duration), hydratePromise]);
+        } else {
+            await hydratePromise;
         }
         setTopLevelDrawerOpen(panel, true);
 
         if (panel.id === 'right-nav-panel') {
+            if (characterListNeedsInitialPrint) {
+                await printCharacters(true);
+            }
             favsToHotswap();
             $('#rm_print_characters_block').trigger('scroll');
         }
@@ -13251,6 +13268,9 @@ jQuery(async function () {
     });
     $('#rm_button_characters').on('click', function () {
         selected_button = 'characters';
+        if (characterListNeedsInitialPrint) {
+            void printCharacters(true);
+        }
         select_rm_characters();
     });
     $('#rm_button_back').on('click', function () {
@@ -13705,11 +13725,23 @@ jQuery(async function () {
         }
     });
 
-    $('#main_api').on('change', async function () {
-        cancelStatusCheck('Canceled because main api changed');
-        changeMainAPI();
-        saveSettingsDebounced();
-        await eventSource.emit(event_types.MAIN_API_CHANGED, { apiId: main_api });
+    onDrawerHydrated('rm_api_block', () => {
+        $('#main_api').val(main_api);
+        $(`#main_api option[value=${main_api}]`).attr('selected', 'true');
+        syncMainApiPanelsDom(main_api);
+        $('#main_api').on('change', async function () {
+            cancelStatusCheck('Canceled because main api changed');
+            changeMainAPI();
+            saveSettingsDebounced();
+            await eventSource.emit(event_types.MAIN_API_CHANGED, { apiId: main_api });
+        });
+    });
+
+    onDrawerHydrated('left-nav-panel', () => {
+        prepareGenerationControls(settings?.power_user);
+        restoreNumericInput(document.getElementById('max_context'), max_context, [], t`General`);
+        restoreNumericInput(document.getElementById('amount_gen'), amount_gen, [], t`General`);
+        syncMainApiPanelsDom(main_api);
     });
 
     ////////////////// OPTIMIZED RANGE SLIDER LISTENERS////////////////

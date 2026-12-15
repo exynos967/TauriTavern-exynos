@@ -1,0 +1,164 @@
+// @ts-check
+
+import { applyLocaleToContainer } from '../../../../scripts/i18n.js';
+
+const PARTIAL_BASE_PATH = '/partials/drawers';
+// Bind fetch at module load so static partial asset loads bypass later /api/* fetch stubs in tests or extensions.
+const assetFetch = globalThis.fetch.bind(globalThis);
+
+/** @typedef {(panel: HTMLElement) => void} DrawerHydrateListener */
+
+/** @type {Map<string, Set<DrawerHydrateListener>>} */
+const hydrateListeners = new Map();
+
+/** @type {Map<string, Promise<HTMLElement>>} */
+const inflightHydrations = new Map();
+
+/** @type {Set<string>} */
+const hydratedPanels = new Set();
+
+/** @type {Map<string, string>} */
+const fetchedHtmlCache = new Map();
+
+document.addEventListener('tt-drawer-need-hydrate', (event) => {
+    const target = event.target;
+    if (target instanceof HTMLElement && target.id) {
+        void ensureDrawerHydrated(target.id);
+    }
+});
+
+/**
+ * Returns whether a drawer container is already mounted and hydrated.
+ * Non-lazy panels present in the DOM are treated as hydrated.
+ * @param {string} panelId
+ * @returns {boolean}
+ */
+export function isDrawerHydrated(panelId) {
+    if (hydratedPanels.has(panelId)) {
+        return true;
+    }
+
+    const panel = document.getElementById(panelId);
+    return panel instanceof HTMLElement && !panel.hasAttribute('data-tt-lazy-drawer');
+}
+
+/**
+ * Registers a callback to run once a drawer panel has its DOM mounted.
+ * Runs synchronously and immediately if the panel is already hydrated.
+ * @param {string} panelId
+ * @param {DrawerHydrateListener} listener
+ * @returns {() => void}
+ */
+export function onDrawerHydrated(panelId, listener) {
+    if (isDrawerHydrated(panelId)) {
+        const panel = document.getElementById(panelId);
+        if (panel instanceof HTMLElement) {
+            listener(panel);
+        }
+        return () => {};
+    }
+
+    let listeners = hydrateListeners.get(panelId);
+    if (!listeners) {
+        listeners = new Set();
+        hydrateListeners.set(panelId, listeners);
+    }
+    listeners.add(listener);
+
+    return () => {
+        listeners.delete(listener);
+    };
+}
+
+/**
+ * Fetches and caches the raw HTML partial for a lazy drawer.
+ * @param {string} partialName
+ * @returns {Promise<string>}
+ */
+async function fetchDrawerPartialHtml(partialName) {
+    const cached = fetchedHtmlCache.get(partialName);
+    if (cached !== undefined) {
+        return cached;
+    }
+
+    const url = `${PARTIAL_BASE_PATH}/${encodeURIComponent(partialName)}.html`;
+    const response = await assetFetch(url);
+    if (!response.ok) {
+        throw new Error(`DrawerHydrator: failed to load ${url} (${response.status})`);
+    }
+
+    const html = await response.text();
+    fetchedHtmlCache.set(partialName, html);
+    return html;
+}
+
+/**
+ * Mounts and hydrates a lazy drawer panel on demand. Safe to call concurrently;
+ * repeated calls after hydration resolve immediately with the mounted element.
+ * @param {string} panelId
+ * @returns {Promise<HTMLElement>}
+ */
+export function ensureDrawerHydrated(panelId) {
+    const existingPanel = document.getElementById(panelId);
+    if (!(existingPanel instanceof HTMLElement)) {
+        return Promise.reject(new Error(`DrawerHydrator: container #${panelId} not found`));
+    }
+
+    if (isDrawerHydrated(panelId)) {
+        return Promise.resolve(existingPanel);
+    }
+
+    const inflight = inflightHydrations.get(panelId);
+    if (inflight) {
+        return inflight;
+    }
+
+    const partialName = existingPanel.dataset.ttLazyDrawer?.trim();
+    if (!partialName) {
+        hydratedPanels.add(panelId);
+        return Promise.resolve(existingPanel);
+    }
+
+    const promise = (async () => {
+        const html = await fetchDrawerPartialHtml(partialName);
+
+        // Re-check element presence in case document changed during fetch.
+        const panel = document.getElementById(panelId);
+        if (!(panel instanceof HTMLElement)) {
+            throw new Error(`DrawerHydrator: container #${panelId} disappeared during hydration`);
+        }
+
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        const fragment = document.importNode(template.content, true);
+        applyLocaleToContainer(fragment);
+
+        for (const placeholder of Array.from(panel.querySelectorAll('[data-tt-lazy-placeholder]'))) {
+            placeholder.remove();
+        }
+
+        panel.append(fragment);
+        delete panel.dataset.ttLazyDrawer;
+        hydratedPanels.add(panelId);
+
+        const listeners = hydrateListeners.get(panelId);
+        if (listeners) {
+            hydrateListeners.delete(panelId);
+            for (const listener of listeners) {
+                listener(panel);
+            }
+        }
+
+        panel.dispatchEvent(new CustomEvent('tt-drawer-hydrated', {
+            bubbles: true,
+            detail: { panelId },
+        }));
+
+        return panel;
+    })().finally(() => {
+        inflightHydrations.delete(panelId);
+    });
+
+    inflightHydrations.set(panelId, promise);
+    return promise;
+}

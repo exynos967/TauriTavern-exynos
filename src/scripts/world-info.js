@@ -39,6 +39,7 @@ import { canPrefetchWorldInfoTokenCount, getWorldInfoTokenPrefetchBatch } from '
 import { LorebookAdoptionConflictError } from '../tauri/main/api/character-cards.js';
 import { prepareWorldInfoEntries } from './world-info-entry-prepare.js';
 import { getMountedCodeMirrorEditor, mountCodeMirrorEditor } from './tauri/codemirror-editor.js';
+import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 export { flushWorldInfoSaves, loadWorldInfo, saveWorldInfo, worldInfoCache };
 
@@ -77,9 +78,27 @@ export const scan_state = {
     MIN_ACTIVATIONS: 3,
 };
 
-const WI_ENTRY_HEADER_TEMPLATE = getRowTemplate('#entry_edit_template .world_entry', '.inline-drawer-header, .world_entry_thin_controls, .world_entry_form_control, .flex-container, select');
-const WI_ENTRY_EDIT_TEMPLATE = queryTemplateElement('#entry_edit_template', '.world_entry_edit');
-const worldEntriesList = $('#world_popup_entries_list');
+let cachedWiEntryHeaderTemplate = null;
+let cachedWiEntryEditTemplate = null;
+function getWiEntryHeaderTemplate() {
+    if (!cachedWiEntryHeaderTemplate) {
+        cachedWiEntryHeaderTemplate = getRowTemplate('#entry_edit_template .world_entry', '.inline-drawer-header, .world_entry_thin_controls, .world_entry_form_control, .flex-container, select');
+    }
+    return cachedWiEntryHeaderTemplate;
+}
+function getWiEntryEditTemplate() {
+    if (!cachedWiEntryEditTemplate) {
+        cachedWiEntryEditTemplate = queryTemplateElement('#entry_edit_template', '.world_entry_edit');
+    }
+    return cachedWiEntryEditTemplate;
+}
+let cachedWorldEntriesList = null;
+function getWorldEntriesList() {
+    if (!cachedWorldEntriesList || cachedWorldEntriesList.length === 0) {
+        cachedWorldEntriesList = $('#world_popup_entries_list');
+    }
+    return cachedWorldEntriesList;
+}
 const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 /** @type {Set<HTMLTextAreaElement>} */
 const pendingFitTitles = new Set();
@@ -126,13 +145,6 @@ const entryWaker = new IntersectionObserver(observations => {
     }
     if (titles.length > 0) fitTitles(titles);
 }, { root: document.getElementById('WorldInfo'), rootMargin: '50% 0px' });
-// A press outside the fields places no selection, which WebKit would search the whole list for. It still leaves the
-// field being edited, so fields that save on change commit.
-worldEntriesList[0].addEventListener('mousedown', event => {
-    if (event.target instanceof Element && event.target.closest('input, textarea, select, .tt-codemirror-editor, .select2-container')) return;
-    event.preventDefault();
-    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-});
 
 export let world_info = {};
 export let selected_world_info = [];
@@ -978,6 +990,57 @@ export async function getWorldInfoPrompt(chat, maxContext, isDryRun, globalScanD
     };
 }
 
+function syncWorldInfoSettingsDom() {
+    if (!isDrawerHydrated('WorldInfo')) {
+        return;
+    }
+
+    $('#world_info_depth_counter').val(world_info_depth);
+    $('#world_info_depth').val(world_info_depth);
+
+    $('#world_info_min_activations_counter').val(world_info_min_activations);
+    $('#world_info_min_activations').val(world_info_min_activations);
+
+    $('#world_info_min_activations_depth_max_counter').val(world_info_min_activations_depth_max);
+    $('#world_info_min_activations_depth_max').val(world_info_min_activations_depth_max);
+
+    $('#world_info_budget_counter').val(world_info_budget);
+    $('#world_info_budget').val(world_info_budget);
+
+    $('#world_info_include_names').prop('checked', world_info_include_names);
+    $('#world_info_recursive').prop('checked', world_info_recursive);
+    $('#world_info_overflow_alert').prop('checked', world_info_overflow_alert);
+    $('#world_info_case_sensitive').prop('checked', world_info_case_sensitive);
+    $('#world_info_match_whole_words').prop('checked', world_info_match_whole_words);
+    $('#world_info_use_group_scoring').prop('checked', world_info_use_group_scoring);
+
+    $(`#world_info_character_strategy option[value='${world_info_character_strategy}']`).prop('selected', true);
+    $('#world_info_character_strategy').val(world_info_character_strategy);
+
+    $('#world_info_budget_cap').val(world_info_budget_cap);
+    $('#world_info_budget_cap_counter').val(world_info_budget_cap);
+
+    $('#world_info_max_recursion_steps').val(world_info_max_recursion_steps);
+    $('#world_info_max_recursion_steps_counter').val(world_info_max_recursion_steps);
+
+    const names = Array.isArray(world_names) ? world_names : [];
+    const editorSelected = String($('#world_editor_select').find(':selected').text());
+    $('#world_info').find('option[value!=""]').remove();
+    $('#world_editor_select').find('option[value!=""]').remove();
+
+    names.forEach((item, i) => {
+        const globalListOption = new Option(item, i.toString());
+        globalListOption.selected = selected_world_info.includes(item);
+        const editorListOption = new Option(item, i.toString());
+        editorListOption.selected = editorSelected === item;
+        $('#world_info').append(globalListOption);
+        $('#world_editor_select').append(editorListOption);
+    });
+
+    $('#world_info_sort_order').val(accountStorage.getItem(SORT_ORDER_KEY) || '0');
+    $('#world_info').trigger('change.select2');
+}
+
 export function setWorldInfoSettings(settings, data) {
     if (settings.world_info_depth !== undefined)
         world_info_depth = Number(settings.world_info_depth);
@@ -1028,51 +1091,16 @@ export function setWorldInfoSettings(settings, data) {
 
     world_info = settings.world_info ?? {};
 
-    $('#world_info_depth_counter').val(world_info_depth);
-    $('#world_info_depth').val(world_info_depth);
-
-    $('#world_info_min_activations_counter').val(world_info_min_activations);
-    $('#world_info_min_activations').val(world_info_min_activations);
-
-    $('#world_info_min_activations_depth_max_counter').val(world_info_min_activations_depth_max);
-    $('#world_info_min_activations_depth_max').val(world_info_min_activations_depth_max);
-
-    $('#world_info_budget_counter').val(world_info_budget);
-    $('#world_info_budget').val(world_info_budget);
-
-    $('#world_info_include_names').prop('checked', world_info_include_names);
-    $('#world_info_recursive').prop('checked', world_info_recursive);
-    $('#world_info_overflow_alert').prop('checked', world_info_overflow_alert);
-    $('#world_info_case_sensitive').prop('checked', world_info_case_sensitive);
-    $('#world_info_match_whole_words').prop('checked', world_info_match_whole_words);
-    $('#world_info_use_group_scoring').prop('checked', world_info_use_group_scoring);
-
-    $(`#world_info_character_strategy option[value='${world_info_character_strategy}']`).prop('selected', true);
-    $('#world_info_character_strategy').val(world_info_character_strategy);
-
-    $('#world_info_budget_cap').val(world_info_budget_cap);
-    $('#world_info_budget_cap_counter').val(world_info_budget_cap);
-
-    $('#world_info_max_recursion_steps').val(world_info_max_recursion_steps);
-    $('#world_info_max_recursion_steps_counter').val(world_info_max_recursion_steps);
-
     world_names = data.world_names?.length ? data.world_names : [];
 
     // Add to existing selected WI if it exists
     selected_world_info = selected_world_info.concat(settings.world_info?.globalSelect?.filter((e) => world_names.includes(e)) ?? []);
 
-    if (world_names.length > 0) {
-        $('#world_info').empty();
+    syncWorldInfoSettingsDom();
+    if (isDrawerHydrated('WorldInfo')) {
+        $('#world_info').trigger('change');
+        $('#world_editor_select').trigger('change');
     }
-
-    world_names.forEach((item, i) => {
-        $('#world_info').append(`<option value='${i}'${selected_world_info.includes(item) ? ' selected' : ''}>${item}</option>`);
-        $('#world_editor_select').append(`<option value='${i}'>${item}</option>`);
-    });
-
-    $('#world_info_sort_order').val(accountStorage.getItem(SORT_ORDER_KEY) || '0');
-    $('#world_info').trigger('change');
-    $('#world_editor_select').trigger('change');
 
     eventSource.on(event_types.CHAT_CHANGED, async () => {
         const hasWorldInfo = !!chat_metadata[METADATA_KEY] && world_names.includes(chat_metadata[METADATA_KEY]);
@@ -1102,6 +1130,12 @@ export function setWorldInfoSettings(settings, data) {
  * @param {boolean} [loadIfNotSelected=false] - Indicates whether to load the file even if it's not currently selected
  */
 export function reloadEditor(file, loadIfNotSelected = false) {
+    if (!isDrawerHydrated('WorldInfo')) {
+        if (loadIfNotSelected && world_names?.includes(file)) {
+            void showWorldEditor(file);
+        }
+        return;
+    }
     const currentIndex = Number($('#world_editor_select').val());
     const selectedIndex = world_names.indexOf(file);
     if (selectedIndex !== -1 && (loadIfNotSelected || currentIndex === selectedIndex)) {
@@ -2225,6 +2259,10 @@ function unbindWorldEditorToolbarHandlers(bindNullHandlers = false) {
 }
 
 function teardownWorldEditorSurface({ bindNullHandlers = false, hideList = false } = {}) {
+    if (!isDrawerHydrated('WorldInfo')) {
+        return;
+    }
+    const worldEntriesList = getWorldEntriesList();
     clearEntryList(worldEntriesList);
     if (typeof worldEntriesList.sortable === 'function' && worldEntriesList.sortable('instance') !== undefined) {
         worldEntriesList.sortable('destroy');
@@ -2274,6 +2312,10 @@ async function renderWorldInfoEditor(name, { pageNumber, entry }) {
     const index = world_names?.indexOf(name) ?? -1;
     if (entry && index < 0) return false;
 
+    if (!isDrawerHydrated('WorldInfo')) {
+        await ensureDrawerHydrated('WorldInfo');
+    }
+
     const previousName = worldEditorActiveRequest?.name;
     // Flush edits before the first await so a slow load cannot leave the previous book writable.
     teardownWorldEditorSurface();
@@ -2314,19 +2356,21 @@ export async function updateWorldInfoList() {
 
     if (result.ok) {
         const data = await result.json();
-        const editorSelected = String($('#world_editor_select').find(':selected').text());
         world_names = data.world_names?.length ? data.world_names : [];
-        $('#world_info').find('option[value!=""]').remove();
-        $('#world_editor_select').find('option[value!=""]').remove();
+        if (isDrawerHydrated('WorldInfo')) {
+            const editorSelected = String($('#world_editor_select').find(':selected').text());
+            $('#world_info').find('option[value!=""]').remove();
+            $('#world_editor_select').find('option[value!=""]').remove();
 
-        world_names.forEach((item, i) => {
-            const globalListOption = new Option(item, i.toString());
-            globalListOption.selected = selected_world_info.includes(item);
-            const editorListOption = new Option(item, i.toString());
-            editorListOption.selected = editorSelected === item;
-            $('#world_info').append(globalListOption);
-            $('#world_editor_select').append(editorListOption);
-        });
+            world_names.forEach((item, i) => {
+                const globalListOption = new Option(item, i.toString());
+                globalListOption.selected = selected_world_info.includes(item);
+                const editorListOption = new Option(item, i.toString());
+                editorListOption.selected = editorSelected === item;
+                $('#world_info').append(globalListOption);
+                $('#world_editor_select').append(editorListOption);
+            });
+        }
     }
 }
 
@@ -2525,6 +2569,7 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
     const displayGeneration = ++worldEditorDisplayGeneration;
     worldEditorRenderGeneration += 1;
 
+    const worldEntriesList = getWorldEntriesList();
     clearEntryList(worldEntriesList);
     worldEntriesList.show();
 
@@ -3553,7 +3598,7 @@ function setCommentPlaceholder(keys, commentInput) {
 export async function getWorldEntry(name, data, entry) {
     if (!data.entries[entry.uid]) return;
 
-    const headerTemplate = WI_ENTRY_HEADER_TEMPLATE.clone();
+    const headerTemplate = getWiEntryHeaderTemplate().clone();
     headerTemplate.data('uid', entry.uid);
     headerTemplate.attr('uid', entry.uid);
 
@@ -3676,7 +3721,7 @@ export async function getWorldEntry(name, data, entry) {
     }
 
     function addEditorDrawerContent() {
-        const editTemplate = WI_ENTRY_EDIT_TEMPLATE.clone();
+        const editTemplate = getWiEntryEditTemplate().clone();
 
         // UID display
         editTemplate.find('.world_entry_form_uid_value').text(`(UID: ${entry.uid})`);
@@ -5931,9 +5976,12 @@ export function onWorldInfoChange(args, text) {
             const slashInputSplitText = text.trim().toLowerCase().split(',');
 
             slashInputSplitText.forEach((worldName) => {
-                const wiElement = getWIElement(worldName);
-                if (wiElement.length > 0) {
-                    const name = wiElement.text();
+                const matchedName = Array.isArray(world_names)
+                    ? world_names.find(item => item.toLowerCase() === worldName)
+                    : undefined;
+                const wiElement = isDrawerHydrated('WorldInfo') ? getWIElement(worldName) : $();
+                const name = matchedName ?? (wiElement.length > 0 ? wiElement.text() : '');
+                if (name) {
                     switch (args.state) {
                         case 'off': {
                             if (selected_world_info.includes(name)) {
@@ -5968,11 +6016,15 @@ export function onWorldInfoChange(args, text) {
                     if (!silent) toastr.error(t`No world found named: ${worldName}`);
                 }
             });
-            $('#world_info').trigger('change');
+            if (isDrawerHydrated('WorldInfo')) {
+                $('#world_info').trigger('change');
+            }
         } else { // if no args, unset all worlds
             if (!silent) toastr.success(t`Deactivated all worlds`);
             selected_world_info = [];
-            $('#world_info').val(null).trigger('change');
+            if (isDrawerHydrated('WorldInfo')) {
+                $('#world_info').val(null).trigger('change');
+            }
         }
     } else { //if it's a pointer selection
         const tempWorldInfo = [];
@@ -6094,8 +6146,9 @@ export async function importWorldInfo(file) {
  * Forces the world info editor to open on a specific world.
  * @param {string} worldName The name of the world to open
  */
-export function openWorldInfoEditor(worldName) {
+export async function openWorldInfoEditor(worldName) {
     console.log(`Opening lorebook for ${worldName}`);
+    await ensureDrawerHydrated('WorldInfo');
     if (!$('#WorldInfo').is(':visible')) {
         $('#WIDrawerIcon').trigger('click');
     }
@@ -6362,55 +6415,6 @@ function updateAuxBooks(fileName, computeNext) {
 }
 
 export function initWorldInfo() {
-    $('#world_info').on('mousedown change', async function (e) {
-        // If there's no world names, don't do anything
-        if (world_names.length === 0) {
-            e.preventDefault();
-            return;
-        }
-
-        onWorldInfoChange('__notSlashCommand__');
-    });
-
-    //**************************WORLD INFO IMPORT EXPORT*************************//
-    $('#world_import_button').on('click', function () {
-        $('#world_import_file').trigger('click');
-    });
-
-    $('#world_import_file').on('change', async function (e) {
-        if (!(e.target instanceof HTMLInputElement)) {
-            return;
-        }
-
-        const file = e.target.files[0];
-
-        await importWorldInfo(file);
-
-        // Will allow to select the same file twice in a row
-        e.target.value = '';
-    });
-
-    $('#world_create_button').on('click', async () => {
-        const tempName = getFreeWorldName();
-        const finalName = await Popup.show.input(t`Create a new World Info`, t`Enter a name for the new file:`, tempName);
-
-        if (finalName) {
-            await createNewWorldInfo(finalName, { interactive: true });
-        }
-    });
-
-    $('#world_editor_select').on('change', async () => {
-        resetWorldInfoEditorSearch();
-        const selectedIndex = String($('#world_editor_select').find(':selected').val());
-
-        if (selectedIndex === '') {
-            await hideWorldEditor();
-        } else {
-            const worldName = world_names[selectedIndex];
-            await showWorldEditor(worldName);
-        }
-    });
-
     const worldInfoPanel = document.getElementById('WorldInfo');
     if (worldInfoPanel instanceof HTMLElement) {
         let wasClosed = worldInfoPanel.classList.contains('closedDrawer');
@@ -6431,7 +6435,7 @@ export function initWorldInfo() {
                 worldEditorActiveRequest = null;
                 suspendedWorldEditorState = active && { ...active, listed: Boolean(world_names?.includes(active.name)) };
                 flushPreviousWorldInfo(active?.name);
-            } else if (suspendedWorldEditorState && worldEntriesList[0]?.childElementCount === 0) {
+            } else if (suspendedWorldEditorState && getWorldEntriesList()[0]?.childElementCount === 0) {
                 const { name, page, listed } = suspendedWorldEditorState;
                 suspendedWorldEditorState = null;
                 const selected = $('#world_editor_select').val();
@@ -6447,88 +6451,202 @@ export function initWorldInfo() {
         eventSource.emit(event_types.WORLDINFO_SETTINGS_UPDATED);
     };
 
-    $('#world_info_depth').on('input', function () {
-        world_info_depth = Number($(this).val());
-        $('#world_info_depth_counter').val($(this).val());
-        saveSettings();
-    });
+    onDrawerHydrated('WorldInfo', () => {
+        const worldEntriesList = getWorldEntriesList();
+        // A press outside the fields places no selection, which WebKit would search the whole list for. It still leaves the
+        // field being edited, so fields that save on change commit.
+        worldEntriesList[0]?.addEventListener('mousedown', event => {
+            if (event.target instanceof Element && event.target.closest('input, textarea, select, .tt-codemirror-editor, .select2-container')) return;
+            event.preventDefault();
+            if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        });
 
-    $('#world_info_min_activations').on('input', function () {
-        world_info_min_activations = Number($(this).val());
-        $('#world_info_min_activations_counter').val(world_info_min_activations);
+        $('#world_info').on('mousedown change', async function (e) {
+            // If there's no world names, don't do anything
+            if (world_names.length === 0) {
+                e.preventDefault();
+                return;
+            }
 
-        if (world_info_min_activations !== 0 && world_info_max_recursion_steps !== 0) {
-            $('#world_info_max_recursion_steps').val(0).trigger('input');
-            flashHighlight($('#world_info_max_recursion_steps').parent()); // flash the other control to show it has changed
-            console.info('[WI] Max recursion steps set to 0, as min activations is set to', world_info_min_activations);
-        } else {
+            onWorldInfoChange('__notSlashCommand__');
+        });
+
+        //**************************WORLD INFO IMPORT EXPORT*************************//
+        $('#world_import_button').on('click', function () {
+            $('#world_import_file').trigger('click');
+        });
+
+        $('#world_import_file').on('change', async function (e) {
+            if (!(e.target instanceof HTMLInputElement)) {
+                return;
+            }
+
+            const file = e.target.files[0];
+
+            await importWorldInfo(file);
+
+            // Will allow to select the same file twice in a row
+            e.target.value = '';
+        });
+
+        $('#world_create_button').on('click', async () => {
+            const tempName = getFreeWorldName();
+            const finalName = await Popup.show.input(t`Create a new World Info`, t`Enter a name for the new file:`, tempName);
+
+            if (finalName) {
+                await createNewWorldInfo(finalName, { interactive: true });
+            }
+        });
+
+        $('#world_editor_select').on('change', async () => {
+            resetWorldInfoEditorSearch();
+            const selectedIndex = String($('#world_editor_select').find(':selected').val());
+
+            if (selectedIndex === '') {
+                await hideWorldEditor();
+            } else {
+                const worldName = world_names[selectedIndex];
+                await showWorldEditor(worldName);
+            }
+        });
+
+        $('#world_info_depth').on('input', function () {
+            world_info_depth = Number($(this).val());
+            $('#world_info_depth_counter').val($(this).val());
             saveSettings();
-        }
-    });
+        });
 
-    $('#world_info_min_activations_depth_max').on('input', function () {
-        world_info_min_activations_depth_max = Number($(this).val());
-        $('#world_info_min_activations_depth_max_counter').val($(this).val());
-        saveSettings();
-    });
+        $('#world_info_min_activations').on('input', function () {
+            world_info_min_activations = Number($(this).val());
+            $('#world_info_min_activations_counter').val(world_info_min_activations);
 
-    $('#world_info_budget').on('input', function () {
-        world_info_budget = Number($(this).val());
-        $('#world_info_budget_counter').val($(this).val());
-        saveSettings();
-    });
+            if (world_info_min_activations !== 0 && world_info_max_recursion_steps !== 0) {
+                $('#world_info_max_recursion_steps').val(0).trigger('input');
+                flashHighlight($('#world_info_max_recursion_steps').parent()); // flash the other control to show it has changed
+                console.info('[WI] Max recursion steps set to 0, as min activations is set to', world_info_min_activations);
+            } else {
+                saveSettings();
+            }
+        });
 
-    $('#world_info_include_names').on('input', function () {
-        world_info_include_names = !!$(this).prop('checked');
-        saveSettings();
-    });
-
-    $('#world_info_recursive').on('input', function () {
-        world_info_recursive = !!$(this).prop('checked');
-        saveSettings();
-    });
-
-    $('#world_info_case_sensitive').on('input', function () {
-        world_info_case_sensitive = !!$(this).prop('checked');
-        saveSettings();
-    });
-
-    $('#world_info_match_whole_words').on('input', function () {
-        world_info_match_whole_words = !!$(this).prop('checked');
-        saveSettings();
-    });
-
-    $('#world_info_character_strategy').on('change', function () {
-        world_info_character_strategy = Number($(this).val());
-        saveSettings();
-    });
-
-    $('#world_info_overflow_alert').on('change', function () {
-        world_info_overflow_alert = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#world_info_use_group_scoring').on('change', function () {
-        world_info_use_group_scoring = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#world_info_budget_cap').on('input', function () {
-        world_info_budget_cap = Number($(this).val());
-        $('#world_info_budget_cap_counter').val(world_info_budget_cap);
-        saveSettings();
-    });
-
-    $('#world_info_max_recursion_steps').on('input', function () {
-        world_info_max_recursion_steps = Number($(this).val());
-        $('#world_info_max_recursion_steps_counter').val(world_info_max_recursion_steps);
-        if (world_info_max_recursion_steps !== 0 && world_info_min_activations !== 0) {
-            $('#world_info_min_activations').val(0).trigger('input');
-            flashHighlight($('#world_info_min_activations').parent()); // flash the other control to show it has changed
-            console.info('[WI] Min activations set to 0, as max recursion steps is set to', world_info_max_recursion_steps);
-        } else {
+        $('#world_info_min_activations_depth_max').on('input', function () {
+            world_info_min_activations_depth_max = Number($(this).val());
+            $('#world_info_min_activations_depth_max_counter').val($(this).val());
             saveSettings();
+        });
+
+        $('#world_info_budget').on('input', function () {
+            world_info_budget = Number($(this).val());
+            $('#world_info_budget_counter').val($(this).val());
+            saveSettings();
+        });
+
+        $('#world_info_include_names').on('input', function () {
+            world_info_include_names = !!$(this).prop('checked');
+            saveSettings();
+        });
+
+        $('#world_info_recursive').on('input', function () {
+            world_info_recursive = !!$(this).prop('checked');
+            saveSettings();
+        });
+
+        $('#world_info_case_sensitive').on('input', function () {
+            world_info_case_sensitive = !!$(this).prop('checked');
+            saveSettings();
+        });
+
+        $('#world_info_match_whole_words').on('input', function () {
+            world_info_match_whole_words = !!$(this).prop('checked');
+            saveSettings();
+        });
+
+        $('#world_info_character_strategy').on('change', function () {
+            world_info_character_strategy = Number($(this).val());
+            saveSettings();
+        });
+
+        $('#world_info_overflow_alert').on('change', function () {
+            world_info_overflow_alert = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+        $('#world_info_use_group_scoring').on('change', function () {
+            world_info_use_group_scoring = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+        $('#world_info_budget_cap').on('input', function () {
+            world_info_budget_cap = Number($(this).val());
+            $('#world_info_budget_cap_counter').val(world_info_budget_cap);
+            saveSettings();
+        });
+
+        $('#world_info_max_recursion_steps').on('input', function () {
+            world_info_max_recursion_steps = Number($(this).val());
+            $('#world_info_max_recursion_steps_counter').val(world_info_max_recursion_steps);
+            if (world_info_max_recursion_steps !== 0 && world_info_min_activations !== 0) {
+                $('#world_info_min_activations').val(0).trigger('input');
+                flashHighlight($('#world_info_min_activations').parent()); // flash the other control to show it has changed
+                console.info('[WI] Min activations set to 0, as max recursion steps is set to', world_info_max_recursion_steps);
+            } else {
+                saveSettings();
+            }
+        });
+
+        $('#world_info_search').on('input', function () {
+            const searchQuery = $(this).val();
+            debouncedWorldInfoSearch(searchQuery, worldEditorSessionGeneration);
+        });
+
+        $('#world_refresh').on('click', () => {
+            updateEditor(navigation_option.previous);
+        });
+
+        $('#world_info_sort_order').on('change', function () {
+            const value = String($(this).find(':selected').val());
+            // Save sort order, but do not save search sorting, as this is a temporary sorting option
+            if (value !== 'search') accountStorage.setItem(SORT_ORDER_KEY, value);
+            updateEditor(navigation_option.none);
+        });
+
+        // Not needed on mobile
+        if (!isMobile()) {
+            $('#world_editor_select').select2({
+                placeholder: t`--- Pick to Edit ---`,
+                searchInputPlaceholder: t`Search...`,
+                allowClear: true,
+                closeOnSelect: true,
+                multiple: false,
+            });
+
+            $('#world_info').select2({
+                width: '100%',
+                placeholder: t`No Worlds active. Click here to select.`,
+                allowClear: true,
+                closeOnSelect: false,
+            });
+
+            // Subscribe world loading to the select2 multiselect items (We need to target the specific select2 control)
+            select2ChoiceClickSubscribe($('#world_info'), target => {
+                const name = $(target).text();
+                const selectedIndex = world_names.indexOf(name);
+                const alreadySelectedInEditor = $('#world_editor_select option:selected').text() === name;
+                if (selectedIndex !== -1 && !alreadySelectedInEditor) {
+                    $('#world_editor_select').val(selectedIndex).trigger('change');
+                    console.log('Quick selection of world', name);
+                } else {
+                    console.warn('lets not reload an already loaded list yes?');
+                }
+            }, { buttonStyle: true, closeDrawer: true });
         }
+
+        // Suggestion menus stay where they opened, so scrolling the list closes them.
+        $('#WorldInfo').on('scroll', () => {
+            getWorldEntriesList().find('.ui-autocomplete-input').autocomplete('close');
+        });
+
+        syncWorldInfoSettingsDom();
     });
 
     $('#world_button').on('click', async function (event) {
@@ -6555,22 +6673,6 @@ export function initWorldInfo() {
         $(this).trigger($.Event('click', { shiftKey: true }));
     });
 
-    $('#world_info_search').on('input', function () {
-        const searchQuery = $(this).val();
-        debouncedWorldInfoSearch(searchQuery, worldEditorSessionGeneration);
-    });
-
-    $('#world_refresh').on('click', () => {
-        updateEditor(navigation_option.previous);
-    });
-
-    $('#world_info_sort_order').on('change', function () {
-        const value = String($(this).find(':selected').val());
-        // Save sort order, but do not save search sorting, as this is a temporary sorting option
-        if (value !== 'search') accountStorage.setItem(SORT_ORDER_KEY, value);
-        updateEditor(navigation_option.none);
-    });
-
     $(document).on('click', '.chat_lorebook_button', assignLorebookToChat);
     addLongPressEvent('.chat_lorebook_button', function () {
         assignLorebookToChat({ shiftKey: true, altKey: false });
@@ -6579,41 +6681,5 @@ export function initWorldInfo() {
     $('#group-chat-lorebook-dropdown').on('change', async function () {
         $(this).prop('selectedIndex', 0);
         await assignLorebookToChat({ shiftKey: true, altKey: false });
-    });
-
-    // Not needed on mobile
-    if (!isMobile()) {
-        $('#world_editor_select').select2({
-            placeholder: t`--- Pick to Edit ---`,
-            searchInputPlaceholder: t`Search...`,
-            allowClear: true,
-            closeOnSelect: true,
-            multiple: false,
-        });
-
-        $('#world_info').select2({
-            width: '100%',
-            placeholder: t`No Worlds active. Click here to select.`,
-            allowClear: true,
-            closeOnSelect: false,
-        });
-
-        // Subscribe world loading to the select2 multiselect items (We need to target the specific select2 control)
-        select2ChoiceClickSubscribe($('#world_info'), target => {
-            const name = $(target).text();
-            const selectedIndex = world_names.indexOf(name);
-            const alreadySelectedInEditor = $('#world_editor_select option:selected').text() === name;
-            if (selectedIndex !== -1 && !alreadySelectedInEditor) {
-                $('#world_editor_select').val(selectedIndex).trigger('change');
-                console.log('Quick selection of world', name);
-            } else {
-                console.warn('lets not reload an already loaded list yes?');
-            }
-        }, { buttonStyle: true, closeDrawer: true });
-    }
-
-    // Suggestion menus stay where they opened, so scrolling the list closes them.
-    $('#WorldInfo').on('scroll', () => {
-        worldEntriesList.find('.ui-autocomplete-input').autocomplete('close');
     });
 }

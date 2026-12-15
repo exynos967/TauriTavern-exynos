@@ -58,10 +58,9 @@ import { Popup } from './popup.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { getCurrentUserHandle } from './user.js';
 import { kai_settings } from './kai-settings.js';
+import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 var RPanelPin = document.getElementById('rm_button_panel_pin');
-var LPanelPin = document.getElementById('lm_button_panel_pin');
-var WIPanelPin = document.getElementById('WI_panel_pin');
 
 var RightNavPanel = document.getElementById('right-nav-panel');
 var RightNavDrawerIcon = document.getElementById('rightNavDrawerIcon');
@@ -692,12 +691,20 @@ export async function initMovingUI() {
     if (!isMobile() && power_user.movingUI === true) {
         console.debug('START MOVING UI');
         dragElement($('#sheld'));
-        dragElement($('#left-nav-panel'));
         dragElement($('#right-nav-panel'));
-        dragElement($('#WorldInfo'));
-        dragElement($('#floatingPrompt'));
-        dragElement($('#logprobsViewer'));
-        dragElement($('#cfgConfig'));
+        onDrawerHydrated('left-nav-panel', () => {
+            if (!isMobile() && power_user.movingUI === true) dragElement($('#left-nav-panel'));
+        });
+        onDrawerHydrated('WorldInfo', () => {
+            if (!isMobile() && power_user.movingUI === true) dragElement($('#WorldInfo'));
+        });
+        onDrawerHydrated('movingDivs', () => {
+            if (!isMobile() && power_user.movingUI === true) {
+                dragElement($('#floatingPrompt'));
+                dragElement($('#logprobsViewer'));
+                dragElement($('#cfgConfig'));
+            }
+        });
     }
 }
 
@@ -757,40 +764,52 @@ export function initRossMods() {
             }
         }
     });
-    $(LPanelPin).on('click', function () {
-        accountStorage.setItem('LNavLockOn', $(LPanelPin).prop('checked'));
-        if ($(LPanelPin).prop('checked') == true) {
-            //console.log('adding pin class to Left nav');
-            $(LeftNavPanel).addClass('pinnedOpen');
-            $(LeftNavDrawerIcon).addClass('drawerPinnedOpen');
-        } else {
-            //console.log('removing pin class from Left nav');
-            $(LeftNavPanel).removeClass('pinnedOpen');
-            $(LeftNavDrawerIcon).removeClass('drawerPinnedOpen');
+    onDrawerHydrated('left-nav-panel', () => {
+        const leftPin = document.getElementById('lm_button_panel_pin');
+        if (!leftPin) return;
+        $(leftPin).on('click', function () {
+            accountStorage.setItem('LNavLockOn', $(leftPin).prop('checked'));
+            if ($(leftPin).prop('checked') == true) {
+                $(LeftNavPanel).addClass('pinnedOpen');
+                $(LeftNavDrawerIcon).addClass('drawerPinnedOpen');
+            } else {
+                $(LeftNavPanel).removeClass('pinnedOpen');
+                $(LeftNavDrawerIcon).removeClass('drawerPinnedOpen');
 
-            if ($(LeftNavPanel).hasClass('openDrawer') && $('.openDrawer').length > 1) {
-                const toggle = $('#ai-config-button>.drawer-toggle');
-                doNavbarIconClick.call(toggle);
+                if ($(LeftNavPanel).hasClass('openDrawer') && $('.openDrawer').length > 1) {
+                    const toggle = $('#ai-config-button>.drawer-toggle');
+                    doNavbarIconClick.call(toggle);
+                }
             }
+        });
+        if (!isMobile()) {
+            $(leftPin).prop('checked', accountStorage.getItem('LNavLockOn') === 'true');
         }
     });
 
-    $(WIPanelPin).on('click', async function () {
-        accountStorage.setItem('WINavLockOn', $(WIPanelPin).prop('checked'));
-        if ($(WIPanelPin).prop('checked') == true) {
-            console.debug('adding pin class to WI');
-            $(WorldInfo).addClass('pinnedOpen');
-            $(WIDrawerIcon).addClass('drawerPinnedOpen');
-        } else {
-            console.debug('removing pin class from WI');
-            $(WorldInfo).removeClass('pinnedOpen');
-            $(WIDrawerIcon).removeClass('drawerPinnedOpen');
+    onDrawerHydrated('WorldInfo', () => {
+        const wiPin = document.getElementById('WI_panel_pin');
+        if (!wiPin) return;
+        $(wiPin).on('click', async function () {
+            accountStorage.setItem('WINavLockOn', $(wiPin).prop('checked'));
+            if ($(wiPin).prop('checked') == true) {
+                console.debug('adding pin class to WI');
+                $(WorldInfo).addClass('pinnedOpen');
+                $(WIDrawerIcon).addClass('drawerPinnedOpen');
+            } else {
+                console.debug('removing pin class from WI');
+                $(WorldInfo).removeClass('pinnedOpen');
+                $(WIDrawerIcon).removeClass('drawerPinnedOpen');
 
-            if ($(WorldInfo).hasClass('openDrawer') && $('.openDrawer').length > 1) {
-                console.debug('closing WI after lock removal');
-                const toggle = $('#WI-SP-button>.drawer-toggle');
-                doNavbarIconClick.call(toggle);
+                if ($(WorldInfo).hasClass('openDrawer') && $('.openDrawer').length > 1) {
+                    console.debug('closing WI after lock removal');
+                    const toggle = $('#WI-SP-button>.drawer-toggle');
+                    doNavbarIconClick.call(toggle);
+                }
             }
+        });
+        if (!isMobile()) {
+            $(wiPin).prop('checked', accountStorage.getItem('WINavLockOn') === 'true');
         }
     });
 
@@ -808,28 +827,13 @@ export function initRossMods() {
             $(RightNavDrawerIcon).addClass('drawerPinnedOpen');
         }
         // read the state of left Nav Lock and apply to leftnav classlist
-        $(LPanelPin).prop('checked', accountStorage.getItem('LNavLockOn') === 'true');
-        if (accountStorage.getItem('LNavLockOn') == 'true') {
-            //console.log('setting pin class via local var');
-            $(LeftNavPanel).addClass('pinnedOpen');
-            $(LeftNavDrawerIcon).addClass('drawerPinnedOpen');
-        }
-        if ($(LPanelPin).prop('checked')) {
-            console.debug('setting pin class via checkbox state');
+        if (accountStorage.getItem('LNavLockOn') === 'true') {
             $(LeftNavPanel).addClass('pinnedOpen');
             $(LeftNavDrawerIcon).addClass('drawerPinnedOpen');
         }
 
-        // read the state of left Nav Lock and apply to leftnav classlist
-        $(WIPanelPin).prop('checked', accountStorage.getItem('WINavLockOn') === 'true');
-        if (accountStorage.getItem('WINavLockOn') == 'true') {
-            //console.log('setting pin class via local var');
-            $(WorldInfo).addClass('pinnedOpen');
-            $(WIDrawerIcon).addClass('drawerPinnedOpen');
-        }
-
-        if ($(WIPanelPin).prop('checked')) {
-            console.debug('setting pin class via checkbox state');
+        // read the state of WorldInfo Nav Lock and apply to WorldInfo classlist
+        if (accountStorage.getItem('WINavLockOn') === 'true') {
             $(WorldInfo).addClass('pinnedOpen');
             $(WIDrawerIcon).addClass('drawerPinnedOpen');
         }
@@ -1294,7 +1298,7 @@ export function initRossMods() {
             });
 
             if ($('#left-nav-panel').is(':visible') &&
-                $(LPanelPin).prop('checked') === false) {
+                $('#lm_button_panel_pin').prop('checked') === false) {
                 $('#leftNavDrawerIcon').trigger('click');
                 return;
             }

@@ -19,6 +19,7 @@ import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { textgen_types, textgenerationwebui_settings } from './textgen-settings.js';
 import { applyStreamFadeIn } from './util/stream-fadein.js';
 import { copyText, escapeRegex, isFalseBoolean, isTrueBoolean, setDatasetProperty, stringToRange, trimSpaces } from './utils.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 function setDatasetPropertyIfChanged(element, name, value) {
     const currentValue = element.dataset[name] ?? null;
@@ -56,15 +57,15 @@ export const DEFAULT_REASONING_TEMPLATE = 'Think XML';
  * @readonly
  */
 const UI = {
-    $select: $('#reasoning_select'),
-    $suffix: $('#reasoning_suffix'),
-    $prefix: $('#reasoning_prefix'),
-    $separator: $('#reasoning_separator'),
-    $autoParse: $('#reasoning_auto_parse'),
-    $autoExpand: $('#reasoning_auto_expand'),
-    $showHidden: $('#reasoning_show_hidden'),
-    $addToPrompts: $('#reasoning_add_to_prompts'),
-    $maxAdditions: $('#reasoning_max_additions'),
+    get $select() { return $('#reasoning_select'); },
+    get $suffix() { return $('#reasoning_suffix'); },
+    get $prefix() { return $('#reasoning_prefix'); },
+    get $separator() { return $('#reasoning_separator'); },
+    get $autoParse() { return $('#reasoning_auto_parse'); },
+    get $autoExpand() { return $('#reasoning_auto_expand'); },
+    get $showHidden() { return $('#reasoning_show_hidden'); },
+    get $addToPrompts() { return $('#reasoning_add_to_prompts'); },
+    get $maxAdditions() { return $('#reasoning_max_additions'); },
 };
 
 /**
@@ -950,7 +951,18 @@ function selectReasoningTemplateCallback(args, name) {
         foundName = result[0].item;
     }
 
-    UI.$select.val(foundName).trigger('change');
+    if (isDrawerHydrated('AdvancedFormatting')) {
+        UI.$select.val(foundName).trigger('change');
+    } else {
+        const template = reasoning_templates.find(p => p.name === foundName);
+        if (template) {
+            power_user.reasoning.name = foundName;
+            power_user.reasoning.prefix = template.prefix;
+            power_user.reasoning.suffix = template.suffix;
+            power_user.reasoning.separator = template.separator;
+            saveSettingsDebounced();
+        }
+    }
     !quiet && toastr.success(`Reasoning template "${foundName}" selected`);
     return foundName;
 }
@@ -1736,13 +1748,21 @@ function registerReasoningAppEvents() {
  * @param {ReasoningTemplate[]} data.reasoning Reasoning templates
  * @returns {Promise<void>}
  */
+function syncReasoningTemplatesDom() {
+    if (!isDrawerHydrated('AdvancedFormatting')) {
+        return;
+    }
+
+    UI.$select.empty();
+    for (const template of reasoning_templates) {
+        $('<option>').val(template.name).text(template.name).appendTo(UI.$select);
+    }
+    UI.$select.val(power_user.reasoning.name);
+}
+
 export async function loadReasoningTemplates(data) {
     if (data.reasoning !== undefined) {
         reasoning_templates.splice(0, reasoning_templates.length, ...data.reasoning);
-    }
-
-    for (const template of reasoning_templates) {
-        $('<option>').val(template.name).text(template.name).appendTo(UI.$select);
     }
 
     // No template name, need to migrate
@@ -1771,14 +1791,19 @@ export async function loadReasoningTemplates(data) {
         saveSettingsDebounced();
     }
 
-    UI.$select.val(power_user.reasoning.name);
+    syncReasoningTemplatesDom();
 }
 
 /**
  * Initializes reasoning settings and event handlers.
  */
 export function initReasoning() {
-    loadReasoningSettings();
+    toggleReasoningAutoExpand();
+    $('#chat').attr('data-show-hidden-reasoning', power_user.reasoning.show_hidden ? 'true' : null);
+    onDrawerHydrated('AdvancedFormatting', () => {
+        loadReasoningSettings();
+        syncReasoningTemplatesDom();
+    });
     setReasoningEventHandlers();
     registerReasoningSlashCommands();
     registerReasoningMacros();

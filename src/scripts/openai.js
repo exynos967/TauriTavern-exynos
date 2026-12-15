@@ -36,6 +36,7 @@ import { chatCompletionSources } from '../tauri/main/adapters/st/host-availabili
 import { projectToolTurns } from './tauritavern/tool-turn-projection.js';
 import { canReplayProviderMetadata, getChatCompletionRequestContext } from './tauritavern/provider-replay.js';
 import { applyParamOmissions, getEffectiveGenerationSettings } from './tauri/generation-params/omission.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 import {
     chatCompletionDefaultPrompts,
@@ -6378,33 +6379,32 @@ function applyChatCompletionSourceSelection(selection) {
  * @param {any} data Settings data from backend
  * @param {ChatCompletionSettings} settings Saved settings from backend
  */
-function loadOpenAISettings(data, settings) {
-    openai_setting_names = data.openai_setting_names;
-    openai_settings = data.openai_settings;
-    openai_settings.forEach(function (item, i) {
-        openai_settings[i] = JSON.parse(item);
-    });
+let openaiSettingsLoaded = false;
+let proxyPresetsLoaded = false;
 
-    $('#settings_preset_openai').empty();
-    const settingNames = {};
-    openai_setting_names.forEach(function (item, i) {
-        settingNames[item] = i;
-        const option = document.createElement('option');
-        option.value = i;
-        option.text = item;
-        $('#settings_preset_openai').append(option);
+function syncOpenAIDomInScope(scopeEl) {
+    if (!scopeEl || !openaiSettingsLoaded) {
+        return;
+    }
 
-    });
-    openai_setting_names = settingNames;
+    const $s = (selector) => $(scopeEl).find(selector);
 
-    const settingsMigrated = migrateChatCompletionSettings(settings);
+    const $presetSelect = $s('#settings_preset_openai');
+    if ($presetSelect.length) {
+        $presetSelect.empty();
+        for (const [item, i] of Object.entries(openai_setting_names)) {
+            const option = document.createElement('option');
+            option.value = String(i);
+            option.text = item;
+            $presetSelect.append(option);
+        }
+    }
 
     for (const key of Object.keys(default_settings)) {
-        oai_settings[key] = settings[key] ?? default_settings[key];
         const settingToUpdate = Object.values(settingsToUpdate).find(([_, k]) => k === key);
         if (settingToUpdate) {
             const [selector] = settingToUpdate;
-            const $element = $(selector);
+            const $element = $s(selector);
 
             if ($element.length === 0) {
                 continue;
@@ -6419,7 +6419,7 @@ function loadOpenAISettings(data, settings) {
                 $element.val(oai_settings[key]);
                 if ($element.is('input[type="range"]')) {
                     const id = $element.attr('id');
-                    const $counter = $(`input[type="number"][data-for="${id}"]`);
+                    const $counter = $s(`input[type="number"][data-for="${id}"]`);
                     if ($counter.length > 0) {
                         $counter.val(Number(oai_settings[key]));
                     }
@@ -6428,17 +6428,61 @@ function loadOpenAISettings(data, settings) {
         }
     }
 
-    $(`#settings_preset_openai option[value="${openai_setting_names[oai_settings.preset_settings_openai]}"]`).prop('selected', true);
-    $('#bind_preset_to_connection').prop('checked', oai_settings.bind_preset_to_connection);
-    $('#openai_external_category').toggle(oai_settings.show_external_models);
-    $('.reverse_proxy_warning').toggle(oai_settings.reverse_proxy !== '');
-    $('#aws_bedrock_custom_template_section').toggleClass('displayNone', !oai_settings.aws_bedrock_use_custom_template);
+    if ($presetSelect.length) {
+        $s(`#settings_preset_openai option[value="${openai_setting_names[oai_settings.preset_settings_openai]}"]`).prop('selected', true);
+        $s('#bind_preset_to_connection').prop('checked', oai_settings.bind_preset_to_connection);
+        $s('#openai_logit_bias_preset').empty();
+        for (const preset of Object.keys(oai_settings.bias_presets)) {
+            const option = document.createElement('option');
+            option.innerText = preset;
+            option.value = preset;
+            option.selected = preset === oai_settings.bias_preset_selected;
+            $s('#openai_logit_bias_preset').append(option);
+        }
+        $s('#openai_logit_bias_preset').trigger('change');
+        setNamesBehaviorControls();
+        setContinuePostfixControls();
+        setToolReasoningControls();
+    }
 
-    // Don't display Service Account JSON in textarea - it's stored in backend secrets
-    $('#vertexai_service_account_json').val('');
-    updateVertexAIServiceAccountStatus();
+    if (scopeEl.id === 'rm_api_block') {
+        $s('#openai_external_category').toggle(oai_settings.show_external_models);
+        $s('.reverse_proxy_warning').toggle(oai_settings.reverse_proxy !== '');
+        $s('#aws_bedrock_custom_template_section').toggleClass('displayNone', !oai_settings.aws_bedrock_use_custom_template);
+        $s('#vertexai_service_account_json').val('');
+        updateVertexAIServiceAccountStatus();
+        applySavedModelProviders('#openrouter_providers_chat', oai_settings.openrouter_providers);
+        $s('#openrouter_quantizations_chat').trigger('change');
+        applySavedModelProviders('#nanogpt_provider', [oai_settings.nanogpt_provider]);
+        syncChatCompletionSourceSelector();
+        applyCustomModelOptionsToAllSources();
+        $s('#chat_completion_source').trigger('change');
+        updateCustomEndpointPreview();
+        if (proxyPresetsLoaded) {
+            syncProxyPresetsDom();
+        }
+    }
+}
 
-    $('#openai_logit_bias_preset').empty();
+function loadOpenAISettings(data, settings) {
+    openai_setting_names = data.openai_setting_names;
+    openai_settings = data.openai_settings;
+    openai_settings.forEach(function (item, i) {
+        openai_settings[i] = JSON.parse(item);
+    });
+
+    const settingNames = {};
+    openai_setting_names.forEach(function (item, i) {
+        settingNames[item] = i;
+    });
+    openai_setting_names = settingNames;
+
+    const settingsMigrated = migrateChatCompletionSettings(settings);
+
+    for (const key of Object.keys(default_settings)) {
+        oai_settings[key] = settings[key] ?? default_settings[key];
+    }
+
     for (const preset of Object.keys(oai_settings.bias_presets)) {
         // Backfill missing IDs
         if (Array.isArray(oai_settings.bias_presets[preset])) {
@@ -6448,26 +6492,16 @@ function loadOpenAISettings(data, settings) {
                 }
             });
         }
-        const option = document.createElement('option');
-        option.innerText = preset;
-        option.value = preset;
-        option.selected = preset === oai_settings.bias_preset_selected;
-        $('#openai_logit_bias_preset').append(option);
     }
-    $('#openai_logit_bias_preset').trigger('change');
 
-    setNamesBehaviorControls();
-    setContinuePostfixControls();
-    setToolReasoningControls();
     ToolManager.RECURSE_LIMIT = oai_settings.tool_call_recurse_limit;
+    openaiSettingsLoaded = true;
 
-    applySavedModelProviders('#openrouter_providers_chat', oai_settings.openrouter_providers);
-    $('#openrouter_quantizations_chat').trigger('change');
-    applySavedModelProviders('#nanogpt_provider', [oai_settings.nanogpt_provider]);
-    syncChatCompletionSourceSelector();
-    applyCustomModelOptionsToAllSources();
-    $('#chat_completion_source').trigger('change');
-    updateCustomEndpointPreview();
+    for (const drawerId of ['left-nav-panel', 'rm_api_block']) {
+        if (isDrawerHydrated(drawerId)) {
+            syncOpenAIDomInScope(document.getElementById(drawerId));
+        }
+    }
 
     if (settingsMigrated) {
         saveSettingsDebounced();
@@ -8330,7 +8364,7 @@ async function onConnectButtonClick(e) {
         // Other generic configs
         const config = apiSourceConfig[oai_settings.chat_completion_source];
         if (config) {
-            const apiKey = String($(config.selector).val()).trim();
+            const apiKey = String($(config.selector).val() ?? '').trim();
             if (apiKey.length) {
                 await writeSecret(config.key, apiKey);
             }
@@ -8820,6 +8854,25 @@ export function isReasoningSignatureSupported(settings = oai_settings) {
 /**
  * Proxy stuff
  */
+function syncProxyPresetsDom() {
+    if (!isDrawerHydrated('rm_api_block')) {
+        return;
+    }
+
+    $('#openai_proxy_preset').empty();
+    for (const preset of proxies) {
+        const option = document.createElement('option');
+        option.innerText = preset.name;
+        option.value = preset.name;
+        option.selected = preset.name === 'None';
+        $('#openai_proxy_preset').append(option);
+    }
+    $('#openai_proxy_preset').val(selected_proxy.name);
+    $('#openai_reverse_proxy_name').val(selected_proxy.name);
+    $('#openai_reverse_proxy').val(oai_settings.reverse_proxy);
+    $('#openai_proxy_access_key').val(oai_settings.proxy_password);
+}
+
 export function loadProxyPresets(settings) {
     let proxyPresets = settings.proxies;
     selected_proxy = settings.selected_proxy || selected_proxy;
@@ -8829,17 +8882,9 @@ export function loadProxyPresets(settings) {
         proxies = proxyPresets;
     }
 
-    $('#openai_proxy_preset').empty();
-
-    for (const preset of proxyPresets) {
-        const option = document.createElement('option');
-        option.innerText = preset.name;
-        option.value = preset.name;
-        option.selected = preset.name === 'None';
-        $('#openai_proxy_preset').append(option);
-    }
-    $('#openai_proxy_preset').val(selected_proxy.name);
+    proxyPresetsLoaded = true;
     setProxyPreset(selected_proxy.name, selected_proxy.url, selected_proxy.password);
+    syncProxyPresetsDom();
 }
 
 function setProxyPreset(name, url, password) {
@@ -9116,710 +9161,735 @@ export function initOpenAI() {
         helpString: 'Sets a proxy preset by name.',
     }));
 
-    $('#test_api_button').on('click', testApiConnection);
-
-    $('#temp_openai').on('input', function () {
-        oai_settings.temp_openai = Number($(this).val());
-        $('#temp_counter_openai').val(Number($(this).val()).toFixed(2));
-        saveSettingsDebounced();
-    });
-
-    $('#freq_pen_openai').on('input', function () {
-        oai_settings.freq_pen_openai = Number($(this).val());
-        $('#freq_pen_counter_openai').val(Number($(this).val()).toFixed(2));
-        saveSettingsDebounced();
-    });
-
-    $('#pres_pen_openai').on('input', function () {
-        oai_settings.pres_pen_openai = Number($(this).val());
-        $('#pres_pen_counter_openai').val(Number($(this).val()).toFixed(2));
-        saveSettingsDebounced();
-    });
-
-    $('#top_p_openai').on('input', function () {
-        oai_settings.top_p_openai = Number($(this).val());
-        $('#top_p_counter_openai').val(Number($(this).val()).toFixed(2));
-        saveSettingsDebounced();
-    });
-
-    $('#top_k_openai').on('input', function () {
-        oai_settings.top_k_openai = Number($(this).val());
-        $('#top_k_counter_openai').val(Number($(this).val()).toFixed(0));
-        saveSettingsDebounced();
-    });
-
-    $('#top_a_openai').on('input', function () {
-        oai_settings.top_a_openai = Number($(this).val());
-        $('#top_a_counter_openai').val(Number($(this).val()));
-        saveSettingsDebounced();
-    });
-
-    $('#min_p_openai').on('input', function () {
-        oai_settings.min_p_openai = Number($(this).val());
-        $('#min_p_counter_openai').val(Number($(this).val()));
-        saveSettingsDebounced();
-    });
-
-    $('#repetition_penalty_openai').on('input', function () {
-        oai_settings.repetition_penalty_openai = Number($(this).val());
-        $('#repetition_penalty_counter_openai').val(Number($(this).val()));
-        saveSettingsDebounced();
-    });
-
-    $('#openai_max_context').on('input', function () {
-        oai_settings.openai_max_context = Number($(this).val());
-        $('#openai_max_context_counter').val(`${$(this).val()}`);
-        calculateOpenRouterCost();
-        calculateElectronHubCost();
-        calculateChutesCost();
-        saveSettingsDebounced();
-    });
-
-    $('#openai_max_tokens').on('input', function () {
-        oai_settings.openai_max_tokens = Number($(this).val());
-        calculateOpenRouterCost();
-        calculateElectronHubCost();
-        calculateChutesCost();
-        saveSettingsDebounced();
-    });
-
-    $('#stream_toggle').on('change', function () {
-        oai_settings.stream_openai = !!$('#stream_toggle').prop('checked');
-        updateCustomEndpointPreview();
-        saveSettingsDebounced();
-    });
-
-    $('#use_sysprompt').on('change', function () {
-        oai_settings.use_sysprompt = !!$('#use_sysprompt').prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#claude_fast_mode').on('input change', function () {
-        oai_settings.claude_fast_mode = !!$('#claude_fast_mode').prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#send_if_empty_textarea').on('input', function () {
-        oai_settings.send_if_empty = String($('#send_if_empty_textarea').val());
-        saveSettingsDebounced();
-    });
-
-    $('#impersonation_prompt_textarea').on('input', function () {
-        oai_settings.impersonation_prompt = String($('#impersonation_prompt_textarea').val());
-        saveSettingsDebounced();
-    });
-
-    $('#newchat_prompt_textarea').on('input', function () {
-        oai_settings.new_chat_prompt = String($('#newchat_prompt_textarea').val());
-        saveSettingsDebounced();
-    });
-
-    $('#newgroupchat_prompt_textarea').on('input', function () {
-        oai_settings.new_group_chat_prompt = String($('#newgroupchat_prompt_textarea').val());
-        saveSettingsDebounced();
-    });
-
-    $('#newexamplechat_prompt_textarea').on('input', function () {
-        oai_settings.new_example_chat_prompt = String($('#newexamplechat_prompt_textarea').val());
-        saveSettingsDebounced();
-    });
-
-    $('#continue_nudge_prompt_textarea').on('input', function () {
-        oai_settings.continue_nudge_prompt = String($('#continue_nudge_prompt_textarea').val());
-        saveSettingsDebounced();
-    });
-
-    $('#wi_format_textarea').on('input', function () {
-        oai_settings.wi_format = String($('#wi_format_textarea').val());
-        saveSettingsDebounced();
-    });
-
-    $('#scenario_format_textarea').on('input', function () {
-        oai_settings.scenario_format = String($('#scenario_format_textarea').val());
-        saveSettingsDebounced();
-    });
-
-    $('#personality_format_textarea').on('input', function () {
-        oai_settings.personality_format = String($('#personality_format_textarea').val());
-        saveSettingsDebounced();
-    });
-
-    $('#group_nudge_prompt_textarea').on('input', function () {
-        oai_settings.group_nudge_prompt = String($('#group_nudge_prompt_textarea').val());
-        saveSettingsDebounced();
-    });
-
-    $('#update_oai_preset').on('click', async function () {
-        const name = oai_settings.preset_settings_openai;
-        try {
-            await saveOpenAIPreset(name, oai_settings, false);
-            toastr.success(t`Preset updated`);
-        } catch (error) {
-            toastr.error(toUserFacingErrorText(error));
-        }
-    });
-
-    $('#impersonation_prompt_restore').on('click', function () {
-        oai_settings.impersonation_prompt = default_impersonation_prompt;
-        $('#impersonation_prompt_textarea').val(oai_settings.impersonation_prompt);
-        saveSettingsDebounced();
-    });
-
-    $('#newchat_prompt_restore').on('click', function () {
-        oai_settings.new_chat_prompt = default_new_chat_prompt;
-        $('#newchat_prompt_textarea').val(oai_settings.new_chat_prompt);
-        saveSettingsDebounced();
-    });
-
-    $('#newgroupchat_prompt_restore').on('click', function () {
-        oai_settings.new_group_chat_prompt = default_new_group_chat_prompt;
-        $('#newgroupchat_prompt_textarea').val(oai_settings.new_group_chat_prompt);
-        saveSettingsDebounced();
-    });
-
-    $('#newexamplechat_prompt_restore').on('click', function () {
-        oai_settings.new_example_chat_prompt = default_new_example_chat_prompt;
-        $('#newexamplechat_prompt_textarea').val(oai_settings.new_example_chat_prompt);
-        saveSettingsDebounced();
-    });
-
-    $('#continue_nudge_prompt_restore').on('click', function () {
-        oai_settings.continue_nudge_prompt = default_continue_nudge_prompt;
-        $('#continue_nudge_prompt_textarea').val(oai_settings.continue_nudge_prompt);
-        saveSettingsDebounced();
-    });
-
-    $('#wi_format_restore').on('click', function () {
-        oai_settings.wi_format = default_wi_format;
-        $('#wi_format_textarea').val(oai_settings.wi_format);
-        saveSettingsDebounced();
-    });
-
-    $('#scenario_format_restore').on('click', function () {
-        oai_settings.scenario_format = default_scenario_format;
-        $('#scenario_format_textarea').val(oai_settings.scenario_format);
-        saveSettingsDebounced();
-    });
-
-    $('#personality_format_restore').on('click', function () {
-        oai_settings.personality_format = default_personality_format;
-        $('#personality_format_textarea').val(oai_settings.personality_format);
-        saveSettingsDebounced();
-    });
-
-    $('#group_nudge_prompt_restore').on('click', function () {
-        oai_settings.group_nudge_prompt = default_group_nudge_prompt;
-        $('#group_nudge_prompt_textarea').val(oai_settings.group_nudge_prompt);
-        saveSettingsDebounced();
-    });
-
-    $('#openai_bypass_status_check').on('input', function () {
-        oai_settings.bypass_status_check = !!$(this).prop('checked');
-        getStatusOpen();
-        saveSettingsDebounced();
-    });
-
-    $('#chat_completion_source').on('change', function () {
-        cancelStatusCheck('Chat Completion source changed');
-        model_list = [];
-        applyChatCompletionSourceSelection(String($(this).find(':selected').val()));
-        toggleChatCompletionForms();
-        updateCustomEndpointPreview();
-        saveSettingsDebounced();
-        reconnectOpenAi();
-        forceCharacterEditorTokenize();
-        updateFeatureSupportFlags();
-        eventSource.emit(event_types.CHATCOMPLETION_SOURCE_CHANGED, oai_settings.chat_completion_source);
-    });
-
-    $('#oai_max_context_unlocked').on('input', function (_e, data) {
-        oai_settings.max_context_unlocked = !!$(this).prop('checked');
-        if (data?.source !== 'preset') {
-            $('#chat_completion_source').trigger('change');
-        }
-        saveSettingsDebounced();
-    });
-
-    $('#openai_show_external_models').on('input', function () {
-        oai_settings.show_external_models = !!$(this).prop('checked');
-        $('#openai_external_category').toggle(oai_settings.show_external_models);
-        saveSettingsDebounced();
-    });
-
-    $('#openai_proxy_access_key').on('input', function () {
-        oai_settings.proxy_password = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#openai_proxy_access_key').on('copy cut', function (event) {
-        if ($(this).hasClass('masked-secret')) {
-            event.preventDefault();
-        }
-    });
-
-    $('#claude_assistant_prefill').on('input', function () {
-        oai_settings.assistant_prefill = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#claude_assistant_impersonation').on('input', function () {
-        oai_settings.assistant_impersonation = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#openrouter_use_fallback').on('input', function () {
-        oai_settings.openrouter_use_fallback = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#openrouter_group_models').on('input', function () {
-        oai_settings.openrouter_group_models = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#openrouter_sort_models').on('input', function () {
-        oai_settings.openrouter_sort_models = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#openrouter_allow_fallbacks').on('input', function () {
-        oai_settings.openrouter_allow_fallbacks = !!$(this).prop('checked');
-        updateModelProvidersWarning('#openrouter_providers_chat');
-        saveSettingsDebounced();
-    });
-
-    $('#openrouter_middleout').on('input', function () {
-        oai_settings.openrouter_middleout = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#electronhub_sort_models').on('input', function () {
-        oai_settings.electronhub_sort_models = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#chutes_sort_models').on('input', function () {
-        oai_settings.chutes_sort_models = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#electronhub_group_models').on('input', function () {
-        oai_settings.electronhub_group_models = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#squash_system_messages').on('input', function () {
-        oai_settings.squash_system_messages = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#openai_media_inlining').on('input', function () {
-        oai_settings.media_inlining = !!$(this).prop('checked');
-        updateFeatureSupportFlags();
-        saveSettingsDebounced();
-    });
-
-    $('#openai_inline_image_quality').on('input', function () {
-        oai_settings.inline_image_quality = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#continue_prefill').on('input', function () {
-        oai_settings.continue_prefill = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#openai_function_calling').on('input', function () {
-        oai_settings.function_calling = !!$(this).prop('checked');
-        updateFeatureSupportFlags();
-        saveSettingsDebounced();
-    });
-
-    $('#tool_call_recurse_limit').on('input', function () {
-        oai_settings.tool_call_recurse_limit = Number($(this).val());
-        $('#tool_call_recurse_limit_counter').val(oai_settings.tool_call_recurse_limit);
-        ToolManager.RECURSE_LIMIT = oai_settings.tool_call_recurse_limit;
-        saveSettingsDebounced();
-    });
-
-    $('#strip_old_tool_calls').on('input', function () {
-        oai_settings.strip_old_tool_calls = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#tool_reasoning_mode').on('input', function () {
-        oai_settings.tool_reasoning_mode = getToolReasoningMode({
-            ...oai_settings,
-            tool_reasoning_mode: String($(this).val()),
-        });
-        saveSettingsDebounced();
-    });
-
-    $('#seed_openai').on('input', function () {
-        oai_settings.seed = Number($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#n_openai').on('input', function () {
-        oai_settings.n = Number($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#custom_api_url_text').on('input', function () {
-        oai_settings.custom_url = String($(this).val());
-        updateCustomEndpointPreview();
-        saveSettingsDebounced();
-    });
-
-    $('#custom_claude_prompt_caching').on('input', function () {
-        oai_settings.custom_claude_prompt_caching = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#custom_openai_responses_websocket').on('input', function () {
-        oai_settings.custom_openai_responses_websocket = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#custom_model_id').on('input', function () {
-        oai_settings.custom_model = String($(this).val());
-        updateCustomEndpointPreview();
-        saveSettingsDebounced();
-    });
-
-    $('#custom_prompt_post_processing').on('change', function () {
-        oai_settings.custom_prompt_post_processing = String($(this).val());
-        updateFeatureSupportFlags();
-        saveSettingsDebounced();
-    });
-
-    $('#names_behavior').on('input', function () {
-        oai_settings.names_behavior = Number($(this).val());
-        setNamesBehaviorControls();
-        saveSettingsDebounced();
-    });
-
-    $('#azure_base_url').on('input', function () {
-        oai_settings.azure_base_url = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#azure_deployment_name').on('input', function () {
-        oai_settings.azure_deployment_name = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#azure_api_version').on('input change', function () {
-        oai_settings.azure_api_version = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#character_names_none').on('input', function () {
-        oai_settings.names_behavior = character_names_behavior.NONE;
-        setNamesBehaviorControls();
-        saveSettingsDebounced();
-    });
-
-    $('#character_names_default').on('input', function () {
-        oai_settings.names_behavior = character_names_behavior.DEFAULT;
-        setNamesBehaviorControls();
-        saveSettingsDebounced();
-    });
-
-    $('#character_names_completion').on('input', function () {
-        oai_settings.names_behavior = character_names_behavior.COMPLETION;
-        setNamesBehaviorControls();
-        saveSettingsDebounced();
-    });
-
-    $('#character_names_content').on('input', function () {
-        oai_settings.names_behavior = character_names_behavior.CONTENT;
-        setNamesBehaviorControls();
-        saveSettingsDebounced();
-    });
-
-    $('#continue_postifx').on('input', function () {
-        oai_settings.continue_postfix = String($(this).val());
-        setContinuePostfixControls();
-        saveSettingsDebounced();
-    });
-
-    $('#continue_postfix_none').on('input', function () {
-        oai_settings.continue_postfix = continue_postfix_types.NONE;
-        setContinuePostfixControls();
-        saveSettingsDebounced();
-    });
-
-    $('#continue_postfix_space').on('input', function () {
-        oai_settings.continue_postfix = continue_postfix_types.SPACE;
-        setContinuePostfixControls();
-        saveSettingsDebounced();
-    });
-
-    $('#continue_postfix_newline').on('input', function () {
-        oai_settings.continue_postfix = continue_postfix_types.NEWLINE;
-        setContinuePostfixControls();
-        saveSettingsDebounced();
-    });
-
-    $('#continue_postfix_double_newline').on('input', function () {
-        oai_settings.continue_postfix = continue_postfix_types.DOUBLE_NEWLINE;
-        setContinuePostfixControls();
-        saveSettingsDebounced();
-    });
-
-    $('#openai_show_thoughts').on('input', function () {
-        oai_settings.show_thoughts = !!$(this).prop('checked');
-        setToolReasoningControls();
-        saveSettingsDebounced();
-    });
-
-    $('#openai_reasoning_effort').on('input', function () {
-        oai_settings.reasoning_effort = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#openai_verbosity').on('input', function () {
-        oai_settings.verbosity = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#openai_enable_web_search').on('input', function () {
-        oai_settings.enable_web_search = !!$(this).prop('checked');
-        calculateOpenRouterCost();
-        saveSettingsDebounced();
-    });
-
-    $('#openai_request_images').on('input', function () {
-        oai_settings.request_images = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#request_image_resolution').on('input', function () {
-        oai_settings.request_image_resolution = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#request_image_aspect_ratio').on('input', function () {
-        oai_settings.request_image_aspect_ratio = String($(this).val());
-        saveSettingsDebounced();
-    });
-
     if (!CSS.supports('field-sizing', 'content')) {
         onDocumentInput('#openai_settings .autoSetHeight', function () {
             resetScrollHeight($(this));
         });
     }
 
-    applyCustomModelOptionsToAllSources();
+    // Bind placeholder connect button immediately so programmatic click triggers work before #rm_api_block hydrates.
+    $('#api_button_openai[data-tt-lazy-placeholder]').on('click', onConnectButtonClick);
 
-    if (!isMobile()) {
-        $('#model_openrouter_select').select2({
-            placeholder: t`Select a model`,
-            searchInputPlaceholder: t`Search models...`,
-            searchInputCssClass: 'text_pole',
-            width: '100%',
-            templateResult: getOpenRouterModelTemplate,
-            matcher: textValueMatcher,
+    const boundOpenAIScopes = new WeakSet();
+    function bindOpenAIControlsInScope(scopeEl) {
+        if (!scopeEl || boundOpenAIScopes.has(scopeEl)) {
+            return;
+        }
+        boundOpenAIScopes.add(scopeEl);
+        const $q = (selector) => $(scopeEl).find(selector);
+
+    $q('#test_api_button').on('click', testApiConnection);
+
+    $q('#temp_openai').on('input', function () {
+            oai_settings.temp_openai = Number($(this).val());
+            $('#temp_counter_openai').val(Number($(this).val()).toFixed(2));
+            saveSettingsDebounced();
         });
-        $('#model_aimlapi_select').select2({
-            placeholder: t`Select a model`,
-            searchInputPlaceholder: t`Search models...`,
-            searchInputCssClass: 'text_pole',
-            width: '100%',
-            templateResult: getAimlapiModelTemplate,
+
+    $q('#freq_pen_openai').on('input', function () {
+            oai_settings.freq_pen_openai = Number($(this).val());
+            $('#freq_pen_counter_openai').val(Number($(this).val()).toFixed(2));
+            saveSettingsDebounced();
         });
-        $('#model_electronhub_select').select2({
-            placeholder: t`Select a model`,
-            searchInputPlaceholder: t`Search models...`,
-            searchInputCssClass: 'text_pole',
-            width: '100%',
-            templateResult: getElectronHubModelTemplate,
-            matcher: textValueMatcher,
+
+    $q('#pres_pen_openai').on('input', function () {
+            oai_settings.pres_pen_openai = Number($(this).val());
+            $('#pres_pen_counter_openai').val(Number($(this).val()).toFixed(2));
+            saveSettingsDebounced();
         });
-        $('#model_chutes_select').select2({
-            placeholder: t`Select a model`,
-            searchInputPlaceholder: t`Search models...`,
-            searchInputCssClass: 'text_pole',
-            width: '100%',
-            templateResult: getChutesModelTemplate,
-            matcher: textValueMatcher,
+
+    $q('#top_p_openai').on('input', function () {
+            oai_settings.top_p_openai = Number($(this).val());
+            $('#top_p_counter_openai').val(Number($(this).val()).toFixed(2));
+            saveSettingsDebounced();
         });
-        $('#model_nanogpt_select').select2({
-            placeholder: t`Select a model`,
-            searchInputPlaceholder: t`Search models...`,
-            searchInputCssClass: 'text_pole',
-            width: '100%',
-            templateResult: getNanoGptModelTemplate,
-            matcher: textValueMatcher,
+
+    $q('#top_k_openai').on('input', function () {
+            oai_settings.top_k_openai = Number($(this).val());
+            $('#top_k_counter_openai').val(Number($(this).val()).toFixed(0));
+            saveSettingsDebounced();
         });
-        $('#completion_prompt_manager_popup_entry_form_injection_trigger').select2({
-            placeholder: t`All types (default)`,
-            width: '100%',
-            closeOnSelect: false,
+
+    $q('#top_a_openai').on('input', function () {
+            oai_settings.top_a_openai = Number($(this).val());
+            $('#top_a_counter_openai').val(Number($(this).val()));
+            saveSettingsDebounced();
         });
+
+    $q('#min_p_openai').on('input', function () {
+            oai_settings.min_p_openai = Number($(this).val());
+            $('#min_p_counter_openai').val(Number($(this).val()));
+            saveSettingsDebounced();
+        });
+
+    $q('#repetition_penalty_openai').on('input', function () {
+            oai_settings.repetition_penalty_openai = Number($(this).val());
+            $('#repetition_penalty_counter_openai').val(Number($(this).val()));
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_max_context').on('input', function () {
+            oai_settings.openai_max_context = Number($(this).val());
+            $('#openai_max_context_counter').val(`${$(this).val()}`);
+            calculateOpenRouterCost();
+            calculateElectronHubCost();
+            calculateChutesCost();
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_max_tokens').on('input', function () {
+            oai_settings.openai_max_tokens = Number($(this).val());
+            calculateOpenRouterCost();
+            calculateElectronHubCost();
+            calculateChutesCost();
+            saveSettingsDebounced();
+        });
+
+    $q('#stream_toggle').on('change', function () {
+            oai_settings.stream_openai = !!$('#stream_toggle').prop('checked');
+            updateCustomEndpointPreview();
+            saveSettingsDebounced();
+        });
+
+    $q('#use_sysprompt').on('change', function () {
+            oai_settings.use_sysprompt = !!$('#use_sysprompt').prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#claude_fast_mode').on('input change', function () {
+            oai_settings.claude_fast_mode = !!$('#claude_fast_mode').prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#send_if_empty_textarea').on('input', function () {
+            oai_settings.send_if_empty = String($('#send_if_empty_textarea').val());
+            saveSettingsDebounced();
+        });
+
+    $q('#impersonation_prompt_textarea').on('input', function () {
+            oai_settings.impersonation_prompt = String($('#impersonation_prompt_textarea').val());
+            saveSettingsDebounced();
+        });
+
+    $q('#newchat_prompt_textarea').on('input', function () {
+            oai_settings.new_chat_prompt = String($('#newchat_prompt_textarea').val());
+            saveSettingsDebounced();
+        });
+
+    $q('#newgroupchat_prompt_textarea').on('input', function () {
+            oai_settings.new_group_chat_prompt = String($('#newgroupchat_prompt_textarea').val());
+            saveSettingsDebounced();
+        });
+
+    $q('#newexamplechat_prompt_textarea').on('input', function () {
+            oai_settings.new_example_chat_prompt = String($('#newexamplechat_prompt_textarea').val());
+            saveSettingsDebounced();
+        });
+
+    $q('#continue_nudge_prompt_textarea').on('input', function () {
+            oai_settings.continue_nudge_prompt = String($('#continue_nudge_prompt_textarea').val());
+            saveSettingsDebounced();
+        });
+
+    $q('#wi_format_textarea').on('input', function () {
+            oai_settings.wi_format = String($('#wi_format_textarea').val());
+            saveSettingsDebounced();
+        });
+
+    $q('#scenario_format_textarea').on('input', function () {
+            oai_settings.scenario_format = String($('#scenario_format_textarea').val());
+            saveSettingsDebounced();
+        });
+
+    $q('#personality_format_textarea').on('input', function () {
+            oai_settings.personality_format = String($('#personality_format_textarea').val());
+            saveSettingsDebounced();
+        });
+
+    $q('#group_nudge_prompt_textarea').on('input', function () {
+            oai_settings.group_nudge_prompt = String($('#group_nudge_prompt_textarea').val());
+            saveSettingsDebounced();
+        });
+
+    $q('#update_oai_preset').on('click', async function () {
+            const name = oai_settings.preset_settings_openai;
+            try {
+                await saveOpenAIPreset(name, oai_settings, false);
+                toastr.success(t`Preset updated`);
+            } catch (error) {
+                toastr.error(toUserFacingErrorText(error));
+            }
+        });
+
+    $q('#impersonation_prompt_restore').on('click', function () {
+            oai_settings.impersonation_prompt = default_impersonation_prompt;
+            $('#impersonation_prompt_textarea').val(oai_settings.impersonation_prompt);
+            saveSettingsDebounced();
+        });
+
+    $q('#newchat_prompt_restore').on('click', function () {
+            oai_settings.new_chat_prompt = default_new_chat_prompt;
+            $('#newchat_prompt_textarea').val(oai_settings.new_chat_prompt);
+            saveSettingsDebounced();
+        });
+
+    $q('#newgroupchat_prompt_restore').on('click', function () {
+            oai_settings.new_group_chat_prompt = default_new_group_chat_prompt;
+            $('#newgroupchat_prompt_textarea').val(oai_settings.new_group_chat_prompt);
+            saveSettingsDebounced();
+        });
+
+    $q('#newexamplechat_prompt_restore').on('click', function () {
+            oai_settings.new_example_chat_prompt = default_new_example_chat_prompt;
+            $('#newexamplechat_prompt_textarea').val(oai_settings.new_example_chat_prompt);
+            saveSettingsDebounced();
+        });
+
+    $q('#continue_nudge_prompt_restore').on('click', function () {
+            oai_settings.continue_nudge_prompt = default_continue_nudge_prompt;
+            $('#continue_nudge_prompt_textarea').val(oai_settings.continue_nudge_prompt);
+            saveSettingsDebounced();
+        });
+
+    $q('#wi_format_restore').on('click', function () {
+            oai_settings.wi_format = default_wi_format;
+            $('#wi_format_textarea').val(oai_settings.wi_format);
+            saveSettingsDebounced();
+        });
+
+    $q('#scenario_format_restore').on('click', function () {
+            oai_settings.scenario_format = default_scenario_format;
+            $('#scenario_format_textarea').val(oai_settings.scenario_format);
+            saveSettingsDebounced();
+        });
+
+    $q('#personality_format_restore').on('click', function () {
+            oai_settings.personality_format = default_personality_format;
+            $('#personality_format_textarea').val(oai_settings.personality_format);
+            saveSettingsDebounced();
+        });
+
+    $q('#group_nudge_prompt_restore').on('click', function () {
+            oai_settings.group_nudge_prompt = default_group_nudge_prompt;
+            $('#group_nudge_prompt_textarea').val(oai_settings.group_nudge_prompt);
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_bypass_status_check').on('input', function () {
+            oai_settings.bypass_status_check = !!$(this).prop('checked');
+            getStatusOpen();
+            saveSettingsDebounced();
+        });
+
+    $q('#chat_completion_source').on('change', function () {
+            cancelStatusCheck('Chat Completion source changed');
+            model_list = [];
+            applyChatCompletionSourceSelection(String($(this).find(':selected').val()));
+            toggleChatCompletionForms();
+            updateCustomEndpointPreview();
+            saveSettingsDebounced();
+            reconnectOpenAi();
+            forceCharacterEditorTokenize();
+            updateFeatureSupportFlags();
+            eventSource.emit(event_types.CHATCOMPLETION_SOURCE_CHANGED, oai_settings.chat_completion_source);
+        });
+
+    $q('#oai_max_context_unlocked').on('input', function (_e, data) {
+            oai_settings.max_context_unlocked = !!$(this).prop('checked');
+            if (data?.source !== 'preset') {
+                $('#chat_completion_source').trigger('change');
+            }
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_show_external_models').on('input', function () {
+            oai_settings.show_external_models = !!$(this).prop('checked');
+            $('#openai_external_category').toggle(oai_settings.show_external_models);
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_proxy_access_key').on('input', function () {
+            oai_settings.proxy_password = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_proxy_access_key').on('copy cut', function (event) {
+            if ($(this).hasClass('masked-secret')) {
+                event.preventDefault();
+            }
+        });
+
+    $q('#claude_assistant_prefill').on('input', function () {
+            oai_settings.assistant_prefill = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#claude_assistant_impersonation').on('input', function () {
+            oai_settings.assistant_impersonation = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#openrouter_use_fallback').on('input', function () {
+            oai_settings.openrouter_use_fallback = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#openrouter_group_models').on('input', function () {
+            oai_settings.openrouter_group_models = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#openrouter_sort_models').on('input', function () {
+            oai_settings.openrouter_sort_models = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#openrouter_allow_fallbacks').on('input', function () {
+            oai_settings.openrouter_allow_fallbacks = !!$(this).prop('checked');
+            updateModelProvidersWarning('#openrouter_providers_chat');
+            saveSettingsDebounced();
+        });
+
+    $q('#openrouter_middleout').on('input', function () {
+            oai_settings.openrouter_middleout = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#electronhub_sort_models').on('input', function () {
+            oai_settings.electronhub_sort_models = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#chutes_sort_models').on('input', function () {
+            oai_settings.chutes_sort_models = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#electronhub_group_models').on('input', function () {
+            oai_settings.electronhub_group_models = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#squash_system_messages').on('input', function () {
+            oai_settings.squash_system_messages = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_media_inlining').on('input', function () {
+            oai_settings.media_inlining = !!$(this).prop('checked');
+            updateFeatureSupportFlags();
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_inline_image_quality').on('input', function () {
+            oai_settings.inline_image_quality = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#continue_prefill').on('input', function () {
+            oai_settings.continue_prefill = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_function_calling').on('input', function () {
+            oai_settings.function_calling = !!$(this).prop('checked');
+            updateFeatureSupportFlags();
+            saveSettingsDebounced();
+        });
+
+    $q('#tool_call_recurse_limit').on('input', function () {
+            oai_settings.tool_call_recurse_limit = Number($(this).val());
+            $('#tool_call_recurse_limit_counter').val(oai_settings.tool_call_recurse_limit);
+            ToolManager.RECURSE_LIMIT = oai_settings.tool_call_recurse_limit;
+            saveSettingsDebounced();
+        });
+
+    $q('#strip_old_tool_calls').on('input', function () {
+            oai_settings.strip_old_tool_calls = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#tool_reasoning_mode').on('input', function () {
+            oai_settings.tool_reasoning_mode = getToolReasoningMode({
+                ...oai_settings,
+                tool_reasoning_mode: String($(this).val()),
+            });
+            saveSettingsDebounced();
+        });
+
+    $q('#seed_openai').on('input', function () {
+            oai_settings.seed = Number($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#n_openai').on('input', function () {
+            oai_settings.n = Number($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#custom_api_url_text').on('input', function () {
+            oai_settings.custom_url = String($(this).val());
+            updateCustomEndpointPreview();
+            saveSettingsDebounced();
+        });
+
+    $q('#custom_claude_prompt_caching').on('input', function () {
+            oai_settings.custom_claude_prompt_caching = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#custom_openai_responses_websocket').on('input', function () {
+            oai_settings.custom_openai_responses_websocket = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#custom_model_id').on('input', function () {
+            oai_settings.custom_model = String($(this).val());
+            updateCustomEndpointPreview();
+            saveSettingsDebounced();
+        });
+
+    $q('#custom_prompt_post_processing').on('change', function () {
+            oai_settings.custom_prompt_post_processing = String($(this).val());
+            updateFeatureSupportFlags();
+            saveSettingsDebounced();
+        });
+
+    $q('#names_behavior').on('input', function () {
+            oai_settings.names_behavior = Number($(this).val());
+            setNamesBehaviorControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#azure_base_url').on('input', function () {
+            oai_settings.azure_base_url = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#azure_deployment_name').on('input', function () {
+            oai_settings.azure_deployment_name = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#azure_api_version').on('input change', function () {
+            oai_settings.azure_api_version = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#character_names_none').on('input', function () {
+            oai_settings.names_behavior = character_names_behavior.NONE;
+            setNamesBehaviorControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#character_names_default').on('input', function () {
+            oai_settings.names_behavior = character_names_behavior.DEFAULT;
+            setNamesBehaviorControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#character_names_completion').on('input', function () {
+            oai_settings.names_behavior = character_names_behavior.COMPLETION;
+            setNamesBehaviorControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#character_names_content').on('input', function () {
+            oai_settings.names_behavior = character_names_behavior.CONTENT;
+            setNamesBehaviorControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#continue_postifx').on('input', function () {
+            oai_settings.continue_postfix = String($(this).val());
+            setContinuePostfixControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#continue_postfix_none').on('input', function () {
+            oai_settings.continue_postfix = continue_postfix_types.NONE;
+            setContinuePostfixControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#continue_postfix_space').on('input', function () {
+            oai_settings.continue_postfix = continue_postfix_types.SPACE;
+            setContinuePostfixControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#continue_postfix_newline').on('input', function () {
+            oai_settings.continue_postfix = continue_postfix_types.NEWLINE;
+            setContinuePostfixControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#continue_postfix_double_newline').on('input', function () {
+            oai_settings.continue_postfix = continue_postfix_types.DOUBLE_NEWLINE;
+            setContinuePostfixControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_show_thoughts').on('input', function () {
+            oai_settings.show_thoughts = !!$(this).prop('checked');
+            setToolReasoningControls();
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_reasoning_effort').on('input', function () {
+            oai_settings.reasoning_effort = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_verbosity').on('input', function () {
+            oai_settings.verbosity = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_enable_web_search').on('input', function () {
+            oai_settings.enable_web_search = !!$(this).prop('checked');
+            calculateOpenRouterCost();
+            saveSettingsDebounced();
+        });
+
+    $q('#openai_request_images').on('input', function () {
+            oai_settings.request_images = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#request_image_resolution').on('input', function () {
+            oai_settings.request_image_resolution = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#request_image_aspect_ratio').on('input', function () {
+            oai_settings.request_image_aspect_ratio = String($(this).val());
+            saveSettingsDebounced();
+        });
+
+    $q('#openrouter_providers_chat').on('change', function () {
+            const selectedProviders = $(this).val();
+
+            // Not a multiple select?
+            if (!Array.isArray(selectedProviders)) {
+                return;
+            }
+
+            oai_settings.openrouter_providers = selectedProviders;
+
+            updateModelProvidersWarning('#openrouter_providers_chat');
+            saveSettingsDebounced();
+        });
+
+    $q('#openrouter_quantizations_chat').on('change', function () {
+            const selectedQuantizations = $(this).val();
+
+            // Not a multiple select?
+            if (!Array.isArray(selectedQuantizations)) {
+                return;
+            }
+
+            oai_settings.openrouter_quantizations = selectedQuantizations;
+
+            saveSettingsDebounced();
+        });
+
+    $q('#nanogpt_provider').on('change', function () {
+            oai_settings.nanogpt_provider = String($(this).val() || '');
+            updateModelProvidersWarning('#nanogpt_provider');
+            saveSettingsDebounced();
+        });
+
+    $q('#nanogpt_payg_override').on('input', function () {
+            oai_settings.nanogpt_payg_override = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#bind_preset_to_connection').on('input', function () {
+            oai_settings.bind_preset_to_connection = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
+
+    $q('#api_button_openai').on('click', onConnectButtonClick);
+    $q('#openai_reverse_proxy').on('input', onReverseProxyInput);
+    $q('#model_openai_select').on('change', onModelChange);
+    $q('#model_opencode_select').on('change', onModelChange);
+    $q('#model_claude_select').on('change', onModelChange);
+    $q('#model_google_select').on('change', onModelChange);
+    $q('#model_vertexai_select').on('change', onModelChange);
+    $q('#vertexai_auth_mode').on('change', onVertexAIAuthModeChange);
+    $q('#vertexai_region').on('input', function () {
+            oai_settings.vertexai_region = String($(this).val());
+            saveSettingsDebounced();
+        });
+    $q('#vertexai_express_project_id').on('input', function () {
+            oai_settings.vertexai_express_project_id = String($(this).val());
+            saveSettingsDebounced();
+        });
+    $q('#zai_endpoint').on('input', function () {
+            oai_settings.zai_endpoint = String($(this).val());
+            saveSettingsDebounced();
+        });
+    $q('#opencode_endpoint').on('input', function () {
+            oai_settings.opencode_endpoint = String($(this).val());
+            saveSettingsDebounced();
+        });
+    $q('#opencode_api_format').on('input', function () {
+            oai_settings.opencode_api_format = String($(this).val());
+            saveSettingsDebounced();
+        });
+    $q('#siliconflow_endpoint').on('input', function () {
+            oai_settings.siliconflow_endpoint = String($(this).val());
+            saveSettingsDebounced();
+        });
+    $q('#pollinations_endpoint').on('input', function () {
+            oai_settings.pollinations_endpoint = String($(this).val());
+            $('#pollinations_key_section').toggle(oai_settings.pollinations_endpoint === POLLINATIONS_ENDPOINT.AUTHENTICATED);
+            saveSettingsDebounced();
+        });
+
+    $q('#minimax_endpoint').on('input', function () {
+            oai_settings.minimax_endpoint = String($(this).val());
+            saveSettingsDebounced();
+        });
+    $q('#moonshot_endpoint').on('input', function () {
+            oai_settings.moonshot_endpoint = String($(this).val());
+            saveSettingsDebounced();
+        });
+    $q('#aws_bedrock_region').on('input', function () {
+            oai_settings.aws_bedrock_region = String($(this).val()).trim() || AWS_BEDROCK_REGION_DEFAULT;
+            saveSettingsDebounced();
+        });
+    $q('#aws_bedrock_use_custom_template').on('change', function () {
+            const enabled = Boolean($(this).prop('checked'));
+            oai_settings.aws_bedrock_use_custom_template = enabled;
+            $('#aws_bedrock_custom_template_section').toggleClass('displayNone', !enabled);
+            saveSettingsDebounced();
+        });
+    $q('#aws_bedrock_custom_template').on('input', function () {
+            oai_settings.aws_bedrock_custom_template = String($(this).val());
+            saveSettingsDebounced();
+        });
+    $q('#aws_bedrock_custom_response_path').on('input', function () {
+            oai_settings.aws_bedrock_custom_response_path = String($(this).val()).trim();
+            saveSettingsDebounced();
+        });
+    $q('#aws_bedrock_custom_stream_path').on('input', function () {
+            oai_settings.aws_bedrock_custom_stream_path = String($(this).val()).trim();
+            saveSettingsDebounced();
+        });
+    $q('#workers_ai_account_id').on('input', function () {
+            oai_settings.workers_ai_account_id = String($(this).val());
+            saveSettingsDebounced();
+        });
+    $q('#vertexai_service_account_json').on('input', onVertexAIServiceAccountJsonChange);
+    $q('#vertexai_validate_service_account').on('click', onVertexAIValidateServiceAccount);
+    $q('#vertexai_clear_service_account').on('click', onVertexAIClearServiceAccount);
+    $q('#model_openrouter_select').on('change', onModelChange);
+    $q('#openrouter_group_models').on('change', onOpenrouterModelSortChange);
+    $q('#openrouter_sort_models').on('change', onOpenrouterModelSortChange);
+    $q('#chutes_sort_models').on('change', onChutesModelSortChange);
+    $q('#electronhub_group_models').on('change', onElectronHubModelSortChange);
+    $q('#electronhub_sort_models').on('change', onElectronHubModelSortChange);
+    $q('#model_ai21_select').on('change', onModelChange);
+    $q('#model_mistralai_select').on('change', onModelChange);
+    $q('#model_cohere_select').on('change', onModelChange);
+    $q('#model_perplexity_select').on('change', onModelChange);
+    $q('#model_groq_select').on('change', onModelChange);
+    $q('#model_chutes_select').on('change', onModelChange);
+    $q('#model_siliconflow_select').on('change', onModelChange);
+    $q('#model_minimax_select').on('change', onModelChange);
+    $q('#model_aws_bedrock_select').on('change', onModelChange);
+    $q('#model_electronhub_select').on('change', onModelChange);
+    $q('#model_nanogpt_select').on('change', onModelChange);
+    $q('#model_deepseek_select').on('change', onModelChange);
+    $q('#model_aimlapi_select').on('change', onModelChange);
+    $q('#model_custom_select').on('change', onModelChange);
+    $q('#model_xai_select').on('change', onModelChange);
+    $q('#model_pollinations_select').on('change', onModelChange);
+    $q('#model_cometapi_select').on('change', onModelChange);
+    $q('#model_moonshot_select').on('change', onModelChange);
+    $q('#model_fireworks_select').on('change', onModelChange);
+    $q('#azure_openai_model').on('change', onModelChange);
+    $q('#model_zai_select').on('change', onModelChange);
+    $q('#model_workers_ai_select').on('change', onModelChange);
+    $q('#settings_preset_openai').on('change', onSettingsPresetChange);
+    $q('#new_oai_preset').on('click', onNewPresetClick);
+    $q('#delete_oai_preset').on('click', onDeletePresetClick);
+    $q('#openai_logit_bias_preset').on('change', onLogitBiasPresetChange);
+    $q('#openai_logit_bias_new_preset').on('click', createNewLogitBiasPreset);
+    $q('#openai_logit_bias_new_entry').on('click', createNewLogitBiasEntry);
+    $q('#openai_logit_bias_import_file').on('input', onLogitBiasPresetImportFileChange);
+    $q('#openai_preset_import_file').on('input', onPresetImportFileChange);
+    $q('#export_oai_preset').on('click', onExportPresetClick);
+    $q('#openai_logit_bias_import_preset').on('click', onLogitBiasPresetImportClick);
+    $q('#openai_logit_bias_export_preset').on('click', onLogitBiasPresetExportClick);
+    $q('#openai_logit_bias_delete_preset').on('click', onLogitBiasPresetDeleteClick);
+    $q('#import_oai_preset').on('click', onImportPresetClick);
+    $q('#openai_proxy_access_key_show').on('click', onProxyAccessKeyShowClick);
+    $q('#customize_additional_parameters').on('click', onCustomizeParametersClick);
+    $q('#openai_proxy_preset').on('change', onProxyPresetChange);
     }
 
-    $('#openrouter_providers_chat').on('change', function () {
-        const selectedProviders = $(this).val();
+    onDrawerHydrated('left-nav-panel', (panel) => {
+        bindOpenAIControlsInScope(panel);
+        syncOpenAIDomInScope(panel);
+    });
 
-        // Not a multiple select?
-        if (!Array.isArray(selectedProviders)) {
-            return;
+    onDrawerHydrated('rm_api_block', (panel) => {
+        bindOpenAIControlsInScope(panel);
+        applyCustomModelOptionsToAllSources();
+        if (!isMobile()) {
+            $('#model_openrouter_select').select2({
+                placeholder: t`Select a model`,
+                searchInputPlaceholder: t`Search models...`,
+                searchInputCssClass: 'text_pole',
+                width: '100%',
+                templateResult: getOpenRouterModelTemplate,
+                matcher: textValueMatcher,
+            });
+            $('#model_aimlapi_select').select2({
+                placeholder: t`Select a model`,
+                searchInputPlaceholder: t`Search models...`,
+                searchInputCssClass: 'text_pole',
+                width: '100%',
+                templateResult: getAimlapiModelTemplate,
+            });
+            $('#model_electronhub_select').select2({
+                placeholder: t`Select a model`,
+                searchInputPlaceholder: t`Search models...`,
+                searchInputCssClass: 'text_pole',
+                width: '100%',
+                templateResult: getElectronHubModelTemplate,
+                matcher: textValueMatcher,
+            });
+            $('#model_chutes_select').select2({
+                placeholder: t`Select a model`,
+                searchInputPlaceholder: t`Search models...`,
+                searchInputCssClass: 'text_pole',
+                width: '100%',
+                templateResult: getChutesModelTemplate,
+                matcher: textValueMatcher,
+            });
+            $('#model_nanogpt_select').select2({
+                placeholder: t`Select a model`,
+                searchInputPlaceholder: t`Search models...`,
+                searchInputCssClass: 'text_pole',
+                width: '100%',
+                templateResult: getNanoGptModelTemplate,
+                matcher: textValueMatcher,
+            });
         }
-
-        oai_settings.openrouter_providers = selectedProviders;
-
-        updateModelProvidersWarning('#openrouter_providers_chat');
-        saveSettingsDebounced();
+        syncOpenAIDomInScope(panel);
     });
 
-    $('#openrouter_quantizations_chat').on('change', function () {
-        const selectedQuantizations = $(this).val();
-
-        // Not a multiple select?
-        if (!Array.isArray(selectedQuantizations)) {
-            return;
+    onDrawerHydrated('completion_prompt_manager_popup', () => {
+        if (!isMobile()) {
+            $('#completion_prompt_manager_popup_entry_form_injection_trigger').select2({
+                placeholder: t`All types (default)`,
+                width: '100%',
+                closeOnSelect: false,
+            });
         }
-
-        oai_settings.openrouter_quantizations = selectedQuantizations;
-
-        saveSettingsDebounced();
     });
-
-    $('#nanogpt_provider').on('change', function () {
-        oai_settings.nanogpt_provider = String($(this).val() || '');
-        updateModelProvidersWarning('#nanogpt_provider');
-        saveSettingsDebounced();
-    });
-
-    $('#nanogpt_payg_override').on('input', function () {
-        oai_settings.nanogpt_payg_override = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#bind_preset_to_connection').on('input', function () {
-        oai_settings.bind_preset_to_connection = !!$(this).prop('checked');
-        saveSettingsDebounced();
-    });
-
-    $('#api_button_openai').on('click', onConnectButtonClick);
-    $('#openai_reverse_proxy').on('input', onReverseProxyInput);
-    $('#model_openai_select').on('change', onModelChange);
-    $('#model_opencode_select').on('change', onModelChange);
-    $('#model_claude_select').on('change', onModelChange);
-    $('#model_google_select').on('change', onModelChange);
-    $('#model_vertexai_select').on('change', onModelChange);
-    $('#vertexai_auth_mode').on('change', onVertexAIAuthModeChange);
-    $('#vertexai_region').on('input', function () {
-        oai_settings.vertexai_region = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#vertexai_express_project_id').on('input', function () {
-        oai_settings.vertexai_express_project_id = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#zai_endpoint').on('input', function () {
-        oai_settings.zai_endpoint = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#opencode_endpoint').on('input', function () {
-        oai_settings.opencode_endpoint = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#opencode_api_format').on('input', function () {
-        oai_settings.opencode_api_format = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#siliconflow_endpoint').on('input', function () {
-        oai_settings.siliconflow_endpoint = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#pollinations_endpoint').on('input', function () {
-        oai_settings.pollinations_endpoint = String($(this).val());
-        $('#pollinations_key_section').toggle(oai_settings.pollinations_endpoint === POLLINATIONS_ENDPOINT.AUTHENTICATED);
-        saveSettingsDebounced();
-    });
-
-    $('#minimax_endpoint').on('input', function () {
-        oai_settings.minimax_endpoint = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#moonshot_endpoint').on('input', function () {
-        oai_settings.moonshot_endpoint = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#aws_bedrock_region').on('input', function () {
-        oai_settings.aws_bedrock_region = String($(this).val()).trim() || AWS_BEDROCK_REGION_DEFAULT;
-        saveSettingsDebounced();
-    });
-    $('#aws_bedrock_use_custom_template').on('change', function () {
-        const enabled = Boolean($(this).prop('checked'));
-        oai_settings.aws_bedrock_use_custom_template = enabled;
-        $('#aws_bedrock_custom_template_section').toggleClass('displayNone', !enabled);
-        saveSettingsDebounced();
-    });
-    $('#aws_bedrock_custom_template').on('input', function () {
-        oai_settings.aws_bedrock_custom_template = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#aws_bedrock_custom_response_path').on('input', function () {
-        oai_settings.aws_bedrock_custom_response_path = String($(this).val()).trim();
-        saveSettingsDebounced();
-    });
-    $('#aws_bedrock_custom_stream_path').on('input', function () {
-        oai_settings.aws_bedrock_custom_stream_path = String($(this).val()).trim();
-        saveSettingsDebounced();
-    });
-    $('#workers_ai_account_id').on('input', function () {
-        oai_settings.workers_ai_account_id = String($(this).val());
-        saveSettingsDebounced();
-    });
-    $('#vertexai_service_account_json').on('input', onVertexAIServiceAccountJsonChange);
-    $('#vertexai_validate_service_account').on('click', onVertexAIValidateServiceAccount);
-    $('#vertexai_clear_service_account').on('click', onVertexAIClearServiceAccount);
-    $('#model_openrouter_select').on('change', onModelChange);
-    $('#openrouter_group_models').on('change', onOpenrouterModelSortChange);
-    $('#openrouter_sort_models').on('change', onOpenrouterModelSortChange);
-    $('#chutes_sort_models').on('change', onChutesModelSortChange);
-    $('#electronhub_group_models').on('change', onElectronHubModelSortChange);
-    $('#electronhub_sort_models').on('change', onElectronHubModelSortChange);
-    $('#model_ai21_select').on('change', onModelChange);
-    $('#model_mistralai_select').on('change', onModelChange);
-    $('#model_cohere_select').on('change', onModelChange);
-    $('#model_perplexity_select').on('change', onModelChange);
-    $('#model_groq_select').on('change', onModelChange);
-    $('#model_chutes_select').on('change', onModelChange);
-    $('#model_siliconflow_select').on('change', onModelChange);
-    $('#model_minimax_select').on('change', onModelChange);
-    $('#model_aws_bedrock_select').on('change', onModelChange);
-    $('#model_electronhub_select').on('change', onModelChange);
-    $('#model_nanogpt_select').on('change', onModelChange);
-    $('#model_deepseek_select').on('change', onModelChange);
-    $('#model_aimlapi_select').on('change', onModelChange);
-    $('#model_custom_select').on('change', onModelChange);
-    $('#model_xai_select').on('change', onModelChange);
-    $('#model_pollinations_select').on('change', onModelChange);
-    $('#model_cometapi_select').on('change', onModelChange);
-    $('#model_moonshot_select').on('change', onModelChange);
-    $('#model_fireworks_select').on('change', onModelChange);
-    $('#azure_openai_model').on('change', onModelChange);
-    $('#model_zai_select').on('change', onModelChange);
-    $('#model_workers_ai_select').on('change', onModelChange);
-    $('#settings_preset_openai').on('change', onSettingsPresetChange);
-    $('#new_oai_preset').on('click', onNewPresetClick);
-    $('#delete_oai_preset').on('click', onDeletePresetClick);
-    $('#openai_logit_bias_preset').on('change', onLogitBiasPresetChange);
-    $('#openai_logit_bias_new_preset').on('click', createNewLogitBiasPreset);
-    $('#openai_logit_bias_new_entry').on('click', createNewLogitBiasEntry);
-    $('#openai_logit_bias_import_file').on('input', onLogitBiasPresetImportFileChange);
-    $('#openai_preset_import_file').on('input', onPresetImportFileChange);
-    $('#export_oai_preset').on('click', onExportPresetClick);
-    $('#openai_logit_bias_import_preset').on('click', onLogitBiasPresetImportClick);
-    $('#openai_logit_bias_export_preset').on('click', onLogitBiasPresetExportClick);
-    $('#openai_logit_bias_delete_preset').on('click', onLogitBiasPresetDeleteClick);
-    $('#import_oai_preset').on('click', onImportPresetClick);
-    $('#openai_proxy_access_key_show').on('click', onProxyAccessKeyShowClick);
-    $('#customize_additional_parameters').on('click', onCustomizeParametersClick);
-    $('#openai_proxy_preset').on('change', onProxyPresetChange);
 }
