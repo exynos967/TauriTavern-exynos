@@ -12,6 +12,9 @@ pub use rusqlite;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 use tt_domain::errors::DomainError;
+use tt_ports::database::{
+    SQLITE_IMPORT_CANDIDATE_FILE, SQLITE_IMPORT_PREVIOUS_FILE, SQLITE_IMPORT_STATE_FILE,
+};
 
 pub const LIBRARY_DB_RELATIVE_PATH: &str = "_tauritavern/library.db";
 const MAX_READ_POOL: usize = 8;
@@ -255,10 +258,137 @@ impl std::fmt::Debug for SqliteLibrary {
     }
 }
 
+/// Recovers any interrupted `library.db` archive import publish BEFORE opening
+/// SQLite with `SQLITE_OPEN_CREATE`, preventing an empty database from ever
+/// replacing a previous database moved aside mid-swap or letting an unverified
+/// candidate survive a crash.
+pub fn recover_interrupted_sqlite_import(db_path: &Path) -> Result<bool, DomainError> {
+    let Some(private_root) = db_path.parent() else {
+        return Ok(false);
+    };
+    let state_path = private_root.join(SQLITE_IMPORT_STATE_FILE);
+    let previous_db = private_root.join(SQLITE_IMPORT_PREVIOUS_FILE);
+    let candidate_db = private_root.join(SQLITE_IMPORT_CANDIDATE_FILE);
+
+    if state_path.exists() {
+        let raw_state = fs::read_to_string(&state_path).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to read interrupted SQLite import state {}: {}",
+                state_path.display(),
+                error
+            ))
+        })?;
+        let state: serde_json::Value = serde_json::from_str(&raw_state).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Corrupt SQLite import state {}: {}",
+                state_path.display(),
+                error
+            ))
+        })?;
+        let had_previous = state
+            .get("had_previous")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| {
+                DomainError::InternalError(format!(
+                    "SQLite import state {} is missing boolean `had_previous`",
+                    state_path.display()
+                ))
+            })?;
+
+        remove_sidecar_files(db_path)?;
+        if candidate_db.exists() {
+            fs::remove_file(&candidate_db).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to remove interrupted import candidate {}: {}",
+                    candidate_db.display(),
+                    error
+                ))
+            })?;
+        }
+
+        if had_previous {
+            if previous_db.is_file() {
+                if db_path.exists() {
+                    fs::remove_file(db_path).map_err(|error| {
+                        DomainError::InternalError(format!(
+                            "Failed to discard unverified imported library.db {}: {}",
+                            db_path.display(),
+                            error
+                        ))
+                    })?;
+                }
+                fs::rename(&previous_db, db_path).map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to restore previous library.db from {} to {}: {}",
+                        previous_db.display(),
+                        db_path.display(),
+                        error
+                    ))
+                })?;
+            } else if !db_path.is_file() {
+                return Err(DomainError::InternalError(format!(
+                    "Interrupted SQLite import recovery failed: neither {} nor backup {} exists",
+                    db_path.display(),
+                    previous_db.display()
+                )));
+            }
+        } else if db_path.exists() {
+            fs::remove_file(db_path).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to discard unverified imported library.db {}: {}",
+                    db_path.display(),
+                    error
+                ))
+            })?;
+        }
+
+        fs::remove_file(&state_path).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to clear SQLite import recovery state {}: {}",
+                state_path.display(),
+                error
+            ))
+        })?;
+        tracing::warn!(
+            db_path = %db_path.display(),
+            "Recovered previous library.db after interrupted archive import"
+        );
+        return Ok(true);
+    }
+
+    if !db_path.exists() && previous_db.is_file() {
+        remove_sidecar_files(db_path)?;
+        if candidate_db.exists() {
+            let _ = fs::remove_file(&candidate_db);
+        }
+        fs::rename(&previous_db, db_path).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to restore orphaned previous library.db from {} to {}: {}",
+                previous_db.display(),
+                db_path.display(),
+                error
+            ))
+        })?;
+        return Ok(true);
+    }
+
+    if db_path.is_file() {
+        if previous_db.exists() {
+            let _ = fs::remove_file(&previous_db);
+        }
+        if candidate_db.exists() {
+            let _ = fs::remove_file(&candidate_db);
+        }
+    }
+
+    Ok(false)
+}
+
 impl SqliteLibrary {
     pub fn open(data_root: impl Into<PathBuf>) -> Result<Arc<Self>, DomainError> {
         let data_root = data_root.into();
         let db_path = library_db_path(&data_root);
+        recover_interrupted_sqlite_import(&db_path)?;
         let writer = open_writer_connection(&db_path)?;
         Ok(Arc::new(Self {
             data_root,
@@ -1073,5 +1203,78 @@ mod tests {
             .expect("fresh read");
         assert_eq!(rev2, 2);
         assert_eq!(mes2, "v2-msg");
+    }
+
+    #[test]
+    fn startup_recovers_original_library_from_both_archive_swap_crash_breakpoints() {
+        // Seed an original database with durable user data.
+        let seed_original = |root: &Path| {
+            let lib = SqliteLibrary::open(root).expect("open original");
+            lib.set_meta("user_marker", "original-durable-value")
+                .expect("write marker");
+            lib.close_all_connections().expect("close original");
+        };
+
+        // Breakpoint 1: Process exited AFTER moving `library.db` -> `library.db.import-prev`
+        // and BEFORE moving `library.db.import-candidate` -> `library.db`.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            seed_original(root);
+
+            let private = root.join("_tauritavern");
+            let live = private.join("library.db");
+            let prev = private.join(SQLITE_IMPORT_PREVIOUS_FILE);
+            let cand = private.join(SQLITE_IMPORT_CANDIDATE_FILE);
+            let state = private.join(SQLITE_IMPORT_STATE_FILE);
+
+            fs::rename(&live, &prev).unwrap();
+            fs::write(&cand, b"partial-candidate").unwrap();
+            fs::write(&state, r#"{"phase":"swapping","had_previous":true}"#).unwrap();
+            assert!(!live.exists());
+
+            // Fresh startup must restore original DB (NOT create an empty DB!) and be writable.
+            let reopened = SqliteLibrary::open(root).expect("recover from breakpoint 1");
+            assert_eq!(
+                reopened.get_meta("user_marker").unwrap().as_deref(),
+                Some("original-durable-value")
+            );
+            reopened
+                .set_meta("post_recovery_write", "ok-1")
+                .expect("recovered DB must be writable");
+            assert!(!state.exists());
+            assert!(!prev.exists());
+            assert!(!cand.exists());
+        }
+
+        // Breakpoint 2: Process exited AFTER moving candidate into `library.db` and writing
+        // `phase = "verifying"`, BEFORE `finalize` verified and cleared state marker.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            seed_original(root);
+
+            let private = root.join("_tauritavern");
+            let live = private.join("library.db");
+            let prev = private.join(SQLITE_IMPORT_PREVIOUS_FILE);
+            let state = private.join(SQLITE_IMPORT_STATE_FILE);
+
+            fs::rename(&live, &prev).unwrap();
+            // Simulate unverified (even corrupt!) candidate sitting at live path.
+            fs::write(&live, b"unverified-corrupt-candidate").unwrap();
+            fs::write(&state, r#"{"phase":"verifying","had_previous":true}"#).unwrap();
+
+            // Fresh startup must discard unverified candidate, restore original DB, and be writable.
+            let reopened = SqliteLibrary::open(root).expect("recover from breakpoint 2");
+            assert_eq!(
+                reopened.get_meta("user_marker").unwrap().as_deref(),
+                Some("original-durable-value")
+            );
+            reopened
+                .set_meta("post_recovery_write", "ok-2")
+                .expect("recovered DB must be writable");
+            assert!(!state.exists());
+            assert!(!prev.exists());
+        }
     }
 }

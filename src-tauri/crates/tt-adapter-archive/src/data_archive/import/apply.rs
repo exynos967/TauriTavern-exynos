@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 
 use tt_domain::errors::DomainError;
 use tt_domain::models::data_archive::{DataArchiveImportFailure, DataArchiveLocalMutationSummary};
+use tt_ports::database::{
+    SQLITE_IMPORT_CANDIDATE_FILE, SQLITE_IMPORT_PREVIOUS_FILE, SQLITE_IMPORT_STATE_FILE,
+};
 
 use crate::data_archive::shared::{
     ByteProgress, COPY_BUFFER_BYTES, cleanup_directory_sync, copy_stream_with_cancel,
@@ -393,11 +396,54 @@ fn remove_sqlite_sidecars(private_root: &Path) {
     }
 }
 
+fn write_import_state_atomic(
+    state_path: &Path,
+    phase: &str,
+    had_previous: bool,
+) -> Result<(), DomainError> {
+    let payload = serde_json::json!({
+        "phase": phase,
+        "had_previous": had_previous,
+    })
+    .to_string();
+    let temp = overlay_temp_path(state_path);
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(payload.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        cleanup_temp_file(&temp);
+        return Err(internal_error(
+            "Failed to persist library.db import publish state",
+            error,
+        ));
+    }
+    if let Err(error) = fs::rename(&temp, state_path) {
+        cleanup_temp_file(&temp);
+        return Err(internal_error(
+            "Failed to publish library.db import state marker",
+            error,
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically publishes a pre-validated staged `library.db` into `data_root/_tauritavern/library.db`
-/// while preserving the previous `library.db` until `finalize` succeeds.
+/// using a crash-recoverable two-phase publish protocol (`library.db.import-state.json` +
+/// fixed `library.db.import-prev` / `library.db.import-candidate` siblings).
 ///
-/// On cancellation, swap failure, or `finalize` failure, the previous `library.db` is restored
-/// byte-for-byte and reopened via `finalize(data_root, true)` so live storage stays intact.
+/// - If the process crashes at any point between moving the old DB and clearing the state
+///   marker after `finalize`, `recover_interrupted_sqlite_import` restores the original
+///   `library.db` BEFORE SQLite can ever auto-create an empty database on next launch.
+/// - On cancellation, swap failure, or `finalize` failure, the previous `library.db` is
+///   restored byte-for-byte and reopened via `finalize(data_root, true)`, propagating
+///   any restore or reopen failure details without swallowing errors.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn publish_sqlite_with_rollback(
     staged_sqlite_path: &Path,
@@ -420,16 +466,29 @@ pub(super) fn publish_sqlite_with_rollback(
     }
 
     let live_db = private_root.join("library.db");
-    let staged_sibling = overlay_temp_path(&live_db);
+    let candidate_db = private_root.join(SQLITE_IMPORT_CANDIDATE_FILE);
+    let previous_db = private_root.join(SQLITE_IMPORT_PREVIOUS_FILE);
+    let state_path = private_root.join(SQLITE_IMPORT_STATE_FILE);
+
+    if state_path.exists() || previous_db.exists() {
+        return Err(DomainError::InternalError(format!(
+            "Refusing to overwrite pending SQLite import recovery artifacts under {}; restart to recover first",
+            private_root.display()
+        )));
+    }
+    if candidate_db.exists() {
+        cleanup_temp_file(&candidate_db);
+    }
+
     let mut copy_buffer = vec![0u8; COPY_BUFFER_BYTES];
     let mut progress = ByteProgress::new(source_size, 99.0, 99.5);
 
-    match fs::rename(staged_sqlite_path, &staged_sibling) {
+    match fs::rename(staged_sqlite_path, &candidate_db) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
             copy_file_to_temp(
                 staged_sqlite_path,
-                &staged_sibling,
+                &candidate_db,
                 &mut copy_buffer,
                 &mut progress,
                 report_progress,
@@ -445,14 +504,21 @@ pub(super) fn publish_sqlite_with_rollback(
     }
 
     if let Err(error) = ensure_not_cancelled(is_cancelled) {
-        cleanup_temp_file(&staged_sibling);
+        cleanup_temp_file(&candidate_db);
         return Err(error);
     }
 
-    let rollback_db = overlay_temp_path(&live_db);
     let had_previous = live_db.is_file();
-    if had_previous && let Err(error) = fs::rename(&live_db, &rollback_db) {
-        cleanup_temp_file(&staged_sibling);
+    // Persist state marker BEFORE moving live_db so any crash before verification
+    // completes is deterministically recoverable on next startup.
+    if let Err(error) = write_import_state_atomic(&state_path, "swapping", had_previous) {
+        cleanup_temp_file(&candidate_db);
+        return Err(error);
+    }
+
+    if had_previous && let Err(error) = fs::rename(&live_db, &previous_db) {
+        cleanup_temp_file(&state_path);
+        cleanup_temp_file(&candidate_db);
         return Err(internal_error(
             "Failed to preserve existing library.db before import publish",
             error,
@@ -461,22 +527,59 @@ pub(super) fn publish_sqlite_with_rollback(
 
     remove_sqlite_sidecars(&private_root);
 
-    if let Err(error) = fs::rename(&staged_sibling, &live_db) {
-        cleanup_temp_file(&staged_sibling);
-        if had_previous && let Err(restore_err) = fs::rename(&rollback_db, &live_db) {
+    if let Err(error) = fs::rename(&candidate_db, &live_db) {
+        cleanup_temp_file(&candidate_db);
+        let mut recovery_errors = Vec::<String>::new();
+        let mut restored_ok = true;
+        if had_previous && let Err(restore_err) = fs::rename(&previous_db, &live_db) {
+            restored_ok = false;
             local_applied.mark_target_changed();
-            return Err(DomainError::InternalError(format!(
-                "Failed to publish imported library.db: {error}; restoring previous library.db failed: {restore_err}; previous database remains at {}",
-                rollback_db.display()
-            )));
+            recovery_errors.push(format!(
+                "restoring previous library.db from {} failed: {restore_err}",
+                previous_db.display()
+            ));
         }
-        if let Some(f) = finalize {
-            let _ = f(data_root, true);
+        if restored_ok {
+            if let Err(rm_err) = fs::remove_file(&state_path)
+                && rm_err.kind() != io::ErrorKind::NotFound
+            {
+                recovery_errors.push(format!("clearing import state marker failed: {rm_err}"));
+            }
+            if had_previous
+                && let Some(f) = finalize
+                && let Err(reopen_err) = f(data_root, true)
+            {
+                local_applied.mark_target_changed();
+                recovery_errors.push(format!(
+                    "reopening restored library.db failed: {reopen_err}"
+                ));
+            }
+        }
+        if !recovery_errors.is_empty() {
+            return Err(DomainError::InternalError(format!(
+                "Failed to publish imported library.db: {error}; recovery failed: {}",
+                recovery_errors.join("; ")
+            )));
         }
         return Err(internal_error(
             "Failed to publish imported library.db",
             error,
         ));
+    }
+
+    if let Err(state_err) = write_import_state_atomic(&state_path, "verifying", had_previous) {
+        // Treat failure to advance marker as verification failure and roll back cleanly.
+        return rollback_unverified_publish(
+            state_err,
+            &private_root,
+            &live_db,
+            &previous_db,
+            &state_path,
+            had_previous,
+            data_root,
+            local_applied,
+            finalize,
+        );
     }
 
     let finalize_result = if let Some(f) = finalize {
@@ -486,29 +589,99 @@ pub(super) fn publish_sqlite_with_rollback(
     };
 
     if let Err(error) = finalize_result {
-        // Restore previous library.db byte-for-byte and reopen it cleanly.
-        remove_sqlite_sidecars(&private_root);
-        let _ = fs::remove_file(&live_db);
-        if had_previous {
-            if let Err(restore_err) = fs::rename(&rollback_db, &live_db) {
-                local_applied.mark_target_changed();
-                return Err(DomainError::InternalError(format!(
-                    "Imported library.db verification failed: {error}; restoring previous library.db failed: {restore_err}; previous database remains at {}",
-                    rollback_db.display()
-                )));
-            }
-            if let Some(f) = finalize {
-                let _ = f(data_root, true);
-            }
-        }
-        return Err(error);
+        return rollback_unverified_publish(
+            error,
+            &private_root,
+            &live_db,
+            &previous_db,
+            &state_path,
+            had_previous,
+            data_root,
+            local_applied,
+            finalize,
+        );
     }
 
+    // Commit point: remove state marker first so future startups know the new DB is verified.
+    if let Err(error) = fs::remove_file(&state_path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        local_applied.mark_target_changed();
+        return Err(internal_error(
+            "Imported library.db succeeded, but failed to clear import publish state marker",
+            error,
+        ));
+    }
     if had_previous {
-        cleanup_temp_file(&rollback_db);
+        cleanup_temp_file(&previous_db);
     }
     local_applied.record_file_written(source_size);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollback_unverified_publish(
+    original_error: DomainError,
+    private_root: &Path,
+    live_db: &Path,
+    previous_db: &Path,
+    state_path: &Path,
+    had_previous: bool,
+    data_root: &Path,
+    local_applied: &mut DataArchiveLocalMutationSummary,
+    finalize: Option<&super::FinalizeImportedStorageFn>,
+) -> Result<(), DomainError> {
+    let mut recovery_errors = Vec::<String>::new();
+    remove_sqlite_sidecars(private_root);
+    if let Err(rm_err) = fs::remove_file(live_db)
+        && rm_err.kind() != io::ErrorKind::NotFound
+    {
+        local_applied.mark_target_changed();
+        recovery_errors.push(format!(
+            "removing unverified library.db {} failed: {rm_err}",
+            live_db.display()
+        ));
+    }
+
+    let mut restored_ok = recovery_errors.is_empty();
+    if had_previous
+        && restored_ok
+        && let Err(restore_err) = fs::rename(previous_db, live_db)
+    {
+        restored_ok = false;
+        local_applied.mark_target_changed();
+        recovery_errors.push(format!(
+            "restoring previous library.db from {} failed: {restore_err}",
+            previous_db.display()
+        ));
+    }
+
+    if restored_ok {
+        if let Err(rm_state_err) = fs::remove_file(state_path)
+            && rm_state_err.kind() != io::ErrorKind::NotFound
+        {
+            recovery_errors.push(format!(
+                "clearing import state marker failed: {rm_state_err}"
+            ));
+        }
+        if had_previous
+            && let Some(f) = finalize
+            && let Err(reopen_err) = f(data_root, true)
+        {
+            local_applied.mark_target_changed();
+            recovery_errors.push(format!(
+                "reopening restored previous library.db failed: {reopen_err}"
+            ));
+        }
+    }
+
+    if !recovery_errors.is_empty() {
+        return Err(DomainError::InternalError(format!(
+            "Imported library.db verification failed: {original_error}; rollback/recovery errors: {}",
+            recovery_errors.join("; ")
+        )));
+    }
+    Err(original_error)
 }
 
 #[cfg(test)]
@@ -721,5 +894,46 @@ mod tests {
             .expect("apply overlay");
 
         assert!(!summary.changed());
+    }
+
+    #[test]
+    fn publish_sqlite_with_rollback_propagates_restore_reopen_failure_details() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        let private_root = data_root.join("_tauritavern");
+        std::fs::create_dir_all(&private_root).unwrap();
+        let live_db = private_root.join("library.db");
+        std::fs::write(&live_db, b"original-db-bytes").unwrap();
+
+        let staged = temp.path().join("staged.db");
+        std::fs::write(&staged, b"candidate-db-bytes").unwrap();
+
+        let calls = AtomicUsize::new(0);
+        let finalize = move |_root: &Path, _has_db: bool| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(DomainError::InvalidData("candidate corrupt".into()))
+            } else {
+                Err(DomainError::InternalError("reopen previous failed".into()))
+            }
+        };
+
+        let mut progress = |_s: &str, _p: f32, _m: &str| {};
+        let mut local_applied = DataArchiveLocalMutationSummary::default();
+        let err = publish_sqlite_with_rollback(
+            &staged,
+            &data_root,
+            &mut progress,
+            &|| false,
+            &mut local_applied,
+            Some(&finalize),
+        )
+        .expect_err("must propagate reopen error");
+        let msg = err.to_string();
+        assert!(msg.contains("candidate corrupt"), "got: {msg}");
+        assert!(msg.contains("reopen previous failed"), "got: {msg}");
+        // Previous DB bytes were still restored on disk.
+        assert_eq!(std::fs::read(&live_db).unwrap(), b"original-db-bytes");
+        assert!(!private_root.join(SQLITE_IMPORT_STATE_FILE).exists());
     }
 }

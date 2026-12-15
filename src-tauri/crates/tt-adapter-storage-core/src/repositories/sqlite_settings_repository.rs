@@ -346,6 +346,7 @@ pub fn load_tauritavern_settings_for_data_root(
     initial_settings: &TauriTavernSettings,
 ) -> Result<TauriTavernSettings, DomainError> {
     let db_path = crate::sqlite::library_db_path(data_root);
+    crate::sqlite::recover_interrupted_sqlite_import(&db_path)?;
     if !db_path.is_file() {
         if crate::sqlite::migration::has_legacy_flat_data(data_root)? {
             return read_legacy_flat_tauritavern_settings(

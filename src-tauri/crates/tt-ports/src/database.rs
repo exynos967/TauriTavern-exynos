@@ -34,6 +34,12 @@ pub trait PrimaryStorageMaintenance: Send + Sync {
     ) -> Result<OwnedRwLockWriteGuard<()>, DomainError>;
 }
 
+/// Fixed sibling filenames inside `<data_root>/_tauritavern/` forming the
+/// crash-recoverable two-phase publish protocol for `library.db` archive imports.
+pub const SQLITE_IMPORT_CANDIDATE_FILE: &str = "library.db.import-candidate";
+pub const SQLITE_IMPORT_PREVIOUS_FILE: &str = "library.db.import-prev";
+pub const SQLITE_IMPORT_STATE_FILE: &str = "library.db.import-state.json";
+
 /// Hold exclusive database access while Sync reads or replaces native files.
 #[async_trait]
 pub trait DatabaseFileAccess: Send + Sync {
