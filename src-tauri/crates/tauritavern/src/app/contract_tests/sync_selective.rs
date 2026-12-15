@@ -644,3 +644,123 @@ async fn lan_sync_selective_chats_and_independent_settings_preserve_secrets_and_
 
     lan_server.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_chat_projection_excludes_archive_swap_and_reopen_reads_only_new_db() {
+    use std::future::{Future, poll_fn};
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Poll;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let live_root = temp.path().join("live");
+    let replacement_root = temp.path().join("replacement");
+    std::fs::create_dir_all(live_root.join("default-user")).unwrap();
+    std::fs::create_dir_all(replacement_root.join("default-user")).unwrap();
+
+    let live_lib = SqliteLibrary::open(&live_root).expect("open live DB");
+    seed_sqlite_node(
+        &live_lib,
+        r#"{"marker":"OLD-CORE"}"#,
+        r#"{"theme":"OLD"}"#,
+        r#"{"api_key_openai":[]}"#,
+        Some(("Alice", "story1", "integ-old", "FROM_OLD_DB", r#"{"v":1}"#)),
+    );
+    // Warm reader pool with a pooled reader on OLD DB before the concurrent swap.
+    let _ = read_node_state(&live_lib);
+
+    let repl_lib = SqliteLibrary::open(&replacement_root).expect("open replacement DB");
+    seed_sqlite_node(
+        &repl_lib,
+        r#"{"marker":"NEW-CORE"}"#,
+        r#"{"theme":"NEW"}"#,
+        r#"{"api_key_openai":[]}"#,
+        Some(("Alice", "story1", "integ-new", "FROM_NEW_DB", r#"{"v":2}"#)),
+    );
+    repl_lib.close_all_connections().expect("close repl DB");
+
+    let projection = Arc::new(SqliteSyncProjection::new(Arc::clone(&live_lib)));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let triggered = Arc::new(AtomicBool::new(false));
+
+    let proj_handle = tokio::task::spawn_blocking({
+        let projection = Arc::clone(&projection);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        let triggered = Arc::clone(&triggered);
+        move || {
+            projection.project_selected(
+                &|rel| {
+                    if rel.starts_with("default-user/chats/") {
+                        if !triggered.swap(true, Ordering::AcqRel) {
+                            entered.wait();
+                            release.wait();
+                        }
+                        return true;
+                    }
+                    false
+                },
+                false,
+            )
+        }
+    });
+
+    // Wait until read-only chat projection is actively inside SQLite read lease.
+    entered.wait();
+
+    // Archive swap (`prepare_maintenance_async(true, false)`) MUST wait while projection holds read lease.
+    let mut swap_fut = Box::pin(live_lib.prepare_maintenance_async(true, false));
+    assert!(
+        poll_fn(|cx| Poll::Ready(swap_fut.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "Archive swap must wait until concurrent read-only chat projection exits"
+    );
+
+    // Release projection barrier; projection finishes reading OLD DB, then archive swap proceeds.
+    release.wait();
+    let projected = proj_handle.await.unwrap().expect("projection ok");
+    let old_chat_file = projected
+        .iter()
+        .find(|f| f.relative_path == "default-user/chats/Alice/story1.jsonl")
+        .expect("old chat projected");
+    assert!(
+        String::from_utf8_lossy(&old_chat_file.bytes).contains("FROM_OLD_DB"),
+        "in-flight projection should finish reading pre-swap snapshot"
+    );
+
+    let maint_guard = swap_fut
+        .await
+        .expect("archive swap acquires lock after projection");
+    std::fs::copy(
+        replacement_root.join("_tauritavern/library.db"),
+        live_root.join("_tauritavern/library.db"),
+    )
+    .expect("swap library.db");
+    live_lib.reopen_and_verify().expect("reopen new DB");
+    drop(maint_guard);
+
+    // Every subsequent read and projection MUST see ONLY the reopened NEW DB (no stale reader).
+    let state = read_node_state(&live_lib);
+    assert_eq!(state.core, r#"{"marker":"NEW-CORE"}"#);
+    assert_eq!(
+        state.chats,
+        vec![(
+            "Alice".to_string(),
+            "story1".to_string(),
+            "FROM_NEW_DB".to_string()
+        )]
+    );
+    let projected_after = tokio::task::spawn_blocking(move || {
+        projection.project_selected(&|rel| rel.starts_with("default-user/chats/"), false)
+    })
+    .await
+    .unwrap()
+    .expect("project after swap");
+    let new_chat_file = projected_after
+        .iter()
+        .find(|f| f.relative_path == "default-user/chats/Alice/story1.jsonl")
+        .expect("new chat projected");
+    assert!(String::from_utf8_lossy(&new_chat_file.bytes).contains("FROM_NEW_DB"));
+}

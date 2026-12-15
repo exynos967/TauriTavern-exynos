@@ -298,10 +298,14 @@ impl SqliteLibrary {
     /// Executes a read-only closure inside a `DEFERRED` snapshot transaction on a
     /// pooled WAL reader connection so multi-statement queries observe a single
     /// point-in-time WAL snapshot even under concurrent writes.
+    ///
+    /// Tracks `reopen_epoch` across checkout/checkin so a reader opened before a
+    /// database close/reopen can never re-enter the pool for the reopened database.
     pub fn with_read<T, F>(&self, f: F) -> Result<T, DomainError>
     where
         F: FnOnce(&Connection) -> Result<T, DomainError>,
     {
+        let start_epoch = self.reopen_epoch.load(Ordering::Acquire);
         let conn = {
             let mut pool = self.readers.lock().map_err(|_| {
                 DomainError::InternalError("SQLite reader pool mutex poisoned".to_string())
@@ -331,13 +335,31 @@ impl SqliteLibrary {
 
         if result.is_ok()
             && conn.is_autocommit()
+            && self.reopen_epoch.load(Ordering::Acquire) == start_epoch
             && let Ok(mut pool) = self.readers.lock()
+            && self.reopen_epoch.load(Ordering::Acquire) == start_epoch
             && pool.len() < MAX_READ_POOL
         {
             pool.push(conn);
         }
 
         result
+    }
+
+    /// Acquires a shared maintenance read lease on a blocking thread so concurrent
+    /// exclusive maintenance (e.g. Archive `library.db` swap) waits until this lease drops.
+    pub fn acquire_read_lease_blocking(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.maintenance.blocking_read()
+    }
+
+    /// Executes a read-only snapshot closure on a blocking thread while holding a
+    /// shared maintenance read lease (mutually exclusive with Archive/Sync DB swaps).
+    pub fn read_blocking<T, F>(&self, f: F) -> Result<T, DomainError>
+    where
+        F: FnOnce(&Connection) -> Result<T, DomainError>,
+    {
+        let _guard = self.acquire_read_lease_blocking();
+        self.with_read(f)
     }
 
     /// Executes a closure against the serialized writer connection.
@@ -633,6 +655,12 @@ impl SqliteLibrary {
     /// On failure, no broken handle is stored in `self.writer` so callers on
     /// Windows can immediately roll back `library.db` and reopen the previous file.
     pub fn reopen_and_verify(&self) -> Result<(), DomainError> {
+        {
+            let mut pool = self.readers.lock().map_err(|_| {
+                DomainError::InternalError("SQLite reader pool mutex poisoned".to_string())
+            })?;
+            pool.clear();
+        }
         let mut guard = self
             .writer
             .lock()

@@ -76,12 +76,26 @@ pub trait SyncPrimaryStorageProjection: Send + Sync {
     fn owns_sync_path(&self, relative_path: &str) -> bool;
 
     /// Materializes ONLY SQLite-backed records whose canonical sync paths pass `include_path`.
+    ///
+    /// When `holds_exclusive_lease` is `false`, the implementation MUST hold a shared
+    /// maintenance read lease on primary storage for the full duration of the blocking scan
+    /// so concurrent database swaps wait until projection exits. When `true`, the caller
+    /// already holds the exclusive maintenance lease on the executing thread and must not re-lock.
     fn project_selected(
         &self,
         include_path: &(dyn Fn(&str) -> bool + Sync),
+        holds_exclusive_lease: bool,
     ) -> Result<Vec<SyncProjectedFile>, DomainError>;
 
     /// Applies incoming SQLite-backed upserts and deletes inside a single atomic transaction,
     /// leaving all unselected SQLite tables and rows untouched.
-    fn apply_mutations(&self, mutations: &[SyncProjectedMutation]) -> Result<(), DomainError>;
+    ///
+    /// When `holds_exclusive_lease` is `false`, acquires a shared maintenance lease for the
+    /// duration of the blocking write + checkpoint; when `true`, runs under the caller's
+    /// exclusive maintenance lease held by the blocking task.
+    fn apply_mutations(
+        &self,
+        mutations: &[SyncProjectedMutation],
+        holds_exclusive_lease: bool,
+    ) -> Result<(), DomainError>;
 }

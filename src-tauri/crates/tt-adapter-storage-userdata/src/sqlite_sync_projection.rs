@@ -372,7 +372,10 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
     fn project_selected(
         &self,
         include_path: &(dyn Fn(&str) -> bool + Sync),
+        holds_exclusive_lease: bool,
     ) -> Result<Vec<SyncProjectedFile>, DomainError> {
+        let _read_lease =
+            (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
         self.library.with_read(|conn| {
             let mut files = Vec::<SyncProjectedFile>::new();
 
@@ -764,10 +767,16 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
         })
     }
 
-    fn apply_mutations(&self, mutations: &[SyncProjectedMutation]) -> Result<(), DomainError> {
+    fn apply_mutations(
+        &self,
+        mutations: &[SyncProjectedMutation],
+        holds_exclusive_lease: bool,
+    ) -> Result<(), DomainError> {
         if mutations.is_empty() {
             return Ok(());
         }
+        let _read_lease =
+            (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
 
         // Apply `agent_runs/run.json` upserts before child rows (`events`, `invocations`, `tasks`).
         let mut ordered_indices: Vec<usize> = (0..mutations.len()).collect();

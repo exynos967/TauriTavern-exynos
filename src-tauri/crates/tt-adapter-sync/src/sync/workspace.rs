@@ -32,7 +32,7 @@ pub struct TauriTavernSyncWorkspace {
     projection: Option<Arc<dyn SyncPrimaryStorageProjection>>,
     prepared_projection: Option<PreparedProjectionState>,
     transfer: Option<DatabaseTransfer>,
-    _guard: Option<DatabaseMaintenanceGuard>,
+    _guard: Option<Arc<DatabaseMaintenanceGuard>>,
 }
 
 impl TauriTavernSyncWorkspace {
@@ -79,22 +79,28 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
             .any(|id| id == ttsync_core::database::DATASET_ID);
         // Hold the exclusive maintenance lock when mutating local storage (`receiving`) or
         // reading raw TriviumDB files (`includes_trivium`). Read-only SQLite projections
-        // capture an atomic point-in-time WAL snapshot without blocking subsequent peer pulls.
-        let guard = if receiving || includes_trivium {
-            Some(
+        // acquire a shared maintenance read lease inside `project_selected` so they stay
+        // mutually exclusive with Archive database swaps while still allowing concurrent pulls.
+        let guard: Option<Arc<DatabaseMaintenanceGuard>> = if receiving || includes_trivium {
+            Some(Arc::new(
                 self.database
                     .prepare_sync(receiving)
                     .await
                     .map_err(domain_error_to_sync)?,
-            )
+            ))
         } else {
             None
         };
 
         let prepared_projection = if let Some(projection) = self.projection.clone() {
             let scan_policy = policy.clone();
+            let holds_exclusive_lease = guard.is_some();
+            let blocking_guard = guard.clone();
             let projected_files = tokio::task::spawn_blocking(move || {
-                projection.project_selected(&|rel| scan_policy.contains_path(rel))
+                // Keep the exclusive guard alive inside the blocking task even if `prepare` is cancelled.
+                let _guard = blocking_guard;
+                projection
+                    .project_selected(&|rel| scan_policy.contains_path(rel), holds_exclusive_lease)
             })
             .await
             .map_err(|error| SyncError::Internal(error.to_string()))?
@@ -179,11 +185,17 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 std::mem::take(&mut *guard)
             };
             if !mutations.is_empty() {
-                let apply_result =
-                    tokio::task::spawn_blocking(move || projection.apply_mutations(&mutations))
-                        .await
-                        .map_err(|error| SyncError::Internal(error.to_string()))
-                        .and_then(|res| res.map_err(domain_error_to_sync));
+                let blocking_guard = self._guard.clone();
+                let holds_exclusive_lease = blocking_guard.is_some();
+                let apply_result = tokio::task::spawn_blocking(move || {
+                    // Keep the exclusive guard alive inside the blocking task even if `commit`
+                    // is cancelled and the last external Arc<TauriTavernSyncWorkspace> is dropped.
+                    let _guard = blocking_guard;
+                    projection.apply_mutations(&mutations, holds_exclusive_lease)
+                })
+                .await
+                .map_err(|error| SyncError::Internal(error.to_string()))
+                .and_then(|res| res.map_err(domain_error_to_sync));
                 if let Err(error) = apply_result {
                     return Err(if trivium_changed {
                         WorkspaceWriteError::changed(error)
@@ -438,5 +450,132 @@ mod tests {
         workspace.delete_file(&path).await.unwrap();
         assert!(!temp.path().join("default-user/chats/thread").exists());
         assert!(temp.path().join("default-user/chats").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_prepare_and_commit_retain_maintenance_lock_until_blocking_projection_exits()
+    {
+        use std::sync::{Arc, Barrier, Mutex};
+        use tokio::sync::RwLock;
+        use tt_domain::errors::DomainError;
+        use tt_ports::database::{DatabaseFileAccess, DatabaseMaintenanceGuard};
+        use tt_ports::sync::{
+            SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation,
+        };
+        use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
+        use ttsync_core::dataset::ResolvedDatasetPolicy;
+
+        struct SharedLockAccess(Arc<RwLock<()>>);
+        #[async_trait::async_trait]
+        impl DatabaseFileAccess for SharedLockAccess {
+            async fn prepare_sync(&self, _: bool) -> Result<DatabaseMaintenanceGuard, DomainError> {
+                let guard = self
+                    .0
+                    .clone()
+                    .try_write_owned()
+                    .map_err(|_| DomainError::InvalidData("busy".into()))?;
+                Ok(DatabaseMaintenanceGuard::new(vec![guard]))
+            }
+        }
+
+        struct BarrierProjection {
+            prepare_barriers: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
+            commit_barriers: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
+        }
+        impl SyncPrimaryStorageProjection for BarrierProjection {
+            fn owns_sync_path(&self, relative_path: &str) -> bool {
+                relative_path.starts_with("default-user/chats/")
+            }
+            fn project_selected(
+                &self,
+                _include_path: &(dyn Fn(&str) -> bool + Sync),
+                holds_exclusive_lease: bool,
+            ) -> Result<Vec<SyncProjectedFile>, DomainError> {
+                assert!(holds_exclusive_lease);
+                if let Some((entered, release)) = self.prepare_barriers.lock().unwrap().take() {
+                    entered.wait();
+                    release.wait();
+                }
+                Ok(Vec::new())
+            }
+            fn apply_mutations(
+                &self,
+                _mutations: &[SyncProjectedMutation],
+                holds_exclusive_lease: bool,
+            ) -> Result<(), DomainError> {
+                assert!(holds_exclusive_lease);
+                if let Some((entered, release)) = self.commit_barriers.lock().unwrap().take() {
+                    entered.wait();
+                    release.wait();
+                }
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let lock = Arc::new(RwLock::new(()));
+        let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
+            DATASET_POLICY_VERSION,
+            vec!["chat.character.history".to_string()],
+        ))
+        .unwrap();
+
+        // 1. Cancelled `prepare(receiving=true)` keeps exclusive guard until blocking scan exits.
+        let prep_entered = Arc::new(Barrier::new(2));
+        let prep_release = Arc::new(Barrier::new(2));
+        let projection = Arc::new(BarrierProjection {
+            prepare_barriers: Mutex::new(Some((prep_entered.clone(), prep_release.clone()))),
+            commit_barriers: Mutex::new(None),
+        });
+        let ws = Arc::new(
+            TauriTavernSyncWorkspace::new(
+                temp.path().to_path_buf(),
+                Arc::new(SharedLockAccess(lock.clone())),
+            )
+            .with_projection(Some(projection.clone())),
+        );
+
+        let prep_task = tokio::spawn({
+            let ws = ws.clone();
+            let policy = policy.clone();
+            async move { ws.prepare(policy, true).await }
+        });
+        prep_entered.wait();
+        prep_task.abort();
+        let _ = prep_task.await;
+        assert!(
+            lock.try_write().is_err(),
+            "maintenance lock must stay held after prepare cancellation until blocking task exits"
+        );
+        prep_release.wait();
+        // Blocking task releases the guard upon exiting.
+        let _acquired = lock.write().await;
+        drop(_acquired);
+
+        // 2. Cancelled `commit()` (after dropping last external Arc<Workspace>) keeps exclusive
+        // guard until blocking `apply_mutations` exits.
+        let commit_entered = Arc::new(Barrier::new(2));
+        let commit_release = Arc::new(Barrier::new(2));
+        *projection.commit_barriers.lock().unwrap() =
+            Some((commit_entered.clone(), commit_release.clone()));
+
+        let prepared = ws.clone().prepare(policy, true).await.unwrap();
+        let chat_path = SyncPath::new("default-user/chats/Alice/c1.jsonl".to_string()).unwrap();
+        let mut payload = Cursor::new(b"{}\n".to_vec());
+        prepared
+            .write_file(&chat_path, &mut payload, 1_000)
+            .await
+            .unwrap();
+
+        let commit_task = tokio::spawn(async move { prepared.commit().await });
+        commit_entered.wait();
+        commit_task.abort();
+        let _ = commit_task.await;
+        assert!(
+            lock.try_write().is_err(),
+            "maintenance lock must stay held after commit cancellation and workspace drop"
+        );
+        commit_release.wait();
+        let _acquired_after_commit = lock.write().await;
     }
 }
