@@ -414,7 +414,7 @@ import { AudioPlayer } from './scripts/audio-player.js';
 import { evaluateMacroEnv, captureContext as captureMacroContext } from './scripts/macros/macro-system.js';
 import { MacroEnvBuilder } from './scripts/macros/engine/MacroEnvBuilder.js';
 import { MessageFormatter } from './scripts/message-formatter.js';
-import { addChatBackupsBrowser } from './scripts/chat-backups.js';
+import { addChatBackupsBrowser, releaseChatBackups } from './scripts/chat-backups.js';
 import { onboardingExperimentalMacroEngine } from './scripts/macros/engine/MacroDiagnostics.js';
 import { createStartupStatusOverlay, showStartupFailure } from './scripts/tauri/startup/startup-status-overlay.js';
 import { loadUserStylesheet, settleSafeModePrompt } from './scripts/tauri/startup/safe-mode.js';
@@ -10324,35 +10324,41 @@ export function getCurrentChatDetails() {
     return { sessionName: currentChat, group: group, characterName: displayName, avatarImgURL: avatarImg };
 }
 
-/**
- * Displays the past chats for a character or a group based on the selected context.
- * The function first fetches the chats, processes them, and then displays them in
- * the HTML. It also has a built-in search functionality that allows filtering the
- * displayed chats based on a search query.
- * @param {string[]} hightlightNames - An array of chat names to highlight
- */
-export async function displayPastChats(hightlightNames = []) {
-    const chatDetails = getCurrentChatDetails();
-    const currentChat = chatDetails.sessionName;
-    const groupId = selected_group;
-    const avatar = groupId ? null : characters[this_chid]?.avatar;
-    $('#ChatHistoryCharName').text(`${chatDetails.characterName} `);
+let chatHistoryOpener;
+let chatHistoryRequest;
+const debouncedChatSearch = debounce(displayChats);
 
-    const debouncedDisplay = debounce((searchQuery) => {
-        displayChats(searchQuery, currentChat, avatar, groupId, []);
-    });
-
-    // Define the search input listener
-    $('#select_chat_search').off('input').on('input', function () {
-        const searchQuery = $(this).val();
-        debouncedDisplay(searchQuery);
-    });
-
-    await displayChats(String($('#select_chat_search').val()), currentChat, avatar, groupId, hightlightNames);
-    addChatBackupsBrowser();
+function cancelChatHistorySearch() {
+    cancelDebounce(debouncedChatSearch);
+    chatHistoryRequest?.abort();
+    chatHistoryRequest = null;
 }
 
-let chatHistoryOpener;
+function beginChatHistorySearch() {
+    cancelChatHistorySearch();
+    chatHistoryRequest = new AbortController();
+    return chatHistoryRequest.signal;
+}
+
+/** Refresh the open character or group history after a rename, deletion or import. */
+export async function displayPastChats(highlightNames = [], { focus = false } = {}) {
+    if (document.getElementById('shadow_select_chat_popup').style.display !== 'block') return;
+    const { characterName, sessionName } = getCurrentChatDetails();
+    const groupId = selected_group;
+    const avatar = groupId ? null : characters[this_chid]?.avatar;
+    $('#ChatHistoryCharName').text(`${characterName} `);
+    const search = document.getElementById('select_chat_search');
+    $(search).off('input.chatHistory').on('input.chatHistory', () => {
+        debouncedChatSearch(search.value, sessionName, avatar, groupId, [], beginChatHistorySearch());
+    });
+
+    addChatBackupsBrowser();
+    const signal = beginChatHistorySearch();
+    await displayChats(search.value, sessionName, avatar, groupId, highlightNames, signal);
+    if (focus && !signal.aborted) {
+        (isMobileHost() ? document.getElementById('select_chat_popup') : search).focus();
+    }
+}
 
 /** Own the nonmodal history panel's visibility and initial focus. */
 export async function setChatHistoryOpen(open) {
@@ -10360,26 +10366,26 @@ export async function setChatHistoryOpen(open) {
     const shadow = document.getElementById('shadow_select_chat_popup');
     if (open === (shadow.style.display === 'block')) return;
     const focusInside = panel.contains(document.activeElement);
-    if (open) {
-        chatHistoryOpener = document.activeElement;
-        $('#select_chat_div').empty();
-        $('#select_chat_search').val('');
-    }
     shadow.style.display = open ? 'block' : 'none';
     if (open) {
-        await displayPastChats();
-        if (shadow.style.display === 'block') {
-            (isMobileHost() ? panel : document.getElementById('select_chat_search')).focus();
-        }
-    } else if (focusInside && chatHistoryOpener?.isConnected) {
-        chatHistoryOpener.focus();
+        chatHistoryOpener = document.activeElement;
+        $('#select_chat_search').val('');
+        await displayPastChats([], { focus: true });
+    } else {
+        cancelChatHistorySearch();
+        $('#select_chat_search').off('input.chatHistory');
+        $('#select_chat_div').empty();
+        releaseChatBackups();
+        if (focusInside && chatHistoryOpener?.isConnected) chatHistoryOpener.focus();
+        chatHistoryOpener = null;
     }
 }
 
-async function displayChats(searchQuery, currentChat, avatar, groupId, highlightNames) {
+async function displayChats(searchQuery, currentChat, avatar, groupId, highlightNames, signal) {
     try {
         const response = await fetch('/api/chats/search', {
             method: 'POST',
+            signal,
             headers: getRequestHeaders(),
             body: JSON.stringify({
                 query: searchQuery,
@@ -10392,8 +10398,9 @@ async function displayChats(searchQuery, currentChat, avatar, groupId, highlight
             throw new Error(`Could not search chats: ${response.status} ${response.statusText}`);
         }
 
+        if (signal.aborted) return;
         const filteredData = await response.json();
-        if (selected_group !== groupId || (!groupId && characters[this_chid]?.avatar !== avatar)) return;
+        if (signal.aborted || selected_group !== groupId || (!groupId && characters[this_chid]?.avatar !== avatar)) return;
         filteredData.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
 
         const items = filteredData.map(chat => {
@@ -10440,6 +10447,7 @@ async function displayChats(searchQuery, currentChat, avatar, groupId, highlight
             }
         }
     } catch (error) {
+        if (signal.aborted) return;
         console.error('Error loading chats:', error);
         toastr.error(error.message, t`Chat history could not be loaded.`);
     }

@@ -9,17 +9,9 @@ class BackupsBrowser {
     /** @type {HTMLElement} */
     #buttonElement;
     /** @type {HTMLElement} */
-    #buttonChevronIcon;
-    /** @type {HTMLElement} */
     #backupsListElement;
     /** @type {AbortController} */
     #loadingAbortController;
-    /** @type {boolean} */
-    #isOpen = false;
-
-    get isOpen() {
-        return this.#isOpen;
-    }
 
     /**
      * View a backup file content.
@@ -122,8 +114,6 @@ class BackupsBrowser {
             return;
         }
 
-        this.#backupsListElement.innerHTML = '';
-
         const response = await fetch('/api/backups/chat/get', {
             method: 'POST',
             headers: getRequestHeaders(),
@@ -131,12 +121,10 @@ class BackupsBrowser {
             signal,
         });
 
-        if (!response.ok) {
-            console.error('Failed to load chat backups list:', response.statusText);
-            return;
-        }
-
+        if (signal.aborted) return;
+        if (!response.ok) throw new Error(`Could not load chat backups: ${response.status} ${response.statusText}`);
         const backupsList = await response.json();
+        if (signal.aborted) return;
 
         for (const backup of backupsList.sort((a, b) => sortMoments(
             timestampToMoment(a.backup_date ?? a.last_mes),
@@ -199,46 +187,23 @@ class BackupsBrowser {
         }
     }
 
-    closeBackups() {
-        if (!this.#isOpen) {
-            return;
-        }
-
-        this.#isOpen = false;
-        if (this.#buttonChevronIcon) {
-            this.#buttonChevronIcon.classList.remove('fa-chevron-up');
-            this.#buttonChevronIcon.classList.add('fa-chevron-down');
-        }
-        if (this.#backupsListElement) {
-            this.#backupsListElement.classList.remove('open');
-            this.#backupsListElement.innerHTML = '';
-        }
-        if (this.#loadingAbortController) {
-            this.#loadingAbortController.abort();
-            this.#loadingAbortController = null;
-        }
+    release() {
+        this.#loadingAbortController?.abort();
+        this.#loadingAbortController = null;
+        this.#backupsListElement?.replaceChildren();
     }
 
-    openBackups() {
-        if (this.#isOpen) {
-            return;
-        }
-
-        this.#isOpen = true;
-        if (this.#buttonChevronIcon) {
-            this.#buttonChevronIcon.classList.remove('fa-chevron-down');
-            this.#buttonChevronIcon.classList.add('fa-chevron-up');
-        }
-        if (this.#backupsListElement) {
-            this.#backupsListElement.classList.add('open');
-        }
-        if (this.#loadingAbortController) {
-            this.#loadingAbortController.abort();
-            this.#loadingAbortController = null;
-        }
+    refresh() {
+        this.release();
+        if (!this.#backupsListElement?.classList.contains('open')) return;
 
         this.#loadingAbortController = new AbortController();
-        this.loadBackupsIntoList(this.#loadingAbortController.signal);
+        const { signal } = this.#loadingAbortController;
+        this.loadBackupsIntoList(signal).catch(error => {
+            if (signal.aborted) return;
+            console.error('Failed to load chat backups list:', error);
+            toastr.error(error.message, t`Chat history could not be loaded.`);
+        });
     }
 
     renderButton() {
@@ -270,17 +235,15 @@ class BackupsBrowser {
         button.appendChild(chevronIcon);
 
         button.addEventListener('click', () => {
-            if (this.#isOpen) {
-                this.closeBackups();
-            } else {
-                this.openBackups();
-            }
+            const open = this.#backupsListElement.classList.toggle('open');
+            chevronIcon.classList.toggle('fa-chevron-up', open);
+            chevronIcon.classList.toggle('fa-chevron-down', !open);
+            this.refresh();
         });
 
         sibling.parentNode.insertBefore(button, sibling);
 
         this.#buttonElement = button;
-        this.#buttonChevronIcon = chevronIcon;
     }
 
     renderBackupsList() {
@@ -307,10 +270,10 @@ const backupsBrowser = new BackupsBrowser();
 export function addChatBackupsBrowser() {
     backupsBrowser.renderButton();
     backupsBrowser.renderBackupsList();
+    backupsBrowser.refresh();
+}
 
-    // Refresh the backups list if it's already open
-    if (backupsBrowser.isOpen) {
-        backupsBrowser.closeBackups();
-        backupsBrowser.openBackups();
-    }
+/** Drop the catalog while the parent is hidden, retaining the user's disclosure choice. */
+export function releaseChatBackups() {
+    backupsBrowser.release();
 }

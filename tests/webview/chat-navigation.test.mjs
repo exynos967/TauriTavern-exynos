@@ -297,6 +297,63 @@ async function clickRecent() {
     expect(handles.size, 'Chat reads must close their file handles').toBe(0);
 }
 
+test('closing history releases both lists and old searches cannot replace a reopened panel', async () => {
+    await reset('character');
+    await openExplicit('default-chat');
+    const fetch = window.fetch;
+    const search = window.document.getElementById('select_chat_search');
+    const list = window.document.getElementById('select_chat_div');
+    const gate = Promise.withResolvers();
+    const lateBackup = Promise.withResolvers();
+    let queries = 0;
+    let catalogs = 0;
+    window.fetch = async (url, options) => {
+        if (url === '/api/chats/search') {
+            if (++queries === 2) await gate.promise;
+            return window.Response.json([{ file_name: JSON.parse(options.body).query || 'current', last_mes: 1700000000000 }]);
+        }
+        if (url === '/api/backups/chat/get') {
+            const id = ++catalogs;
+            if (id === 2) await lateBackup.promise;
+            return window.Response.json([{ file_name: 'backup-' + id, backup_date: 1700000000000 }]);
+        }
+        return fetch(url, options);
+    };
+    try {
+        const opener = window.document.getElementById('send_textarea');
+        opener.focus();
+        await main.setChatHistoryOpen(true);
+        window.document.querySelector('#select_chat_popup .fa-box-open').closest('button').click();
+        await waitUntilComplete();
+        const backups = window.document.querySelector('.chatBackupsList');
+        expect(backups.childElementCount).toBe(1);
+        search.value = 'old';
+        const pending = main.displayPastChats();
+        await main.setChatHistoryOpen(false);
+        expect(list.childElementCount).toBe(0);
+        expect(backups.childElementCount).toBe(0);
+        expect(window.document.activeElement).toBe(opener);
+        await main.setChatHistoryOpen(true);
+        gate.resolve();
+        lateBackup.resolve();
+        await pending;
+        await waitUntilComplete();
+        expect(list.firstElementChild.dataset.file).toBe('current');
+        expect(backups.childElementCount).toBe(1);
+        expect(backups.querySelector('.chatBackupsListItemName').textContent).toBe('backup-3');
+        search.value = 'cancelled';
+        window.jQuery(search).trigger('input');
+        await main.setChatHistoryOpen(false);
+        await waitUntilComplete();
+        expect(queries).toBe(3);
+    } finally {
+        gate.resolve();
+        lateBackup.resolve();
+        await main.setChatHistoryOpen(false);
+        window.fetch = fetch;
+    }
+});
+
 test('debounced group failures report once while immediate saves reject', async () => {
     await reset('group');
     const fetch = window.fetch;
