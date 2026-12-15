@@ -94,6 +94,23 @@ test('a pending batch cannot mount old content after the chat is reset', async (
     expect(window.document.querySelector('#chat .mes_reasoning').textContent).toBe('New thought');
 });
 
+test('Show More during the initial render keeps the expanded prefix and its mounted rows', async () => {
+    const { window, script, power_user } = await openFrontend();
+    power_user.chat_truncation = 2;
+    script.chat.push(message('First'), message('Second'), message('Third'), message('Fourth'));
+    const opening = script.printMessages();
+    const root = window.document.querySelector('#chat');
+    expect(root.querySelector('#show_more_messages')).not.toBeNull();
+    const expand = script.showMoreMessages(4);
+    const expanded = [...root.querySelectorAll(':scope > .mes')];
+    expect(expanded).toHaveLength(4);
+    await Promise.all([opening, expand]);
+    expect(root.querySelector('#show_more_messages')).toBeNull();
+    expect([...root.querySelectorAll(':scope > .mes .mes_text')].map(node => node.textContent))
+        .toEqual(['First', 'Second', 'Third', 'Fourth']);
+    expanded.forEach((element, index) => expect(root.querySelector(`.mes[mesid="${index}"]`)).toBe(element));
+});
+
 test('a redraw finishing after new messages or deletions does not roll back the committed chat', async () => {
     const { window, script } = await openFrontend();
     const rows = () => [...window.document.querySelectorAll('#chat > .mes .mes_text')].map(node => node.textContent);

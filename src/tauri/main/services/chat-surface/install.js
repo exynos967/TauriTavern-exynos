@@ -209,14 +209,15 @@ export function installChatSurfaceRuntime({
 
         // A send, deletion or Show More may already have committed a newer projection.
         // Keep its rows and replace only those included in this redraw.
-        let indices = requested;
-        let replaceMessageIds = requested;
-        if (!opening) {
-            if (!managed) indices = activeController.getMountedMessageIds().filter(id => id < messages.length);
+        const current = activeController.getMountedMessageIds().filter(id => id < messages.length);
+        let indices = current;
+        let replaceMessageIds;
+        if (opening) {
+            const tail = length === messages.length ? requested : initialRange();
+            indices = current.length ? [...current.filter(id => id < startIndex), ...tail] : tail;
+            replaceMessageIds = current.length ? tail.filter(id => !activeController.getMessageElement(id)) : tail;
+        } else {
             replaceMessageIds = requested.filter(id => id < messages.length && activeController.getMessageElement(id));
-        } else if (length !== messages.length) {
-            indices = initialRange();
-            replaceMessageIds = requested.filter(id => id < messages.length);
         }
 
         prepareRuntimeAdmission(managed);
