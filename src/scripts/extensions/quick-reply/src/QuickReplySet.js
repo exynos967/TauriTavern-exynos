@@ -330,6 +330,9 @@ export class QuickReplySet {
                 }
             }
             const dlg = new Popup(dom, POPUP_TYPE.CONFIRM, null, { okButton:'Transfer', cancelButton:'Cancel' });
+            dlg.dlg.classList.add('qr--popup-transfer-modal');
+            sel.addEventListener('focus', () => dlg.dlg.classList.add('qr--transfer-select-focused'));
+            sel.addEventListener('blur', () => dlg.dlg.classList.remove('qr--transfer-select-focused'));
             const copyBtn = document.createElement('div'); {
                 copyBtn.classList.add('qr--copy');
                 copyBtn.classList.add('menu_button');

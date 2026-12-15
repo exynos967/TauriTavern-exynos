@@ -431,7 +431,7 @@
 
 
 @media screen and (max-width: 750px) {
-    body .popup:has(#qr--modalEditor) .popup-content>#qr--modalEditor {
+    body .popup.qr--popup-modal-editor .popup-content>#qr--modalEditor {
         flex-direction: column;
         overflow: auto;
 
@@ -450,11 +450,11 @@
     }
 }
 
-.popup:has(#qr--modalEditor) {
+.popup.qr--popup-modal-editor {
     aspect-ratio: unset;
     width: unset;
 
-    &:has(.qr--isExecuting.qr--minimized) {
+    &.qr--popup-executing.qr--popup-minimized {
         min-width: unset;
         min-height: unset;
         height: auto !important;
@@ -512,7 +512,7 @@
         }
     }
 
-    &:has(.qr--isExecuting) {
+    &.qr--popup-executing {
         .popup-controls {
             display: none;
         }
@@ -1267,7 +1267,7 @@
 
 
 
-.popup:has(.qr--transferModal) {
+.popup.qr--popup-transfer-modal {
     .popup-button-ok {
         &:after {
             content: 'Transfer';
@@ -1302,7 +1302,7 @@
         transition: var(--animation-duration-2x);
     }
 
-    &:has(.qr--transferSelect:focus) {
+    &.qr--transfer-select-focused {
         .popup-button-ok {
             font-weight: bold;
             box-shadow: 0 0 10px;

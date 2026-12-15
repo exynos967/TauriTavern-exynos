@@ -33,6 +33,24 @@ import libCoreBundle, {
 
 let optionalBundlePromise = null;
 let stscriptLanguageRegistered = false;
+let hljsThemeLoaded = false;
+
+function ensureHljsStylesheetLoaded() {
+    if (hljsThemeLoaded || typeof document === 'undefined') {
+        return;
+    }
+    hljsThemeLoaded = true;
+    const href = new URL('/css/bright.min.css', globalThis.location?.href || document.baseURI).href;
+    for (const link of Array.from(document.querySelectorAll('link[rel="stylesheet"]'))) {
+        if (link instanceof HTMLLinkElement && link.href === href) {
+            return;
+        }
+    }
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = href;
+    (document.head || document.documentElement).appendChild(link);
+}
 
 async function loadOptionalBundle() {
     if (optionalBundlePromise) {
@@ -44,6 +62,7 @@ async function loadOptionalBundle() {
 }
 
 export async function getHljs() {
+    ensureHljsStylesheetLoaded();
     const { hljs } = await loadOptionalBundle();
 
     if (!stscriptLanguageRegistered) {

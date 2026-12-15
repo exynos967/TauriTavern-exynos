@@ -409,6 +409,7 @@ export class QuickReply {
             const dom = this.template.cloneNode(true);
             this.editorDom = dom;
             this.editorPopup = new Popup(dom, POPUP_TYPE.TEXT, undefined, { okButton: 'OK', wide: true, large: true, rows: 1 });
+            this.editorPopup.dlg.classList.add('qr--popup-modal-editor');
             const popupResult = this.editorPopup.show();
 
             // basics
@@ -1198,10 +1199,12 @@ export class QuickReply {
             const minimizeBtn = dom.querySelector('#qr--modal-minimize');
             minimizeBtn.addEventListener('click', ()=>{
                 this.editorDom.classList.add('qr--minimized');
+                this.editorPopup?.dlg?.classList.add('qr--popup-minimized');
             });
             const maximizeBtn = dom.querySelector('#qr--modal-maximize');
             maximizeBtn.addEventListener('click', ()=>{
                 this.editorDom.classList.remove('qr--minimized');
+                this.editorPopup?.dlg?.classList.remove('qr--popup-minimized');
             });
             /**@type {boolean}*/
             let isResizing = false;
@@ -1290,6 +1293,7 @@ export class QuickReply {
         const oText = this.message;
         this.isExecuting = true;
         this.editorDom.classList.add('qr--isExecuting');
+        this.editorPopup?.dlg?.classList.add('qr--popup-executing');
         const noSyntax = this.editorDom.querySelector('#qr--modal-messageHolder').classList.contains('qr--noSyntax');
         if (noSyntax) {
             this.editorDom.querySelector('#qr--modal-messageHolder').classList.remove('qr--noSyntax');
@@ -1788,6 +1792,8 @@ export class QuickReply {
         this.editorExecutePromise = null;
         this.editorExecuteBtn.classList.remove('qr--busy');
         this.editorDom.classList.remove('qr--isExecuting');
+        this.editorPopup?.dlg?.classList.remove('qr--popup-executing');
+        this.editorPopup?.dlg?.classList.remove('qr--popup-minimized');
         this.isExecuting = false;
         this.editorPopup.onClosing = null;
     }

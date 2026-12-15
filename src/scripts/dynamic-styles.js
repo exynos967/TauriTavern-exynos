@@ -2,6 +2,38 @@
 let dynamicStyleSheet = null;
 /** @type {CSSStyleSheet} */
 let dynamicExtensionStyleSheet = null;
+/** @type {WeakSet<CSSStyleSheet>} */
+const processedStyleSheets = new WeakSet();
+
+const IGNORED_STYLESHEET_PATTERNS = [
+    'fonts-icons.bundle.css',
+    '/webfonts/',
+    'fontawesome.min.css',
+    'solid.min.css',
+    'brands.min.css',
+    'bright.min.css',
+    'toastr.min.css',
+    'cropper.min.css',
+    'dialog-polyfill.css',
+];
+
+function shouldSkipStylesheet(sheet) {
+    if (!sheet) {
+        return true;
+    }
+    if (sheet === dynamicStyleSheet || sheet === dynamicExtensionStyleSheet || processedStyleSheets.has(sheet)) {
+        return true;
+    }
+    const ownerId = sheet.ownerNode instanceof Element ? sheet.ownerNode.id : '';
+    if (ownerId === 'dynamic-styles' || ownerId === 'dynamic-extension-styles') {
+        return true;
+    }
+    const href = String(sheet.href || '').toLowerCase();
+    if (!href) {
+        return false;
+    }
+    return IGNORED_STYLESHEET_PATTERNS.some(pattern => href.includes(pattern));
+}
 
 function isExtensionStylesheetHref(href) {
     const normalizedHref = String(href || '').toLowerCase();
@@ -28,11 +60,11 @@ const observer = new MutationObserver(mutations => {
             if (node instanceof HTMLLinkElement && node.tagName === 'LINK' && node.rel === 'stylesheet') {
                 node.addEventListener('load', () => {
                     try {
-                        applyDynamicFocusStyles(node.sheet);
+                        applyDynamicFocusStyles(node.sheet, { fromExtension: isExtensionStylesheetHref(node.href) });
                     } catch (e) {
                         console.warn('Failed to process new stylesheet:', e);
                     }
-                });
+                }, { once: true });
             }
         });
     });
@@ -46,9 +78,14 @@ const observer = new MutationObserver(mutations => {
  * @param {boolean} [options.fromExtension=false] - Indicates if the styles are from an extension
  */
 function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
+    if (shouldSkipStylesheet(styleSheet)) {
+        return;
+    }
+    processedStyleSheets.add(styleSheet);
+
     /** @typedef {{ type: 'media'|'supports'|'container', conditionText: string }} WrapperCond */
-    /** @type {{baseSelector: string, rule: CSSStyleRule, wrappers: WrapperCond[]}[]} */
-    const hoverRules = [];
+    /** @type {{ baseSelector: string, selector: string, rule: CSSStyleRule, wrapperSig: string, wrappers: WrapperCond[] }[]} */
+    const hoverEntries = [];
     /** @type {Set<string>} */
     const focusRules = new Set();
 
@@ -61,6 +98,9 @@ function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
      * @returns {string}
      */
     function wrapperSignature(wrappers) {
+        if (wrappers.length === 0) {
+            return '';
+        }
         return wrappers.map(w => `${w.type}:${w.conditionText}`).join(';');
     }
 
@@ -70,97 +110,95 @@ function applyDynamicFocusStyles(styleSheet, { fromExtension = false } = {}) {
      * @param {WrapperCond[]} wrappers - Current chain of wrapper conditions (@media/@supports/etc.)
      */
     function processRules(rules, wrappers = []) {
-        Array.from(rules).forEach(rule => {
-            if (rule instanceof CSSImportRule) {
-                // Make sure that @import rules are processed recursively
-                // If the @import has media conditions, treat them as wrappers as well
-                /** @type {WrapperCond[]} */
-                const extra = (rule.media && rule.media.mediaText) ? [{ type: 'media', conditionText: rule.media.mediaText }] : [];
-                processImportedStylesheet(rule.styleSheet, [...wrappers, ...extra]);
-            } else if (rule instanceof CSSStyleRule) {
-                // Separate multiple selectors on a rule
-                const selectors = rule.selectorText.split(',').map(s => s.trim());
+        const currentSig = wrapperSignature(wrappers);
+        for (let i = 0; i < rules.length; i += 1) {
+            const rule = rules[i];
+            if (rule instanceof CSSStyleRule) {
+                const selectorText = rule.selectorText;
+                if (!selectorText) continue;
+                const hasHover = selectorText.includes(':hover');
+                const hasFocus = selectorText.includes(':focus');
+                if (!hasHover && !hasFocus) continue;
 
-                // We collect all hover and focus rules to be able to later decide which hover rules don't have a matching focus rule
-                selectors.forEach(selector => {
-                    const isHover = selector.includes(':hover'), isFocus = selector.includes(':focus');
+                const selectors = selectorText.split(',');
+                for (let j = 0; j < selectors.length; j += 1) {
+                    const selector = selectors[j].trim();
+                    if (!selector) continue;
+                    const isHover = selector.includes(':hover');
+                    const isFocus = selector.includes(':focus');
                     if (isHover && isFocus) {
-                        // We currently do nothing here. Rules containing both hover and focus are very specific and should never be automatically touched
+                        // Rules containing both hover and focus are specific and should never be touched.
+                        continue;
                     }
-                    else if (isHover) {
+                    if (isHover) {
                         const baseSelector = selector.replace(/:hover/g, PLACEHOLDER).trim();
-                        hoverRules.push({ baseSelector, rule, wrappers: [...wrappers] });
+                        hoverEntries.push({ baseSelector, selector, rule, wrapperSig: currentSig, wrappers });
                     } else if (isFocus) {
-                        // We need to make sure that we remember all existing :focus, :focus-within and :focus-visible rules
                         const baseSelector = selector.replace(/:focus(-within|-visible)?/g, PLACEHOLDER).trim();
-                        focusRules.add(`${baseSelector}|${wrapperSignature(wrappers)}`);
+                        focusRules.add(`${baseSelector}|${currentSig}`);
                     }
-                });
+                }
+            } else if (rule instanceof CSSImportRule) {
+                const extra = (rule.media && rule.media.mediaText) ? [{ type: 'media', conditionText: rule.media.mediaText }] : [];
+                if (rule.styleSheet && rule.styleSheet.cssRules) {
+                    processRules(rule.styleSheet.cssRules, [...wrappers, ...extra]);
+                }
             } else if (rule instanceof CSSMediaRule) {
-                // Recursively process nested @media rules
                 processRules(rule.cssRules, [...wrappers, { type: 'media', conditionText: rule.conditionText }]);
             } else if (rule instanceof CSSSupportsRule) {
-                // Recursively process nested @supports rules
                 processRules(rule.cssRules, [...wrappers, { type: 'supports', conditionText: rule.conditionText }]);
-            } else if (rule instanceof window.CSSContainerRule) {
-                // Recursively process nested @container rules (if supported by the browser)
-                // Note: conditionText contains the query like "(min-width: 300px)" or "style(color)"
-                // Using 'container' as the type ensures uniqueness separate from @media/@supports
+            } else if (typeof window.CSSContainerRule === 'function' && rule instanceof window.CSSContainerRule) {
                 processRules(rule.cssRules, [...wrappers, { type: 'container', conditionText: rule.conditionText }]);
             }
-        });
-    }
-
-    /**
-     * Processes the CSS rules of an imported stylesheet recursively
-     * @param {CSSStyleSheet} sheet - The imported stylesheet to process
-     * @param {WrapperCond[]} wrappers - Wrapper conditions inherited from (at)import media
-     */
-    function processImportedStylesheet(sheet, wrappers = []) {
-        if (sheet && sheet.cssRules) {
-            processRules(sheet.cssRules, wrappers);
         }
     }
 
     processRules(styleSheet.cssRules, []);
 
-    /** @type {CSSStyleSheet} */
-    let targetStyleSheet = null;
+    if (hoverEntries.length === 0) {
+        return;
+    }
 
-    // Now finally create the dynamic focus rules
-    hoverRules.forEach(({ baseSelector, rule, wrappers }) => {
-        if (!focusRules.has(`${baseSelector}|${wrapperSignature(wrappers)}`)) {
-            // Only initialize the dynamic stylesheet if needed
-            targetStyleSheet ??= getDynamicStyleSheet({ fromExtension });
-
-            // The closest keyboard-equivalent to :hover styling is utilizing the :focus-visible rule from modern browsers.
-            // It let's the browser decide whether a focus highlighting is expected and makes sense.
-            // So we take all :hover rules that don't have a manually defined focus rule yet, and create their
-            // :focus-visible counterpart, which will make the styling work the same for keyboard and mouse.
-            // If something like :focus-within or a more specific selector like `.blah:has(:focus-visible)` for elements inside,
-            // it should be manually defined in CSS.
-            const focusSelector = rule.selectorText.replace(/:hover/g, ':focus-visible');
-            let focusRule = `${focusSelector} { ${rule.style.cssText} }`;
-
-            // Wrap the generated rule into the same @media/@supports/@container chain (if any)
-            if (wrappers.length > 0) {
-                // Build nested blocks from outermost to innermost
-                // Example: @media (x) { @supports (y) { <rule> } }
-                focusRule = wrappers.reduceRight((inner, w) => {
-                    if (w.type === 'media') return `@media ${w.conditionText} { ${inner} }`;
-                    if (w.type === 'supports') return `@supports ${w.conditionText} { ${inner} }`;
-                    if (w.type === 'container') return `@container ${w.conditionText} { ${inner} }`;
-                    return inner;
-                }, focusRule);
-            }
-
-            try {
-                targetStyleSheet.insertRule(focusRule, targetStyleSheet.cssRules.length);
-            } catch (e) {
-                console.warn('Failed to insert focus rule:', e);
-            }
+    // Group unmatched hover selectors by their originating CSSStyleRule so comma-separated
+    // selectors are inserted once per rule instead of N duplicate times.
+    /** @type {Map<CSSStyleRule, { selectors: string[], wrappers: WrapperCond[] }>} */
+    const groupedByRule = new Map();
+    for (const entry of hoverEntries) {
+        if (focusRules.has(`${entry.baseSelector}|${entry.wrapperSig}`)) {
+            continue;
         }
-    });
+        let group = groupedByRule.get(entry.rule);
+        if (!group) {
+            group = { selectors: [], wrappers: entry.wrappers };
+            groupedByRule.set(entry.rule, group);
+        }
+        group.selectors.push(entry.selector.replace(/:hover/g, ':focus-visible'));
+    }
+
+    if (groupedByRule.size === 0) {
+        return;
+    }
+
+    const targetStyleSheet = getDynamicStyleSheet({ fromExtension });
+    for (const [rule, { selectors, wrappers }] of groupedByRule) {
+        const focusSelector = selectors.join(', ');
+        let focusRule = `${focusSelector} { ${rule.style.cssText} }`;
+
+        if (wrappers.length > 0) {
+            focusRule = wrappers.reduceRight((inner, w) => {
+                if (w.type === 'media') return `@media ${w.conditionText} { ${inner} }`;
+                if (w.type === 'supports') return `@supports ${w.conditionText} { ${inner} }`;
+                if (w.type === 'container') return `@container ${w.conditionText} { ${inner} }`;
+                return inner;
+            }, focusRule);
+        }
+
+        try {
+            targetStyleSheet.insertRule(focusRule, targetStyleSheet.cssRules.length);
+        } catch (e) {
+            console.warn('Failed to insert focus rule:', e);
+        }
+    }
 }
 
 /**
@@ -190,6 +228,16 @@ function getDynamicStyleSheet({ fromExtension = false } = {}) {
     }
 }
 
+function processExistingStylesheets() {
+    Array.from(document.styleSheets).forEach(sheet => {
+        try {
+            applyDynamicFocusStyles(sheet, { fromExtension: isExtensionStylesheetHref(sheet.href) });
+        } catch (e) {
+            console.warn('Failed to process stylesheet on initial load:', e);
+        }
+    });
+}
+
 /**
  * Initializes dynamic styles for ST
  */
@@ -200,12 +248,9 @@ export function initDynamicStyles() {
         subtree: true,
     });
 
-    // Process all stylesheets on initial load
-    Array.from(document.styleSheets).forEach(sheet => {
-        try {
-            applyDynamicFocusStyles(sheet, { fromExtension: isExtensionStylesheetHref(sheet.href) });
-        } catch (e) {
-            console.warn('Failed to process stylesheet on initial load:', e);
-        }
-    });
+    // Defer the initial stylesheet scan past first paint so startup main-thread TBT stays low.
+    const schedule = typeof requestAnimationFrame === 'function'
+        ? (cb) => requestAnimationFrame(() => setTimeout(cb, 0))
+        : (cb) => setTimeout(cb, 0);
+    schedule(processExistingStylesheets);
 }

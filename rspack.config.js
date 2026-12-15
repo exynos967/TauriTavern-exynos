@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { init as initEsModuleLexer, parse as parseEsModule } from 'es-module-lexer';
+import { bundleStylesheets } from './scripts/build/bundle-css.mjs';
 
 await initEsModuleLexer;
 
@@ -362,6 +363,31 @@ function createAppCoreConfig(mode) {
           '',
         ].join('\n');
         fs.writeFileSync(path.resolve(__dirname, 'src/dist/app-importmap.js'), scriptBody, 'utf8');
+
+        const fontsIconsCss = bundleStylesheets([
+          'webfonts/NotoSans/stylesheet.css',
+          'webfonts/NotoSansMono/stylesheet.css',
+          'css/fontawesome.min.css',
+          'css/solid.min.css',
+          'css/brands.min.css',
+        ], srcRoot);
+        fs.writeFileSync(path.resolve(__dirname, 'src/dist/fonts-icons.bundle.css'), fontsIconsCss, 'utf8');
+
+        const appStylesCss = bundleStylesheets([
+          'css/toastr.min.css',
+          'style.css',
+          'css/st-tailwind.css',
+          'css/rm-groups.css',
+          'css/group-avatars.css',
+          'css/toggle-dependent.css',
+          'css/extensions-panel.css',
+          'css/select2-overrides.css',
+          'css/mobile-styles.css',
+          'css/macros.css',
+          'css/tauritavern-oled-background.css',
+          'css/tauritavern-drawer-bar.css',
+        ], srcRoot);
+        fs.writeFileSync(path.resolve(__dirname, 'src/dist/app-styles.bundle.css'), appStylesCss, 'utf8');
       });
     },
   };

@@ -363,8 +363,34 @@ body.documentstyle #chat .mes_block .ch_name {
 
 /*FastUI blur removal*/
 
-body.no-blur * {
-    backdrop-filter: unset !important;
+body.no-blur {
+    --SmartThemeBlurStrength: 0px;
+}
+
+body.no-blur #sheld::before,
+body.no-blur #top-bar,
+body.no-blur #send_form,
+body.no-blur #options,
+body.no-blur #extensionsMenu,
+body.no-blur .popup .popper-modal,
+body.no-blur .tt-chat-input-editor,
+body.no-blur .tt-chat-input-editor::backdrop,
+body.no-blur #shadow_popup,
+body.no-blur #shadow_character_popup,
+body.no-blur #character_popup,
+body.no-blur .drawer-content,
+body.no-blur .popup[open]::backdrop,
+body.no-blur .select2-dropdown,
+body.no-blur #preloader,
+body.no-blur .streaming_display,
+body.no-blur .bg_example .mobile-only-menu-toggle,
+body.no-blur .bg_folder_tile .jg-menu,
+body.no-blur .bg_example .jg-menu,
+body.no-blur .autoComplete_wrapper,
+body.no-blur #character_context_menu,
+body.no-blur .zoomed_avatar {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
 }
 
 /* body.no-blur #send_form.no-connection {
