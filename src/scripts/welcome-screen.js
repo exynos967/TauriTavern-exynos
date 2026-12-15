@@ -39,7 +39,7 @@ import { deleteGroupChat, getGroupAvatar, groups, is_group_generating, openGroup
 import { t } from './i18n.js';
 import { captureFocus, setAriaRelation } from './dom-handlers.js';
 import { callGenericPopup, POPUP_TYPE } from './popup.js';
-import { getMessageTimeStamp } from './RossAscends-mods.js';
+import { getMessageTimeStamp, getPendingAutoloadLastChat } from './RossAscends-mods.js';
 import { renderTemplateAsync } from './templates.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { clamp, flashHighlight, isElementInViewport, sortMoments, timestampsForList } from './utils.js';
@@ -237,6 +237,16 @@ export function getPermanentAssistantAvatar() {
 export async function openWelcomeScreen({ force = false, expand = false } = {}) {
     const currentChatId = getCurrentChatId();
     if (currentChatId !== undefined || (chat.length > 0 && !force)) {
+        return;
+    }
+
+    const pendingAutoload = !force ? getPendingAutoloadLastChat() : null;
+    if (pendingAutoload) {
+        void pendingAutoload.finally(() => {
+            if (getCurrentChatId() === undefined && chat.length === 0) {
+                void openWelcomeScreen();
+            }
+        });
         return;
     }
 

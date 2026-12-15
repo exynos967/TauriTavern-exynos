@@ -284,6 +284,16 @@ export async function RA_CountCharTokens() {
     $('#result_info_text').toggleClass('neutral_warning', showWarning);
     $('#chartokenwarning').toggle(showWarning);
 }
+let pendingAutoloadLastChat = null;
+
+/**
+ * Returns the active startup chat autoload promise, if one is currently running.
+ * @returns {Promise<void> | null}
+ */
+export function getPendingAutoloadLastChat() {
+    return pendingAutoloadLastChat;
+}
+
 /**
  * Auto load chat with the last active character or group.
  * Starts after extension discovery so known renderer delegation intent is available before chat materialization.
@@ -291,41 +301,56 @@ export async function RA_CountCharTokens() {
  * If it doesn't exist, it tries to find a group with a specific grid from the global settings.
  * The character or group is selected (clicked) if it is found.
  */
-export async function autoloadLastChat() {
+export function autoloadLastChat() {
     if (!power_user.auto_load_chat) {
-        return;
+        return Promise.resolve();
     }
 
-    // active character is the name, we should look it up in the character list and get the id
-    if (active_character !== null && active_character !== undefined) {
-        const active_character_id = characters.findIndex(x => getTagKeyForEntity(x) === active_character);
-        if (active_character_id !== -1) {
-            await selectCharacterById(active_character_id);
-
-            // Do a little tomfoolery to spoof the tag selector
-            const selectedCharElement = $(`#rm_print_characters_block .character_select[chid="${active_character_id}"]`);
-            applyTagsOnCharacterSelect.call(selectedCharElement);
-        } else {
-            setActiveCharacter(null);
-            saveSettingsDebounced();
-            console.warn(`Currently active character with ID ${active_character} not found. Resetting to no active character.`);
-        }
+    const hasTarget = (active_character !== null && active_character !== undefined)
+        || (active_group !== null && active_group !== undefined);
+    if (!hasTarget) {
+        return Promise.resolve();
     }
 
-    if (active_group !== null && active_group !== undefined) {
-        if (active_character) {
-            console.warn('Active character and active group are both set. Only active character will be loaded. Resetting active group.');
-            setActiveGroup(null);
-            saveSettingsDebounced();
-        } else {
-            const result = await openGroupById(String(active_group));
-            if (!result) {
-                setActiveGroup(null);
+    const promise = (async () => {
+        // active character is the name, we should look it up in the character list and get the id
+        if (active_character !== null && active_character !== undefined) {
+            const active_character_id = characters.findIndex(x => getTagKeyForEntity(x) === active_character);
+            if (active_character_id !== -1) {
+                await selectCharacterById(active_character_id);
+
+                // Do a little tomfoolery to spoof the tag selector
+                const selectedCharElement = $(`#rm_print_characters_block .character_select[chid="${active_character_id}"]`);
+                applyTagsOnCharacterSelect.call(selectedCharElement);
+            } else {
+                setActiveCharacter(null);
                 saveSettingsDebounced();
-                console.warn(`Currently active group with ID ${active_group} not found. Resetting to no active group.`);
+                console.warn(`Currently active character with ID ${active_character} not found. Resetting to no active character.`);
             }
         }
-    }
+
+        if (active_group !== null && active_group !== undefined) {
+            if (active_character) {
+                console.warn('Active character and active group are both set. Only active character will be loaded. Resetting active group.');
+                setActiveGroup(null);
+                saveSettingsDebounced();
+            } else {
+                const result = await openGroupById(String(active_group));
+                if (!result) {
+                    setActiveGroup(null);
+                    saveSettingsDebounced();
+                    console.warn(`Currently active group with ID ${active_group} not found. Resetting to no active group.`);
+                }
+            }
+        }
+    })().finally(() => {
+        if (pendingAutoloadLastChat === promise) {
+            pendingAutoloadLastChat = null;
+        }
+    });
+
+    pendingAutoloadLastChat = promise;
+    return promise;
 }
 
 export async function favsToHotswap() {

@@ -47,6 +47,10 @@ export function createReadCommands(backend) {
             if (request?.action === 'read_state') return json('/api/secrets/read');
             throw { Unsupported: `Web Host does not support secret_handle:${request?.action}` };
         },
+        group_handle: ({ request }) => {
+            if (request?.action === 'get_all') return json('/api/groups/all');
+            throw { Unsupported: `Web Host does not support group_handle:${request?.action}` };
+        },
         get_character: ({ name }) => readCharacter(backend, name),
         get_character_chats_by_id: ({ dto }) => {
             const chats = json('/api/characters/chats', { avatar_url: characterAvatarFileNameFromStem(dto.name), simple: dto.simple });

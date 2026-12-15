@@ -8,10 +8,13 @@ export default async function worldInfo({ page, measure, frame, centerOf }) {
         }
     };
     const drawer = await centerOf(page.locator('#WIDrawerIcon'));
-    await measure('world-info/open-list', async () => {
-        await page.mouse.click(drawer.x, drawer.y);
-        await page.evaluate(async () => (await import('/scripts/world-info.js')).showWorldEditor('Review lore'));
-    });
+    await measure(
+        'world-info/open-list',
+        () => page.mouse.click(drawer.x, drawer.y),
+        () => page.evaluate(() => {
+            void import('/scripts/world-info.js').then(module => module.showWorldEditor('Review lore'));
+        }),
+    );
     await page.click('#world_popup_entries_list .world_entry textarea[name="comment"] >> nth=1');
     await measure('world-info/type-title-10-keys', () => typeTenKeys('y'));
     const toggles = page.locator('#world_popup_entries_list .world_entry .inline-drawer-toggle');
