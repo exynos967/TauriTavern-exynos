@@ -77,3 +77,125 @@ fn invalid_document() -> DomainError {
 fn json_error(error: serde_json::Error) -> DomainError {
     DomainError::InvalidData(format!("Invalid world info JSON: {error}"))
 }
+
+#[derive(Clone, Debug)]
+pub struct ParsedWorldInfoEntry {
+    pub uid: String,
+    pub comment: String,
+    pub keys_text: String,
+    pub secondary_keys_text: String,
+    pub content: String,
+    pub entry_raw_json: String,
+    pub entry_order: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedWorldInfoForSqlite {
+    pub display_name: String,
+    pub extensions_raw: String,
+    pub raw_json: String,
+    pub entries: Vec<ParsedWorldInfoEntry>,
+}
+
+/// Validates and indexes a world info JSON document while preserving the exact
+/// original UTF-8 bytes in `raw_json` (key order, unknown fields, big integers,
+/// and lone-surrogate escapes remain untouched).
+pub fn parse_world_info_for_sqlite(
+    file_id: &str,
+    bytes: &[u8],
+) -> Result<ParsedWorldInfoForSqlite, DomainError> {
+    let doc = Document::parse(bytes)?;
+    let raw_json = std::str::from_utf8(doc.bytes())
+        .map_err(|e| DomainError::InvalidData(format!("Invalid world info UTF-8: {e}")))?
+        .to_owned();
+    let item = list_item(file_id, doc.bytes());
+
+    let mut entries = Vec::new();
+    if let Ok(root) = serde_json::from_slice::<serde_json::Value>(doc.bytes())
+        && let Some(entries_val) = root.get("entries")
+    {
+        match entries_val {
+            serde_json::Value::Object(map) => {
+                for (idx, (key, entry_val)) in map.iter().enumerate() {
+                    entries.push(extract_entry(key, idx as i64, entry_val));
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for (idx, entry_val) in arr.iter().enumerate() {
+                    let uid = entry_val
+                        .get("uid")
+                        .map(value_to_uid_string)
+                        .unwrap_or_else(|| idx.to_string());
+                    entries.push(extract_entry(&uid, idx as i64, entry_val));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ParsedWorldInfoForSqlite {
+        display_name: item.name,
+        extensions_raw: item.extensions.get().to_owned(),
+        raw_json,
+        entries,
+    })
+}
+
+fn value_to_uid_string(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn join_string_array(val: Option<&serde_json::Value>) -> String {
+    match val {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+fn extract_entry(
+    fallback_uid: &str,
+    default_order: i64,
+    entry_val: &serde_json::Value,
+) -> ParsedWorldInfoEntry {
+    let uid = entry_val
+        .get("uid")
+        .map(value_to_uid_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_uid.to_owned());
+    let comment = entry_val
+        .get("comment")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let keys_text = join_string_array(entry_val.get("key"));
+    let secondary_keys_text = join_string_array(entry_val.get("keysecondary"));
+    let content = entry_val
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let entry_order = entry_val
+        .get("order")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(default_order);
+    let entry_raw_json = serde_json::to_string(entry_val).unwrap_or_else(|_| "{}".to_owned());
+
+    ParsedWorldInfoEntry {
+        uid,
+        comment,
+        keys_text,
+        secondary_keys_text,
+        content,
+        entry_raw_json,
+        entry_order,
+    }
+}
