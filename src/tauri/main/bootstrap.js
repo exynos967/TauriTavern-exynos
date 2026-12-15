@@ -55,7 +55,6 @@ import {
     setFrontendLogBackendForwardingEnabled,
 } from './services/dev-logging/frontend-log-capture.js';
 import { registerLifecycleFlushHandler } from './services/lifecycle/lifecycle-flush-service.js';
-import { preinstallPanelRuntime } from './services/panel-runtime/preinstall.js';
 import { runScheduledWebStorageCleanup } from './services/web-storage/web-storage.js';
 let bootstrapped = false;
 const HOST_ABI_VERSION = 2;
@@ -375,7 +374,6 @@ export function bootstrapTauriMain() {
         runtimeCompat,
     });
     if (isMobile) installMobileWindowOpenCompat();
-    preinstallPanelRuntime();
     const readyPromise = Promise.all([
         initializeTauriIntegration(
             context,
@@ -422,8 +420,6 @@ export function bootstrapTauriMain() {
         runAfterTauriReady(() => import('./services/embedded-runtime/install.js')
             .then(({ installEmbeddedRuntime }) => installEmbeddedRuntime()));
     }
-    runAfterTauriReady(() => import('./services/panel-runtime/install.js')
-        .then(({ installPanelRuntime }) => installPanelRuntime()));
 
     if (perfEnabled) {
         readyPromise

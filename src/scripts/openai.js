@@ -89,7 +89,7 @@ import { saveLogprobsForActiveMessage } from './logprobs.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument } from './slash-commands/SlashCommandArgument.js';
-import { renderTemplateAsync } from './templates.js';
+import { cloneTemplateElement, renderTemplateAsync } from './templates.js';
 import { SlashCommandEnumValue } from './slash-commands/SlashCommandEnumValue.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { t } from './i18n.js';
@@ -6790,7 +6790,7 @@ function createLogitBiasListItem(entry) {
         entry.id = uuidv4();
     }
     const id = entry.id;
-    const template = $('#openai_logit_bias_template .openai_logit_bias_form').clone();
+    const template = cloneTemplateElement('#openai_logit_bias_template', '.openai_logit_bias_form');
     template.data('id', id);
     template.find('.openai_logit_bias_text').val(entry.text).on('input', function () {
         entry.text = String($(this).val());

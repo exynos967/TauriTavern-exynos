@@ -4,6 +4,7 @@ import { keepFocus, setAriaRelation } from './dom-handlers.js';
 import { ChatInputFocusIntent, focusChatInput } from './chat-input-focus.js';
 import { Fuse } from '../lib.js';
 import { isInlineDrawerOpen, setInlineDrawerOpen } from './drawers.js';
+import { cloneTemplateElement } from './templates.js';
 
 import {
     shuffle,
@@ -882,7 +883,7 @@ export function getGroupBlock(group) {
         }
     }
 
-    const template = $('#group_list_template .group_select').clone();
+    const template = cloneTemplateElement('#group_list_template', '.group_select');
     template.data('id', group.id);
     template.attr('data-grid', group.id);
     template.attr('id', `GroupID${group.id}`);
@@ -967,7 +968,7 @@ function getGroupAvatar(group) {
     const avatarCount = memberAvatars.length;
 
     if (avatarCount >= 1 && avatarCount <= 4) {
-        const groupAvatar = $(`#group_avatars_template .collage_${avatarCount}`).clone();
+        const groupAvatar = cloneTemplateElement('#group_avatars_template', `.collage_${avatarCount}`);
 
         for (let i = 0; i < avatarCount; i++) {
             groupAvatar.find(`.img_${i + 1}`).attr('src', memberAvatars[i]);
@@ -983,7 +984,7 @@ function getGroupAvatar(group) {
     }
 
     // default avatar
-    const groupAvatar = $('#group_avatars_template .collage_1').clone();
+    const groupAvatar = cloneTemplateElement('#group_avatars_template', '.collage_1');
     groupAvatar.find('.img_1').attr('src', group.avatar_url || system_avatar);
     groupAvatar.attr('title', `[Group] ${group.name}`);
     return groupAvatar;
@@ -1754,7 +1755,7 @@ function printGroupMembers(pageNumber = undefined) {
  */
 function getGroupCharacterBlock(character) {
     const avatar = getListThumbnailUrl('avatar', character.avatar);
-    const template = $('#group_member_template .group_member').clone();
+    const template = cloneTemplateElement('#group_member_template', '.group_member');
     const isFav = !!character.fav || character.fav == 'true';
     template.data('id', character.avatar);
     template.find('.avatar img').attr({ 'src': avatar, 'title': character.avatar });

@@ -13,6 +13,7 @@ import { humanizedDateTime } from './RossAscends-mods.js';
 import { deleteMediaFromServer } from './chats.js';
 import { consumeStartupPrefetch, startStartupPrefetch } from './tauri/startup/startup-prefetch-registry.js';
 import { buildThumbnailUrl } from '../tauri/main/context/asset-path-helpers.js';
+import { cloneTemplateElement } from './templates.js';
 
 const BG_METADATA_KEY = 'custom_background';
 const LIST_METADATA_KEY = 'chat_backgrounds';
@@ -236,7 +237,7 @@ function createThumbnailElement(imageData) {
     const isCustom = imageData.isCustom;
     const isAnimated = imageData.isAnimated ?? false;
 
-    const thumbnail = $('#background_template .bg_example').clone();
+    const thumbnail = cloneTemplateElement('#background_template', '.bg_example');
 
     const clipper = document.createElement('div');
     clipper.className = 'thumbnail-clipper lazy-load-background';
@@ -978,7 +979,7 @@ function renderFolderGrid() {
  * @returns {HTMLElement}
  */
 function createFolderTileElement(folder) {
-    const tile = $('#bg_folder_tile_template .bg_folder_tile').clone();
+    const tile = cloneTemplateElement('#bg_folder_tile_template', '.bg_folder_tile');
     tile.attr('data-folder-id', folder.id);
     tile.find('.bg_folder_tile_name').text(folder.name);
 

@@ -35,7 +35,7 @@ import { groups, selected_group } from './group-chats.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { t } from './i18n.js';
 import { openWorldInfoEditor, world_names } from './world-info.js';
-import { renderTemplateAsync } from './templates.js';
+import { cloneTemplateElement, renderTemplateAsync } from './templates.js';
 import { saveMetadataDebounced } from './extensions.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { restorePersonasFromBackup, UNNAMED_PERSONA } from './persona-restore.js';
@@ -271,7 +271,7 @@ function verifyPersonaSearchSortRule() {
  * @returns {JQuery<HTMLElement>} Avatar block
  */
 function getUserAvatarBlock(avatarId) {
-    const template = $('#user_avatar_template .avatar-container').clone();
+    const template = cloneTemplateElement('#user_avatar_template', '.avatar-container');
     const personaName = getPersonaDisplayName(avatarId);
     const descriptor = power_user.persona_descriptions[avatarId];
     const personaDescription = descriptor?.description;

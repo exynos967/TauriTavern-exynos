@@ -93,7 +93,13 @@ export function applyIosPolicyUiProjection() {
             }
         }
 
-        const onboardingRoot = requireElement('#onboarding_template .onboarding');
+        const onboardingTemplate = document.getElementById('onboarding_template');
+        const onboardingScope = onboardingTemplate instanceof HTMLTemplateElement
+            ? onboardingTemplate.content
+            : document;
+        const onboardingRoot = onboardingTemplate instanceof HTMLTemplateElement
+            ? requireElement('.onboarding', onboardingScope)
+            : requireElement('#onboarding_template .onboarding');
         hideElement(requireElement('ul.justifyLeft.marginTopBot5', onboardingRoot));
         hideElement(requireElement('.textAlignCenter', onboardingRoot));
     }

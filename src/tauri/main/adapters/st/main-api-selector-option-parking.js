@@ -7,6 +7,11 @@ import { translateSillyTavern } from './sillytavern-i18n.js';
 const CHAT_COMPLETION_API = 'openai';
 const TEXT_COMPLETION_API = 'textgenerationwebui';
 const HORDE_API = 'koboldhorde';
+/** @type {Record<string, string>} */
+const REMOVED_MAIN_API_LABELS = {
+    novel: 'NovelAI',
+    kobold: 'KoboldAI',
+};
 
 /** @type {boolean} */
 let installed = false;
@@ -61,7 +66,7 @@ function parkUnavailableOptions(available) {
  */
 function getMainApiLabel(api) {
     const option = parkedOptions?.querySelector(`option[value="${CSS.escape(api)}"]`);
-    return option?.textContent?.trim() || api;
+    return option?.textContent?.trim() || REMOVED_MAIN_API_LABELS[api] || api;
 }
 
 /** @param {{ main_api?: unknown }} settings */

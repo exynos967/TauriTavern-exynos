@@ -143,10 +143,6 @@ impl SettingsService {
             settings.perf_profile = perf_profile;
         }
 
-        if let Some(panel_runtime_profile) = dto.panel_runtime_profile {
-            settings.panel_runtime_profile = panel_runtime_profile;
-        }
-
         if let Some(embedded_runtime_profile) = dto.embedded_runtime_profile {
             settings.embedded_runtime_profile = embedded_runtime_profile;
         }
@@ -748,7 +744,6 @@ mod tests {
             .update_tauritavern_settings(UpdateTauriTavernSettingsDto {
                 updates: None,
                 perf_profile: None,
-                panel_runtime_profile: None,
                 embedded_runtime_profile: None,
                 chat_virtualization_enabled: None,
                 cold_swipes_enabled: None,
@@ -822,7 +817,6 @@ mod tests {
             }),
             updates: None,
             perf_profile: None,
-            panel_runtime_profile: None,
             embedded_runtime_profile: None,
             chat_virtualization_enabled: None,
             cold_swipes_enabled: None,
@@ -891,7 +885,6 @@ mod tests {
                 }),
                 updates: None,
                 perf_profile: None,
-                panel_runtime_profile: None,
                 embedded_runtime_profile: None,
                 chat_virtualization_enabled: None,
                 cold_swipes_enabled: None,

@@ -139,48 +139,6 @@
                                     </div>
                                 </div>
                             </div>
-                            <div id="novel_api-presets">
-                                <div class="margin0 title_restorable standoutHeader">
-                                    <strong>
-                                        <span data-i18n="novelaipresets" id="settings_preset_novel_label">NovelAI Presets</span>
-                                        <a href="https://docs.sillytavern.app/usage/api-connections/novelai/" class="notes-link" target="_blank" id="settings_preset_novel_docs" aria-label="Docs" aria-labelledby="settings_preset_novel_docs settings_preset_novel_label" data-i18n="[aria-label]Docs">
-                                            <span class="fa-solid fa-circle-question note-link-span"></span>
-                                        </a>
-                                    </strong>
-
-                                    <div class="flex-container gap3px">
-                                        <div data-preset-manager-import="novel" class="margin0 menu_button_icon menu_button" title="Import preset" data-i18n="[title]Import preset">
-                                            <i class="fa-fw fa-solid fa-file-import"></i>
-                                        </div>
-                                        <div data-preset-manager-export="novel" class="margin0 menu_button_icon menu_button" title="Export preset" data-i18n="[title]Export preset">
-                                            <i class="fa-fw fa-solid fa-file-export"></i>
-                                        </div>
-                                        <div data-preset-manager-delete="novel" class="margin0 menu_button_icon menu_button" title="Delete the preset" data-i18n="[title]Delete the preset">
-                                            <i class="fa-fw fa-solid fa-trash-can"></i>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="flex-container flexNoGap">
-                                    <select id="settings_preset_novel" class="flex1 text_pole" data-preset-manager-for="novel" aria-labelledby="settings_preset_novel_label">
-                                        <option value="gui" data-i18n="Default">Default</option>
-                                    </select>
-                                    <div class="flex-container marginLeft5 gap3px">
-                                        <input type="file" hidden data-preset-manager-file="novel" accept=".json, .settings, .preset">
-                                        <div data-preset-manager-update="novel" class="menu_button menu_button_icon" title="Update current preset" data-i18n="[title]Update current preset">
-                                            <i class="fa-fw fa-solid fa-save"></i>
-                                        </div>
-                                        <div data-preset-manager-rename="novel" class="menu_button menu_button_icon" title="Rename current preset" data-i18n="[title]Rename current preset">
-                                            <i class="fa-fw fa-solid fa-pencil"></i>
-                                        </div>
-                                        <div data-preset-manager-new="novel" class="menu_button menu_button_icon" title="Save preset as" data-i18n="[title]Save preset as">
-                                            <i class="fa-fw fa-solid fa-file-circle-plus"></i>
-                                        </div>
-                                        <div data-preset-manager-restore="novel" class="menu_button menu_button_icon" title="Restore current preset" data-i18n="[title]Restore current preset">
-                                            <i class="fa-fw fa-solid fa-recycle"></i>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
                             <div id="openai_api-presets">
                                 <div>
                                     <div class="margin0 title_restorable standoutHeader">
@@ -281,24 +239,6 @@ When this is off, responses will be displayed all at once when they are complete
                                             </small>
                                         </label>
                                     </div>
-                                    <div id="streaming_kobold_block" class="flex-container alignitemscenter justifyCenter marginTop5">
-                                        <label class="checkbox_label" for="streaming_kobold">
-                                            <input type="checkbox" id="streaming_kobold" aria-describedby="streaming_kobold_description">
-                                            <small><span data-i18n="Streaming">Streaming</span>
-                                                <div class="margin5 fa-solid fa-circle-info opacity50p" data-i18n="[title]Streaming_desc" title="Display the response bit by bit as it is generated.
-When this is off, responses will be displayed all at once when they are complete." id="streaming_kobold_description"></div>
-                                            </small>
-                                        </label>
-                                    </div>
-                                    <div id="streaming_novel_block" class="flex-container alignitemscenter justifyCenter marginTop5">
-                                        <label class="checkbox_label" for="streaming_novel">
-                                            <input type="checkbox" id="streaming_novel" aria-describedby="streaming_novel_description">
-                                            <small><span data-i18n="Streaming">Streaming</span>
-                                                <div class="margin5 fa-solid fa-circle-info opacity50p" data-i18n="[title]Streaming_desc" title="Display the response bit by bit as it is generated.
-When this is off, responses will be displayed all at once when they are complete." id="streaming_novel_description"></div>
-                                            </small>
-                                        </label>
-                                    </div>
                                 </div>
                                 <div id="max_context_block" class="range-block-range-and-counter alignitemscenter flex-container marginBot5 flexFlowColumn flexBasis48p flexGrow flexShrink gap0">
                                     <small><span id="max_context_label" data-i18n="context size(tokens)">Context (tokens)</span></small>
@@ -319,336 +259,9 @@ When this is off, responses will be displayed all at once when they are complete
                                     <span data-i18n="Max prompt cost:">Max prompt cost:</span> <span id="or_prompt_cost">&ndash;</span>
                                 </small>
                             </div>
-                            <div id="ai_module_block_novel" class="width100p">
-                                <div class="range-block">
-                                    <div class="range-block-title justifyLeft"><span data-i18n="AI Module" id="nai_prefix_label">
-                                        AI Module
-                                    </span></div>
-                                    <div class="toggle-description justifyLeft" data-i18n="Changes the style of the generated text." id="nai_prefix_description">
-                                        Changes the style of the generated text.
-                                    </div>
-                                    <select id="nai_prefix" aria-labelledby="nai_prefix_label" aria-describedby="nai_prefix_description">
-                                        <option value="vanilla" data-i18n="No Module">No Module</option>
-                                        <option value="special_instruct" data-i18n="Instruct">Instruct</option>
-                                        <option value="special_proseaugmenter" data-i18n="Prose Augmenter">Prose Augmenter</option>
-                                        <option value="theme_textadventure" data-i18n="Text Adventure">Text Adventure</option>
-                                    </select>
-                                </div>
-                            </div>
                             <hr>
                         </div>
                         <div id="respective-ranges-and-temps" class="width100p">
-                            <!--
-                            <div name="OldKoboldTempAndRepPenBlock" class="flex-container gap10h5v justifyCenter" id="range_block">
-                            </div>
-                            -->
-                            <div id="range_block_novel">
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Temperature" id="temp_novel_label">
-                                        Temperature
-                                    </span> <i class="fa-solid fa-circle-info opacity50p" title="Temperature controls the randomness in token selection:
-- low temperature (<1.0) leads to more predictable text, favoring higher probability tokens.
-- high temperature (>1.0) increases creativity and diversity in the output by giving lower probability tokens a better chance.
-Set to 1.0 for the original probabilities." data-i18n="[title]Temperature controls the randomness in token selection" id="temp_novel_description"></i></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="temp_novel" name="volume" min="0.1" max="2.50" step="0.01" aria-labelledby="temp_novel_label" aria-describedby="temp_novel_description">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0.1" max="2.50" step="0.01" data-for="temp_novel" id="temp_counter_novel" aria-labelledby="temp_novel_label" aria-describedby="temp_novel_description">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="rep.pen" id="rep_pen_novel_label">
-                                        Repetition Penalty
-                                    </span></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="rep_pen_novel" name="volume" min="1" max="8" step="0.025" aria-labelledby="rep_pen_novel_label">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="1" max="8" step="0.025" data-for="rep_pen_novel" id="rep_pen_counter_novel" aria-labelledby="rep_pen_novel_label">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Rep. Pen. Range." id="rep_pen_size_novel_label">
-                                        Rep Pen Range
-                                    </span></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="rep_pen_size_novel" name="volume" min="0" max="8192" step="1" aria-labelledby="rep_pen_size_novel_label">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="8192" step="1" data-for="rep_pen_size_novel" id="rep_pen_size_counter_novel" aria-labelledby="rep_pen_size_novel_label">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Rep. Pen. Slope" id="rep_pen_slope_novel_label">
-                                        Repetition Penalty Slope
-                                    </span></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="rep_pen_slope_novel" name="volume" min="0" max="10" step="0.01" aria-labelledby="rep_pen_slope_novel_label">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="10" step="0.01" data-for="rep_pen_slope_novel" id="rep_pen_slope_counter_novel" aria-labelledby="rep_pen_slope_novel_label">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Rep. Pen. Freq." id="rep_pen_freq_novel_label">
-                                        Repetition Penalty Frequency
-                                    </span></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="rep_pen_freq_novel" name="volume" min="0" max="1" step="0.001" aria-labelledby="rep_pen_freq_novel_label">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="1" step="0.001" data-for="rep_pen_freq_novel" id="rep_pen_freq_counter_novel" aria-labelledby="rep_pen_freq_novel_label">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Rep. Pen. Presence" id="rep_pen_presence_novel_label">
-                                        Repetition Penalty Presence
-                                    </span></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="rep_pen_presence_novel" name="volume" min="0" max="1" step="0.001" aria-labelledby="rep_pen_presence_novel_label">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="1" step="0.001" data-for="rep_pen_presence_novel" id="rep_pen_presence_counter_novel" aria-labelledby="rep_pen_presence_novel_label">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Min P" id="min_p_novel_label">
-                                        Min P
-                                    </span> <i class="fa-solid fa-circle-info opacity50p" title="Min P sets a base minimum probability.
-This is scaled according to the top token's probability.
-E.g If Top token is 80% probability, and Min P is 0.1, only tokens higher than 8% would be considered.
-Set to 0 to disable." data-i18n="[title]Min_P_desc" id="min_p_novel_description"></i></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="min_p_novel" name="volume" min="0" max="1" step="0.001" aria-labelledby="min_p_novel_label" aria-describedby="min_p_novel_description">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="1" step="0.001" data-for="min_p_novel" id="min_p_counter_novel" aria-labelledby="min_p_novel_label" aria-describedby="min_p_novel_description">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="TFS" id="tail_free_sampling_novel_label">
-                                        TFS
-                                    </span> <i class="fa-solid fa-circle-info opacity50p" title="Tail-Free Sampling (TFS) searches for a tail of low-probability tokens in the distribution,
-by analyzing the rate of change in token probabilities using derivatives. It retains tokens up to a threshold (e.g., 0.3) based on the normalized second derivative.
-The closer to 0, the more discarded tokens. Set to 1.0 to disable." data-i18n="[title]Tail_Free_Sampling_desc" id="tail_free_sampling_novel_description"></i></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="tail_free_sampling_novel" name="volume" min="0" max="1" step="0.001" aria-labelledby="tail_free_sampling_novel_label" aria-describedby="tail_free_sampling_novel_description">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="1" step="0.001" data-for="tail_free_sampling_novel" id="tail_free_sampling_counter_novel" aria-labelledby="tail_free_sampling_novel_label" aria-describedby="tail_free_sampling_novel_description">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Top P" id="top_p_novel_label">
-                                        Top P
-                                    </span> <i class="fa-solid fa-circle-info opacity50p" title="Top P (a.k.a. nucleus sampling) adds up all the top tokens required to add up to the target percentage.
-E.g If the Top 2 tokens are both 25%, and Top P is 0.50, only the Top 2 tokens are considered.
-Set to 1.0 to disable." data-i18n="[title]Top_P_desc" id="top_p_novel_description"></i></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="top_p_novel" name="volume" min="0" max="1" step="0.001" aria-labelledby="top_p_novel_label" aria-describedby="top_p_novel_description">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="1" step="0.001" data-for="top_p_novel" id="top_p_counter_novel" aria-labelledby="top_p_novel_label" aria-describedby="top_p_novel_description">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Top A" id="top_a_novel_label">
-                                        Top A
-                                    </span> <i class="fa-solid fa-circle-info opacity50p" title="Top A sets a threshold for token selection based on the square of the highest token probability.
-E.g if the Top-A value is 0.2 and the top token's probability is 50%, tokens with probabilities below 5% (0.2 * 0.5^2) are excluded.
-Set to 0 to disable." data-i18n="[title]Top_A_desc" id="top_a_novel_description"></i></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="top_a_novel" name="volume" min="0" max="1" step="0.001" aria-labelledby="top_a_novel_label" aria-describedby="top_a_novel_description">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="1" step="0.001" data-for="top_a_novel" id="top_a_counter_novel" aria-labelledby="top_a_novel_label" aria-describedby="top_a_novel_description">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Top K" id="top_k_novel_label">
-                                        Top K
-                                    </span> <i class="fa-solid fa-circle-info opacity50p" title="Top K sets a maximum amount of top tokens that can be chosen from.
-E.g Top K is 20, this means only the 20 highest ranking tokens will be kept (regardless of their probabilities being diverse or limited).
-Set to 0 to disable." data-i18n="[title]Top_K_desc" id="top_k_novel_description"></i></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="top_k_novel" name="volume" min="0" max="300" step="1" aria-labelledby="top_k_novel_label" aria-describedby="top_k_novel_description">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="300" step="1" data-for="top_k_novel" id="top_k_counter_novel" aria-labelledby="top_k_novel_label" aria-describedby="top_k_novel_description">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Mirostat Tau" id="mirostat_tau_novel_label">
-                                        Mirostat Tau
-                                    </span> <i class="fa-solid fa-circle-info opacity50p" title="Controls variability of Mirostat outputs" data-i18n="[title]Mirostat_Tau_desc" id="mirostat_tau_novel_description"></i></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="mirostat_tau_novel" name="volume" min="0" max="6" step="0.01" aria-labelledby="mirostat_tau_novel_label" aria-describedby="mirostat_tau_novel_description">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="6" step="0.01" data-for="mirostat_tau_novel" id="mirostat_tau_counter_novel" aria-labelledby="mirostat_tau_novel_label" aria-describedby="mirostat_tau_novel_description">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Mirostat LR" id="mirostat_lr_novel_label">
-                                        Mirostat LR
-                                    </span> <i class="fa-solid fa-circle-info opacity50p" title="Controls learning rate of Mirostat" data-i18n="[title]Mirostat_Eta_desc" id="mirostat_lr_novel_description"></i></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="mirostat_lr_novel" name="volume" min="0" max="1" step="0.01" aria-labelledby="mirostat_lr_novel_label" aria-describedby="mirostat_lr_novel_description">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="1" step="0.01" data-for="mirostat_lr_novel" id="mirostat_lr_counter_novel" aria-labelledby="mirostat_lr_novel_label" aria-describedby="mirostat_lr_novel_description">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Typical P" id="typical_p_novel_label">
-                                        Typical P
-                                    </span> <i class="fa-solid fa-circle-info opacity50p" title="Typical P Sampling prioritizes tokens based on their deviation from the average entropy of the set.
-It maintains tokens whose cumulative probability is close to a predefined threshold (e.g., 0.5), emphasizing those with average information content.
-Set to 1.0 to disable." data-i18n="[title]Typical_P_desc" id="typical_p_novel_description"></i></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="typical_p_novel" name="volume" min="0" max="1" step="0.001" aria-labelledby="typical_p_novel_label" aria-describedby="typical_p_novel_description">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="1" step="0.001" data-for="typical_p_novel" id="typical_p_counter_novel" aria-labelledby="typical_p_novel_label" aria-describedby="typical_p_novel_description">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Linear" id="math1_temp_novel_label">
-                                        Linear
-                                    </span></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="math1_temp_novel" name="volume" min="0" max="1.5" step="0.01" aria-labelledby="math1_temp_novel_label">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="1.5" step="0.01" data-for="math1_temp_novel" id="math1_temp_counter_novel" aria-labelledby="math1_temp_novel_label">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Quad" id="math1_quad_novel_label">
-                                        Quad
-                                    </span></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="math1_quad_novel" name="volume" min="0" max="0.4" step="0.01" aria-labelledby="math1_quad_novel_label">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="0" max="0.4" step="0.01" data-for="math1_quad_novel" id="math1_quad_counter_novel" aria-labelledby="math1_quad_novel_label">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Conf" id="math1_quad_entropy_scale_novel_label">
-                                        Conf
-                                    </span></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="math1_quad_entropy_scale_novel" name="volume" min="-0.4" max="0.4" step="0.01" aria-labelledby="math1_quad_entropy_scale_novel_label">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="-0.4" max="0.4" step="0.01" data-for="math1_quad_entropy_scale_novel" id="math1_quad_entropy_scale_counter_novel" aria-labelledby="math1_quad_entropy_scale_novel_label">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Min Length" id="min_length_novel_label">
-                                        Min Length
-                                    </span></div>
-                                    <div class="range-block-range-and-counter">
-                                        <div class="range-block-range">
-                                            <input type="range" id="min_length_novel" name="volume" min="1" max="150" step="1" aria-labelledby="min_length_novel_label">
-                                        </div>
-                                        <div class="range-block-counter">
-                                            <input type="number" min="1" max="150" step="1" data-for="min_length_novel" id="min_length_counter_novel" aria-labelledby="min_length_novel_label">
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title"><span data-i18n="Phrase Repetition Penalty" id="phrase_rep_pen_novel_label">
-                                        Phrase Repetition Penalty
-                                    </span></div>
-                                    <select id="phrase_rep_pen_novel" aria-labelledby="phrase_rep_pen_novel_label">
-                                        <option value="off" data-i18n="Off">Off</option>
-                                        <option value="very_light" data-i18n="Very light">Very light</option>
-                                        <option value="light" data-i18n="Light">Light</option>
-                                        <option value="medium" data-i18n="Medium">Medium</option>
-                                        <option value="aggressive" data-i18n="Aggressive">Aggressive</option>
-                                        <option value="very_aggressive" data-i18n="Very aggressive">Very aggressive</option>
-                                    </select>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title openai_restorable">
-                                        <span data-i18n="Preamble" id="nai_preamble_textarea_label">Preamble</span>
-                                        <div id="nai_preamble_restore" title="Restore default prompt" data-i18n="[title]Restore default prompt" class="right_menu_button">
-                                            <div class="fa-solid fa-clock-rotate-left "></div>
-                                        </div>
-                                    </div>
-                                    <div class="toggle-description justifyLeft" data-i18n="Use style tags to modify the writing style of the output." id="nai_preamble_textarea_description">
-                                        Use style tags to modify the writing style of the output.
-                                    </div>
-                                    <div class="wide100p">
-                                        <textarea id="nai_preamble_textarea" class="text_pole textarea_compact" name="nai_preamble" rows="2" placeholder="" aria-labelledby="nai_preamble_textarea_label" aria-describedby="nai_preamble_textarea_description"></textarea>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div class="range-block-title justifyLeft">
-                                        <span data-i18n="Banned Tokens" id="nai_banned_tokens_label">Banned Tokens</span>
-                                    </div>
-                                    <div class="toggle-description justifyLeft" data-i18n="Sequences you don't want to appear in the output. One per line." id="nai_banned_tokens_description">
-                                        Sequences you don't want to appear in the output. One per line. Text or [token ids].
-                                    </div>
-                                    <div class="wide100p">
-                                        <textarea id="nai_banned_tokens" class="text_pole textarea_compact" name="nai_banned_tokens" rows="3" placeholder="Example:
-some text
-[42, 69, 1337]" aria-labelledby="nai_banned_tokens_label" aria-describedby="nai_banned_tokens_description"></textarea>
-                                    </div>
-                                </div>
-                                <div class="range-block">
-                                    <div id="logit_bias_novel" class="range-block-title title_restorable">
-                                        <span data-i18n="Logit Bias">Logit Bias</span>
-                                        <div id="novelai_logit_bias_new_entry" class="menu_button menu_button_icon">
-                                            <i class="fa-xs fa-solid fa-plus"></i>
-                                            <small data-i18n="Add">Add</small>
-                                        </div>
-                                    </div>
-                                    <div class="toggle-description justifyLeft" data-i18n="Helps to ban or reenforce the usage of certain words">
-                                        Helps to ban or reinforce the usage of certain tokens.
-                                    </div>
-                                    <div class="flex-container flexFlowColumn wide100p">
-                                        <div class="logit_bias_list"></div>
-                                    </div>
-                                </div>
-                            </div>
                             <div id="range_block_openai">
                                 <div class="range-block">
                                     <label class="checkbox_label" for="oai_max_context_unlocked">
@@ -1243,64 +856,6 @@ Good for story writing, but should not be used for chat and instruct mode." data
                                     </div>
                                 </div>
                             </div><!-- end of kobold settings-->
-                            <div id="novel_api-settings">
-                                <div class="range-block flexFlowColumn">
-                                    <div class="range-block-title">
-                                        <span data-i18n="Samplers Order">Samplers Order</span>
-                                    </div>
-                                    <div class="toggle-description widthUnset" data-i18n="Samplers will be applied in a top-down order. Use with caution.">
-                                        Samplers will be applied in a top-down order. Use with caution.
-                                    </div>
-                                    <div id="novel_order" class="prompt_order">
-                                        <div data-id="0">
-                                            <span data-i18n="Temperature">Temperature</span>
-                                            <small>0</small>
-                                            <button class="toggle_button right_menu_button" type="button"></button>
-                                        </div>
-                                        <div data-id="1">
-                                            <span data-i18n="Top K Sampling">Top K Sampling</span>
-                                            <small>1</small>
-                                            <button class="toggle_button right_menu_button" type="button"></button>
-                                        </div>
-                                        <div data-id="2">
-                                            <span data-i18n="Nucleus Sampling">Nucleus Sampling</span>
-                                            <small>2</small>
-                                            <button class="toggle_button right_menu_button" type="button"></button>
-                                        </div>
-                                        <div data-id="3">
-                                            <span data-i18n="Tail Free Sampling">Tail Free Sampling</span>
-                                            <small>3</small>
-                                            <button class="toggle_button right_menu_button" type="button"></button>
-                                        </div>
-                                        <div data-id="4">
-                                            <span data-i18n="Top A Sampling">Top A Sampling</span>
-                                            <small>4</small>
-                                            <button class="toggle_button right_menu_button" type="button"></button>
-                                        </div>
-                                        <div data-id="5">
-                                            <span data-i18n="Typical P">Typical P</span>
-                                            <small>5</small>
-                                            <button class="toggle_button right_menu_button" type="button"></button>
-                                        </div>
-                                        <!-- 6 and 7 were removed samplers. -->
-                                        <div data-id="8">
-                                            <span data-i18n="Mirostat">Mirostat</span>
-                                            <small>8</small>
-                                            <button class="toggle_button right_menu_button" type="button"></button>
-                                        </div>
-                                        <div data-id="9">
-                                            <span data-i18n="Unified Sampling">Unified Sampling</span>
-                                            <small>9</small>
-                                            <button class="toggle_button right_menu_button" type="button"></button>
-                                        </div>
-                                        <div data-id="10">
-                                            <span data-i18n="Min P">Min P</span>
-                                            <small>10</small>
-                                            <button class="toggle_button right_menu_button" type="button"></button>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div><!-- end of novel settings-->
                             <div id="textgenerationwebui_api-settings">
                                 <div class="flex-container justifyCenter">
                                     <small class="flex-container alignitemscenter">
@@ -2398,9 +1953,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                         <select id="main_api" aria-labelledby="main_api_label">
                             <option value="textgenerationwebui" data-i18n="Text Completion">Text Completion</option>
                             <option value="openai" data-i18n="Chat Completion">Chat Completion</option>
-                            <option value="novel" data-i18n="NovelAI">NovelAI</option>
                             <option value="koboldhorde" data-i18n="AI Horde">AI Horde</option>
-                            <option value="kobold" data-i18n="KoboldAI">KoboldAI Classic</option>
                         </select>
                     </div>
                     <div id="kobold_horde" style="position: relative;"> <!-- shows the kobold settings -->
@@ -2470,66 +2023,6 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                                 <div data-i18n="Not connected..." class="online_status_text" role="status">Not connected...</div>
                             </div>
                         </form>
-                    </div>
-                    <div id="kobold_api" style="position: relative;"> <!-- shows the kobold settings -->
-                        <form action="javascript:void(null);" method="post" enctype="multipart/form-data">
-                            <div id="kobold_api_block">
-                                <h4><span data-i18n="API url" id="api_url_text_label">API url</span></h4>
-                                <small data-i18n="Example: http://127.0.0.1:5000/api " id="api_url_text_description">Example: http://127.0.0.1:5000/api </small>
-                                <input id="api_url_text" name="api_url" class="text_pole" placeholder="http://127.0.0.1:5000/api" value="" autocomplete="off" data-server-history="kobold" aria-labelledby="api_url_text_label" aria-describedby="api_url_text_description">
-                                <div id="koboldcpp_hint" class="neutral_warning displayNone">
-                                    KoboldCpp works better when you select the Text Completion API and then KoboldCpp as a type!
-                                </div>
-                                <div class="flex-container">
-                                    <div id="api_button" class="api_button menu_button menu_button_icon" type="submit" data-i18n="Connect" data-server-connect="kobold">Connect</div>
-                                    <div class="api_loading menu_button menu_button_icon displayNone" data-i18n="Cancel">Cancel</div>
-                                </div>
-                            </div>
-                            <div class="online_status">
-                                <div class="online_status_indicator"></div>
-                                <div class="online_status_text" data-i18n="Not connected..." role="status">Not connected...</div>
-                            </div>
-                        </form>
-                    </div>
-                    <div id="novel_api" style="display: none;position: relative;"> <!-- shows the novel settings -->
-                        <form action="javascript:void(null);" method="post" enctype="multipart/form-data">
-                            <h4><span data-i18n="Novel API key" id="api_key_novel_label">Novel API key</span></h4>
-                            <span>
-                                <ol>
-                                    <li>
-                                        <a href="https://docs.sillytavern.app/usage/api-connections/novelai/" class="notes-link" target="_blank"> <span data-i18n="Get your NovelAI API Key">Get your NovelAI API key</span></a>
-                                    </li>
-                                    <li><span data-i18n="Enter it in the box below">Enter it in the box below:</span>
-                                    </li>
-                                </ol>
-                            </span>
-                            <div class="flex-container">
-                                <input id="api_key_novel" name="api_key_novel" class="text_pole flex1 wide100p" type="text" autocomplete="off" aria-labelledby="api_key_novel_label" aria-describedby="api_key_novel_description">
-                                <div title="Manage API keys" data-i18n="[title]Manage API keys" class="menu_button fa-solid fa-key fa-fw manage-api-keys" data-key="api_key_novel">
-                                </div>
-                            </div>
-                            <div data-for="api_key_novel" class="neutral_warning" data-i18n="For privacy reasons, your API key will be hidden after you click 'Connect'." id="api_key_novel_description">
-                                For privacy reasons, your API key will be hidden after you click 'Connect'.
-                            </div>
-                            <h4><span data-i18n="Novel AI Model" id="model_novel_select_label">Novel AI Model</span>
-                                <a href="https://docs.sillytavern.app/usage/api-connections/novelai/#models" class="notes-link" target="_blank" id="model_novel_select_docs" aria-label="Docs" aria-labelledby="model_novel_select_docs model_novel_select_label" data-i18n="[aria-label]Docs">
-                                    <span class="fa-solid fa-circle-question note-link-span"></span>
-                                </a>
-                            </h4>
-                            <select id="model_novel_select" aria-labelledby="model_novel_select_label">
-                                <option value="clio-v1">Clio</option>
-                                <option value="kayra-v1">Kayra</option>
-                                <option value="llama-3-erato-v1">Erato</option>
-                            </select>
-                            <div class="flex-container">
-                                <div id="api_button_novel" class="api_button menu_button menu_button_icon" type="submit" data-i18n="Connect">Connect</div>
-                                <div class="api_loading menu_button menu_button_icon displayNone" data-i18n="Cancel">Cancel</div>
-                            </div>
-                        </form>
-                        <div class="online_status">
-                            <div class="online_status_indicator"></div>
-                            <div class="online_status_text" data-i18n="No connection..." role="status">No connection... </div>
-                        </div>
                     </div>
                     <div id="textgenerationwebui_api" style="display: none;position: relative;">
                         <form action="javascript:void(null);" method="post" enctype="multipart/form-data">
@@ -6784,7 +6277,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
             <button class="export_format list-group-item" data-format="png" type="button">PNG</button>
             <button class="export_format list-group-item" data-format="json" type="button">JSON</button>
         </div>
-        <div id="zoomed_avatar_template" class="template_element">
+        <template id="zoomed_avatar_template">
             <div class="zoomed_avatar">
                 <div class="panelControlBar flex-container">
                     <div class="fa-fw fa-solid fa-grip drag-grabber"></div>
@@ -6794,7 +6287,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     <img class="zoomed_avatar_img" src="" data-izoomify-url="" data-izoomify-magnify="1.8" data-izoomify-duration="300" alt="">
                 </div>
             </div>
-        </div>
+        </template>
         <template id="generic_draggable_template">
             <div class="draggable">
                 <div class="dragTitle"></div>
@@ -6804,7 +6297,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 </div>
             </div>
         </template>
-        <div id="user_avatar_template" class="template_element">
+        <template id="user_avatar_template">
             <div class="avatar-container tt-control-shell interactable" role="listitem">
                 <button type="button" class="sr-only"></button>
                 <div imgfile="" class="avatar">
@@ -6830,7 +6323,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     </div>
                 </div>
             </div>
-        </div>
+        </template>
         <template id="popup_template" data-i18n="[popup-button-save]popup-button-save;[popup-button-yes]popup-button-yes;[popup-button-no]popup-button-no;[popup-button-cancel]popup-button-cancel;[popup-button-import]popup-button-import;[popup-button-crop]popup-button-crop" popup-button-save="Save" popup-button-yes="Yes" popup-button-no="No" popup-button-cancel="Cancel" popup-button-import="Import" popup-button-crop="Crop"> <!-- localization data holder for popups -->
             <dialog class="popup">
                 <div class="popup-body">
@@ -7063,7 +6556,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 <div id="select_chat_div" role="list"></div>
             </div>
         </div>
-        <div id="background_template" class="template_element">
+        <template id="background_template">
             <div class="bg_example flex-container" bgfile="" title="">
                 <div class="bg_example_img"></div>
                 <div class="mobile-only-menu-toggle">
@@ -7080,8 +6573,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 </div>
                 <div class="BGSampleTitle"></div>
             </div>
-        </div>
-        <div id="bg_folder_tile_template" class="template_element">
+        </template>
+        <template id="bg_folder_tile_template">
             <div class="bg_folder_tile" data-folder-id="">
                 <div class="bg_folder_tile_cover"></div>
                 <div class="bg_folder_tile_overlay">
@@ -7096,15 +6589,9 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     <div data-action="delete-folder" class="jg-button fa-solid fa-trash-can fa-fw pointer" data-i18n="[title]Delete folder" title="Delete folder"></div>
                 </div>
             </div>
-        </div>
-        <div id="bg_new_folder_template" class="template_element">
-            <div class="bg_folder_tile bg_new_folder_tile">
-                <i class="fa-solid fa-folder-plus fa-2x"></i>
-                <span data-i18n="New Folder">New Folder</span>
-            </div>
-        </div>
+        </template>
         <!-- templates for JS to reuse when needed -->
-        <div id="character_world_template" class="template_element">
+        <template id="character_world_template">
             <div class="character_world range-block flexFlowColumn flex-container">
                 <div class="range-block-title">
                     <h3>
@@ -7138,8 +6625,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     </select>
                 </div>
             </div>
-        </div>
-        <div id="past_chat_template" class="template_element">
+        </template>
+        <template id="past_chat_template">
             <div class="select_chat_block_wrapper flex-container" role="listitem">
                 <div class="select_chat_block wide100p flex-container tt-control-shell interactable" file_name="">
                     <button type="button" class="sr-only"></button>
@@ -7164,8 +6651,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     <div class="select_chat_block_mes"></div>
                 </div>
             </div>
-        </div>
-        <div id="tag_view_template" class="template_element">
+        </template>
+        <template id="tag_view_template">
             <div class="tag_view_item">
                 <div class="drag-handle" data-i18n="[title]Drag to reorder tag">☰</div>
                 <div title="Tag as folder" class="tag_as_folder fa-solid fa-folder-open right_menu_button" data-i18n="[title]Use tag as folder">
@@ -7178,8 +6665,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 <div class="tag_view_counter"><span class="tag_view_counter_value"></span>&nbsp;<span data-i18n="tag_entries">entries</span></div>
                 <div title="Delete tag" class="tag_delete fa-solid fa-trash-can right_menu_button" data-i18n="[title]Delete tag"></div>
             </div>
-        </div>
-        <div id="entry_edit_template" class="template_element">
+        </template>
+        <template id="entry_edit_template">
             <div class="world_entry_edit">
                 <div class="flex-container wide100p alignitemscenter">
                     <div name="keywordsAndLogicBlock" class="flex-container wide100p alignitemscenter">
@@ -7594,8 +7081,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     </div>
                 </form>
             </div>
-        </div>
-        <div id="character_template" class="template_element">
+        </template>
+        <template id="character_template">
             <div class="tt-control-shell interactable character_select entity_block flex-container wide100p alignitemsflexstart" role="listitem" chid="" id="">
                 <button type="button" class="sr-only"></button>
                 <div class="avatar" title="">
@@ -7617,7 +7104,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     <div class="tags tags_inline"></div>
                 </div>
             </div>
-        </div>
+        </template>
         <span id="tag_filter_included" hidden data-i18n="Included">Included</span>
         <span id="tag_filter_excluded" hidden data-i18n="Excluded">Excluded</span>
         <template id="bulk_tag_template">
@@ -7644,28 +7131,28 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 </div>
             </div>
         </template>
-        <div id="tag_template" class="template_element">
+        <template id="tag_template">
             <span id="" class="tag">
                 <span class="tag_name"></span>
                 <button type="button" class="fa-solid fa-circle-xmark tag_remove" title="Remove" data-i18n="[title]Remove"></button>
             </span>
-        </div>
-        <div id="openai_logit_bias_template" class="template_element">
+        </template>
+        <template id="openai_logit_bias_template">
             <div class="openai_logit_bias_form">
                 <span class="drag-handle">☰</span>
                 <input class="openai_logit_bias_text text_pole" data-i18n="[placeholder]Text or token ids;[aria-label]Text or token ids" placeholder="Text or [token ids]" aria-label="Text or token ids">
                 <input class="openai_logit_bias_value text_pole" type="number" min="-100" value="0" max="100" data-i18n="[aria-label]Bias value" aria-label="Bias value">
                 <i class="menu_button fa-solid fa-xmark openai_logit_bias_remove" data-i18n="[aria-label]Remove bias entry" aria-label="Remove bias entry"></i>
             </div>
-        </div>
-        <div id="logit_bias_template" class="template_element">
+        </template>
+        <template id="logit_bias_template">
             <div class="logit_bias_form">
                 <span class="drag-handle">☰</span>
                 <input class="logit_bias_text text_pole" data-i18n="[placeholder]Type here...;[aria-label]Text or token ids" placeholder="type here..." aria-label="Text or token ids">
                 <input class="logit_bias_value text_pole" type="number" min="-100" value="0" max="100" step="0.01" data-i18n="[aria-label]Bias value" aria-label="Bias value">
                 <i class="menu_button fa-solid fa-xmark logit_bias_remove" data-i18n="[aria-label]Remove bias entry" aria-label="Remove bias entry"></i>
             </div>
-        </div>
+        </template>
         <div id="completion_prompt_manager_popup" class="drawer-content closedDrawer">
             <div id="completion_prompt_manager_popup_inspect">
                 <h3>Inspect</h3>
@@ -7834,7 +7321,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 </div>
             </div>
         </div>
-        <div id="message_template" class="template_element">
+        <template id="message_template">
             <div class="mes" role="group" tabindex="-1" mesid="" ch_name="" is_user="" is_system="" bookmark_link="">
                 <div class="for_checkbox"></div><input type="checkbox" class="del_checkbox" aria-label="Select message" data-i18n="[aria-label]Select message">
                 <div class="mesAvatarWrapper">
@@ -7918,8 +7405,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     <div class="swipes-counter"></div>
                 </div>
             </div>
-        </div>
-        <div id="group_avatars_template" class="template_element">
+        </template>
+        <template id="group_avatars_template">
             <div class="avatar avatar_collage collage_1">
                 <img alt="" class="img_1" src="" loading="lazy">
             </div>
@@ -7938,9 +7425,9 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 <img alt="" class="img_3" src="" loading="lazy">
                 <img alt="" class="img_4" src="" loading="lazy">
             </div>
-        </div>
+        </template>
 
-        <div id="onboarding_template" class="template_element">
+        <template id="onboarding_template">
             <div class="onboarding">
                 <h3 data-i18n="Welcome to TauriTavern!">Welcome to TauriTavern!</h3>
                 <div id="onboarding-UI-language-block" class="flex-container alignItemsBaseline">
@@ -7989,8 +7476,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 </div>
                 <h4 data-i18n="Persona Name:">Persona Name:</h4>
             </div>
-        </div>
-        <div id="group_member_template" class="template_element">
+        </template>
+        <template id="group_member_template">
             <div class="group_member" role="listitem">
                 <div class="avatar">
                     <img alt="" src="" loading="lazy" />
@@ -8017,8 +7504,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     <button title="Add to group" data-action="add" class="right_menu_button fa-solid fa-xl fa-plus" data-i18n="[title]Add to group" type="button"></button>
                 </div>
             </div>
-        </div>
-        <div id="group_list_template" class="template_element">
+        </template>
+        <template id="group_list_template">
             <div class="tt-control-shell interactable group_select entity_block flex-container wide100p alignitemsflexstart" role="listitem">
                 <button type="button" class="sr-only"></button>
                 <div class="avatar">
@@ -8036,8 +7523,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     <div class="tags tags_inline"></div>
                 </div>
             </div>
-        </div>
-        <div id="bogus_folder_template" class="template_element">
+        </template>
+        <template id="bogus_folder_template">
             <div class="tt-control-shell interactable bogus_folder_select entity_block flex-container wide100p alignitemsflexstart" role="listitem">
                 <button type="button" class="sr-only"></button>
                 <div class="avatar flex alignitemscenter textAlignCenter">
@@ -8052,8 +7539,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     <div class="bogus_folder_avatars_block avatars_inline avatars_inline_small tags tags_inline"></div>
                 </div>
             </div>
-        </div>
-        <div id="bogus_folder_back_template" class="template_element">
+        </template>
+        <template id="bogus_folder_back_template">
             <div class="tt-control-shell interactable bogus_folder_select bogus_folder_select_back flex-container wide100p alignitemsflexstart" role="listitem" id="BogusFolderBack" tagid="back">
                 <button type="button" class="sr-only"></button>
                 <div class="avatar flex alignitemscenter textAlignCenter">
@@ -8068,14 +7555,14 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     </div>
                 </div>
             </div>
-        </div>
-        <div id="inline_avatar_template" class="template_element">
+        </template>
+        <template id="inline_avatar_template">
             <div class="avatar inline_avatar flex alignitemscenter textAlignCenter">
                 <img src="" loading="lazy">
             </div>
-        </div>
+        </template>
         <span id="persona_used_in_chat" hidden data-i18n="Used in this chat">Used in this chat</span>
-        <div id="alternate_greetings_template" class="template_element">
+        <template id="alternate_greetings_template">
             <div class="alternate_grettings flexFlowColumn flex-container">
                 <div class="title_restorable">
                     <h3><span data-i18n="Alternate Greetings" class="mdhotkey_location">Alternate Greetings</span></h3>
@@ -8094,8 +7581,8 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 </strong>
                 <div class="alternate_greetings_list flexFlowColumn flex-container wide100p"></div>
             </div>
-        </div>
-        <div id="alternate_greeting_form_template" class="template_element">
+        </template>
+        <template id="alternate_greeting_form_template">
             <div class="alternate_greeting">
                 <details open>
                     <summary><strong><span data-i18n="Alternate Greeting #">Alternate Greeting #</span><span class="greeting_index"></span></strong></summary>
@@ -8106,10 +7593,10 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     <button type="button" class="menu_button menu_button_icon delete_alternate_greeting"><i class="fa-solid fa-trash-alt"></i><span data-i18n="Delete">Delete</span></button>
                 </div>
             </div>
-        </div>
+        </template>
 
         <!-- Media Templates -->
-        <div id="message_file_template" class="template_element">
+        <template id="message_file_template">
             <div class="mes_media_container mes_file_container">
                 <div class="fa-lg fa-solid fa-file-alt mes_file_icon"></div>
                 <div class="mes_file_name"></div>
@@ -8117,9 +7604,9 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 <div class="right_menu_button mes_file_open fa-solid fa-magnifying-glass" title="View contents" data-i18n="[title]View contents"></div>
                 <div class="right_menu_button mes_file_delete fa-solid fa-trash-can" title="Remove the file" data-i18n="[title]Remove the file"></div>
             </div>
-        </div>
+        </template>
 
-        <div id="message_image_template" class="template_element">
+        <template id="message_image_template">
             <div class="mes_media_container mes_img_container">
                 <div class="mes_img_controls">
                     <div title="Expand and zoom" class="right_menu_button fa-lg fa-solid fa-magnifying-glass mes_media_enlarge" data-i18n="[title]Expand and zoom"></div>
@@ -8128,9 +7615,9 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 </div>
                 <img class="mes_img" src="" />
             </div>
-        </div>
+        </template>
 
-        <div id="message_video_template" class="template_element">
+        <template id="message_video_template">
             <div class="mes_media_container mes_video_container">
                 <div class="mes_video_controls">
                     <div title="Expand and zoom" class="right_menu_button fa-lg fa-solid fa-magnifying-glass mes_media_enlarge" data-i18n="[title]Expand and zoom"></div>
@@ -8139,17 +7626,17 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                 </div>
                 <video class="mes_video" controls preload="metadata"></video>
             </div>
-        </div>
+        </template>
 
-        <div id="message_gallery_controls" class="template_element">
+        <template id="message_gallery_controls">
             <div class="mes_img_swipes">
                 <div title="Swipe left" class="right_menu_button fa-lg fa-solid fa-chevron-left mes_img_swipe_left" data-i18n="[title]Swipe left"></div>
                 <div class="mes_img_swipe_counter">1/1</div>
                 <div title="Swipe right" class="right_menu_button fa-lg fa-solid fa-chevron-right mes_img_swipe_right" data-i18n="[title]Swipe right"></div>
             </div>
-        </div>
+        </template>
 
-        <div id="message_audio_template" class="template_element">
+        <template id="message_audio_template">
             <div class="mes_media_container mes_audio_container audio-player">
                 <audio class="mes_audio" preload="auto" hidden></audio>
                 <div class="audio-player-header">
@@ -8171,7 +7658,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                     </div>
                 </div>
             </div>
-        </div>
+        </template>
     </div>
     <div id="movingDivs">
         <div id="floatingPrompt" class="drawer-content flexGap5">

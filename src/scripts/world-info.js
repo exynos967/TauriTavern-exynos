@@ -30,7 +30,7 @@ import { SlashCommandEnumValue, enumTypes } from './slash-commands/SlashCommandE
 import { commonEnumProviders, enumIcons } from './slash-commands/SlashCommandCommonEnumsProvider.js';
 import { SlashCommandClosure } from './slash-commands/SlashCommandClosure.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
-import { getRowTemplate, renderTemplateAsync } from './templates.js';
+import { getRowTemplate, queryTemplateElement, renderTemplateAsync } from './templates.js';
 import { t } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { getOrCreatePersonaDescriptor, setPersonaDescription, user_avatar } from './personas.js';
@@ -78,8 +78,7 @@ export const scan_state = {
 };
 
 const WI_ENTRY_HEADER_TEMPLATE = getRowTemplate('#entry_edit_template .world_entry', '.inline-drawer-header, .world_entry_thin_controls, .world_entry_form_control, .flex-container, select');
-const WI_ENTRY_EDIT_TEMPLATE = $('#entry_edit_template .world_entry_edit');
-// The editor keeps the same list even when Panel Runtime detaches it from document.
+const WI_ENTRY_EDIT_TEMPLATE = queryTemplateElement('#entry_edit_template', '.world_entry_edit');
 const worldEntriesList = $('#world_popup_entries_list');
 const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 /** @type {Set<HTMLTextAreaElement>} */

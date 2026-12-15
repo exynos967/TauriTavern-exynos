@@ -299,35 +299,87 @@ async function getMissingTranslations() {
     toastr.success(`Found ${uniqueMissingData.length} missing translations. See browser console for details.`);
 }
 
+const localeAppliedListeners = new Set();
+
+export function onLocaleApplied(listener) {
+    localeAppliedListeners.add(listener);
+    if (localeData && Object.keys(localeData).length > 0) {
+        listener();
+    }
+    return () => localeAppliedListeners.delete(listener);
+}
+
+export function applyLocaleToContainer(container) {
+    if (!container || !localeData || Object.keys(localeData).length === 0) {
+        return;
+    }
+
+    if (container instanceof Element && container.hasAttribute('data-i18n')) {
+        translateElement(container);
+    }
+
+    const elements = container.querySelectorAll?.('[data-i18n]');
+    if (!elements) {
+        return;
+    }
+
+    for (const element of elements) {
+        translateElement(element);
+    }
+}
+
 export function applyLocale(root = document) {
     if (!localeData || Object.keys(localeData).length === 0) {
         return root;
     }
 
-    const $root = root instanceof Document ? $(root) : $(new DOMParser().parseFromString(root, 'text/html'));
+    if (root instanceof Document || root instanceof DocumentFragment || root instanceof Element) {
+        applyLocaleToContainer(root);
+        return root;
+    }
+
+    const $root = $(new DOMParser().parseFromString(root, 'text/html'));
 
     //find all the elements with `data-i18n` attribute
     $root.find('[data-i18n]').each(function () {
         translateElement(this);
     });
 
-    if (root !== document) {
-        return $root.get(0).body.innerHTML;
+    return $root.get(0).body.innerHTML;
+}
+
+export function populateLanguageSelect(select) {
+    if (!(select instanceof HTMLSelectElement) || select.options.length > 0) {
+        return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    for (const langObj of langs) {
+        const option = document.createElement('option');
+        option.value = langObj.lang;
+        option.innerText = langObj.display;
+        fragment.appendChild(option);
+    }
+    select.appendChild(fragment);
+
+    const selectedLanguage = localStorage.getItem(storageKey);
+    if (selectedLanguage) {
+        select.value = selectedLanguage;
     }
 }
 
 function addLanguagesToDropdown() {
-    const uiLanguageSelects = $('#ui_language_select, #onboarding_ui_language_select');
-    for (const langObj of langs) { // Set the value to the language code
-        const option = document.createElement('option');
-        option.value = langObj.lang; // Set the value to the language code
-        option.innerText = langObj.display; // Set the display text to the language name
-        uiLanguageSelects.append(option);
+    const uiSelect = document.getElementById('ui_language_select');
+    if (uiSelect instanceof HTMLSelectElement) {
+        populateLanguageSelect(uiSelect);
     }
 
-    const selectedLanguage = localStorage.getItem(storageKey);
-    if (selectedLanguage) {
-        uiLanguageSelects.val(selectedLanguage);
+    const onboardingTpl = document.getElementById('onboarding_template');
+    const onboardingSelect = onboardingTpl instanceof HTMLTemplateElement
+        ? onboardingTpl.content.querySelector('#onboarding_ui_language_select')
+        : document.getElementById('onboarding_ui_language_select');
+    if (onboardingSelect instanceof HTMLSelectElement) {
+        populateLanguageSelect(onboardingSelect);
     }
 }
 
@@ -336,10 +388,13 @@ export async function initLocales() {
     localeData = await getLocaleData(localeFile);
     document.documentElement.lang = localeFile;
     applyLocale();
+    for (const listener of localeAppliedListeners) {
+        listener();
+    }
     addLanguagesToDropdown();
     await updateSecretDisplayAfterLocaleApplied();
 
-    $('#ui_language_select, #onboarding_ui_language_select').on('change', async function () {
+    $(document).on('change', '#ui_language_select, #onboarding_ui_language_select', async function () {
         const language = String($(this).val());
 
         if (language) {

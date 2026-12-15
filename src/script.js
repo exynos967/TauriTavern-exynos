@@ -373,7 +373,7 @@ import {
 } from './scripts/macros.js';
 import { currentUser, setUserControls } from './scripts/user.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup, fixToastrForDialogs } from './scripts/popup.js';
-import { getRowTemplate, renderTemplate, renderTemplateAsync } from './scripts/templates.js';
+import { cloneTemplateElement, getRowTemplate, renderTemplate, renderTemplateAsync } from './scripts/templates.js';
 import { initScrapers } from './scripts/scrapers.js';
 import { initCustomSelectedSamplers, validateDisabledSamplers } from './scripts/samplerSelect.js';
 import { DragAndDropHandler } from './scripts/dragdrop.js';
@@ -1254,7 +1254,6 @@ async function firstLoadInit() {
         initOpenAI();
         initTextGenSettings();
         initKoboldSettings();
-        initNovelAISettings();
         initSystemPrompts();
 
         setStage('full', t`Starting: loading extensions and optional modules…`);
@@ -1624,7 +1623,7 @@ export function setSelectedCharacterName(name) {
 }
 
 function getBackBlock() {
-    const template = $('#bogus_folder_back_template .bogus_folder_select').clone();
+    const template = cloneTemplateElement('#bogus_folder_back_template', '.bogus_folder_select');
     setAriaRelation(template[0].querySelector(':scope > .sr-only'), 'labelledby', template.find('.ch_name')[0]);
     return template;
 }
@@ -1658,7 +1657,7 @@ function getCharacterBlock(item, id) {
         this_avatar = getListThumbnailUrl('avatar', item.avatar);
     }
     // Populate the template
-    const template = $('#character_template .character_select').clone();
+    const template = cloneTemplateElement('#character_template', '.character_select');
     template.attr({ 'data-chid': id, 'data-avatar': item.avatar, 'id': `CharID${id}` });
     template.find('img').attr('src', this_avatar);
     template.find('.avatar').attr('title', `[Character] ${item.name}\nFile: ${item.avatar}`);
@@ -3171,7 +3170,7 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
      * @returns {JQuery<HTMLElement>} The appended image container element
      */
     function appendImageAttachment(attachment, index) {
-        const template = $('#message_image_template .mes_img_container').clone();
+        const template = cloneTemplateElement('#message_image_template', '.mes_img_container');
         template.attr('data-index', index);
 
         const image = template.find('.mes_img');
@@ -3207,7 +3206,7 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
      * @returns {JQuery<HTMLElement>} The appended video container element
      */
     function appendVideoAttachment(attachment, index) {
-        const template = $('#message_video_template .mes_video_container').clone();
+        const template = cloneTemplateElement('#message_video_template', '.mes_video_container');
         template.attr('data-index', index);
 
         const video = template.find('.mes_video');
@@ -3240,7 +3239,7 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
      * @returns {JQuery<HTMLElement>} The appended audio container element
      */
     function appendAudioAttachment(attachment, index) {
-        const template = $('#message_audio_template .mes_audio_container').clone();
+        const template = cloneTemplateElement('#message_audio_template', '.mes_audio_container');
         template.attr('data-index', index);
         const audio = template.find('.mes_audio');
         audio.attr('src', attachment.url);
@@ -3342,7 +3341,7 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
         const mediaIndex = getMediaIndex(mes);
         const selectedMedia = mes.extra.media[mediaIndex];
 
-        const galleryControls = $('#message_gallery_controls .mes_img_swipes').clone();
+        const galleryControls = cloneTemplateElement('#message_gallery_controls', '.mes_img_swipes');
         const counter = galleryControls.find('.mes_img_swipe_counter');
         counter.text(`${mediaIndex + 1}/${mes.extra.media.length}`);
 
@@ -3366,7 +3365,7 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
     if (hasFiles) {
         for (let index = 0; index < mes.extra.files.length; index++) {
             const file = mes.extra.files[index];
-            const template = $('#message_file_template .mes_file_container').clone();
+            const template = cloneTemplateElement('#message_file_template', '.mes_file_container');
             template.attr('data-index', index);
             template.find('.mes_file_name').text(file.name).attr('title', file.name);
             template.find('.mes_file_size').text(humanFileSize(file.size)).attr('title', file.size);
@@ -9238,7 +9237,7 @@ export function buildAvatarList(block, entities, { templateId = 'inline_avatar_t
         const id = entity.id;
 
         // Populate the template
-        const avatarTemplate = $(`#${templateId} .avatar`).clone();
+        const avatarTemplate = cloneTemplateElement(`#${templateId}`, '.avatar');
 
         let this_avatar = default_avatar;
         if (entity.item.avatar !== undefined && entity.item.avatar != 'none') {
@@ -9461,30 +9460,12 @@ export function changeMainAPI(api = null) {
             maxContextElem: $('#max_context_block'),
             amountGenElem: $('#amount_gen_block'),
         },
-        'kobold': {
-            apiStreaming: $('#streaming_kobold_block'),
-            apiSettings: $('#kobold_api-settings'),
-            apiConnector: $('#kobold_api'),
-            apiPresets: $('#kobold_api-presets'),
-            apiRanges: $('#range_block'),
-            maxContextElem: $('#max_context_block'),
-            amountGenElem: $('#amount_gen_block'),
-        },
         'textgenerationwebui': {
             apiStreaming: $('#streaming_textgenerationwebui_block'),
             apiSettings: $('#textgenerationwebui_api-settings'),
             apiConnector: $('#textgenerationwebui_api'),
             apiPresets: $('#textgenerationwebui_api-presets'),
             apiRanges: $('#range_block_textgenerationwebui'),
-            maxContextElem: $('#max_context_block'),
-            amountGenElem: $('#amount_gen_block'),
-        },
-        'novel': {
-            apiStreaming: $('#streaming_novel_block'),
-            apiSettings: $('#novel_api-settings'),
-            apiConnector: $('#novel_api'),
-            apiPresets: $('#novel_api-presets'),
-            apiRanges: $('#range_block_novel'),
             maxContextElem: $('#max_context_block'),
             amountGenElem: $('#amount_gen_block'),
         },
@@ -9579,7 +9560,7 @@ export function setUserName(value, { toastPersonaNameChange = true } = {}) {
 }
 
 async function doOnboarding(avatarId) {
-    const template = $('#onboarding_template .onboarding');
+    const template = cloneTemplateElement('#onboarding_template', '.onboarding');
     let userName = await callGenericPopup(template, POPUP_TYPE.INPUT, currentUser?.name || name1, { wider: true, cancelButton: false });
 
     if (userName) {
@@ -9649,11 +9630,8 @@ async function applySettingsSnapshot(data, initLoaderHandle = null) {
         restoreNumericInput(document.getElementById('max_context'), max_context, adjustments, t`General`);
         restoreNumericInput(document.getElementById('amount_gen'), amount_gen, adjustments, t`General`);
 
-        // Kobold
+        // Kobold (used by AI Horde)
         loadKoboldSettings(data, settings.kai_settings ?? settings, settings, adjustments);
-
-        // Novel
-        loadNovelSettings(data, settings.nai_settings ?? settings, adjustments);
 
         // TextGen
         await loadTextGenSettings(data, settings, adjustments);
@@ -10409,7 +10387,7 @@ async function displayChats(searchQuery, currentChat, avatar, groupId, highlight
 
         const items = filteredData.map(chat => {
             const isSelected = currentChat === chat.file_name;
-            const template = $('#past_chat_template .select_chat_block_wrapper').clone();
+            const template = cloneTemplateElement('#past_chat_template', '.select_chat_block_wrapper');
             template.attr({ 'data-avatar': avatar ?? '', 'data-group': groupId ?? '', 'data-file': chat.file_name });
             template.find('.select_chat_block').attr('file_name', chat.file_name);
             template.find('.select_chat_block_filename').text(chat.file_name);
@@ -11571,7 +11549,7 @@ async function openCharacterWorldPopup() {
     const fileName = getCharaFilename(chid);
     const charName = (menu_type == 'create' ? create_save.name : characters[chid]?.data?.name) || 'Nameless';
     const worldId = (menu_type == 'create' ? create_save.world : characters[chid]?.data?.extensions?.world) || '';
-    const template = $('#character_world_template .character_world').clone();
+    const template = cloneTemplateElement('#character_world_template', '.character_world');
     template.find('.character_name').text(charName);
 
     // --- Event Handlers ---
@@ -11643,7 +11621,7 @@ function openAlternateGreetings() {
         characters[chid].data.alternate_greetings = [];
     }
 
-    const template = $('#alternate_greetings_template .alternate_grettings').clone();
+    const template = cloneTemplateElement('#alternate_greetings_template', '.alternate_grettings');
     const list = template.find('.alternate_greetings_list')[0];
     const hint = template.find('.alternate_grettings_hint');
     const addButton = template.find('.add_alternate_greeting')[0];
@@ -11659,7 +11637,7 @@ function openAlternateGreetings() {
     }
 
     function addGreeting(greeting) {
-        const block = $('#alternate_greeting_form_template .alternate_greeting').clone()[0];
+        const block = cloneTemplateElement('#alternate_greeting_form_template', '.alternate_greeting')[0];
         const textarea = block.querySelector('textarea');
         ensureElementId(textarea);
         textarea.value = greeting;

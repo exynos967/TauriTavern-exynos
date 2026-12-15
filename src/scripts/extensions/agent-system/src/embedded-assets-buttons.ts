@@ -5,7 +5,6 @@ import { openEmbeddedAssetsPanel } from './embedded-assets-popup';
 
 const PRESET_BUTTONS = Object.freeze([
     { apiId: 'kobold', selectId: 'settings_preset' },
-    { apiId: 'novel', selectId: 'settings_preset_novel' },
     { apiId: 'openai', selectId: 'settings_preset_openai' },
     { apiId: 'textgenerationwebui', selectId: 'settings_preset_textgenerationwebui' },
 ]);

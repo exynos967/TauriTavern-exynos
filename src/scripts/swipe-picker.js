@@ -8,6 +8,7 @@ import { getTokenCountAsync } from './tokenizers.js';
 import { addLongPressEvent, clamp, copyText, timestampToMoment, uuidv4 } from './utils.js';
 import { chat, deleteSwipe, ensureSwipes, hydrateChatMessageSwipes, isMessageSwipeable, isSwipingAllowed, swipe, syncMesToSwipe } from '/script.js';
 import { keepFocus, setAriaRelation } from './dom-handlers.js';
+import { cloneTemplateElement } from './templates.js';
 
 /**
  * Returns whether a swipe picker can be opened for the message.
@@ -136,7 +137,7 @@ async function openSwipePicker(messageId) {
     async function renderSwipeList() {
         const swipeBlocks = await Promise.all(message.swipes.map(async (swipe, index) => {
             const swipeText = String(swipe ?? '');
-            const template = $('#past_chat_template .select_chat_block_wrapper').clone();
+            const template = cloneTemplateElement('#past_chat_template', '.select_chat_block_wrapper');
             const block = template.find('.select_chat_block');
             const primary = block[0].querySelector(':scope > .sr-only');
             block.removeClass('select_chat_block').addClass('swipe_picker_block');
