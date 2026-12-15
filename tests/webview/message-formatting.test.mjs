@@ -169,6 +169,33 @@ async function installTailRegex(extension_settings, load) {
     }];
 }
 
+test('a late thought translation refreshes an early-mounted row without replacing its body or another active draft', async () => {
+    const { window, script, power_user, load } = await openFrontend();
+    (await load('scripts/reasoning.js')).initReasoning();
+    power_user.chat_truncation = 2;
+    const item = message('**Original body**', { reasoning: 'Untranslated' });
+    script.chat.push(message('Earlier'), message('Editing', { reasoning: 'Keep me' }), item);
+    const opening = script.printMessages();
+    const expand = script.showMoreMessages();
+    const root = window.document.querySelector('#chat');
+    const tail = root.querySelector('.last_mes');
+    const body = tail.querySelector('.mes_text strong');
+    expect(body.textContent).toBe('Original body');
+    expect(tail.querySelector('.mes_reasoning').textContent).toBe('Untranslated');
+    const editing = root.querySelector('.mes[mesid="1"]');
+    window.jQuery(editing).find('.mes_reasoning_edit').trigger('click');
+    const draft = editing.querySelector('.reasoning_edit_textarea');
+    draft.value = 'private draft';
+
+    item.extra.reasoning_display_text = '**Translated thought**';
+    await Promise.all([opening, expand]);
+    expect(tail.querySelector('.mes_reasoning strong')?.textContent).toBe('Translated thought');
+    expect(root.querySelector('.last_mes')).toBe(tail);
+    expect(tail.querySelector('.mes_text strong')).toBe(body);
+    expect(editing.querySelector('.reasoning_edit_textarea')).toBe(draft);
+    expect(draft.value).toBe('private draft');
+});
+
 test('a reply during first-page expansion updates the old tail in place without replacing the new one', async () => {
     const { window, script, power_user, extension_settings, load } = await openFrontend();
     await installTailRegex(extension_settings, load);

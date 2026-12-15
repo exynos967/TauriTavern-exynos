@@ -112,6 +112,12 @@ export function installChatSurfaceRuntime({
         }
     }
 
+    /** @param {any} message @param {HTMLElement | null} element @returns {element is HTMLElement} */
+    function canRefresh(message, element) {
+        return element !== null && !contentPreparation.isTransient(message)
+            && !element.querySelector('.reasoning_edit_textarea');
+    }
+
     function refreshContent() {
         return refreshRows(activeController.getMountedMessageIds());
     }
@@ -120,9 +126,6 @@ export function installChatSurfaceRuntime({
     async function refreshRows(ids) {
         const isCurrent = activeController.captureEpoch();
         const messages = getMessages();
-        const canRefresh = (/** @type {any} */ message, /** @type {HTMLElement | null} */ element) => element
-            && !contentPreparation.isTransient(message)
-            && !element.querySelector('.reasoning_edit_textarea');
         const entries = ids.map(messageId => ({ messageId, message: messages[messageId] }))
             .filter(({ messageId, message }) => canRefresh(message, activeController.getMessageElement(messageId)));
         const messageIds = entries.map(entry => entry.messageId);
@@ -229,9 +232,19 @@ export function installChatSurfaceRuntime({
         prepareRuntimeAdmission(managed);
         if (!managed) {
             activeController.reconcile({ indices, messages, replaceMessageIds, frontendSourceHandoffEvent, materializeOptionsByMessageId });
-            if (opening && current.length && (stale.size || length !== messages.length)) {
-                // Show More mounted these rows while the initial batch was pending. Keep their leases.
-                const outdated = current.filter(id => id < startIndex || stale.has(id));
+            if (opening && current.length) {
+                // Show More can mount a row before its thought translation arrives. Apply the
+                // prepared details independently, without replacing an unchanged body or its leases.
+                const outdated = [];
+                for (const id of current) {
+                    const options = materializeOptionsByMessageId.get(id);
+                    if (options) {
+                        const element = activeController.getMessageElement(id);
+                        if (canRefresh(messages[id], element)) refreshMessageDetails(element, options);
+                    } else if (stale.has(id) || (id < startIndex && (stale.size || length !== messages.length))) {
+                        outdated.push(id);
+                    }
+                }
                 if (outdated.length) await refreshRows(outdated);
                 if (!isCurrent()) return null;
             }
