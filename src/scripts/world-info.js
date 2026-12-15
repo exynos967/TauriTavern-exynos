@@ -2222,6 +2222,15 @@ function resetWorldInfoEditorSearch() {
     worldInfoFilter.setFilterData(FILTER_TYPES.WORLD_INFO_SEARCH, '', true);
 }
 
+function syncWorldInfoSearchFilterFromInput() {
+    const $searchInput = $('#world_info_search');
+    if ($searchInput.length === 0) {
+        return;
+    }
+    const visibleQuery = String($searchInput.val() ?? '');
+    worldInfoFilter.setFilterData(FILTER_TYPES.WORLD_INFO_SEARCH, visibleQuery, true);
+}
+
 function unbindWorldEditorToolbarHandlers(bindNullHandlers = false) {
     const primaryButtons = [
         '#world_popup_new',
@@ -2350,6 +2359,7 @@ export async function showWorldEditor(name, options = {}) {
     // Synchronously flush active editors and end the previous book's editable lifetime before awaiting the next load.
     teardownWorldEditorSurface({ bindNullHandlers: false, hideList: false });
     const sessionGeneration = advanceWorldEditorSession();
+    syncWorldInfoSearchFilterFromInput();
     if (previousName && previousName !== name) {
         flushPreviousWorldInfo(previousName);
     }
@@ -6631,17 +6641,21 @@ export function initWorldInfo() {
                     teardownWorldEditorSurface({ bindNullHandlers: false, hideList: false });
                     // Invalidate current editor session, pending debounced search, and any in-flight render before clearing.
                     advanceWorldEditorSession({ clearSuspended: false });
+                    // Keep the applied search filter aligned with the visible input without triggering a render while closed.
+                    syncWorldInfoSearchFilterFromInput();
                     worldEditorActiveRequest = null;
                     suspendedWorldEditorState = { name: activeName, page: currentPage };
                     flushPreviousWorldInfo(previousName);
                 } else {
                     advanceWorldEditorSession({ clearSuspended: false });
+                    syncWorldInfoSearchFilterFromInput();
                     worldEditorActiveRequest = null;
                     suspendedWorldEditorState = null;
                 }
             } else if (suspendedWorldEditorState && worldEntriesList[0]?.childElementCount === 0) {
                 const { name: worldToRestore, page: pageToRestore } = suspendedWorldEditorState;
                 suspendedWorldEditorState = null;
+                syncWorldInfoSearchFilterFromInput();
                 const selectedIndex = String($('#world_editor_select').find(':selected').val() ?? '');
                 const selectedName = selectedIndex !== '' ? (world_names?.[Number(selectedIndex)] ?? null) : null;
                 if (selectedName === worldToRestore) {

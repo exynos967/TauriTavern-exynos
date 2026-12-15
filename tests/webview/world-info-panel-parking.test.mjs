@@ -128,7 +128,31 @@ test('closing and reopening the WorldInfo drawer restores the selected page and 
     expect($('#world_info_pagination').pagination('getSelectedPageNum')).toBe(2);
     expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(5);
 
-    // Close again, shrink the lorebook to 10 entries (only 1 page), then reopen -> page clamps safely to 1.
+    // Close again, type an uncommitted narrow search while on page 2 -> reopen clamps page to 1 and applies the visible search.
+    await waitForPagination(() => {
+        $('#world_info_pagination').pagination('go', 2);
+    });
+    expect($('#world_info_pagination').pagination('getSelectedPageNum')).toBe(2);
+    $('#world_info_search').val('Entry 29').trigger('input');
+    const emptiedSearchClose = waitForEmptyList();
+    drawer.classList.remove('openDrawer');
+    drawer.classList.add('closedDrawer');
+    await emptiedSearchClose;
+    expect(window.document.getElementById('world_popup_entries_list').childElementCount).toBe(0);
+
+    await waitForPagination(() => {
+        drawer.classList.remove('closedDrawer');
+        drawer.classList.add('openDrawer');
+    });
+    expect($('#world_info_search').val()).toBe('Entry 29');
+    expect($('#world_info_pagination').pagination('getSelectedPageNum')).toBe(1);
+    const filteredOnReopen = Array.from(
+        window.document.querySelectorAll('#world_popup_entries_list .world_entry textarea[name="comment"]'),
+    ).map(el => el.value);
+    expect(filteredOnReopen).toEqual(['Entry 29']);
+
+    // Clear the applied search before shrinking, close, shrink to 10 entries (only 1 page), then reopen -> page clamps safely to 1 and all 10 entries render.
+    $('#world_info_search').val('').trigger('input');
     const emptiedSecond = waitForEmptyList();
     drawer.classList.remove('openDrawer');
     drawer.classList.add('closedDrawer');
@@ -139,6 +163,7 @@ test('closing and reopening the WorldInfo drawer restores the selected page and 
         drawer.classList.remove('closedDrawer');
         drawer.classList.add('openDrawer');
     });
+    expect($('#world_info_search').val()).toBe('');
     expect($('#world_info_pagination').pagination('getSelectedPageNum')).toBe(1);
     expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(10);
 });
@@ -383,30 +408,64 @@ test('pending debounced search is cancelled on drawer close and slow book switch
     await waitForPagination(() => worldInfo.showWorldEditor(bookA));
     expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(4);
 
-    // 1. Type a search term in Book A (queues 300ms debounced callback), then close drawer before 300ms.
+    // 1a. Type a new uncommitted search term in Book A (queues 300ms debounced callback), then close drawer before 300ms.
     $('#world_info_search').val('Alpha Entry 1').trigger('input');
     expect(capturedSearchTimers.length).toBe(1);
-    const closeTimer = capturedSearchTimers[0];
-    expect(closeTimer.cleared).toBe(false);
+    const closeNewSearchTimer = capturedSearchTimers[0];
+    expect(closeNewSearchTimer.cleared).toBe(false);
 
     drawer.classList.remove('openDrawer');
     drawer.classList.add('closedDrawer');
     await new Promise(resolve => window.queueMicrotask(resolve));
-    expect(closeTimer.cleared).toBe(true);
+    expect(closeNewSearchTimer.cleared).toBe(true);
     expect(window.document.getElementById('world_popup_entries_list').childElementCount).toBe(0);
 
     // Even if the stale timer callback somehow fired after close, session invalidation must block remounting.
-    closeTimer.fn(...closeTimer.args);
+    closeNewSearchTimer.fn(...closeNewSearchTimer.args);
     await new Promise(resolve => window.queueMicrotask(resolve));
     await new Promise(resolve => window.requestAnimationFrame(resolve));
     expect(window.document.getElementById('world_popup_entries_list').childElementCount).toBe(0);
 
-    // Reopen drawer -> Book A restores cleanly.
+    // Reopen drawer -> visible input and applied filter stay unified: only matching entry renders.
     await waitForPagination(() => {
         drawer.classList.remove('closedDrawer');
         drawer.classList.add('openDrawer');
     });
-    expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(4);
+    expect($('#world_info_search').val()).toBe('Alpha Entry 1');
+    expect(worldInfo.worldInfoFilter.getFilterData('world_info_search')).toBe('Alpha Entry 1');
+    const filteredAlphaTitles = Array.from(
+        window.document.querySelectorAll('#world_popup_entries_list .world_entry textarea[name="comment"]'),
+    ).map(el => el.value);
+    expect(filteredAlphaTitles).toEqual(['Alpha Entry 1']);
+
+    // 1b. With filter 'Alpha Entry 1' applied, clear search input to '' and close drawer within <300ms.
+    $('#world_info_search').val('').trigger('input');
+    expect(capturedSearchTimers.length).toBe(2);
+    const closeClearSearchTimer = capturedSearchTimers[1];
+    expect(closeClearSearchTimer.cleared).toBe(false);
+
+    drawer.classList.remove('openDrawer');
+    drawer.classList.add('closedDrawer');
+    await new Promise(resolve => window.queueMicrotask(resolve));
+    expect(closeClearSearchTimer.cleared).toBe(true);
+    expect(window.document.getElementById('world_popup_entries_list').childElementCount).toBe(0);
+
+    closeClearSearchTimer.fn(...closeClearSearchTimer.args);
+    await new Promise(resolve => window.queueMicrotask(resolve));
+    await new Promise(resolve => window.requestAnimationFrame(resolve));
+    expect(window.document.getElementById('world_popup_entries_list').childElementCount).toBe(0);
+
+    // Reopen drawer -> input is '' and applied filter is also '', so all 4 Book A entries are visible again.
+    await waitForPagination(() => {
+        drawer.classList.remove('closedDrawer');
+        drawer.classList.add('openDrawer');
+    });
+    expect($('#world_info_search').val()).toBe('');
+    expect(worldInfo.worldInfoFilter.getFilterData('world_info_search')).toBe('');
+    const restoredAlphaTitles = Array.from(
+        window.document.querySelectorAll('#world_popup_entries_list .world_entry textarea[name="comment"]'),
+    ).map(el => el.value);
+    expect(restoredAlphaTitles).toEqual(['Alpha Entry 0', 'Alpha Entry 1', 'Alpha Entry 2', 'Alpha Entry 3']);
 
     // 2. Edit Book A (dirty, not yet flushed), type a search term, then switch via #world_editor_select
     //    to slow-loading Book B before 300ms.
@@ -420,8 +479,8 @@ test('pending debounced search is cancelled on drawer close and slow book switch
     const failingBookBGate = Promise.withResolvers();
     slowBookBLoad = failingBookBGate;
     $('#world_info_search').val('Alpha Entry 2').trigger('input');
-    expect(capturedSearchTimers.length).toBe(2);
-    const switchTimer = capturedSearchTimers[1];
+    expect(capturedSearchTimers.length).toBe(3);
+    const switchTimer = capturedSearchTimers[2];
     expect(switchTimer.cleared).toBe(false);
 
     $('#world_editor_select').val('1').trigger('change');
