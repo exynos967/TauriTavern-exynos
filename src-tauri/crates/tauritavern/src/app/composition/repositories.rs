@@ -810,4 +810,97 @@ mod tests {
             .unwrap();
         assert_eq!((chat_count, world_count, native_count), (1, 1, 0));
     }
+
+    #[tokio::test]
+    async fn startup_migration_retains_modified_file_on_cleanup_retry_and_reports_conflict() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = DataDirectory::new(temp.path().to_path_buf());
+        let user_dir = data_dir.default_user();
+        let worlds_dir = user_dir.join("worlds");
+        let chats_dir = user_dir.join("chats").join("Alice");
+        fs::create_dir_all(&worlds_dir).unwrap();
+        fs::create_dir_all(&chats_dir).unwrap();
+
+        let lore_path = worlds_dir.join("Lore.json");
+        let chat_path = chats_dir.join("c1.jsonl");
+        fs::write(
+            &lore_path,
+            r#"{"entries":{"0":{"uid":0,"comment":"orig"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &chat_path,
+            "{\"chat_metadata\":{\"integrity\":\"i1\"}}\n{\"name\":\"Alice\",\"mes\":\"hello\"}\n",
+        )
+        .unwrap();
+
+        // Interrupt cleanup on `Lore.json` so state stops at `cleanup_pending`.
+        #[cfg(windows)]
+        let blocker = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ only, blocks deletion
+                .open(&lore_path)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let _blocker_dir = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&worlds_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            worlds_dir.clone()
+        };
+
+        let first_err = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect_err("locked Lore.json must interrupt cleanup at cleanup_pending");
+        assert!(matches!(first_err, DomainError::InternalError(_)));
+
+        // Release blocker and simulate external replacement of `Lore.json` with NEW content.
+        #[cfg(windows)]
+        drop(blocker);
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&_blocker_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let replacement_content = r#"{"entries":{"99":{"uid":99,"comment":"brand-new-edit"}}}"#;
+        fs::write(&lore_path, replacement_content).unwrap();
+
+        // Retry real startup: MUST refuse to delete modified `Lore.json`, preserve new bytes,
+        // report conflict error, and keep state at `cleanup_pending`.
+        let conflict_err = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect_err("modified migrated file must report conflict instead of deleting");
+        assert!(matches!(conflict_err, DomainError::InvalidData(_)));
+        assert!(
+            conflict_err.to_string().contains("Lore.json"),
+            "conflict error must name the retained file: {conflict_err}"
+        );
+        assert_eq!(fs::read_to_string(&lore_path).unwrap(), replacement_content);
+        assert!(
+            !chat_path.exists(),
+            "unmodified chat file should still clean up"
+        );
+
+        let mid = SqliteLibrary::open(data_dir.root()).unwrap();
+        assert_eq!(
+            mid.get_meta(META_FLAT_MIGRATION_STATE).unwrap().as_deref(),
+            Some(MIGRATION_STATE_CLEANUP_PENDING)
+        );
+        drop(mid);
+
+        // Once operator removes the conflicting flat file, restart completes cleanly.
+        fs::remove_file(&lore_path).unwrap();
+        let completed = open_and_migrate_sqlite_library(&data_dir)
+            .await
+            .expect("restart completes cleanly after conflict resolved");
+        assert_eq!(
+            completed
+                .get_meta(META_FLAT_MIGRATION_STATE)
+                .unwrap()
+                .as_deref(),
+            Some(MIGRATION_STATE_COMPLETED)
+        );
+    }
 }

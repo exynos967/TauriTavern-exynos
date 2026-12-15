@@ -10,7 +10,7 @@ use tt_adapter_storage_core::file_system::persist_bytes_file_blocking;
 use tt_adapter_storage_core::sqlite::migration::{
     CoreMigrationOptions, CoreMigrationSummary, META_FLAT_MIGRATION_BACKUP_DIR,
     META_FLAT_MIGRATION_PENDING_CLEANUP, META_FLAT_MIGRATION_REPORT, META_FLAT_MIGRATION_STATE,
-    MIGRATION_STATE_CLEANUP_PENDING, MIGRATION_STATE_COMPLETED, MigrationMode,
+    MIGRATION_STATE_CLEANUP_PENDING, MIGRATION_STATE_COMPLETED, MigratedFileRecord, MigrationMode,
     cleanup_migrated_files_strict, create_legacy_flat_backup, existing_dir, existing_file,
     file_mtime_ms, has_legacy_flat_data, migrate_core_flat_data_in_tx,
     migrate_core_flat_data_in_tx_with_options, probe_path_metadata, read_dir_entries_sorted,
@@ -50,11 +50,29 @@ pub struct FullMigrationReport {
     pub backup_dir: Option<String>,
 }
 
-struct StagingDirGuard(PathBuf);
+struct StagingDirGuard {
+    path: PathBuf,
+    preserve: bool,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            preserve: false,
+        }
+    }
+
+    fn preserve_for_recovery(&mut self) {
+        self.preserve = true;
+    }
+}
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.preserve {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -99,11 +117,12 @@ where
                             .to_string(),
                     )
                 })?;
-            let pending_files: Vec<String> = serde_json::from_str(&pending_json).map_err(|e| {
-                DomainError::InternalError(format!(
-                    "Failed to parse pending migration cleanup manifest: {e}"
-                ))
-            })?;
+            let pending_files: Vec<MigratedFileRecord> = serde_json::from_str(&pending_json)
+                .map_err(|e| {
+                    DomainError::InternalError(format!(
+                        "Failed to parse pending migration cleanup manifest: {e}"
+                    ))
+                })?;
             cleanup_migrated_files_strict(&data_root, &pending_files)?;
             library.with_tx(|tx| {
                 tx.execute(
@@ -142,7 +161,7 @@ where
     let staging_root = data_root
         .join("_tauritavern")
         .join(format!(".migration-staging-{}", Uuid::new_v4().simple()));
-    let _staging_guard = StagingDirGuard(staging_root.clone());
+    let mut staging_guard = StagingDirGuard::new(staging_root.clone());
 
     let live_user_root = data_root.join("default-user");
     let live_settings_path = live_user_root.join("settings.json");
@@ -241,12 +260,26 @@ where
     let (report, migrated_files) = match tx_result {
         Ok(output) => output,
         Err(error) => {
-            if !touched_avatar_names.is_empty() {
-                restore_avatars_from_backup(
+            if !touched_avatar_names.is_empty()
+                && let Err(rollback_errors) = restore_avatars_from_backup(
                     &live_avatars_dir,
                     &backup_avatars_dir,
                     &touched_avatar_names,
-                );
+                )
+            {
+                staging_guard.preserve_for_recovery();
+                return Err(DomainError::InternalError(format!(
+                    "{error}; additionally failed to restore User Avatars from backup {}: {}; staging preserved at {}",
+                    backup_avatars_dir.display(),
+                    rollback_errors.join("; "),
+                    staging_root.display()
+                )));
+            }
+            if error
+                .to_string()
+                .contains("additionally failed to restore User Avatars")
+            {
+                staging_guard.preserve_for_recovery();
             }
             return Err(error);
         }
@@ -309,24 +342,39 @@ fn publish_staged_avatars(
         let bytes = match fs::read(&src) {
             Ok(bytes) => bytes,
             Err(error) => {
-                restore_avatars_from_backup(
+                let rollback_result = restore_avatars_from_backup(
                     live_avatars_dir,
                     backup_avatars_dir,
                     touched_avatar_names,
                 );
                 touched_avatar_names.clear();
-                return Err(DomainError::InternalError(format!(
-                    "Failed to read staged avatar {}: {}",
-                    src.display(),
-                    error
-                )));
+                let base_msg = format!("Failed to read staged avatar {}: {}", src.display(), error);
+                if let Err(rollback_errors) = rollback_result {
+                    return Err(DomainError::InternalError(format!(
+                        "{base_msg}; additionally failed to restore User Avatars from backup {}: {}",
+                        backup_avatars_dir.display(),
+                        rollback_errors.join("; ")
+                    )));
+                }
+                return Err(DomainError::InternalError(base_msg));
             }
         };
         let dst = live_avatars_dir.join(&file_name);
         touched_avatar_names.push(file_name);
         if let Err(error) = persist_bytes_file_blocking(&dst, &bytes) {
-            restore_avatars_from_backup(live_avatars_dir, backup_avatars_dir, touched_avatar_names);
+            let rollback_result = restore_avatars_from_backup(
+                live_avatars_dir,
+                backup_avatars_dir,
+                touched_avatar_names,
+            );
             touched_avatar_names.clear();
+            if let Err(rollback_errors) = rollback_result {
+                return Err(DomainError::InternalError(format!(
+                    "{error}; additionally failed to restore User Avatars from backup {}: {}",
+                    backup_avatars_dir.display(),
+                    rollback_errors.join("; ")
+                )));
+            }
             return Err(error);
         }
     }
@@ -338,16 +386,36 @@ fn restore_avatars_from_backup(
     live_avatars_dir: &Path,
     backup_avatars_dir: &Path,
     touched_avatar_names: &[OsString],
-) {
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::<String>::new();
     for file_name in touched_avatar_names {
         let live_path = live_avatars_dir.join(file_name);
         let backup_path = backup_avatars_dir.join(file_name);
-        if backup_path.is_file() {
-            if let Ok(original_bytes) = fs::read(&backup_path) {
-                let _ = persist_bytes_file_blocking(&live_path, &original_bytes);
+        if backup_path.exists() {
+            match fs::read(&backup_path) {
+                Ok(original_bytes) => {
+                    if let Err(err) = persist_bytes_file_blocking(&live_path, &original_bytes) {
+                        errors.push(format!(
+                            "restore {} from {} failed: {err}",
+                            live_path.display(),
+                            backup_path.display()
+                        ));
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!(
+                        "read backup avatar {} failed: {err}",
+                        backup_path.display()
+                    ));
+                }
             }
-        } else {
-            let _ = fs::remove_file(&live_path);
+        } else if let Err(err) = fs::remove_file(&live_path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            errors.push(format!(
+                "remove newly staged avatar {} failed: {err}",
+                live_path.display()
+            ));
         }
     }
     if !backup_avatars_dir.is_dir() {
@@ -357,8 +425,18 @@ fn restore_avatars_from_backup(
                 if error.kind() == ErrorKind::NotFound
                     || error.kind() == ErrorKind::DirectoryNotEmpty
                     || error.raw_os_error() == Some(145) => {}
-            Err(_) => {}
+            Err(error) => {
+                errors.push(format!(
+                    "remove empty live User Avatars dir {} failed: {error}",
+                    live_avatars_dir.display()
+                ));
+            }
         }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
     }
 }
 
@@ -368,7 +446,7 @@ fn restore_avatars_from_backup(
 pub fn import_flat_directory_overlay(
     library: &SqliteLibrary,
     normalized_root: &Path,
-) -> Result<(FullMigrationReport, Vec<String>), DomainError> {
+) -> Result<(FullMigrationReport, Vec<MigratedFileRecord>), DomainError> {
     library.with_tx(|tx| {
         let (core, mut migrated_files) =
             migrate_core_flat_data_in_tx(tx, normalized_root, MigrationMode::ArchiveOverlayImport)?;
@@ -568,12 +646,12 @@ pub fn migrate_userdata_flat_data_in_tx(
     tx: &Transaction<'_>,
     source_root: &Path,
     mode: MigrationMode,
-) -> Result<(UserdataMigrationCounts, String, Vec<String>), DomainError> {
+) -> Result<(UserdataMigrationCounts, String, Vec<MigratedFileRecord>), DomainError> {
     let default_user = source_root.join("default-user");
     let private_root = source_root.join("_tauritavern");
     let mut counts = UserdataMigrationCounts::default();
     let mut expected_world_hashes = BTreeMap::<String, String>::new();
-    let mut migrated_files = Vec::<String>::new();
+    let mut migrated_files = Vec::<MigratedFileRecord>::new();
 
     // 1. World infos (`default-user/worlds/*.json`, strict lowercase `.json`, exact whitespace preserved)
     let worlds_dir = default_user.join("worlds");
@@ -763,7 +841,7 @@ fn migrate_agent_workspaces_in_tx(
     ws_root: &Path,
     source_root: &Path,
     counts: &mut UserdataMigrationCounts,
-    migrated_files: &mut Vec<String>,
+    migrated_files: &mut Vec<MigratedFileRecord>,
 ) -> Result<(), DomainError> {
     let sessions_root = ws_root.join("sessions");
     if existing_dir(&sessions_root)? {
@@ -947,7 +1025,7 @@ fn import_agent_runs_dir_in_tx(
     ws_root: &Path,
     source_root: &Path,
     counts: &mut UserdataMigrationCounts,
-    migrated_files: &mut Vec<String>,
+    migrated_files: &mut Vec<MigratedFileRecord>,
 ) -> Result<(), DomainError> {
     for run_dir in read_dir_entries_sorted(runs_dir)? {
         let Some(meta) = probe_path_metadata(&run_dir)? else {
@@ -1121,7 +1199,7 @@ fn import_agent_runs_dir_in_tx(
 fn optional_json_file(
     path: &Path,
     source_root: &Path,
-    migrated_files: &mut Vec<String>,
+    migrated_files: &mut Vec<MigratedFileRecord>,
 ) -> Result<Option<String>, DomainError> {
     if existing_file(path)? {
         let raw = read_utf8_json_file(path)?;
@@ -1354,6 +1432,73 @@ mod tests {
         assert_eq!(
             chat_count, 0,
             "core chats must roll back with userdata failure"
+        );
+    }
+
+    #[test]
+    fn persona_avatar_rollback_failure_propagates_context_and_preserves_retry_materials() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let user = root.join("default-user");
+        let live_avatars = user.join("User Avatars");
+        fs::create_dir_all(&live_avatars).unwrap();
+        fs::write(user.join("settings.json"), r#"{"theme":"orig"}"#).unwrap();
+        fs::write(live_avatars.join("a.png"), b"orig-a-bytes").unwrap();
+        // Pre-create `b.png` as a non-empty directory so publishing staged `b.png` fails AFTER `a.png` was written!
+        fs::create_dir_all(live_avatars.join("b.png")).unwrap();
+        fs::write(live_avatars.join("b.png/keep"), b"dir-blocker").unwrap();
+
+        let library = SqliteLibrary::open(root).expect("open library");
+        let root_for_cb = root.to_path_buf();
+        let err = run_full_flat_migration_if_needed_with_personas(
+            &library,
+            move |staged_user_root, _live_user_root| {
+                let staged_avatars = staged_user_root.join("User Avatars");
+                fs::create_dir_all(&staged_avatars).unwrap();
+                fs::write(staged_avatars.join("a.png"), b"new-a-bytes").unwrap();
+                fs::write(staged_avatars.join("b.png"), b"new-b-bytes").unwrap();
+
+                // Simulate backup avatar becoming unreadable/corrupted (replace backup `a.png` with a directory)
+                // so rollback of `a.png` fails when `b.png` publish fails.
+                let private_root = root_for_cb.join("_tauritavern");
+                for entry in fs::read_dir(&private_root).unwrap() {
+                    let p = entry.unwrap().path();
+                    if p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("legacy-flat-backup-"))
+                    {
+                        let bk_a = p.join("default-user/User Avatars/a.png");
+                        fs::remove_file(&bk_a).unwrap();
+                        fs::create_dir_all(&bk_a).unwrap();
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect_err("avatar publish + rollback failure must propagate full error context");
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("additionally failed to restore User Avatars from backup"),
+            "missing rollback error context: {msg}"
+        );
+
+        // Retry materials (staging dir + backup dir) MUST be preserved on disk when rollback fails.
+        let private_entries: Vec<String> = fs::read_dir(root.join("_tauritavern"))
+            .unwrap()
+            .filter_map(|e| e.ok().and_then(|d| d.file_name().into_string().ok()))
+            .collect();
+        assert!(
+            private_entries
+                .iter()
+                .any(|n| n.starts_with(".migration-staging-")),
+            "staging retry materials must be preserved on rollback failure: {private_entries:?}"
+        );
+        assert!(
+            private_entries
+                .iter()
+                .any(|n| n.starts_with("legacy-flat-backup-")),
+            "backup directory must remain intact: {private_entries:?}"
         );
     }
 }

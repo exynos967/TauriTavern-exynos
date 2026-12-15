@@ -331,9 +331,19 @@ pub fn read_dir_entries_sorted(dir: &Path) -> Result<Vec<PathBuf>, DomainError> 
     Ok(paths)
 }
 
-/// Records a migrated file path as a normalized forward-slash path relative to `source_root`.
+/// A verified flat file imported into SQLite, carrying its exact content fingerprint
+/// so post-migration cleanup refuses to delete any file modified after import.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct MigratedFileRecord {
+    pub relative_path: String,
+    pub byte_len: u64,
+    pub sha256: String,
+}
+
+/// Records a migrated file path together with the exact byte length and SHA-256
+/// digest of the source bytes migrated into SQLite.
 pub fn record_migrated_file(
-    migrated_files: &mut Vec<String>,
+    migrated_files: &mut Vec<MigratedFileRecord>,
     source_root: &Path,
     file_path: &Path,
 ) -> Result<(), DomainError> {
@@ -359,7 +369,18 @@ pub fn record_migrated_file(
         }
     }
     if !parts.is_empty() {
-        migrated_files.push(parts.join("/"));
+        let bytes = fs::read(file_path).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to fingerprint migrated file {}: {}",
+                file_path.display(),
+                error
+            ))
+        })?;
+        migrated_files.push(MigratedFileRecord {
+            relative_path: parts.join("/"),
+            byte_len: bytes.len() as u64,
+            sha256: sha256_hex(&bytes),
+        });
     }
     Ok(())
 }
@@ -820,7 +841,7 @@ pub fn migrate_core_flat_data_in_tx(
     tx: &Transaction<'_>,
     source_root: &Path,
     mode: MigrationMode,
-) -> Result<(CoreMigrationSummary, Vec<String>), DomainError> {
+) -> Result<(CoreMigrationSummary, Vec<MigratedFileRecord>), DomainError> {
     migrate_core_flat_data_in_tx_with_options(
         tx,
         source_root,
@@ -836,12 +857,12 @@ pub fn migrate_core_flat_data_in_tx_with_options(
     source_root: &Path,
     mode: MigrationMode,
     options: &CoreMigrationOptions<'_>,
-) -> Result<(CoreMigrationSummary, Vec<String>), DomainError> {
+) -> Result<(CoreMigrationSummary, Vec<MigratedFileRecord>), DomainError> {
     let default_user = source_root.join("default-user");
     let private_root = source_root.join("_tauritavern");
     let mut counts = CoreMigrationCounts::default();
     let mut expected_chat_digests: Vec<String> = Vec::new();
-    let mut migrated_files: Vec<String> = Vec::new();
+    let mut migrated_files: Vec<MigratedFileRecord> = Vec::new();
     let mut chat_backup_keys = BTreeSet::<String>::new();
     let mut settings_snapshot_keys = BTreeSet::<String>::new();
 
@@ -1440,7 +1461,7 @@ fn import_chat_store_tree_in_tx(
     store_root: &Path,
     source_root: &Path,
     mode: MigrationMode,
-    migrated_files: &mut Vec<String>,
+    migrated_files: &mut Vec<MigratedFileRecord>,
 ) -> Result<usize, DomainError> {
     let mut inserted = 0usize;
     for owner_path in read_dir_entries_sorted(store_root)? {
@@ -1605,7 +1626,7 @@ fn import_extension_kv_tree_in_tx(
     tx: &Transaction<'_>,
     ext_store_root: &Path,
     source_root: &Path,
-    migrated_files: &mut Vec<String>,
+    migrated_files: &mut Vec<MigratedFileRecord>,
 ) -> Result<usize, DomainError> {
     let mut inserted = 0usize;
     for ns_path in read_dir_entries_sorted(ext_store_root)? {
@@ -1658,7 +1679,7 @@ fn import_named_json_dir_in_tx(
     dir: &Path,
     source_root: &Path,
     sql: &str,
-    migrated_files: &mut Vec<String>,
+    migrated_files: &mut Vec<MigratedFileRecord>,
 ) -> Result<usize, DomainError> {
     if !existing_dir(dir)? {
         return Ok(0);
@@ -1772,14 +1793,18 @@ fn validate_relative_cleanup_path(rel: &str) -> Result<PathBuf, DomainError> {
     Ok(normalized)
 }
 
-/// Removes ONLY the exact flat files verified and imported into SQLite, failing
-/// fast on any removal error other than `NotFound` (idempotent on retry), and then
-/// prunes empty parent directories without ever calling `remove_dir_all`.
+/// Removes ONLY the exact flat files verified and imported into SQLite whose on-disk
+/// `(byte_len, sha256)` fingerprint STILL matches the migrated bytes.
+///
+/// - Any file whose bytes changed after migration is RETAINED untouched on disk and
+///   reported as an explicit conflict error (never silently deleted).
+/// - Fails fast on any I/O error other than `NotFound` (idempotent on retry).
+/// - Prunes empty parent directories without ever calling `remove_dir_all`.
 pub fn cleanup_migrated_files_strict(
     data_root: &Path,
-    relative_files: &[String],
+    records: &[MigratedFileRecord],
 ) -> Result<(), DomainError> {
-    if relative_files.is_empty() {
+    if records.is_empty() {
         return Ok(());
     }
 
@@ -1795,15 +1820,48 @@ pub fn cleanup_migrated_files_strict(
     .into_iter()
     .collect();
 
-    let mut unique_files = BTreeSet::<String>::new();
-    for rel in relative_files {
-        unique_files.insert(rel.clone());
+    let mut unique_files = std::collections::BTreeMap::<String, (u64, String)>::new();
+    for rec in records {
+        if let Some((prev_len, prev_sha)) = unique_files.get(&rec.relative_path) {
+            if *prev_len != rec.byte_len || *prev_sha != rec.sha256 {
+                return Err(DomainError::InvalidData(format!(
+                    "Conflicting fingerprints in cleanup manifest for {}",
+                    rec.relative_path
+                )));
+            }
+        } else {
+            unique_files.insert(
+                rec.relative_path.clone(),
+                (rec.byte_len, rec.sha256.clone()),
+            );
+        }
     }
 
     let mut candidate_dirs = BTreeSet::<PathBuf>::new();
-    for rel in &unique_files {
+    let mut modified_conflicts = Vec::<String>::new();
+
+    for (rel, (expected_len, expected_sha)) in &unique_files {
         let safe_rel = validate_relative_cleanup_path(rel)?;
         let target = data_root.join(&safe_rel);
+        let current_bytes = match fs::read(&target) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(DomainError::InternalError(format!(
+                    "Failed to read migrated flat file {} for fingerprint verification: {}",
+                    target.display(),
+                    error
+                )));
+            }
+        };
+
+        if current_bytes.len() as u64 != *expected_len
+            || sha256_hex(&current_bytes) != *expected_sha
+        {
+            modified_conflicts.push(rel.clone());
+            continue;
+        }
+
         match fs::remove_file(&target) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -1849,6 +1907,13 @@ pub fn cleanup_migrated_files_strict(
                 )));
             }
         }
+    }
+
+    if !modified_conflicts.is_empty() {
+        return Err(DomainError::InvalidData(format!(
+            "Refused to delete migrated flat file(s) whose contents changed since migration (retained on disk): {}",
+            modified_conflicts.join(", ")
+        )));
     }
 
     Ok(())

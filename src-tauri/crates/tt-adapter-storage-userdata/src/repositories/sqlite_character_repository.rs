@@ -1240,10 +1240,25 @@ impl CharacterRepository for SqliteCharacterRepository {
         let (character, chat_size, date_last_chat) = match sql_result {
             Ok(res) => res,
             Err(error) => {
-                if old_path != new_path {
-                    let _ = fs::remove_file(&new_path).await;
+                let rollback_err = if old_path != new_path {
+                    match fs::remove_file(&new_path).await {
+                        Ok(()) => None,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => Some(format!(
+                            "removing staged PNG {} failed: {e}",
+                            new_path.display()
+                        )),
+                    }
                 } else {
-                    let _ = Self::replace_character_png_file(&old_path, &old_image_data).await;
+                    Self::replace_character_png_file(&old_path, &old_image_data)
+                        .await
+                        .err()
+                        .map(|e| format!("restoring PNG {} failed: {e}", old_path.display()))
+                };
+                if let Some(rb) = rollback_err {
+                    return Err(DomainError::InternalError(format!(
+                        "Character rename SQL failed: {error}; additionally PNG rollback failed: {rb}"
+                    )));
                 }
                 return Err(error);
             }
@@ -1252,12 +1267,37 @@ impl CharacterRepository for SqliteCharacterRepository {
         if old_path != new_path
             && let Err(remove_err) = fs::remove_file(&old_path).await
         {
-            // Roll back both the newly created PNG and SQL state so rename stays atomic.
-            let _ = fs::remove_file(&new_path).await;
-            let restore_old_stat = Self::stat_png(&old_path).await.ok();
-            let restore_decoded = decode_character_png(&old_image_data).ok();
+            // Roll back both the newly created PNG and SQL state, propagating any rollback errors.
+            let mut rollback_errors = Vec::<String>::new();
+            if let Err(e) = fs::remove_file(&new_path).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                rollback_errors.push(format!(
+                    "removing new character PNG {} failed: {e}",
+                    new_path.display()
+                ));
+            }
+            let restore_old_stat = match Self::stat_png(&old_path).await {
+                Ok(stat) => Some(stat),
+                Err(e) => {
+                    rollback_errors.push(format!(
+                        "stat old character PNG {} during rollback failed: {e}",
+                        old_path.display()
+                    ));
+                    None
+                }
+            };
+            let restore_decoded = match decode_character_png(&old_image_data) {
+                Ok(dec) => Some(dec),
+                Err(e) => {
+                    rollback_errors.push(format!(
+                        "decode old character PNG during rollback failed: {e}"
+                    ));
+                    None
+                }
+            };
             let restore_old_name = old_name.to_owned();
-            let _ = self
+            if let Err(tx_err) = self
                 .library
                 .tx_async(move |tx| {
                     if old_owner != new_owner {
@@ -1290,7 +1330,18 @@ impl CharacterRepository for SqliteCharacterRepository {
                     }
                     Ok(())
                 })
-                .await;
+                .await
+            {
+                rollback_errors.push(format!("SQL compensation transaction failed: {tx_err}"));
+            }
+            if !rollback_errors.is_empty() {
+                return Err(DomainError::InternalError(format!(
+                    "Failed to delete old character file {} during rename: {remove_err}; additionally rollback failed ({}); original PNG remains at {}",
+                    old_path.display(),
+                    rollback_errors.join("; "),
+                    old_path.display()
+                )));
+            }
             return Err(DomainError::InternalError(format!(
                 "Failed to delete old character file during rename: {remove_err}"
             )));

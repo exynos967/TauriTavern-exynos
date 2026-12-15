@@ -300,6 +300,89 @@ async fn sqlite_character_repository_aggregates_sql_chats_and_handles_rename_del
 }
 
 #[tokio::test]
+async fn sqlite_character_rename_propagates_sql_compensation_rollback_failure() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = open_test_library(temp.path());
+    let chars_dir = temp.path().join("default-user").join("characters");
+    let repo = SqliteCharacterRepository::new(
+        Arc::clone(&lib),
+        chars_dir.clone(),
+        temp.path().join("default-user").join("default_avatar.png"),
+        Arc::new(PassThroughAvatarProcessor),
+    );
+
+    let alpha_card = serde_json::to_string(&json!({
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "name": "Alpha",
+        "data": { "name": "Alpha" }
+    }))
+    .unwrap();
+    repo.create_with_avatar("Alpha", &alpha_card, None, None)
+        .await
+        .expect("create Alpha");
+    let old_png = chars_dir.join("Alpha.png");
+    assert!(old_png.is_file());
+
+    // Install a SQLite trigger that ONLY fires during the rename compensation rollback
+    // (`DELETE FROM characters WHERE avatar = 'Beta.png'`), deterministically failing SQL rollback.
+    lib.with_write(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER trg_fail_beta_rollback
+             BEFORE DELETE ON characters
+             WHEN OLD.avatar = 'Beta.png'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated rollback tx failure');
+             END;",
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("create trigger", e))
+    })
+    .expect("install rollback failure trigger");
+
+    // Block deletion of `Alpha.png` so rename succeeds on SQL + new PNG write and then fails
+    // when deleting `old_path`, exercising the full compensation rollback path.
+    #[cfg(windows)]
+    let blocker = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only, prevents delete
+            .open(&old_png)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&chars_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let err = repo
+        .rename("Alpha", "Beta")
+        .await
+        .expect_err("rename with locked old PNG + failing rollback tx must report both errors");
+
+    #[cfg(windows)]
+    drop(blocker);
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&chars_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Failed to delete old character file"),
+        "missing original delete failure: {msg}"
+    );
+    #[cfg(windows)]
+    assert!(
+        msg.contains("simulated rollback tx failure"),
+        "missing SQL compensation rollback failure context: {msg}"
+    );
+    assert!(old_png.is_file(), "original PNG must remain on disk");
+}
+
+#[tokio::test]
 async fn sqlite_character_rename_avoids_retained_chat_collision_and_rolls_back_png_on_sql_failure()
 {
     let temp = tempfile::tempdir().expect("tempdir");
