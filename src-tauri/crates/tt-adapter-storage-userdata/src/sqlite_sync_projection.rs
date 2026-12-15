@@ -1563,3 +1563,176 @@ fn apply_delete_in_tx(tx: &Transaction<'_>, relative_path: &str) -> Result<(), D
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use tt_adapter_storage_core::commit_stage::PageGeneration;
+    use tt_adapter_storage_core::repositories::SqliteChatRepository;
+    use tt_adapter_storage_core::sqlite::SqliteLibrary;
+    use tt_domain::errors::DomainError;
+    use tt_domain::models::settings::ChatBackupSettings;
+    use tt_ports::repositories::chat_commit_repository::{
+        ChatCommitOperation, ChatCommitRepository, ChatCommitTarget,
+    };
+    use tt_ports::repositories::chat_repository::ChatRepository;
+    use tt_ports::repositories::group_chat_repository::GroupChatRepository;
+    use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedMutation};
+
+    use super::SqliteSyncProjection;
+    use crate::sqlite_migration::import_flat_directory_overlay;
+
+    async fn commit_payload(repo: &SqliteChatRepository, target: ChatCommitTarget, bytes: &[u8]) {
+        let begin = repo
+            .begin(
+                target,
+                ChatCommitOperation::Payload {
+                    force: false,
+                    cold_source: None,
+                },
+            )
+            .await
+            .unwrap();
+        repo.append(&begin.session_id, 0, bytes).await.unwrap();
+        repo.finish(&begin.session_id, bytes.len() as u64)
+            .await
+            .unwrap();
+    }
+
+    fn read_revision(lib: &SqliteLibrary, kind: &str, owner: &str, stem: &str) -> i64 {
+        lib.with_read(|conn| {
+            conn.query_row(
+                "SELECT revision FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                tt_adapter_storage_core::sqlite::rusqlite::params![kind, owner, stem],
+                |r| r.get(0),
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read rev", e))
+        })
+        .expect("read rev")
+    }
+
+    #[tokio::test]
+    async fn shared_chat_upsert_bumps_revision_once_and_invalidates_same_size_cursors() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = SqliteChatRepository::new(
+            Arc::clone(&lib),
+            ChatBackupSettings::default(),
+            Arc::new(PageGeneration::default()),
+            1024 * 1024,
+        );
+        let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+        // Exact equal-byte-length JSONL payloads (same byte_size!) for both character & group chats.
+        let v1 = "{\"chat_metadata\":{\"integrity\":\"id-1\"}}\n{\"name\":\"A\",\"mes\":\"msg-1111\"}\n{\"name\":\"A\",\"mes\":\"msg-2222\"}\n{\"name\":\"A\",\"mes\":\"msg-3333\"}\n";
+        let v2 = "{\"chat_metadata\":{\"integrity\":\"id-1\"}}\n{\"name\":\"A\",\"mes\":\"msg-AAAA\"}\n{\"name\":\"A\",\"mes\":\"msg-BBBB\"}\n{\"name\":\"A\",\"mes\":\"msg-CCCC\"}\n";
+        let v3 = "{\"chat_metadata\":{\"integrity\":\"id-1\"}}\n{\"name\":\"A\",\"mes\":\"msg-XXXX\"}\n{\"name\":\"A\",\"mes\":\"msg-YYYY\"}\n{\"name\":\"A\",\"mes\":\"msg-ZZZZ\"}\n";
+        let v4 = "{\"chat_metadata\":{\"integrity\":\"id-1\"}}\n{\"name\":\"A\",\"mes\":\"msg-9999\"}\n{\"name\":\"A\",\"mes\":\"msg-8888\"}\n{\"name\":\"A\",\"mes\":\"msg-7777\"}\n";
+        assert_eq!(v1.len(), v2.len());
+        assert_eq!(v1.len(), v3.len());
+        assert_eq!(v1.len(), v4.len());
+
+        // 1. Character chat: normal save increments revision by exact +1 (1 -> 2, NOT 3).
+        let char_target = ChatCommitTarget::Character {
+            character_id: "Alice".to_string(),
+            file_name: "story".to_string(),
+        };
+        commit_payload(&repo, char_target.clone(), v1.as_bytes()).await;
+        assert_eq!(read_revision(&lib, "character", "Alice", "story"), 1);
+        commit_payload(&repo, char_target, v2.as_bytes()).await;
+        assert_eq!(read_revision(&lib, "character", "Alice", "story"), 2);
+
+        // Tail cursor issued at rev 2; same-size sync upsert bumps rev -> 3 and MUST invalidate cursor.
+        let char_tail = repo
+            .get_chat_payload_tail_lines("Alice", "story", 1)
+            .await
+            .unwrap();
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/chats/Alice/story.jsonl".to_string(),
+                    bytes: v3.as_bytes().to_vec(),
+                    modified_ms: 2_000,
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(read_revision(&lib, "character", "Alice", "story"), 3);
+        let char_sync_err = repo
+            .get_chat_payload_before_lines("Alice", "story", char_tail.cursor, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(char_sync_err, DomainError::InvalidData(_)));
+
+        // Same-size archive overlay import bumps rev -> 4 and MUST invalidate fresh rev-3 cursor.
+        let char_tail_3 = repo
+            .get_chat_payload_tail_lines("Alice", "story", 1)
+            .await
+            .unwrap();
+        let overlay = tempfile::tempdir().unwrap();
+        fs::create_dir_all(overlay.path().join("default-user/chats/Alice")).unwrap();
+        fs::write(
+            overlay.path().join("default-user/chats/Alice/story.jsonl"),
+            v4,
+        )
+        .unwrap();
+        import_flat_directory_overlay(&lib, overlay.path()).unwrap();
+        assert_eq!(read_revision(&lib, "character", "Alice", "story"), 4);
+        let char_overlay_err = repo
+            .get_chat_payload_before_lines("Alice", "story", char_tail_3.cursor, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(char_overlay_err, DomainError::InvalidData(_)));
+
+        // 2. Group chat: normal save (1 -> 2), same-size sync (2 -> 3), same-size overlay (3 -> 4).
+        let group_target = ChatCommitTarget::Group {
+            chat_id: "party".to_string(),
+        };
+        commit_payload(&repo, group_target.clone(), v1.as_bytes()).await;
+        assert_eq!(read_revision(&lib, "group", "", "party"), 1);
+        commit_payload(&repo, group_target, v2.as_bytes()).await;
+        assert_eq!(read_revision(&lib, "group", "", "party"), 2);
+
+        let group_tail = repo
+            .get_group_chat_payload_tail_lines("party", 1)
+            .await
+            .unwrap();
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/group chats/party.jsonl".to_string(),
+                    bytes: v3.as_bytes().to_vec(),
+                    modified_ms: 2_000,
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(read_revision(&lib, "group", "", "party"), 3);
+        let group_sync_err = repo
+            .get_group_chat_payload_before_lines("party", group_tail.cursor, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(group_sync_err, DomainError::InvalidData(_)));
+
+        let group_tail_3 = repo
+            .get_group_chat_payload_tail_lines("party", 1)
+            .await
+            .unwrap();
+        let overlay2 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(overlay2.path().join("default-user/group chats")).unwrap();
+        fs::write(
+            overlay2.path().join("default-user/group chats/party.jsonl"),
+            v4,
+        )
+        .unwrap();
+        import_flat_directory_overlay(&lib, overlay2.path()).unwrap();
+        assert_eq!(read_revision(&lib, "group", "", "party"), 4);
+        let group_overlay_err = repo
+            .get_group_chat_payload_before_lines("party", group_tail_3.cursor, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(group_overlay_err, DomainError::InvalidData(_)));
+    }
+}

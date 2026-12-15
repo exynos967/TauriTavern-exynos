@@ -660,6 +660,7 @@ pub fn upsert_parsed_chat_in_tx(
                  last_message_date = ?8,
                  last_message_epoch_ms = ?9,
                  byte_size = ?10,
+                 revision = revision + 1,
                  updated_at_ms = ?11
              WHERE id = ?12",
             params![

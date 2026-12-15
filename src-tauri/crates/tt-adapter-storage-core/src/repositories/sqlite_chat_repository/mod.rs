@@ -189,35 +189,24 @@ impl SqliteChatRepository {
         force: bool,
     ) -> Result<i64, DomainError> {
         let parsed = parse_chat_jsonl_records(bytes)?;
-        let existing: Option<(i64, Option<String>, i64)> = tx
+        let existing_integrity: Option<Option<String>> = tx
             .query_row(
-                "SELECT id, integrity, revision FROM chats
+                "SELECT integrity FROM chats
                  WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
                 params![kind, owner_key, stem],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.get(0),
             )
             .optional()
             .map_err(|e| map_sqlite_error("Check existing chat integrity", e))?;
 
-        let next_revision = if let Some((_, existing_integrity, rev)) = &existing {
-            if !force {
-                Self::verify_integrity(existing_integrity.as_deref(), parsed.integrity.as_deref())?;
-            }
-            rev + 1
-        } else {
-            1
-        };
+        if let Some(existing_integrity) = existing_integrity
+            && !force
+        {
+            Self::verify_integrity(existing_integrity.as_deref(), parsed.integrity.as_deref())?;
+        }
 
         let now = now_epoch_ms();
-        let chat_id = upsert_parsed_chat_in_tx(tx, kind, owner_key, stem, &parsed, now)?;
-        if next_revision > 1 {
-            tx.execute(
-                "UPDATE chats SET revision = ?1 WHERE id = ?2",
-                params![next_revision, chat_id],
-            )
-            .map_err(|e| map_sqlite_error("Bump chat revision", e))?;
-        }
-        Ok(chat_id)
+        upsert_parsed_chat_in_tx(tx, kind, owner_key, stem, &parsed, now)
     }
 
     /// O(1) metadata-only update on `chats` header without touching a single row in `chat_messages`.
