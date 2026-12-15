@@ -17,7 +17,7 @@ import { textgen_types } from './textgen-settings.js';
 import { hostPlatform } from './util/host-identity.js';
 import { copyText, isTrueBoolean } from './utils.js';
 import { toUserFacingErrorText } from './util/user-facing-error.js';
-import { onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
+import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 export const SECRET_KEYS = {
     HORDE: 'api_key_horde',
@@ -503,6 +503,9 @@ async function authorizeOpenRouter() {
  * Updates the input data lists for secret keys for autocomplete functionality.
  */
 function updateInputDataLists() {
+    if (!isDrawerHydrated('rm_api_block')) {
+        return;
+    }
     if (hostPlatform() === 'android') {
         for (const [key, inputSelector] of Object.entries(INPUT_MAP)) {
             const inputElements = document.querySelectorAll(inputSelector);

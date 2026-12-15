@@ -679,12 +679,12 @@ function onFeatherlessModelSelect(modelId) {
 
 let featherlessIsGridView = false;  // Default state set to grid view
 
-// Ensure the correct initial view is applied when the page loads
-document.addEventListener('DOMContentLoaded', function () {
+// Ensure the correct initial view is applied when the API drawer hydrates
+onDrawerHydrated('rm_api_block', function () {
     const modelCardBlock = document.getElementById('featherless_model_card_block');
-    modelCardBlock.classList.add('list-view');
-
     const toggleButton = document.getElementById('featherless_model_grid_toggle');
+    if (!modelCardBlock || !toggleButton) return;
+    modelCardBlock.classList.add('list-view');
     toggleButton.setAttribute('aria-pressed', String(featherlessIsGridView));
     toggleButton.addEventListener('click', function () {
         // Toggle between grid and list view
