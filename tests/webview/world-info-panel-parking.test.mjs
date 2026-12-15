@@ -61,6 +61,46 @@ test('a programmatically opened book releases its page and restores without a dr
     expect(list.querySelector('textarea[name="comment"]').value).toBe('Preview title');
 });
 
+test('reversing a close keeps the live lore editor and a completed close releases it', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+    const { setInlineDrawerOpen, toggleInlineDrawer } = await load('scripts/drawers.js');
+    const { initializeCodeMirrorEditor, getMountedCodeMirrorEditor } = await load('scripts/tauri/codemirror-editor.js');
+    initializeCodeMirrorEditor({ codemirror_editor_enabled: true });
+    const entry = { ...structuredClone(wi.newWorldInfoEntryTemplate), uid: 0, content: 'Lore' };
+    const row = await wi.getWorldEntry('Book', { entries: { 0: entry } }, entry);
+    window.document.getElementById('world_popup_entries_list').append(row[0]);
+    const drawer = row[0].querySelector('.inline-drawer');
+    const mounted = new Promise(resolve => {
+        const observer = new window.MutationObserver(() => {
+            const editor = getMountedCodeMirrorEditor(drawer.querySelector('textarea[name="content"]'));
+            if (editor) {
+                observer.disconnect();
+                resolve(editor);
+            }
+        });
+        observer.observe(drawer, { childList: true, subtree: true });
+    });
+    setInlineDrawerOpen(drawer, true);
+    const editor = await mounted;
+    await Promise.resolve();
+    toggleInlineDrawer(drawer, 160);
+    toggleInlineDrawer(drawer, 160);
+    expect(editor.wrapper.isConnected).toBe(true);
+    const closed = new Promise(resolve => drawer.addEventListener('inline-drawer-motion-complete', resolve, { once: true }));
+    toggleInlineDrawer(drawer, 0);
+    await closed;
+    expect(editor.wrapper.isConnected).toBe(false);
+    expect(drawer.querySelector('.world_entry_edit')).toBeNull();
+    setInlineDrawerOpen(drawer, true);
+    expect(drawer.querySelector('textarea[name="content"]').value).toBe('Lore');
+    setInlineDrawerOpen(drawer, false);
+    expect(drawer.querySelector('.world_entry_edit')).toBeNull();
+});
+
 test('closing and reopening the WorldInfo drawer restores the selected page and clamps when entries shrink', async () => {
     const { window, load, startHost, close } = await createFrontend();
     onTestFinished(close);

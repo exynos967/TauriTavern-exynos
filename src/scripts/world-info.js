@@ -3825,8 +3825,6 @@ export async function getWorldEntry(name, data, entry) {
     });
 
     const editOutlet = headerTemplate.find('.inline-drawer-outlet');
-    let drawerInitialized = false;
-    let drawerDestroyTimeout = null;
     let contentEditor = null;
     let contentCommitTimeout = null;
     /** @type {AbortController | null} */
@@ -3835,40 +3833,31 @@ export async function getWorldEntry(name, data, entry) {
         clearTimeout(contentCommitTimeout);
         contentEditor?.flush({ input: true });
     };
-    const destroyContentEditor = () => {
-        contentEditorAbort?.abort();
-        contentEditorAbort = null;
-        commitContent();
-        contentEditor?.destroy();
-        contentEditor = null;
-    };
-
-    headerTemplate.find('.inline-drawer').first().on('inline-drawer-toggle', function (event) {
-        if (event.target !== this) {
-            return;
-        }
-        if (drawerDestroyTimeout) {
-            clearTimeout(drawerDestroyTimeout);
-            drawerDestroyTimeout = null;
-        }
-        const open = event.originalEvent?.detail?.open ?? isInlineDrawerOpen(editOutlet.closest('.inline-drawer').get(0));
-        if (!open) {
-            destroyContentEditor();
-            drawerDestroyTimeout = setTimeout(() => {
-                // Drawer was reopened, so we don't destroy it
-                if (isInlineDrawerOpen(editOutlet.closest('.inline-drawer').get(0))) {
-                    return;
-                }
-                destroyContentEditor();
-                drawerInitialized = false;
-                clearEntryList(editOutlet);
-                drawerDestroyTimeout = null;
-            }, debounce_timeout.relaxed);
-        } else if (!drawerInitialized) {
-            drawerInitialized = true;
-            addEditorDrawerContent();
+    const drawer = headerTemplate.find('.inline-drawer').first();
+    drawer.on('inline-drawer-toggle', function (event) {
+        if (event.target !== this) return;
+        const open = event.originalEvent?.detail?.open;
+        if (open ?? isInlineDrawerOpen(this)) {
+            if (!contentEditorAbort) addEditorDrawerContent();
+            else contentEditor?.requestMeasure();
+        } else if (open === false) {
+            // Animated closes can reverse before the outlet disappears.
+            commitContent();
+        } else {
+            releaseEditor();
         }
     });
+    drawer.on('inline-drawer-motion-complete', function (event) {
+        if (event.target === this && !isInlineDrawerOpen(this)) releaseEditor();
+    });
+
+    function releaseEditor() {
+        contentEditorAbort?.abort();
+        contentEditorAbort = null;
+        clearTimeout(contentCommitTimeout);
+        clearEntryList(editOutlet);
+        contentEditor = null;
+    }
 
     function addEditorDrawerContent() {
         const editTemplate = WI_ENTRY_EDIT_TEMPLATE.clone();
@@ -4183,7 +4172,6 @@ export async function getWorldEntry(name, data, entry) {
 
         editTemplate.find('.inline-drawer-content').css('display', 'none');
         editOutlet.append(editTemplate);
-        contentEditorAbort?.abort();
         const mountController = new AbortController();
         contentEditorAbort = mountController;
         void mountCodeMirrorEditor(contentInput[0], {
