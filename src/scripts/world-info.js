@@ -2940,15 +2940,13 @@ function verifyWorldInfoSearchSortRule() {
  * @param {any} value - The value to be set.
  */
 export function setWIOriginalDataValue(data, uid, key, value) {
-    if (data.originalData && Array.isArray(data.originalData.entries)) {
-        let originalEntry = data.originalData.entries.find(x => x.uid === uid);
+    const original = getOriginalWorldEntry(data, uid);
+    if (original) setValueByPath(original, key, value);
+}
 
-        if (!originalEntry) {
-            return;
-        }
-
-        setValueByPath(originalEntry, key, value);
-    }
+function getOriginalWorldEntry(data, uid) {
+    const entries = data.originalData?.entries;
+    return Array.isArray(entries) ? entries.find(entry => entry.uid === uid) : undefined;
 }
 
 /**
@@ -3349,33 +3347,6 @@ function handleCharacterFilterChangeHelper({ characterFilter, data, entry, name 
 }
 
 /**
- * Helper to handle probability input.
- * @param {object} params - Parameters for handling probability input.
- * @param {JQuery<HTMLElement>} params.probabilityInput - The input element for probability.
- * @param {object} params.data - The data object containing entries.
- * @param {object} params.entry - The entry object to update.
- * @param {string} params.name - The name of the world info to save changes to.
- */
-function handleProbabilityInputHelper({ probabilityInput, data, entry, name }) {
-    probabilityInput.data('uid', entry.uid);
-    probabilityInput.on('input', async function (_, { noSave = false } = {}) {
-        const uid = $(this).data('uid');
-        const value = Number($(this).val());
-        data.entries[uid].probability = !isNaN(value) ? value : null;
-        if (data.entries[uid].probability !== null) {
-            data.entries[uid].probability = Math.min(100, Math.max(0, data.entries[uid].probability));
-            if (data.entries[uid].probability !== value) {
-                $(this).val(data.entries[uid].probability);
-            }
-        }
-        setWIOriginalDataValue(data, uid, 'extensions.probability', data.entries[uid].probability);
-        !noSave && await saveWorldInfo(name, data);
-    });
-    probabilityInput.val(entry.probability).trigger('input', { noSave: true });
-    probabilityInput.css('width', 'calc(3em + 15px)');
-}
-
-/**
  * Helper to handle probability toggle.
  * @param {object} params - Parameters for handling probability toggle.
  * @param {JQuery<HTMLElement>} params.probabilityToggle - The toggle element for probability.
@@ -3460,45 +3431,79 @@ function handleNumberInputHelper({ inputElem, entry, entryKey, data, name, min, 
 }
 
 /**
- * Helper to handle tri-state selector for constant/normal/vectorized.
- * @param {object} params - Parameters for handling the entry state selector.
- * @param {JQuery<HTMLElement>} params.entryStateSelector - The select element for entry state.
- * @param {object} params.entry - The entry object containing the state.
- * @param {object} params.data - The data object containing entries.
- * @param {string} params.name - The name of the world info to save changes to.
+ * The detached row and later edits share the same normalization and original-card mapping.
+ * Initialize directly: synthetic input events would walk the whole row once per field.
  */
-function handleEntryStateSelectorHelper({ entryStateSelector, entry, data, name }) {
-    entryStateSelector.data('uid', entry.uid);
-    entryStateSelector.on('click', function (event) {
-        event.stopPropagation();
-    });
-    entryStateSelector.on('input', async function (_, { noSave = false } = {}) {
-        const uid = entry.uid;
-        const value = $(this).val();
-        switch (value) {
-            case 'constant':
-                data.entries[uid].constant = true;
-                data.entries[uid].vectorized = false;
-                setWIOriginalDataValue(data, uid, 'constant', true);
-                setWIOriginalDataValue(data, uid, 'extensions.vectorized', false);
+function bindWorldEntryHeader(template, name, data, entry) {
+    const { uid } = entry;
+    const fields = template[0].querySelector('.world_entry_form').elements;
+    const { comment, order, probability, depth, position, entryStateSelector } = fields;
+    setCommentPlaceholder(entry.key.join(', '), $(comment));
+    comment.value = entry.comment ?? '';
+    order.value = entry.order ?? '';
+    probability.value = entry.probability ?? '';
+    depth.value = entry.depth ?? '';
+    if (entry.position === undefined) entry.position = 0;
+    const role = entry.position === world_info_position.atDepth ? String(entry.role ?? extension_prompt_roles.SYSTEM) : '';
+    const option = position.querySelector(`option[value="${entry.position}"][data-role="${role}"]`);
+    if (option) option.selected = true;
+    entryStateSelector.value = entry.constant === true ? 'constant' : entry.vectorized === true ? 'vectorized' : 'normal';
+
+    function apply(input, original) {
+        const { value } = input;
+        const current = data.entries[uid];
+        function set(key, next) {
+            current[key] = next;
+            if (original) setValueByPath(original, originalWIDataKeyMap[key], next);
+        }
+
+        switch (input) {
+            case comment:
+                set('comment', value);
                 break;
-            case 'normal':
-                data.entries[uid].constant = false;
-                data.entries[uid].vectorized = false;
-                setWIOriginalDataValue(data, uid, 'constant', false);
-                setWIOriginalDataValue(data, uid, 'extensions.vectorized', false);
+            case order:
+            case depth:
+                // Number inputs expose invalid values as an empty string, which historically means zero.
+                set(input === order ? 'order' : 'depth', Number(value));
                 break;
-            case 'vectorized':
-                data.entries[uid].constant = false;
-                data.entries[uid].vectorized = true;
-                setWIOriginalDataValue(data, uid, 'constant', false);
-                setWIOriginalDataValue(data, uid, 'extensions.vectorized', true);
+            case probability: {
+                const number = Number(value);
+                const percent = Math.min(100, Math.max(0, number));
+                if (percent !== number) input.value = percent;
+                set('probability', percent);
+                break;
+            }
+            case position: {
+                const atDepth = Number(value) === world_info_position.atDepth;
+                depth.disabled = !atDepth;
+                depth.style.visibility = atDepth ? 'visible' : 'hidden';
+                set('position', Number(value) || 0);
+                set('role', atDepth ? Number(input.selectedOptions[0].dataset.role) : null);
+                if (original) original.position = current.position === 0 ? 'before_char' : 'after_char';
+                break;
+            }
+            case entryStateSelector:
+                if (value === 'constant' || value === 'normal' || value === 'vectorized') {
+                    set('constant', value === 'constant');
+                    set('vectorized', value === 'vectorized');
+                }
                 break;
         }
-        !noSave && await saveWorldInfo(name, data);
+    }
+
+    const controls = [comment, order, probability, depth, position, entryStateSelector];
+    const original = getOriginalWorldEntry(data, uid);
+    for (const control of controls) {
+        if (control !== position || option) apply(control, original);
+    }
+    updatePosOrdDisplayHelper({ template, data, uid });
+    $([position, entryStateSelector]).on('click', event => event.stopPropagation());
+    $(controls).data('uid', uid).on('input', async function (_, { noSave = false, skipReset = false } = {}) {
+        apply(this, getOriginalWorldEntry(data, uid));
+        if (this === comment && !skipReset) fitTitles([comment]);
+        if (this === position || this === order) updatePosOrdDisplayHelper({ template, data, uid });
+        if (!noSave) await saveWorldInfo(name, data);
     });
-    const entryState = () => entry.constant === true ? 'constant' : entry.vectorized === true ? 'vectorized' : 'normal';
-    entryStateSelector.find(`option[value=${entryState()}]`).prop('selected', true).trigger('input', { noSave: true });
 }
 
 /**
@@ -3511,21 +3516,22 @@ function handleEntryStateSelectorHelper({ entryStateSelector, entry, data, name 
  * @param {JQuery<HTMLElement>} params.template - The template element for the entry.
  */
 function handleEntryKillSwitchHelper({ entryKillSwitch, entry, data, name, template }) {
+    function showActive(active) {
+        template.toggleClass('disabledWIEntry', !active);
+        entryKillSwitch.toggleClass('fa-toggle-off', !active);
+        entryKillSwitch.toggleClass('fa-toggle-on', active);
+    }
+
     entryKillSwitch.data('uid', entry.uid);
     entryKillSwitch.on('click', async function () {
         const uid = entry.uid;
         data.entries[uid].disable = !data.entries[uid].disable;
         const isActive = !data.entries[uid].disable;
         setWIOriginalDataValue(data, uid, 'enabled', isActive);
-        template.toggleClass('disabledWIEntry', !isActive);
-        entryKillSwitch.toggleClass('fa-toggle-off', !isActive);
-        entryKillSwitch.toggleClass('fa-toggle-on', isActive);
+        showActive(isActive);
         await saveWorldInfo(name, data);
     });
-    const isActive = !entry.disable;
-    template.toggleClass('disabledWIEntry', !isActive);
-    entryKillSwitch.toggleClass('fa-toggle-off', !isActive);
-    entryKillSwitch.toggleClass('fa-toggle-on', isActive);
+    showActive(!entry.disable);
 }
 
 /**
@@ -3554,82 +3560,7 @@ export async function getWorldEntry(name, data, entry) {
 
     if (typeof power_user.wi_key_input_plaintext === 'undefined') power_user.wi_key_input_plaintext = true;
 
-    // Comment
-    const commentInput = headerTemplate.find('textarea[name="comment"]');
-
-    //Update the commentInput's placeholder.
-    const keys = entry.key.join(', ');
-    setCommentPlaceholder(keys, commentInput);
-
-    commentInput.data('uid', entry.uid);
-    commentInput.on('input', async function (_, { skipReset = false, noSave = false } = {}) {
-        const uid = $(this).data('uid');
-        const value = $(this).val();
-        !skipReset && fitTitles([this]);
-        data.entries[uid].comment = value;
-        setWIOriginalDataValue(data, uid, 'comment', data.entries[uid].comment);
-        !noSave && await saveWorldInfo(name, data);
-    });
-    commentInput.val(entry.comment).trigger('input', { skipReset: true, noSave: true });
-
-    // Order
-    const orderInput = headerTemplate.find('input[name="order"]');
-    orderInput.data('uid', entry.uid);
-    orderInput.on('input', async function (_, { noSave = false } = {}) {
-        const uid = $(this).data('uid');
-        const value = Number($(this).val());
-        data.entries[uid].order = !isNaN(value) ? value : 0;
-        updatePosOrdDisplayHelper({ template: headerTemplate, data, uid });
-        setWIOriginalDataValue(data, uid, 'insertion_order', data.entries[uid].order);
-        !noSave && await saveWorldInfo(name, data);
-    });
-    orderInput.val(entry.order).trigger('input', { noSave: true });
-    orderInput.css('width', 'calc(3em + 15px)');
-
-    // Probability
-    handleProbabilityInputHelper({ probabilityInput: headerTemplate.find('input[name="probability"]'), data, entry, name });
-
-    // Depth
-    handleNumberInputHelper({
-        inputElem: headerTemplate.find('input[name="depth"]'),
-        entry, entryKey: 'depth', data, name, min: 0, max: MAX_SCAN_DEPTH, clamp: false,
-    });
-    headerTemplate.find('input[name="depth"]').css('width', 'calc(3em + 15px)');
-
-    // Position
-    if (entry.position === undefined) entry.position = 0;
-    const positionInput = headerTemplate.find('select[name="position"]');
-    positionInput.data('uid', entry.uid);
-    positionInput.on('click', e => e.stopPropagation());
-    positionInput.on('input', async function (_, { noSave = false } = {}) {
-        const uid = $(this).data('uid');
-        const value = Number($(this).val());
-        data.entries[uid].position = !isNaN(value) ? value : 0;
-        const depthInput = headerTemplate.find('input[name="depth"]');
-        if (value === world_info_position.atDepth) {
-            depthInput.prop('disabled', false);
-            depthInput.css('visibility', 'visible');
-            const role = Number($(this).find(':selected').data('role'));
-            data.entries[uid].role = role;
-        } else {
-            depthInput.prop('disabled', true);
-            depthInput.css('visibility', 'hidden');
-            data.entries[uid].role = null;
-        }
-        updatePosOrdDisplayHelper({ template: headerTemplate, data, uid });
-        setWIOriginalDataValue(data, uid, 'position', data.entries[uid].position == 0 ? 'before_char' : 'after_char');
-        setWIOriginalDataValue(data, uid, 'extensions.position', data.entries[uid].position);
-        setWIOriginalDataValue(data, uid, 'extensions.role', data.entries[uid].role);
-        !noSave && await saveWorldInfo(name, data);
-    });
-    const roleValue = entry.position === world_info_position.atDepth ? String(entry.role ?? extension_prompt_roles.SYSTEM) : '';
-    headerTemplate.find(`select[name="position"] option[value="${entry.position}"][data-role="${roleValue}"]`).prop('selected', true).trigger('input', { noSave: true });
-
-    // Tri-state selector
-    handleEntryStateSelectorHelper({
-        entryStateSelector: headerTemplate.find('select[name="entryStateSelector"]'),
-        entry, data, name,
-    });
+    bindWorldEntryHeader(headerTemplate, name, data, entry);
 
     // Kill switch
     handleEntryKillSwitchHelper({

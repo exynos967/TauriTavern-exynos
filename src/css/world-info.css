@@ -274,6 +274,10 @@
     width: var(--wi-position-width);
 }
 
+.world_entry .WIEnteryHeaderControls input[type="number"] {
+    width: calc(3em + 15px);
+}
+
 #WIEntryHeaderTitlesPC {
     flex-wrap: nowrap;
 }

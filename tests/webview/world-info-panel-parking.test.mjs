@@ -18,7 +18,10 @@ test('editing a reattached lorebook does not overwrite changes made while detach
         saved = JSON.parse(init.body).data;
         return new window.Response('{}');
     };
-    const data = { entries: { 0: { ...structuredClone(worldInfo.newWorldInfoEntryTemplate), uid: 0, content: 'original' } } };
+    const data = {
+        entries: { 0: { ...structuredClone(worldInfo.newWorldInfoEntryTemplate), uid: 0, content: 'original', position: 4, role: 2, probability: 120 } },
+        originalData: { entries: [{ uid: 0, extensions: { custom: true } }] },
+    };
     worldInfo.worldInfoCache.set('Book', data);
     await waitForPagination(() => worldInfo.showWorldEditor('Book'));
 
@@ -31,12 +34,22 @@ test('editing a reattached lorebook does not overwrite changes made while detach
     await waitForPagination(() => worldInfo.showWorldEditor('Book'));
     parent.appendChild(list);
 
+    const position = list.querySelector('select[name="position"]');
+    expect(position.selectedOptions[0].dataset.role).toBe('2');
+    expect(list.querySelector('input[name="probability"]').value).toBe('100');
+    await $(position).val('0').triggerHandler('input');
+    expect(list.querySelector('input[name="depth"]').disabled).toBe(true);
+    await $(list).find('select[name="entryStateSelector"]').val('vectorized').triggerHandler('input');
     const order = window.document.querySelector('#world_popup_entries_list input[name="order"]');
     order.value = '101';
     await $(order).triggerHandler('input');
     await worldInfo.flushWorldInfoSaves();
     expect(saved.entries[0].content).toBe('external update');
     expect(saved.entries[0].order).toBe(101);
+    expect(saved.originalData.entries[0]).toMatchObject({
+        insertion_order: 101, position: 'before_char', constant: false,
+        extensions: { custom: true, position: 0, role: null, probability: 100, vectorized: true },
+    });
 });
 
 test('a programmatically opened book releases its page and restores without a dropdown selection', async () => {
