@@ -2253,7 +2253,10 @@ function teardownWorldEditorSurface({ bindNullHandlers = false, hideList = false
     if (typeof worldEntriesList.sortable === 'function' && worldEntriesList.sortable('instance') !== undefined) {
         worldEntriesList.sortable('destroy');
     }
-    $('#world_info_pagination').empty();
+    const pagination = $('#world_info_pagination');
+    if (pagination.data('pagination')?.initialized) {
+        pagination.pagination('destroy').removeData('pagination');
+    }
     unbindWorldEditorToolbarHandlers(bindNullHandlers);
     if (hideList) {
         worldEntriesList.hide();

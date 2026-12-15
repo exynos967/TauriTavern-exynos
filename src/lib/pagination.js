@@ -534,7 +534,8 @@
         if (this.callHook('beforeDestroy') === false) return;
 
         this.model.el.remove();
-        container.off();
+        // The host and extensions can own other handlers on this same container.
+        unbindPaginationEvents(container);
 
         // Remove style element
         $('#paginationjs-style').remove();
@@ -1213,15 +1214,17 @@
     }
   }
 
-  // uninstall plugin
-  function uninstallPlugin(target) {
+  function unbindPaginationEvents(target) {
     var events = ['go', 'previous', 'next', 'first', 'last', 'disable', 'enable', 'refresh', 'show', 'hide', 'destroy'];
 
-    // off all events
     $.each(events, function(index, value) {
       target.off(eventPrefix + value);
     });
+  }
 
+  // uninstall plugin
+  function uninstallPlugin(target) {
+    unbindPaginationEvents(target);
     // reset pagination data
     target.data('pagination', {});
 

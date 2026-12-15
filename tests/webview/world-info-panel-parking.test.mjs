@@ -54,9 +54,15 @@ test('a programmatically opened book releases its page and restores without a dr
     } });
     await render(() => wi.showWorldEditor('Preview'));
     expect(list.querySelector('.world_entry')).not.toBeNull();
+    const pagination = window.jQuery('#world_info_pagination');
+    let extensionEvents = 0;
+    pagination.on('click.extension', () => extensionEvents++);
     drawer.classList.replace('openDrawer', 'closedDrawer');
     await new Promise(resolve => window.queueMicrotask(resolve));
     expect(list.childElementCount).toBe(0);
+    expect(pagination.data('pagination')?.currentPageData).toBeUndefined();
+    pagination.triggerHandler('click');
+    expect(extensionEvents).toBe(1);
     await render(() => drawer.classList.replace('closedDrawer', 'openDrawer'));
     expect(list.querySelector('textarea[name="comment"]').value).toBe('Preview title');
 });
