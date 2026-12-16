@@ -668,7 +668,7 @@ fn publish_sqlite_with_rollback_impl(
             &previous_db,
             &state_path,
             had_previous,
-            false,
+            true,
             data_root,
             local_applied,
             finalize,
@@ -1027,8 +1027,10 @@ mod tests {
         let staged = temp.path().join("staged.db");
         std::fs::write(&staged, b"candidate-db-bytes").unwrap();
 
+        let closed = std::sync::Arc::new(AtomicBool::new(false));
         let reopen_calls = std::sync::Arc::new(AtomicUsize::new(0));
         let quarantined = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let cl = std::sync::Arc::clone(&closed);
         let rc = std::sync::Arc::clone(&reopen_calls);
         let q = std::sync::Arc::clone(&quarantined);
         let finalize = move |_: &Path, phase: ImportedStoragePhase<'_>| match phase {
@@ -1041,7 +1043,10 @@ mod tests {
                     Err(DomainError::InternalError("reopen previous failed".into()))
                 }
             }
-            ImportedStoragePhase::CloseForRollback => Ok(()),
+            ImportedStoragePhase::CloseForRollback => {
+                cl.store(true, Ordering::SeqCst);
+                Ok(())
+            }
             ImportedStoragePhase::QuarantineWrites(reason) => {
                 *q.lock().unwrap() = Some(reason.to_string());
                 Ok(())
@@ -1063,6 +1068,7 @@ mod tests {
         .expect_err("must propagate reopen error");
         let msg = err.to_string();
         assert!(swap_started);
+        assert!(closed.load(Ordering::SeqCst));
         assert!(msg.contains("candidate corrupt"), "got: {msg}");
         assert!(msg.contains("reopen previous failed"), "got: {msg}");
         assert!(quarantined.lock().unwrap().is_some());
