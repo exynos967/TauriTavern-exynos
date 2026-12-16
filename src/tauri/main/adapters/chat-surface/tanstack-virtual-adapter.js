@@ -167,8 +167,18 @@ export function createTanStackVirtualAdapter({
 
     /** @type {import('@tanstack/virtual-core').VirtualizerOptions<HTMLElement, HTMLElement>['scrollToFn']} */
     const trackedScrollToFn = (offset, options, instance) => {
-        pendingProgrammaticOffset = offset + (options.adjustments ?? 0);
+        const before = root.scrollTop;
         scrollToFn(offset, options, instance);
+        const after = root.scrollTop;
+        // Record the browser's actual clamped offset (skipping no-ops) and drop non-smooth
+        // `scrollState` so >1.01px fractional-DPI clamping cannot trap TanStack's 5s rAF loop.
+        if (after !== before) {
+            pendingProgrammaticOffset = after;
+        }
+        const rawInstance = /** @type {any} */ (instance);
+        if (rawInstance?.scrollState && rawInstance.scrollState.behavior !== 'smooth') {
+            rawInstance.scrollState = null;
+        }
     };
 
     /**
@@ -244,7 +254,7 @@ export function createTanStackVirtualAdapter({
                 }
                 onGeometryChange(Object.freeze({
                     scrolling: _instance.isScrolling,
-                    programmatic: Boolean(_instance.scrollState) || matchedProgrammaticWrite,
+                    programmatic: matchedProgrammaticWrite || _instance.scrollState?.behavior === 'smooth',
                 }));
             },
         };
@@ -413,7 +423,7 @@ export function createTanStackVirtualAdapter({
         virtualizer.scrollToEnd({ behavior: 'auto' });
         const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
         if (maxTop - root.scrollTop > 0) {
-            scrollToFn(maxTop, { behavior: 'auto' }, virtualizer);
+            trackedScrollToFn(maxTop, { behavior: 'auto' }, virtualizer);
         }
         virtualizer.scrollOffset = root.scrollTop;
     }

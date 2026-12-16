@@ -58,10 +58,9 @@ export function createBoundedChatSurface({
             if (committing || state === 'inactive' || state === 'bootstrapping' || state === 'jumping' || state === 'faulted' || state === 'disposed') {
                 return;
             }
-            if (change.scrolling && !change.programmatic) {
-                state = 'gesture-scrolling';
-            } else if (!change.programmatic) {
-                followingTail = virtual.isAtEnd();
+            if (!change.programmatic) {
+                if (change.scrolling) state = 'gesture-scrolling';
+                followingTail = change.scrolling ? followingTail && virtual.isAtEnd() : virtual.isAtEnd();
             }
             scheduleGeometryCommit();
         },

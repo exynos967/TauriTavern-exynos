@@ -39,7 +39,8 @@ export function createChatScrollAdapter(root, { animateTop } = {}) {
                 throw new TypeError('ChatSurface virtual scroll requires finite offsets');
             }
             const top = offset + adjustments;
-            root.scrollTo(behavior === undefined ? { top } : { top, behavior });
+            // CSS `scroll-behavior: smooth` animates `'auto'`; virtualizer jumps must stay synchronous unless `'smooth'` is requested.
+            root.scrollTo({ top, behavior: behavior === 'smooth' ? 'smooth' : 'instant' });
         },
         /** @param {number} top @param {number} duration */
         animateTop(top, duration) {
