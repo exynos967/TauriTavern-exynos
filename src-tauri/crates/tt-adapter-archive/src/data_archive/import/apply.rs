@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use tt_domain::errors::DomainError;
 use tt_domain::models::data_archive::{DataArchiveImportFailure, DataArchiveLocalMutationSummary};
 use tt_ports::database::{
-    SQLITE_IMPORT_CANDIDATE_FILE, SQLITE_IMPORT_PREVIOUS_FILE, SQLITE_IMPORT_STATE_FILE,
-    is_sqlite_import_recovery_file,
+    SQLITE_CLEANUP_CLAIMS_DIR, SQLITE_IMPORT_CANDIDATE_FILE, SQLITE_IMPORT_PREVIOUS_FILE,
+    SQLITE_IMPORT_STATE_FILE, is_sqlite_import_recovery_file,
 };
 
 use crate::archive_executor::ImportedStoragePhase;
@@ -32,7 +32,7 @@ pub(super) fn reject_sqlite_import_recovery_conflicts(
     if staged_private.is_dir() {
         for entry in read_directory_sorted(&staged_private)? {
             if let Some(name) = entry.file_name().to_str()
-                && is_sqlite_import_recovery_file(name)
+                && (is_sqlite_import_recovery_file(name) || name == SQLITE_CLEANUP_CLAIMS_DIR)
             {
                 return Err(DomainError::InvalidData(format!(
                     "Refusing to apply archive containing forbidden SQLite import recovery artifact '_tauritavern/{name}'"
@@ -107,6 +107,11 @@ fn apply_directory_recursive(
         let target_path = target_directory.join(entry.file_name());
 
         if file_type.is_dir() {
+            if target_directory.file_name().and_then(|n| n.to_str()) == Some("_tauritavern")
+                && entry.file_name().to_str() == Some(SQLITE_CLEANUP_CLAIMS_DIR)
+            {
+                continue;
+            }
             if target_directory == database_root {
                 replace_database_directory(
                     &source_path,
@@ -144,7 +149,11 @@ fn apply_directory_recursive(
             && target_directory.file_name().and_then(|n| n.to_str()) == Some("_tauritavern")
             && (matches!(
                 name,
-                "library.db" | "library.db-wal" | "library.db-shm" | "library.db-journal"
+                "library.db"
+                    | "library.db-wal"
+                    | "library.db-shm"
+                    | "library.db-journal"
+                    | SQLITE_CLEANUP_CLAIMS_DIR
             ) || is_sqlite_import_recovery_file(name))
         {
             continue;

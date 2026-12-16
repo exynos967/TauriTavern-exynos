@@ -59,9 +59,10 @@ pub(super) fn target_relative_path(
     if let (Some(std::path::Component::Normal(first)), Some(std::path::Component::Normal(second))) =
         (comps.next(), comps.next())
         && first == "_tauritavern"
-        && second
-            .to_str()
-            .is_some_and(tt_ports::database::is_sqlite_import_recovery_file)
+        && second.to_str().is_some_and(|name| {
+            tt_ports::database::is_sqlite_import_recovery_file(name)
+                || name == tt_ports::database::SQLITE_CLEANUP_CLAIMS_DIR
+        })
     {
         return None;
     }

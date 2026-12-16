@@ -39,6 +39,9 @@ pub trait PrimaryStorageMaintenance: Send + Sync {
 pub const SQLITE_IMPORT_CANDIDATE_FILE: &str = "library.db.import-candidate";
 pub const SQLITE_IMPORT_PREVIOUS_FILE: &str = "library.db.import-prev";
 pub const SQLITE_IMPORT_STATE_FILE: &str = "library.db.import-state.json";
+/// Staging directory inside `<data_root>/_tauritavern/` holding atomically claimed
+/// migrated flat files while their SHA-256 fingerprints are verified before deletion.
+pub const SQLITE_CLEANUP_CLAIMS_DIR: &str = ".cleanup-claims";
 
 /// Returns `true` for local-only two-phase SQLite archive publish/recovery files
 /// under `<data_root>/_tauritavern/` that must never be exported into archives or

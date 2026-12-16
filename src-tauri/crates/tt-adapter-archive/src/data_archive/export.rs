@@ -437,7 +437,11 @@ fn is_sqlite_transient_or_backup_entry(relative_path: &Path) -> bool {
         [private, entry, ..] if private == "_tauritavern" => {
             matches!(
                 entry.as_str(),
-                "library.db-wal" | "library.db-shm" | "library.db-journal" | ".staging"
+                "library.db-wal"
+                    | "library.db-shm"
+                    | "library.db-journal"
+                    | ".staging"
+                    | tt_ports::database::SQLITE_CLEANUP_CLAIMS_DIR
             ) || entry.starts_with("legacy-flat-backup-")
                 || tt_ports::database::is_sqlite_import_recovery_file(entry.as_str())
         }
@@ -518,19 +522,27 @@ mod tests {
     #[test]
     fn full_data_export_excludes_sqlite_import_recovery_files() {
         use tt_ports::database::{
-            SQLITE_IMPORT_CANDIDATE_FILE, SQLITE_IMPORT_PREVIOUS_FILE, SQLITE_IMPORT_STATE_FILE,
+            SQLITE_CLEANUP_CLAIMS_DIR, SQLITE_IMPORT_CANDIDATE_FILE, SQLITE_IMPORT_PREVIOUS_FILE,
+            SQLITE_IMPORT_STATE_FILE,
         };
 
         let temp = tempfile::tempdir().expect("tempdir");
         let data_root = temp.path().join("source");
         let private_root = data_root.join("_tauritavern");
-        fs::create_dir_all(&private_root).unwrap();
+        fs::create_dir_all(private_root.join(SQLITE_CLEANUP_CLAIMS_DIR)).unwrap();
         fs::create_dir_all(data_root.join("default-user")).unwrap();
         fs::write(private_root.join("library.db"), b"live").unwrap();
         fs::write(private_root.join(SQLITE_IMPORT_STATE_FILE), b"{}").unwrap();
         fs::write(private_root.join(SQLITE_IMPORT_PREVIOUS_FILE), b"prev").unwrap();
         fs::write(private_root.join(SQLITE_IMPORT_CANDIDATE_FILE), b"cand").unwrap();
         fs::write(private_root.join("library.db.import-candidate-wal"), b"wal").unwrap();
+        fs::write(
+            private_root
+                .join(SQLITE_CLEANUP_CLAIMS_DIR)
+                .join("abc.claim"),
+            b"claimed",
+        )
+        .unwrap();
 
         let output_path = temp.path().join("full.zip");
         run_export_data_archive(
@@ -553,6 +565,7 @@ mod tests {
             SQLITE_IMPORT_PREVIOUS_FILE,
             SQLITE_IMPORT_CANDIDATE_FILE,
             "library.db.import-candidate-wal",
+            "abc.claim",
         ] {
             assert!(
                 !names.iter().any(|n| n.ends_with(forbidden)),

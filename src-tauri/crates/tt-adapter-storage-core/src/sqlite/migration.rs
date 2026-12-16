@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-use std::io::{ErrorKind, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -18,6 +18,7 @@ use tt_contracts::settings::{
     APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
 };
 use tt_domain::errors::DomainError;
+use tt_ports::database::SQLITE_CLEANUP_CLAIMS_DIR;
 
 use super::{SqliteLibrary, map_sqlite_error, now_epoch_ms};
 
@@ -1920,34 +1921,316 @@ pub fn validate_relative_cleanup_path(rel: &str) -> Result<PathBuf, DomainError>
     Ok(normalized)
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CleanupClaimMetadata {
+    relative_path: String,
+}
+
+fn remove_file_if_exists(path: &Path, context: &str) -> Result<(), DomainError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DomainError::InternalError(format!(
+            "{context} {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn remove_dir_if_empty(dir: &Path, context: &str) -> Result<(), DomainError> {
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                || error.kind() == ErrorKind::DirectoryNotEmpty
+                || error.raw_os_error() == Some(145) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(DomainError::InternalError(format!(
+            "{context} {}: {error}",
+            dir.display()
+        ))),
+    }
+}
+
+fn write_claim_metadata_durable(meta_path: &Path, relative_path: &str) -> Result<(), DomainError> {
+    let payload = serde_json::to_vec(&CleanupClaimMetadata {
+        relative_path: relative_path.to_string(),
+    })
+    .map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to serialize cleanup claim metadata: {error}"
+        ))
+    })?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(meta_path)
+        .map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to create cleanup claim metadata {}: {error}",
+                meta_path.display()
+            ))
+        })?;
+    if let Err(error) = file.write_all(&payload).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(meta_path);
+        return Err(DomainError::InternalError(format!(
+            "Failed to persist cleanup claim metadata {}: {error}",
+            meta_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Restores a claimed file back to `target_path` WITHOUT ever overwriting an existing
+/// entry at `target_path`. Returns `Ok(true)` if restored (and `claim_path` removed),
+/// or `Ok(false)` if `target_path` already exists (leaving both files untouched).
+fn restore_claimed_file_no_overwrite(
+    claim_path: &Path,
+    target_path: &Path,
+) -> Result<bool, DomainError> {
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to create parent directory {} while restoring claimed file: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    match fs::hard_link(claim_path, target_path) {
+        Ok(()) => {
+            remove_file_if_exists(claim_path, "Failed to remove restored cleanup claim")?;
+            Ok(true)
+        }
+        Err(error)
+            if error.kind() == ErrorKind::AlreadyExists
+                || (error.kind() == ErrorKind::PermissionDenied
+                    && target_path.symlink_metadata().is_ok()) =>
+        {
+            Ok(false)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::Unsupported | ErrorKind::CrossesDevices
+            ) =>
+        {
+            let mut dst = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target_path)
+            {
+                Ok(file) => file,
+                Err(open_err)
+                    if open_err.kind() == ErrorKind::AlreadyExists
+                        || (open_err.kind() == ErrorKind::PermissionDenied
+                            && target_path.symlink_metadata().is_ok()) =>
+                {
+                    return Ok(false);
+                }
+                Err(open_err) => {
+                    return Err(DomainError::InternalError(format!(
+                        "Failed to restore claimed file {} to {}: {open_err}",
+                        claim_path.display(),
+                        target_path.display()
+                    )));
+                }
+            };
+            let mut src = File::open(claim_path).map_err(|open_err| {
+                let _ = fs::remove_file(target_path);
+                DomainError::InternalError(format!(
+                    "Failed to open claimed file {} for restore: {open_err}",
+                    claim_path.display()
+                ))
+            })?;
+            if let Err(copy_err) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+                drop(src);
+                drop(dst);
+                let _ = fs::remove_file(target_path);
+                return Err(DomainError::InternalError(format!(
+                    "Failed to copy claimed file {} back to {}: {copy_err}",
+                    claim_path.display(),
+                    target_path.display()
+                )));
+            }
+            drop(src);
+            drop(dst);
+            remove_file_if_exists(claim_path, "Failed to remove restored cleanup claim")?;
+            Ok(true)
+        }
+        Err(error) => Err(DomainError::InternalError(format!(
+            "Failed to restore claimed file {} to {}: {error}",
+            claim_path.display(),
+            target_path.display()
+        ))),
+    }
+}
+
+fn files_have_identical_bytes(a: &Path, b: &Path) -> bool {
+    let (Ok(meta_a), Ok(meta_b)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
+        return false;
+    }
+    match (fs::read(a), fs::read(b)) {
+        (Ok(bytes_a), Ok(bytes_b)) => bytes_a == bytes_b,
+        _ => false,
+    }
+}
+
+/// Recovers any leftover atomic cleanup claims from a prior interrupted run before
+/// claiming new files. Never deletes unknown or unverified claims and never overwrites
+/// a different file now occupying the original path.
+fn recover_interrupted_cleanup_claims(
+    data_root: &Path,
+    claims_dir: &Path,
+    conflicted_rels: &mut BTreeSet<String>,
+    conflicts: &mut Vec<String>,
+) -> Result<(), DomainError> {
+    if !existing_dir(claims_dir)? {
+        return Ok(());
+    }
+    let mut meta_files = BTreeMap::<String, PathBuf>::new();
+    let mut claim_files = BTreeMap::<String, PathBuf>::new();
+    for entry in read_dir_entries_sorted(claims_dir)? {
+        let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+            conflicts.push(format!(
+                "unexpected cleanup claim entry retained at {}",
+                entry.display()
+            ));
+            continue;
+        };
+        if let Some(id) = name.strip_suffix(".json") {
+            meta_files.insert(id.to_string(), entry);
+        } else if let Some(id) = name.strip_suffix(".claim") {
+            claim_files.insert(id.to_string(), entry);
+        } else {
+            conflicts.push(format!(
+                "unexpected cleanup claim entry retained at {}",
+                entry.display()
+            ));
+        }
+    }
+
+    for (id, meta_path) in meta_files {
+        let Some(claim_path) = claim_files.remove(&id) else {
+            // Crash occurred either before `rename(target, claim)` or after `remove_file(claim)`.
+            remove_file_if_exists(
+                &meta_path,
+                "Failed to remove orphaned cleanup claim metadata",
+            )?;
+            continue;
+        };
+        let meta = match fs::read(&meta_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<CleanupClaimMetadata>(&bytes).ok())
+        {
+            Some(meta) => meta,
+            None => {
+                conflicts.push(format!(
+                    "unreadable cleanup claim metadata {}; retained claim at {}",
+                    meta_path.display(),
+                    claim_path.display()
+                ));
+                continue;
+            }
+        };
+        let Ok(safe_rel) = validate_relative_cleanup_path(&meta.relative_path) else {
+            conflicts.push(format!(
+                "invalid relative path '{}' in {}; retained claim at {}",
+                meta.relative_path,
+                meta_path.display(),
+                claim_path.display()
+            ));
+            continue;
+        };
+        let target = data_root.join(&safe_rel);
+        if restore_claimed_file_no_overwrite(&claim_path, &target)? {
+            remove_file_if_exists(
+                &meta_path,
+                "Failed to remove recovered cleanup claim metadata",
+            )?;
+        } else if files_have_identical_bytes(&claim_path, &target) {
+            // Handles a crash between `hard_link(claim, target)` and `remove_file(claim)`.
+            remove_file_if_exists(
+                &claim_path,
+                "Failed to remove duplicate restored cleanup claim",
+            )?;
+            remove_file_if_exists(
+                &meta_path,
+                "Failed to remove recovered cleanup claim metadata",
+            )?;
+        } else {
+            conflicted_rels.insert(meta.relative_path.clone());
+            conflicts.push(format!(
+                "{} (interrupted cleanup claim retained at {}; newer entry at original path untouched)",
+                meta.relative_path,
+                claim_path.display()
+            ));
+        }
+    }
+
+    for claim_path in claim_files.into_values() {
+        conflicts.push(format!(
+            "orphaned cleanup claim without metadata retained at {}",
+            claim_path.display()
+        ));
+    }
+
+    Ok(())
+}
+
 /// Removes ONLY the exact flat files verified and imported into SQLite whose on-disk
 /// `(byte_len, sha256)` fingerprint STILL matches the migrated bytes.
 ///
-/// - Any file whose bytes changed after migration is RETAINED untouched on disk and
-///   reported as an explicit conflict error (never silently deleted).
+/// - Each candidate file is first atomically claimed via same-volume `rename` into
+///   `<data_root>/_tauritavern/.cleanup-claims/<uuid>.claim` (paired with durable
+///   `<uuid>.json` metadata), then read and hashed from the claimed object, and ONLY
+///   the claimed object is removed. Any concurrent replacement at the original path
+///   (including between the final read and delete) is never touched.
+/// - Any claimed file whose bytes do not match is restored WITHOUT overwriting any
+///   entry now at the original path; on collision or missing metadata, the claimed
+///   object is retained as recovery material and reported as an explicit conflict error.
+/// - Recovers leftover claims from interrupted runs before claiming new files.
 /// - Fails fast on any I/O error other than `NotFound` (idempotent on retry).
 /// - Prunes empty parent directories without ever calling `remove_dir_all`.
 pub fn cleanup_migrated_files_strict(
     data_root: &Path,
     records: &[MigratedFileRecord],
 ) -> Result<(), DomainError> {
-    if records.is_empty() {
+    let private_root = data_root.join("_tauritavern");
+    let claims_dir = private_root.join(SQLITE_CLEANUP_CLAIMS_DIR);
+    let claims_dir_existed = match fs::symlink_metadata(&claims_dir) {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(DomainError::InternalError(format!(
+                "Failed to inspect cleanup claims directory {}: {error}",
+                claims_dir.display()
+            )));
+        }
+    };
+    if records.is_empty() && !claims_dir_existed {
         return Ok(());
     }
 
     let protected_roots: BTreeSet<PathBuf> = [
         data_root.to_path_buf(),
         data_root.join("default-user"),
-        data_root.join("_tauritavern"),
+        private_root.clone(),
+        claims_dir.clone(),
         data_root.join("default-user").join("user"),
         data_root.join("default-user").join("user").join("cache"),
-        data_root.join("_tauritavern").join("extension-store"),
-        data_root.join("_tauritavern").join("agent-workspaces"),
+        private_root.join("extension-store"),
+        private_root.join("agent-workspaces"),
     ]
     .into_iter()
     .collect();
 
-    let mut unique_files = std::collections::BTreeMap::<String, (u64, String)>::new();
+    let mut unique_files = BTreeMap::<String, (u64, String)>::new();
     for rec in records {
         if let Some((prev_len, prev_sha)) = unique_files.get(&rec.relative_path) {
             if *prev_len != rec.byte_len || *prev_sha != rec.sha256 {
@@ -1964,50 +2247,120 @@ pub fn cleanup_migrated_files_strict(
         }
     }
 
-    let mut candidate_dirs = BTreeSet::<PathBuf>::new();
+    let mut conflicted_rels = BTreeSet::<String>::new();
     let mut modified_conflicts = Vec::<String>::new();
+    if claims_dir_existed {
+        recover_interrupted_cleanup_claims(
+            data_root,
+            &claims_dir,
+            &mut conflicted_rels,
+            &mut modified_conflicts,
+        )?;
+    }
+
+    let created_private_root = !private_root.exists();
+    let mut ensured_claims_dir = claims_dir_existed;
+    let mut candidate_dirs = BTreeSet::<PathBuf>::new();
 
     for (rel, (expected_len, expected_sha)) in &unique_files {
+        if conflicted_rels.contains(rel) {
+            continue;
+        }
         let safe_rel = validate_relative_cleanup_path(rel)?;
         let target = data_root.join(&safe_rel);
-        let current_bytes = match fs::read(&target) {
-            Ok(bytes) => bytes,
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                modified_conflicts.push(format!(
+                    "{rel} (expected regular file, found non-file; retained untouched)"
+                ));
+                continue;
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(DomainError::InternalError(format!(
-                    "Failed to read migrated flat file {} for fingerprint verification: {}",
+                    "Failed to inspect migrated flat file {}: {error}",
+                    target.display()
+                )));
+            }
+        }
+
+        if !ensured_claims_dir {
+            fs::create_dir_all(&claims_dir).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to create cleanup claims directory {}: {error}",
+                    claims_dir.display()
+                ))
+            })?;
+            ensured_claims_dir = true;
+        }
+
+        let claim_id = Uuid::new_v4().simple().to_string();
+        let claim_path = claims_dir.join(format!("{claim_id}.claim"));
+        let meta_path = claims_dir.join(format!("{claim_id}.json"));
+        write_claim_metadata_durable(&meta_path, rel)?;
+
+        match fs::rename(&target, &claim_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let _ = fs::remove_file(&meta_path);
+                continue;
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&meta_path);
+                return Err(DomainError::InternalError(format!(
+                    "Failed to atomically claim migrated flat file {} into {}: {error}",
                     target.display(),
-                    error
+                    claim_path.display()
+                )));
+            }
+        }
+
+        let current_bytes = match fs::read(&claim_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if matches!(
+                    restore_claimed_file_no_overwrite(&claim_path, &target),
+                    Ok(true)
+                ) {
+                    let _ = fs::remove_file(&meta_path);
+                }
+                return Err(DomainError::InternalError(format!(
+                    "Failed to read claimed migrated flat file {} (original {}) for fingerprint verification: {error}",
+                    claim_path.display(),
+                    target.display()
                 )));
             }
         };
 
-        if current_bytes.len() as u64 != *expected_len
-            || sha256_hex(&current_bytes) != *expected_sha
+        #[cfg(test)]
+        tests::invoke_after_cleanup_read_hook(&target);
+
+        if current_bytes.len() as u64 == *expected_len
+            && sha256_hex(&current_bytes) == *expected_sha
         {
+            remove_file_if_exists(&claim_path, "Failed to remove verified claimed flat file")?;
+            remove_file_if_exists(&meta_path, "Failed to remove cleanup claim metadata")?;
+
+            let mut current = target.parent();
+            while let Some(dir) = current {
+                if protected_roots.contains(dir) || !dir.starts_with(data_root) {
+                    break;
+                }
+                candidate_dirs.insert(dir.to_path_buf());
+                current = dir.parent();
+            }
+        } else if restore_claimed_file_no_overwrite(&claim_path, &target)? {
+            remove_file_if_exists(
+                &meta_path,
+                "Failed to remove restored cleanup claim metadata",
+            )?;
             modified_conflicts.push(rel.clone());
-            continue;
-        }
-
-        match fs::remove_file(&target) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(DomainError::InternalError(format!(
-                    "Failed to remove migrated flat file {}: {}",
-                    target.display(),
-                    error
-                )));
-            }
-        }
-
-        let mut current = target.parent();
-        while let Some(dir) = current {
-            if protected_roots.contains(dir) || !dir.starts_with(data_root) {
-                break;
-            }
-            candidate_dirs.insert(dir.to_path_buf());
-            current = dir.parent();
+        } else {
+            modified_conflicts.push(format!(
+                "{rel} (unverified claimed file retained at {}; concurrent file at original path untouched)",
+                claim_path.display()
+            ));
         }
     }
 
@@ -2020,20 +2373,19 @@ pub fn cleanup_migrated_files_strict(
     });
 
     for dir in dirs_deepest_first {
-        match fs::remove_dir(&dir) {
-            Ok(()) => {}
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    || error.kind() == ErrorKind::DirectoryNotEmpty
-                    || error.raw_os_error() == Some(145) => {}
-            Err(error) => {
-                return Err(DomainError::InternalError(format!(
-                    "Failed to prune empty migrated directory {}: {}",
-                    dir.display(),
-                    error
-                )));
-            }
-        }
+        remove_dir_if_empty(&dir, "Failed to prune empty migrated directory")?;
+    }
+    if ensured_claims_dir {
+        remove_dir_if_empty(
+            &claims_dir,
+            "Failed to prune empty cleanup claims directory",
+        )?;
+    }
+    if created_private_root {
+        remove_dir_if_empty(
+            &private_root,
+            "Failed to prune empty temporary _tauritavern directory",
+        )?;
     }
 
     if !modified_conflicts.is_empty() {
@@ -2055,10 +2407,20 @@ mod tests {
     std::thread_local! {
         static AFTER_CHAT_READ_HOOK: std::cell::RefCell<Option<AfterChatReadHook>> =
             std::cell::RefCell::new(None);
+        static AFTER_CLEANUP_READ_HOOK: std::cell::RefCell<Option<AfterChatReadHook>> =
+            std::cell::RefCell::new(None);
     }
 
     pub(super) fn invoke_after_chat_read_hook(path: &Path) {
         AFTER_CHAT_READ_HOOK.with(|cell| {
+            if let Some(hook) = cell.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
+
+    pub(super) fn invoke_after_cleanup_read_hook(path: &Path) {
+        AFTER_CLEANUP_READ_HOOK.with(|cell| {
             if let Some(hook) = cell.borrow_mut().as_mut() {
                 hook(path);
             }
@@ -2674,6 +3036,213 @@ mod tests {
             fs::read(&chat_path).unwrap(),
             replacement,
             "unmigrated same-length replacement B must stay intact on disk"
+        );
+    }
+
+    #[test]
+    fn cleanup_atomic_claim_preserves_file_replaced_between_read_and_delete_on_match() {
+        use std::sync::{Arc, Barrier};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let target = root.join("default-user/chats/Alice/c1.jsonl");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let migrated_a = b"{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"AAA\"}\n";
+        let replacement_b = b"{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"BBB\"}\n";
+        fs::write(&target, migrated_a).unwrap();
+
+        let read_done = Arc::new(Barrier::new(2));
+        let replace_done = Arc::new(Barrier::new(2));
+        let t_read = Arc::clone(&read_done);
+        let t_replace = Arc::clone(&replace_done);
+        let t_target = target.clone();
+        let replacer = std::thread::spawn(move || {
+            t_read.wait();
+            fs::write(&t_target, replacement_b).expect("write replacement B at original path");
+            t_replace.wait();
+        });
+
+        let expected_target = target.clone();
+        AFTER_CLEANUP_READ_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |p: &Path| {
+                if p == expected_target {
+                    read_done.wait();
+                    replace_done.wait();
+                }
+            }));
+        });
+        let record = MigratedFileRecord {
+            relative_path: "default-user/chats/Alice/c1.jsonl".to_string(),
+            byte_len: migrated_a.len() as u64,
+            sha256: sha256_hex(migrated_a),
+        };
+        let result = cleanup_migrated_files_strict(root, &[record]);
+        AFTER_CLEANUP_READ_HOOK.with(|cell| *cell.borrow_mut() = None);
+        replacer.join().expect("replacer thread joined");
+
+        result.expect("matching claimed file A should be deleted cleanly");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            replacement_b,
+            "concurrent replacement B written between final read and delete must remain intact"
+        );
+        assert!(
+            !root.join("_tauritavern").exists(),
+            "temporary _tauritavern/.cleanup-claims directory should be pruned when empty"
+        );
+    }
+
+    #[test]
+    fn cleanup_atomic_claim_preserves_both_files_when_replaced_between_read_and_restore_on_mismatch()
+     {
+        use std::sync::{Arc, Barrier};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let target = root.join("default-user/chats/Alice/c1.jsonl");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let expected_a = b"migrated-bytes-AAA";
+        let modified_a_prime = b"modified-before-claim-A-prime";
+        let concurrent_c = b"brand-new-concurrent-CCC";
+        fs::write(&target, modified_a_prime).unwrap();
+
+        let read_done = Arc::new(Barrier::new(2));
+        let replace_done = Arc::new(Barrier::new(2));
+        let t_read = Arc::clone(&read_done);
+        let t_replace = Arc::clone(&replace_done);
+        let t_target = target.clone();
+        let replacer = std::thread::spawn(move || {
+            t_read.wait();
+            fs::write(&t_target, concurrent_c).expect("write concurrent C at original path");
+            t_replace.wait();
+        });
+
+        let expected_target = target.clone();
+        AFTER_CLEANUP_READ_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |p: &Path| {
+                if p == expected_target {
+                    read_done.wait();
+                    replace_done.wait();
+                }
+            }));
+        });
+        let record = MigratedFileRecord {
+            relative_path: "default-user/chats/Alice/c1.jsonl".to_string(),
+            byte_len: expected_a.len() as u64,
+            sha256: sha256_hex(expected_a),
+        };
+        let err = cleanup_migrated_files_strict(root, std::slice::from_ref(&record)).expect_err(
+            "mismatching claimed file colliding with concurrent C must report conflict",
+        );
+        AFTER_CLEANUP_READ_HOOK.with(|cell| *cell.borrow_mut() = None);
+        replacer.join().expect("replacer thread joined");
+
+        let msg = err.to_string();
+        assert!(msg.contains("default-user/chats/Alice/c1.jsonl"), "{msg}");
+        assert!(msg.contains(".claim"), "{msg}");
+        assert_eq!(fs::read(&target).unwrap(), concurrent_c);
+
+        let claims_dir = root.join("_tauritavern").join(SQLITE_CLEANUP_CLAIMS_DIR);
+        let claim_files: Vec<PathBuf> = read_dir_entries_sorted(&claims_dir)
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("claim"))
+            .collect();
+        assert_eq!(claim_files.len(), 1);
+        assert_eq!(fs::read(&claim_files[0]).unwrap(), modified_a_prime);
+
+        // Retrying cleanup while C is still at `target` keeps both C and the claim untouched.
+        assert!(cleanup_migrated_files_strict(root, &[record]).is_err());
+        assert_eq!(fs::read(&target).unwrap(), concurrent_c);
+        assert_eq!(fs::read(&claim_files[0]).unwrap(), modified_a_prime);
+    }
+
+    #[test]
+    fn cleanup_recovers_interrupted_claims_and_handles_conflicts_and_orphans() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let claims_dir = root.join("_tauritavern").join(SQLITE_CLEANUP_CLAIMS_DIR);
+        fs::create_dir_all(&claims_dir).unwrap();
+
+        let matching_bytes = b"match-AAA";
+        let mismatch_bytes = b"mismatch-OLD";
+        let conflict_claim_bytes = b"conflict-CLAIMED";
+        let conflict_new_bytes = b"conflict-NEW-D";
+
+        // 1. Interrupted matching claim with target absent -> restored then verified-deleted.
+        fs::write(claims_dir.join("id1.claim"), matching_bytes).unwrap();
+        write_claim_metadata_durable(
+            &claims_dir.join("id1.json"),
+            "default-user/chats/Alice/m1.jsonl",
+        )
+        .unwrap();
+        // 2. Interrupted mismatching claim with target absent -> restored to target & reported.
+        fs::write(claims_dir.join("id2.claim"), mismatch_bytes).unwrap();
+        write_claim_metadata_durable(
+            &claims_dir.join("id2.json"),
+            "default-user/chats/Alice/m2.jsonl",
+        )
+        .unwrap();
+        // 3. Interrupted claim with DIFFERENT new file D at target -> D untouched, claim preserved.
+        let conflict_target = root.join("default-user/chats/Alice/m3.jsonl");
+        fs::create_dir_all(conflict_target.parent().unwrap()).unwrap();
+        fs::write(&conflict_target, conflict_new_bytes).unwrap();
+        fs::write(claims_dir.join("id3.claim"), conflict_claim_bytes).unwrap();
+        write_claim_metadata_durable(
+            &claims_dir.join("id3.json"),
+            "default-user/chats/Alice/m3.jsonl",
+        )
+        .unwrap();
+        // 4. Orphaned metadata (crash after unlink or before rename) -> cleanly removed.
+        write_claim_metadata_durable(
+            &claims_dir.join("id4.json"),
+            "default-user/chats/Alice/gone.jsonl",
+        )
+        .unwrap();
+        // 5. Orphaned claim without metadata -> preserved & reported.
+        fs::write(claims_dir.join("id5.claim"), b"orphan-payload").unwrap();
+
+        let records = vec![
+            MigratedFileRecord {
+                relative_path: "default-user/chats/Alice/m1.jsonl".to_string(),
+                byte_len: matching_bytes.len() as u64,
+                sha256: sha256_hex(matching_bytes),
+            },
+            MigratedFileRecord {
+                relative_path: "default-user/chats/Alice/m2.jsonl".to_string(),
+                byte_len: matching_bytes.len() as u64,
+                sha256: sha256_hex(matching_bytes),
+            },
+            MigratedFileRecord {
+                relative_path: "default-user/chats/Alice/m3.jsonl".to_string(),
+                byte_len: conflict_new_bytes.len() as u64,
+                sha256: sha256_hex(conflict_new_bytes),
+            },
+        ];
+
+        let err = cleanup_migrated_files_strict(root, &records)
+            .expect_err("conflicts and orphan claim must be reported");
+        let msg = err.to_string();
+        assert!(msg.contains("m2.jsonl"), "{msg}");
+        assert!(msg.contains("m3.jsonl"), "{msg}");
+        assert!(msg.contains("id5.claim"), "{msg}");
+
+        assert!(!root.join("default-user/chats/Alice/m1.jsonl").exists());
+        assert_eq!(
+            fs::read(root.join("default-user/chats/Alice/m2.jsonl")).unwrap(),
+            mismatch_bytes
+        );
+        // Even though D matched m3's expected fingerprint, conflicted_rels blocked deleting D!
+        assert_eq!(fs::read(&conflict_target).unwrap(), conflict_new_bytes);
+        assert_eq!(
+            fs::read(claims_dir.join("id3.claim")).unwrap(),
+            conflict_claim_bytes
+        );
+        assert!(claims_dir.join("id3.json").exists());
+        assert!(!claims_dir.join("id4.json").exists());
+        assert_eq!(
+            fs::read(claims_dir.join("id5.claim")).unwrap(),
+            b"orphan-payload"
         );
     }
 }
