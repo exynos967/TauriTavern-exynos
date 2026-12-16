@@ -15,6 +15,7 @@ import { hostPlatform, isDesktopHost, isMobileHost } from '../../scripts/util/ho
 import { installMobileRuntimeCompat } from './compat/mobile/mobile-runtime-compat.js';
 import { installMobileWindowOpenCompat } from './compat/mobile/mobile-window-open-compat.js';
 import { installDialogPolyfillCoverage } from './compat/dialog/dialog-polyfill-coverage.js';
+import { installJQueryDelegationPerf } from './compat/jquery-delegation-perf.js';
 import { createTraceIdFactory, DEFAULT_TRACE_HEADER } from './kernel/tracing/trace.js';
 import { commandErrorResponse } from '../../scripts/util/command-error-utils.js';
 import { isAbortError } from './kernel/abort-error.js';
@@ -354,9 +355,11 @@ export function bootstrapTauriMain() {
 
     interceptors.patchFetch();
     interceptors.patchJQueryAjax();
+    installJQueryDelegationPerf();
     downloadBridge.patchWindow();
     const runtimeCompat = (targetWindow) => {
         installDialogPolyfillCoverage(targetWindow);
+        installJQueryDelegationPerf(targetWindow);
         if (isMobile) {
             installMobileRuntimeCompat(targetWindow);
         } else {
