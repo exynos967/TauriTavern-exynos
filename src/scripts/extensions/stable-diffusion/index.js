@@ -391,6 +391,47 @@ function toggleSourceControls() {
     });
 }
 
+// [selector, key, kind ('bool'|'num'|'str'|'val'|'sel'), event, opts?]
+const SD_CONTROL_BINDINGS = [
+    ['#sd_scale', 'scale', 'num', 'input', { counter: '#sd_scale_value', fixed: 1, triggerInput: true }],
+    ['#sd_steps', 'steps', 'num', 'input', { counter: '#sd_steps_value', triggerInput: true }],
+    ['#sd_prompt_prefix', 'prompt_prefix', 'val', 'input', { triggerInput: true, autoResize: true }],
+    ['#sd_negative_prompt', 'negative_prompt', 'val', 'input', { triggerInput: true, autoResize: true }],
+    ['#sd_width', 'width', 'num', 'input', { counter: '#sd_width_value', triggerInput: true }],
+    ['#sd_height', 'height', 'num', 'input', { counter: '#sd_height_value', triggerInput: true }],
+    ['#sd_hr_scale', 'hr_scale', 'num', 'input', { counter: '#sd_hr_scale_value', fixed: 1, triggerInput: true }],
+    ['#sd_denoising_strength', 'denoising_strength', 'num', 'input', { counter: '#sd_denoising_strength_value', fixed: 2, triggerInput: true }],
+    ['#sd_hr_second_pass_steps', 'hr_second_pass_steps', 'num', 'input', { counter: '#sd_hr_second_pass_steps_value', triggerInput: true }],
+    ['#sd_restore_faces', 'restore_faces', 'bool', 'input'],
+    ['#sd_enable_hr', 'enable_hr', 'bool', 'input'],
+    ['#sd_adetailer_face', 'adetailer_face', 'bool', 'change'],
+    ['#sd_refine_mode', 'refine_mode', 'bool', 'input'],
+    ['#sd_multimodal_captioning', 'multimodal_captioning', 'bool', 'input'],
+    ['#sd_auto_url', 'auto_url', 'val', 'input'],
+    ['#sd_auto_auth', 'auto_auth', 'val', 'input'],
+    ['#sd_sdcpp_url', 'sdcpp_url', 'val', 'input'],
+    ['#sd_vlad_url', 'vlad_url', 'val', 'input'],
+    ['#sd_vlad_auth', 'vlad_auth', 'val', 'input'],
+    ['#sd_drawthings_url', 'drawthings_url', 'val', 'input'],
+    ['#sd_drawthings_auth', 'drawthings_auth', 'val', 'input'],
+    ['#sd_interactive_mode', 'interactive_mode', 'bool', 'input'],
+    ['#sd_comfy_url', 'comfy_url', 'str', 'input'],
+    ['#sd_snap', 'snap', 'bool', 'input'],
+    ['#sd_minimal_prompt_processing', 'minimal_prompt_processing', 'bool', 'input'],
+    ['#sd_clip_skip', 'clip_skip', 'num', 'input', { counter: '#sd_clip_skip_value', loadCounter: true }],
+    ['#sd_seed', 'seed', 'num', 'input'],
+    ['#sd_free_extend', 'free_extend', 'bool', 'input'],
+    ['#sd_wand_visible', 'wand_visible', 'bool', 'input'],
+    ['#sd_command_visible', 'command_visible', 'bool', 'input'],
+    ['#sd_interactive_visible', 'interactive_visible', 'bool', 'input'],
+    ['#sd_tool_visible', 'tool_visible', 'bool', 'input'],
+    ['#sd_function_tool', 'function_tool', 'bool', 'input', { afterSave: registerFunctionTool }],
+    ['#sd_vae', 'vae', 'sel', 'change', { load: false, save: false }],
+    ['#sd_sampler', 'sampler', 'sel', 'change', { load: false }],
+    ['#sd_scheduler', 'scheduler', 'sel', 'change', { load: false }],
+    ['#sd_hr_upscaler', 'hr_upscaler', 'sel', 'change', { load: false }],
+];
+
 async function loadSettings() {
     // Initialize settings
     if (Object.keys(extension_settings.sd).length === 0) {
@@ -440,41 +481,19 @@ async function loadSettings() {
     }
 
     $('#sd_source').val(extension_settings.sd.source);
-    $('#sd_scale').val(extension_settings.sd.scale).trigger('input');
-    $('#sd_steps').val(extension_settings.sd.steps).trigger('input');
-    $('#sd_prompt_prefix').val(extension_settings.sd.prompt_prefix).trigger('input');
-    $('#sd_negative_prompt').val(extension_settings.sd.negative_prompt).trigger('input');
-    $('#sd_width').val(extension_settings.sd.width).trigger('input');
-    $('#sd_height').val(extension_settings.sd.height).trigger('input');
-    $('#sd_hr_scale').val(extension_settings.sd.hr_scale).trigger('input');
-    $('#sd_denoising_strength').val(extension_settings.sd.denoising_strength).trigger('input');
-    $('#sd_hr_second_pass_steps').val(extension_settings.sd.hr_second_pass_steps).trigger('input');
-    $('#sd_restore_faces').prop('checked', extension_settings.sd.restore_faces);
-    $('#sd_enable_hr').prop('checked', extension_settings.sd.enable_hr);
-    $('#sd_adetailer_face').prop('checked', extension_settings.sd.adetailer_face);
-    $('#sd_refine_mode').prop('checked', extension_settings.sd.refine_mode);
-    $('#sd_multimodal_captioning').prop('checked', extension_settings.sd.multimodal_captioning);
-    $('#sd_auto_url').val(extension_settings.sd.auto_url);
-    $('#sd_auto_auth').val(extension_settings.sd.auto_auth);
-    $('#sd_sdcpp_url').val(extension_settings.sd.sdcpp_url);
-    $('#sd_vlad_url').val(extension_settings.sd.vlad_url);
-    $('#sd_vlad_auth').val(extension_settings.sd.vlad_auth);
-    $('#sd_drawthings_url').val(extension_settings.sd.drawthings_url);
-    $('#sd_drawthings_auth').val(extension_settings.sd.drawthings_auth);
-    $('#sd_interactive_mode').prop('checked', extension_settings.sd.interactive_mode);
-    $('#sd_comfy_url').val(extension_settings.sd.comfy_url);
+    for (const [selector, key, kind, , opts = {}] of SD_CONTROL_BINDINGS) {
+        if (opts.load === false) continue;
+        const value = extension_settings.sd[key];
+        const $el = $(selector);
+        if (kind === 'bool') {
+            $el.prop('checked', value);
+        } else {
+            $el.val(value);
+            if (opts.triggerInput) $el.trigger('input');
+            if (opts.loadCounter && opts.counter) $(opts.counter).val(value);
+        }
+    }
     $('#sd_comfy_prompt').val(extension_settings.sd.comfy_prompt);
-    $('#sd_snap').prop('checked', extension_settings.sd.snap);
-    $('#sd_minimal_prompt_processing').prop('checked', extension_settings.sd.minimal_prompt_processing);
-    $('#sd_clip_skip').val(extension_settings.sd.clip_skip);
-    $('#sd_clip_skip_value').val(extension_settings.sd.clip_skip);
-    $('#sd_seed').val(extension_settings.sd.seed);
-    $('#sd_free_extend').prop('checked', extension_settings.sd.free_extend);
-    $('#sd_wand_visible').prop('checked', extension_settings.sd.wand_visible);
-    $('#sd_command_visible').prop('checked', extension_settings.sd.command_visible);
-    $('#sd_interactive_visible').prop('checked', extension_settings.sd.interactive_visible);
-    $('#sd_tool_visible').prop('checked', extension_settings.sd.tool_visible);
-    $('#sd_function_tool').prop('checked', extension_settings.sd.function_tool);
 
     for (const style of extension_settings.sd.styles) {
         const option = document.createElement('option');
@@ -565,26 +584,6 @@ function addPromptTemplates() {
         $('#sd_prompt_templates').append(container);
         $('#sd_prompt_templates').append(textarea);
     }
-}
-
-function onInteractiveModeInput() {
-    extension_settings.sd.interactive_mode = !!$(this).prop('checked');
-    saveSettingsDebounced();
-}
-
-function onMultimodalCaptioningInput() {
-    extension_settings.sd.multimodal_captioning = !!$(this).prop('checked');
-    saveSettingsDebounced();
-}
-
-function onSnapInput() {
-    extension_settings.sd.snap = !!$(this).prop('checked');
-    saveSettingsDebounced();
-}
-
-function onMinimalPromptProcessing() {
-    extension_settings.sd.minimal_prompt_processing = !!$(this).prop('checked');
-    saveSettingsDebounced();
 }
 
 function onStyleSelect() {
@@ -897,83 +896,6 @@ function combinePrefixes(str1, str2, macro = '') {
     return process(result);
 }
 
-function onRefineModeInput() {
-    extension_settings.sd.refine_mode = !!$('#sd_refine_mode').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onFreeExtendInput() {
-    extension_settings.sd.free_extend = !!$('#sd_free_extend').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onWandVisibleInput() {
-    extension_settings.sd.wand_visible = !!$('#sd_wand_visible').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onCommandVisibleInput() {
-    extension_settings.sd.command_visible = !!$('#sd_command_visible').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onInteractiveVisibleInput() {
-    extension_settings.sd.interactive_visible = !!$('#sd_interactive_visible').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onToolVisibleInput() {
-    extension_settings.sd.tool_visible = !!$('#sd_tool_visible').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onClipSkipInput() {
-    extension_settings.sd.clip_skip = Number($('#sd_clip_skip').val());
-    $('#sd_clip_skip_value').val(extension_settings.sd.clip_skip);
-    saveSettingsDebounced();
-}
-
-function onSeedInput() {
-    extension_settings.sd.seed = Number($('#sd_seed').val());
-    saveSettingsDebounced();
-}
-
-function onScaleInput() {
-    extension_settings.sd.scale = Number($('#sd_scale').val());
-    $('#sd_scale_value').val(extension_settings.sd.scale.toFixed(1));
-    saveSettingsDebounced();
-}
-
-function onStepsInput() {
-    extension_settings.sd.steps = Number($('#sd_steps').val());
-    $('#sd_steps_value').val(extension_settings.sd.steps);
-    saveSettingsDebounced();
-}
-
-async function onPromptPrefixInput() {
-    extension_settings.sd.prompt_prefix = $('#sd_prompt_prefix').val();
-    saveSettingsDebounced();
-    if (CSS.supports('field-sizing', 'content')) return;
-    await resetScrollHeight($(this));
-}
-
-async function onNegativePromptInput() {
-    extension_settings.sd.negative_prompt = $('#sd_negative_prompt').val();
-    saveSettingsDebounced();
-    if (CSS.supports('field-sizing', 'content')) return;
-    await resetScrollHeight($(this));
-}
-
-function onSamplerChange() {
-    extension_settings.sd.sampler = $('#sd_sampler').find(':selected').val();
-    saveSettingsDebounced();
-}
-
-function onADetailerFaceChange() {
-    extension_settings.sd.adetailer_face = !!$('#sd_adetailer_face').prop('checked');
-    saveSettingsDebounced();
-}
-
 const resolutionOptions = {
     sd_res_512x512: { width: 512, height: 512, name: translate('512x512 (1:1, icons, profile pictures)', 'sd_res_512x512') },
     sd_res_600x600: { width: 600, height: 600, name: translate('600x600 (1:1, icons, profile pictures)', 'sd_res_600x600') },
@@ -1020,23 +942,6 @@ function onResolutionChange() {
     $('#sd_width').val(selectedResolution.width).trigger('input');
 }
 
-function onSchedulerChange() {
-    extension_settings.sd.scheduler = $('#sd_scheduler').find(':selected').val();
-    saveSettingsDebounced();
-}
-
-function onWidthInput() {
-    extension_settings.sd.width = Number($('#sd_width').val());
-    $('#sd_width_value').val(extension_settings.sd.width);
-    saveSettingsDebounced();
-}
-
-function onHeightInput() {
-    extension_settings.sd.height = Number($('#sd_height').val());
-    $('#sd_height_value').val(extension_settings.sd.height);
-    saveSettingsDebounced();
-}
-
 function onSwapDimensionsClick() {
     const w = extension_settings.sd.height;
     const h = extension_settings.sd.width;
@@ -1058,85 +963,6 @@ async function onSourceChange() {
     await loadSettingOptions();
 }
 
-function onFunctionToolInput() {
-    extension_settings.sd.function_tool = !!$(this).prop('checked');
-    saveSettingsDebounced();
-    registerFunctionTool();
-}
-
-function onRestoreFacesInput() {
-    extension_settings.sd.restore_faces = !!$(this).prop('checked');
-    saveSettingsDebounced();
-}
-
-function onHighResFixInput() {
-    extension_settings.sd.enable_hr = !!$(this).prop('checked');
-    saveSettingsDebounced();
-}
-
-function onAutoUrlInput() {
-    extension_settings.sd.auto_url = $('#sd_auto_url').val();
-    saveSettingsDebounced();
-}
-
-function onAutoAuthInput() {
-    extension_settings.sd.auto_auth = $('#sd_auto_auth').val();
-    saveSettingsDebounced();
-}
-
-function onSdcppUrlInput() {
-    extension_settings.sd.sdcpp_url = $('#sd_sdcpp_url').val();
-    saveSettingsDebounced();
-}
-
-function onVladUrlInput() {
-    extension_settings.sd.vlad_url = $('#sd_vlad_url').val();
-    saveSettingsDebounced();
-}
-
-function onVladAuthInput() {
-    extension_settings.sd.vlad_auth = $('#sd_vlad_auth').val();
-    saveSettingsDebounced();
-}
-
-function onDrawthingsUrlInput() {
-    extension_settings.sd.drawthings_url = $('#sd_drawthings_url').val();
-    saveSettingsDebounced();
-}
-
-function onDrawthingsAuthInput() {
-    extension_settings.sd.drawthings_auth = $('#sd_drawthings_auth').val();
-    saveSettingsDebounced();
-}
-
-function onHrUpscalerChange() {
-    extension_settings.sd.hr_upscaler = $('#sd_hr_upscaler').find(':selected').val();
-    saveSettingsDebounced();
-}
-
-function onHrScaleInput() {
-    extension_settings.sd.hr_scale = Number($('#sd_hr_scale').val());
-    $('#sd_hr_scale_value').val(extension_settings.sd.hr_scale.toFixed(1));
-    saveSettingsDebounced();
-}
-
-function onDenoisingStrengthInput() {
-    extension_settings.sd.denoising_strength = Number($('#sd_denoising_strength').val());
-    $('#sd_denoising_strength_value').val(extension_settings.sd.denoising_strength.toFixed(2));
-    saveSettingsDebounced();
-}
-
-function onHrSecondPassStepsInput() {
-    extension_settings.sd.hr_second_pass_steps = Number($('#sd_hr_second_pass_steps').val());
-    $('#sd_hr_second_pass_steps_value').val(extension_settings.sd.hr_second_pass_steps);
-    saveSettingsDebounced();
-}
-
-function onComfyUrlInput() {
-    extension_settings.sd.comfy_url = String($('#sd_comfy_url').val());
-    saveSettingsDebounced();
-}
-
 function onComfyWorkflowChange() {
     extension_settings.sd.comfy_workflow = $('#sd_comfy_workflow').find(':selected').val();
     saveSettingsDebounced();
@@ -1154,119 +980,65 @@ async function changeComfyWorkflow(_, name) {
     return '';
 }
 
-async function validateAutoUrl() {
-    try {
-        if (!extension_settings.sd.auto_url) {
-            throw new Error('URL is not set.');
-        }
+const SD_URL_VALIDATORS = {
+    '#sd_auto_validate': { urlKey: 'auto_url', endpoint: '/api/sd/ping', errorLabel: 'SD WebUI', apiLabel: 'SD WebUI API' },
+    '#sd_sdcpp_validate': { urlKey: 'sdcpp_url', endpoint: '/api/sd/sdcpp/ping', urlOnly: true, errorLabel: 'stable-diffusion.cpp server', apiLabel: 'stable-diffusion.cpp server' },
+    '#sd_drawthings_validate': { urlKey: 'drawthings_url', endpoint: '/api/sd/drawthings/ping', errorLabel: 'SD Drawthings', apiLabel: 'SD Drawthings API' },
+    '#sd_vlad_validate': { urlKey: 'vlad_url', endpoint: '/api/sd/ping', errorLabel: 'SD.Next', apiLabel: 'SD.Next API' },
+    '#sd_comfy_validate': { urlKey: 'comfy_url', endpoint: '/api/sd/comfy/ping', urlOnly: true, errorLabel: 'ComfyUI', apiLabel: 'ComfyUI API' },
+};
 
-        const result = await fetch('/api/sd/ping', {
+async function postSdApi(endpoint, body, errorLabel, opts = {}) {
+    const { parse = 'json', detailedError = false, logError = false } = opts;
+    const hasFallback = Object.hasOwn(opts, 'fallback');
+    try {
+        const payload = typeof body === 'function' ? body() : body;
+        const result = await fetch(endpoint, {
             method: 'POST',
             headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
+            body: JSON.stringify(payload),
         });
 
         if (!result.ok) {
-            throw new Error('SD WebUI returned an error.');
+            const message = `${errorLabel} returned an error.`;
+            throw new Error(detailedError ? await getModelLoadErrorText(result, message) : message);
         }
 
-        await loadSettingOptions();
-        toastr.success('SD WebUI API connected.');
+        if (parse === 'text') return await result.text();
+        if (parse === 'none') return;
+        return await result.json();
     } catch (error) {
-        toastr.error(`Could not validate SD WebUI API: ${error.message}`);
+        if (logError) console.error(error);
+        if (hasFallback) return typeof opts.fallback === 'function' ? opts.fallback() : opts.fallback;
+        throw error;
     }
 }
 
-async function validateSdcppUrl() {
-    try {
-        if (!extension_settings.sd.sdcpp_url) {
-            throw new Error('URL is not set.');
-        }
-
-        const result = await fetch('/api/sd/sdcpp/ping', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ url: extension_settings.sd.sdcpp_url }),
-        });
-
-        if (!result.ok) {
-            throw new Error('stable-diffusion.cpp server returned an error.');
-        }
-
-        await loadSettingOptions();
-        toastr.success('stable-diffusion.cpp server connected.');
-    } catch (error) {
-        toastr.error(`Could not validate stable-diffusion.cpp server: ${error.message}`);
+function populateSelect($el, items, selected, { clear = false, getValue = x => x, getLabel = x => x, dataKey } = {}) {
+    if (clear) $el.empty();
+    for (const item of items) {
+        const option = document.createElement('option');
+        const value = getValue(item);
+        option.innerText = getLabel(item);
+        option.value = value;
+        option.selected = value === selected;
+        if (dataKey) $(option).data(dataKey, item);
+        $el.append(option);
     }
 }
 
-async function validateDrawthingsUrl() {
+async function validateProviderUrl({ urlKey, endpoint, urlOnly, errorLabel, apiLabel }) {
     try {
-        if (!extension_settings.sd.drawthings_url) {
+        const url = extension_settings.sd[urlKey];
+        if (!url) {
             throw new Error('URL is not set.');
         }
 
-        const result = await fetch('/api/sd/drawthings/ping', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD Drawthings returned an error.');
-        }
-
+        await postSdApi(endpoint, urlOnly ? { url } : getSdRequestBody(), errorLabel, { parse: 'none' });
         await loadSettingOptions();
-        toastr.success('SD Drawthings API connected.');
+        toastr.success(`${apiLabel} connected.`);
     } catch (error) {
-        toastr.error(`Could not validate SD Drawthings API: ${error.message}`);
-    }
-}
-
-async function validateVladUrl() {
-    try {
-        if (!extension_settings.sd.vlad_url) {
-            throw new Error('URL is not set.');
-        }
-
-        const result = await fetch('/api/sd/ping', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD.Next returned an error.');
-        }
-
-        await loadSettingOptions();
-        toastr.success('SD.Next API connected.');
-    } catch (error) {
-        toastr.error(`Could not validate SD.Next API: ${error.message}`);
-    }
-}
-
-async function validateComfyUrl() {
-    try {
-        if (!extension_settings.sd.comfy_url) {
-            throw new Error('URL is not set.');
-        }
-
-        const result = await fetch('/api/sd/comfy/ping', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                url: extension_settings.sd.comfy_url,
-            }),
-        });
-        if (!result.ok) {
-            throw new Error('ComfyUI returned an error.');
-        }
-
-        await loadSettingOptions();
-        toastr.success('ComfyUI API connected.');
-    } catch (error) {
-        toastr.error(`Could not validate ComfyUI API: ${error.message}`);
+        toastr.error(`Could not validate ${apiLabel}: ${error.message}`);
     }
 }
 
@@ -1284,142 +1056,37 @@ async function onModelChange() {
     toastr.success('Model successfully loaded!', 'Image Generation');
 }
 
-async function getAutoRemoteModel() {
-    try {
-        const result = await fetch('/api/sd/get-model', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD WebUI returned an error.');
-        }
-
-        return await result.text();
-    } catch (error) {
-        console.error(error);
-        return null;
-    }
-}
-
-async function getDrawthingsRemoteModel() {
-    try {
-        const result = await fetch('/api/sd/drawthings/get-model', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD DrawThings API returned an error.');
-        }
-
-        return await result.text();
-    } catch (error) {
-        console.error(error);
-        return null;
-    }
-}
-
-async function onVaeChange() {
-    extension_settings.sd.vae = $('#sd_vae').find(':selected').val();
-}
-
-async function getAutoRemoteUpscalers() {
-    try {
-        const result = await fetch('/api/sd/upscalers', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD WebUI returned an error.');
-        }
-
-        return await result.json();
-    } catch (error) {
-        console.error(error);
-        return [extension_settings.sd.hr_upscaler];
-    }
-}
-
-async function getAutoRemoteSchedulers() {
-    try {
-        const result = await fetch('/api/sd/schedulers', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD WebUI returned an error.');
-        }
-
-        return await result.json();
-    } catch (error) {
-        console.error(error);
-        return ['N/A'];
-    }
-}
-
-async function getVladRemoteUpscalers() {
-    try {
-        const result = await fetch('/api/sd/sd-next/upscalers', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD.Next returned an error.');
-        }
-
-        return await result.json();
-    } catch (error) {
-        console.error(error);
-        return [extension_settings.sd.hr_upscaler];
-    }
-}
+const getAutoRemoteModel = () => postSdApi('/api/sd/get-model', getSdRequestBody, 'SD WebUI', { parse: 'text', logError: true, fallback: null });
+const getDrawthingsRemoteModel = () => postSdApi('/api/sd/drawthings/get-model', getSdRequestBody, 'SD DrawThings API', { parse: 'text', logError: true, fallback: null });
+const getAutoRemoteUpscalers = () => postSdApi('/api/sd/upscalers', getSdRequestBody, 'SD WebUI', { logError: true, fallback: () => [extension_settings.sd.hr_upscaler] });
+const getAutoRemoteSchedulers = () => postSdApi('/api/sd/schedulers', getSdRequestBody, 'SD WebUI', { logError: true, fallback: ['N/A'] });
+const getVladRemoteUpscalers = () => postSdApi('/api/sd/sd-next/upscalers', getSdRequestBody, 'SD.Next', { logError: true, fallback: () => [extension_settings.sd.hr_upscaler] });
 
 async function getDrawthingsRemoteUpscalers() {
-    try {
-        const result = await fetch('/api/sd/drawthings/get-upscaler', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD DrawThings API returned an error.');
-        }
-
-        const data = await result.text();
-
-        return data ? [data] : ['N/A'];
-    } catch (error) {
-        console.error(error);
-        return ['N/A'];
-    }
+    const data = await postSdApi('/api/sd/drawthings/get-upscaler', getSdRequestBody, 'SD DrawThings API', { parse: 'text', logError: true, fallback: null });
+    return data ? [data] : ['N/A'];
 }
 
 async function updateAutoRemoteModel() {
     try {
-        const result = await fetch('/api/sd/set-model', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ ...getSdRequestBody(), model: extension_settings.sd.model }),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD WebUI returned an error.');
-        }
-
+        await postSdApi('/api/sd/set-model', () => ({ ...getSdRequestBody(), model: extension_settings.sd.model }), 'SD WebUI', { parse: 'none' });
         console.log('Model successfully updated on SD WebUI remote.');
     } catch (error) {
         console.error(error);
         toastr.error(`Could not update SD WebUI model: ${error.message}`);
+    }
+}
+
+async function loadComfyList(endpoint) {
+    if (!extension_settings.sd.comfy_url) {
+        return [];
+    }
+    return await postSdApi(endpoint, { url: extension_settings.sd.comfy_url }, 'ComfyUI', { fallback: [] });
+}
+
+function populateUpscalers(upscalers) {
+    if (Array.isArray(upscalers) && upscalers.length > 0) {
+        populateSelect($('#sd_hr_upscaler'), upscalers, extension_settings.sd.hr_upscaler, { clear: true });
     }
 }
 
@@ -1448,13 +1115,7 @@ async function loadSamplers() {
             break;
     }
 
-    for (const sampler of samplers) {
-        const option = document.createElement('option');
-        option.innerText = sampler;
-        option.value = sampler;
-        option.selected = sampler === extension_settings.sd.sampler;
-        $('#sd_sampler').append(option);
-    }
+    populateSelect($('#sd_sampler'), samplers, extension_settings.sd.sampler);
 
     if (!extension_settings.sd.sampler && samplers.length > 0) {
         extension_settings.sd.sampler = samplers[0];
@@ -1463,25 +1124,9 @@ async function loadSamplers() {
 }
 
 async function loadAutoSamplers() {
-    if (!extension_settings.sd.auto_url) {
-        return [];
-    }
-
-    try {
-        const result = await fetch('/api/sd/samplers', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD WebUI returned an error.');
-        }
-
-        return await result.json();
-    } catch (error) {
-        return [];
-    }
+    return extension_settings.sd.auto_url
+        ? await postSdApi('/api/sd/samplers', getSdRequestBody, 'SD WebUI', { fallback: [] })
+        : [];
 }
 
 async function getModelLoadErrorText(response, fallback) {
@@ -1501,17 +1146,7 @@ async function loadSdcppModels() {
     }
 
     try {
-        const result = await fetch('/api/sd/sdcpp/models', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ url: extension_settings.sd.sdcpp_url }),
-        });
-
-        if (!result.ok) {
-            throw new Error(await getModelLoadErrorText(result, 'stable-diffusion.cpp server returned an error.'));
-        }
-
-        const data = await result.json();
+        const data = await postSdApi('/api/sd/sdcpp/models', { url: extension_settings.sd.sdcpp_url }, 'stable-diffusion.cpp server', { detailedError: true });
 
         if (!Array.isArray(data?.data)) {
             throw new Error('stable-diffusion.cpp model response is missing data array.');
@@ -1555,48 +1190,12 @@ async function loadDrawthingsSamplers() {
 }
 
 async function loadVladSamplers() {
-    if (!extension_settings.sd.vlad_url) {
-        return [];
-    }
-
-    try {
-        const result = await fetch('/api/sd/samplers', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD.Next returned an error.');
-        }
-
-        return await result.json();
-    } catch (error) {
-        return [];
-    }
+    return extension_settings.sd.vlad_url
+        ? await postSdApi('/api/sd/samplers', getSdRequestBody, 'SD.Next', { fallback: [] })
+        : [];
 }
 
-async function loadComfySamplers() {
-    if (!extension_settings.sd.comfy_url) {
-        return [];
-    }
-
-    try {
-        const result = await fetch('/api/sd/comfy/samplers', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                url: extension_settings.sd.comfy_url,
-            }),
-        });
-        if (!result.ok) {
-            throw new Error('ComfyUI returned an error.');
-        }
-        return await result.json();
-    } catch (error) {
-        return [];
-    }
-}
+const loadComfySamplers = () => loadComfyList('/api/sd/comfy/samplers');
 
 async function loadModels() {
     $('#sd_model').empty();
@@ -1623,14 +1222,11 @@ async function loadModels() {
             break;
     }
 
-    for (const model of models) {
-        const option = document.createElement('option');
-        option.innerText = model.text;
-        option.value = model.value;
-        option.selected = model.value === extension_settings.sd.model;
-        $(option).data('model', model);
-        $('#sd_model').append(option);
-    }
+    populateSelect($('#sd_model'), models, extension_settings.sd.model, {
+        getValue: model => model.value,
+        getLabel: model => model.text,
+        dataKey: 'model',
+    });
 
     if (!extension_settings.sd.model && models.length > 0) {
         extension_settings.sd.model = models[0].value;
@@ -1651,71 +1247,43 @@ async function loadWorkersAIImageModels() {
     }
 
     try {
-        const result = await fetch('/api/sd/workersai/models', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                account_id: oai_settings.workers_ai_account_id,
-            }),
-        });
-
-        if (result.ok) {
-            const data = await result.json();
-            if (!Array.isArray(data)) {
-                throw new Error('Cloudflare Workers AI model response is not an array.');
-            }
-
-            return data;
+        const data = await postSdApi(
+            '/api/sd/workersai/models',
+            { account_id: oai_settings.workers_ai_account_id },
+            'Cloudflare Workers AI',
+            { detailedError: true },
+        );
+        if (!Array.isArray(data)) {
+            throw new Error('Cloudflare Workers AI model response is not an array.');
         }
 
-        throw new Error(await getModelLoadErrorText(result, 'Cloudflare Workers AI returned an error.'));
+        return data;
     } catch (error) {
         reportModelLoadError('Cloudflare Workers AI', error);
         return [];
     }
 }
 
-async function loadAutoModels() {
-    if (!extension_settings.sd.auto_url) {
+async function loadWebUiModels(urlKey, getUpscalers) {
+    if (!extension_settings.sd[urlKey]) {
         return [];
     }
 
     try {
         const currentModel = await getAutoRemoteModel();
-
         if (currentModel) {
             extension_settings.sd.model = currentModel;
         }
 
-        const result = await fetch('/api/sd/models', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD WebUI returned an error.');
-        }
-
-        const upscalers = await getAutoRemoteUpscalers();
-
-        if (Array.isArray(upscalers) && upscalers.length > 0) {
-            $('#sd_hr_upscaler').empty();
-
-            for (const upscaler of upscalers) {
-                const option = document.createElement('option');
-                option.innerText = upscaler;
-                option.value = upscaler;
-                option.selected = upscaler === extension_settings.sd.hr_upscaler;
-                $('#sd_hr_upscaler').append(option);
-            }
-        }
-
-        return await result.json();
+        const models = await postSdApi('/api/sd/models', getSdRequestBody, 'SD WebUI');
+        populateUpscalers(await getUpscalers());
+        return models;
     } catch (error) {
         return [];
     }
 }
+
+const loadAutoModels = () => loadWebUiModels('auto_url', getAutoRemoteUpscalers);
 
 async function loadDrawthingsModels() {
     if (!extension_settings.sd.drawthings_url) {
@@ -1730,22 +1298,7 @@ async function loadDrawthingsModels() {
         }
 
         const data = [{ value: currentModel, text: currentModel }];
-
-
-        const upscalers = await getDrawthingsRemoteUpscalers();
-
-        if (Array.isArray(upscalers) && upscalers.length > 0) {
-            $('#sd_hr_upscaler').empty();
-
-            for (const upscaler of upscalers) {
-                const option = document.createElement('option');
-                option.innerText = upscaler;
-                option.value = upscaler;
-                option.selected = upscaler === extension_settings.sd.hr_upscaler;
-                $('#sd_hr_upscaler').append(option);
-            }
-        }
-
+        populateUpscalers(await getDrawthingsRemoteUpscalers());
         return data;
     } catch (error) {
         console.log('Error loading DrawThings API models:', error);
@@ -1753,69 +1306,8 @@ async function loadDrawthingsModels() {
     }
 }
 
-async function loadVladModels() {
-    if (!extension_settings.sd.vlad_url) {
-        return [];
-    }
-
-    try {
-        const currentModel = await getAutoRemoteModel();
-
-        if (currentModel) {
-            extension_settings.sd.model = currentModel;
-        }
-
-        const result = await fetch('/api/sd/models', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD WebUI returned an error.');
-        }
-
-        const upscalers = await getVladRemoteUpscalers();
-
-        if (Array.isArray(upscalers) && upscalers.length > 0) {
-            $('#sd_hr_upscaler').empty();
-
-            for (const upscaler of upscalers) {
-                const option = document.createElement('option');
-                option.innerText = upscaler;
-                option.value = upscaler;
-                option.selected = upscaler === extension_settings.sd.hr_upscaler;
-                $('#sd_hr_upscaler').append(option);
-            }
-        }
-
-        return await result.json();
-    } catch (error) {
-        return [];
-    }
-}
-
-async function loadComfyModels() {
-    if (!extension_settings.sd.comfy_url) {
-        return [];
-    }
-
-    try {
-        const result = await fetch('/api/sd/comfy/models', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                url: extension_settings.sd.comfy_url,
-            }),
-        });
-        if (!result.ok) {
-            throw new Error('ComfyUI returned an error.');
-        }
-        return await result.json();
-    } catch (error) {
-        return [];
-    }
-}
+const loadVladModels = () => loadWebUiModels('vlad_url', getVladRemoteUpscalers);
+const loadComfyModels = () => loadComfyList('/api/sd/comfy/models');
 
 async function loadSchedulers() {
     $('#sd_scheduler').empty();
@@ -1836,13 +1328,7 @@ async function loadSchedulers() {
             break;
     }
 
-    for (const scheduler of schedulers) {
-        const option = document.createElement('option');
-        option.innerText = scheduler;
-        option.value = scheduler;
-        option.selected = scheduler === extension_settings.sd.scheduler;
-        $('#sd_scheduler').append(option);
-    }
+    populateSelect($('#sd_scheduler'), schedulers, extension_settings.sd.scheduler);
 
     if (!extension_settings.sd.scheduler && schedulers.length > 0 && schedulers[0] !== 'N/A') {
         extension_settings.sd.scheduler = schedulers[0];
@@ -1850,27 +1336,7 @@ async function loadSchedulers() {
     }
 }
 
-async function loadComfySchedulers() {
-    if (!extension_settings.sd.comfy_url) {
-        return [];
-    }
-
-    try {
-        const result = await fetch('/api/sd/comfy/schedulers', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                url: extension_settings.sd.comfy_url,
-            }),
-        });
-        if (!result.ok) {
-            throw new Error('ComfyUI returned an error.');
-        }
-        return await result.json();
-    } catch (error) {
-        return [];
-    }
-}
+const loadComfySchedulers = () => loadComfyList('/api/sd/comfy/schedulers');
 
 async function loadSdcppSchedulers() {
     // The sdcpp server does not provide an API for schedulers, so we return the known list.
@@ -1893,13 +1359,7 @@ async function loadVaes() {
             break;
     }
 
-    for (const vae of vaes) {
-        const option = document.createElement('option');
-        option.innerText = vae;
-        option.value = vae;
-        option.selected = vae === extension_settings.sd.vae;
-        $('#sd_vae').append(option);
-    }
+    populateSelect($('#sd_vae'), vaes, extension_settings.sd.vae);
 
     if (!extension_settings.sd.vae && vaes.length > 0 && vaes[0] !== 'N/A') {
         extension_settings.sd.vae = vaes[0];
@@ -1913,17 +1373,7 @@ async function loadAutoVaes() {
     }
 
     try {
-        const result = await fetch('/api/sd/vaes', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(getSdRequestBody()),
-        });
-
-        if (!result.ok) {
-            throw new Error('SD WebUI returned an error.');
-        }
-
-        const data = await result.json();
+        const data = await postSdApi('/api/sd/vaes', getSdRequestBody, 'SD WebUI');
         Array.isArray(data) && data.unshift(placeholderVae);
         return data;
     } catch (error) {
@@ -1931,49 +1381,13 @@ async function loadAutoVaes() {
     }
 }
 
-async function loadComfyVaes() {
-    if (!extension_settings.sd.comfy_url) {
-        return [];
-    }
-
-    try {
-        const result = await fetch('/api/sd/comfy/vaes', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                url: extension_settings.sd.comfy_url,
-            }),
-        });
-        if (!result.ok) {
-            throw new Error('ComfyUI returned an error.');
-        }
-        return await result.json();
-    } catch (error) {
-        return [];
-    }
-}
+const loadComfyVaes = () => loadComfyList('/api/sd/comfy/vaes');
 
 async function loadComfyWorkflows() {
     try {
         $('#sd_comfy_workflow').empty();
-        const result = await fetch('/api/sd/comfy/workflows', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                url: extension_settings.sd.comfy_url,
-            }),
-        });
-        if (!result.ok) {
-            throw new Error('ComfyUI returned an error.');
-        }
-        const workflows = await result.json();
-        for (const workflow of workflows) {
-            const option = document.createElement('option');
-            option.innerText = workflow;
-            option.value = workflow;
-            option.selected = workflow === extension_settings.sd.comfy_workflow;
-            $('#sd_comfy_workflow').append(option);
-        }
+        const workflows = await postSdApi('/api/sd/comfy/workflows', { url: extension_settings.sd.comfy_url }, 'ComfyUI');
+        populateSelect($('#sd_comfy_workflow'), workflows, extension_settings.sd.comfy_workflow);
     } catch (error) {
         console.error(`Could not load ComfyUI workflows: ${error.message}`);
     }
@@ -3553,188 +2967,52 @@ export async function init() {
             }
         },
         aliases: ['sd', 'img', 'image'],
-        namedArgumentList: [
-            new SlashCommandNamedArgument(
-                'quiet', 'whether to post the generated image to chat', [ARGUMENT_TYPE.BOOLEAN], false, false, 'false',
-            ),
-            new SlashCommandNamedArgument(
-                'gallery', 'whether to save the generated image to the character gallery', [ARGUMENT_TYPE.BOOLEAN], false, false, 'true',
-            ),
-            SlashCommandNamedArgument.fromProps({
-                name: 'negative',
-                description: 'negative prompt prefix',
-                typeList: [ARGUMENT_TYPE.STRING],
+        namedArgumentList: (() => {
+            const sdNamedArg = (name, description, type, extra = {}) => SlashCommandNamedArgument.fromProps({
+                name,
+                description,
+                typeList: [type],
                 isRequired: false,
                 acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'extend',
-                description: 'auto-extend free mode prompts with the LLM',
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-                isRequired: false,
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'edit',
-                description: 'edit the prompt before generation',
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-                isRequired: false,
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'multimodal',
-                description: 'use multimodal captioning (for portraits only)',
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-                isRequired: false,
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'snap',
-                description: 'snap auto-adjusted dimensions to the nearest known resolution (portraits and backgrounds only)',
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-                isRequired: false,
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'processing',
-                description: 'level of response prompt processing returned by the LLM',
-                typeList: [ARGUMENT_TYPE.STRING],
-                enumList: [
-                    new SlashCommandEnumValue('standard', 'Standard prompt processing'),
-                    new SlashCommandEnumValue('minimal', 'Minimal prompt processing'),
-                ],
-                isRequired: false,
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'seed',
-                description: 'random seed',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'width',
-                description: 'image width',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'height',
-                description: 'image height',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'steps',
-                description: 'number of steps',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'cfg',
-                description: 'CFG scale',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'skip',
-                description: 'CLIP skip layers',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'model',
-                description: 'model override',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.STRING],
-                acceptsMultiple: false,
-                forceEnum: true,
-                enumProvider: getSelectEnumProvider('sd_model', true),
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'sampler',
-                description: 'sampler override',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.STRING],
-                acceptsMultiple: false,
-                forceEnum: true,
-                enumProvider: getSelectEnumProvider('sd_sampler', false),
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'scheduler',
-                description: 'scheduler override',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.STRING],
-                acceptsMultiple: false,
-                forceEnum: true,
-                enumProvider: getSelectEnumProvider('sd_scheduler', false),
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'vae',
-                description: 'VAE name override',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.STRING],
-                acceptsMultiple: false,
-                forceEnum: true,
-                enumProvider: getSelectEnumProvider('sd_vae', false),
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'upscaler',
-                description: 'upscaler override',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.STRING],
-                acceptsMultiple: false,
-                forceEnum: true,
-                enumProvider: getSelectEnumProvider('sd_hr_upscaler', false),
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'hires',
-                description: 'enable high-res fix',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                acceptsMultiple: false,
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'scale',
-                description: 'upscale amount',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'denoise',
-                description: 'denoising strength',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: '2ndpass',
-                description: 'second pass steps',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'faces',
-                description: 'restore faces',
-                isRequired: false,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                acceptsMultiple: false,
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-            }),
-        ],
+                ...(type === ARGUMENT_TYPE.BOOLEAN ? { enumProvider: commonEnumProviders.boolean('trueFalse') } : {}),
+                ...extra,
+            });
+            return [
+                new SlashCommandNamedArgument(
+                    'quiet', 'whether to post the generated image to chat', [ARGUMENT_TYPE.BOOLEAN], false, false, 'false',
+                ),
+                new SlashCommandNamedArgument(
+                    'gallery', 'whether to save the generated image to the character gallery', [ARGUMENT_TYPE.BOOLEAN], false, false, 'true',
+                ),
+                sdNamedArg('negative', 'negative prompt prefix', ARGUMENT_TYPE.STRING),
+                sdNamedArg('extend', 'auto-extend free mode prompts with the LLM', ARGUMENT_TYPE.BOOLEAN),
+                sdNamedArg('edit', 'edit the prompt before generation', ARGUMENT_TYPE.BOOLEAN),
+                sdNamedArg('multimodal', 'use multimodal captioning (for portraits only)', ARGUMENT_TYPE.BOOLEAN),
+                sdNamedArg('snap', 'snap auto-adjusted dimensions to the nearest known resolution (portraits and backgrounds only)', ARGUMENT_TYPE.BOOLEAN),
+                sdNamedArg('processing', 'level of response prompt processing returned by the LLM', ARGUMENT_TYPE.STRING, {
+                    enumList: [
+                        new SlashCommandEnumValue('standard', 'Standard prompt processing'),
+                        new SlashCommandEnumValue('minimal', 'Minimal prompt processing'),
+                    ],
+                }),
+                sdNamedArg('seed', 'random seed', ARGUMENT_TYPE.NUMBER),
+                sdNamedArg('width', 'image width', ARGUMENT_TYPE.NUMBER),
+                sdNamedArg('height', 'image height', ARGUMENT_TYPE.NUMBER),
+                sdNamedArg('steps', 'number of steps', ARGUMENT_TYPE.NUMBER),
+                sdNamedArg('cfg', 'CFG scale', ARGUMENT_TYPE.NUMBER),
+                sdNamedArg('skip', 'CLIP skip layers', ARGUMENT_TYPE.NUMBER),
+                sdNamedArg('model', 'model override', ARGUMENT_TYPE.STRING, { forceEnum: true, enumProvider: getSelectEnumProvider('sd_model', true) }),
+                sdNamedArg('sampler', 'sampler override', ARGUMENT_TYPE.STRING, { forceEnum: true, enumProvider: getSelectEnumProvider('sd_sampler', false) }),
+                sdNamedArg('scheduler', 'scheduler override', ARGUMENT_TYPE.STRING, { forceEnum: true, enumProvider: getSelectEnumProvider('sd_scheduler', false) }),
+                sdNamedArg('vae', 'VAE name override', ARGUMENT_TYPE.STRING, { forceEnum: true, enumProvider: getSelectEnumProvider('sd_vae', false) }),
+                sdNamedArg('upscaler', 'upscaler override', ARGUMENT_TYPE.STRING, { forceEnum: true, enumProvider: getSelectEnumProvider('sd_hr_upscaler', false) }),
+                sdNamedArg('hires', 'enable high-res fix', ARGUMENT_TYPE.BOOLEAN),
+                sdNamedArg('scale', 'upscale amount', ARGUMENT_TYPE.NUMBER),
+                sdNamedArg('denoise', 'denoising strength', ARGUMENT_TYPE.NUMBER),
+                sdNamedArg('2ndpass', 'second pass steps', ARGUMENT_TYPE.NUMBER),
+                sdNamedArg('faces', 'restore faces', ARGUMENT_TYPE.BOOLEAN),
+            ];
+        })(),
         unnamedArgumentList: [
             new SlashCommandArgument(
                 'argument', [ARGUMENT_TYPE.STRING], false, false, null, Object.values(triggerWords).flat(),
@@ -3831,41 +3109,32 @@ export async function init() {
 
     const template = await renderExtensionTemplateAsync('stable-diffusion', 'settings', defaultSettings);
     $('#sd_container').append(template);
+    for (const [selector, key, kind, evt, opts = {}] of SD_CONTROL_BINDINGS) {
+        $(selector).on(evt, async function () {
+            const $el = $(this);
+            let value;
+            if (kind === 'bool') value = !!$el.prop('checked');
+            else if (kind === 'num') value = Number($el.val());
+            else if (kind === 'str') value = String($el.val());
+            else if (kind === 'sel') value = $el.find(':selected').val();
+            else value = $el.val();
+            extension_settings.sd[key] = value;
+            if (opts.counter) $(opts.counter).val(opts.fixed !== undefined ? value.toFixed(opts.fixed) : value);
+            if (opts.save !== false) saveSettingsDebounced();
+            opts.afterSave?.();
+            if (opts.autoResize && !CSS.supports('field-sizing', 'content')) {
+                await resetScrollHeight($el);
+            }
+        });
+    }
+    for (const [selector, spec] of Object.entries(SD_URL_VALIDATORS)) {
+        $(selector).on('click', () => validateProviderUrl(spec));
+    }
     $('#sd_source').on('change', onSourceChange);
-    $('#sd_scale').on('input', onScaleInput);
-    $('#sd_steps').on('input', onStepsInput);
     $('#sd_model').on('change', onModelChange);
-    $('#sd_vae').on('change', onVaeChange);
-    $('#sd_sampler').on('change', onSamplerChange);
     $('#sd_resolution').on('change', onResolutionChange);
-    $('#sd_scheduler').on('change', onSchedulerChange);
-    $('#sd_prompt_prefix').on('input', onPromptPrefixInput);
-    $('#sd_negative_prompt').on('input', onNegativePromptInput);
-    $('#sd_width').on('input', onWidthInput);
-    $('#sd_height').on('input', onHeightInput);
-    $('#sd_restore_faces').on('input', onRestoreFacesInput);
-    $('#sd_enable_hr').on('input', onHighResFixInput);
-    $('#sd_adetailer_face').on('change', onADetailerFaceChange);
-    $('#sd_refine_mode').on('input', onRefineModeInput);
     $('#sd_character_prompt').on('input', onCharacterPromptInput);
     $('#sd_character_negative_prompt').on('input', onCharacterNegativePromptInput);
-    $('#sd_auto_validate').on('click', validateAutoUrl);
-    $('#sd_auto_url').on('input', onAutoUrlInput);
-    $('#sd_auto_auth').on('input', onAutoAuthInput);
-    $('#sd_sdcpp_validate').on('click', validateSdcppUrl);
-    $('#sd_sdcpp_url').on('input', onSdcppUrlInput);
-    $('#sd_drawthings_validate').on('click', validateDrawthingsUrl);
-    $('#sd_drawthings_url').on('input', onDrawthingsUrlInput);
-    $('#sd_drawthings_auth').on('input', onDrawthingsAuthInput);
-    $('#sd_vlad_validate').on('click', validateVladUrl);
-    $('#sd_vlad_url').on('input', onVladUrlInput);
-    $('#sd_vlad_auth').on('input', onVladAuthInput);
-    $('#sd_hr_upscaler').on('change', onHrUpscalerChange);
-    $('#sd_hr_scale').on('input', onHrScaleInput);
-    $('#sd_denoising_strength').on('input', onDenoisingStrengthInput);
-    $('#sd_hr_second_pass_steps').on('input', onHrSecondPassStepsInput);
-    $('#sd_comfy_validate').on('click', validateComfyUrl);
-    $('#sd_comfy_url').on('input', onComfyUrlInput);
     $('#sd_comfy_workflow').on('change', onComfyWorkflowChange);
     $('#sd_comfy_open_workflow_editor').on('click', onComfyOpenWorkflowEditorClick);
     $('#sd_comfy_new_workflow').on('click', onComfyNewWorkflowClick);
@@ -3876,20 +3145,8 @@ export async function init() {
     $('#sd_rename_style').on('click', onRenameStyleClick);
     $('#sd_delete_style').on('click', onDeleteStyleClick);
     $('#sd_character_prompt_block').hide();
-    $('#sd_interactive_mode').on('input', onInteractiveModeInput);
-    $('#sd_multimodal_captioning').on('input', onMultimodalCaptioningInput);
-    $('#sd_snap').on('input', onSnapInput);
-    $('#sd_minimal_prompt_processing').on('input', onMinimalPromptProcessing);
-    $('#sd_clip_skip').on('input', onClipSkipInput);
-    $('#sd_seed').on('input', onSeedInput);
     $('#sd_character_prompt_share').on('input', onCharacterPromptShareInput);
-    $('#sd_free_extend').on('input', onFreeExtendInput);
-    $('#sd_wand_visible').on('input', onWandVisibleInput);
-    $('#sd_command_visible').on('input', onCommandVisibleInput);
-    $('#sd_interactive_visible').on('input', onInteractiveVisibleInput);
-    $('#sd_tool_visible').on('input', onToolVisibleInput);
     $('#sd_swap_dimensions').on('click', onSwapDimensionsClick);
-    $('#sd_function_tool').on('input', onFunctionToolInput);
     $('#sd_models_refresh').on('click', async () => {
         await loadModels();
     });
