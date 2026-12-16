@@ -408,7 +408,7 @@ pub(super) fn apply_migrations(conn: &mut Connection, db_path: &Path) -> Result<
         migrate_v1_to_v2_in_tx(&tx, db_path)?;
     }
 
-    if current_version >= 1 && current_version < 3 {
+    if (1..3).contains(&current_version) {
         // Idempotently ensure `chat_store_kv_v1_conflicts` exists for legacy `user_version = 2`
         // databases created before that table was added (e.g. revision `33cac00e`).
         tx.execute_batch(

@@ -43,9 +43,11 @@ pub fn sanitize_chat_dir_key(value: &str, fallback: &str) -> String {
 /// unaliased character cards whose canonical chat directory does not exist.
 ///
 /// Returns `(dir_name -> canonical_owner_key, aliases_file_consumed)`.
+pub type LegacyChatDirOwnerResolution = (BTreeMap<String, String>, Option<Vec<u8>>);
+
 pub fn resolve_legacy_chat_dir_owner_map(
     source_root: &Path,
-) -> Result<(BTreeMap<String, String>, Option<Vec<u8>>), DomainError> {
+) -> Result<LegacyChatDirOwnerResolution, DomainError> {
     let default_user = source_root.join("default-user");
     let chats_dir = default_user.join("chats");
     let characters_dir = default_user.join("characters");

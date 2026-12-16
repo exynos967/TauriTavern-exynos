@@ -2050,8 +2050,10 @@ pub fn cleanup_migrated_files_strict(
 mod tests {
     use super::*;
 
+    type AfterChatReadHook = Box<dyn FnMut(&Path)>;
+
     std::thread_local! {
-        static AFTER_CHAT_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+        static AFTER_CHAT_READ_HOOK: std::cell::RefCell<Option<AfterChatReadHook>> =
             std::cell::RefCell::new(None);
     }
 

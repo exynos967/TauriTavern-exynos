@@ -478,7 +478,6 @@ fn write_import_state_atomic(
 ///   restored byte-for-byte and reopened via `finalize(data_root, true)`, propagating
 ///   any restore or reopen failure details without swallowing errors.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_sqlite_with_rollback(
     staged_sqlite_path: &Path,
     data_root: &Path,
