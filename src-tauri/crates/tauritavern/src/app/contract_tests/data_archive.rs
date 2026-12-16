@@ -1,5 +1,6 @@
 use std::io::Write;
 
+use crate::app::composition::services::archive::build_file_archive_executor;
 use crate::infrastructure::persistence::data_archive_adapters::prepare_imported_user_data;
 use tt_adapter_archive::{FileDataArchiveExecutor, ImportedStoragePhase};
 use tt_ports::data_archive::{DataArchiveExecutor, ImportArchiveExecutionRequest};
@@ -51,11 +52,7 @@ fn an_archive_whose_settings_cannot_be_split_leaves_the_target_as_it_was() {
 #[test]
 fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_overlays_into_sqlite()
 {
-    use std::sync::Arc;
     use tt_adapter_storage_core::sqlite::SqliteLibrary;
-    use tt_adapter_storage_core::sqlite::export::export_user_structured_files;
-    use tt_adapter_storage_core::sqlite::migration::cleanup_migrated_files_strict;
-    use tt_adapter_storage_userdata::sqlite_migration::import_flat_directory_overlay;
     use tt_ports::data_archive::UserBackupArchiveExecutionRequest;
 
     let temp = tempfile::tempdir().expect("create temp dir");
@@ -114,42 +111,7 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
     }
 
     let library = SqliteLibrary::open(&data_root).expect("open sqlite library");
-    let export_lib = Arc::clone(&library);
-    let import_lib = Arc::clone(&library);
-    let executor = FileDataArchiveExecutor {
-        prepare_user_data: prepare_imported_user_data,
-        read_personas: tt_adapter_media::persona_cards::read_personas,
-        export_user_structured_files: Some(Arc::new(move |u_root, include_secrets| {
-            export_user_structured_files(
-                &export_lib,
-                u_root,
-                include_secrets,
-                tt_adapter_media::persona_cards::read_personas,
-            )
-        })),
-        validate_staged_sqlite: Some(Arc::new(
-            tt_adapter_storage_core::sqlite::verify_sqlite_file_integrity,
-        )),
-        finalize_imported_storage: Some(Arc::new(move |d_root, phase| match phase {
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: true,
-            } => import_lib.reopen_and_verify(),
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: false,
-            } => {
-                import_lib.reopen_and_verify()?;
-                let (_report, migrated_files) = import_flat_directory_overlay(&import_lib, d_root)?;
-                cleanup_migrated_files_strict(d_root, &migrated_files)?;
-                Ok(())
-            }
-            ImportedStoragePhase::CloseForRollback => import_lib.drop_all_connections_unverified(),
-            ImportedStoragePhase::QuarantineWrites(reason) => {
-                import_lib.quarantine_writes(reason);
-                let _ = import_lib.drop_all_connections_unverified();
-                Ok(())
-            }
-        })),
-    };
+    let executor = build_file_archive_executor(library);
 
     let workspace_root = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace_root).unwrap();
@@ -229,37 +191,7 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
     let restored_root = temp.path().join("restored-data");
     std::fs::create_dir_all(restored_root.join("default-user")).unwrap();
     let restored_lib = SqliteLibrary::open(&restored_root).expect("open restored sqlite");
-    let restored_import_lib = Arc::clone(&restored_lib);
-    let restore_executor = FileDataArchiveExecutor {
-        prepare_user_data: prepare_imported_user_data,
-        read_personas: tt_adapter_media::persona_cards::read_personas,
-        export_user_structured_files: None,
-        validate_staged_sqlite: Some(Arc::new(
-            tt_adapter_storage_core::sqlite::verify_sqlite_file_integrity,
-        )),
-        finalize_imported_storage: Some(Arc::new(move |d_root, phase| match phase {
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: false,
-            } => {
-                restored_import_lib.reopen_and_verify()?;
-                let (_report, migrated_files) =
-                    import_flat_directory_overlay(&restored_import_lib, d_root)?;
-                cleanup_migrated_files_strict(d_root, &migrated_files)?;
-                Ok(())
-            }
-            ImportedStoragePhase::CloseForRollback => {
-                restored_import_lib.drop_all_connections_unverified()
-            }
-            ImportedStoragePhase::QuarantineWrites(reason) => {
-                restored_import_lib.quarantine_writes(reason);
-                let _ = restored_import_lib.drop_all_connections_unverified();
-                Ok(())
-            }
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: true,
-            } => panic!("expected legacy flat archive import"),
-        })),
-    };
+    let restore_executor = build_file_archive_executor(std::sync::Arc::clone(&restored_lib));
     restore_executor
         .import_full_data(
             ImportArchiveExecutionRequest {
@@ -347,26 +279,7 @@ fn sqlite_archive_import_validates_in_staging_and_rolls_back_on_corrupt_future_o
         archive.finish().unwrap();
     };
 
-    let make_executor = |lib: Arc<SqliteLibrary>| FileDataArchiveExecutor {
-        prepare_user_data: prepare_imported_user_data,
-        read_personas: tt_adapter_media::persona_cards::read_personas,
-        export_user_structured_files: None,
-        validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
-        finalize_imported_storage: Some(Arc::new(move |_d_root, phase| match phase {
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: true,
-            } => lib.reopen_and_verify(),
-            ImportedStoragePhase::CloseForRollback => lib.drop_all_connections_unverified(),
-            ImportedStoragePhase::QuarantineWrites(reason) => {
-                lib.quarantine_writes(reason);
-                let _ = lib.drop_all_connections_unverified();
-                Ok(())
-            }
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: false,
-            } => panic!("expected sqlite archive import"),
-        })),
-    };
+    let make_executor = build_file_archive_executor;
 
     // 1. Corrupt `library.db` inside archive must fail in staging before touching live data.
     let corrupt_zip = temp.path().join("corrupt-db.zip");
@@ -456,7 +369,8 @@ fn sqlite_archive_import_validates_in_staging_and_rolls_back_on_corrupt_future_o
         export_user_structured_files: None,
         validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
         finalize_imported_storage: Some(Arc::new(move |_d_root, phase| match phase {
-            ImportedStoragePhase::ReopenAndVerify { .. } => {
+            ImportedStoragePhase::PrepareOverlay { .. } => Ok(()),
+            ImportedStoragePhase::ReopenAndVerify => {
                 call_counter.fetch_add(1, Ordering::SeqCst);
                 if fail_flag.swap(false, Ordering::SeqCst) {
                     return Err(DomainError::InternalError(
@@ -554,9 +468,8 @@ fn sqlite_archive_import_quarantines_writes_when_state_marker_removal_fails_afte
         export_user_structured_files: None,
         validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
         finalize_imported_storage: Some(Arc::new(move |d_root, phase| match phase {
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: true,
-            } => {
+            ImportedStoragePhase::PrepareOverlay { .. } => Ok(()),
+            ImportedStoragePhase::ReopenAndVerify => {
                 // Reopen and verify the candidate DB successfully first.
                 hook_lib.reopen_and_verify()?;
                 // Cross-platform deterministic fault: swap `import-state.json` to a non-empty
@@ -574,9 +487,6 @@ fn sqlite_archive_import_quarantines_writes_when_state_marker_removal_fails_afte
                 let _ = hook_lib.drop_all_connections_unverified();
                 Ok(())
             }
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: false,
-            } => panic!("expected sqlite archive"),
         })),
     };
 
@@ -774,5 +684,337 @@ fn archive_with_foreign_import_recovery_files_cannot_affect_local_db_after_failu
     assert_eq!(
         recovered.get_meta("marker").unwrap().as_deref(),
         Some("real-live")
+    );
+}
+
+#[tokio::test]
+async fn archive_import_consumes_staged_input_only_and_protects_retained_legacy_unverified_files() {
+    use std::sync::Arc;
+    use tt_adapter_storage_core::load_tauritavern_settings_for_data_root;
+    use tt_adapter_storage_core::sqlite::migration::{
+        META_FLAT_MIGRATION_PENDING_CLEANUP, META_FLAT_MIGRATION_STATE,
+        MIGRATION_STATE_CLEANUP_PENDING, MIGRATION_STATE_COMPLETED, parse_chat_jsonl_records,
+        upsert_parsed_chat_in_tx,
+    };
+    use tt_adapter_storage_core::sqlite::rusqlite::params;
+    use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
+    use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed;
+    use tt_domain::errors::DomainError;
+    use tt_domain::models::settings::TauriTavernSettings;
+    use tt_ports::sync::DataChangeReconciler;
+
+    let write_zip = |zip_path: &std::path::Path, entries: &[(&str, &[u8])]| {
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            archive.start_file(*name, opts).unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        archive.finish().unwrap();
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_root = temp.path().join("data");
+    let user_root = data_root.join("default-user");
+    let retained_valid_path = user_root.join("chats/Alice/c1.jsonl");
+    let retained_invalid_path = user_root.join("chats/Bob/broken.jsonl");
+    std::fs::create_dir_all(retained_valid_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(retained_invalid_path.parent().unwrap()).unwrap();
+    let retained_valid_bytes =
+        b"{\"chat_metadata\":{\"integrity\":\"integ-old\"}}\n{\"name\":\"Alice\",\"mes\":\"OLD_FLAT_A\"}\n";
+    let retained_invalid_bytes = b"keep-me-untouched";
+    std::fs::write(&retained_valid_path, retained_valid_bytes).unwrap();
+    std::fs::write(&retained_invalid_path, retained_invalid_bytes).unwrap();
+    // Stale flat native settings left behind beside SQLite after completed migration.
+    std::fs::write(
+        user_root.join("tauritavern-settings.json"),
+        br#"{"allow_keys_exposure":true}"#,
+    )
+    .unwrap();
+
+    // Simulate interrupted pre-fingerprint v2 cleanup_pending upgrade.
+    let library = SqliteLibrary::open(&data_root).expect("open sqlite");
+    let legacy_manifest = serde_json::json!([
+        "default-user/chats/Alice/c1.jsonl",
+        "default-user/chats/Bob/broken.jsonl",
+    ])
+    .to_string();
+    library
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_CLEANUP_PENDING],
+            )
+            .map_err(|e| map_sqlite_error("set state", e))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                params![META_FLAT_MIGRATION_PENDING_CLEANUP, legacy_manifest],
+            )
+            .map_err(|e| map_sqlite_error("set pending", e))?;
+            let parsed_b = parse_chat_jsonl_records(
+                b"{\"chat_metadata\":{\"integrity\":\"integ-b\"}}\n{\"name\":\"Alice\",\"mes\":\"NEW_SQLITE_B\"}\n",
+            )?;
+            upsert_parsed_chat_in_tx(tx, "character", "Alice", "c1", &parsed_b, 2000)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms) VALUES ('tauritavern', ?1, 2000)",
+                [r#"{"allow_keys_exposure":false}"#],
+            )
+            .map_err(|e| map_sqlite_error("seed native settings", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let report = run_full_flat_migration_if_needed(&library)
+        .expect("resume migration")
+        .expect("migration report returned");
+    assert_eq!(
+        report.retained_legacy_cleanup_paths,
+        vec![
+            "default-user/chats/Alice/c1.jsonl".to_string(),
+            "default-user/chats/Bob/broken.jsonl".to_string(),
+        ]
+    );
+    drop(library);
+
+    // Completed migration with retained legacy files MUST still load native settings from SQLite,
+    // NOT from stale flat `tauritavern-settings.json`.
+    let loaded_native =
+        load_tauritavern_settings_for_data_root(&data_root, &TauriTavernSettings::default())
+            .expect("load native settings");
+    assert!(!loaded_native.allow_keys_exposure);
+
+    let library = SqliteLibrary::open(&data_root).expect("reopen sqlite");
+    let read_alice_mes = |lib: &SqliteLibrary| -> String {
+        lib.with_read(|conn| {
+            conn.query_row(
+                "SELECT m.mes FROM chats c JOIN chat_messages m ON m.chat_id = c.id WHERE c.owner_key = 'Alice' AND c.file_name = 'c1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("read alice c1", e))
+        })
+        .unwrap()
+    };
+
+    // 1. Unrelated legacy flat archive (structured + non-structured) must succeed without
+    //    scanning or deleting retained files in live `data_root`, and mark local_applied changed.
+    let unrelated_zip = temp.path().join("unrelated-flat.zip");
+    write_zip(
+        &unrelated_zip,
+        &[
+            (
+                "worlds/NewLore.json",
+                br#"{"entries":{"0":{"uid":0,"comment":"Harbor","key":["harbor"],"content":"Calm bay"}}}"#,
+            ),
+            ("note.txt", b"unrelated-note"),
+        ],
+    );
+    library.close_all_connections().unwrap();
+    let import_report = build_file_archive_executor(Arc::clone(&library))
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: unrelated_zip,
+                workspace_root: temp.path().join("ws-unrelated"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .expect("unrelated flat archive import succeeds");
+    assert!(import_report.local_applied.changed());
+
+    // Real production ServiceCacheReconciler must also leave retained files untouched.
+    let reconciler = super::sync_selective::build_real_reconciler(&data_root, Arc::clone(&library));
+    reconciler
+        .reconcile("import")
+        .await
+        .expect("reconcile after archive import succeeds");
+
+    assert_eq!(read_alice_mes(&library), "NEW_SQLITE_B");
+    assert_eq!(
+        std::fs::read(&retained_valid_path).unwrap(),
+        retained_valid_bytes
+    );
+    assert_eq!(
+        std::fs::read(&retained_invalid_path).unwrap(),
+        retained_invalid_bytes
+    );
+    assert!(!user_root.join("worlds/NewLore.json").exists());
+    assert_eq!(
+        std::fs::read(user_root.join("note.txt")).unwrap(),
+        b"unrelated-note"
+    );
+    let world_exists: i64 = library
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM world_infos WHERE name = 'NewLore'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("check world", e))
+        })
+        .unwrap();
+    assert_eq!(world_exists, 1);
+
+    // 2. Structured-only legacy flat archive still marks `local_applied.changed()`.
+    let structured_only_zip = temp.path().join("structured-only.zip");
+    write_zip(
+        &structured_only_zip,
+        &[(
+            "chats/Carol/c2.jsonl",
+            b"{\"chat_metadata\":{}}\n{\"name\":\"Carol\",\"mes\":\"HELLO_CAROL\"}\n",
+        )],
+    );
+    let structured_report = build_file_archive_executor(Arc::clone(&library))
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: structured_only_zip,
+                workspace_root: temp.path().join("ws-structured-only"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .expect("structured-only flat import succeeds");
+    assert!(structured_report.local_applied.changed());
+    assert!(!user_root.join("chats/Carol/c2.jsonl").exists());
+
+    // 3. Conflicting legacy flat archive (same path as retained unverified file) must be rejected
+    //    BEFORE mutating SQLite or `data_root`.
+    let conflicting_flat_zip = temp.path().join("conflict-flat.zip");
+    write_zip(
+        &conflicting_flat_zip,
+        &[
+            (
+                "chats/Alice/c1.jsonl",
+                b"{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"ATTACKER_OR_OTHER\"}\n",
+            ),
+            (
+                "worlds/ShouldNotImport.json",
+                br#"{"entries":{"0":{"uid":0,"comment":"No","key":["no"],"content":"No"}}}"#,
+            ),
+            ("should-not-write.txt", b"nope"),
+        ],
+    );
+    let failure = build_file_archive_executor(Arc::clone(&library))
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: conflicting_flat_zip,
+                workspace_root: temp.path().join("ws-conflict-flat"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .err()
+        .expect("conflicting flat archive must be rejected");
+    assert!(matches!(failure.error, DomainError::InvalidData(_)));
+    assert!(!failure.local_applied.changed());
+    assert!(!user_root.join("should-not-write.txt").exists());
+    let blocked_world: i64 = library
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM world_infos WHERE name = 'ShouldNotImport'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("check blocked world", e))
+        })
+        .unwrap();
+    assert_eq!(blocked_world, 0);
+    assert_eq!(read_alice_mes(&library), "NEW_SQLITE_B");
+    assert_eq!(
+        std::fs::read(&retained_valid_path).unwrap(),
+        retained_valid_bytes
+    );
+
+    // 4. Conflicting SQLite archive must also be rejected BEFORE touching `data_root` or `library.db`.
+    let peer_src = temp.path().join("peer-src");
+    let peer_lib = SqliteLibrary::open(&peer_src).expect("open peer sqlite");
+    peer_lib
+        .set_meta(META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED)
+        .unwrap();
+    peer_lib.set_meta("peer_marker", "from-peer").unwrap();
+    peer_lib.close_all_connections().unwrap();
+    let peer_db_bytes = std::fs::read(peer_src.join("_tauritavern/library.db")).unwrap();
+
+    let conflicting_db_zip = temp.path().join("conflict-db.zip");
+    write_zip(
+        &conflicting_db_zip,
+        &[
+            ("_tauritavern/library.db", &peer_db_bytes),
+            ("default-user/chats/Alice/c1.jsonl", b"overwrite-attempt"),
+            ("default-user/should-not-write-db.txt", b"nope"),
+        ],
+    );
+    library.close_all_connections().unwrap();
+    let db_failure = build_file_archive_executor(Arc::clone(&library))
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: conflicting_db_zip,
+                workspace_root: temp.path().join("ws-conflict-db"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .err()
+        .expect("conflicting SQLite archive must be rejected");
+    assert!(matches!(db_failure.error, DomainError::InvalidData(_)));
+    assert!(!db_failure.local_applied.changed());
+    assert!(!user_root.join("should-not-write-db.txt").exists());
+    assert_eq!(read_alice_mes(&library), "NEW_SQLITE_B");
+    assert_eq!(library.get_meta("peer_marker").unwrap(), None);
+    assert_eq!(
+        std::fs::read(&retained_valid_path).unwrap(),
+        retained_valid_bytes
+    );
+
+    // 5. Non-conflicting SQLite archive succeeds AND carries forward protection of still-existing
+    //    local retained unverified paths across restart.
+    let clean_db_zip = temp.path().join("clean-db.zip");
+    write_zip(
+        &clean_db_zip,
+        &[("_tauritavern/library.db", &peer_db_bytes)],
+    );
+    library.close_all_connections().unwrap();
+    build_file_archive_executor(Arc::clone(&library))
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: clean_db_zip,
+                workspace_root: temp.path().join("ws-clean-db"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .expect("non-conflicting SQLite archive succeeds");
+    drop(reconciler);
+    drop(library);
+
+    let restarted = SqliteLibrary::open(&data_root).expect("restart after clean sqlite import");
+    assert!(
+        run_full_flat_migration_if_needed(&restarted)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        restarted.get_meta("peer_marker").unwrap().as_deref(),
+        Some("from-peer")
+    );
+    assert_eq!(
+        restarted.legacy_unverified_cleanup_paths().unwrap(),
+        vec![
+            "default-user/chats/Alice/c1.jsonl".to_string(),
+            "default-user/chats/Bob/broken.jsonl".to_string(),
+        ]
+    );
+    assert_eq!(
+        std::fs::read(&retained_valid_path).unwrap(),
+        retained_valid_bytes
+    );
+    assert_eq!(
+        std::fs::read(&retained_invalid_path).unwrap(),
+        retained_invalid_bytes
     );
 }

@@ -764,3 +764,392 @@ async fn readonly_chat_projection_excludes_archive_swap_and_reopen_reads_only_ne
         .expect("new chat projected");
     assert!(String::from_utf8_lossy(&new_chat_file.bytes).contains("FROM_NEW_DB"));
 }
+
+pub(super) fn build_real_reconciler(
+    data_root: &Path,
+    library: Arc<SqliteLibrary>,
+) -> crate::app::composition::adapters::ServiceCacheReconciler {
+    use serde_json::json;
+    use tokio::sync::Mutex;
+    use tt_adapter_http::HttpClientPool;
+    use tt_adapter_mcp::RmcpMcpGateway;
+    use tt_adapter_media::{FileAvatarRepository, MediaAvatarImageProcessor};
+    use tt_adapter_storage_core::file_system::DataDirectory;
+    use tt_adapter_storage_core::{
+        SqliteChatRepository, SqliteGroupRepository, SqliteMcpServerRepository,
+        SqliteSecretRepository, SqliteSettingsRepository,
+    };
+    use tt_adapter_storage_userdata::{
+        SqliteAgentRepository, SqliteCharacterRepository, SqliteWorldInfoRepository,
+    };
+    use tt_application::services::agent_workspace_lifecycle_service::AgentWorkspaceLifecycleService;
+    use tt_application::services::character_service::CharacterService;
+    use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
+    use tt_application::services::chat_service::ChatService;
+    use tt_application::services::generation_runtime::GenerationRuntime;
+    use tt_application::services::group_chat_service::GroupChatService;
+    use tt_application::services::group_service::GroupService;
+    use tt_application::services::mcp_service::McpService;
+    use tt_application::services::secret_service::SecretService;
+    use tt_application::services::settings_service::SettingsService;
+    use tt_domain::models::settings::{ChatBackupSettings, TauriTavernSettings};
+    use tt_ports::repositories::agent_workspace_lifecycle_repository::AgentWorkspaceLifecycleRepository;
+
+    let data_dir = DataDirectory::new(data_root.to_path_buf());
+    let chat_repo = Arc::new(SqliteChatRepository::new(
+        Arc::clone(&library),
+        ChatBackupSettings::default(),
+        Arc::default(),
+        4 * 1024 * 1024,
+    ));
+    let char_repo = Arc::new(SqliteCharacterRepository::new(
+        Arc::clone(&library),
+        data_dir.characters().to_path_buf(),
+        data_dir.default_avatar().to_path_buf(),
+        Arc::new(MediaAvatarImageProcessor),
+    ));
+    let world_repo = Arc::new(SqliteWorldInfoRepository::new(
+        Arc::clone(&library),
+        Arc::default(),
+        4 * 1024 * 1024,
+    ));
+    let group_repo = Arc::new(SqliteGroupRepository::new(Arc::clone(&library)));
+    let secret_repo = Arc::new(SqliteSecretRepository::new(Arc::clone(&library)));
+    let settings_repo = Arc::new(SqliteSettingsRepository::new(
+        Arc::clone(&library),
+        data_dir.default_user().to_path_buf(),
+        super::user_settings(json!({})),
+        TauriTavernSettings::default(),
+        Arc::default(),
+        4 * 1024 * 1024,
+    ));
+    let mcp_repo = Arc::new(SqliteMcpServerRepository::new(Arc::clone(&library)));
+    let http_pool = Arc::new(HttpClientPool::new("tauritavern-contract-test"));
+    let agent_repo = Arc::new(SqliteAgentRepository::new(
+        Arc::clone(&library),
+        data_root.join("_tauritavern/agent-workspaces"),
+    ));
+    let lifecycle_repo: Arc<dyn AgentWorkspaceLifecycleRepository> = agent_repo;
+    let lifecycle_service = Arc::new(AgentWorkspaceLifecycleService::new(
+        lifecycle_repo,
+        Arc::new(super::NoActiveAgentRuns),
+        Arc::new(Mutex::new(())),
+    ));
+    let coordinator = Arc::new(ChatHistoryCoordinator::new(
+        chat_repo.clone(),
+        chat_repo.clone(),
+    ));
+
+    crate::app::composition::adapters::ServiceCacheReconciler {
+        sqlite_library: library,
+        character_service: Arc::new(CharacterService::new(
+            char_repo,
+            chat_repo.clone(),
+            world_repo,
+            lifecycle_service.clone(),
+            coordinator.clone(),
+        )),
+        chat_service: Arc::new(ChatService::new(
+            chat_repo.clone(),
+            lifecycle_service.clone(),
+            coordinator.clone(),
+        )),
+        group_chat_service: Arc::new(GroupChatService::new(
+            chat_repo.clone(),
+            lifecycle_service.clone(),
+            coordinator.clone(),
+        )),
+        group_service: Arc::new(GroupService::new(
+            group_repo,
+            lifecycle_service,
+            coordinator.clone(),
+        )),
+        secret_service: Arc::new(SecretService::new(secret_repo, false)),
+        settings_service: Arc::new(SettingsService::new(
+            Arc::new(FileAvatarRepository::new(
+                data_dir.default_user().join("User Avatars"),
+            )),
+            settings_repo,
+            http_pool.clone(),
+            chat_repo,
+            Arc::new(GenerationRuntime::new(None, false)),
+        )),
+        mcp_service: Arc::new(McpService::new(
+            mcp_repo,
+            Arc::new(RmcpMcpGateway::new(http_pool)),
+            false,
+        )),
+        chat_history_coordinator: coordinator,
+    }
+}
+
+#[tokio::test]
+async fn sync_job_coordinator_reconcile_preserves_retained_legacy_unverified_files_and_sqlite_chat()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+    use tt_adapter_storage_core::sqlite::migration::{
+        META_FLAT_MIGRATION_PENDING_CLEANUP, META_FLAT_MIGRATION_STATE,
+        MIGRATION_STATE_CLEANUP_PENDING,
+    };
+    use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed;
+    use tt_application::services::sync_job_coordinator::SyncJobCoordinator;
+    use tt_contracts::sync::{SyncJobReportResult, SyncJobRequest};
+    use tt_ports::sync::DataChangeReconciler;
+
+    struct CountingReconciler {
+        inner: crate::app::composition::adapters::ServiceCacheReconciler,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DataChangeReconciler for CountingReconciler {
+        async fn reconcile(&self, reason: &str) -> Result<(), DomainError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.reconcile(reason).await
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let server_root = temp.path().join("tt-server");
+    let device_a_root = temp.path().join("device-a");
+    let device_b_root = temp.path().join("device-b");
+    std::fs::create_dir_all(server_root.join("default-user")).unwrap();
+    std::fs::create_dir_all(device_a_root.join("default-user")).unwrap();
+    std::fs::create_dir_all(device_b_root.join("default-user")).unwrap();
+
+    // Place valid old chat A and invalid flat file on Device B before resuming a legacy v2
+    // path-only `cleanup_pending` manifest.
+    let retained_valid_path = device_b_root.join("default-user/chats/Alice/c1.jsonl");
+    let retained_invalid_path = device_b_root.join("default-user/chats/Bob/broken.jsonl");
+    std::fs::create_dir_all(retained_valid_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(retained_invalid_path.parent().unwrap()).unwrap();
+    let retained_valid_bytes =
+        b"{\"chat_metadata\":{\"integrity\":\"integ-old\"}}\n{\"name\":\"Alice\",\"mes\":\"OLD_FLAT_A\"}\n";
+    let retained_invalid_bytes = b"keep-me-untouched";
+    std::fs::write(&retained_valid_path, retained_valid_bytes).unwrap();
+    std::fs::write(&retained_invalid_path, retained_invalid_bytes).unwrap();
+
+    let events: Arc<dyn SyncHostEvents> = Arc::new(NoopSyncHostEvents);
+    let lib_a = SqliteLibrary::open(&device_a_root).expect("open A");
+    let lib_b = SqliteLibrary::open(&device_b_root).expect("open B");
+
+    seed_sqlite_node(
+        &lib_a,
+        r#"{"marker":"A-settings-update"}"#,
+        r#"{"theme":"A-dark"}"#,
+        r#"{"api_key_openai":[{"id":"a","value":"sk-SECRET-A"}]}"#,
+        Some((
+            "Alice",
+            "c1",
+            "integ-a",
+            "SHOULD_NOT_SYNC_CHAT_A",
+            r#"{"from":"A"}"#,
+        )),
+    );
+    seed_sqlite_node(
+        &lib_b,
+        r#"{"marker":"B-old-settings"}"#,
+        r#"{"theme":"B-light"}"#,
+        r#"{"api_key_openai":[{"id":"b","value":"sk-LOCAL-B"}]}"#,
+        Some(("Alice", "c1", "integ-b", "NEW_SQLITE_B", r#"{"from":"B"}"#)),
+    );
+
+    let legacy_manifest = serde_json::json!([
+        "default-user/chats/Alice/c1.jsonl",
+        "default-user/chats/Bob/broken.jsonl",
+    ])
+    .to_string();
+    lib_b
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_CLEANUP_PENDING],
+            )
+            .map_err(|e| map_sqlite_error("set state", e))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                params![META_FLAT_MIGRATION_PENDING_CLEANUP, legacy_manifest],
+            )
+            .map_err(|e| map_sqlite_error("set pending", e))?;
+            Ok(())
+        })
+        .unwrap();
+    let migration_report = run_full_flat_migration_if_needed(&lib_b)
+        .expect("resume legacy cleanup on B")
+        .expect("report returned");
+    assert_eq!(migration_report.retained_legacy_cleanup_paths.len(), 2);
+
+    let (exec_a, _, tt_a) = make_executor(&device_a_root, Arc::clone(&lib_a), events.clone());
+    let (exec_b, _, tt_b) = make_executor(&device_b_root, Arc::clone(&lib_b), events.clone());
+    let id_a = tt_a.store.load_or_create_identity().await.expect("id A");
+    let id_b = tt_b.store.load_or_create_identity().await.expect("id B");
+
+    let server_store = LanPeerStore::new(server_root.join("default-user"), HostPlatform::Windows);
+    let server_id = server_store
+        .load_or_create_identity()
+        .await
+        .expect("server id");
+    for (dev_id, seed, name) in [
+        (&id_a.device_id, &id_a.ed25519_seed, "Device A"),
+        (&id_b.device_id, &id_b.ed25519_seed, "Device B"),
+    ] {
+        let pubkey = URL_SAFE_NO_PAD
+            .decode(ttsync_core::crypto::device_pubkey_b64url(seed).unwrap())
+            .unwrap();
+        server_store
+            .upsert_paired_device(LanSyncPairedDevice {
+                platform: None,
+                grant: PeerGrant {
+                    device_id: dev_id.clone(),
+                    device_name: name.to_string(),
+                    public_key: pubkey,
+                    permissions: Permissions {
+                        read: true,
+                        write: true,
+                        mirror_delete: true,
+                    },
+                    paired_at_ms: 1,
+                    last_sync_ms: None,
+                },
+                base_url: "https://127.0.0.1:1".to_string(),
+                spki_sha256: "client".to_string(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let server_handle = spawn_lan_sync_server_with_projection(
+        "127.0.0.1:0".parse().unwrap(),
+        server_root.clone(),
+        server_store,
+        Arc::new(NoopLanInbound),
+        events.clone(),
+        Arc::new(SqliteTestDatabaseAccess { library: None }),
+        None,
+    )
+    .await
+    .expect("spawn TT-Sync server");
+
+    let paired_server = TtSyncPairedServer {
+        server_device_id: server_id.device_id.clone(),
+        server_device_name: "Test TT-Sync".to_string(),
+        base_url: format!("https://127.0.0.1:{}", server_handle.addr.port()),
+        spki_sha256: server_handle.spki_sha256.clone(),
+        permissions: Permissions {
+            read: true,
+            write: true,
+            mirror_delete: true,
+        },
+        paired_at_ms: 1,
+        last_sync_ms: None,
+    };
+    tt_a.upsert_paired_server(paired_server.clone())
+        .await
+        .unwrap();
+    tt_b.upsert_paired_server(paired_server).await.unwrap();
+
+    let settings_only =
+        DatasetSelection::new(DATASET_POLICY_VERSION, vec!["settings.core".to_string()]);
+    exec_a
+        .execute(SyncJob {
+            id: "push-settings-only".to_string(),
+            endpoint: SyncEndpointRef::RemoteServer {
+                server_device_id: server_id.device_id.clone(),
+            },
+            intent: SyncIntent::ReplicateLocalToRemote,
+            execution: SyncExecutionKind::DirectPush,
+            origin: SyncOrigin::Manual,
+            policy: ResolvedSyncPolicy::Transfer {
+                mode: SyncMode::Incremental,
+                options: SyncOperationOptions {
+                    selection: settings_only.clone(),
+                    overwrite_policy: OverwritePolicy::Exact,
+                    require_bundle_zstd: true,
+                },
+            },
+        })
+        .await
+        .expect("push settings.core from A");
+
+    // Run Device B's pull through the REAL SyncJobCoordinator + REAL ServiceCacheReconciler.
+    let reconcile_calls = Arc::new(AtomicUsize::new(0));
+    let coordinator_b = SyncJobCoordinator::new(
+        Arc::new(exec_b),
+        Arc::new(CountingReconciler {
+            inner: build_real_reconciler(&device_b_root, Arc::clone(&lib_b)),
+            calls: Arc::clone(&reconcile_calls),
+        }),
+        events,
+        Arc::new(Semaphore::new(1)),
+    );
+    let pull_report = coordinator_b
+        .run(SyncJobRequest {
+            endpoint: SyncEndpointRef::RemoteServer {
+                server_device_id: server_id.device_id,
+            },
+            intent: SyncIntent::PullToLocal,
+            origin: SyncOrigin::Manual,
+            policy: ResolvedSyncPolicy::Transfer {
+                mode: SyncMode::Incremental,
+                options: SyncOperationOptions {
+                    selection: settings_only,
+                    overwrite_policy: OverwritePolicy::Exact,
+                    require_bundle_zstd: true,
+                },
+            },
+        })
+        .await;
+    assert!(
+        matches!(pull_report.result, SyncJobReportResult::Completed { .. }),
+        "expected Completed sync job, got: {:?}",
+        pull_report.result
+    );
+    assert_eq!(reconcile_calls.load(Ordering::SeqCst), 1);
+
+    // Assert before and after full restart: selected settings updated, SQLite chat B and
+    // unselected appearance/secrets untouched, both retained flat files intact byte-for-byte.
+    let check_b = |lib: &SqliteLibrary| {
+        let state = read_node_state(lib);
+        assert!(
+            state.core.contains("A-settings-update"),
+            "got: {}",
+            state.core
+        );
+        assert_eq!(state.appearance, r#"{"theme":"B-light"}"#);
+        assert_eq!(
+            state.secrets,
+            r#"{"api_key_openai":[{"id":"b","value":"sk-LOCAL-B"}]}"#
+        );
+        assert_eq!(
+            state.chats,
+            vec![(
+                "Alice".to_string(),
+                "c1".to_string(),
+                "NEW_SQLITE_B".to_string()
+            )]
+        );
+        assert_eq!(
+            std::fs::read(&retained_valid_path).unwrap(),
+            retained_valid_bytes
+        );
+        assert_eq!(
+            std::fs::read(&retained_invalid_path).unwrap(),
+            retained_invalid_bytes
+        );
+    };
+    check_b(&lib_b);
+
+    drop(coordinator_b);
+    lib_b.close_all_connections().unwrap();
+    drop(lib_b);
+
+    let restarted_b = SqliteLibrary::open(&device_b_root).expect("restart B");
+    assert!(
+        run_full_flat_migration_if_needed(&restarted_b)
+            .unwrap()
+            .is_none()
+    );
+    check_b(&restarted_b);
+    drop(server_handle);
+}

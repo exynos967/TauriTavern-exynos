@@ -359,7 +359,7 @@ pub fn load_tauritavern_settings_for_data_root(
     }
 
     let library = SqliteLibrary::open(data_root)?;
-    if library.get_meta("flat_migration_done")?.is_none()
+    if !crate::sqlite::migration::is_flat_migration_completed(&library)?
         && crate::sqlite::migration::has_legacy_flat_data(data_root)?
     {
         return read_legacy_flat_tauritavern_settings(

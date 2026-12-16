@@ -1,7 +1,7 @@
-mod adapters;
+pub(super) mod adapters;
 mod environment;
 mod repositories;
-mod services;
+pub(super) mod services;
 
 use std::path::Path;
 use std::sync::Arc;

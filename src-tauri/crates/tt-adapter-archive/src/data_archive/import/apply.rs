@@ -15,7 +15,7 @@ use crate::data_archive::shared::{
     ensure_not_cancelled, internal_error, read_directory_sorted,
 };
 
-fn reject_sqlite_import_recovery_conflicts(
+pub(super) fn reject_sqlite_import_recovery_conflicts(
     normalized_root: &Path,
     data_root: &Path,
 ) -> Result<(), DomainError> {
@@ -611,12 +611,7 @@ fn publish_sqlite_with_rollback_impl(
             if state_cleared
                 && had_previous
                 && let Some(f) = finalize
-                && let Err(reopen_err) = f(
-                    data_root,
-                    ImportedStoragePhase::ReopenAndVerify {
-                        has_sqlite_db: true,
-                    },
-                )
+                && let Err(reopen_err) = f(data_root, ImportedStoragePhase::ReopenAndVerify)
             {
                 local_applied.mark_target_changed();
                 recovery_errors.push(format!(
@@ -660,12 +655,7 @@ fn publish_sqlite_with_rollback_impl(
     }
 
     let finalize_result = if let Some(f) = finalize {
-        f(
-            data_root,
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: true,
-            },
-        )
+        f(data_root, ImportedStoragePhase::ReopenAndVerify)
     } else {
         Ok(())
     };
@@ -788,12 +778,7 @@ fn rollback_unverified_publish(
         if state_cleared
             && had_previous
             && let Some(f) = finalize
-            && let Err(reopen_err) = f(
-                data_root,
-                ImportedStoragePhase::ReopenAndVerify {
-                    has_sqlite_db: true,
-                },
-            )
+            && let Err(reopen_err) = f(data_root, ImportedStoragePhase::ReopenAndVerify)
         {
             local_applied.mark_target_changed();
             recovery_errors.push(format!(
@@ -1047,7 +1032,8 @@ mod tests {
         let rc = std::sync::Arc::clone(&reopen_calls);
         let q = std::sync::Arc::clone(&quarantined);
         let finalize = move |_: &Path, phase: ImportedStoragePhase<'_>| match phase {
-            ImportedStoragePhase::ReopenAndVerify { .. } => {
+            ImportedStoragePhase::PrepareOverlay { .. } => Ok(()),
+            ImportedStoragePhase::ReopenAndVerify => {
                 let n = rc.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     Err(DomainError::InvalidData("candidate corrupt".into()))
@@ -1106,9 +1092,8 @@ mod tests {
             let ro = std::sync::Arc::clone(&reopened);
             let q = std::sync::Arc::clone(&quarantined);
             let finalize = move |_: &Path, phase: ImportedStoragePhase<'_>| match phase {
-                ImportedStoragePhase::ReopenAndVerify {
-                    has_sqlite_db: true,
-                } => {
+                ImportedStoragePhase::PrepareOverlay { .. } => Ok(()),
+                ImportedStoragePhase::ReopenAndVerify => {
                     ro.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 }
@@ -1120,9 +1105,6 @@ mod tests {
                     q.store(true, Ordering::SeqCst);
                     Ok(())
                 }
-                ImportedStoragePhase::ReopenAndVerify {
-                    has_sqlite_db: false,
-                } => Ok(()),
             };
             let rm_attempts = AtomicUsize::new(0);
             let remove_state = |p: &Path| {
@@ -1175,7 +1157,8 @@ mod tests {
             let ro = std::sync::Arc::clone(&reopened);
             let q = std::sync::Arc::clone(&quarantined);
             let finalize = move |_: &Path, phase: ImportedStoragePhase<'_>| match phase {
-                ImportedStoragePhase::ReopenAndVerify { .. } => {
+                ImportedStoragePhase::PrepareOverlay { .. } => Ok(()),
+                ImportedStoragePhase::ReopenAndVerify => {
                     ro.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 }

@@ -1,3 +1,3 @@
 mod cache_reconciler;
 
-pub(super) use cache_reconciler::ServiceCacheReconciler;
+pub(in crate::app) use cache_reconciler::ServiceCacheReconciler;

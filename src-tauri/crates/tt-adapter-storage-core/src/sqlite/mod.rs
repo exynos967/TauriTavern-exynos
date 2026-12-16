@@ -50,6 +50,26 @@ pub fn sqlite_sidecar_paths(db_path: &Path) -> [PathBuf; 3] {
     ]
 }
 
+fn read_meta_on_conn(conn: &Connection, key: &str) -> Result<Option<String>, DomainError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT value FROM schema_meta WHERE key = ?1")
+        .map_err(|error| map_sqlite_error("Failed to prepare schema_meta query", error))?;
+    match stmt.query_row([key], |row| row.get::<_, String>(0)) {
+        Ok(value) => Ok(Some(value)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(map_sqlite_error("Failed to read schema_meta", error)),
+    }
+}
+
+fn parse_legacy_unverified_cleanup_paths(raw: Option<String>) -> Result<Vec<String>, DomainError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(&raw).map_err(|e| {
+        DomainError::InvalidData(format!("Invalid legacy unverified cleanup paths JSON: {e}"))
+    })
+}
+
 fn configure_writer_connection(conn: &Connection) -> Result<(), DomainError> {
     conn.execute_batch(&format!(
         "PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};
@@ -108,6 +128,62 @@ fn open_reader_connection(db_path: &Path) -> Result<Connection, DomainError> {
     })?;
     configure_reader_connection(&conn)?;
     Ok(conn)
+}
+
+/// Merges still-existing local retained pre-fingerprint legacy cleanup paths directly
+/// into a standalone staged `library.db` file BEFORE it is atomically swapped into place,
+/// leaving a self-contained database file with no WAL/SHM sidecars.
+pub fn merge_legacy_unverified_cleanup_paths_on_file(
+    db_path: &Path,
+    retained: &[String],
+) -> Result<(), DomainError> {
+    if retained.is_empty() {
+        return Ok(());
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).map_err(|error| {
+        map_sqlite_error(
+            &format!("Failed to open staged SQLite file {}", db_path.display()),
+            error,
+        )
+    })?;
+    let current = parse_legacy_unverified_cleanup_paths(read_meta_on_conn(
+        &conn,
+        migration::META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP,
+    )?)?;
+    let mut merged: std::collections::BTreeSet<String> = current.iter().cloned().collect();
+    merged.extend(retained.iter().cloned());
+    let merged_vec: Vec<String> = merged.into_iter().collect();
+    if merged_vec != current {
+        let json = serde_json::to_string(&merged_vec).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to serialize retained legacy cleanup paths: {error}"
+            ))
+        })?;
+        // Switch staged candidate to rollback journal mode so the committed update lives
+        // solely in the single `library.db` file with no sidecar left behind.
+        conn.execute_batch("PRAGMA journal_mode = DELETE;")
+            .map_err(|error| {
+                map_sqlite_error("Failed to switch staged SQLite journal_mode", error)
+            })?;
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+            [
+                migration::META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP,
+                json.as_str(),
+            ],
+        )
+        .map_err(|error| map_sqlite_error("Failed to update staged schema_meta", error))?;
+    }
+    conn.close().map_err(|(_, error)| {
+        map_sqlite_error("Failed to close staged SQLite file after update", error)
+    })?;
+    for sidecar in sqlite_sidecar_paths(db_path) {
+        if sidecar.exists() {
+            let _ = fs::remove_file(sidecar);
+        }
+    }
+    Ok(())
 }
 
 /// Validates that an on-disk SQLite file (e.g. a staged snapshot or archive
@@ -720,27 +796,43 @@ impl SqliteLibrary {
     /// (never auto-deleted) when resuming an interrupted `cleanup_pending` migration
     /// from an older path-only manifest.
     pub fn legacy_unverified_cleanup_paths(&self) -> Result<Vec<String>, DomainError> {
-        let Some(raw) = self.get_meta(migration::META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP)?
-        else {
+        parse_legacy_unverified_cleanup_paths(
+            self.get_meta(migration::META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP)?,
+        )
+    }
+
+    /// Reads retained pre-fingerprint legacy flat-file paths via a short-lived
+    /// read-only connection without touching `self.writer` or `self.readers`.
+    ///
+    /// Used while the maintenance lock is held with connections intentionally closed
+    /// (for example, before swapping `library.db` during an archive import on Windows).
+    pub fn read_legacy_unverified_cleanup_paths_detached(
+        &self,
+    ) -> Result<Vec<String>, DomainError> {
+        if !self.db_path.is_file() {
             return Ok(Vec::new());
-        };
-        serde_json::from_str(&raw).map_err(|e| {
-            DomainError::InvalidData(format!("Invalid legacy unverified cleanup paths JSON: {e}"))
-        })
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.db_path, flags).map_err(|error| {
+            map_sqlite_error(
+                &format!(
+                    "Failed to open detached SQLite reader at {}",
+                    self.db_path.display()
+                ),
+                error,
+            )
+        })?;
+        let raw = read_meta_on_conn(
+            &conn,
+            migration::META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP,
+        )?;
+        drop(conn);
+        parse_legacy_unverified_cleanup_paths(raw)
     }
 
     /// Reads a value from `schema_meta`.
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, DomainError> {
-        self.with_read(|conn| {
-            let mut stmt = conn
-                .prepare_cached("SELECT value FROM schema_meta WHERE key = ?1")
-                .map_err(|error| map_sqlite_error("Failed to prepare schema_meta query", error))?;
-            match stmt.query_row([key], |row| row.get::<_, String>(0)) {
-                Ok(value) => Ok(Some(value)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(error) => Err(map_sqlite_error("Failed to read schema_meta", error)),
-            }
-        })
+        self.with_read(|conn| read_meta_on_conn(conn, key))
     }
 
     /// Writes a value into `schema_meta`.

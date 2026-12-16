@@ -1,5 +1,5 @@
 mod agent;
-mod archive;
+pub(in crate::app) mod archive;
 mod sync;
 
 use std::path::Path;

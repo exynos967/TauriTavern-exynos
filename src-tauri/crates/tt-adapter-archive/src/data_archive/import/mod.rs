@@ -5,9 +5,10 @@ mod layout;
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tt_domain::errors::DomainError;
-use tt_domain::models::data_archive::DataArchiveImportFailure;
+use tt_domain::models::data_archive::{DataArchiveImportFailure, DataArchiveLocalMutationSummary};
 
 use super::DataArchiveImportResult;
 use super::shared::{
@@ -49,12 +50,7 @@ pub(crate) fn run_import_data_archive(
         && !sqlite_swap_started
         && let Some(finalize) = finalize_imported_storage
     {
-        let _ = finalize(
-            data_root,
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: true,
-            },
-        );
+        let _ = finalize(data_root, ImportedStoragePhase::ReopenAndVerify);
     }
     result
 }
@@ -146,16 +142,49 @@ fn run_import_data_archive_inner(
 
     report_progress("applying", 92.0, "Merging data directory");
     ensure_not_cancelled(is_cancelled)?;
-    let mut local_applied = apply::apply_overlay(
+    apply::reject_sqlite_import_recovery_conflicts(&normalized_root, data_root)?;
+
+    let imported_structured_files = AtomicUsize::new(0);
+    if let Some(finalize) = finalize_imported_storage
+        && let Err(error) = finalize(
+            data_root,
+            ImportedStoragePhase::PrepareOverlay {
+                normalized_root: &normalized_root,
+                has_sqlite_db,
+                imported_files: &imported_structured_files,
+            },
+        )
+    {
+        let mut local_applied = DataArchiveLocalMutationSummary::default();
+        if imported_structured_files.load(Ordering::SeqCst) > 0 {
+            local_applied.mark_target_changed();
+        }
+        return Err(DataArchiveImportFailure::new(error, local_applied));
+    }
+
+    let mut local_applied = match apply::apply_overlay(
         &normalized_root,
         data_root,
         scanned_archive.total_uncompressed_bytes,
         report_progress,
         is_cancelled,
-    )?;
+    ) {
+        Ok(mut applied) => {
+            if imported_structured_files.load(Ordering::SeqCst) > 0 {
+                applied.mark_target_changed();
+            }
+            applied
+        }
+        Err(mut failure) => {
+            if imported_structured_files.load(Ordering::SeqCst) > 0 {
+                failure.local_applied.mark_target_changed();
+            }
+            return Err(failure);
+        }
+    };
 
-    if has_sqlite_db {
-        if let Err(error) = apply::publish_sqlite_with_rollback(
+    if has_sqlite_db
+        && let Err(error) = apply::publish_sqlite_with_rollback(
             &staged_sqlite_path,
             data_root,
             report_progress,
@@ -163,15 +192,6 @@ fn run_import_data_archive_inner(
             &mut local_applied,
             finalize_imported_storage,
             sqlite_publish_started,
-        ) {
-            return Err(DataArchiveImportFailure::new(error, local_applied));
-        }
-    } else if let Some(finalize) = finalize_imported_storage
-        && let Err(error) = finalize(
-            data_root,
-            ImportedStoragePhase::ReopenAndVerify {
-                has_sqlite_db: false,
-            },
         )
     {
         return Err(DataArchiveImportFailure::new(error, local_applied));

@@ -17,9 +17,20 @@ pub type StructuredUserBackupExporter =
     Arc<dyn Fn(&Path, bool) -> Result<Vec<(String, Vec<u8>)>, DomainError> + Send + Sync>;
 pub type StagedSqliteValidator = Arc<dyn Fn(&Path) -> Result<(), DomainError> + Send + Sync>;
 pub enum ImportedStoragePhase<'a> {
-    /// Reopen and verify the live SQLite library (`has_sqlite_db == true`), or
-    /// absorb overlaid legacy flat files into SQLite and remove verified copies (`false`).
-    ReopenAndVerify { has_sqlite_db: bool },
+    /// Inspect a staged `normalized_root` BEFORE `apply_overlay` mutates live `data_root`,
+    /// rejecting any entry conflicting with a retained unverified legacy file on disk.
+    ///
+    /// When `has_sqlite_db == false`, imports structured flat files strictly from
+    /// `normalized_root` into SQLite (never scanning live `data_root`), removes those
+    /// verified staged copies from `normalized_root`, and stores the imported count in
+    /// `imported_files`.
+    PrepareOverlay {
+        normalized_root: &'a Path,
+        has_sqlite_db: bool,
+        imported_files: &'a std::sync::atomic::AtomicUsize,
+    },
+    /// Reopen and verify the live SQLite library after a `library.db` swap or pre-swap abort.
+    ReopenAndVerify,
     /// Release open handles to an uncommitted candidate database so rollback can
     /// swap `library.db.import-prev` back into place (required on Windows).
     CloseForRollback,
@@ -42,9 +53,10 @@ pub struct FileDataArchiveExecutor {
     /// Optional standalone validator executed on a staged archive `library.db` BEFORE
     /// touching the live data directory (format, schema version, quick_check, core tables).
     pub validate_staged_sqlite: Option<StagedSqliteValidator>,
-    /// Optional post-overlay storage hook called while the maintenance lock is held:
-    /// verifies replaced `library.db` (`has_sqlite_db == true`) or atomically imports
-    /// legacy flat files into SQLite and removes shadow copies (`has_sqlite_db == false`).
+    /// Optional storage lifecycle hook called while the maintenance lock is held:
+    /// validates staged `normalized_root` against retained legacy files (and imports
+    /// legacy flat structured data strictly from `normalized_root` when `has_sqlite_db == false`)
+    /// before `apply_overlay`, then verifies/reopens or rolls back/quarantines `library.db`.
     pub finalize_imported_storage: Option<ImportedStorageFinalizer>,
 }
 
