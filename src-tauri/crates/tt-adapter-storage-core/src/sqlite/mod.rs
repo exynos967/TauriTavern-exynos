@@ -716,6 +716,19 @@ impl SqliteLibrary {
         })
     }
 
+    /// Returns any pre-fingerprint legacy flat-file paths that were retained on disk
+    /// (never auto-deleted) when resuming an interrupted `cleanup_pending` migration
+    /// from an older path-only manifest.
+    pub fn legacy_unverified_cleanup_paths(&self) -> Result<Vec<String>, DomainError> {
+        let Some(raw) = self.get_meta(migration::META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP)?
+        else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_str(&raw).map_err(|e| {
+            DomainError::InvalidData(format!("Invalid legacy unverified cleanup paths JSON: {e}"))
+        })
+    }
+
     /// Reads a value from `schema_meta`.
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, DomainError> {
         self.with_read(|conn| {
@@ -1401,5 +1414,59 @@ mod tests {
             .expect_err("reopen must fail once quarantined");
         assert!(r_err.to_string().contains("write-quarantined"));
         assert!(lib.write_quarantine_reason().is_some());
+    }
+
+    #[test]
+    fn legacy_v2_without_conflicts_table_upgrades_idempotently_to_v3() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).expect("open fresh sqlite");
+        lib.set_meta("keep_me", "yes").unwrap();
+        lib.with_write(|conn| {
+            conn.execute("DROP TABLE chat_store_kv_v1_conflicts", [])
+                .map_err(|e| map_sqlite_error("drop conflicts table", e))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2')",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("downgrade schema_version meta", e))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('flat_migration_state', 'completed')",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("mark migration completed", e))?;
+            conn.pragma_update(None, "user_version", 2i64)
+                .map_err(|e| map_sqlite_error("downgrade user_version", e))?;
+            Ok(())
+        })
+        .unwrap();
+        lib.close_all_connections().unwrap();
+        drop(lib);
+
+        // Reopening a legacy v2 DB without `chat_store_kv_v1_conflicts` must upgrade cleanly.
+        let reopened = SqliteLibrary::open(temp.path()).expect("upgrade legacy v2 to v3");
+        let uv: i64 = reopened
+            .with_read(|conn| {
+                conn.pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read user_version", e))
+            })
+            .unwrap();
+        assert_eq!(uv, schema::SCHEMA_VERSION);
+        assert_eq!(
+            reopened.get_meta("keep_me").unwrap().as_deref(),
+            Some("yes")
+        );
+        assert_eq!(
+            reopened
+                .unresolved_v1_kv_conflicts()
+                .expect("conflicts query must succeed after upgrade"),
+            Vec::new()
+        );
+        assert_eq!(
+            reopened.legacy_unverified_cleanup_paths().unwrap(),
+            Vec::<String>::new()
+        );
+        reopened
+            .set_meta("after_upgrade", "ok")
+            .expect("upgraded DB is writable");
     }
 }

@@ -25,6 +25,8 @@ pub const META_FLAT_MIGRATION_STATE: &str = "flat_migration_state";
 pub const META_FLAT_MIGRATION_BACKUP_DIR: &str = "flat_migration_backup_dir";
 pub const META_FLAT_MIGRATION_REPORT: &str = "flat_migration_report";
 pub const META_FLAT_MIGRATION_PENDING_CLEANUP: &str = "flat_migration_pending_cleanup";
+pub const META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP: &str =
+    "flat_migration_legacy_unverified_cleanup";
 pub const MIGRATION_STATE_CLEANUP_PENDING: &str = "cleanup_pending";
 pub const MIGRATION_STATE_COMPLETED: &str = "completed";
 
@@ -342,6 +344,56 @@ pub struct MigratedFileRecord {
     pub relative_path: String,
     pub byte_len: u64,
     pub sha256: String,
+}
+
+/// Backward-compatible pending cleanup entry covering both fingerprinted records
+/// and legacy path-only `Vec<String>` manifests persisted by pre-fingerprint builds
+/// (such as revision `33cac00e`).
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub enum PendingCleanupEntry {
+    Fingerprinted(MigratedFileRecord),
+    LegacyUnverifiedPath(String),
+}
+
+/// Parses a `flat_migration_pending_cleanup` JSON array into fingerprinted records
+/// (which may be strictly verified and deleted) and legacy unverified path strings
+/// (which lack a source digest and MUST NEVER be auto-deleted).
+pub fn parse_pending_cleanup_manifest(
+    json: &str,
+) -> Result<(Vec<MigratedFileRecord>, Vec<String>), DomainError> {
+    let entries: Vec<PendingCleanupEntry> = serde_json::from_str(json).map_err(|e| {
+        DomainError::InternalError(format!(
+            "Failed to parse pending migration cleanup manifest: {e}"
+        ))
+    })?;
+    let mut fingerprinted = Vec::new();
+    let mut legacy_paths = Vec::new();
+    for entry in entries {
+        match entry {
+            PendingCleanupEntry::Fingerprinted(rec) => fingerprinted.push(rec),
+            PendingCleanupEntry::LegacyUnverifiedPath(path) => legacy_paths.push(path),
+        }
+    }
+    Ok((fingerprinted, legacy_paths))
+}
+
+/// Validates legacy path-only cleanup entries and returns the deduplicated, sorted
+/// subset that still exists on disk. Never hashes or deletes these files because
+/// their original pre-migration bytes cannot be proven without a stored digest.
+pub fn collect_existing_legacy_unverified_paths(
+    data_root: &Path,
+    legacy_paths: &[String],
+) -> Result<Vec<String>, DomainError> {
+    let mut retained = BTreeSet::new();
+    for rel in legacy_paths {
+        let safe_rel = validate_relative_cleanup_path(rel)?;
+        let target = data_root.join(&safe_rel);
+        if existing_file(&target)? {
+            retained.insert(rel.clone());
+        }
+    }
+    Ok(retained.into_iter().collect())
 }
 
 /// Records a migrated file path together with the exact byte length and SHA-256
@@ -1847,7 +1899,7 @@ pub fn migrate_core_only_if_needed(
     Ok(Some((backup_dir, summary)))
 }
 
-fn validate_relative_cleanup_path(rel: &str) -> Result<PathBuf, DomainError> {
+pub fn validate_relative_cleanup_path(rel: &str) -> Result<PathBuf, DomainError> {
     let path = Path::new(rel);
     if path.as_os_str().is_empty() || path.is_absolute() {
         return Err(DomainError::InvalidData(format!(

@@ -9,12 +9,14 @@ use serde_json::Value;
 use tt_adapter_storage_core::file_system::persist_bytes_file_blocking;
 use tt_adapter_storage_core::sqlite::migration::{
     CoreMigrationOptions, CoreMigrationSummary, META_FLAT_MIGRATION_BACKUP_DIR,
-    META_FLAT_MIGRATION_PENDING_CLEANUP, META_FLAT_MIGRATION_REPORT, META_FLAT_MIGRATION_STATE,
-    MIGRATION_STATE_CLEANUP_PENDING, MIGRATION_STATE_COMPLETED, MigratedFileRecord, MigrationMode,
-    cleanup_migrated_files_strict, create_legacy_flat_backup, existing_dir, existing_file,
-    file_mtime_ms, has_legacy_flat_data, migrate_core_flat_data_in_tx,
-    migrate_core_flat_data_in_tx_with_options, probe_path_metadata, read_dir_entries_sorted,
-    read_utf8_json_file, record_migrated_file_bytes, sha256_hex, sorted_json_files,
+    META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP, META_FLAT_MIGRATION_PENDING_CLEANUP,
+    META_FLAT_MIGRATION_REPORT, META_FLAT_MIGRATION_STATE, MIGRATION_STATE_CLEANUP_PENDING,
+    MIGRATION_STATE_COMPLETED, MigratedFileRecord, MigrationMode, cleanup_migrated_files_strict,
+    collect_existing_legacy_unverified_paths, create_legacy_flat_backup, existing_dir,
+    existing_file, file_mtime_ms, has_legacy_flat_data, migrate_core_flat_data_in_tx,
+    migrate_core_flat_data_in_tx_with_options, parse_pending_cleanup_manifest, probe_path_metadata,
+    read_dir_entries_sorted, read_utf8_json_file, record_migrated_file_bytes, sha256_hex,
+    sorted_json_files,
 };
 use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, Transaction, params};
 use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
@@ -48,6 +50,10 @@ pub struct FullMigrationReport {
     pub userdata: UserdataMigrationCounts,
     pub world_info_digest: String,
     pub backup_dir: Option<String>,
+    /// Legacy path-only cleanup entries from pre-fingerprint interrupted migrations
+    /// that still existed on disk and were intentionally retained without deletion.
+    #[serde(default)]
+    pub retained_legacy_cleanup_paths: Vec<String>,
 }
 
 struct StagingDirGuard {
@@ -117,14 +123,33 @@ where
                             .to_string(),
                     )
                 })?;
-            let pending_files: Vec<MigratedFileRecord> = serde_json::from_str(&pending_json)
-                .map_err(|e| {
+            let (fingerprinted_files, legacy_paths) =
+                parse_pending_cleanup_manifest(&pending_json)?;
+            cleanup_migrated_files_strict(&data_root, &fingerprinted_files)?;
+            let retained_legacy =
+                collect_existing_legacy_unverified_paths(&data_root, &legacy_paths)?;
+            let retained_json = if retained_legacy.is_empty() {
+                None
+            } else {
+                tracing::warn!(
+                    count = retained_legacy.len(),
+                    paths = ?retained_legacy,
+                    "Retained legacy flat file(s) from pre-fingerprint interrupted migration because original bytes cannot be proven without a stored digest"
+                );
+                Some(serde_json::to_string(&retained_legacy).map_err(|e| {
                     DomainError::InternalError(format!(
-                        "Failed to parse pending migration cleanup manifest: {e}"
+                        "Failed to serialize retained legacy cleanup paths: {e}"
                     ))
-                })?;
-            cleanup_migrated_files_strict(&data_root, &pending_files)?;
+                })?)
+            };
             library.with_tx(|tx| {
+                if let Some(json) = retained_json.as_deref() {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                        params![META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP, json],
+                    )
+                    .map_err(|e| map_sqlite_error("Record retained legacy cleanup paths", e))?;
+                }
                 tx.execute(
                     "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
                     params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED],
@@ -140,9 +165,20 @@ where
             if let Err(error) = library.checkpoint_truncate(false) {
                 tracing::warn!("Failed to truncate SQLite WAL after migration resume: {error}");
             }
-            let saved_report = library
+            let mut saved_report = library
                 .get_meta(META_FLAT_MIGRATION_REPORT)?
                 .and_then(|json| serde_json::from_str::<FullMigrationReport>(&json).ok());
+            if !retained_legacy.is_empty() {
+                match saved_report.as_mut() {
+                    Some(report) => report.retained_legacy_cleanup_paths = retained_legacy,
+                    None => {
+                        saved_report = Some(FullMigrationReport {
+                            retained_legacy_cleanup_paths: retained_legacy,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
             return Ok(saved_report);
         }
         _ => {}
@@ -227,6 +263,7 @@ where
             userdata,
             world_info_digest,
             backup_dir: Some(backup_str.clone()),
+            retained_legacy_cleanup_paths: Vec::new(),
         };
 
         let pending_json = serde_json::to_string(&migrated_files).map_err(|e| {
@@ -471,6 +508,7 @@ pub fn import_flat_directory_overlay(
                 userdata,
                 world_info_digest,
                 backup_dir: None,
+                retained_legacy_cleanup_paths: Vec::new(),
             },
             migrated_files,
         ))
@@ -1565,6 +1603,105 @@ mod tests {
             fs::read(&live_settings).unwrap(),
             replacement,
             "replaced same-length live settings.json must be preserved on disk"
+        );
+    }
+
+    #[test]
+    fn legacy_v2_cleanup_pending_vec_string_manifest_retains_existing_files_and_reports_them() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let chat_dir = root.join("default-user/chats/Alice");
+        fs::create_dir_all(&chat_dir).unwrap();
+        let legacy_file = chat_dir.join("c1.jsonl");
+        let verified_file = chat_dir.join("verified.jsonl");
+        fs::write(&legacy_file, b"keep-me-untouched").unwrap();
+        let verified_bytes = b"safe-to-delete-verified";
+        fs::write(&verified_file, verified_bytes).unwrap();
+
+        // Seed a database matching revision `33cac00e` interrupted cleanup state:
+        // user_version = 2, missing `chat_store_kv_v1_conflicts`, and path-only Vec<String>
+        // entries (plus one fingerprinted entry to confirm mixed handling).
+        let lib = SqliteLibrary::open(root).expect("open sqlite");
+        let legacy_manifest = serde_json::json!([
+            "default-user/chats/Alice/c1.jsonl",
+            "default-user/chats/Alice/already_gone.jsonl",
+            {
+                "relative_path": "default-user/chats/Alice/verified.jsonl",
+                "byte_len": verified_bytes.len(),
+                "sha256": sha256_hex(verified_bytes)
+            }
+        ])
+        .to_string();
+        lib.with_write(|conn| {
+            conn.execute("DROP TABLE chat_store_kv_v1_conflicts", [])
+                .map_err(|e| map_sqlite_error("drop conflicts table", e))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_CLEANUP_PENDING],
+            )
+            .map_err(|e| map_sqlite_error("set cleanup_pending", e))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                params![META_FLAT_MIGRATION_PENDING_CLEANUP, legacy_manifest],
+            )
+            .map_err(|e| map_sqlite_error("set legacy pending cleanup manifest", e))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2')",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("set schema_version 2", e))?;
+            conn.pragma_update(None, "user_version", 2i64)
+                .map_err(|e| map_sqlite_error("set user_version 2", e))?;
+            Ok(())
+        })
+        .unwrap();
+        lib.close_all_connections().unwrap();
+        drop(lib);
+
+        // Reopen and resume migration: must NOT fail deserialization, must upgrade v2->v3,
+        // must remove only the fingerprinted file, and must retain + report the legacy file.
+        let reopened = SqliteLibrary::open(root).expect("reopen legacy cleanup_pending DB");
+        assert_eq!(reopened.unresolved_v1_kv_conflicts().unwrap(), Vec::new());
+
+        let report = run_full_flat_migration_if_needed(&reopened)
+            .expect("resume must succeed without crashing on Vec<String> manifest")
+            .expect("resume returns report listing retained legacy paths");
+        assert_eq!(
+            report.retained_legacy_cleanup_paths,
+            vec!["default-user/chats/Alice/c1.jsonl".to_string()]
+        );
+        assert_eq!(
+            fs::read(&legacy_file).unwrap(),
+            b"keep-me-untouched",
+            "legacy unverified file MUST remain untouched on disk"
+        );
+        assert!(
+            !verified_file.exists(),
+            "fingerprinted file whose digest matched MUST be cleaned up"
+        );
+        assert_eq!(
+            reopened.legacy_unverified_cleanup_paths().unwrap(),
+            vec!["default-user/chats/Alice/c1.jsonl".to_string()]
+        );
+        assert_eq!(
+            reopened
+                .get_meta(META_FLAT_MIGRATION_STATE)
+                .unwrap()
+                .as_deref(),
+            Some(MIGRATION_STATE_COMPLETED)
+        );
+        assert_eq!(
+            reopened
+                .get_meta(META_FLAT_MIGRATION_PENDING_CLEANUP)
+                .unwrap(),
+            None
+        );
+
+        // Second reopen is strictly idempotent and preserves the explicit report list.
+        assert_eq!(run_full_flat_migration_if_needed(&reopened).unwrap(), None);
+        assert_eq!(
+            reopened.legacy_unverified_cleanup_paths().unwrap(),
+            vec!["default-user/chats/Alice/c1.jsonl".to_string()]
         );
     }
 }

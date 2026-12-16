@@ -150,6 +150,13 @@ pub(in crate::app::composition) async fn open_and_migrate_sqlite_library(
             &library,
             tt_adapter_media::persona_cards::migrate_personas,
         )? {
+            if !report.retained_legacy_cleanup_paths.is_empty() {
+                tracing::warn!(
+                    count = report.retained_legacy_cleanup_paths.len(),
+                    paths = ?report.retained_legacy_cleanup_paths,
+                    "Startup migration retained pre-fingerprint legacy flat file(s) on disk; inspect and remove manually once verified"
+                );
+            }
             tracing::info!(
                 chats = report.core.counts.character_chats + report.core.counts.group_chats,
                 messages = report.core.counts.chat_messages,

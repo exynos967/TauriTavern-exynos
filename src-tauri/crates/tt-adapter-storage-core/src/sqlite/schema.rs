@@ -10,7 +10,7 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const META_V1_KV_UPGRADE_CONFLICTS: &str = "chat_store_kv_v1_conflicts";
 
 /// Preserved v1→v2 `chat_store_kv` collision that could not be provably
@@ -406,6 +406,28 @@ pub(super) fn apply_migrations(conn: &mut Connection, db_path: &Path) -> Result<
             .map_err(|error| map_sqlite_error("Failed to apply SQLite schema", error))?;
     } else if current_version < 2 {
         migrate_v1_to_v2_in_tx(&tx, db_path)?;
+    }
+
+    if current_version >= 1 && current_version < 3 {
+        // Idempotently ensure `chat_store_kv_v1_conflicts` exists for legacy `user_version = 2`
+        // databases created before that table was added (e.g. revision `33cac00e`).
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS chat_store_kv_v1_conflicts (
+                owner_identity TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                entry_key TEXT NOT NULL,
+                candidate_owners_json TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                backup_candidates_json TEXT,
+                reason TEXT NOT NULL,
+                recorded_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (owner_identity, namespace, entry_key)
+            );",
+        )
+        .map_err(|error| {
+            map_sqlite_error("Failed to ensure chat_store_kv_v1_conflicts table", error)
+        })?;
     }
 
     tx.execute(
