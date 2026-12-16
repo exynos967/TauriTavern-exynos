@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Number, Value, json};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -61,10 +61,31 @@ impl StableDiffusionRepository for HttpStableDiffusionRepository {
 
             // ComfyUI (local chain)
             "comfy/ping" => comfy_ping(&self.http_clients, &request.body).await,
-            "comfy/samplers" => comfy_samplers(&self.http_clients, &request.body).await,
+            "comfy/samplers" => {
+                comfy_object_info_list(
+                    &self.http_clients,
+                    &request.body,
+                    "/KSampler/input/required/sampler_name/0",
+                )
+                .await
+            }
             "comfy/models" => comfy_models(&self.http_clients, &request.body).await,
-            "comfy/schedulers" => comfy_schedulers(&self.http_clients, &request.body).await,
-            "comfy/vaes" => comfy_vaes(&self.http_clients, &request.body).await,
+            "comfy/schedulers" => {
+                comfy_object_info_list(
+                    &self.http_clients,
+                    &request.body,
+                    "/KSampler/input/required/scheduler/0",
+                )
+                .await
+            }
+            "comfy/vaes" => {
+                comfy_object_info_list(
+                    &self.http_clients,
+                    &request.body,
+                    "/VAELoader/input/required/vae_name/0",
+                )
+                .await
+            }
             "comfy/generate" => comfy_generate(&self.http_clients, &request.body, cancel).await,
 
             // Comfy workflows (local files)
@@ -162,6 +183,82 @@ fn invalid_json(error: serde_json::Error) -> DomainError {
     ))
 }
 
+async fn await_or_cancel<F: Future>(
+    fut: F,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<F::Output, DomainError> {
+    tokio::select! {
+        output = fut => Ok(output),
+        changed = cancel.changed() => {
+            let _ = changed;
+            Err(DomainError::generation_cancelled_by_user())
+        }
+    }
+}
+
+async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, DomainError> {
+    serde_json::from_slice(&upstream::read_body(response).await?).map_err(invalid_json)
+}
+
+fn ensure_success(response: &reqwest::Response, label: &str) -> Result<(), DomainError> {
+    if !response.status().is_success() {
+        return Err(DomainError::InternalError(format!(
+            "{label} returned an error."
+        )));
+    }
+    Ok(())
+}
+
+async fn ensure_success_with_body(
+    response: reqwest::Response,
+    label: &str,
+) -> Result<reqwest::Response, DomainError> {
+    if !response.status().is_success() {
+        let text = response
+            .text()
+            .await
+            .unwrap_or_else(|_| format!("{label} returned an error."));
+        return Err(DomainError::InternalError(format!(
+            "{label} returned an error: {}",
+            text.trim()
+        )));
+    }
+    Ok(response)
+}
+
+async fn send_user_endpoint(
+    http_clients: &HttpClientPool,
+    body: &Value,
+    method: reqwest::Method,
+    endpoint: &str,
+    auth: Option<&str>,
+) -> Result<reqwest::Response, DomainError> {
+    let url = require_string(body, "url")?;
+    let client = user_endpoint_client(http_clients, &url)?;
+    let target = append_endpoint_path(&url, endpoint)?;
+    let mut request = client.request(method, target);
+    if let Some(auth) = auth {
+        request = request.header(reqwest::header::AUTHORIZATION, basic_auth_header(auth));
+    }
+    request
+        .send()
+        .await
+        .map_err(|error| DomainError::from(upstream::request_failure(error)))
+}
+
+fn require_workflow_filename(body: &Value, key: &str) -> Result<String, DomainError> {
+    let raw = require_string(body, key)?;
+    let sanitized = sanitize_filename(&raw);
+
+    if sanitized.is_empty() {
+        return Err(DomainError::InvalidData(
+            "Invalid workflow filename".to_string(),
+        ));
+    }
+
+    Ok(sanitized)
+}
+
 fn basic_auth_header(auth: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(auth);
     format!("Basic {encoded}")
@@ -246,21 +343,16 @@ async fn webui_get_response(
     endpoint: &str,
     error_label: &str,
 ) -> Result<reqwest::Response, DomainError> {
-    let url = require_string(body, "url")?;
     let auth = optional_string(body, "auth");
-    let client = user_endpoint_client(http_clients, &url)?;
-    let target = append_endpoint_path(&url, endpoint)?;
-    let response = client
-        .get(target)
-        .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(format!(
-            "{error_label} returned an error."
-        )));
-    }
+    let response = send_user_endpoint(
+        http_clients,
+        body,
+        reqwest::Method::GET,
+        endpoint,
+        Some(&auth),
+    )
+    .await?;
+    ensure_success(&response, error_label)?;
     Ok(response)
 }
 
@@ -271,13 +363,11 @@ async fn webui_get_names(
     error_label: &str,
 ) -> Result<Vec<String>, DomainError> {
     let response = webui_get_response(http_clients, body, endpoint, error_label).await?;
-    Ok(
-        serde_json::from_slice::<Vec<NamedItem>>(&upstream::read_body(response).await?)
-            .map_err(invalid_json)?
-            .into_iter()
-            .map(|item| item.name)
-            .collect(),
-    )
+    Ok(read_json::<Vec<NamedItem>>(response)
+        .await?
+        .into_iter()
+        .map(|item| item.name)
+        .collect())
 }
 
 async fn webui_ping(
@@ -354,8 +444,7 @@ async fn webui_vaes(
             _ => continue,
         };
 
-        let value = serde_json::from_slice::<Value>(&upstream::read_body(response).await?)
-            .map_err(invalid_json)?;
+        let value: Value = read_json(response).await?;
 
         let Some(array) = value.as_array() else {
             continue;
@@ -396,8 +485,8 @@ async fn webui_models(
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
     let response = webui_get_response(http_clients, body, "sdapi/v1/sd-models", "SD WebUI").await?;
-    let models = serde_json::from_slice::<Vec<TitleItem>>(&upstream::read_body(response).await?)
-        .map_err(invalid_json)?
+    let models = read_json::<Vec<TitleItem>>(response)
+        .await?
         .into_iter()
         .map(|item| {
             let title = item.title;
@@ -412,21 +501,17 @@ async fn webui_get_model(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
     let auth = optional_string(body, "auth");
-    let client = user_endpoint_client(http_clients, &url)?;
+    let response = send_user_endpoint(
+        http_clients,
+        body,
+        reqwest::Method::GET,
+        "sdapi/v1/options",
+        Some(&auth),
+    )
+    .await?;
 
-    let options_url = append_endpoint_path(&url, "sdapi/v1/options")?;
-
-    let response = client
-        .get(options_url)
-        .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    let value = serde_json::from_slice::<Value>(&upstream::read_body(response).await?)
-        .map_err(invalid_json)?;
+    let value: Value = read_json(response).await?;
 
     let name = value
         .get("sd_model_checkpoint")
@@ -458,11 +543,7 @@ async fn webui_set_model(
         .await
         .map_err(upstream::request_failure)?;
 
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "SD WebUI returned an error.".to_string(),
-        ));
-    }
+    ensure_success(&response, "SD WebUI")?;
 
     let progress_url = append_endpoint_path(&url, "sdapi/v1/progress")?;
 
@@ -479,29 +560,17 @@ async fn webui_set_model(
             .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
             .send();
 
-        let response = tokio::select! {
-            res = progress_fut => res.map_err(upstream::request_failure)?,
-            changed = cancel.changed() => {
-                let _ = changed;
-                return Err(DomainError::generation_cancelled_by_user());
-            }
-        };
+        let response = await_or_cancel(progress_fut, &mut cancel)
+            .await?
+            .map_err(upstream::request_failure)?;
 
-        let progress =
-            serde_json::from_slice::<ProgressState>(&upstream::read_body(response).await?)
-                .map_err(invalid_json)?;
+        let progress: ProgressState = read_json(response).await?;
 
         if progress.progress == 0.0 && progress.state.job_count == 0 {
             break;
         }
 
-        tokio::select! {
-            _ = sleep(CHECK_INTERVAL) => {},
-            changed = cancel.changed() => {
-                let _ = changed;
-                return Err(DomainError::generation_cancelled_by_user());
-            }
-        }
+        await_or_cancel(sleep(CHECK_INTERVAL), &mut cancel).await?;
     }
 
     Ok(empty(200))
@@ -544,11 +613,9 @@ async fn webui_generate(
         .json(&body)
         .send();
 
-    let response = tokio::select! {
-        res = request_fut => res.map_err(upstream::request_failure)?,
-        changed = cancel.changed() => {
-            let _ = changed;
-
+    let response = match await_or_cancel(request_fut, &mut cancel).await {
+        Ok(result) => result.map_err(upstream::request_failure)?,
+        Err(error) => {
             if *cancel.borrow() {
                 let interrupt_url = append_endpoint_path(&url, "sdapi/v1/interrupt")?;
                 let _ = client
@@ -556,74 +623,45 @@ async fn webui_generate(
                     .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
                     .send()
                     .await;
-                return Err(DomainError::generation_cancelled_by_user());
             }
-
-            return Err(DomainError::generation_cancelled_by_user());
+            return Err(error);
         }
     };
 
-    if !response.status().is_success() {
-        let text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "SD WebUI returned an error.".to_string());
-        return Err(DomainError::InternalError(format!(
-            "SD WebUI returned an error: {}",
-            text.trim()
-        )));
-    }
-
-    let value = serde_json::from_slice::<Value>(&upstream::read_body(response).await?)
-        .map_err(invalid_json)?;
-
-    Ok(json_response(200, value))
+    let response = ensure_success_with_body(response, "SD WebUI").await?;
+    Ok(json_response(200, read_json(response).await?))
 }
 
 async fn comfy_ping(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
-    let target = append_endpoint_path(&url, "system_stats")?;
-
-    let client = user_endpoint_client(http_clients, &url)?;
-    let response = client
-        .get(target)
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "ComfyUI returned an error.".to_string(),
-        ));
-    }
-
+    let response = send_user_endpoint(
+        http_clients,
+        body,
+        reqwest::Method::GET,
+        "system_stats",
+        None,
+    )
+    .await?;
+    ensure_success(&response, "ComfyUI")?;
     Ok(empty(200))
 }
 
 async fn comfy_object_info(
-    http_clients: &Arc<HttpClientPool>,
+    http_clients: &HttpClientPool,
     body: &Value,
 ) -> Result<Value, DomainError> {
-    let url = require_string(body, "url")?;
-    let target = append_endpoint_path(&url, "object_info")?;
-
-    let client = user_endpoint_client(http_clients, &url)?;
-    let response = client
-        .get(target)
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "ComfyUI returned an error.".to_string(),
-        ));
-    }
-
-    serde_json::from_slice::<Value>(&upstream::read_body(response).await?).map_err(invalid_json)
+    let response = send_user_endpoint(
+        http_clients,
+        body,
+        reqwest::Method::GET,
+        "object_info",
+        None,
+    )
+    .await?;
+    ensure_success(&response, "ComfyUI")?;
+    read_json(response).await
 }
 
 fn json_pointer<'a>(value: &'a Value, pointer: &str) -> Result<&'a Value, DomainError> {
@@ -644,30 +682,19 @@ fn as_string_vec(value: &Value) -> Result<Vec<String>, DomainError> {
         .collect::<Vec<_>>())
 }
 
-async fn comfy_samplers(
-    http_clients: &Arc<HttpClientPool>,
-    body: &Value,
-) -> Result<SdRouteResponse, DomainError> {
-    let info = comfy_object_info(http_clients, body).await?;
-    let value = json_pointer(&info, "/KSampler/input/required/sampler_name/0")?;
-    Ok(json_response(200, json!(as_string_vec(value)?)))
-}
+const COMFY_MODEL_SOURCES: [(&str, &str); 3] = [
+    ("/CheckpointLoaderSimple/input/required/ckpt_name/0", ""),
+    ("/UNETLoader/input/required/unet_name/0", "UNet: "),
+    ("/UnetLoaderGGUF/input/required/unet_name/0", "GGUF: "),
+];
 
-async fn comfy_schedulers(
-    http_clients: &Arc<HttpClientPool>,
+async fn comfy_object_info_list(
+    http_clients: &HttpClientPool,
     body: &Value,
+    pointer: &str,
 ) -> Result<SdRouteResponse, DomainError> {
     let info = comfy_object_info(http_clients, body).await?;
-    let value = json_pointer(&info, "/KSampler/input/required/scheduler/0")?;
-    Ok(json_response(200, json!(as_string_vec(value)?)))
-}
-
-async fn comfy_vaes(
-    http_clients: &Arc<HttpClientPool>,
-    body: &Value,
-) -> Result<SdRouteResponse, DomainError> {
-    let info = comfy_object_info(http_clients, body).await?;
-    let value = json_pointer(&info, "/VAELoader/input/required/vae_name/0")?;
+    let value = json_pointer(&info, pointer)?;
     Ok(json_response(200, json!(as_string_vec(value)?)))
 }
 
@@ -676,42 +703,16 @@ async fn comfy_models(
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
     let info = comfy_object_info(http_clients, body).await?;
-
-    let ckpts = info
-        .pointer("/CheckpointLoaderSimple/input/required/ckpt_name/0")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let unets = info
-        .pointer("/UNETLoader/input/required/unet_name/0")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let ggufs = info
-        .pointer("/UnetLoaderGGUF/input/required/unet_name/0")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
     let mut models = Vec::new();
 
-    for item in ckpts {
-        if let Some(name) = item.as_str() {
-            models.push(json!({ "value": name, "text": name }));
-        }
-    }
-
-    for item in unets {
-        if let Some(name) = item.as_str() {
-            models.push(json!({ "value": name, "text": format!("UNet: {}", name) }));
-        }
-    }
-
-    for item in ggufs {
-        if let Some(name) = item.as_str() {
-            models.push(json!({ "value": name, "text": format!("GGUF: {}", name) }));
+    for (pointer, prefix) in COMFY_MODEL_SOURCES {
+        let Some(items) = info.pointer(pointer).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            if let Some(name) = item.as_str() {
+                models.push(json!({ "value": name, "text": format!("{prefix}{name}") }));
+            }
         }
     }
 
@@ -748,6 +749,21 @@ async fn comfy_generate(
     body: &Value,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<SdRouteResponse, DomainError> {
+    async fn await_or_interrupt<F: Future>(
+        fut: F,
+        cancel: &mut watch::Receiver<bool>,
+        client: &reqwest::Client,
+        interrupt_url: &Url,
+    ) -> Result<F::Output, DomainError> {
+        match await_or_cancel(fut, cancel).await {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                let _ = client.post(interrupt_url.clone()).send().await;
+                Err(error)
+            }
+        }
+    }
+
     let url = require_string(body, "url")?;
     let prompt = require_string(body, "prompt")?;
 
@@ -761,29 +777,12 @@ async fn comfy_generate(
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(prompt);
 
-    let prompt_response = tokio::select! {
-        res = prompt_request.send() => res.map_err(upstream::request_failure)?,
-        changed = cancel.changed() => {
-            let _ = changed;
-            let _ = client.post(interrupt_url).send().await;
-            return Err(DomainError::generation_cancelled_by_user());
-        }
-    };
-
-    if !prompt_response.status().is_success() {
-        let text = prompt_response
-            .text()
-            .await
-            .unwrap_or_else(|_| "ComfyUI returned an error.".to_string());
-        return Err(DomainError::InternalError(format!(
-            "ComfyUI returned an error: {}",
-            text.trim()
-        )));
-    }
-
-    let prompt_json =
-        serde_json::from_slice::<ComfyPromptResponse>(&upstream::read_body(prompt_response).await?)
-            .map_err(invalid_json)?;
+    let prompt_response =
+        await_or_interrupt(prompt_request.send(), &mut cancel, &client, &interrupt_url)
+            .await?
+            .map_err(upstream::request_failure)?;
+    let prompt_response = ensure_success_with_body(prompt_response, "ComfyUI").await?;
+    let prompt_json: ComfyPromptResponse = read_json(prompt_response).await?;
     let id = prompt_json.prompt_id;
     let history_url = append_endpoint_path(&url, &format!("history/{id}"))?;
 
@@ -794,34 +793,22 @@ async fn comfy_generate(
         }
 
         let history_request = client.get(history_url.clone());
-        let history_response = tokio::select! {
-            res = history_request.send() => res.map_err(upstream::request_failure)?,
-            changed = cancel.changed() => {
-                let _ = changed;
-                let _ = client.post(interrupt_url.clone()).send().await;
-                return Err(DomainError::generation_cancelled_by_user());
-            }
-        };
+        let history_response =
+            await_or_interrupt(history_request.send(), &mut cancel, &client, &interrupt_url)
+                .await?
+                .map_err(upstream::request_failure)?;
+        ensure_success(&history_response, "ComfyUI")?;
 
-        if !history_response.status().is_success() {
-            return Err(DomainError::InternalError(
-                "ComfyUI returned an error.".to_string(),
-            ));
-        }
-
-        let history =
-            serde_json::from_slice::<Value>(&upstream::read_body(history_response).await?)
-                .map_err(invalid_json)?;
+        let history: Value = read_json(history_response).await?;
 
         let Some(entry) = history.get(&id) else {
-            tokio::select! {
-                _ = sleep(Duration::from_millis(100)) => {},
-                changed = cancel.changed() => {
-                    let _ = changed;
-                    let _ = client.post(interrupt_url.clone()).send().await;
-                    return Err(DomainError::generation_cancelled_by_user());
-                }
-            }
+            await_or_interrupt(
+                sleep(Duration::from_millis(100)),
+                &mut cancel,
+                &client,
+                &interrupt_url,
+            )
+            .await?;
             continue;
         };
 
@@ -894,23 +881,13 @@ async fn comfy_generate(
         .ok_or_else(|| DomainError::InternalError("ComfyUI did not return outputs.".to_string()))?;
 
     let mut image_info = None;
-
-    for output in outputs.values() {
-        if let Some(images) = output.get("images").and_then(Value::as_array)
-            && let Some(first) = images.first()
-        {
-            image_info = Some(first.clone());
-            break;
-        }
-    }
-
-    if image_info.is_none() {
+    'search: for key in ["images", "gifs"] {
         for output in outputs.values() {
-            if let Some(gifs) = output.get("gifs").and_then(Value::as_array)
-                && let Some(first) = gifs.first()
+            if let Some(entries) = output.get(key).and_then(Value::as_array)
+                && let Some(first) = entries.first()
             {
-                image_info = Some(first.clone());
-                break;
+                image_info = Some(first);
+                break 'search;
             }
         }
     }
@@ -937,20 +914,10 @@ async fn comfy_generate(
         .append_pair("subfolder", subfolder)
         .append_pair("type", kind);
 
-    let view_request = client.get(view_url);
-    let view_response = tokio::select! {
-        res = view_request.send() => res.map_err(upstream::request_failure)?,
-        changed = cancel.changed() => {
-            let _ = changed;
-            return Err(DomainError::generation_cancelled_by_user());
-        }
-    };
-
-    if !view_response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "ComfyUI returned an error.".to_string(),
-        ));
-    }
+    let view_response = await_or_cancel(client.get(view_url).send(), &mut cancel)
+        .await?
+        .map_err(upstream::request_failure)?;
+    ensure_success(&view_response, "ComfyUI")?;
 
     let bytes = upstream::read_body(view_response).await?;
     let format = Path::new(filename)
@@ -972,14 +939,7 @@ async fn comfy_list_workflows(dir: &Path) -> Result<SdRouteResponse, DomainError
 }
 
 async fn comfy_read_workflow(dir: &Path, body: &Value) -> Result<SdRouteResponse, DomainError> {
-    let raw = require_string(body, "file_name")?;
-    let sanitized = sanitize_filename(&raw);
-
-    if sanitized.is_empty() {
-        return Err(DomainError::InvalidData(
-            "Invalid workflow filename".to_string(),
-        ));
-    }
+    let sanitized = require_workflow_filename(body, "file_name")?;
 
     let mut path = dir.join(&sanitized);
     if !path.exists() {
@@ -994,14 +954,7 @@ async fn comfy_read_workflow(dir: &Path, body: &Value) -> Result<SdRouteResponse
 }
 
 async fn comfy_save_workflow(dir: &Path, body: &Value) -> Result<SdRouteResponse, DomainError> {
-    let raw = require_string(body, "file_name")?;
-    let sanitized = sanitize_filename(&raw);
-
-    if sanitized.is_empty() {
-        return Err(DomainError::InvalidData(
-            "Invalid workflow filename".to_string(),
-        ));
-    }
+    let sanitized = require_workflow_filename(body, "file_name")?;
 
     let workflow = body
         .get("workflow")
@@ -1053,14 +1006,7 @@ async fn comfy_save_workflow(dir: &Path, body: &Value) -> Result<SdRouteResponse
 }
 
 async fn comfy_delete_workflow(dir: &Path, body: &Value) -> Result<SdRouteResponse, DomainError> {
-    let raw = require_string(body, "file_name")?;
-    let sanitized = sanitize_filename(&raw);
-
-    if sanitized.is_empty() {
-        return Err(DomainError::InvalidData(
-            "Invalid workflow filename".to_string(),
-        ));
-    }
+    let sanitized = require_workflow_filename(body, "file_name")?;
 
     let path = dir.join(&sanitized);
     match fs::remove_file(&path).await {
@@ -1109,22 +1055,15 @@ async fn sdcpp_ping(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
-    let target = append_endpoint_path(&url, "v1/images/generations")?;
-
-    let client = user_endpoint_client(http_clients, &url)?;
-    let response = client
-        .request(reqwest::Method::OPTIONS, target)
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "stable-diffusion.cpp server returned an error.".to_string(),
-        ));
-    }
-
+    let response = send_user_endpoint(
+        http_clients,
+        body,
+        reqwest::Method::OPTIONS,
+        "v1/images/generations",
+        None,
+    )
+    .await?;
+    ensure_success(&response, "stable-diffusion.cpp server")?;
     Ok(empty(200))
 }
 
@@ -1132,26 +1071,10 @@ async fn sdcpp_models(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
-    let target = append_endpoint_path(&url, "v1/models")?;
-
-    let client = user_endpoint_client(http_clients, &url)?;
-    let response = client
-        .get(target)
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "stable-diffusion.cpp server returned an error.".to_string(),
-        ));
-    }
-
-    let value = serde_json::from_slice::<Value>(&upstream::read_body(response).await?)
-        .map_err(invalid_json)?;
-
-    Ok(json_response(200, value))
+    let response =
+        send_user_endpoint(http_clients, body, reqwest::Method::GET, "v1/models", None).await?;
+    ensure_success(&response, "stable-diffusion.cpp server")?;
+    Ok(json_response(200, read_json(response).await?))
 }
 
 fn maybe_insert(map: &mut Map<String, Value>, key: &str, value: Option<&Value>) {
@@ -1206,29 +1129,11 @@ async fn sdcpp_generate(
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(&Value::Object(payload));
 
-    let response = tokio::select! {
-        res = request.send() => res.map_err(upstream::request_failure)?,
-        changed = cancel.changed() => {
-            let _ = changed;
-            return Err(DomainError::generation_cancelled_by_user());
-        }
-    };
-
-    if !response.status().is_success() {
-        let text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "stable-diffusion.cpp server returned an error.".to_string());
-        return Err(DomainError::InternalError(format!(
-            "stable-diffusion.cpp server returned an error: {}",
-            text.trim()
-        )));
-    }
-
-    let value = serde_json::from_slice::<Value>(&upstream::read_body(response).await?)
-        .map_err(invalid_json)?;
-
-    Ok(json_response(200, value))
+    let response = await_or_cancel(request.send(), &mut cancel)
+        .await?
+        .map_err(upstream::request_failure)?;
+    let response = ensure_success_with_body(response, "stable-diffusion.cpp server").await?;
+    Ok(json_response(200, read_json(response).await?))
 }
 
 fn workers_ai_api_key(request: &SdRouteRequest) -> Result<&str, SdRouteResponse> {
@@ -1442,13 +1347,9 @@ async fn workers_ai_generate(
             .json(&Value::Object(payload));
     }
 
-    let response = tokio::select! {
-        res = builder.send() => res.map_err(upstream::request_failure)?,
-        changed = cancel.changed() => {
-            let _ = changed;
-            return Err(DomainError::generation_cancelled_by_user());
-        }
-    };
+    let response = await_or_cancel(builder.send(), &mut cancel)
+        .await?
+        .map_err(upstream::request_failure)?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -1467,8 +1368,7 @@ async fn workers_ai_generate(
         .to_string();
 
     if content_type.contains("application/json") {
-        let data = serde_json::from_slice::<Value>(&upstream::read_body(response).await?)
-            .map_err(invalid_json)?;
+        let data: Value = read_json(response).await?;
         let image = data
             .pointer("/result/image")
             .or_else(|| data.get("image"))
@@ -1498,22 +1398,8 @@ async fn drawthings_ping(
     http_clients: &Arc<HttpClientPool>,
     body: &Value,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
-    let target = append_endpoint_path(&url, "")?;
-
-    let client = user_endpoint_client(http_clients, &url)?;
-    let response = client
-        .head(target)
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(DomainError::InternalError(
-            "SD DrawThings API returned an error.".to_string(),
-        ));
-    }
-
+    let response = send_user_endpoint(http_clients, body, reqwest::Method::HEAD, "", None).await?;
+    ensure_success(&response, "SD DrawThings API")?;
     Ok(empty(200))
 }
 
@@ -1522,18 +1408,8 @@ async fn drawthings_get_field(
     body: &Value,
     field: &str,
 ) -> Result<SdRouteResponse, DomainError> {
-    let url = require_string(body, "url")?;
-    let target = append_endpoint_path(&url, "")?;
-
-    let client = user_endpoint_client(http_clients, &url)?;
-    let response = client
-        .get(target)
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    let value = serde_json::from_slice::<Value>(&upstream::read_body(response).await?)
-        .map_err(invalid_json)?;
+    let response = send_user_endpoint(http_clients, body, reqwest::Method::GET, "", None).await?;
+    let value: Value = read_json(response).await?;
 
     let field_value = value
         .get(field)
@@ -1566,29 +1442,11 @@ async fn drawthings_generate(
         .header(reqwest::header::AUTHORIZATION, basic_auth_header(&auth))
         .json(&cloned);
 
-    let response = tokio::select! {
-        res = request.send() => res.map_err(upstream::request_failure)?,
-        changed = cancel.changed() => {
-            let _ = changed;
-            return Err(DomainError::generation_cancelled_by_user());
-        }
-    };
-
-    if !response.status().is_success() {
-        let text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "SD DrawThings API returned an error.".to_string());
-        return Err(DomainError::InternalError(format!(
-            "SD DrawThings API returned an error: {}",
-            text.trim()
-        )));
-    }
-
-    let value = serde_json::from_slice::<Value>(&upstream::read_body(response).await?)
-        .map_err(invalid_json)?;
-
-    Ok(json_response(200, value))
+    let response = await_or_cancel(request.send(), &mut cancel)
+        .await?
+        .map_err(upstream::request_failure)?;
+    let response = ensure_success_with_body(response, "SD DrawThings API").await?;
+    Ok(json_response(200, read_json(response).await?))
 }
 
 #[cfg(test)]

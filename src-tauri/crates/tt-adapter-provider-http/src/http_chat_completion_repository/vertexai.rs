@@ -10,7 +10,6 @@ use tt_ports::repositories::chat_completion_repository::{
 
 use super::claude;
 use super::gemini;
-use super::normalizers;
 use super::vertexai_auth;
 use super::{GenerationRequest, HttpChatCompletionRepository, response_format};
 use crate::provider_request::ProviderRequest;
@@ -33,18 +32,17 @@ pub(super) async fn generate(
     payload: &Value,
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
     if is_anthropic_raw_predict_endpoint(endpoint_path) {
-        return generate_claude(repository, config, endpoint_path, payload).await;
+        let (model, response) =
+            send_claude_request(repository, config, endpoint_path, payload, false).await?;
+        let body = read_upstream_json_body(CLAUDE_PROVIDER_NAME, "generate", response).await?;
+        return Ok(claude::finish_response(
+            CLAUDE_PROVIDER_NAME,
+            payload,
+            Some(model),
+            body,
+        ));
     }
 
-    generate_gemini(repository, config, endpoint_path, payload).await
-}
-
-async fn generate_gemini(
-    repository: &HttpChatCompletionRepository,
-    config: &ChatCompletionApiConfig,
-    endpoint_path: &str,
-    payload: &Value,
-) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
     let response = send(
         repository,
         config,
@@ -54,40 +52,7 @@ async fn generate_gemini(
         PROVIDER_NAME,
     )
     .await?;
-
     gemini::finish_non_stream(PROVIDER_NAME, response).await
-}
-
-async fn generate_claude(
-    repository: &HttpChatCompletionRepository,
-    config: &ChatCompletionApiConfig,
-    endpoint_path: &str,
-    payload: &Value,
-) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
-    let model = extract_anthropic_model_id(endpoint_path).ok_or_else(|| {
-        DomainError::InvalidData(format!(
-            "Vertex AI Claude endpoint path is missing model id: {endpoint_path}"
-        ))
-    })?;
-    let response = send(
-        repository,
-        config,
-        endpoint_path,
-        payload,
-        false,
-        CLAUDE_PROVIDER_NAME,
-    )
-    .await?;
-
-    let body = read_upstream_json_body(CLAUDE_PROVIDER_NAME, "generate", response).await?;
-    HttpChatCompletionRepository::log_cache_if_enabled(
-        CLAUDE_PROVIDER_NAME,
-        payload,
-        Some(model),
-        &body,
-    );
-
-    Ok(normalizers::normalize_claude_response(body))
 }
 
 pub(super) async fn generate_stream(
@@ -99,33 +64,20 @@ pub(super) async fn generate_stream(
     cancel: GenerationCancelReceiver,
 ) -> Result<(), DomainError> {
     if is_anthropic_raw_predict_endpoint(endpoint_path) {
-        return generate_claude_stream(repository, config, endpoint_path, payload, sender, cancel)
-            .await;
+        let (model, response) =
+            send_claude_request(repository, config, endpoint_path, payload, true).await?;
+        return HttpChatCompletionRepository::stream_sse_maybe_cache_logged(
+            CLAUDE_PROVIDER_NAME,
+            payload,
+            Some(model),
+            response,
+            sender,
+            cancel,
+        )
+        .await;
     }
 
-    generate_gemini_stream(repository, config, endpoint_path, payload, sender, cancel).await
-}
-
-async fn generate_gemini_stream(
-    repository: &HttpChatCompletionRepository,
-    config: &ChatCompletionApiConfig,
-    endpoint_path: &str,
-    payload: &Value,
-    sender: GenerationStreamSender,
-    cancel: GenerationCancelReceiver,
-) -> Result<(), DomainError> {
-    let response = send_gemini_stream_request(repository, config, endpoint_path, payload).await?;
-
-    gemini::stream_generate_content_with_native(PROVIDER_NAME, response, sender, cancel).await
-}
-
-async fn send_gemini_stream_request(
-    repository: &HttpChatCompletionRepository,
-    config: &ChatCompletionApiConfig,
-    endpoint_path: &str,
-    payload: &Value,
-) -> Result<reqwest::Response, DomainError> {
-    send(
+    let response = send(
         repository,
         config,
         endpoint_path,
@@ -133,29 +85,8 @@ async fn send_gemini_stream_request(
         true,
         PROVIDER_NAME,
     )
-    .await
-}
-
-async fn generate_claude_stream(
-    repository: &HttpChatCompletionRepository,
-    config: &ChatCompletionApiConfig,
-    endpoint_path: &str,
-    payload: &Value,
-    sender: GenerationStreamSender,
-    cancel: GenerationCancelReceiver,
-) -> Result<(), DomainError> {
-    let (model, response) =
-        send_claude_stream_request(repository, config, endpoint_path, payload).await?;
-
-    HttpChatCompletionRepository::stream_sse_maybe_cache_logged(
-        CLAUDE_PROVIDER_NAME,
-        payload,
-        Some(&model),
-        response,
-        sender,
-        cancel,
-    )
-    .await
+    .await?;
+    gemini::stream_generate_content_with_native(PROVIDER_NAME, response, sender, cancel).await
 }
 
 pub(super) async fn generate_with_deltas(
@@ -165,44 +96,48 @@ pub(super) async fn generate_with_deltas(
     payload: &Value,
     on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
-    if !is_anthropic_raw_predict_endpoint(endpoint_path) {
-        let response =
-            send_gemini_stream_request(repository, config, endpoint_path, payload).await?;
-        return gemini::finish_with_deltas(PROVIDER_NAME, response, on_delta).await;
+    if is_anthropic_raw_predict_endpoint(endpoint_path) {
+        let (model, response) =
+            send_claude_request(repository, config, endpoint_path, payload, true).await?;
+        let body = claude::consume_message_stream(CLAUDE_PROVIDER_NAME, response, on_delta).await?;
+        return Ok(claude::finish_response(
+            CLAUDE_PROVIDER_NAME,
+            payload,
+            Some(model),
+            body,
+        ));
     }
 
-    let (model, response) =
-        send_claude_stream_request(repository, config, endpoint_path, payload).await?;
-    let body = claude::consume_message_stream(CLAUDE_PROVIDER_NAME, response, on_delta).await?;
-    HttpChatCompletionRepository::log_cache_if_enabled(
-        CLAUDE_PROVIDER_NAME,
-        payload,
-        Some(model.as_str()),
-        &body,
-    );
-
-    Ok(normalizers::normalize_claude_response(body))
-}
-
-async fn send_claude_stream_request(
-    repository: &HttpChatCompletionRepository,
-    config: &ChatCompletionApiConfig,
-    endpoint_path: &str,
-    payload: &Value,
-) -> Result<(String, reqwest::Response), DomainError> {
-    let model = extract_anthropic_model_id(endpoint_path)
-        .map(str::to_string)
-        .ok_or_else(|| {
-            DomainError::InvalidData(format!(
-                "Vertex AI Claude endpoint path is missing model id: {endpoint_path}"
-            ))
-        })?;
     let response = send(
         repository,
         config,
         endpoint_path,
         payload,
         true,
+        PROVIDER_NAME,
+    )
+    .await?;
+    gemini::finish_with_deltas(PROVIDER_NAME, response, on_delta).await
+}
+
+async fn send_claude_request<'a>(
+    repository: &HttpChatCompletionRepository,
+    config: &ChatCompletionApiConfig,
+    endpoint_path: &'a str,
+    payload: &Value,
+    stream: bool,
+) -> Result<(&'a str, reqwest::Response), DomainError> {
+    let model = extract_anthropic_model_id(endpoint_path).ok_or_else(|| {
+        DomainError::InvalidData(format!(
+            "Vertex AI Claude endpoint path is missing model id: {endpoint_path}"
+        ))
+    })?;
+    let response = send(
+        repository,
+        config,
+        endpoint_path,
+        payload,
+        stream,
         CLAUDE_PROVIDER_NAME,
     )
     .await?;

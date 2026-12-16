@@ -31,7 +31,7 @@ use super::claude;
 use super::normalizers;
 use super::{GenerationRequest, HttpChatCompletionRepository};
 use crate::provider_request::{JSON, ProviderRequest};
-use crate::provider_response::{self, read_upstream_json_body};
+use crate::provider_response::read_upstream_json_body;
 
 mod dialects;
 
@@ -116,14 +116,14 @@ async fn get_control_plane_json(
     apply_headers(&mut request, config)?;
 
     let error_context = format!("Failed to list Bedrock {op}");
-    let response = provider_response::send_checked(
-        request.with_client(client),
+    HttpChatCompletionRepository::get_json_with_client(
+        client,
+        request,
         BEDROCK_PROVIDER_NAME,
+        op,
         &error_context,
     )
-    .await?;
-
-    read_upstream_json_body(BEDROCK_PROVIDER_NAME, op, response).await
+    .await
 }
 
 /// Returns whether a Bedrock foundation-model entry can be invoked directly
@@ -235,7 +235,7 @@ pub(super) async fn generate(
     payload: &Value,
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
     let request = generation_request(config, endpoint_path, payload, false)?;
-    let response_mode = response_mode_from_endpoint(
+    let response_mode = BedrockDialectMode::from_endpoint(
         endpoint_path,
         config.aws_bedrock_custom_response_path.as_deref(),
     )?;
@@ -249,17 +249,17 @@ pub(super) async fn generate(
 
 fn normalize_provider_response(
     body: Value,
-    mode: ResponseMode,
+    mode: BedrockDialectMode,
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
     match mode {
-        ResponseMode::Custom(path) => Ok(normalizers::finalize_canonical_response(
+        BedrockDialectMode::Custom(path) => Ok(normalizers::finalize_canonical_response(
             dialects::normalize_custom_response(body, &path)?,
             ChatCompletionNormalizationReport::default(),
         )),
-        ResponseMode::Family(BedrockModelFamily::AnthropicClaude) => {
+        BedrockDialectMode::Family(BedrockModelFamily::AnthropicClaude) => {
             Ok(normalizers::normalize_claude_response(body))
         }
-        ResponseMode::Family(family) => Ok(normalizers::finalize_canonical_response(
+        BedrockDialectMode::Family(family) => Ok(normalizers::finalize_canonical_response(
             dialects::normalize_family_response(family, body)?,
             ChatCompletionNormalizationReport::default(),
         )),
@@ -274,11 +274,19 @@ pub(super) async fn generate_stream(
     sender: GenerationStreamSender,
     cancel: GenerationCancelReceiver,
 ) -> Result<(), DomainError> {
-    let stream_mode = stream_mode_from_endpoint(
+    let stream_mode = BedrockDialectMode::from_endpoint(
         endpoint_path,
         config.aws_bedrock_custom_stream_path.as_deref(),
     )?;
-    let response = send_eventstream_request(repository, config, endpoint_path, payload).await?;
+    let response = repository
+        .send_stream_generation(
+            config,
+            endpoint_path,
+            payload,
+            BEDROCK_PROVIDER_NAME,
+            generation_request,
+        )
+        .await?;
 
     forward_eventstream_response(response, sender, cancel, stream_mode).await
 }
@@ -290,20 +298,28 @@ pub(super) async fn generate_with_deltas(
     payload: &Value,
     on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
-    let stream_mode = stream_mode_from_endpoint(
+    let stream_mode = BedrockDialectMode::from_endpoint(
         endpoint_path,
         config.aws_bedrock_custom_stream_path.as_deref(),
     )?;
     if !matches!(
         &stream_mode,
-        StreamMode::Family(BedrockModelFamily::AnthropicClaude)
+        BedrockDialectMode::Family(BedrockModelFamily::AnthropicClaude)
     ) {
         return Err(DomainError::InvalidData(
             "AWS Bedrock tool-call delta streaming requires an Anthropic Claude model".to_string(),
         ));
     }
 
-    let response = send_eventstream_request(repository, config, endpoint_path, payload).await?;
+    let response = repository
+        .send_stream_generation(
+            config,
+            endpoint_path,
+            payload,
+            BEDROCK_PROVIDER_NAME,
+            generation_request,
+        )
+        .await?;
     let mut accumulator = claude::ClaudeMessageAccumulator::default();
     let mut completed = None;
     consume_eventstream_response(response, &stream_mode, |event| {
@@ -316,18 +332,6 @@ pub(super) async fn generate_with_deltas(
 
     let body = claude::require_message_stop(completed)?;
     Ok(normalizers::normalize_claude_response(body))
-}
-
-async fn send_eventstream_request(
-    repository: &HttpChatCompletionRepository,
-    config: &ChatCompletionApiConfig,
-    endpoint_path: &str,
-    payload: &Value,
-) -> Result<reqwest::Response, DomainError> {
-    let request = generation_request(config, endpoint_path, payload, true)?;
-    repository
-        .send_generation(config, request, true, BEDROCK_PROVIDER_NAME)
-        .await
 }
 
 pub(super) fn generation_request<'a>(
@@ -354,48 +358,23 @@ pub(super) fn generation_request<'a>(
     Ok(GenerationRequest::http(request, Cow::Borrowed(payload)))
 }
 
+/// Response or stream dispatch mode. Keeps the per-frame transform decision
+/// out of the hot path.
 #[derive(Debug, Clone)]
-enum ResponseMode {
+enum BedrockDialectMode {
     Family(BedrockModelFamily),
     Custom(String),
 }
 
-/// Stream-side dispatch mode used by `forward_eventstream_response`. Keeps
-/// the per-frame transform decision out of the hot path.
-#[derive(Debug, Clone)]
-enum StreamMode {
-    Family(BedrockModelFamily),
-    Custom(String),
-}
-
-fn response_mode_from_endpoint(
-    endpoint_path: &str,
-    custom_response_path: Option<&str>,
-) -> Result<ResponseMode, DomainError> {
-    if let Some(path) = custom_response_path
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Ok(ResponseMode::Custom(path.to_string()));
+impl BedrockDialectMode {
+    fn from_endpoint(endpoint_path: &str, custom_path: Option<&str>) -> Result<Self, DomainError> {
+        if let Some(path) = custom_path.map(str::trim).filter(|value| !value.is_empty()) {
+            return Ok(Self::Custom(path.to_string()));
+        }
+        let spec = classify_endpoint_model(endpoint_path)?;
+        require_supported_family(&spec)?;
+        Ok(Self::Family(spec.family()))
     }
-    let spec = classify_endpoint_model(endpoint_path)?;
-    require_supported_family(&spec)?;
-    Ok(ResponseMode::Family(spec.family()))
-}
-
-fn stream_mode_from_endpoint(
-    endpoint_path: &str,
-    custom_stream_path: Option<&str>,
-) -> Result<StreamMode, DomainError> {
-    if let Some(path) = custom_stream_path
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Ok(StreamMode::Custom(path.to_string()));
-    }
-    let spec = classify_endpoint_model(endpoint_path)?;
-    require_supported_family(&spec)?;
-    Ok(StreamMode::Family(spec.family()))
 }
 
 fn classify_endpoint_model(endpoint_path: &str) -> Result<BedrockModelSpec, DomainError> {
@@ -451,7 +430,7 @@ async fn forward_eventstream_response(
     response: reqwest::Response,
     sender: GenerationStreamSender,
     mut cancel: GenerationCancelReceiver,
-    mode: StreamMode,
+    mode: BedrockDialectMode,
 ) -> Result<(), DomainError> {
     let consume = consume_eventstream_response(response, &mode, |event| {
         let _ = sender.send(event);
@@ -467,7 +446,7 @@ async fn forward_eventstream_response(
 
 async fn consume_eventstream_response<F>(
     mut response: reqwest::Response,
-    mode: &StreamMode,
+    mode: &BedrockDialectMode,
     mut on_event: F,
 ) -> Result<(), DomainError>
 where
@@ -490,7 +469,7 @@ where
 
 fn drain_eventstream_messages<F>(
     buffer: &mut Vec<u8>,
-    mode: &StreamMode,
+    mode: &BedrockDialectMode,
     on_event: &mut F,
 ) -> Result<(), DomainError>
 where
@@ -549,7 +528,7 @@ fn parse_next_message(buffer: &[u8]) -> Result<ParseStep, DomainError> {
 
 fn decode_eventstream_payload(
     payload: &[u8],
-    mode: &StreamMode,
+    mode: &BedrockDialectMode,
 ) -> Result<Option<String>, DomainError> {
     let value: Value = serde_json::from_slice(payload).map_err(|error| {
         DomainError::InternalError(format!(
@@ -588,11 +567,13 @@ fn decode_eventstream_payload(
 
 fn transform_chunk_for_mode(
     decoded: &str,
-    mode: &StreamMode,
+    mode: &BedrockDialectMode,
 ) -> Result<Option<String>, DomainError> {
     match mode {
-        StreamMode::Custom(path) => dialects::transform_custom_chunk(decoded, path),
-        StreamMode::Family(family) => Ok(dialects::transform_family_chunk(*family, decoded)),
+        BedrockDialectMode::Custom(path) => dialects::transform_custom_chunk(decoded, path),
+        BedrockDialectMode::Family(family) => {
+            Ok(dialects::transform_family_chunk(*family, decoded))
+        }
     }
 }
 
@@ -605,9 +586,9 @@ mod tests {
     use tt_domain::models::bedrock_model::BedrockModelFamily;
 
     use super::{
-        ResponseMode, StreamMode, decode_eventstream_payload, derive_control_plane_base,
+        BedrockDialectMode, decode_eventstream_payload, derive_control_plane_base,
         drain_eventstream_messages, extract_model_id_from_endpoint, normalize_provider_response,
-        response_mode_from_endpoint, to_stream_endpoint, validate_invoke_endpoint,
+        to_stream_endpoint, validate_invoke_endpoint,
     };
 
     #[test]
@@ -635,7 +616,7 @@ mod tests {
         let payload = json!({ "bytes": encoded }).to_string();
         let decoded = decode_eventstream_payload(
             payload.as_bytes(),
-            &StreamMode::Family(BedrockModelFamily::AnthropicClaude),
+            &BedrockDialectMode::Family(BedrockModelFamily::AnthropicClaude),
         )
         .unwrap()
         .expect("payload with bytes should decode");
@@ -648,7 +629,7 @@ mod tests {
         let payload = json!({ "message": "throttled" }).to_string();
         let error = decode_eventstream_payload(
             payload.as_bytes(),
-            &StreamMode::Family(BedrockModelFamily::AnthropicClaude),
+            &BedrockDialectMode::Family(BedrockModelFamily::AnthropicClaude),
         )
         .expect_err("exception payload should fail");
         assert!(error.to_string().contains("throttled"));
@@ -661,7 +642,7 @@ mod tests {
         let payload = json!({ "bytes": encoded }).to_string();
         let decoded = decode_eventstream_payload(
             payload.as_bytes(),
-            &StreamMode::Custom("delta.text".to_string()),
+            &BedrockDialectMode::Custom("delta.text".to_string()),
         )
         .unwrap()
         .expect("custom path must surface a delta");
@@ -682,7 +663,7 @@ mod tests {
         let mut forwarded = Vec::new();
         drain_eventstream_messages(
             &mut buffer,
-            &StreamMode::Family(BedrockModelFamily::AnthropicClaude),
+            &BedrockDialectMode::Family(BedrockModelFamily::AnthropicClaude),
             &mut |chunk| {
                 forwarded.push(chunk);
                 Ok(())
@@ -702,7 +683,7 @@ mod tests {
         let mut forwarded = Vec::new();
         drain_eventstream_messages(
             &mut buffer,
-            &StreamMode::Family(BedrockModelFamily::AnthropicClaude),
+            &BedrockDialectMode::Family(BedrockModelFamily::AnthropicClaude),
             &mut |chunk| {
                 forwarded.push(chunk);
                 Ok(())
@@ -732,7 +713,7 @@ mod tests {
     #[test]
     fn response_mode_rejects_unsupported_builtin_model_without_custom_path() {
         let error =
-            response_mode_from_endpoint("/model/amazon.titan-text-premier-v1:0/invoke", None)
+            BedrockDialectMode::from_endpoint("/model/amazon.titan-text-premier-v1:0/invoke", None)
                 .expect_err("unsupported family must fail before normalization");
 
         assert!(error.to_string().contains("not supported"));
@@ -754,7 +735,7 @@ mod tests {
 
         let normalized = normalize_provider_response(
             body,
-            ResponseMode::Custom("anything.user_defined.0.value".to_string()),
+            BedrockDialectMode::Custom("anything.user_defined.0.value".to_string()),
         )
         .expect("custom response should normalize")
         .body;

@@ -1,7 +1,9 @@
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde_json::{Value, json};
 
-use super::{parse_json_error_message, send_with_retry, unexpected_content_type};
+use super::{
+    parse_json_error_message, parse_upstream_error_with, send_with_retry, unexpected_content_type,
+};
 use tt_adapter_http::upstream;
 use tt_domain::errors::DomainError;
 use tt_ports::repositories::tts_repository::{MinimaxGenerateRequest, TtsRouteResponse};
@@ -149,17 +151,7 @@ fn content_type(format: &str) -> &'static str {
 }
 
 fn parse_upstream_error(body: &[u8], fallback: &str) -> String {
-    if let Ok(payload) = serde_json::from_slice::<Value>(body)
-        && let Some(message) = parse_json_error(&payload)
-    {
-        return message;
-    }
-    let text = String::from_utf8_lossy(body).trim().to_string();
-    if text.is_empty() {
-        fallback.to_string()
-    } else {
-        text
-    }
+    parse_upstream_error_with(body, fallback, parse_json_error)
 }
 
 fn parse_base_response_error(payload: &Value) -> Option<String> {

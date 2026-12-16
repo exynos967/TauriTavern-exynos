@@ -14,7 +14,6 @@ use super::gemini;
 use super::{GenerationRequest, HttpChatCompletionRepository, response_format};
 use crate::endpoint_url::append_google_api_path;
 use crate::provider_request::ProviderRequest;
-use crate::provider_response::{self, read_upstream_json_body};
 
 const GEMINI_API_VERSION: &str = "v1beta";
 
@@ -44,13 +43,14 @@ pub(super) async fn list_models(
             request.query("pageToken", token);
         }
         apply_headers(&mut request, config)?;
-        let response = provider_response::send_checked(
-            request.with_client(&client),
+        let body = HttpChatCompletionRepository::get_json_with_client(
+            &client,
+            request,
             "Google Gemini",
+            "list_models",
             "Failed to list models",
         )
         .await?;
-        let body = read_upstream_json_body("Google Gemini", "list_models", response).await?;
         let page: ModelsPage = serde_json::from_value(body).map_err(|error| {
             DomainError::InvalidData(format!("Invalid Google Gemini models page: {error}"))
         })?;

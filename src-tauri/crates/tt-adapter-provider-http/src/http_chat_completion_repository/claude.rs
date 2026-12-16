@@ -34,15 +34,15 @@ pub(super) async fn list_models(
     HttpChatCompletionRepository::apply_extra_headers(&mut request, &config.extra_headers)?;
     HttpChatCompletionRepository::apply_additional_headers(&mut request, config)?;
 
-    let client = repository.metadata_client(config)?;
-    let response = provider_response::send_checked(
-        request.with_client(&client),
-        "Claude",
-        "Failed to list models",
-    )
-    .await?;
-
-    read_upstream_json_body("Claude", "list_models", response).await
+    repository
+        .get_metadata_json(
+            config,
+            request,
+            "Claude",
+            "list_models",
+            "Failed to list models",
+        )
+        .await
 }
 
 pub(super) fn generation_request<'a>(
@@ -86,9 +86,7 @@ pub(super) async fn generate(
         .await?;
 
     let body = read_upstream_json_body(provider_name, "generate", response).await?;
-    HttpChatCompletionRepository::log_cache_if_enabled(provider_name, payload, None, &body);
-
-    Ok(normalizers::normalize_claude_response(body))
+    Ok(finish_response(provider_name, payload, None, body))
 }
 
 pub(super) async fn generate_stream(
@@ -100,8 +98,15 @@ pub(super) async fn generate_stream(
     sender: GenerationStreamSender,
     cancel: GenerationCancelReceiver,
 ) -> Result<(), DomainError> {
-    let response =
-        send_stream_request(repository, config, endpoint_path, payload, provider_name).await?;
+    let response = repository
+        .send_stream_generation(
+            config,
+            endpoint_path,
+            payload,
+            provider_name,
+            generation_request,
+        )
+        .await?;
 
     HttpChatCompletionRepository::stream_sse_maybe_cache_logged(
         provider_name,
@@ -122,12 +127,32 @@ pub(super) async fn generate_with_deltas(
     provider_name: &str,
     on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
-    let response =
-        send_stream_request(repository, config, endpoint_path, payload, provider_name).await?;
+    let response = repository
+        .send_stream_generation(
+            config,
+            endpoint_path,
+            payload,
+            provider_name,
+            generation_request,
+        )
+        .await?;
     let body = consume_message_stream(provider_name, response, on_delta).await?;
-    HttpChatCompletionRepository::log_cache_if_enabled(provider_name, payload, None, &body);
+    Ok(finish_response(provider_name, payload, None, body))
+}
 
-    Ok(normalizers::normalize_claude_response(body))
+pub(super) fn finish_response(
+    provider_name: &str,
+    payload: &Value,
+    model_override: Option<&str>,
+    body: Value,
+) -> ChatCompletionRepositoryGenerateResponse {
+    HttpChatCompletionRepository::log_cache_if_enabled(
+        provider_name,
+        payload,
+        model_override,
+        &body,
+    );
+    normalizers::normalize_claude_response(body)
 }
 
 pub(super) async fn consume_message_stream(
@@ -147,19 +172,6 @@ pub(super) async fn consume_message_stream(
     .await?;
 
     require_message_stop(completed)
-}
-
-async fn send_stream_request(
-    repository: &HttpChatCompletionRepository,
-    config: &ChatCompletionApiConfig,
-    endpoint_path: &str,
-    payload: &Value,
-    provider_name: &str,
-) -> Result<reqwest::Response, DomainError> {
-    let request = generation_request(config, endpoint_path, payload, true)?;
-    repository
-        .send_generation(config, request, true, provider_name)
-        .await
 }
 
 #[derive(Deserialize)]

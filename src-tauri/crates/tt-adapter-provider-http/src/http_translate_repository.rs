@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use reqwest::RequestBuilder;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::Value;
 use url::Url;
@@ -84,20 +85,8 @@ fn user_endpoint(request: &TranslateRequest) -> Option<&Url> {
     }
 }
 
-async fn translate_google(
-    client: reqwest::Client,
-    text: String,
-    lang: String,
-) -> Result<String, DomainError> {
-    let response = client
-        .get("https://translate.googleapis.com/translate_a/single")
-        .query(&[
-            ("client", "gtx"),
-            ("sl", "auto"),
-            ("tl", lang.as_str()),
-            ("dt", "t"),
-            ("q", text.as_str()),
-        ])
+async fn send_json(request: RequestBuilder, provider: &str) -> Result<Value, DomainError> {
+    let response = request
         .header(ACCEPT, "application/json")
         .send()
         .await
@@ -107,18 +96,44 @@ async fn translate_google(
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         return Err(DomainError::InternalError(format!(
-            "Google Translate error: HTTP {status} {body}"
+            "{provider} error: HTTP {status} {body}"
         )));
     }
 
-    let json: Value =
-        serde_json::from_slice(&upstream::read_body(response).await?).map_err(|error| {
-            DomainError::InternalError(format!(
-                "Google Translate response is not valid JSON: {error}"
-            ))
-        })?;
+    serde_json::from_slice(&upstream::read_body(response).await?).map_err(|error| {
+        DomainError::InternalError(format!("{provider} response is not valid JSON: {error}"))
+    })
+}
 
-    parse_google_translation(json)
+async fn send_json_field(
+    request: RequestBuilder,
+    provider: &str,
+    field: &str,
+    extract: impl FnOnce(&Value) -> Option<&str>,
+) -> Result<String, DomainError> {
+    let json = send_json(request, provider).await?;
+    extract(&json)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| DomainError::InternalError(format!("{provider} response missing {field}")))
+}
+
+async fn translate_google(
+    client: reqwest::Client,
+    text: String,
+    lang: String,
+) -> Result<String, DomainError> {
+    let request = client
+        .get("https://translate.googleapis.com/translate_a/single")
+        .query(&[
+            ("client", "gtx"),
+            ("sl", "auto"),
+            ("tl", lang.as_str()),
+            ("dt", "t"),
+            ("q", text.as_str()),
+        ]);
+
+    parse_google_translation(send_json(request, "Google Translate").await?)
 }
 
 fn parse_google_translation(json: Value) -> Result<String, DomainError> {
@@ -173,43 +188,15 @@ async fn translate_libre(
         payload["api_key"] = Value::String(key.to_string());
     }
 
-    let response = client
+    let request = client
         .post(url)
-        .header(ACCEPT, "application/json")
         .header(CONTENT_TYPE, "application/json")
-        .json(&payload)
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
+        .json(&payload);
 
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(DomainError::InternalError(format!(
-            "LibreTranslate error: HTTP {status} {body}"
-        )));
-    }
-
-    let json: Value =
-        serde_json::from_slice(&upstream::read_body(response).await?).map_err(|error| {
-            DomainError::InternalError(format!(
-                "LibreTranslate response is not valid JSON: {error}"
-            ))
-        })?;
-
-    let translated = json
-        .get("translatedText")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    if translated.is_empty() {
-        return Err(DomainError::InternalError(
-            "LibreTranslate response missing translatedText".to_string(),
-        ));
-    }
-
-    Ok(translated)
+    send_json_field(request, "LibreTranslate", "translatedText", |json| {
+        json.get("translatedText").and_then(Value::as_str)
+    })
+    .await
 }
 
 async fn translate_lingva(
@@ -228,39 +215,10 @@ async fn translate_lingva(
         segments.push(text.as_str());
     }
 
-    let response = client
-        .get(url)
-        .header(ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(DomainError::InternalError(format!(
-            "Lingva error: HTTP {status} {body}"
-        )));
-    }
-
-    let json: Value =
-        serde_json::from_slice(&upstream::read_body(response).await?).map_err(|error| {
-            DomainError::InternalError(format!("Lingva response is not valid JSON: {error}"))
-        })?;
-
-    let translated = json
-        .get("translation")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    if translated.is_empty() {
-        return Err(DomainError::InternalError(
-            "Lingva response missing translation".to_string(),
-        ));
-    }
-
-    Ok(translated)
+    send_json_field(client.get(url), "Lingva", "translation", |json| {
+        json.get("translation").and_then(Value::as_str)
+    })
+    .await
 }
 
 async fn translate_deepl(
@@ -275,45 +233,20 @@ async fn translate_deepl(
         .append_pair("target_lang", &lang)
         .finish();
 
-    let response = client
+    let request = client
         .post(endpoint_url)
-        .header(ACCEPT, "application/json")
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(AUTHORIZATION, format!("DeepL-Auth-Key {auth_key}"))
-        .body(body)
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
+        .body(body);
 
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(DomainError::InternalError(format!(
-            "DeepL error: HTTP {status} {body}"
-        )));
-    }
-
-    let json: Value =
-        serde_json::from_slice(&upstream::read_body(response).await?).map_err(|error| {
-            DomainError::InternalError(format!("DeepL response is not valid JSON: {error}"))
-        })?;
-
-    let translated = json
-        .get("translations")
-        .and_then(|value| value.as_array())
-        .and_then(|value| value.first())
-        .and_then(|value| value.get("text"))
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    if translated.is_empty() {
-        return Err(DomainError::InternalError(
-            "DeepL response missing translations[0].text".to_string(),
-        ));
-    }
-
-    Ok(translated)
+    send_json_field(request, "DeepL", "translations[0].text", |json| {
+        json.get("translations")
+            .and_then(Value::as_array)
+            .and_then(|value| value.first())
+            .and_then(|value| value.get("text"))
+            .and_then(Value::as_str)
+    })
+    .await
 }
 
 async fn translate_deeplx(
@@ -322,45 +255,19 @@ async fn translate_deeplx(
     text: String,
     lang: String,
 ) -> Result<String, DomainError> {
-    let response = client
+    let request = client
         .post(url)
-        .header(ACCEPT, "application/json")
         .header(CONTENT_TYPE, "application/json")
         .json(&serde_json::json!({
             "text": text,
             "source_lang": "auto",
             "target_lang": lang,
-        }))
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
+        }));
 
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(DomainError::InternalError(format!(
-            "DeepLX error: HTTP {status} {body}"
-        )));
-    }
-
-    let json: Value =
-        serde_json::from_slice(&upstream::read_body(response).await?).map_err(|error| {
-            DomainError::InternalError(format!("DeepLX response is not valid JSON: {error}"))
-        })?;
-
-    let translated = json
-        .get("data")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    if translated.is_empty() {
-        return Err(DomainError::InternalError(
-            "DeepLX response missing data".to_string(),
-        ));
-    }
-
-    Ok(translated)
+    send_json_field(request, "DeepLX", "data", |json| {
+        json.get("data").and_then(Value::as_str)
+    })
+    .await
 }
 
 async fn translate_onering(
@@ -370,44 +277,16 @@ async fn translate_onering(
     from_lang: String,
     to_lang: String,
 ) -> Result<String, DomainError> {
-    let response = client
-        .get(url)
-        .query(&[
-            ("text", text.as_str()),
-            ("from_lang", from_lang.as_str()),
-            ("to_lang", to_lang.as_str()),
-        ])
-        .header(ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
+    let request = client.get(url).query(&[
+        ("text", text.as_str()),
+        ("from_lang", from_lang.as_str()),
+        ("to_lang", to_lang.as_str()),
+    ]);
 
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(DomainError::InternalError(format!(
-            "OneRing error: HTTP {status} {body}"
-        )));
-    }
-
-    let json: Value =
-        serde_json::from_slice(&upstream::read_body(response).await?).map_err(|error| {
-            DomainError::InternalError(format!("OneRing response is not valid JSON: {error}"))
-        })?;
-
-    let translated = json
-        .get("result")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    if translated.is_empty() {
-        return Err(DomainError::InternalError(
-            "OneRing response missing result".to_string(),
-        ));
-    }
-
-    Ok(translated)
+    send_json_field(request, "OneRing", "result", |json| {
+        json.get("result").and_then(Value::as_str)
+    })
+    .await
 }
 
 #[cfg(test)]

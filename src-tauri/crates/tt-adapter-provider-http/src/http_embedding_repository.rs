@@ -5,7 +5,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use serde_json::{Map, Value, json};
 
-use tt_adapter_http::{HttpClientPool, HttpClientProfile, upstream};
+use tt_adapter_http::{HttpClientPool, HttpClientProfile};
 use tt_domain::errors::DomainError;
 use tt_domain::models::vertex_ai::{VertexAiConnection, VertexAiCredential};
 use tt_ports::repositories::vector_repository::{
@@ -14,6 +14,7 @@ use tt_ports::repositories::vector_repository::{
 };
 
 use crate::http_chat_completion_repository::vertexai_auth;
+use crate::provider_response;
 use crate::workers_ai_models::{fetch_workers_ai_models, with_workers_ai_model_id};
 
 const NOMIC_EMBEDDING_URL: &str = "https://api-atlas.nomic.ai/v1/embedding/text";
@@ -47,18 +48,11 @@ impl HttpEmbeddingRepository {
         request: RequestBuilder,
         provider: &str,
     ) -> Result<Value, DomainError> {
-        let response = request.send().await.map_err(upstream::request_failure)?;
-
-        if !response.status().is_success() {
-            return Err(map_error_response(provider, response).await);
-        }
-
-        let body = upstream::read_body(response).await?;
-        serde_json::from_slice(&body).map_err(|error| {
-            DomainError::InternalError(format!(
-                "{provider} embedding response is not valid JSON: {error}"
-            ))
+        let invalid_json_prefix = format!("{provider} embedding response is not valid JSON");
+        provider_response::send_json_with(request, &invalid_json_prefix, |status, body| {
+            map_error_response(provider, status, body)
         })
+        .await
     }
 
     async fn embed_vertex(
@@ -577,48 +571,41 @@ fn invalid_response(provider: &str, detail: &str) -> DomainError {
     ))
 }
 
-async fn map_error_response(provider: &str, response: reqwest::Response) -> DomainError {
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    let message = response_error_message(&body);
-    match status {
-        StatusCode::BAD_REQUEST => DomainError::InvalidData(message),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            DomainError::AuthenticationError(message)
+fn map_error_response(provider: &str, status: StatusCode, body: &str) -> DomainError {
+    let message = response_error_message(body);
+    provider_response::classify_http_status(status, message, status.is_server_error(), |message| {
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            format!("{provider} embedding request was rate limited: {message}")
+        } else {
+            format!(
+                "{provider} embedding request failed with status {}: {message}",
+                status.as_u16()
+            )
         }
-        StatusCode::TOO_MANY_REQUESTS => DomainError::rate_limited(format!(
-            "{provider} embedding request was rate limited: {message}"
-        )),
-        status if status.is_server_error() => DomainError::transient(format!(
-            "{provider} embedding request failed with status {}: {message}",
-            status.as_u16()
-        )),
-        _ => DomainError::InternalError(format!(
-            "{provider} embedding request failed with status {}: {message}",
-            status.as_u16()
-        )),
-    }
+    })
 }
 
 fn response_error_message(body: &str) -> String {
-    let parsed = serde_json::from_str::<Value>(body).ok();
-    parsed
-        .as_ref()
+    serde_json::from_str::<Value>(body)
+        .ok()
         .and_then(|value| {
             value
                 .pointer("/error/message")
                 .or_else(|| value.get("message"))
                 .or_else(|| value.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+                .map(str::to_string)
         })
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|message| !message.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
+        .unwrap_or_else(|| {
             let body = body.trim();
-            (!body.is_empty()).then(|| body.chars().take(1_000).collect())
+            if body.is_empty() {
+                "Upstream embedding request failed".to_string()
+            } else {
+                body.chars().take(1_000).collect()
+            }
         })
-        .unwrap_or_else(|| "Upstream embedding request failed".to_string())
 }
 
 #[cfg(test)]

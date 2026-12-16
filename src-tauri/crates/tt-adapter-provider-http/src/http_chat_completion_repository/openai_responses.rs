@@ -23,7 +23,7 @@ use tt_ports::repositories::chat_completion_repository::{
     OPENAI_RESPONSES_WEBSOCKET_TRANSPORT,
 };
 
-use super::{GenerationRequest, HttpChatCompletionRepository, current_unix_timestamp};
+use super::{GenerationRequest, HttpChatCompletionRepository, OpenAiChunkEmitter};
 use super::{normalizers, openai};
 use crate::provider_request::ProviderRequest;
 use crate::provider_response::{self, log_upstream_body_parse_failure, read_upstream_json_body};
@@ -152,10 +152,7 @@ struct ObservedFunctionCall {
 /// Unified event processor for OpenAI Responses HTTP SSE (chat stream & agent delta
 /// stream) and persistent WebSocket sessions.
 struct ResponsesStreamProcessor {
-    created: u64,
-    model: String,
-    response_id: Option<String>,
-    sent_role: bool,
+    chunks: OpenAiChunkEmitter,
     saw_tool_call: bool,
     done_sent: bool,
     observed_calls: HashMap<usize, ObservedFunctionCall>,
@@ -164,10 +161,7 @@ struct ResponsesStreamProcessor {
 impl ResponsesStreamProcessor {
     fn for_chat_stream(model: String) -> Self {
         Self {
-            created: current_unix_timestamp(),
-            model,
-            response_id: None,
-            sent_role: false,
+            chunks: OpenAiChunkEmitter::new("openai-responses-stream", model),
             saw_tool_call: false,
             done_sent: false,
             observed_calls: HashMap::new(),
@@ -197,7 +191,8 @@ impl ResponsesStreamProcessor {
                     "stop"
                 };
                 let usage = normalizers::map_openai_responses_usage(response.get("usage"));
-                self.send_delta(sender, json!({}), Some(finish_reason), usage);
+                self.chunks
+                    .send(sender, json!({}), Some(finish_reason), usage);
                 let _ = sender.send("[DONE]".to_string());
                 self.done_sent = true;
             }
@@ -211,7 +206,7 @@ impl ResponsesStreamProcessor {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            self.response_id = Some(response_id.to_string());
+            self.chunks.set_id(response_id.to_string());
         }
 
         match event.get("type").and_then(Value::as_str) {
@@ -233,7 +228,7 @@ impl ResponsesStreamProcessor {
                     && let Some(delta) = event.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
-                    self.send_delta(sender, json!({ "content": delta }), None, None);
+                    self.chunks.send_delta(sender, json!({ "content": delta }));
                 }
             }
             Some(
@@ -256,7 +251,8 @@ impl ResponsesStreamProcessor {
                     && let Some(delta) = event.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
-                    self.send_delta(sender, json!({ "reasoning_content": delta }), None, None);
+                    self.chunks
+                        .send_delta(sender, json!({ "reasoning_content": delta }));
                 }
             }
             Some("response.output_item.added") if on_delta.is_some() => {
@@ -343,7 +339,7 @@ impl ResponsesStreamProcessor {
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize;
 
-                self.send_delta(
+                self.chunks.send_delta(
                     sender,
                     json!({
                         "tool_calls": [{
@@ -356,8 +352,6 @@ impl ResponsesStreamProcessor {
                             }
                         }]
                     }),
-                    None,
-                    None,
                 );
             }
             _ => {}
@@ -374,45 +368,6 @@ impl ResponsesStreamProcessor {
         Err(DomainError::transient(
             "OpenAI Responses stream closed before response.completed".to_string(),
         ))
-    }
-
-    fn send_delta(
-        &mut self,
-        sender: &GenerationStreamSender,
-        delta: Value,
-        finish_reason: Option<&str>,
-        usage: Option<Value>,
-    ) {
-        if !self.sent_role {
-            self.sent_role = true;
-            let role_chunk = self.build_chunk(json!({ "role": "assistant" }), None);
-            let _ = sender.send(role_chunk.to_string());
-        }
-
-        let mut chunk = self.build_chunk(delta, finish_reason);
-        if let Some(usage) = usage {
-            chunk["usage"] = usage;
-        }
-        let _ = sender.send(chunk.to_string());
-    }
-
-    fn build_chunk(&self, delta: Value, finish_reason: Option<&str>) -> Value {
-        let id = self
-            .response_id
-            .clone()
-            .unwrap_or_else(|| "openai-responses-stream".to_string());
-
-        json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": self.created,
-            "model": self.model,
-            "choices": [{
-                "index": 0,
-                "delta": delta,
-                "finish_reason": finish_reason
-            }]
-        })
     }
 }
 
@@ -504,7 +459,14 @@ pub(super) async fn generate_with_deltas(
         if payload == b"[DONE]" {
             return Ok(());
         }
-        let event = parse_sse_event(payload, OPERATION_GENERATE_STREAM_HTTP)?;
+        let event = parse_event(
+            payload,
+            OPERATION_GENERATE_STREAM_HTTP,
+            StatusCode::OK,
+            "text/event-stream",
+            "stream",
+            DomainError::InternalError,
+        )?;
         if let Some(response) = processor.handle_event(&event, None, Some(on_delta))? {
             completed_response = Some(response);
         }
@@ -551,7 +513,14 @@ pub(super) async fn generate_stream(
         if payload == b"[DONE]" {
             return Ok(());
         }
-        let event = parse_sse_event(payload, OPERATION_GENERATE_STREAM_HTTP)?;
+        let event = parse_event(
+            payload,
+            OPERATION_GENERATE_STREAM_HTTP,
+            StatusCode::OK,
+            "text/event-stream",
+            "stream",
+            DomainError::InternalError,
+        )?;
         processor.handle_event(&event, Some(&sender), None)?;
         Ok(())
     })
@@ -617,13 +586,21 @@ impl ResponsesWsSession {
             })?;
 
             let event = match message {
-                Message::Text(text) => Some(parse_ws_event(
+                Message::Text(text) => Some(parse_event(
                     text.as_str().as_bytes(),
                     OPERATION_GENERATE_PERSISTENT_WS,
+                    StatusCode::SWITCHING_PROTOCOLS,
+                    "application/json",
+                    "WebSocket",
+                    DomainError::transient,
                 )?),
-                Message::Binary(bytes) => Some(parse_ws_event(
+                Message::Binary(bytes) => Some(parse_event(
                     bytes.as_ref(),
                     OPERATION_GENERATE_PERSISTENT_WS,
+                    StatusCode::SWITCHING_PROTOCOLS,
+                    "application/json",
+                    "WebSocket",
+                    DomainError::transient,
                 )?),
                 Message::Ping(bytes) => {
                     self.socket
@@ -881,34 +858,25 @@ fn response_failure_error(error: &Value) -> DomainError {
     provider_response::context_overflow_or(error, message.to_string(), DomainError::InternalError)
 }
 
-fn parse_ws_event(payload: &[u8], operation: &str) -> Result<Value, DomainError> {
+fn parse_event(
+    payload: &[u8],
+    operation: &str,
+    status: StatusCode,
+    content_type: &str,
+    transport_label: &str,
+    build_error: impl FnOnce(String) -> DomainError,
+) -> Result<Value, DomainError> {
     serde_json::from_slice(payload).map_err(|error| {
         log_upstream_body_parse_failure(
             "OpenAI Responses",
             operation,
-            StatusCode::SWITCHING_PROTOCOLS,
-            "application/json",
+            status,
+            content_type,
             payload,
             &error,
         );
-        DomainError::transient(format!(
-            "model.upstream_invalid_response: OpenAI Responses WebSocket event is not valid JSON ({operation}): {error}"
-        ))
-    })
-}
-
-fn parse_sse_event(payload: &[u8], operation: &str) -> Result<Value, DomainError> {
-    serde_json::from_slice(payload).map_err(|error| {
-        log_upstream_body_parse_failure(
-            "OpenAI Responses",
-            operation,
-            StatusCode::OK,
-            "text/event-stream",
-            payload,
-            &error,
-        );
-        DomainError::InternalError(format!(
-            "model.upstream_invalid_response: OpenAI Responses stream event is not valid JSON ({operation}): {error}"
+        build_error(format!(
+            "model.upstream_invalid_response: OpenAI Responses {transport_label} event is not valid JSON ({operation}): {error}"
         ))
     })
 }

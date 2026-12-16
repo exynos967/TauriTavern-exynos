@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use reqwest::{Client, Url};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use tt_adapter_http::{HttpClientPool, HttpClientProfile};
 use tt_contracts::observability::RequestTransportDto;
@@ -62,6 +62,68 @@ impl<'a> GenerationRequest<'a> {
     }
 }
 
+struct OpenAiChunkEmitter {
+    id: String,
+    created: u64,
+    model: String,
+    sent_role: bool,
+}
+
+impl OpenAiChunkEmitter {
+    fn new(id: &str, model: String) -> Self {
+        Self {
+            id: id.to_string(),
+            created: current_unix_timestamp(),
+            model,
+            sent_role: false,
+        }
+    }
+
+    fn set_id(&mut self, id: String) {
+        self.id = id;
+    }
+
+    fn send(
+        &mut self,
+        sender: &GenerationStreamSender,
+        delta: Value,
+        finish_reason: Option<&str>,
+        usage: Option<Value>,
+    ) {
+        if !self.sent_role {
+            self.sent_role = true;
+            let _ = sender.send(
+                self.build_chunk(json!({ "role": "assistant" }), None)
+                    .to_string(),
+            );
+        }
+
+        let mut chunk = self.build_chunk(delta, finish_reason);
+        if let Some(usage) = usage {
+            chunk["usage"] = usage;
+        }
+        let _ = sender.send(chunk.to_string());
+    }
+
+    fn send_delta(&mut self, sender: &GenerationStreamSender, delta: Value) {
+        self.send(sender, delta, None, None);
+    }
+
+    fn build_chunk(&self, delta: Value, finish_reason: Option<&str>) -> Value {
+        json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason
+            }]
+        })
+    }
+}
+
 pub struct HttpChatCompletionRepository {
     http_clients: Arc<HttpClientPool>,
     openai_responses_ws_sessions: openai_responses::ResponsesWsSessionPool,
@@ -109,6 +171,53 @@ impl HttpChatCompletionRepository {
 
     fn build_url(base_url: &str, path: &str) -> Result<Url, DomainError> {
         append_endpoint_path(base_url, path)
+    }
+
+    async fn get_json_with_client(
+        client: &Client,
+        request: ProviderRequest,
+        provider_name: &str,
+        operation: &str,
+        error_context: &str,
+    ) -> Result<Value, DomainError> {
+        let response = provider_response::send_checked(
+            request.with_client(client),
+            provider_name,
+            error_context,
+        )
+        .await?;
+
+        provider_response::read_upstream_json_body(provider_name, operation, response).await
+    }
+
+    async fn get_metadata_json(
+        &self,
+        config: &ChatCompletionApiConfig,
+        request: ProviderRequest,
+        provider_name: &str,
+        operation: &str,
+        error_context: &str,
+    ) -> Result<Value, DomainError> {
+        let client = self.metadata_client(config)?;
+        Self::get_json_with_client(&client, request, provider_name, operation, error_context).await
+    }
+
+    async fn send_stream_generation(
+        &self,
+        config: &ChatCompletionApiConfig,
+        endpoint_path: &str,
+        payload: &Value,
+        provider_name: &str,
+        build: for<'a> fn(
+            &ChatCompletionApiConfig,
+            &str,
+            &'a Value,
+            bool,
+        ) -> Result<GenerationRequest<'a>, DomainError>,
+    ) -> Result<reqwest::Response, DomainError> {
+        let request = build(config, endpoint_path, payload, true)?;
+        self.send_generation(config, request, true, provider_name)
+            .await
     }
 
     async fn send_generation(

@@ -32,15 +32,15 @@ pub(super) async fn list_models_with_path(
     let mut request = ProviderRequest::get_json(url);
     apply_headers(&mut request, config)?;
 
-    let client = repository.metadata_client(config)?;
-    let response = provider_response::send_checked(
-        request.with_client(&client),
-        provider_name,
-        "Failed to list models",
-    )
-    .await?;
-
-    read_upstream_json_body(provider_name, "list_models", response).await
+    repository
+        .get_metadata_json(
+            config,
+            request,
+            provider_name,
+            "list_models",
+            "Failed to list models",
+        )
+        .await
 }
 
 pub(super) fn generation_request<'a>(
@@ -110,8 +110,15 @@ pub(super) async fn generate_stream(
     sender: GenerationStreamSender,
     cancel: GenerationCancelReceiver,
 ) -> Result<(), DomainError> {
-    let response =
-        send_stream_request(repository, config, endpoint_path, payload, provider_name).await?;
+    let response = repository
+        .send_stream_generation(
+            config,
+            endpoint_path,
+            payload,
+            provider_name,
+            generation_request,
+        )
+        .await?;
 
     HttpChatCompletionRepository::stream_sse_maybe_cache_logged(
         provider_name,
@@ -132,8 +139,15 @@ pub(super) async fn generate_with_deltas(
     provider_name: &str,
     on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
-    let response =
-        send_stream_request(repository, config, endpoint_path, payload, provider_name).await?;
+    let response = repository
+        .send_stream_generation(
+            config,
+            endpoint_path,
+            payload,
+            provider_name,
+            generation_request,
+        )
+        .await?;
     let mut accumulator = OpenAiChatAccumulator::default();
 
     provider_response::consume_sse_response(provider_name, response, |event| {
@@ -142,19 +156,6 @@ pub(super) async fn generate_with_deltas(
     .await?;
 
     accumulator.finish()
-}
-
-async fn send_stream_request(
-    repository: &HttpChatCompletionRepository,
-    config: &ChatCompletionApiConfig,
-    endpoint_path: &str,
-    payload: &Value,
-    provider_name: &str,
-) -> Result<reqwest::Response, DomainError> {
-    let request = generation_request(config, endpoint_path, payload, true)?;
-    repository
-        .send_generation(config, request, true, provider_name)
-        .await
 }
 
 #[derive(Default)]

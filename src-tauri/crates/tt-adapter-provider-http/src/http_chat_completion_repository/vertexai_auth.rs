@@ -6,7 +6,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
-use tt_adapter_http::{HttpClientPool, HttpClientProfile, upstream};
+use tt_adapter_http::{HttpClientPool, HttpClientProfile};
 use tt_domain::errors::DomainError;
 
 use crate::provider_response;
@@ -151,25 +151,19 @@ async fn request_access_token(
     token_url: &str,
     assertion: &str,
 ) -> Result<AccessTokenResponse, DomainError> {
-    let response = http_clients
+    let request = http_clients
         .client(HttpClientProfile::ProviderAuthentication)?
         .post(token_url)
         .form(&[
             ("grant_type", JWT_BEARER_GRANT_TYPE),
             ("assertion", assertion),
-        ])
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(provider_response::map_error_response(
-            "Google OAuth",
-            response,
-            "Vertex AI service account access token request failed",
-        )
-        .await);
-    }
+        ]);
+    let response = provider_response::send_checked(
+        request,
+        "Google OAuth",
+        "Vertex AI service account access token request failed",
+    )
+    .await?;
 
     response
         .json::<AccessTokenResponse>()

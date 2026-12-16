@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::header::CONTENT_TYPE;
-use reqwest::{RequestBuilder, Response, StatusCode};
+use reqwest::{RequestBuilder, Response};
 use serde_json::Value;
 use tokio::time::sleep;
 
@@ -13,6 +13,8 @@ use tt_ports::repositories::tts_repository::{
     GoogleGeminiTtsRequest, OpenAiTtsRequest, TtsRepository, TtsRequest, TtsRouteResponse,
     VolcengineTtsRequest,
 };
+
+use crate::provider_response;
 
 mod azure;
 mod elevenlabs;
@@ -116,7 +118,7 @@ where
     loop {
         let last = attempt == RETRIES;
         match build().send().await {
-            Ok(response) if last || !is_retryable_status(response.status()) => {
+            Ok(response) if last || !provider_response::is_retryable_status(response.status()) => {
                 return Ok(response);
             }
             Err(error) if last => return Err(upstream::request_failure(error).into()),
@@ -126,10 +128,6 @@ where
         attempt += 1;
         sleep(Duration::from_millis(RETRY_DELAY_MS * attempt as u64)).await;
     }
-}
-
-fn is_retryable_status(status: StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
 }
 
 async fn upstream_error_response(
@@ -195,8 +193,16 @@ fn response_content_type(response: &Response, fallback: &str) -> String {
 }
 
 fn parse_upstream_error_message(body: &[u8], fallback: &str) -> String {
+    parse_upstream_error_with(body, fallback, parse_json_error_message)
+}
+
+fn parse_upstream_error_with(
+    body: &[u8],
+    fallback: &str,
+    extract: impl FnOnce(&Value) -> Option<String>,
+) -> String {
     if let Ok(payload) = serde_json::from_slice::<Value>(body)
-        && let Some(message) = parse_json_error_message(&payload)
+        && let Some(message) = extract(&payload)
     {
         return message;
     }
@@ -210,32 +216,10 @@ fn parse_upstream_error_message(body: &[u8], fallback: &str) -> String {
 }
 
 fn parse_json_error_message(payload: &Value) -> Option<String> {
-    if let Some(message) = payload
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Some(message.to_string());
-    }
-
-    for key in ["error", "message", "detail"] {
-        if let Some(message) = payload
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            return Some(message.to_string());
-        }
-    }
-
-    payload
-        .get("error")
-        .and_then(|value| value.get("message"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+    provider_response::extract_json_error_message(
+        payload,
+        &["", "/error", "/message", "/detail", "/error/message"],
+    )
 }
 
 #[cfg(test)]

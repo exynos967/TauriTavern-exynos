@@ -18,15 +18,15 @@ pub(super) async fn list_models(
     let mut request = ProviderRequest::get_json(url);
     apply_headers(&mut request, config)?;
 
-    let client = repository.metadata_client(config)?;
-    let response = provider_response::send_checked(
-        request.with_client(&client),
-        "Cohere",
-        "Failed to list models",
-    )
-    .await?;
-
-    let body = read_upstream_json_body("Cohere", "list_models", response).await?;
+    let body = repository
+        .get_metadata_json(
+            config,
+            request,
+            "Cohere",
+            "list_models",
+            "Failed to list models",
+        )
+        .await?;
 
     Ok(json!({ "data": normalize_models(&body) }))
 }
@@ -77,9 +77,8 @@ pub(super) async fn generate_stream(
     sender: GenerationStreamSender,
     cancel: GenerationCancelReceiver,
 ) -> Result<(), DomainError> {
-    let request = generation_request(config, endpoint_path, payload, true)?;
     let response = repository
-        .send_generation(config, request, true, "Cohere")
+        .send_stream_generation(config, endpoint_path, payload, "Cohere", generation_request)
         .await?;
 
     provider_response::stream_sse_response("Cohere", response, sender, cancel).await

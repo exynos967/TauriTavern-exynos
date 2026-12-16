@@ -9,9 +9,7 @@ use tt_ports::repositories::chat_completion_repository::{
 };
 
 use super::normalizers;
-use super::{
-    GenerationRequest, HttpChatCompletionRepository, current_unix_timestamp, response_format,
-};
+use super::{GenerationRequest, HttpChatCompletionRepository, OpenAiChunkEmitter, response_format};
 use crate::endpoint_url::append_google_api_path;
 use crate::provider_request::ProviderRequest;
 use crate::provider_response::{self, read_upstream_json_body};
@@ -25,9 +23,7 @@ struct ActiveStep {
 }
 
 struct InteractionsStreamState {
-    created: u64,
-    model: String,
-    sent_role: bool,
+    chunks: OpenAiChunkEmitter,
     saw_text: bool,
     saw_tool_call: bool,
     tool_call_count: usize,
@@ -39,9 +35,7 @@ struct InteractionsStreamState {
 impl InteractionsStreamState {
     fn new(model: String) -> Self {
         Self {
-            created: current_unix_timestamp(),
-            model,
-            sent_role: false,
+            chunks: OpenAiChunkEmitter::new("gemini-interactions-stream", model),
             saw_text: false,
             saw_tool_call: false,
             tool_call_count: 0,
@@ -359,7 +353,12 @@ impl InteractionsStreamState {
                 }
             });
             let usage = normalizers::map_gemini_interactions_usage(interaction.get("usage"));
-            self.send_terminal(sender, json!({ "native": native }), finish_reason, usage);
+            self.chunks.send(
+                sender,
+                json!({ "native": native }),
+                Some(finish_reason),
+                usage,
+            );
             let _ = sender.send("[DONE]".to_string());
         }
         self.completed = Some(Value::Object(completed));
@@ -385,57 +384,9 @@ impl InteractionsStreamState {
     }
 
     fn send_delta(&mut self, sender: Option<&GenerationStreamSender>, delta: Value) {
-        let Some(sender) = sender else {
-            return;
-        };
-        self.ensure_role(sender);
-        self.send_chunk(sender, self.build_chunk(delta, None));
-    }
-
-    fn send_terminal(
-        &mut self,
-        sender: &GenerationStreamSender,
-        delta: Value,
-        finish_reason: &str,
-        usage: Option<Value>,
-    ) {
-        self.ensure_role(sender);
-        let mut chunk = self.build_chunk(delta, Some(finish_reason));
-        if let Some(usage) = usage
-            && let Some(object) = chunk.as_object_mut()
-        {
-            object.insert("usage".to_string(), usage);
+        if let Some(sender) = sender {
+            self.chunks.send_delta(sender, delta);
         }
-        self.send_chunk(sender, chunk);
-    }
-
-    fn ensure_role(&mut self, sender: &GenerationStreamSender) {
-        if self.sent_role {
-            return;
-        }
-        self.sent_role = true;
-        self.send_chunk(
-            sender,
-            self.build_chunk(json!({ "role": "assistant" }), None),
-        );
-    }
-
-    fn send_chunk(&self, sender: &GenerationStreamSender, chunk: Value) {
-        let _ = sender.send(chunk.to_string());
-    }
-
-    fn build_chunk(&self, delta: Value, finish_reason: Option<&str>) -> Value {
-        json!({
-            "id": "gemini-interactions-stream",
-            "object": "chat.completion.chunk",
-            "created": self.created,
-            "model": self.model,
-            "choices": [{
-                "index": 0,
-                "delta": delta,
-                "finish_reason": finish_reason
-            }]
-        })
     }
 }
 
@@ -465,8 +416,15 @@ pub(super) async fn generate_stream(
     sender: GenerationStreamSender,
     cancel: GenerationCancelReceiver,
 ) -> Result<(), DomainError> {
-    let response =
-        send_stream_request(repository, config, endpoint_path, payload, provider_name).await?;
+    let response = repository
+        .send_stream_generation(
+            config,
+            endpoint_path,
+            payload,
+            provider_name,
+            generation_request,
+        )
+        .await?;
     let model = payload
         .get("model")
         .and_then(Value::as_str)
@@ -492,8 +450,15 @@ pub(super) async fn generate_with_deltas(
     provider_name: &str,
     on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
-    let response =
-        send_stream_request(repository, config, endpoint_path, payload, provider_name).await?;
+    let response = repository
+        .send_stream_generation(
+            config,
+            endpoint_path,
+            payload,
+            provider_name,
+            generation_request,
+        )
+        .await?;
     let model = payload
         .get("model")
         .and_then(Value::as_str)
@@ -507,19 +472,6 @@ pub(super) async fn generate_with_deltas(
     .await?;
 
     normalizers::normalize_gemini_interactions_response(state.finish()?)
-}
-
-async fn send_stream_request(
-    repository: &HttpChatCompletionRepository,
-    config: &ChatCompletionApiConfig,
-    endpoint_path: &str,
-    payload: &Value,
-    provider_name: &str,
-) -> Result<reqwest::Response, DomainError> {
-    let request = generation_request(config, endpoint_path, payload, true)?;
-    repository
-        .send_generation(config, request, true, provider_name)
-        .await
 }
 
 pub(super) fn generation_request<'a>(

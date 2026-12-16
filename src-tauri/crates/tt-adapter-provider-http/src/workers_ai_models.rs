@@ -2,9 +2,10 @@ use reqwest::header::{ACCEPT, AUTHORIZATION};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 
-use tt_adapter_http::upstream;
 use tt_domain::errors::DomainError;
 use tt_domain::models::workers_ai::WorkersAiAccount;
+
+use crate::provider_response;
 
 pub(crate) async fn fetch_workers_ai_models(
     client: &Client,
@@ -18,25 +19,16 @@ pub(crate) async fn fetch_workers_ai_models(
         .append_pair("task", task)
         .append_pair("per_page", &per_page.to_string());
 
-    let response = client
+    let request = client
         .get(url)
         .header(ACCEPT, "application/json")
-        .header(AUTHORIZATION, format!("Bearer {api_key}"))
-        .send()
-        .await
-        .map_err(upstream::request_failure)?;
-
-    if !response.status().is_success() {
-        return Err(map_workers_ai_models_error(response).await);
-    }
-
-    let body = serde_json::from_slice::<Value>(&upstream::read_body(response).await?).map_err(
-        |error| {
-            DomainError::InternalError(format!(
-                "Cloudflare Workers AI models JSON is invalid: {error}"
-            ))
-        },
-    )?;
+        .header(AUTHORIZATION, format!("Bearer {api_key}"));
+    let body = provider_response::send_json_with(
+        request,
+        "Cloudflare Workers AI models JSON is invalid",
+        map_workers_ai_models_error,
+    )
+    .await?;
 
     parse_workers_ai_models(body)
 }
@@ -77,10 +69,8 @@ pub(crate) fn with_workers_ai_model_id(mut model: Value) -> Result<Value, Domain
     Ok(model)
 }
 
-async fn map_workers_ai_models_error(response: reqwest::Response) -> DomainError {
-    let status = response.status();
-    let detail = response.text().await.unwrap_or_default();
-    let detail = detail.trim();
+fn map_workers_ai_models_error(status: StatusCode, body: &str) -> DomainError {
+    let detail = body.trim();
     let message = if detail.is_empty() {
         format!(
             "Cloudflare Workers AI models request failed with status {}",
@@ -93,15 +83,12 @@ async fn map_workers_ai_models_error(response: reqwest::Response) -> DomainError
         )
     };
 
-    match status {
-        StatusCode::BAD_REQUEST => DomainError::InvalidData(message),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            DomainError::AuthenticationError(message)
-        }
-        StatusCode::TOO_MANY_REQUESTS => DomainError::rate_limited(message),
-        status if status.is_server_error() => DomainError::transient(message),
-        _ => DomainError::InternalError(message),
-    }
+    provider_response::classify_http_status(
+        status,
+        message,
+        status.is_server_error(),
+        std::convert::identity,
+    )
 }
 
 #[cfg(test)]

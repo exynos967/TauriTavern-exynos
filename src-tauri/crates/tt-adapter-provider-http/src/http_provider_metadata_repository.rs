@@ -3,17 +3,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
-use reqwest::{Client, RequestBuilder, StatusCode};
+use reqwest::{Client, RequestBuilder};
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use tt_adapter_http::{HttpClientPool, HttpClientProfile, upstream};
+use tt_adapter_http::{HttpClientPool, HttpClientProfile};
 use tt_domain::errors::DomainError;
 use tt_ports::repositories::provider_metadata_repository::{
     ModelProvider, NanoGptCredits, NanoGptModelProviders, NanoGptSubscriptionCredits,
     NanoGptSubscriptionLimits, NanoGptSubscriptionPeriod, NanoGptUsageBucket, OpenRouterCredits,
     ProviderMetadataRepository,
 };
+
+use crate::provider_response;
 
 const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
 const NANOGPT_API_BASE: &str = "https://nano-gpt.com/api";
@@ -41,44 +43,22 @@ impl HttpProviderMetadataRepository {
         provider_name: &str,
         action: &str,
     ) -> Result<Value, DomainError> {
-        let response = request.send().await.map_err(upstream::request_failure)?;
-
-        if !response.status().is_success() {
-            return Err(Self::map_error_response(provider_name, response, action).await);
-        }
-
-        serde_json::from_slice::<Value>(&upstream::read_body(response).await?).map_err(|error| {
-            DomainError::InternalError(format!("{action} JSON is invalid: {error}"))
+        let invalid_json_prefix = format!("{action} JSON is invalid");
+        provider_response::send_json_with(request, &invalid_json_prefix, |status, body| {
+            let message = extract_error_message(body, action);
+            provider_response::classify_http_status(
+                status,
+                message,
+                provider_response::is_retryable_status(status),
+                |message| {
+                    format!(
+                        "{provider_name} {action} failed with status {}: {message}",
+                        status.as_u16()
+                    )
+                },
+            )
         })
-    }
-
-    async fn map_error_response(
-        provider_name: &str,
-        response: reqwest::Response,
-        action: &str,
-    ) -> DomainError {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        let message = extract_error_message(&body, action);
-
-        match status {
-            StatusCode::BAD_REQUEST => DomainError::InvalidData(message),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                DomainError::AuthenticationError(message)
-            }
-            StatusCode::TOO_MANY_REQUESTS => DomainError::rate_limited(format!(
-                "{provider_name} {action} failed with status {}: {message}",
-                status.as_u16()
-            )),
-            status if is_retryable_status(status) => DomainError::transient(format!(
-                "{provider_name} {action} failed with status {}: {message}",
-                status.as_u16()
-            )),
-            _ => DomainError::InternalError(format!(
-                "{provider_name} {action} failed with status {}: {message}",
-                status.as_u16()
-            )),
-        }
+        .await
     }
 
     async fn nanogpt_balance(&self, api_key: &str) -> Result<Value, DomainError> {
@@ -423,15 +403,13 @@ fn number_from_value(value: &Value) -> Option<f64> {
 }
 
 fn extract_error_message(body: &str, fallback: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<Value>(body) {
-        for pointer in ["/error/message", "/error", "/message", "/errors/0/message"] {
-            if let Some(message) = value.pointer(pointer).and_then(Value::as_str) {
-                let message = message.trim();
-                if !message.is_empty() {
-                    return message.to_string();
-                }
-            }
-        }
+    if let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(message) = provider_response::extract_json_error_message(
+            &value,
+            &["/error/message", "/error", "/message", "/errors/0/message"],
+        )
+    {
+        return message;
     }
 
     let body = body.trim();
@@ -444,10 +422,6 @@ fn extract_error_message(body: &str, fallback: &str) -> String {
 
 fn invalid_response(message: impl Into<String>) -> DomainError {
     DomainError::InternalError(format!("Invalid provider response: {}", message.into()))
-}
-
-fn is_retryable_status(status: StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 425 | 500 | 502 | 503 | 504)
 }
 
 #[cfg(test)]
