@@ -420,6 +420,9 @@ globalThis.SillyTavern = {
     },
 };
 
+// Re-export thin NovelAI compat shim so third-party extensions importing from script.js still link.
+export { nai_settings, novelai_settings, novelai_setting_names } from './scripts/nai-settings.js';
+
 export {
     user_avatar,
     setUserAvatar,

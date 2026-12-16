@@ -343,3 +343,21 @@ test('PersonaManagement hydration preserves #user_avatar_block identity and pre-
     await Promise.resolve();
     expect(observed).toContain('DIV');
 });
+
+test('NovelAI compatibility shim links for third-party imports and fails fast on generation', async () => {
+    const { load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+
+    const naiMod = await load('scripts/nai-settings.js');
+    const scriptMod = await load('script.js');
+
+    expect(naiMod.nai_settings).toEqual({});
+    expect(naiMod.novelai_settings).toEqual([]);
+    expect(naiMod.novelai_setting_names).toEqual([]);
+    expect(scriptMod.nai_settings).toBe(naiMod.nai_settings);
+    expect(scriptMod.novelai_settings).toBe(naiMod.novelai_settings);
+    expect(scriptMod.novelai_setting_names).toBe(naiMod.novelai_setting_names);
+    expect(() => naiMod.getNovelGenerationData()).toThrow(/NovelAI/i);
+    await expect(naiMod.generateNovelWithStreaming()).rejects.toThrow(/NovelAI/i);
+});
