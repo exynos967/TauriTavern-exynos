@@ -176,7 +176,9 @@ export function ensureDrawerHydrated(panelId) {
         apiFormsMod?.renderApiFormsInFragment(fragment);
         applyLocaleToContainer(fragment);
 
-        for (const placeholder of Array.from(panel.querySelectorAll('[data-tt-lazy-placeholder]'))) {
+        // Walk bottom-up so nested `preserve` placeholders transplant into `fragment`
+        // before their preserved ancestor adopts the remaining partial children.
+        for (const placeholder of Array.from(panel.querySelectorAll('[data-tt-lazy-placeholder]')).reverse()) {
             if (
                 placeholder instanceof HTMLElement
                 && placeholder.dataset.ttLazyPlaceholder === 'preserve'
@@ -189,7 +191,8 @@ export function ensureDrawerHydrated(panelId) {
                     for (const attr of Array.from(replacement.attributes)) {
                         placeholder.setAttribute(attr.name, attr.value);
                     }
-                    placeholder.replaceChildren(...Array.from(replacement.childNodes));
+                    // Append rather than replaceChildren so nodes inserted before hydration stay intact.
+                    placeholder.append(...Array.from(replacement.childNodes));
                     replacement.replaceWith(placeholder);
                     continue;
                 }

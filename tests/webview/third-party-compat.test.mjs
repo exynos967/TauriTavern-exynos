@@ -318,6 +318,13 @@ test('PersonaManagement hydration preserves #user_avatar_block identity and pre-
     expect(preNode.hasAttribute('hidden')).toBe(true);
     preNode.classList.add('gridView');
 
+    const preDesc = window.document.getElementById('persona_description');
+    expect(preDesc).not.toBeNull();
+    expect(preDesc.parentElement?.id).toBe('persona_management_current_persona');
+    const injected = window.document.createElement('div');
+    injected.id = 'xdc-persona_color_override';
+    preDesc.parentElement.insertAdjacentElement('afterbegin', injected);
+
     const observed = [];
     const observer = new window.MutationObserver((records) => {
         for (const record of records) {
@@ -337,6 +344,18 @@ test('PersonaManagement hydration preserves #user_avatar_block identity and pre-
     expect(postNode.getAttribute('role')).toBe('list');
     expect(postNode.classList.contains('gridView')).toBe(true);
     expect(window.document.querySelectorAll('#user_avatar_block')).toHaveLength(1);
+
+    const postDesc = window.document.getElementById('persona_description');
+    expect(postDesc).toBe(preDesc);
+    expect(postDesc.hasAttribute('hidden')).toBe(false);
+    expect(postDesc.getAttribute('rows')).toBe('8');
+    expect(window.document.querySelectorAll('#persona_description')).toHaveLength(1);
+    const postParent = postDesc.parentElement;
+    expect(postParent?.id).toBe('persona_management_current_persona');
+    expect(postParent?.classList.contains('persona_management_current_persona')).toBe(true);
+    expect(postParent?.hasAttribute('hidden')).toBe(false);
+    expect(postParent?.firstElementChild).toBe(injected);
+    expect(window.document.querySelectorAll('#persona_management_current_persona')).toHaveLength(1);
 
     const item = window.document.createElement('div');
     postNode.append(item);
