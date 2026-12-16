@@ -2950,6 +2950,54 @@ export function createModelIcon(apiName, modelName = '') {
     return image;
 }
 
+/** @type {Map<string, SVGElement>} */
+const modelIconSvgCache = new Map();
+/** @type {Map<string, Promise<SVGElement | null>>} */
+const modelIconSvgPending = new Map();
+
+/**
+ * Loads and injects a model SVG icon once per API name so virtualized message
+ * remounts clone the cached `<svg>` synchronously without repeating `Image` loads
+ * or `SVGInject` passes.
+ * @param {string} apiName
+ * @returns {Promise<SVGElement | null>}
+ */
+function loadModelIconSvg(apiName) {
+    const cached = modelIconSvgCache.get(apiName);
+    if (cached) {
+        return Promise.resolve(cached);
+    }
+    const pending = modelIconSvgPending.get(apiName);
+    if (pending) {
+        return pending;
+    }
+    const promise = new Promise((resolve) => {
+        const image = createModelIcon(apiName);
+        image.onload = async function () {
+            try {
+                const host = document.createElement('div');
+                host.appendChild(image);
+                await SVGInject(image);
+                const injected = host.firstElementChild;
+                if (injected instanceof SVGElement) {
+                    injected.removeAttribute('title');
+                    modelIconSvgCache.set(apiName, injected);
+                    resolve(injected);
+                    return;
+                }
+            } catch (error) {
+                console.warn(`Failed to inject model icon for ${apiName}:`, error);
+            }
+            resolve(null);
+        };
+        image.onerror = () => resolve(null);
+    }).finally(() => {
+        modelIconSvgPending.delete(apiName);
+    });
+    modelIconSvgPending.set(apiName, promise);
+    return promise;
+}
+
 /**
  * Inserts or replaces an SVG icon adjacent to the provided message's timestamp.
  *
@@ -2958,31 +3006,46 @@ export function createModelIcon(apiName, modelName = '') {
  */
 function insertSVGIcon(mes, extra) {
     const apiName = extra?.api || '';
+    const root = mes?.[0];
 
-    if (!apiName) {
+    if (!apiName || !(root instanceof HTMLElement)) {
         return;
     }
 
-    const insertOrReplaceSVG = (image, className, targetSelector, insertBefore) => {
-        image.onload = async function () {
-            let existingSVG = insertBefore ? mes.find(targetSelector).prev(`.${className}`) : mes.find(targetSelector).next(`.${className}`);
-            if (existingSVG.length) {
-                existingSVG.replaceWith(image);
-            } else {
-                if (insertBefore) mes.find(targetSelector).before(image);
-                else mes.find(targetSelector).after(image);
-            }
-            await SVGInject(image);
-        };
+    const tooltip = extra?.model ? `${apiName} - ${extra.model}` : apiName;
+    /** @param {Element} target @param {string} className @param {boolean} insertBefore @param {SVGElement} template */
+    const placeSvg = (target, className, insertBefore, template) => {
+        const svg = /** @type {SVGElement} */ (template.cloneNode(true));
+        svg.classList.add(className);
+        svg.setAttribute('title', tooltip);
+        const existing = insertBefore ? target.previousElementSibling : target.nextElementSibling;
+        if (existing?.classList.contains(className)) {
+            existing.replaceWith(svg);
+        } else if (insertBefore) {
+            target.before(svg);
+        } else {
+            target.after(svg);
+        }
     };
 
     const insertIcon = (className, targetSelector, insertBefore) => {
-        const image = createModelIcon(apiName, extra?.model);
-        image.classList.add(className);
-        insertOrReplaceSVG(image, className, targetSelector, insertBefore);
+        const target = root.querySelector(targetSelector);
+        if (!target) {
+            return;
+        }
+        const cached = modelIconSvgCache.get(apiName);
+        if (cached) {
+            placeSvg(target, className, insertBefore, cached);
+            return;
+        }
+        void loadModelIconSvg(apiName).then((template) => {
+            if (template) {
+                placeSvg(target, className, insertBefore, template);
+            }
+        });
     };
 
-    insertIcon('timestamp-icon', '.timestamp');
+    insertIcon('timestamp-icon', '.timestamp', false);
     insertIcon('thinking-icon', '.mes_reasoning_header_title', true);
 }
 
@@ -3756,7 +3819,8 @@ export function addOneMessage(mes, { type = undefined, insertAfter = null, scrol
 export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement, adjustMediaScroll = SCROLL_BEHAVIOR.NONE, messageHtml, preparedReasoning, transient = false } = {}) {
     const isFreshTemplate = messageElement === undefined;
     if (isFreshTemplate) {
-        messageElement = messageTemplate.clone();
+        const templateRoot = messageTemplate[0];
+        messageElement = templateRoot ? $(/** @type {HTMLElement} */ (templateRoot.cloneNode(true))) : messageTemplate.clone();
     }
     let avatarImg = getThumbnailUrl('persona', user_avatar);
 
@@ -10937,36 +11001,62 @@ export function callPopup(text, type, inputValue = '', { okButton, rows, wide, w
  * @param {ChatMessage} [options.message=undefined] Swipe numbers from this message will be used instead of mesId.
  * @param {JQuery<HTMLElement>} [options.messageElement=undefined] Target Element. Passing in the message's element will save a DOM query.
  */
+/**
+ * Sets or removes an attribute only when its current value differs.
+ * @param {Element} element
+ * @param {string} name
+ * @param {string | null} value
+ */
+function syncElementAttr(element, name, value) {
+    if (value === null) {
+        if (element.hasAttribute(name)) {
+            element.removeAttribute(name);
+        }
+    } else if (element.getAttribute(name) !== value) {
+        element.setAttribute(name, value);
+    }
+}
+
 export async function updateSwipeCounter(mesId, { message = undefined, messageElement = undefined } = {}) {
     message ??= chat[mesId];
-    messageElement ??= chatElement.children('.mes').filter(`[mesid="${mesId}"]`);
+    const root = messageElement instanceof HTMLElement
+        ? messageElement
+        : (messageElement?.[0] ?? chatSurface.getMessageElement(mesId) ?? chatElement[0]?.querySelector(`:scope > .mes[mesid="${mesId}"]`));
 
     //If the message does not have swipes, create them.
     if (ensureSwipes(message)) {
         syncMesToSwipe(mesId);
     }
 
+    if (!(root instanceof HTMLElement)) {
+        return;
+    }
+
     const swipeCounterText = formatSwipeCounter((message?.swipe_id + 1), message?.swipes?.length);
-    const swipeCounter = messageElement.find('.swipes-counter');
-    const swipePickerButton = messageElement.find('.mes_swipe_picker');
+    const swipeCounter = root.querySelector('.swipes-counter');
+    const swipePickerButton = root.querySelector('.mes_swipe_picker');
     const canOpenSwipePicker = canOpenSwipePickerForMessage(mesId);
     const canJumpToSwipe = canJumpToSwipeForMessage(mesId);
     const swipeAction = canJumpToSwipe ? t`Click to jump to a swipe` : canOpenSwipePicker ? t`Click to view swipe history` : null;
 
-    swipeCounter
-        .text(swipeCounterText)
-        .prop('hidden', false)
-        .toggleClass('swipe-picker-enabled', canOpenSwipePicker)
-        .toggleClass(INTERACTABLE_CONTROL_CLASS, canOpenSwipePicker)
-        .attr('role', canOpenSwipePicker ? 'button' : null)
-        .attr('aria-label', swipeAction)
-        .attr('aria-description', canOpenSwipePicker ? swipeCounterText : null)
-        .attr('title', swipeAction);
-    swipePickerButton.toggle(canOpenSwipePicker);
-
-    if (!canOpenSwipePicker) {
-        swipeCounter.removeAttr('tabindex');
+    if (swipeCounter instanceof HTMLElement) {
+        if (swipeCounter.textContent !== swipeCounterText) {
+            swipeCounter.textContent = swipeCounterText;
+        }
+        if (swipeCounter.hidden) {
+            swipeCounter.hidden = false;
+        }
+        swipeCounter.classList.toggle('swipe-picker-enabled', canOpenSwipePicker);
+        swipeCounter.classList.toggle(INTERACTABLE_CONTROL_CLASS, canOpenSwipePicker);
+        syncElementAttr(swipeCounter, 'role', canOpenSwipePicker ? 'button' : null);
+        syncElementAttr(swipeCounter, 'aria-label', swipeAction);
+        syncElementAttr(swipeCounter, 'aria-description', canOpenSwipePicker ? swipeCounterText : null);
+        syncElementAttr(swipeCounter, 'title', swipeAction);
+        if (!canOpenSwipePicker && swipeCounter.hasAttribute('tabindex')) {
+            swipeCounter.removeAttribute('tabindex');
+        }
     }
+    setElementDisplayVisible(swipePickerButton, canOpenSwipePicker);
 }
 
 /**
@@ -11076,18 +11166,18 @@ function syncSwipeButtonVisibility() {
     if (chat?.length === 0) return false;
 
     const allowed = isSwipingAllowed();
-    $('body').toggleClass('hideAllSwipeButtons', !allowed);
+    document.body.classList.toggle('hideAllSwipeButtons', !allowed);
     return allowed;
 }
 
 /**
- * @param {JQuery<HTMLElement>} messageElements
+ * @param {Iterable<HTMLElement>} messageElements
  * @param {boolean} updateCounters
  * @param {boolean} fade
  */
 function refreshSwipeButtonElements(messageElements, updateCounters, fade) {
     //Group each message.
-    messageElements.each((_index, div) => {
+    for (const div of messageElements) {
         const messageId = Number(div.getAttribute('mesid'));
 
         const message = chat[messageId];
@@ -11102,7 +11192,7 @@ function refreshSwipeButtonElements(messageElements, updateCounters, fade) {
             const isLastSwipe = (message?.swipes?.length ?? 1) - 1 <= (message?.swipe_id ?? 0);
             const hasSwipes = (message?.swipes?.length > 1);
             const overswipe = getOverswipeBehavior(messageId, message);
-            const swipePickerButton = $(div).find('.mes_swipe_picker');
+            const swipePickerButton = div.querySelector('.mes_swipe_picker');
             const canOpenSwipePicker = canOpenSwipePickerForMessage(messageId);
 
             // Chevrons should always be shown on pristine greetings: https://github.com/SillyTavern/SillyTavern/pull/4712#issuecomment-3557893373
@@ -11117,10 +11207,10 @@ function refreshSwipeButtonElements(messageElements, updateCounters, fade) {
 
             //If there's only one swipe, the left arrow should not be shown.
             div.classList.toggle('swipes_visible', hasSwipes || pristineGreeting);
-            setElementDisplayVisible(swipePickerButton[0], canOpenSwipePicker);
+            setElementDisplayVisible(swipePickerButton, canOpenSwipePicker);
 
             //updateSwipeCounter does not need to be awaited, It can run a bit later.
-            if (updateCounters) updateSwipeCounter(messageId, { message, messageElement: $(div) });
+            if (updateCounters) updateSwipeCounter(messageId, { message, messageElement: div });
         } else {
             if (swipeableMessageId === messageId) swipeableMessageId = null;
 
@@ -11128,7 +11218,7 @@ function refreshSwipeButtonElements(messageElements, updateCounters, fade) {
             div.classList.remove('swipes_visible', 'last_swipe');
             setElementDisplayVisible(div.querySelector('.mes_swipe_picker'), canOpenSwipePickerForMessage(messageId));
         }
-    });
+    }
 }
 
 /**
@@ -11149,7 +11239,7 @@ export function refreshActiveSwipeButtons(messageIds = [], fade = true) {
     const messageElements = [...changedMessageIds]
         .map(messageId => chatSurface.getMessageElement(messageId))
         .filter(Boolean);
-    refreshSwipeButtonElements($(messageElements), false, fade);
+    refreshSwipeButtonElements(messageElements, false, fade);
 }
 
 /**

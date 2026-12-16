@@ -2597,95 +2597,113 @@ function registerTagsSlashCommands() {
  */
 export function applyCharacterTagsToMessageDivs({ mesIds = [] } = {}) {
     try {
+        const chatRoot = document.getElementById('chat');
+        if (!chatRoot) {
+            return;
+        }
         const ids = Array.isArray(mesIds) ? mesIds : (mesIds == null ? [] : [mesIds]);
-        const messages = ids.length > 0
-            ? $('#chat > ' + ids.map(id => `.mes[mesid="${id}"]`).join(', #chat > '))
-            : $('#chat').children('.mes');
+        const idFilter = ids.length > 0 ? new Set(ids.map(String)) : null;
 
-        // Clear existing tags
-        messages.each(function () {
-            const element = this; // Get the raw DOM element
-
-            for (const attr of [...element.attributes]) {
-                if (attr.name.startsWith('data-char-tag-') || attr.name === 'data-char-tags') {
-                    element.removeAttribute(attr.name);
-                }
+        /** @type {HTMLElement[]} */
+        const messages = [];
+        for (const child of chatRoot.children) {
+            if (!(child instanceof HTMLElement) || !child.classList.contains('mes')) {
+                continue;
             }
-        });
-
-        const tagsList = tags, characterTagData = tag_map;
-
-        if (!tagsList?.length || !characterTagData) {
+            if (idFilter && !idFilter.has(child.getAttribute('mesid') ?? '')) {
+                continue;
+            }
+            messages.push(child);
+        }
+        if (messages.length === 0) {
             return;
         }
 
-        const tagNamesById = tagsList.reduce((acc, tag) => {
-            acc[tag.id] = tag.name;
-            return acc;
-        }, {});
-
+        const tagsList = tags, characterTagData = tag_map;
+        const hasTagData = Boolean(tagsList?.length && characterTagData);
+        /** @type {Record<string, string> | null} */
+        let tagNamesById = null;
+        /** @type {Map<string, Map<string, string> | null>} */
         const characterTagsCache = new Map();
 
-        // Iterate each message div
-        messages.each(function () {
-            const $this = $(this); // Store the jQuery object
-            const avatarFileName = extractCharacterAvatar($this.find('.avatar img').attr('src'));
-
-            if (!avatarFileName) {
-                return;
+        if (hasTagData) {
+            tagNamesById = Object.create(null);
+            for (const tag of tagsList) {
+                tagNamesById[tag.id] = tag.name;
             }
+        }
 
-            let tagsForCharacter = characterTagsCache.get(avatarFileName);
+        for (const element of messages) {
+            /** @type {Map<string, string> | null} */
+            let desiredAttrs = null;
 
-            // If tags are NOT in the cache, compute and store them
-            if (!tagsForCharacter) {
-                const tagIds = characterTagData[avatarFileName];
-                if (tagIds?.length) {
-                    const tagNames = tagIds
-                        .map(id => tagNamesById[id])
-                        .filter(Boolean);
-
-                    if (tagNames.length) {
-                        tagsForCharacter = {
-                            tagNames,
-                            joinedTagNames: tagNames
-                                .map(name => name?.replace(/,/g, ' ')) // replace commas with spaces to avoid issues with tag names containing commas
-                                .join(','),
-                        };
-                        // Add the newly computed tags to the cache
-                        characterTagsCache.set(avatarFileName, tagsForCharacter);
+            if (hasTagData && tagNamesById) {
+                const avatarSrc = element.querySelector('.avatar img')?.getAttribute('src');
+                const avatarFileName = extractCharacterAvatar(avatarSrc);
+                if (avatarFileName) {
+                    if (characterTagsCache.has(avatarFileName)) {
+                        desiredAttrs = characterTagsCache.get(avatarFileName) ?? null;
+                    } else {
+                        const tagIds = characterTagData[avatarFileName];
+                        if (tagIds?.length) {
+                            const tagNames = tagIds
+                                .map(id => tagNamesById[id])
+                                .filter(Boolean);
+                            if (tagNames.length) {
+                                desiredAttrs = new Map();
+                                desiredAttrs.set(
+                                    'data-char-tags',
+                                    tagNames.map(name => name.replace(/,/g, ' ')).join(','),
+                                );
+                                for (const tagName of tagNames) {
+                                    const normalizedTagName = normalizeTagName(tagName);
+                                    if (normalizedTagName) {
+                                        desiredAttrs.set(`data-char-tag-${normalizedTagName}`, '');
+                                    }
+                                }
+                            }
+                        }
+                        characterTagsCache.set(avatarFileName, desiredAttrs);
                     }
                 }
             }
 
-            // If we have tags (either from cache or newly computed), apply them
-            if (tagsForCharacter) {
-                applyTags($this, tagsForCharacter);
-            }
-        });
+            syncCharacterTagAttributes(element, desiredAttrs);
+        }
     } catch (error) {
         console.error('Error applying character tags to message divs:', error);
     }
 }
 
 /**
- * Helper function to apply all necessary data attributes to a DOM element.
- * @param {JQuery<HTMLElement>} $element - The jQuery object for the message div.
- * @param {object} tagData - An object containing tag information.
- * @param {string[]} tagData.tagNames - An array of tag names.
- * @param {string} tagData.joinedTagNames - A comma-separated string of tag names.
+ * Reconciles `data-char-tag*` attributes on a `.mes` element in place so unchanged
+ * mounted rows do not incur attribute-removal/re-addition style invalidations.
+ * @param {HTMLElement} element
+ * @param {Map<string, string> | null} desiredAttrs
  */
-function applyTags($element, tagData) {
-    $element.attr('data-char-tags', tagData.joinedTagNames);
-    tagData.tagNames.forEach(tagName => {
-        const normalizedTagName = normalizeTagName(tagName);
-
-        if (!normalizedTagName) {
-            return; // Skip empty tag names
+function syncCharacterTagAttributes(element, desiredAttrs) {
+    /** @type {string[] | null} */
+    let stale = null;
+    const attrs = element.attributes;
+    for (let i = 0; i < attrs.length; i += 1) {
+        const name = attrs[i].name;
+        if ((name === 'data-char-tags' || name.startsWith('data-char-tag-')) && !desiredAttrs?.has(name)) {
+            (stale ??= []).push(name);
         }
-
-        $element.attr(`data-char-tag-${normalizedTagName}`, '');
-    });
+    }
+    if (stale) {
+        for (const name of stale) {
+            element.removeAttribute(name);
+        }
+    }
+    if (!desiredAttrs) {
+        return;
+    }
+    for (const [name, value] of desiredAttrs) {
+        if (element.getAttribute(name) !== value) {
+            element.setAttribute(name, value);
+        }
+    }
 }
 
 /**
@@ -2717,14 +2735,13 @@ function extractCharacterAvatar(avatarSrc) {
     if (!avatarSrc) {
         return null;
     }
-
-    try {
-        const url = new URL(avatarSrc, window.location.origin);
-        return url?.searchParams.get('file');
-    } catch (error) {
-        console.error('Unable to parse character avatar using avatarSrc', avatarSrc, error);
+    const queryIndex = avatarSrc.indexOf('?');
+    if (queryIndex === -1) {
         return null;
     }
+    const hashIndex = avatarSrc.indexOf('#', queryIndex + 1);
+    const query = hashIndex === -1 ? avatarSrc.slice(queryIndex + 1) : avatarSrc.slice(queryIndex + 1, hashIndex);
+    return new URLSearchParams(query).get('file');
 }
 
 function restoreSavedTagFilters() {

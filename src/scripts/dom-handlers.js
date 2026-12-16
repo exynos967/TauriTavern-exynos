@@ -1,6 +1,6 @@
 import { t } from './i18n.js';
 import { onDocumentInput } from './tauri/document-input-dispatch.js';
-import { escapeHtml, throttle, uuidv4 } from './utils.js';
+import { escapeHtml, throttle } from './utils.js';
 
 const COUNTERS = '.range-block-counter input[type="number"][data-for], input.neo-range-input[type="number"][data-for]';
 const validationMessages = new WeakMap();
@@ -19,9 +19,20 @@ export function getEditorName(control) {
     return getControlName(control) || control.getAttribute('placeholder') || t`Text editor`;
 }
 
+let nextGeneratedElementId = 1;
+
 /** @param {Element} element */
 export function ensureElementId(element) {
-    return element.id ||= `tt-${uuidv4()}`;
+    if (element.id) {
+        return element.id;
+    }
+    const doc = element.ownerDocument;
+    let id = `tt-${nextGeneratedElementId++}`;
+    while (doc?.getElementById(id)) {
+        id = `tt-${nextGeneratedElementId++}`;
+    }
+    element.id = id;
+    return id;
 }
 
 /** @param {Element} control @param {'labelledby'|'describedby'|'controls'} relation @param {...Element} targets */

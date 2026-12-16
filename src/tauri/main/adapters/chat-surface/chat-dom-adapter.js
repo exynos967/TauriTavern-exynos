@@ -92,6 +92,7 @@ export function createChatDomAdapter({
             return;
         }
 
+        const committedElements = new Set(committed.map(entry => entry.element));
         /** @type {HTMLElement[]} */
         const externalRemovals = [];
         for (const record of records) {
@@ -99,7 +100,7 @@ export function createChatDomAdapter({
                 continue;
             }
             for (const node of record.removedNodes ?? []) {
-                if (node instanceof HTMLElement && node.matches('.mes')) {
+                if (node instanceof HTMLElement && committedElements.has(node) && node.matches('.mes')) {
                     externalRemovals.push(node);
                 }
             }

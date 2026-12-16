@@ -3,6 +3,8 @@
 import { syncElementAttributes } from './mes-text-content.js';
 import {
     dedupeMessageStylesInContent,
+    dedupeStylesWithinContent,
+    releaseMessageStyles,
     syncConnectedMessageStyles,
 } from './style-dedup.js';
 import { getInstalledChatSurfaceController } from '../../../tauri/main/services/chat-surface/runtime.js';
@@ -25,6 +27,19 @@ function commitTransaction(messageElement, transaction, transient) {
  * @param {string} html New HTML for `.mes_text`.
  */
 export function replaceMesTextHtmlWithRuntimePolicy(messageElement, html) {
+    if (messageElement instanceof HTMLElement && !messageElement.isConnected) {
+        const mesText = messageElement.querySelector('.mes_text');
+        if (!(mesText instanceof HTMLElement)) {
+            throw new Error('replaceMesTextHtmlWithRuntimePolicy: .mes_text not found');
+        }
+        const htmlText = String(html ?? '');
+        releaseMessageStyles(mesText);
+        mesText.innerHTML = htmlText;
+        if (htmlText.length > 0 && /<style\b/i.test(htmlText)) {
+            dedupeStylesWithinContent(mesText);
+        }
+        return mesText;
+    }
     const transaction = prepareMesTextHtmlWithRuntimePolicy(messageElement, html);
     return commitTransaction(messageElement, transaction, false);
 }
