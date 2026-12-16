@@ -476,3 +476,76 @@ test('code copying uses the shared click activation once for keyboard and direct
     await Promise.resolve();
     expect(copied).toEqual(['a & b', 'a & b']);
 });
+
+test('batch formatting keeps BEFORE_REGEX hooks synchronous per message and retries hooks added mid-batch', async () => {
+    const { window, script, extension_settings, formatter, load } = await openFrontend();
+    const { regex_placement } = await load('scripts/extensions/regex/engine.js');
+    extension_settings.regex = [{
+        id: 'strip-thought', scriptName: 'strip-thought', findRegex: '/<thought>[\\s\\S]*?<\\/thought>/g', replaceString: '',
+        trimStrings: [], placement: [regex_placement.AI_OUTPUT], markdownOnly: true, substituteRegex: 0,
+    }];
+
+    // Install a microtask-scoped BEFORE_REGEX/AFTER_REGEX/AFTER_MARKDOWN hook pair (matching
+    // preset scripts like Izumi's thinking renderer) while printMessages is awaiting the regex worker.
+    const installThinkingHooks = () => {
+        const order = [];
+        let frames = new Map();
+        let sweepScheduled = false;
+        const scheduleSweep = () => {
+            if (sweepScheduled) return;
+            sweepScheduled = true;
+            window.queueMicrotask(() => {
+                sweepScheduled = false;
+                frames = new Map();
+            });
+        };
+        formatter.addHook((text, ctx) => {
+            order.push(`${ctx.messageId}:before`);
+            const match = text.match(/<thought>([\s\S]*?)<\/thought>/);
+            if (!match) return text;
+            const marker = `THOUGHTMARKER${ctx.messageId}END`;
+            frames.set(marker, match[1]);
+            scheduleSweep();
+            return text.replace(match[0], `\n\n${marker}\n\n`);
+        }, { stage: formatter.stage.BEFORE_REGEX });
+        formatter.addHook((text, ctx) => {
+            order.push(`${ctx.messageId}:afterRegex`);
+            return text.replace(/THOUGHTMARKER\d+END/g, marker => (frames.has(marker) ? marker : ''));
+        }, { stage: formatter.stage.AFTER_REGEX });
+        formatter.addHook((html, ctx) => {
+            order.push(`${ctx.messageId}:afterMarkdown`);
+            return html.replace(/<p>(THOUGHTMARKER\d+END)<\/p>/g, (_full, marker) => {
+                const body = frames.get(marker);
+                return body === undefined ? '' : `<details><summary>Thought</summary>${body}</details>`;
+            });
+        }, { stage: formatter.stage.AFTER_MARKDOWN });
+        return order;
+    };
+
+    const BaseWorker = window.Worker;
+    let hookOrder = null;
+    window.Worker = class extends BaseWorker {
+        postMessage(payload) {
+            super.postMessage(payload);
+            if (!hookOrder) hookOrder = installThinkingHooks();
+        }
+    };
+
+    script.chat.push(
+        message('<thought>First plan</thought>\n\nBody 0'),
+        message('<thought>Second plan</thought>\n\nBody 1'),
+    );
+    await script.printMessages();
+    const printOrder = hookOrder.slice();
+    const read = () => [...window.document.querySelectorAll('#chat > .mes .mes_text')].map(node => node.innerHTML);
+    const expected = script.chat.map((item, id) => formatter.format(item.mes, item.name, false, false, id));
+    expect(read()).toEqual(expected);
+    expect(read()[0]).toContain('<details><summary>Thought</summary>First plan</details>');
+    expect(printOrder).toEqual(['0:before', '0:afterRegex', '0:afterMarkdown', '1:before', '1:afterRegex', '1:afterMarkdown']);
+
+    // Subsequent refreshChatContent() and fresh printMessages() must keep the same synchronous order.
+    hookOrder.length = 0;
+    await script.refreshChatContent();
+    expect(read()).toEqual(expected);
+    expect(hookOrder).toEqual(['0:before', '0:afterRegex', '0:afterMarkdown', '1:before', '1:afterRegex', '1:afterMarkdown']);
+});

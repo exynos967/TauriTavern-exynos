@@ -3652,27 +3652,20 @@ function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
 
 /**
  * Batch formatting uses the same preparation and completion as messageFormatting.
- * Only regex execution is asynchronous; no partial formatting state escapes.
+ * Regex execution stays asynchronous only when no `BEFORE_REGEX` hook is registered;
+ * otherwise each message runs synchronously end-to-end so hooks carrying per-turn or
+ * microtask-scoped state across stages never lose it across an `await` or interleave.
  * @param {{ messages: ChatMessage[]; messageIds: number[]; detailIds?: number[]; isCurrent: () => boolean }} input
  * @returns {Promise<Map<number, { messageHtml: string; preparedReasoning?: ReturnType<typeof prepareReasoningDisplay> }>>}
  */
 async function prepareMessageContent({ messages, messageIds, detailIds = messageIds, isCurrent }) {
-    const entries = messageIds.map(messageId => {
-        const message = messages[messageId];
-        const html = getToolMessageHTML(message, messageId);
-        const input = html === null ? prepareMessageFormatting(...getMessageFormattingArgs(message, messageId)) : null;
-        const capturedDepth = input?.regex ? input.regex.params.depth : getNonSystemDepth(messageId);
-        return { messageId, message, html, input, capturedDepth };
-    });
-    const requests = entries.filter(entry => entry.input?.regex)
-        .map(({ input }) => ({ rawString: input.text, ...input.regex }));
-    const texts = await getRegexedStringBatchAsync(requests);
+    const startEpoch = MessageFormatter.epoch;
     const results = new Map();
-    let regexIndex = 0;
     let start = performance.now();
+    const shouldStop = () => !isCurrent() || MessageFormatter.epoch !== startEpoch;
     async function prepareEach(items, prepare) {
         for (const item of items) {
-            if (!isCurrent()) return;
+            if (shouldStop()) return;
             prepare(item);
             if (performance.now() - start > 8) {
                 await delay(0);
@@ -3681,30 +3674,66 @@ async function prepareMessageContent({ messages, messageIds, detailIds = message
         }
     }
 
-    await prepareEach(entries, ({ messageId, message, html, input, capturedDepth }) => {
-        const messageHtml = html ?? finishMessageFormatting(input, input?.regex ? texts[regexIndex++] : input?.text);
-        if (
-            html === null
-            && input
-            && message
-            && messages[messageId] === message
-            && typeof message === 'object'
-            && typeof input.sourceText === 'string'
-            && !input.sourceText.includes('{{')
-            && !hasOwnKeys(input.sanitizerOverrides)
-            && !MessageFormatter.hasAnyHooks()
-        ) {
-            const { ch_name, isSystem, isUser } = input.context;
-            const sig = buildMessageFormatCacheSignature(messageId, capturedDepth, input.sourceText, ch_name, Boolean(isSystem), Boolean(isUser));
-            formattedMessageHtmlCache.set(message, { sig, html: messageHtml });
-        }
-        results.set(messageId, { messageHtml });
-    });
+    if (MessageFormatter.hasHooks(MessageFormatter.stage.BEFORE_REGEX)) {
+        await prepareEach(messageIds, messageId => {
+            const message = messages[messageId];
+            if (!message) return;
+            const messageHtml = getToolMessageHTML(message, messageId)
+                ?? messageFormatting(...getMessageFormattingArgs(message, messageId));
+            results.set(messageId, { messageHtml });
+        });
+    } else {
+        const entries = messageIds.map(messageId => {
+            const message = messages[messageId];
+            const html = getToolMessageHTML(message, messageId);
+            const input = html === null ? prepareMessageFormatting(...getMessageFormattingArgs(message, messageId)) : null;
+            const capturedDepth = input?.regex ? input.regex.params.depth : getNonSystemDepth(messageId);
+            return { messageId, message, html, input, capturedDepth };
+        });
+        const requests = entries.filter(entry => entry.input?.regex)
+            .map(({ input }) => ({ rawString: input.text, ...input.regex }));
+        const texts = await getRegexedStringBatchAsync(requests);
+        let regexIndex = 0;
+
+        await prepareEach(entries, ({ messageId, message, html, input, capturedDepth }) => {
+            const messageHtml = html ?? finishMessageFormatting(input, input?.regex ? texts[regexIndex++] : input?.text);
+            if (
+                html === null
+                && input
+                && message
+                && messages[messageId] === message
+                && typeof message === 'object'
+                && typeof input.sourceText === 'string'
+                && !input.sourceText.includes('{{')
+                && !hasOwnKeys(input.sanitizerOverrides)
+                && !MessageFormatter.hasAnyHooks()
+            ) {
+                const { ch_name, isSystem, isUser } = input.context;
+                const sig = buildMessageFormatCacheSignature(messageId, capturedDepth, input.sourceText, ch_name, Boolean(isSystem), Boolean(isUser));
+                formattedMessageHtmlCache.set(message, { sig, html: messageHtml });
+            }
+            results.set(messageId, { messageHtml });
+        });
+    }
     // Keep body hooks ahead of reasoning hooks, but do not parse every long thought in one DOM commit.
     await prepareEach(detailIds, messageId => {
-        const prepared = prepareReasoningDisplay(messages[messageId], messageId);
-        if (prepared) results.get(messageId).preparedReasoning = prepared;
+        const message = messages[messageId];
+        const entry = results.get(messageId);
+        if (!message || !entry) return;
+        const prepared = prepareReasoningDisplay(message, messageId);
+        if (prepared) entry.preparedReasoning = prepared;
     });
+    // A late hook registered while this batch awaited the regex worker or a frame yield must
+    // not be skipped for messages that are about to mount with pre-hook output.
+    if (isCurrent() && MessageFormatter.epoch !== startEpoch) {
+        const isLive = (/** @type {number} */ messageId) => messages[messageId] !== undefined;
+        return prepareMessageContent({
+            messages,
+            messageIds: messageIds.filter(isLive),
+            detailIds: detailIds.filter(isLive),
+            isCurrent,
+        });
+    }
     return results;
 }
 
