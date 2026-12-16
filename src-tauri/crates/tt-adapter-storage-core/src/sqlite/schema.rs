@@ -10,7 +10,25 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
+
+pub const CHAT_MESSAGES_FTS_TRIGGERS_SQL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS trg_chat_messages_ai AFTER INSERT ON chat_messages BEGIN
+    INSERT INTO chat_messages_fts(rowid, mes, name) VALUES (new.id, new.mes, new.name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_chat_messages_ad AFTER DELETE ON chat_messages BEGIN
+    INSERT INTO chat_messages_fts(chat_messages_fts, rowid, mes, name)
+    VALUES ('delete', old.id, old.mes, old.name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_chat_messages_au AFTER UPDATE ON chat_messages
+WHEN old.mes IS NOT new.mes OR old.name IS NOT new.name BEGIN
+    INSERT INTO chat_messages_fts(chat_messages_fts, rowid, mes, name)
+    VALUES ('delete', old.id, old.mes, old.name);
+    INSERT INTO chat_messages_fts(rowid, mes, name) VALUES (new.id, new.mes, new.name);
+END;
+"#;
 pub const META_V1_KV_UPGRADE_CONFLICTS: &str = "chat_store_kv_v1_conflicts";
 
 /// Preserved v1→v2 `chat_store_kv` collision that could not be provably
@@ -87,22 +105,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(
     content_rowid='id',
     tokenize='trigram'
 );
-
-CREATE TRIGGER IF NOT EXISTS trg_chat_messages_ai AFTER INSERT ON chat_messages BEGIN
-    INSERT INTO chat_messages_fts(rowid, mes, name) VALUES (new.id, new.mes, new.name);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_chat_messages_ad AFTER DELETE ON chat_messages BEGIN
-    INSERT INTO chat_messages_fts(chat_messages_fts, rowid, mes, name)
-    VALUES ('delete', old.id, old.mes, old.name);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_chat_messages_au AFTER UPDATE ON chat_messages
-WHEN old.mes IS NOT new.mes OR old.name IS NOT new.name BEGIN
-    INSERT INTO chat_messages_fts(chat_messages_fts, rowid, mes, name)
-    VALUES ('delete', old.id, old.mes, old.name);
-    INSERT INTO chat_messages_fts(rowid, mes, name) VALUES (new.id, new.mes, new.name);
-END;
 
 CREATE TABLE IF NOT EXISTS chat_store_kv (
     scope_kind TEXT NOT NULL CHECK(scope_kind IN ('character', 'group')),
@@ -253,53 +255,6 @@ CREATE TABLE IF NOT EXISTS world_infos (
     updated_at_ms INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS world_info_entries (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    world_name TEXT NOT NULL REFERENCES world_infos(name) ON DELETE CASCADE,
-    uid TEXT NOT NULL,
-    comment TEXT NOT NULL DEFAULT '',
-    keys_text TEXT NOT NULL DEFAULT '',
-    secondary_keys_text TEXT NOT NULL DEFAULT '',
-    content TEXT NOT NULL DEFAULT '',
-    entry_raw_json TEXT NOT NULL,
-    entry_order INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(world_name, uid)
-);
-
-CREATE INDEX IF NOT EXISTS idx_world_info_entries_world_order
-    ON world_info_entries(world_name, entry_order);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS world_info_entries_fts USING fts5(
-    comment,
-    keys_text,
-    secondary_keys_text,
-    content,
-    content='world_info_entries',
-    content_rowid='id',
-    tokenize='trigram'
-);
-
-CREATE TRIGGER IF NOT EXISTS trg_world_info_entries_ai AFTER INSERT ON world_info_entries BEGIN
-    INSERT INTO world_info_entries_fts(rowid, comment, keys_text, secondary_keys_text, content)
-    VALUES (new.id, new.comment, new.keys_text, new.secondary_keys_text, new.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_world_info_entries_ad AFTER DELETE ON world_info_entries BEGIN
-    INSERT INTO world_info_entries_fts(world_info_entries_fts, rowid, comment, keys_text, secondary_keys_text, content)
-    VALUES ('delete', old.id, old.comment, old.keys_text, old.secondary_keys_text, old.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_world_info_entries_au AFTER UPDATE ON world_info_entries
-WHEN old.comment IS NOT new.comment
-  OR old.keys_text IS NOT new.keys_text
-  OR old.secondary_keys_text IS NOT new.secondary_keys_text
-  OR old.content IS NOT new.content BEGIN
-    INSERT INTO world_info_entries_fts(world_info_entries_fts, rowid, comment, keys_text, secondary_keys_text, content)
-    VALUES ('delete', old.id, old.comment, old.keys_text, old.secondary_keys_text, old.content);
-    INSERT INTO world_info_entries_fts(rowid, comment, keys_text, secondary_keys_text, content)
-    VALUES (new.id, new.comment, new.keys_text, new.secondary_keys_text, new.content);
-END;
-
 CREATE TABLE IF NOT EXISTS agent_profiles (
     id TEXT PRIMARY KEY,
     raw_json TEXT NOT NULL,
@@ -381,7 +336,13 @@ CREATE TABLE IF NOT EXISTS agent_persistent_state_manifests (
 );
 "#;
 
-pub(super) fn apply_migrations(conn: &mut Connection, db_path: &Path) -> Result<(), DomainError> {
+/// Applies schema creation or upgrades. Returns `Ok(true)` when legacy tables were
+/// dropped and the caller should compact the database with `VACUUM` outside the transaction.
+pub(super) fn apply_migrations(
+    conn: &mut Connection,
+    db_path: &Path,
+    on_stage: &dyn Fn(&str),
+) -> Result<bool, DomainError> {
     let current_version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| map_sqlite_error("Failed to read SQLite user_version", error))?;
@@ -394,7 +355,11 @@ pub(super) fn apply_migrations(conn: &mut Connection, db_path: &Path) -> Result<
     }
 
     if current_version == SCHEMA_VERSION {
-        return Ok(());
+        return Ok(false);
+    }
+
+    if current_version >= 1 {
+        on_stage("migrating_schema");
     }
 
     let tx = conn
@@ -404,6 +369,10 @@ pub(super) fn apply_migrations(conn: &mut Connection, db_path: &Path) -> Result<
     if current_version < 1 {
         tx.execute_batch(SCHEMA_V1_SQL)
             .map_err(|error| map_sqlite_error("Failed to apply SQLite schema", error))?;
+        tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
+            .map_err(|error| {
+                map_sqlite_error("Failed to create chat_messages FTS triggers", error)
+            })?;
     } else if current_version < 2 {
         migrate_v1_to_v2_in_tx(&tx, db_path)?;
     }
@@ -430,6 +399,32 @@ pub(super) fn apply_migrations(conn: &mut Connection, db_path: &Path) -> Result<
         })?;
     }
 
+    let mut dropped_redundant_world_info = false;
+    if (1..4).contains(&current_version) {
+        // v4 drops the unconsumed `world_info_entries` duplicate table and its trigram FTS5
+        // shadow index; `world_infos.raw_json` remains the single source of truth.
+        let had_table: bool = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('world_info_entries', 'world_info_entries_fts') LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|error| map_sqlite_error("Check legacy world_info_entries table", error))?
+            .unwrap_or(false);
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_world_info_entries_ai;
+             DROP TRIGGER IF EXISTS trg_world_info_entries_ad;
+             DROP TRIGGER IF EXISTS trg_world_info_entries_au;
+             DROP TABLE IF EXISTS world_info_entries_fts;
+             DROP TABLE IF EXISTS world_info_entries;",
+        )
+        .map_err(|error| {
+            map_sqlite_error("Failed to drop redundant world_info_entries tables", error)
+        })?;
+        dropped_redundant_world_info = had_table;
+    }
+
     tx.execute(
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
         [SCHEMA_VERSION.to_string()],
@@ -441,7 +436,7 @@ pub(super) fn apply_migrations(conn: &mut Connection, db_path: &Path) -> Result<
     tx.commit()
         .map_err(|error| map_sqlite_error("Failed to commit SQLite schema migration", error))?;
 
-    Ok(())
+    Ok(dropped_redundant_world_info)
 }
 
 struct LegacyV1KvRow {

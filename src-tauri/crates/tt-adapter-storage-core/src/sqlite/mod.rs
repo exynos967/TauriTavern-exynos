@@ -19,6 +19,9 @@ use tt_ports::database::{
 pub const LIBRARY_DB_RELATIVE_PATH: &str = "_tauritavern/library.db";
 const MAX_READ_POOL: usize = 8;
 const BUSY_TIMEOUT_MS: i64 = 5_000;
+const DEFAULT_CACHE_SIZE_KIB: i64 = -4_096;
+const BULK_MIGRATION_CACHE_SIZE_KIB: i64 = -65_536;
+const DEFAULT_WAL_AUTOCHECKPOINT: i64 = 1_000;
 
 pub fn map_sqlite_error(context: &str, error: rusqlite::Error) -> DomainError {
     DomainError::InternalError(format!("{}: {}", context, error))
@@ -77,8 +80,8 @@ fn configure_writer_connection(conn: &Connection) -> Result<(), DomainError> {
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -4096;
-         PRAGMA wal_autocheckpoint = 1000;"
+         PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};
+         PRAGMA wal_autocheckpoint = {DEFAULT_WAL_AUTOCHECKPOINT};"
     ))
     .map_err(|error| map_sqlite_error("Failed to configure SQLite writer PRAGMAs", error))
 }
@@ -89,12 +92,19 @@ fn configure_reader_connection(conn: &Connection) -> Result<(), DomainError> {
          PRAGMA foreign_keys = ON;
          PRAGMA query_only = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -4096;"
+         PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};"
     ))
     .map_err(|error| map_sqlite_error("Failed to configure SQLite reader PRAGMAs", error))
 }
 
 fn open_writer_connection(db_path: &Path) -> Result<Connection, DomainError> {
+    open_writer_connection_with_progress(db_path, &|_| {})
+}
+
+fn open_writer_connection_with_progress(
+    db_path: &Path,
+    on_stage: &dyn Fn(&str),
+) -> Result<Connection, DomainError> {
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             DomainError::InternalError(format!(
@@ -114,7 +124,20 @@ fn open_writer_connection(db_path: &Path) -> Result<Connection, DomainError> {
         )
     })?;
     configure_writer_connection(&conn)?;
-    schema::apply_migrations(&mut conn, db_path)?;
+    let needs_vacuum = schema::apply_migrations(&mut conn, db_path, on_stage)?;
+    if needs_vacuum {
+        on_stage("migrating_compact");
+        let _ = conn.execute_batch(&format!(
+            "PRAGMA cache_size = {BULK_MIGRATION_CACHE_SIZE_KIB};"
+        ));
+        let vacuum_result = conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+        );
+        let _ = conn.execute_batch(&format!("PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};"));
+        if let Err(error) = vacuum_result {
+            tracing::warn!("Failed to compact SQLite database after schema upgrade: {error}");
+        }
+    }
     Ok(conn)
 }
 
@@ -463,10 +486,17 @@ pub fn recover_interrupted_sqlite_import(db_path: &Path) -> Result<bool, DomainE
 
 impl SqliteLibrary {
     pub fn open(data_root: impl Into<PathBuf>) -> Result<Arc<Self>, DomainError> {
+        Self::open_with_progress(data_root, &|_| {})
+    }
+
+    pub fn open_with_progress(
+        data_root: impl Into<PathBuf>,
+        on_stage: &dyn Fn(&str),
+    ) -> Result<Arc<Self>, DomainError> {
         let data_root = data_root.into();
         let db_path = library_db_path(&data_root);
         recover_interrupted_sqlite_import(&db_path)?;
-        let writer = open_writer_connection(&db_path)?;
+        let writer = open_writer_connection_with_progress(&db_path, on_stage)?;
         Ok(Arc::new(Self {
             data_root,
             db_path,
@@ -653,6 +683,37 @@ impl SqliteLibrary {
         f(conn)
     }
 
+    /// Executes a closure inside an `IMMEDIATE` write transaction with a larger
+    /// page cache (64 MiB) and deferred autocheckpoint to avoid WAL spill/read-back
+    /// thrashing during bulk migrations. Always restores default PRAGMAs before returning.
+    pub fn with_bulk_tx<T, F>(&self, f: F) -> Result<T, DomainError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T, DomainError>,
+    {
+        self.with_write(|conn| {
+            let _ = conn.execute_batch(&format!(
+                "PRAGMA cache_size = {BULK_MIGRATION_CACHE_SIZE_KIB};
+                 PRAGMA wal_autocheckpoint = 0;"
+            ));
+            let result = (|| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|error| {
+                        map_sqlite_error("Failed to begin SQLite bulk transaction", error)
+                    })?;
+                let value = f(&tx)?;
+                tx.commit().map_err(|error| {
+                    map_sqlite_error("Failed to commit SQLite bulk transaction", error)
+                })?;
+                Ok(value)
+            })();
+            let _ = conn.execute_batch(&format!(
+                "PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};
+                 PRAGMA wal_autocheckpoint = {DEFAULT_WAL_AUTOCHECKPOINT};"
+            ));
+            result
+        })
+    }
     /// Executes a closure inside an `IMMEDIATE` write transaction, rolling back
     /// automatically on error.
     pub fn with_tx<T, F>(&self, f: F) -> Result<T, DomainError>
@@ -1159,6 +1220,82 @@ mod tests {
         library.close_all_connections().expect("close all");
         let reopen = SqliteLibrary::open(temp.path());
         assert!(matches!(reopen, Err(DomainError::InvalidData(_))));
+    }
+
+    #[test]
+    fn upgrades_v3_database_to_v4_and_drops_redundant_world_info_entries() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        {
+            let conn = Connection::open(&db_path).expect("open seed");
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE world_infos (
+                     name TEXT PRIMARY KEY,
+                     display_name TEXT NOT NULL DEFAULT '',
+                     extensions_raw TEXT NOT NULL DEFAULT '{}',
+                     raw_json TEXT NOT NULL,
+                     entry_count INTEGER NOT NULL DEFAULT 0,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE world_info_entries (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     world_name TEXT NOT NULL,
+                     uid TEXT NOT NULL,
+                     content TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE VIRTUAL TABLE world_info_entries_fts USING fts5(content, tokenize='trigram');
+                 CREATE TRIGGER trg_world_info_entries_ai AFTER INSERT ON world_info_entries BEGIN
+                     INSERT INTO world_info_entries_fts(rowid, content) VALUES (new.id, new.content);
+                 END;
+                 INSERT INTO world_infos (name, raw_json, entry_count, updated_at_ms)
+                 VALUES ('Lore', '{\"entries\":{\"0\":{\"content\":\"keep\"}}}', 1, 1);
+                 INSERT INTO world_info_entries (world_name, uid, content) VALUES ('Lore', '0', 'keep');
+                 PRAGMA user_version = 3;",
+            )
+            .expect("seed v3 db");
+        }
+
+        let stages = Mutex::new(Vec::<String>::new());
+        let library = SqliteLibrary::open_with_progress(temp.path(), &|stage| {
+            stages.lock().unwrap().push(stage.to_string());
+        })
+        .expect("upgrade v3 to v4");
+
+        let recorded = stages.lock().unwrap().clone();
+        assert_eq!(recorded, vec!["migrating_schema", "migrating_compact"]);
+
+        library
+            .with_write(|conn| {
+                let version: i64 = conn
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("user_version", e))?;
+                let cache_size: i64 = conn
+                    .pragma_query_value(None, "cache_size", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("cache_size", e))?;
+                let leftover: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'world_info_entries%' OR name LIKE 'trg_world_info_entries%'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count leftover", e))?;
+                let raw: String = conn
+                    .query_row(
+                        "SELECT raw_json FROM world_infos WHERE name = 'Lore'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read world_infos", e))?;
+                assert_eq!(version, schema::SCHEMA_VERSION);
+                assert_eq!(cache_size, DEFAULT_CACHE_SIZE_KIB);
+                assert_eq!(leftover, 0);
+                assert_eq!(raw, r#"{"entries":{"0":{"content":"keep"}}}"#);
+                Ok(())
+            })
+            .expect("verify v4");
     }
 
     #[test]

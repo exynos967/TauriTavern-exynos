@@ -9,6 +9,6 @@ mod zipkit;
 pub use png_card_metadata::PngCharacterCardEmbedder;
 pub use repositories::{
     FileSkillRepository, FileSpriteRepository, SqliteAgentProfileRepository, SqliteAgentRepository,
-    SqliteCharacterRepository, SqliteWorldInfoRepository, WorldInfoSearchHit,
+    SqliteCharacterRepository, SqliteWorldInfoRepository,
 };
 pub use sqlite_sync_projection::SqliteSyncProjection;

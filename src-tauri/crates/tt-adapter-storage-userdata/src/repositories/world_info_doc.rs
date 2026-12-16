@@ -1,9 +1,9 @@
 use std::collections::HashMap;
+use std::fmt;
 
-use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use tt_contracts::world_info::WorldInfoListItem;
 use tt_domain::errors::DomainError;
 
 /// A validated world info document borrowing its original UTF-8 representation.
@@ -44,34 +44,6 @@ pub(crate) fn replacement_world_info_document(
     Ok((name, doc.bytes()))
 }
 
-fn list_item(file_id: &str, bytes: &[u8]) -> WorldInfoListItem {
-    #[derive(Default, Deserialize)]
-    struct Fields<'a> {
-        #[serde(borrow)]
-        name: Option<&'a RawValue>,
-        #[serde(borrow)]
-        extensions: Option<&'a RawValue>,
-    }
-    let fields: Fields = serde_json::from_slice(bytes).unwrap_or_default();
-    let name = fields
-        .name
-        .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| file_id.to_owned());
-    let extensions = fields
-        .extensions
-        .filter(|value| value.get().starts_with(['{', '[']))
-        .map_or_else(
-            || RawValue::from_string("{}".to_owned()).expect("`{}` is JSON"),
-            RawValue::to_owned,
-        );
-    WorldInfoListItem {
-        file_id: file_id.to_owned(),
-        name,
-        extensions,
-    }
-}
-
 fn invalid_document() -> DomainError {
     DomainError::InvalidData("World info must be an object containing entries".into())
 }
@@ -81,128 +53,136 @@ fn json_error(error: serde_json::Error) -> DomainError {
 }
 
 #[derive(Clone, Debug)]
-pub struct ParsedWorldInfoEntry {
-    pub uid: String,
-    pub comment: String,
-    pub keys_text: String,
-    pub secondary_keys_text: String,
-    pub content: String,
-    pub entry_raw_json: String,
-    pub entry_order: i64,
-}
-
-#[derive(Clone, Debug)]
 pub struct ParsedWorldInfoForSqlite {
     pub display_name: String,
     pub extensions_raw: String,
     pub raw_json: String,
-    pub entries: Vec<ParsedWorldInfoEntry>,
+    pub entry_count: usize,
 }
 
-/// Validates and indexes a world info JSON document while preserving the exact
-/// original UTF-8 bytes in `raw_json` (key order, unknown fields, big integers,
+struct EntryCounter(usize);
+
+impl<'de> Deserialize<'de> for EntryCounter {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CountVisitor;
+        impl<'de> Visitor<'de> for CountVisitor {
+            type Value = usize;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a world info entries object or array")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
+                let mut count = 0usize;
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+                    count += 1;
+                }
+                Ok(count)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+                let mut count = 0usize;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    count += 1;
+                }
+                Ok(count)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<usize, E> {
+                Ok(0)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<usize, E> {
+                Ok(0)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<usize, E> {
+                Ok(0)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<usize, E> {
+                Ok(0)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<usize, E> {
+                Ok(0)
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<usize, E> {
+                Ok(0)
+            }
+        }
+        deserializer.deserialize_any(CountVisitor).map(Self)
+    }
+}
+
+/// Validates a world info JSON document in a single streaming pass while preserving the
+/// exact original UTF-8 bytes in `raw_json` (key order, unknown fields, big integers,
 /// and lone-surrogate escapes remain untouched).
 pub fn parse_world_info_for_sqlite(
     file_id: &str,
     bytes: &[u8],
 ) -> Result<ParsedWorldInfoForSqlite, DomainError> {
-    let doc = Document::parse(bytes)?;
-    let raw_json = std::str::from_utf8(doc.bytes())
-        .map_err(|e| DomainError::InvalidData(format!("Invalid world info UTF-8: {e}")))?
-        .to_owned();
-    let item = list_item(file_id, doc.bytes());
+    let raw_text = std::str::from_utf8(bytes)
+        .map_err(|error| DomainError::InvalidData(format!("Invalid world info UTF-8: {error}")))?;
+    let mut name_raw: Option<&RawValue> = None;
+    let mut extensions_raw: Option<&RawValue> = None;
+    let mut entry_count: Option<usize> = None;
 
-    let mut entries = Vec::new();
-    let parsed_root = serde_json::from_slice::<serde_json::Value>(doc.bytes()).or_else(|_| {
-        let normalized =
-            crate::repositories::character_card_codec::normalize_json_surrogate_escapes(&raw_json);
-        serde_json::from_str::<serde_json::Value>(&normalized)
-    });
-    if let Ok(root) = parsed_root
-        && let Some(entries_val) = root.get("entries")
-    {
-        match entries_val {
-            serde_json::Value::Object(map) => {
-                for (idx, (key, entry_val)) in map.iter().enumerate() {
-                    entries.push(extract_world_info_entry(key, idx as i64, entry_val));
+    struct RootVisitor<'a, 'de> {
+        name_raw: &'a mut Option<&'de RawValue>,
+        extensions_raw: &'a mut Option<&'de RawValue>,
+        entry_count: &'a mut Option<usize>,
+    }
+
+    impl<'de> Visitor<'de> for RootVisitor<'_, 'de> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a world info JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "name" => *self.name_raw = Some(map.next_value::<&'de RawValue>()?),
+                    "extensions" => *self.extensions_raw = Some(map.next_value::<&'de RawValue>()?),
+                    "entries" => *self.entry_count = Some(map.next_value::<EntryCounter>()?.0),
+                    _ => {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
                 }
             }
-            serde_json::Value::Array(arr) => {
-                for (idx, entry_val) in arr.iter().enumerate() {
-                    let uid = entry_val
-                        .get("uid")
-                        .map(value_to_uid_string)
-                        .unwrap_or_else(|| idx.to_string());
-                    entries.push(extract_world_info_entry(&uid, idx as i64, entry_val));
-                }
-            }
-            _ => {}
+            Ok(())
         }
     }
 
+    let mut deserializer = serde_json::Deserializer::from_str(raw_text);
+    deserializer
+        .deserialize_map(RootVisitor {
+            name_raw: &mut name_raw,
+            extensions_raw: &mut extensions_raw,
+            entry_count: &mut entry_count,
+        })
+        .map_err(json_error)?;
+    deserializer.end().map_err(json_error)?;
+
+    let Some(entry_count) = entry_count else {
+        return Err(invalid_document());
+    };
+
+    let display_name = name_raw
+        .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| file_id.to_owned());
+    let extensions = extensions_raw
+        .filter(|value| value.get().starts_with(['{', '[']))
+        .map_or_else(|| "{}".to_owned(), |value| value.get().to_owned());
+
     Ok(ParsedWorldInfoForSqlite {
-        display_name: item.name,
-        extensions_raw: item.extensions.get().to_owned(),
-        raw_json,
-        entries,
+        display_name,
+        extensions_raw: extensions,
+        raw_json: raw_text.to_owned(),
+        entry_count,
     })
-}
-
-fn value_to_uid_string(val: &serde_json::Value) -> String {
-    match val {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Number(n) => n.to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn join_string_array(val: Option<&serde_json::Value>) -> String {
-    match val {
-        Some(serde_json::Value::Array(items)) => items
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-        Some(serde_json::Value::String(s)) => s.clone(),
-        _ => String::new(),
-    }
-}
-
-pub(crate) fn extract_world_info_entry(
-    fallback_uid: &str,
-    default_order: i64,
-    entry_val: &serde_json::Value,
-) -> ParsedWorldInfoEntry {
-    let uid = entry_val
-        .get("uid")
-        .map(value_to_uid_string)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback_uid.to_owned());
-    let comment = entry_val
-        .get("comment")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_owned();
-    let keys_text = join_string_array(entry_val.get("key"));
-    let secondary_keys_text = join_string_array(entry_val.get("keysecondary"));
-    let content = entry_val
-        .get("content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_owned();
-    let entry_order = entry_val
-        .get("order")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(default_order);
-    let entry_raw_json = serde_json::to_string(entry_val).unwrap_or_else(|_| "{}".to_owned());
-
-    ParsedWorldInfoEntry {
-        uid,
-        comment,
-        keys_text,
-        secondary_keys_text,
-        content,
-        entry_raw_json,
-        entry_order,
-    }
 }

@@ -15,4 +15,4 @@ pub use file_sprite_repository::FileSpriteRepository;
 pub use sqlite_agent_profile_repository::SqliteAgentProfileRepository;
 pub use sqlite_agent_repository::SqliteAgentRepository;
 pub use sqlite_character_repository::SqliteCharacterRepository;
-pub use sqlite_world_info_repository::{SqliteWorldInfoRepository, WorldInfoSearchHit};
+pub use sqlite_world_info_repository::SqliteWorldInfoRepository;

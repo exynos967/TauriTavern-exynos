@@ -65,7 +65,7 @@ fn open_test_library(root: &std::path::Path) -> Arc<SqliteLibrary> {
 }
 
 #[tokio::test]
-async fn sqlite_world_info_preserves_bytes_sorts_entries_and_supports_single_entry_fts() {
+async fn sqlite_world_info_preserves_bytes_and_lists_sorted_entries() {
     let temp = tempfile::tempdir().expect("tempdir");
     let lib = open_test_library(temp.path());
     let repo = SqliteWorldInfoRepository::new(lib, Arc::default(), 4 * 1024 * 1024);
@@ -122,28 +122,13 @@ async fn sqlite_world_info_preserves_bytes_sorts_entries_and_supports_single_ent
         .await
         .expect("finish commit");
 
-    // Surgical single-entry update + FTS5 trigram & short-query search.
-    repo.upsert_world_info_entry(
-        "Committed",
-        "2",
-        br#"{"uid":2,"comment":"Starlight","key":["astronomy"],"content":"celestial observatory map"}"#,
-    )
-    .await
-    .expect("upsert single entry");
-
-    let fts_hits = repo
-        .search_world_info_entries(Some("Committed"), "observatory", 10)
-        .await
-        .expect("fts search");
-    assert_eq!(fts_hits.len(), 1);
-    assert_eq!(fts_hits[0].uid, "2");
-
-    let short_hits = repo
-        .search_world_info_entries(None, "wy", 10)
-        .await
-        .expect("short search");
-    assert_eq!(short_hits.len(), 1);
-    assert_eq!(short_hits[0].world_name, "Lore");
+    assert_eq!(
+        repo.read_world_info_json("Committed")
+            .await
+            .expect("read committed")
+            .as_deref(),
+        Some(br#"{"entries":{"1":{"uid":1,"comment":"Alchemy","key":["potion"],"content":"brewing elixir"}}}"#.as_slice())
+    );
 
     repo.delete_world_info("Lore").await.expect("delete Lore");
     assert!(

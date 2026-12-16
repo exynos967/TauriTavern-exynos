@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
@@ -18,7 +18,8 @@ use tt_adapter_storage_core::sqlite::migration::{
     read_dir_entries_sorted, read_utf8_json_file, record_migrated_file_bytes, sha256_hex,
     sorted_json_files,
 };
-use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, Transaction, params};
+use tt_adapter_storage_core::sqlite::rusqlite::{Transaction, params};
+use tt_adapter_storage_core::sqlite::schema::CHAT_MESSAGES_FTS_TRIGGERS_SQL;
 use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
 use tt_domain::errors::DomainError;
 use uuid::Uuid;
@@ -110,11 +111,26 @@ pub fn run_full_flat_migration_if_needed_with_personas<F>(
 where
     F: FnOnce(&Path, &Path) -> Result<(), DomainError>,
 {
+    run_full_flat_migration_if_needed_with_progress(library, stage_personas, &|_| {})
+}
+
+/// Same as [`run_full_flat_migration_if_needed_with_personas`] with a stage callback
+/// reporting progress tokens (`migrating_backup`, `migrating_data`, `migrating_index`,
+/// `migrating_cleanup`).
+pub fn run_full_flat_migration_if_needed_with_progress<F>(
+    library: &SqliteLibrary,
+    stage_personas: F,
+    on_stage: &dyn Fn(&str),
+) -> Result<Option<FullMigrationReport>, DomainError>
+where
+    F: FnOnce(&Path, &Path) -> Result<(), DomainError>,
+{
     let data_root = library.data_root().to_path_buf();
 
     match library.get_meta(META_FLAT_MIGRATION_STATE)?.as_deref() {
         Some(MIGRATION_STATE_COMPLETED) => return Ok(None),
         Some(MIGRATION_STATE_CLEANUP_PENDING) => {
+            on_stage("migrating_cleanup");
             let pending_json = library
                 .get_meta(META_FLAT_MIGRATION_PENDING_CLEANUP)?
                 .ok_or_else(|| {
@@ -190,6 +206,7 @@ where
     }
 
     // 1. Snapshot ALL legacy structured files + User Avatars BEFORE any mutation.
+    on_stage("migrating_backup");
     let backup_dir = create_legacy_flat_backup(&data_root)?;
     let backup_str = backup_dir.display().to_string();
 
@@ -243,7 +260,17 @@ where
     let backup_avatars_dir = backup_dir.join("default-user").join("User Avatars");
     let mut touched_avatar_names: Vec<OsString> = Vec::new();
 
-    let tx_result = library.with_tx(|tx| {
+    on_stage("migrating_data");
+    let tx_result = library.with_bulk_tx(|tx| {
+        // Drop FTS5 triggers for the bulk import transaction and rebuild once at the end;
+        // both steps stay inside the same IMMEDIATE transaction so rollback restores triggers.
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_chat_messages_ai;
+             DROP TRIGGER IF EXISTS trg_chat_messages_ad;
+             DROP TRIGGER IF EXISTS trg_chat_messages_au;",
+        )
+        .map_err(|e| map_sqlite_error("Drop chat_messages FTS triggers before bulk import", e))?;
+
         let core_options = CoreMigrationOptions {
             settings_json_override: staged_settings_override.as_deref(),
             settings_json_source_bytes: staged_settings_source_bytes.as_deref(),
@@ -257,6 +284,19 @@ where
         let (userdata, world_info_digest, userdata_files) =
             migrate_userdata_flat_data_in_tx(tx, &data_root, MigrationMode::StartupAutoMigrate)?;
         migrated_files.extend(userdata_files);
+
+        if core.counts.chat_messages > 0 {
+            on_stage("migrating_index");
+            tx.execute(
+                "INSERT INTO chat_messages_fts(chat_messages_fts) VALUES('rebuild')",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("Rebuild chat_messages FTS index after migration", e))?;
+        }
+        tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
+            .map_err(|e| {
+                map_sqlite_error("Restore chat_messages FTS triggers after migration", e)
+            })?;
 
         let report = FullMigrationReport {
             core,
@@ -333,6 +373,7 @@ where
 
     // 4. Strictly delete ONLY the verified migrated flat files. Any error leaves
     // `schema_meta[flat_migration_state] = cleanup_pending` for clean startup retry.
+    on_stage("migrating_cleanup");
     cleanup_migrated_files_strict(&data_root, &migrated_files)?;
 
     // 5. Mark migration completed and drop the pending cleanup manifest.
@@ -515,8 +556,8 @@ pub fn import_flat_directory_overlay(
     })
 }
 
-/// Inserts or incrementally updates a world info document (preserving exact UTF-8 `raw_json`)
-/// along with its indexed entries. Unchanged entries skip SQL/FTS5 writes completely.
+/// Inserts or updates a world info document (preserving exact UTF-8 `raw_json`).
+/// `world_infos.raw_json` is the single source of truth for world info payloads.
 pub fn upsert_world_info_in_tx(
     tx: &Transaction<'_>,
     name: &str,
@@ -524,169 +565,29 @@ pub fn upsert_world_info_in_tx(
     updated_at_ms: i64,
 ) -> Result<usize, DomainError> {
     let parsed = parse_world_info_for_sqlite(name, raw_bytes)?;
-
-    let exists = tx
-        .query_row("SELECT 1 FROM world_infos WHERE name = ?1", [name], |_| {
-            Ok(true)
-        })
-        .optional()
-        .map_err(|e| map_sqlite_error("Check existing world_info row", e))?
-        .unwrap_or(false);
-
-    if exists {
-        tx.execute(
-            "UPDATE world_infos
-             SET display_name = ?1,
-                 extensions_raw = ?2,
-                 raw_json = ?3,
-                 entry_count = ?4,
-                 updated_at_ms = ?5
-             WHERE name = ?6",
-            params![
-                parsed.display_name,
-                parsed.extensions_raw,
-                parsed.raw_json,
-                parsed.entries.len() as i64,
-                updated_at_ms,
-                name,
-            ],
-        )
-        .map_err(|e| map_sqlite_error("Update world_info row", e))?;
-
-        let mut existing_entries = HashMap::<String, (String, i64)>::new();
-        {
-            let mut select_stmt = tx
-                .prepare_cached(
-                    "SELECT uid, entry_raw_json, entry_order
-                     FROM world_info_entries
-                     WHERE world_name = ?1",
-                )
-                .map_err(|e| map_sqlite_error("Prepare world_info_entries diff scan", e))?;
-            let rows = select_stmt
-                .query_map([name], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(|e| map_sqlite_error("Scan existing world_info_entries", e))?;
-            for row in rows {
-                let (uid, raw, order) =
-                    row.map_err(|e| map_sqlite_error("Read existing world_info_entry", e))?;
-                existing_entries.insert(uid, (raw, order));
-            }
-        }
-
-        let mut update_stmt = tx
-            .prepare_cached(
-                "UPDATE world_info_entries
-                 SET comment = ?1,
-                     keys_text = ?2,
-                     secondary_keys_text = ?3,
-                     content = ?4,
-                     entry_raw_json = ?5,
-                     entry_order = ?6
-                 WHERE world_name = ?7 AND uid = ?8",
-            )
-            .map_err(|e| map_sqlite_error("Prepare world_info_entries update", e))?;
-        let mut insert_stmt = tx
-            .prepare_cached(
-                "INSERT INTO world_info_entries
-                    (world_name, uid, comment, keys_text, secondary_keys_text, content, entry_raw_json, entry_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )
-            .map_err(|e| map_sqlite_error("Prepare world_info_entries insert", e))?;
-
-        for entry in &parsed.entries {
-            match existing_entries.remove(&entry.uid) {
-                Some((prev_raw, prev_order))
-                    if prev_raw == entry.entry_raw_json && prev_order == entry.entry_order =>
-                {
-                    continue;
-                }
-                Some(_) => {
-                    update_stmt
-                        .execute(params![
-                            entry.comment,
-                            entry.keys_text,
-                            entry.secondary_keys_text,
-                            entry.content,
-                            entry.entry_raw_json,
-                            entry.entry_order,
-                            name,
-                            entry.uid,
-                        ])
-                        .map_err(|e| map_sqlite_error("Update changed world_info_entry", e))?;
-                }
-                None => {
-                    insert_stmt
-                        .execute(params![
-                            name,
-                            entry.uid,
-                            entry.comment,
-                            entry.keys_text,
-                            entry.secondary_keys_text,
-                            entry.content,
-                            entry.entry_raw_json,
-                            entry.entry_order,
-                        ])
-                        .map_err(|e| map_sqlite_error("Insert new world_info_entry", e))?;
-                }
-            }
-        }
-
-        if !existing_entries.is_empty() {
-            let mut delete_stmt = tx
-                .prepare_cached("DELETE FROM world_info_entries WHERE world_name = ?1 AND uid = ?2")
-                .map_err(|e| map_sqlite_error("Prepare world_info_entries delete", e))?;
-            for removed_uid in existing_entries.keys() {
-                delete_stmt
-                    .execute(params![name, removed_uid])
-                    .map_err(|e| map_sqlite_error("Delete removed world_info_entry", e))?;
-            }
-        }
-
-        return Ok(parsed.entries.len());
-    }
-
-    tx.execute(
-        "INSERT INTO world_infos (name, display_name, extensions_raw, raw_json, entry_count, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            name,
-            parsed.display_name,
-            parsed.extensions_raw,
-            parsed.raw_json,
-            parsed.entries.len() as i64,
-            updated_at_ms,
-        ],
-    )
-    .map_err(|e| map_sqlite_error("Insert world_info row", e))?;
-
     let mut stmt = tx
         .prepare_cached(
-            "INSERT INTO world_info_entries
-                (world_name, uid, comment, keys_text, secondary_keys_text, content, entry_raw_json, entry_order)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO world_infos (name, display_name, extensions_raw, raw_json, entry_count, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(name) DO UPDATE SET
+                display_name = excluded.display_name,
+                extensions_raw = excluded.extensions_raw,
+                raw_json = excluded.raw_json,
+                entry_count = excluded.entry_count,
+                updated_at_ms = excluded.updated_at_ms",
         )
-        .map_err(|e| map_sqlite_error("Prepare world_info_entries insert", e))?;
+        .map_err(|e| map_sqlite_error("Prepare world_info upsert", e))?;
+    stmt.execute(params![
+        name,
+        parsed.display_name,
+        parsed.extensions_raw,
+        parsed.raw_json,
+        parsed.entry_count as i64,
+        updated_at_ms,
+    ])
+    .map_err(|e| map_sqlite_error("Upsert world_info row", e))?;
 
-    for entry in &parsed.entries {
-        stmt.execute(params![
-            name,
-            entry.uid,
-            entry.comment,
-            entry.keys_text,
-            entry.secondary_keys_text,
-            entry.content,
-            entry.entry_raw_json,
-            entry.entry_order,
-        ])
-        .map_err(|e| map_sqlite_error("Insert world_info_entry row", e))?;
-    }
-
-    Ok(parsed.entries.len())
+    Ok(parsed.entry_count)
 }
 
 pub fn migrate_userdata_flat_data_in_tx(
@@ -1301,7 +1202,6 @@ fn verify_userdata_migration_in_tx(
     expected_world_hashes: &BTreeMap<String, String>,
 ) -> Result<(), DomainError> {
     verify_userdata_table_count(tx, "world_infos", expected.world_infos)?;
-    verify_userdata_table_count(tx, "world_info_entries", expected.world_info_entries)?;
     verify_userdata_table_count(tx, "characters", expected.characters)?;
     verify_userdata_table_count(tx, "agent_profiles", expected.agent_profiles)?;
     verify_userdata_table_count(tx, "agent_sessions", expected.agent_sessions)?;
@@ -1436,28 +1336,59 @@ mod tests {
         assert_eq!(report.userdata.agent_runs, 1);
         assert_eq!(report.userdata.agent_run_events, 1);
 
-        // Verify byte-exact world_info raw_json & FTS5 search hit.
-        let (stored_raw, fts_hits): (String, i64) = library
+        // Verify byte-exact world_info raw_json, chat FTS5 rebuild, and restored trigger.
+        let (stored_raw, stored_entry_count, fts_hits): (String, i64, i64) = library
             .with_read(|conn| {
-                let raw: String = conn
+                let (raw, entry_count): (String, i64) = conn
                     .query_row(
-                        "SELECT raw_json FROM world_infos WHERE name = ' StarLore'",
+                        "SELECT raw_json, entry_count FROM world_infos WHERE name = ' StarLore'",
                         [],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .map_err(|e| map_sqlite_error("read raw world info", e))?;
                 let hits: i64 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM world_info_entries_fts WHERE world_info_entries_fts MATCH '\"古老遗迹\"'",
+                        "SELECT COUNT(*) FROM chat_messages_fts WHERE chat_messages_fts MATCH '\"Hello\"'",
                         [],
                         |r| r.get(0),
                     )
-                    .map_err(|e| map_sqlite_error("query world_info fts", e))?;
-                Ok((raw, hits))
+                    .map_err(|e| map_sqlite_error("query chat_messages fts", e))?;
+                Ok((raw, entry_count, hits))
             })
             .unwrap();
         assert_eq!(stored_raw, raw_lore);
+        assert_eq!(stored_entry_count, 1);
         assert_eq!(fts_hits, 1);
+
+        let (trigger_count, post_insert_hits): (i64, i64) = library
+            .with_tx(|tx| {
+                let triggers: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('trg_chat_messages_ai', 'trg_chat_messages_ad', 'trg_chat_messages_au')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count chat_messages fts triggers", e))?;
+                let chat_id: i64 = tx
+                    .query_row("SELECT id FROM chats LIMIT 1", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read migrated chat id", e))?;
+                tx.execute(
+                    "INSERT INTO chat_messages (chat_id, msg_idx, role, name, mes, raw_json) VALUES (?1, 1, 'user', 'User', 'PostMigrationToken', '{}')",
+                    params![chat_id],
+                )
+                .map_err(|e| map_sqlite_error("insert post-migration chat message", e))?;
+                let hits: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM chat_messages_fts WHERE chat_messages_fts MATCH '\"PostMigrationToken\"'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("query post-migration fts hit", e))?;
+                Ok((triggers, hits))
+            })
+            .unwrap();
+        assert_eq!(trigger_count, 3);
+        assert_eq!(post_insert_hits, 1);
 
         // Verify physical PNG file untouched.
         assert!(user.join("characters/Alice.png").is_file());
