@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tauri::State;
 
-use crate::presentation::commands::helpers::{log_command, map_command_error, to_json_value};
+use crate::presentation::commands::helpers::{log_command, run_json_command, to_json_value};
 use crate::presentation::errors::CommandError;
 use tt_application::services::user_file_service::UserFileService;
 use tt_domain::models::filename::sanitize_filename as sanitize_filename_contract;
@@ -45,28 +45,28 @@ pub async fn user_file_handle(
             to_json_value(sanitize_filename_contract(&file_name))
         }
         UserFileRequest::Upload { name, data_base64 } => {
-            log_command(format!("user_file_handle:upload {name}"));
-            let result = user_files
-                .upload_user_file(&name, &data_base64)
-                .await
-                .map_err(map_command_error("Failed to upload user file"))?;
-            to_json_value(result)
+            run_json_command(
+                format!("user_file_handle:upload {name}"),
+                "Failed to upload user file",
+                user_files.upload_user_file(&name, &data_base64),
+            )
+            .await
         }
         UserFileRequest::Delete { path } => {
-            log_command(format!("user_file_handle:delete {path}"));
-            user_files
-                .delete_user_file(&path)
-                .await
-                .map_err(map_command_error("Failed to delete user file"))?;
-            Ok(Value::Null)
+            run_json_command(
+                format!("user_file_handle:delete {path}"),
+                "Failed to delete user file",
+                user_files.delete_user_file(&path),
+            )
+            .await
         }
         UserFileRequest::Verify { urls } => {
-            log_command(format!("user_file_handle:verify {}", urls.len()));
-            let result = user_files
-                .verify_user_files(urls)
-                .await
-                .map_err(map_command_error("Failed to verify user files"))?;
-            to_json_value(result)
+            run_json_command(
+                format!("user_file_handle:verify {}", urls.len()),
+                "Failed to verify user files",
+                user_files.verify_user_files(urls),
+            )
+            .await
         }
     }
 }

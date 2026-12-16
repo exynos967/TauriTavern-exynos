@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::sync::Arc;
 
 use qrcode::QrCode;
@@ -12,7 +13,7 @@ use ttsync_core::dataset::{
 
 use crate::app::AppState;
 use crate::presentation::commands::helpers::{
-    ensure_ios_policy_allows, log_command, map_command_error, to_json_value,
+    ensure_ios_policy_allows, log_command, map_command_error, run_json_command, to_json_value,
 };
 use crate::presentation::commands::sync_pairing::{
     PairingPeer, ask_pairing_consent, ensure_pairing_consent,
@@ -155,6 +156,21 @@ fn ensure_lan_sync_allowed(app_state: &AppState) -> Result<(), CommandError> {
     )
 }
 
+async fn run_lan_json_command<T: Serialize, E, Fut>(
+    app_state: &AppState,
+    cmd: &str,
+    ctx: &str,
+    fut: Fut,
+) -> Result<Value, CommandError>
+where
+    E: Display + Into<CommandError>,
+    Fut: Future<Output = Result<T, E>>,
+{
+    log_command(cmd);
+    ensure_lan_sync_allowed(app_state)?;
+    to_json_value(fut.await.map_err(map_command_error(ctx))?)
+}
+
 #[tauri::command]
 pub async fn sync_handle(
     request: SyncRequest,
@@ -172,34 +188,31 @@ pub async fn sync_handle(
             })
         }
         SyncRequest::LanGetStatus => {
-            log_command("sync_handle:lan_get_status");
-            ensure_lan_sync_allowed(&app_state)?;
-            let status = services
-                .lan_sync_service
-                .get_status()
-                .await
-                .map_err(map_command_error("Failed to get LAN sync status"))?;
-            to_json_value(status)
+            run_lan_json_command(
+                &app_state,
+                "sync_handle:lan_get_status",
+                "Failed to get LAN sync status",
+                services.lan_sync_service.get_status(),
+            )
+            .await
         }
         SyncRequest::LanStartServer => {
-            log_command("sync_handle:lan_start_server");
-            ensure_lan_sync_allowed(&app_state)?;
-            let status = services
-                .lan_sync_service
-                .start_server()
-                .await
-                .map_err(map_command_error("Failed to start LAN sync server"))?;
-            to_json_value(status)
+            run_lan_json_command(
+                &app_state,
+                "sync_handle:lan_start_server",
+                "Failed to start LAN sync server",
+                services.lan_sync_service.start_server(),
+            )
+            .await
         }
         SyncRequest::LanStopServer => {
-            log_command("sync_handle:lan_stop_server");
-            ensure_lan_sync_allowed(&app_state)?;
-            services
-                .lan_sync_service
-                .stop_server()
-                .await
-                .map_err(map_command_error("Failed to stop LAN sync server"))?;
-            Ok(Value::Null)
+            run_lan_json_command(
+                &app_state,
+                "sync_handle:lan_stop_server",
+                "Failed to stop LAN sync server",
+                services.lan_sync_service.stop_server(),
+            )
+            .await
         }
         SyncRequest::LanGetPairingInfo => {
             log_command("sync_handle:lan_get_pairing_info");
@@ -220,24 +233,22 @@ pub async fn sync_handle(
             to_json_value(info)
         }
         SyncRequest::LanDiscoverDevices => {
-            log_command("sync_handle:lan_discover_devices");
-            ensure_lan_sync_allowed(&app_state)?;
-            let devices = services
-                .lan_sync_service
-                .discover_devices()
-                .await
-                .map_err(map_command_error("Failed to discover LAN sync devices"))?;
-            to_json_value(devices)
+            run_lan_json_command(
+                &app_state,
+                "sync_handle:lan_discover_devices",
+                "Failed to discover LAN sync devices",
+                services.lan_sync_service.discover_devices(),
+            )
+            .await
         }
         SyncRequest::LanSetDeviceName { name } => {
-            log_command("sync_handle:lan_set_device_name");
-            ensure_lan_sync_allowed(&app_state)?;
-            services
-                .lan_sync_service
-                .set_device_name(&name)
-                .await
-                .map_err(map_command_error("Failed to rename this device"))?;
-            Ok(Value::Null)
+            run_lan_json_command(
+                &app_state,
+                "sync_handle:lan_set_device_name",
+                "Failed to rename this device",
+                services.lan_sync_service.set_device_name(&name),
+            )
+            .await
         }
         SyncRequest::LanListDevices => {
             log_command("sync_handle:lan_list_devices");
@@ -256,44 +267,44 @@ pub async fn sync_handle(
             to_json_value(devices)
         }
         SyncRequest::LanRemoveDevice { device_id } => {
-            log_command("sync_handle:lan_remove_device");
-            ensure_lan_sync_allowed(&app_state)?;
-            services
-                .lan_sync_service
-                .remove_paired_device(&device_id)
-                .await
-                .map_err(map_command_error("Failed to remove LAN sync device"))?;
-            Ok(Value::Null)
+            run_lan_json_command(
+                &app_state,
+                "sync_handle:lan_remove_device",
+                "Failed to remove LAN sync device",
+                services.lan_sync_service.remove_paired_device(&device_id),
+            )
+            .await
         }
         SyncRequest::LanSyncFromDevice { device_id, options } => {
-            log_command("sync_handle:lan_sync_from_device");
-            ensure_lan_sync_allowed(&app_state)?;
-            let report = services
-                .lan_sync_service
-                .sync_from_device(&device_id, options)
-                .await
-                .map_err(map_command_error("Failed to run LAN sync pull"))?;
-            to_json_value(report)
+            run_lan_json_command(
+                &app_state,
+                "sync_handle:lan_sync_from_device",
+                "Failed to run LAN sync pull",
+                services
+                    .lan_sync_service
+                    .sync_from_device(&device_id, options),
+            )
+            .await
         }
         SyncRequest::LanPushToDevice { device_id, options } => {
-            log_command("sync_handle:lan_push_to_device");
-            ensure_lan_sync_allowed(&app_state)?;
-            let report = services
-                .lan_sync_service
-                .push_to_device(&device_id, options)
-                .await
-                .map_err(map_command_error("Failed to request LAN sync push"))?;
-            to_json_value(report)
+            run_lan_json_command(
+                &app_state,
+                "sync_handle:lan_push_to_device",
+                "Failed to request LAN sync push",
+                services
+                    .lan_sync_service
+                    .push_to_device(&device_id, options),
+            )
+            .await
         }
         SyncRequest::LanSetSyncMode { mode, persist } => {
-            log_command("sync_handle:lan_set_sync_mode");
-            ensure_lan_sync_allowed(&app_state)?;
-            services
-                .lan_sync_service
-                .set_sync_mode(mode, persist)
-                .await
-                .map_err(map_command_error("Failed to set LAN sync mode"))?;
-            Ok(Value::Null)
+            run_lan_json_command(
+                &app_state,
+                "sync_handle:lan_set_sync_mode",
+                "Failed to set LAN sync mode",
+                services.lan_sync_service.set_sync_mode(mode, persist),
+            )
+            .await
         }
         SyncRequest::LanClearSyncModeOverride => {
             log_command("sync_handle:lan_clear_sync_mode_override");
@@ -302,80 +313,79 @@ pub async fn sync_handle(
             Ok(Value::Null)
         }
         SyncRequest::LanSetOverwritePolicy { overwrite_policy } => {
-            log_command("sync_handle:lan_set_overwrite_policy");
-            ensure_lan_sync_allowed(&app_state)?;
-            services
-                .lan_sync_service
-                .set_overwrite_policy(overwrite_policy)
-                .await
-                .map_err(map_command_error("Failed to set sync overwrite policy"))?;
-            Ok(Value::Null)
+            run_lan_json_command(
+                &app_state,
+                "sync_handle:lan_set_overwrite_policy",
+                "Failed to set sync overwrite policy",
+                services
+                    .lan_sync_service
+                    .set_overwrite_policy(overwrite_policy),
+            )
+            .await
         }
         SyncRequest::AutomationGetConfig => {
-            log_command("sync_handle:automation_get_config");
-            let config = services
-                .sync_automation_service
-                .get_config()
-                .await
-                .map_err(map_command_error("Failed to get sync automation config"))?;
-            to_json_value(config)
+            run_json_command(
+                "sync_handle:automation_get_config",
+                "Failed to get sync automation config",
+                services.sync_automation_service.get_config(),
+            )
+            .await
         }
         SyncRequest::AutomationUpdateConfig { config } => {
-            log_command("sync_handle:automation_update_config");
-            let updated = services
-                .sync_automation_service
-                .update_config(config)
-                .await
-                .map_err(map_command_error("Failed to update sync automation config"))?;
-            to_json_value(updated)
+            run_json_command(
+                "sync_handle:automation_update_config",
+                "Failed to update sync automation config",
+                services.sync_automation_service.update_config(config),
+            )
+            .await
         }
         SyncRequest::AutomationGetStatus => {
             log_command("sync_handle:automation_get_status");
             to_json_value(services.sync_automation_service.get_status().await)
         }
         SyncRequest::TtListServers => {
-            log_command("sync_handle:tt_list_servers");
-            let servers = services
-                .tt_sync_service
-                .list_servers()
-                .await
-                .map_err(map_command_error("Failed to list TT-Sync servers"))?;
-            to_json_value(servers)
+            run_json_command(
+                "sync_handle:tt_list_servers",
+                "Failed to list TT-Sync servers",
+                services.tt_sync_service.list_servers(),
+            )
+            .await
         }
         SyncRequest::TtRemoveServer { server_device_id } => {
-            log_command("sync_handle:tt_remove_server");
-            services
-                .tt_sync_service
-                .remove_server(&server_device_id)
-                .await
-                .map_err(map_command_error("Failed to remove TT-Sync server"))?;
-            Ok(Value::Null)
+            run_json_command(
+                "sync_handle:tt_remove_server",
+                "Failed to remove TT-Sync server",
+                services.tt_sync_service.remove_server(&server_device_id),
+            )
+            .await
         }
         SyncRequest::TtPull {
             server_device_id,
             mode,
             options,
         } => {
-            log_command("sync_handle:tt_pull");
-            let report = services
-                .tt_sync_service
-                .pull(&server_device_id, mode, options)
-                .await
-                .map_err(map_command_error("Failed to run TT-Sync pull"))?;
-            to_json_value(report)
+            run_json_command(
+                "sync_handle:tt_pull",
+                "Failed to run TT-Sync pull",
+                services
+                    .tt_sync_service
+                    .pull(&server_device_id, mode, options),
+            )
+            .await
         }
         SyncRequest::TtPush {
             server_device_id,
             mode,
             options,
         } => {
-            log_command("sync_handle:tt_push");
-            let report = services
-                .tt_sync_service
-                .push(&server_device_id, mode, options)
-                .await
-                .map_err(map_command_error("Failed to run TT-Sync push"))?;
-            to_json_value(report)
+            run_json_command(
+                "sync_handle:tt_push",
+                "Failed to run TT-Sync push",
+                services
+                    .tt_sync_service
+                    .push(&server_device_id, mode, options),
+            )
+            .await
         }
     }
 }

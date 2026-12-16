@@ -5,7 +5,7 @@ use serde_json::Value;
 use tauri::State;
 
 use crate::app::AppState;
-use crate::presentation::commands::helpers::{log_command, map_command_error, to_json_value};
+use crate::presentation::commands::helpers::run_json_command;
 use crate::presentation::errors::CommandError;
 use tt_application::dto::image_metadata_dto::{
     CreateImageMetadataFolderDto, DeleteImageMetadataFolderDto, ImageMetadataFolderAssignmentDto,
@@ -44,66 +44,60 @@ pub async fn image_metadata_handle(
     let service = &app_state.services.image_metadata_service;
     match request {
         ImageMetadataRequest::GetBackgroundFolders => {
-            log_command("image_metadata_handle:get_background_folders");
-            let payload = service
-                .get_background_folders()
-                .await
-                .map_err(map_command_error("Failed to get background folders"))?;
-            to_json_value(payload)
+            run_json_command(
+                "image_metadata_handle:get_background_folders",
+                "Failed to get background folders",
+                service.get_background_folders(),
+            )
+            .await
         }
         ImageMetadataRequest::CreateFolder { dto } => {
-            log_command("image_metadata_handle:create_folder");
-            let folder = service
-                .create_folder(dto)
-                .await
-                .map_err(map_command_error("Failed to create image metadata folder"))?;
-            to_json_value(folder)
+            run_json_command(
+                "image_metadata_handle:create_folder",
+                "Failed to create image metadata folder",
+                service.create_folder(dto),
+            )
+            .await
         }
         ImageMetadataRequest::UpdateFolder { dto } => {
-            log_command(format!("image_metadata_handle:update_folder {}", dto.id));
-            let folder = service
-                .update_folder(dto)
-                .await
-                .map_err(map_command_error("Failed to update image metadata folder"))?;
-            to_json_value(folder)
+            run_json_command(
+                format!("image_metadata_handle:update_folder {}", dto.id),
+                "Failed to update image metadata folder",
+                service.update_folder(dto),
+            )
+            .await
         }
         ImageMetadataRequest::DeleteFolder { dto } => {
-            log_command(format!("image_metadata_handle:delete_folder {}", dto.id));
-            service
-                .delete_folder(dto)
-                .await
-                .map_err(map_command_error("Failed to delete image metadata folder"))?;
-            Ok(Value::Null)
+            run_json_command(
+                format!("image_metadata_handle:delete_folder {}", dto.id),
+                "Failed to delete image metadata folder",
+                service.delete_folder(dto),
+            )
+            .await
         }
         ImageMetadataRequest::SetFolderThumbnails { dto } => {
-            log_command("image_metadata_handle:set_folder_thumbnails");
-            service
-                .set_folder_thumbnails(dto)
-                .await
-                .map_err(map_command_error(
-                    "Failed to set image metadata folder thumbnails",
-                ))?;
-            Ok(Value::Null)
+            run_json_command(
+                "image_metadata_handle:set_folder_thumbnails",
+                "Failed to set image metadata folder thumbnails",
+                service.set_folder_thumbnails(dto),
+            )
+            .await
         }
         ImageMetadataRequest::AssignImages { dto } => {
-            log_command(format!("image_metadata_handle:assign_images {}", dto.id));
-            service
-                .assign_images_to_folder(dto)
-                .await
-                .map_err(map_command_error(
-                    "Failed to assign images to metadata folder",
-                ))?;
-            Ok(Value::Null)
+            run_json_command(
+                format!("image_metadata_handle:assign_images {}", dto.id),
+                "Failed to assign images to metadata folder",
+                service.assign_images_to_folder(dto),
+            )
+            .await
         }
         ImageMetadataRequest::UnassignImages { dto } => {
-            log_command(format!("image_metadata_handle:unassign_images {}", dto.id));
-            service
-                .unassign_images_from_folder(dto)
-                .await
-                .map_err(map_command_error(
-                    "Failed to unassign images from metadata folder",
-                ))?;
-            Ok(Value::Null)
+            run_json_command(
+                format!("image_metadata_handle:unassign_images {}", dto.id),
+                "Failed to unassign images from metadata folder",
+                service.unassign_images_from_folder(dto),
+            )
+            .await
         }
     }
 }

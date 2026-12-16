@@ -1,4 +1,5 @@
 use super::byte_reader_commands::ByteResource;
+use super::chat_api_commands::dispatch_chat_target;
 use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, ResourceId, Runtime, State, Webview};
@@ -271,25 +272,13 @@ pub async fn get_chat_payload_tail(
     log_command(format!("get_chat_payload_tail {target}"));
 
     let allow_not_found = allow_not_found.unwrap_or(false);
-    let result = match &target {
-        ChatHistoryLocator::Character {
-            character_id,
-            file_name,
-        } => {
-            app_state
-                .services
-                .chat_service
-                .get_chat_payload_tail_lines(character_id, file_name, max_lines)
-                .await
-        }
-        ChatHistoryLocator::Group { chat_id } => {
-            app_state
-                .services
-                .group_chat_service
-                .get_group_chat_payload_tail_lines(chat_id, max_lines)
-                .await
-        }
-    };
+    let result = dispatch_chat_target!(
+        &target,
+        app_state.services,
+        get_chat_payload_tail_lines,
+        get_group_chat_payload_tail_lines,
+        max_lines,
+    );
     match result {
         Ok(result) => Ok(result),
         Err(ApplicationError::NotFound(_)) if allow_not_found => Ok(ChatPayloadTail {
@@ -317,25 +306,14 @@ pub async fn get_chat_payload_before(
 ) -> Result<ChatPayloadChunk, CommandError> {
     log_command(format!("get_chat_payload_before {target}"));
 
-    let result = match &target {
-        ChatHistoryLocator::Character {
-            character_id,
-            file_name,
-        } => {
-            app_state
-                .services
-                .chat_service
-                .get_chat_payload_before_lines(character_id, file_name, cursor, max_lines)
-                .await
-        }
-        ChatHistoryLocator::Group { chat_id } => {
-            app_state
-                .services
-                .group_chat_service
-                .get_group_chat_payload_before_lines(chat_id, cursor, max_lines)
-                .await
-        }
-    };
+    let result = dispatch_chat_target!(
+        &target,
+        app_state.services,
+        get_chat_payload_before_lines,
+        get_group_chat_payload_before_lines,
+        cursor,
+        max_lines,
+    );
     result.map_err(map_command_error(format!(
         "Failed to get chat payload before {target}"
     )))
@@ -351,31 +329,15 @@ pub async fn get_chat_payload_before_pages(
 ) -> Result<Vec<ChatPayloadChunk>, CommandError> {
     log_command(format!("get_chat_payload_before_pages {target}"));
 
-    let result = match &target {
-        ChatHistoryLocator::Character {
-            character_id,
-            file_name,
-        } => {
-            app_state
-                .services
-                .chat_service
-                .get_chat_payload_before_pages_lines(
-                    character_id,
-                    file_name,
-                    cursor,
-                    max_lines,
-                    max_pages,
-                )
-                .await
-        }
-        ChatHistoryLocator::Group { chat_id } => {
-            app_state
-                .services
-                .group_chat_service
-                .get_group_chat_payload_before_pages_lines(chat_id, cursor, max_lines, max_pages)
-                .await
-        }
-    };
+    let result = dispatch_chat_target!(
+        &target,
+        app_state.services,
+        get_chat_payload_before_pages_lines,
+        get_group_chat_payload_before_pages_lines,
+        cursor,
+        max_lines,
+        max_pages,
+    );
     result.map_err(map_command_error(format!(
         "Failed to get chat payload before pages {target}"
     )))

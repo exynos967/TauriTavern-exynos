@@ -106,3 +106,28 @@ pub fn to_json_value<T: serde::Serialize>(value: T) -> Result<serde_json::Value,
         CommandError::InternalServerError(format!("Failed to serialize command response: {error}"))
     })
 }
+
+pub async fn run_command<T, E, Fut>(
+    cmd: impl AsRef<str>,
+    ctx: impl AsRef<str>,
+    fut: Fut,
+) -> Result<T, CommandError>
+where
+    E: Display + Into<CommandError>,
+    Fut: Future<Output = Result<T, E>>,
+{
+    log_command(cmd.as_ref());
+    fut.await.map_err(map_command_error(ctx.as_ref()))
+}
+
+pub async fn run_json_command<T: serde::Serialize, E, Fut>(
+    cmd: impl AsRef<str>,
+    ctx: impl AsRef<str>,
+    fut: Fut,
+) -> Result<serde_json::Value, CommandError>
+where
+    E: Display + Into<CommandError>,
+    Fut: Future<Output = Result<T, E>>,
+{
+    to_json_value(run_command(cmd, ctx, fut).await?)
+}

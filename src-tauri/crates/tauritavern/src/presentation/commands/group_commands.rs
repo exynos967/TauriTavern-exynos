@@ -5,7 +5,7 @@ use serde_json::Value;
 use tauri::State;
 
 use crate::app::AppState;
-use crate::presentation::commands::helpers::{log_command, map_command_error, to_json_value};
+use crate::presentation::commands::helpers::run_json_command;
 use crate::presentation::errors::CommandError;
 use tt_application::dto::group_dto::{CreateGroupDto, DeleteGroupDto, UpdateGroupDto};
 
@@ -27,44 +27,44 @@ pub async fn group_handle(
     let service = &app_state.services.group_service;
     match request {
         GroupRequest::GetAll => {
-            log_command("group_handle:get_all");
-            let groups = service
-                .get_all_groups()
-                .await
-                .map_err(map_command_error("Failed to get all groups"))?;
-            to_json_value(groups)
+            run_json_command(
+                "group_handle:get_all",
+                "Failed to get all groups",
+                service.get_all_groups(),
+            )
+            .await
         }
         GroupRequest::Get { id } => {
-            log_command(format!("group_handle:get {id}"));
-            let group = service
-                .get_group(&id)
-                .await
-                .map_err(map_command_error(format!("Failed to get group {id}")))?;
-            to_json_value(group)
+            run_json_command(
+                format!("group_handle:get {id}"),
+                format!("Failed to get group {id}"),
+                service.get_group(&id),
+            )
+            .await
         }
         GroupRequest::Create { dto } => {
-            log_command(format!("group_handle:create {}", dto.name));
-            let group = service
-                .create_group(dto)
-                .await
-                .map_err(map_command_error("Failed to create group"))?;
-            to_json_value(group)
+            run_json_command(
+                format!("group_handle:create {}", dto.name),
+                "Failed to create group",
+                service.create_group(dto),
+            )
+            .await
         }
         GroupRequest::Update { dto } => {
-            log_command(format!("group_handle:update {}", dto.id));
-            let group = service
-                .update_group(dto)
-                .await
-                .map_err(map_command_error("Failed to update group"))?;
-            to_json_value(group)
+            run_json_command(
+                format!("group_handle:update {}", dto.id),
+                "Failed to update group",
+                service.update_group(dto),
+            )
+            .await
         }
         GroupRequest::Delete { dto } => {
-            log_command(format!("group_handle:delete {}", dto.id));
-            service
-                .delete_group(dto)
-                .await
-                .map_err(map_command_error("Failed to delete group"))?;
-            Ok(Value::Null)
+            run_json_command(
+                format!("group_handle:delete {}", dto.id),
+                "Failed to delete group",
+                service.delete_group(dto),
+            )
+            .await
         }
     }
 }

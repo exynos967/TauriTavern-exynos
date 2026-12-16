@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tauri::State;
 
-use crate::presentation::commands::helpers::{log_command, map_command_error, to_json_value};
+use crate::presentation::commands::helpers::run_json_command;
 use crate::presentation::errors::CommandError;
 use tt_application::services::user_media_service::{
     ListUserImagesInput, UploadUserImageInput, UserMediaService,
@@ -45,17 +45,17 @@ pub async fn user_image_handle(
             filename,
             ch_name,
         } => {
-            log_command("user_image_handle:upload");
-            let result = user_media
-                .upload_user_image(UploadUserImageInput {
+            run_json_command(
+                "user_image_handle:upload",
+                "Failed to upload user image",
+                user_media.upload_user_image(UploadUserImageInput {
                     image_base64,
                     format,
                     filename,
                     ch_name,
-                })
-                .await
-                .map_err(map_command_error("Failed to upload user image"))?;
-            to_json_value(result)
+                }),
+            )
+            .await
         }
         UserImageRequest::List {
             folder,
@@ -63,33 +63,33 @@ pub async fn user_image_handle(
             sort_order,
             media_type,
         } => {
-            log_command("user_image_handle:list");
-            let images = user_media
-                .list_user_images(ListUserImagesInput {
+            run_json_command(
+                "user_image_handle:list",
+                "Failed to list user images",
+                user_media.list_user_images(ListUserImagesInput {
                     folder,
                     sort_field,
                     sort_order,
                     media_type,
-                })
-                .await
-                .map_err(map_command_error("Failed to list user images"))?;
-            to_json_value(images)
+                }),
+            )
+            .await
         }
         UserImageRequest::ListFolders => {
-            log_command("user_image_handle:list_folders");
-            let folders = user_media
-                .list_user_image_folders()
-                .await
-                .map_err(map_command_error("Failed to list user image folders"))?;
-            to_json_value(folders)
+            run_json_command(
+                "user_image_handle:list_folders",
+                "Failed to list user image folders",
+                user_media.list_user_image_folders(),
+            )
+            .await
         }
         UserImageRequest::Delete { path } => {
-            log_command("user_image_handle:delete");
-            user_media
-                .delete_user_image(&path)
-                .await
-                .map_err(map_command_error("Failed to delete user image"))?;
-            Ok(Value::Null)
+            run_json_command(
+                "user_image_handle:delete",
+                "Failed to delete user image",
+                user_media.delete_user_image(&path),
+            )
+            .await
         }
     }
 }

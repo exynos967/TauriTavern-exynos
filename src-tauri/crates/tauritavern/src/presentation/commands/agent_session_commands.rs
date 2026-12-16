@@ -5,7 +5,7 @@ use serde_json::Value;
 use tauri::State;
 
 use crate::app::AppState;
-use crate::presentation::commands::helpers::{log_command, map_command_error, to_json_value};
+use crate::presentation::commands::helpers::run_json_command;
 use crate::presentation::errors::CommandError;
 use tt_application::dto::agent_dto::{
     AgentDeleteSessionDto, AgentPrepareSessionRunDto, AgentReadSessionDto, AgentRenameSessionDto,
@@ -34,76 +34,76 @@ pub async fn agent_session_handle(
     let service = &app_state.services.agent_runtime_service;
     match request {
         AgentSessionRequest::LoadProfile => {
-            log_command("agent_session_handle:load_profile");
-            let result = service
-                .load_session_profile()
-                .await
-                .map_err(map_command_error("Failed to load Session profile"))?;
-            to_json_value(result)
+            run_json_command(
+                "agent_session_handle:load_profile",
+                "Failed to load Session profile",
+                service.load_session_profile(),
+            )
+            .await
         }
         AgentSessionRequest::SaveProfile { dto } => {
-            log_command("agent_session_handle:save_profile");
-            service
-                .save_session_profile(*dto)
-                .await
-                .map_err(map_command_error("Failed to save Session profile"))?;
-            Ok(Value::Null)
+            run_json_command(
+                "agent_session_handle:save_profile",
+                "Failed to save Session profile",
+                service.save_session_profile(*dto),
+            )
+            .await
         }
         AgentSessionRequest::Create => {
-            log_command("agent_session_handle:create");
-            let session = service
-                .create_session()
-                .await
-                .map_err(map_command_error("Failed to create Agent Session"))?;
-            to_json_value(session)
+            run_json_command(
+                "agent_session_handle:create",
+                "Failed to create Agent Session",
+                service.create_session(),
+            )
+            .await
         }
         AgentSessionRequest::List => {
-            log_command("agent_session_handle:list");
-            let list = service
-                .list_sessions()
-                .await
-                .map_err(map_command_error("Failed to list Agent Sessions"))?;
-            to_json_value(list)
+            run_json_command(
+                "agent_session_handle:list",
+                "Failed to list Agent Sessions",
+                service.list_sessions(),
+            )
+            .await
         }
         AgentSessionRequest::Rename { dto } => {
-            log_command("agent_session_handle:rename");
-            let session = service
-                .rename_session(dto)
-                .await
-                .map_err(map_command_error("Failed to rename Agent Session"))?;
-            to_json_value(session)
+            run_json_command(
+                "agent_session_handle:rename",
+                "Failed to rename Agent Session",
+                service.rename_session(dto),
+            )
+            .await
         }
         AgentSessionRequest::Delete { dto } => {
-            log_command("agent_session_handle:delete");
-            service
-                .delete_session(dto)
-                .await
-                .map_err(map_command_error("Failed to delete Agent Session"))?;
-            Ok(Value::Null)
+            run_json_command(
+                "agent_session_handle:delete",
+                "Failed to delete Agent Session",
+                service.delete_session(dto),
+            )
+            .await
         }
         AgentSessionRequest::Read { dto } => {
-            log_command("agent_session_handle:read");
-            let session = service
-                .read_session(dto)
-                .await
-                .map_err(map_command_error("Failed to read Agent Session"))?;
-            to_json_value(session)
+            run_json_command(
+                "agent_session_handle:read",
+                "Failed to read Agent Session",
+                service.read_session(dto),
+            )
+            .await
         }
         AgentSessionRequest::PrepareRun { dto } => {
-            log_command("agent_session_handle:prepare_run");
-            let prepared = service
-                .prepare_session_run(*dto)
-                .await
-                .map_err(map_command_error("Failed to prepare Agent Session run"))?;
-            to_json_value(prepared)
+            run_json_command(
+                "agent_session_handle:prepare_run",
+                "Failed to prepare Agent Session run",
+                service.prepare_session_run(*dto),
+            )
+            .await
         }
         AgentSessionRequest::StartRun { dto } => {
-            log_command("agent_session_handle:start_run");
-            let handle = service
-                .start_session_run(*dto)
-                .await
-                .map_err(map_command_error("Failed to start Agent Session run"))?;
-            to_json_value(handle)
+            run_json_command(
+                "agent_session_handle:start_run",
+                "Failed to start Agent Session run",
+                service.start_session_run(*dto),
+            )
+            .await
         }
     }
 }

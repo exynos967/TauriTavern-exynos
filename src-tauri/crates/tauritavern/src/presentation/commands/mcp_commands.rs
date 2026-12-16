@@ -8,7 +8,7 @@ use crate::{
     app::AppState,
     presentation::{
         commands::{
-            helpers::{log_command, map_command_error, to_json_value},
+            helpers::{log_command, map_command_error, run_json_command, to_json_value},
             user_endpoint_access::ensure_user_endpoint_access,
         },
         errors::CommandError,
@@ -86,113 +86,115 @@ pub async fn mcp_handle(
     let service = &app_state.services.mcp_service;
     match request {
         McpRequest::ListServers => {
-            log_command("mcp_handle:list_servers");
-            let servers = service
-                .list_servers()
-                .await
-                .map_err(map_command_error("Failed to list MCP servers"))?;
-            to_json_value(servers)
+            run_json_command(
+                "mcp_handle:list_servers",
+                "Failed to list MCP servers",
+                service.list_servers(),
+            )
+            .await
         }
         McpRequest::CreateServer { dto } => {
-            log_command("mcp_handle:create_server");
-            let server = service
-                .create_server(
+            run_json_command(
+                "mcp_handle:create_server",
+                "Failed to create MCP server",
+                service.create_server(
                     dto.display_name,
                     dto.endpoint,
                     dto.headers,
                     dto.protocol_version,
-                )
-                .await
-                .map_err(map_command_error("Failed to create MCP server"))?;
-            to_json_value(server)
+                ),
+            )
+            .await
         }
         McpRequest::UpdateServer { dto } => {
-            log_command("mcp_handle:update_server");
-            let result = service
-                .update_server(
+            run_json_command(
+                "mcp_handle:update_server",
+                "Failed to update MCP server",
+                service.update_server(
                     &dto.registration_id,
                     dto.display_name,
                     dto.endpoint,
                     dto.headers,
                     dto.protocol_version,
-                )
-                .await
-                .map_err(map_command_error("Failed to update MCP server"))?;
-            to_json_value(result)
+                ),
+            )
+            .await
         }
         McpRequest::SetServerState { dto } => {
-            log_command("mcp_handle:set_server_state");
-            let server = service
-                .set_server_state(&dto.registration_id, dto.state)
-                .await
-                .map_err(map_command_error("Failed to update MCP server state"))?;
-            to_json_value(server)
+            run_json_command(
+                "mcp_handle:set_server_state",
+                "Failed to update MCP server state",
+                service.set_server_state(&dto.registration_id, dto.state),
+            )
+            .await
         }
         McpRequest::RemoveServer { dto } => {
-            log_command("mcp_handle:remove_server");
-            service
-                .remove_server(&dto.registration_id)
-                .await
-                .map_err(map_command_error("Failed to remove MCP server"))?;
-            Ok(Value::Null)
+            run_json_command(
+                "mcp_handle:remove_server",
+                "Failed to remove MCP server",
+                service.remove_server(&dto.registration_id),
+            )
+            .await
         }
         McpRequest::SetToolPermission { dto } => {
-            log_command("mcp_handle:set_tool_permission");
-            let server = service
-                .set_tool_permission(&dto.registration_id, dto.native_name, dto.permission)
-                .await
-                .map_err(map_command_error("Failed to update MCP tool permission"))?;
-            to_json_value(server)
+            run_json_command(
+                "mcp_handle:set_tool_permission",
+                "Failed to update MCP tool permission",
+                service.set_tool_permission(&dto.registration_id, dto.native_name, dto.permission),
+            )
+            .await
         }
         McpRequest::SetToolDescriptionOverride { dto } => {
-            log_command("mcp_handle:set_tool_description_override");
-            let server = service
-                .set_tool_description_override(&dto.registration_id, dto.native_name, dto.override_)
-                .await
-                .map_err(map_command_error(
-                    "Failed to update MCP tool description override",
-                ))?;
-            to_json_value(server)
+            run_json_command(
+                "mcp_handle:set_tool_description_override",
+                "Failed to update MCP tool description override",
+                service.set_tool_description_override(
+                    &dto.registration_id,
+                    dto.native_name,
+                    dto.override_,
+                ),
+            )
+            .await
         }
         McpRequest::StartTestCall { dto } => {
-            log_command("mcp_handle:start_test_call");
-            service
-                .start_call(&dto.call_id)
-                .await
-                .map_err(map_command_error("Failed to prepare MCP test call"))?;
-            Ok(Value::Null)
+            run_json_command(
+                "mcp_handle:start_test_call",
+                "Failed to prepare MCP test call",
+                service.start_call(&dto.call_id),
+            )
+            .await
         }
         McpRequest::CancelTestCall { dto } => {
-            log_command("mcp_handle:cancel_test_call");
-            service
-                .cancel_call(&dto.call_id)
-                .await
-                .map_err(map_command_error("Failed to cancel MCP test call"))?;
-            Ok(Value::Null)
+            run_json_command(
+                "mcp_handle:cancel_test_call",
+                "Failed to cancel MCP test call",
+                service.cancel_call(&dto.call_id),
+            )
+            .await
         }
         McpRequest::ListLegacyTools => {
-            log_command("mcp_handle:list_legacy_tools");
-            let tools = service
-                .list_legacy_tools_cached()
-                .await
-                .map_err(map_command_error("Failed to list Legacy MCP tools"))?;
-            to_json_value(tools)
+            run_json_command(
+                "mcp_handle:list_legacy_tools",
+                "Failed to list Legacy MCP tools",
+                service.list_legacy_tools_cached(),
+            )
+            .await
         }
         McpRequest::StartLegacyToolCall { dto } => {
-            log_command("mcp_handle:start_legacy_tool_call");
-            service
-                .start_call(&dto.execution_call_id)
-                .await
-                .map_err(map_command_error("Failed to prepare Legacy MCP tool call"))?;
-            Ok(Value::Null)
+            run_json_command(
+                "mcp_handle:start_legacy_tool_call",
+                "Failed to prepare Legacy MCP tool call",
+                service.start_call(&dto.execution_call_id),
+            )
+            .await
         }
         McpRequest::CancelLegacyToolCall { dto } => {
-            log_command("mcp_handle:cancel_legacy_tool_call");
-            service
-                .cancel_call(&dto.execution_call_id)
-                .await
-                .map_err(map_command_error("Failed to cancel Legacy MCP tool call"))?;
-            Ok(Value::Null)
+            run_json_command(
+                "mcp_handle:cancel_legacy_tool_call",
+                "Failed to cancel Legacy MCP tool call",
+                service.cancel_call(&dto.execution_call_id),
+            )
+            .await
         }
     }
 }
