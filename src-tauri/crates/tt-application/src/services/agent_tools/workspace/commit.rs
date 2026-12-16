@@ -2,9 +2,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::args::{
-    ensure_visible_workspace_path, parse_workspace_path, required_trimmed_string_arg,
+    ToolStepError, ensure_visible_workspace_path, parse_workspace_path, required_trimmed_string_arg,
 };
-use crate::errors::ApplicationError;
 use crate::services::agent_workspace_scope::ScopedWorkspaceFs;
 use tt_domain::models::agent::profile::ResolvedAgentProfile;
 use tt_domain::models::agent::{AgentChatCommitMode, AgentToolResult};
@@ -26,32 +25,23 @@ pub(in crate::services::agent_tools) async fn commit(
     call: &ToolInvocation,
     args: &Map<String, Value>,
     profile: &ResolvedAgentProfile,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
     let policy = &workspace.policy;
     let path = required_trimmed_string_arg(args, "path").unwrap_or(
         crate::services::agent_profile_service::require_output(profile)?
             .message_body_path
             .as_str(),
     );
-    let path = match parse_workspace_path(path) {
-        Ok(path) => path,
-        Err(error) => return Ok((error.into_tool_result(call), AgentToolEffect::None)),
-    };
-    if let Err(error) = ensure_visible_workspace_path(policy, &path) {
-        return Ok((error.into_tool_result(call), AgentToolEffect::None));
-    }
+    let path = parse_workspace_path(path)?;
+    ensure_visible_workspace_path(policy, &path)?;
 
     let mode = match required_trimmed_string_arg(args, "mode") {
         Some("append") => AgentChatCommitMode::Append,
         Some("replace") | None => AgentChatCommitMode::Replace,
         Some(other) => {
-            return Ok((
-                AgentToolResult::error(
-                    call,
-                    "workspace.commit_mode_invalid",
-                    &format!("mode must be `replace` or `append`, got `{other}`"),
-                ),
-                AgentToolEffect::None,
+            return Err(ToolStepError::model(
+                "workspace.commit_mode_invalid",
+                format!("mode must be `replace` or `append`, got `{other}`"),
             ));
         }
     };

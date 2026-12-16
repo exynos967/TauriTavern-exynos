@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::policy::{DelegationStepError, finish_timed_tool};
 use super::rendering::{DelegatedResultContinuationHint, render_await_content};
 use super::task_status::task_is_terminal;
 use crate::errors::ApplicationError;
@@ -71,43 +72,37 @@ impl AgentRuntimeService {
         committed_count: usize,
         cancel: &mut AgentCancelReceiver,
     ) -> Result<AgentToolDispatchOutcome, ApplicationError> {
+        let started = Instant::now();
+        let result = self
+            .run_agent_await_tool(prepared, call, args, committed_count, cancel)
+            .await;
+        finish_timed_tool(call, started, result)
+    }
+
+    async fn run_agent_await_tool(
+        &self,
+        prepared: &PreparedInvocation,
+        call: &ToolInvocation,
+        args: &Map<String, Value>,
+        committed_count: usize,
+        cancel: &mut AgentCancelReceiver,
+    ) -> Result<(AgentToolResult, AgentToolEffect), DelegationStepError> {
         let run_id = prepared.invocation.run_id.as_str();
         let invocation_id = prepared.invocation.id.as_str();
         let profile = &prepared.profile;
         let parent_tools = &prepared.request.tools;
-        let started = Instant::now();
-        let args = match serde_json::from_value::<AgentAwaitArgs>(Value::Object(args.clone())) {
-            Ok(args) => args,
-            Err(error) => {
-                return Ok(AgentToolDispatchOutcome::error(
-                    call,
-                    "tool.invalid_arguments",
-                    &format!("invalid arguments: {error}"),
-                    started.elapsed().as_millis(),
-                ));
-            }
-        };
+        let args = serde_json::from_value::<AgentAwaitArgs>(Value::Object(args.clone())).map_err(
+            |error| DelegationStepError::invalid_args(format!("invalid arguments: {error}")),
+        )?;
         let mode = args.mode.unwrap_or(AgentAwaitMode::NextCompleted);
         let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_AGENT_AWAIT_TIMEOUT_MS);
         if timeout_ms > MAX_AGENT_AWAIT_TIMEOUT_MS {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
-                "tool.invalid_arguments",
-                &format!("timeoutMs must be <= {MAX_AGENT_AWAIT_TIMEOUT_MS}"),
-                started.elapsed().as_millis(),
-            ));
+            return Err(DelegationStepError::invalid_args(format!(
+                "timeoutMs must be <= {MAX_AGENT_AWAIT_TIMEOUT_MS}"
+            )));
         }
-        let selected_ids = match normalize_task_ids(args.task_ids) {
-            Ok(ids) => ids,
-            Err(message) => {
-                return Ok(AgentToolDispatchOutcome::error(
-                    call,
-                    "tool.invalid_arguments",
-                    &message,
-                    started.elapsed().as_millis(),
-                ));
-            }
-        };
+        let selected_ids =
+            normalize_task_ids(args.task_ids).map_err(DelegationStepError::invalid_args)?;
         self.event(
             run_id,
             AgentRunEventLevel::Info,
@@ -126,11 +121,9 @@ impl AgentRuntimeService {
         let mut task_events = scheduler.subscribe();
         let (tasks, timed_out) = loop {
             if *cancel.borrow() {
-                return Ok(AgentToolDispatchOutcome::error(
-                    call,
+                return Err(DelegationStepError::model(
                     "agent.await_interrupted",
                     "Waiting ended because this run stopped. Query the delegated tasks again after resuming.",
-                    started.elapsed().as_millis(),
                 ));
             }
             let tasks = match self
@@ -141,21 +134,17 @@ impl AgentRuntimeService {
                 Err(ApplicationError::ValidationError(message))
                     if message.contains("agent.await_task_not_found") =>
                 {
-                    return Ok(AgentToolDispatchOutcome::error(
-                        call,
+                    return Err(DelegationStepError::model(
                         "agent.await_task_not_found",
-                        &message,
-                        started.elapsed().as_millis(),
+                        message,
                     ));
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             };
             if tasks.is_empty() {
-                return Ok(AgentToolDispatchOutcome::error(
-                    call,
+                return Err(DelegationStepError::model(
                     "agent.no_child_tasks",
                     "No delegated tasks are selected.",
-                    started.elapsed().as_millis(),
                 ));
             }
             if await_condition_met(&tasks, mode) {
@@ -207,10 +196,9 @@ impl AgentRuntimeService {
         )
         .await?;
 
-        Ok(AgentToolDispatchOutcome::new(
+        Ok((
             AgentToolResult::ok(call, content, structured),
             AgentToolEffect::None,
-            started.elapsed().as_millis(),
         ))
     }
 

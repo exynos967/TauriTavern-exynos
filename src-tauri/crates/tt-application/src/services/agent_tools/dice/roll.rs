@@ -3,8 +3,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{MAX_ABS_MODIFIER, MAX_DICE, MAX_SIDES};
-use crate::errors::ApplicationError;
-use crate::services::agent_tools::common::required_trimmed_string_arg;
+use crate::services::agent_tools::common::{ToolStepError, required_trimmed_string_arg};
 use crate::services::agent_tools::dispatcher::AgentToolEffect;
 use crate::services::agent_tools::structured::structured_value;
 use tt_domain::models::agent::AgentToolResult;
@@ -34,22 +33,11 @@ struct DiceRollStructured<'a> {
 pub(in crate::services::agent_tools) async fn roll(
     call: &ToolInvocation,
     args: &Map<String, Value>,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
-    let Some(formula) = required_trimmed_string_arg(args, "formula") else {
-        return Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", "formula is required"),
-            AgentToolEffect::None,
-        ));
-    };
-    let formula = match parse_formula(formula) {
-        Ok(formula) => formula,
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "dice.invalid_formula", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
+    let formula = required_trimmed_string_arg(args, "formula")
+        .ok_or_else(|| ToolStepError::invalid_args("formula is required"))?;
+    let formula = parse_formula(formula)
+        .map_err(|message| ToolStepError::model("dice.invalid_formula", message))?;
 
     let mut rng = rand::rng();
     let rolls = (0..formula.dice)

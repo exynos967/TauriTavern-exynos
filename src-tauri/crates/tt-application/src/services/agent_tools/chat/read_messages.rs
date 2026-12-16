@@ -8,8 +8,7 @@ use super::{
     MAX_MESSAGE_READ_CHARS, MAX_MESSAGE_READ_LINES, MAX_MESSAGES_PER_READ, MAX_TOTAL_READ_CHARS,
     chat_unavailable_message, role_as_str, visible_total_messages,
 };
-use crate::errors::ApplicationError;
-use crate::services::agent_tools::common::ensure_only_args;
+use crate::services::agent_tools::common::{ToolStepError, ensure_only_args};
 use crate::services::agent_tools::dispatcher::AgentToolEffect;
 use tt_domain::errors::DomainError;
 use tt_domain::frozen_macros::{FrozenMacros, MAX_EXPANDED_TEXT_BYTES};
@@ -70,22 +69,9 @@ pub(in crate::services::agent_tools) async fn read_messages(
     call: &ToolInvocation,
     args: &Map<String, Value>,
     macros: &FrozenMacros,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
-    if let Err(message) = ensure_only_args(args, &["messages"]) {
-        return Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", &message),
-            AgentToolEffect::None,
-        ));
-    }
-    let requests = match parse_message_requests(args) {
-        Ok(requests) => requests,
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
+    ensure_only_args(args, &["messages"]).map_err(ToolStepError::invalid_args)?;
+    let requests = parse_message_requests(args).map_err(ToolStepError::invalid_args)?;
 
     let run = run_repository.load_run(run_id).await?;
     let indices = requests
@@ -110,9 +96,9 @@ pub(in crate::services::agent_tools) async fn read_messages(
     let mut read = match read {
         Ok(read) => read,
         Err(DomainError::NotFound(message)) => {
-            return Ok((
-                AgentToolResult::error(call, "chat.not_found", &chat_unavailable_message(&message)),
-                AgentToolEffect::None,
+            return Err(ToolStepError::model(
+                "chat.not_found",
+                chat_unavailable_message(&message),
             ));
         }
         Err(error) => return Err(error.into()),
@@ -123,16 +109,12 @@ pub(in crate::services::agent_tools) async fn read_messages(
         .iter()
         .find(|request| request.index >= visible_total)
     {
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "chat.message_not_found",
-                &format!(
-                    "Message index {} is not available; the current chat has {} visible messages. Search the current chat again, then choose one of the returned indexes.",
-                    request.index, visible_total
-                ),
+        return Err(ToolStepError::model(
+            "chat.message_not_found",
+            format!(
+                "Message index {} is not available; the current chat has {} visible messages. Search the current chat again, then choose one of the returned indexes.",
+                request.index, visible_total
             ),
-            AgentToolEffect::None,
         ));
     }
 
@@ -147,16 +129,12 @@ pub(in crate::services::agent_tools) async fn read_messages(
         .map(|request| request.index)
         .collect::<Vec<_>>();
     if !missing.is_empty() {
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "chat.message_not_found",
-                &format!(
-                    "Message index {} is not available; the current chat has {} visible messages. Search the current chat again, then choose one of the returned indexes.",
-                    missing[0], visible_total
-                ),
+        return Err(ToolStepError::model(
+            "chat.message_not_found",
+            format!(
+                "Message index {} is not available; the current chat has {} visible messages. Search the current chat again, then choose one of the returned indexes.",
+                missing[0], visible_total
             ),
-            AgentToolEffect::None,
         ));
     }
 
@@ -176,15 +154,8 @@ pub(in crate::services::agent_tools) async fn read_messages(
         let message = by_index
             .get(&request.index)
             .expect("missing messages were checked above");
-        let item = match render_message(message, request, per_message_chars) {
-            Ok(item) => item,
-            Err(message) => {
-                return Ok((
-                    AgentToolResult::error(call, "chat.invalid_message_range", &message),
-                    AgentToolEffect::None,
-                ));
-            }
-        };
+        let item = render_message(message, request, per_message_chars)
+            .map_err(|message| ToolStepError::model("chat.invalid_message_range", message))?;
         rendered.push(item);
     }
 

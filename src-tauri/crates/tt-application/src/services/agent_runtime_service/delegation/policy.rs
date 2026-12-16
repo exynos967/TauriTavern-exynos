@@ -1,9 +1,75 @@
+use std::time::Instant;
+
+use serde_json::Value;
+
+use crate::errors::ApplicationError;
 use crate::services::agent_profile_service::{
     profile_model_requires_configuration, validate_chat_profile,
 };
-use crate::services::agent_tools::{AGENT_DELEGATE, AGENT_HANDOFF};
+use crate::services::agent_tools::{
+    AGENT_DELEGATE, AGENT_HANDOFF, AgentToolDispatchOutcome, AgentToolEffect, ToolStepError,
+};
 use tt_domain::models::agent::profile::ResolvedAgentProfile;
-use tt_domain::models::agent::{AgentInvocationExitPolicy, AgentRunPresentation};
+use tt_domain::models::agent::{AgentInvocationExitPolicy, AgentRunPresentation, AgentToolResult};
+use tt_domain::models::tool::ToolInvocation;
+
+const MAX_DELEGATION_PACKET_FIELD_CHARS: usize = 8_000;
+
+pub(super) type DelegationStepError = ToolStepError;
+
+pub(super) fn finish_timed_tool(
+    call: &ToolInvocation,
+    started: Instant,
+    result: Result<(AgentToolResult, AgentToolEffect), DelegationStepError>,
+) -> Result<AgentToolDispatchOutcome, ApplicationError> {
+    let elapsed_ms = started.elapsed().as_millis();
+    match result {
+        Ok((result, effect)) => Ok(AgentToolDispatchOutcome::new(result, effect, elapsed_ms)),
+        Err(DelegationStepError::Model { code, message }) => Ok(AgentToolDispatchOutcome::error(
+            call, code, &message, elapsed_ms,
+        )),
+        Err(DelegationStepError::Fatal(error)) => Err(error),
+    }
+}
+
+pub(super) fn validate_delegation_packet(
+    packet: &Value,
+    root_name: &str,
+    optional_keys: &[&str],
+) -> Result<(), String> {
+    let object = packet
+        .as_object()
+        .ok_or_else(|| format!("{root_name} must be an object"))?;
+    let objective = object
+        .get("objective")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{root_name}.objective must be a non-empty string"))?;
+    validate_packet_string_len(objective, root_name, "objective")?;
+    for &key in optional_keys {
+        let Some(value) = object.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let value = value
+            .as_str()
+            .ok_or_else(|| format!("{root_name}.{key} must be a string when provided"))?
+            .trim();
+        if !value.is_empty() {
+            validate_packet_string_len(value, root_name, key)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_packet_string_len(value: &str, root_name: &str, key: &str) -> Result<(), String> {
+    if value.len() > MAX_DELEGATION_PACKET_FIELD_CHARS {
+        return Err(format!(
+            "{root_name}.{key} must be <= {MAX_DELEGATION_PACKET_FIELD_CHARS} chars"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum AgentOperation {
@@ -23,6 +89,13 @@ impl AgentOperation {
         match self {
             Self::Delegate => AGENT_DELEGATE,
             Self::Handoff => AGENT_HANDOFF,
+        }
+    }
+
+    pub(super) fn policy_denied_code(self) -> &'static str {
+        match self {
+            Self::Delegate => "agent.delegation_policy_denied",
+            Self::Handoff => "agent.handoff_policy_denied",
         }
     }
 

@@ -97,7 +97,7 @@ impl AgentRuntimeService {
                         elapsed_ms,
                     ));
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             },
         };
         if self.required_artifact_is_empty(run_id, &file).await? {

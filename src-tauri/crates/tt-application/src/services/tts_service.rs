@@ -53,47 +53,101 @@ impl TtsService {
         path: String,
         body: Value,
     ) -> Result<TtsRouteResponseDto, ApplicationError> {
-        let request = match normalize_path(&path).as_str() {
-            "azure/list" => {
-                let Some(api_key) = self.read_secret(SecretKeys::AZURE_TTS).await? else {
-                    return Ok(text_response(403, "Azure TTS API key is required").into());
-                };
-                let region = match azure_region(&body) {
-                    Ok(region) => region,
-                    Err(response) => return Ok(response.into()),
-                };
-                TtsRequest::Azure(AzureTtsRequest::List { api_key, region })
+        let request = match self.build_request(&path, body).await {
+            Ok(request) => request,
+            Err(TtsRouteError::Response(response)) => return Ok(response.into()),
+            Err(TtsRouteError::App(error)) => return Err(error),
+        };
+
+        Ok(self.tts_repository.handle(request).await?.into())
+    }
+
+    async fn build_request(&self, path: &str, body: Value) -> Result<TtsRequest, TtsRouteError> {
+        let normalized = normalize_path(path);
+        if let Some(subroute) = normalized.strip_prefix("speech/elevenlabs/") {
+            let require_key = || {
+                self.require_secret(
+                    SecretKeys::ELEVENLABS,
+                    400,
+                    "ElevenLabs API key is required",
+                )
+            };
+            let request = match subroute {
+                "voices" => Some(ElevenLabsTtsRequest::Voices {
+                    api_key: require_key().await?,
+                }),
+                "voice-settings" => Some(ElevenLabsTtsRequest::VoiceSettings {
+                    api_key: require_key().await?,
+                }),
+                "synthesize" => Some(ElevenLabsTtsRequest::Synthesize {
+                    api_key: require_key().await?,
+                    voice_id: require_text(
+                        optional_string(&body, "voiceId"),
+                        400,
+                        "ElevenLabs voice ID is required",
+                    )?,
+                    request: require_text(
+                        body.get("request")
+                            .filter(|value| !value.is_null())
+                            .cloned(),
+                        400,
+                        "ElevenLabs request body is required",
+                    )?,
+                }),
+                "history" => Some(ElevenLabsTtsRequest::History {
+                    api_key: require_key().await?,
+                }),
+                "history-audio" => Some(ElevenLabsTtsRequest::HistoryAudio {
+                    api_key: require_key().await?,
+                    history_item_id: require_text(
+                        optional_string(&body, "historyItemId"),
+                        400,
+                        "ElevenLabs history item ID is required",
+                    )?,
+                }),
+                "voices/add" => Some(ElevenLabsTtsRequest::AddVoice {
+                    api_key: require_key().await?,
+                    name: string_or_default(&body, "name", "Custom Voice"),
+                    description: string_or_default(
+                        &body,
+                        "description",
+                        "Uploaded via SillyTavern",
+                    ),
+                    labels: optional_content(&body, "labels").unwrap_or_default(),
+                    files: elevenlabs_voice_files(&body)?,
+                }),
+                _ => None,
+            };
+            if let Some(request) = request {
+                return Ok(TtsRequest::ElevenLabs(request));
             }
-            "azure/generate" => {
-                let Some(api_key) = self.read_secret(SecretKeys::AZURE_TTS).await? else {
-                    return Ok(text_response(403, "Azure TTS API key is required").into());
-                };
-                let region = match azure_region(&body) {
-                    Ok(region) => region,
-                    Err(response) => return Ok(response.into()),
-                };
-                let Some(text) = optional_content(&body, "text") else {
-                    return Ok(text_response(400, "No text provided").into());
-                };
-                let Some(voice) = optional_string(&body, "voice") else {
-                    return Ok(text_response(400, "No Azure TTS voice provided").into());
-                };
-                TtsRequest::Azure(AzureTtsRequest::Generate {
-                    api_key,
-                    region,
-                    text,
-                    voice,
-                })
-            }
+        }
+
+        let request = match normalized.as_str() {
+            "azure/list" => TtsRequest::Azure(AzureTtsRequest::List {
+                api_key: self
+                    .require_secret(SecretKeys::AZURE_TTS, 403, "Azure TTS API key is required")
+                    .await?,
+                region: azure_region(&body)?,
+            }),
+            "azure/generate" => TtsRequest::Azure(AzureTtsRequest::Generate {
+                api_key: self
+                    .require_secret(SecretKeys::AZURE_TTS, 403, "Azure TTS API key is required")
+                    .await?,
+                region: azure_region(&body)?,
+                text: require_text(optional_content(&body, "text"), 400, "No text provided")?,
+                voice: require_text(
+                    optional_string(&body, "voice"),
+                    400,
+                    "No Azure TTS voice provided",
+                )?,
+            }),
             "google/list-voices" => {
                 TtsRequest::GoogleTranslate(GoogleTranslateTtsRequest::ListVoices)
             }
             "google/generate-voice" => {
-                let Some(text) = string_list(&body, "text") else {
-                    return Ok(text_response(400, "No text provided").into());
-                };
                 TtsRequest::GoogleTranslate(GoogleTranslateTtsRequest::Generate {
-                    text,
+                    text: require_text(string_list(&body, "text"), 400, "No text provided")?,
                     voice: string_or_default(&body, "voice", "en"),
                 })
             }
@@ -101,37 +155,34 @@ impl TtsService {
                 TtsRequest::GoogleGemini(GoogleGeminiTtsRequest::ListVoices)
             }
             "google/generate-native-tts" => {
-                let Some(text) = optional_content(&body, "text") else {
-                    return Ok(json_error_response(400, "No text provided").into());
-                };
-                let Some(voice) = optional_string(&body, "voice") else {
-                    return Ok(json_error_response(400, "No Google TTS voice provided").into());
-                };
-                let Some(model) = optional_string(&body, "model") else {
-                    return Ok(json_error_response(400, "No Google TTS model provided").into());
-                };
-
+                let text = require_json(optional_content(&body, "text"), 400, "No text provided")?;
+                let voice = require_json(
+                    optional_string(&body, "voice"),
+                    400,
+                    "No Google TTS voice provided",
+                )?;
+                let model = require_json(
+                    optional_string(&body, "model"),
+                    400,
+                    "No Google TTS model provided",
+                )?;
                 let (base_url, api_key, user_configured_endpoint) =
-                    match gemini_reverse_proxy(&body) {
-                        Some(Ok(proxy)) => (
+                    match gemini_reverse_proxy(&body).transpose()? {
+                        Some(proxy) => (
                             proxy.into(),
                             optional_content(&body, "proxy_password").unwrap_or_default(),
                             true,
                         ),
-                        Some(Err(response)) => return Ok(response.into()),
-                        None => {
-                            let Some(api_key) = self.read_secret(SecretKeys::MAKERSUITE).await?
-                            else {
-                                return Ok(json_error_response(
-                                    400,
-                                    "Google AI Studio API key is required",
-                                )
-                                .into());
-                            };
-                            (GOOGLE_AI_STUDIO_API.to_string(), api_key, false)
-                        }
+                        None => (
+                            GOOGLE_AI_STUDIO_API.to_string(),
+                            require_json(
+                                self.read_secret(SecretKeys::MAKERSUITE).await?,
+                                400,
+                                "Google AI Studio API key is required",
+                            )?,
+                            false,
+                        ),
                     };
-
                 TtsRequest::GoogleGemini(GoogleGeminiTtsRequest::Generate {
                     text,
                     voice,
@@ -141,43 +192,31 @@ impl TtsService {
                     api_key,
                 })
             }
-            "novelai/generate-voice" => {
-                let Some(api_key) = self.read_secret(SecretKeys::NOVEL).await? else {
-                    return Ok(text_response(400, "NovelAI access token is required").into());
-                };
-                let Some(text) = optional_content(&body, "text") else {
-                    return Ok(text_response(400, "No text provided").into());
-                };
-                let Some(voice) = optional_string(&body, "voice") else {
-                    return Ok(text_response(400, "No NovelAI voice provided").into());
-                };
-                TtsRequest::NovelAiGenerate {
-                    api_key,
-                    text,
-                    voice,
-                }
-            }
-            "openai/generate-voice" => {
-                let Some(api_key) = self.read_secret(SecretKeys::OPENAI).await? else {
-                    return Ok(text_response(400, "OpenAI API key is required").into());
-                };
-                TtsRequest::OpenAi(OpenAiTtsRequest::Generate {
-                    api_key,
-                    text: optional_content(&body, "text").unwrap_or_default(),
-                    voice: string_or_default(&body, "voice", "alloy"),
-                    model: string_or_default(&body, "model", "tts-1"),
-                    speed: finite_f64_or_default(&body, "speed", 1.0).unwrap_or(1.0),
-                    instructions: optional_content(&body, "instructions"),
-                })
-            }
+            "novelai/generate-voice" => TtsRequest::NovelAiGenerate {
+                api_key: self
+                    .require_secret(SecretKeys::NOVEL, 400, "NovelAI access token is required")
+                    .await?,
+                text: require_text(optional_content(&body, "text"), 400, "No text provided")?,
+                voice: require_text(
+                    optional_string(&body, "voice"),
+                    400,
+                    "No NovelAI voice provided",
+                )?,
+            },
+            "openai/generate-voice" => TtsRequest::OpenAi(OpenAiTtsRequest::Generate {
+                api_key: self
+                    .require_secret(SecretKeys::OPENAI, 400, "OpenAI API key is required")
+                    .await?,
+                text: optional_content(&body, "text").unwrap_or_default(),
+                voice: string_or_default(&body, "voice", "alloy"),
+                model: string_or_default(&body, "model", "tts-1"),
+                speed: finite_f64_or_default(&body, "speed", 1.0).unwrap_or(1.0),
+                instructions: optional_content(&body, "instructions"),
+            }),
             "openai/custom/generate-voice" => {
-                let endpoint = match compatible_endpoint(&body) {
-                    Ok(endpoint) => endpoint,
-                    Err(response) => return Ok(response.into()),
-                };
                 TtsRequest::OpenAi(OpenAiTtsRequest::CompatibleGenerate {
+                    endpoint: compatible_endpoint(&body)?,
                     api_key: self.read_secret(SecretKeys::CUSTOM_OPENAI_TTS).await?,
-                    endpoint,
                     input: optional_content(&body, "input").unwrap_or_default(),
                     voice: string_or_default(&body, "voice", "alloy"),
                     model: string_or_default(&body, "model", "tts-1"),
@@ -185,18 +224,25 @@ impl TtsService {
                     speed: finite_f64_or_default(&body, "speed", 1.0).unwrap_or(1.0),
                 })
             }
-            "openai/electronhub/models" => {
-                let Some(api_key) = self.read_secret(SecretKeys::ELECTRONHUB).await? else {
-                    return Ok(text_response(400, "ElectronHub API key is required").into());
-                };
-                TtsRequest::ElectronHub(ElectronHubTtsRequest::Models { api_key })
-            }
+            "openai/electronhub/models" => TtsRequest::ElectronHub(ElectronHubTtsRequest::Models {
+                api_key: self
+                    .require_secret(
+                        SecretKeys::ELECTRONHUB,
+                        400,
+                        "ElectronHub API key is required",
+                    )
+                    .await?,
+            }),
             "openai/electronhub/generate-voice" => {
-                let Some(api_key) = self.read_secret(SecretKeys::ELECTRONHUB).await? else {
-                    return Ok(text_response(400, "ElectronHub API key is required").into());
-                };
+                let api_key = self
+                    .require_secret(
+                        SecretKeys::ELECTRONHUB,
+                        400,
+                        "ElectronHub API key is required",
+                    )
+                    .await?;
                 if !body.is_object() {
-                    return Ok(
+                    return Err(
                         text_response(400, "ElectronHub request body must be an object").into(),
                     );
                 }
@@ -205,124 +251,62 @@ impl TtsService {
                     payload: body,
                 })
             }
-            "openai/chutes/generate-voice" => {
-                let Some(api_key) = self.read_secret(SecretKeys::CHUTES).await? else {
-                    return Ok(text_response(400, "Chutes API key is required").into());
-                };
-                TtsRequest::ChutesGenerate {
-                    api_key,
-                    input: optional_content(&body, "input").unwrap_or_default(),
-                    voice: string_or_default(&body, "voice", "af_heart"),
-                    speed: finite_f64_or_default(&body, "speed", 1.0).unwrap_or(1.0),
-                }
-            }
-            "speech/elevenlabs/voices" => {
-                let Some(api_key) = self.read_secret(SecretKeys::ELEVENLABS).await? else {
-                    return Ok(text_response(400, "ElevenLabs API key is required").into());
-                };
-                TtsRequest::ElevenLabs(ElevenLabsTtsRequest::Voices { api_key })
-            }
-            "speech/elevenlabs/voice-settings" => {
-                let Some(api_key) = self.read_secret(SecretKeys::ELEVENLABS).await? else {
-                    return Ok(text_response(400, "ElevenLabs API key is required").into());
-                };
-                TtsRequest::ElevenLabs(ElevenLabsTtsRequest::VoiceSettings { api_key })
-            }
-            "speech/elevenlabs/synthesize" => {
-                let Some(api_key) = self.read_secret(SecretKeys::ELEVENLABS).await? else {
-                    return Ok(text_response(400, "ElevenLabs API key is required").into());
-                };
-                let Some(voice_id) = optional_string(&body, "voiceId") else {
-                    return Ok(text_response(400, "ElevenLabs voice ID is required").into());
-                };
-                let Some(request) = body
-                    .get("request")
-                    .filter(|value| !value.is_null())
-                    .cloned()
-                else {
-                    return Ok(text_response(400, "ElevenLabs request body is required").into());
-                };
-                TtsRequest::ElevenLabs(ElevenLabsTtsRequest::Synthesize {
-                    api_key,
-                    voice_id,
-                    request,
-                })
-            }
-            "speech/elevenlabs/history" => {
-                let Some(api_key) = self.read_secret(SecretKeys::ELEVENLABS).await? else {
-                    return Ok(text_response(400, "ElevenLabs API key is required").into());
-                };
-                TtsRequest::ElevenLabs(ElevenLabsTtsRequest::History { api_key })
-            }
-            "speech/elevenlabs/history-audio" => {
-                let Some(api_key) = self.read_secret(SecretKeys::ELEVENLABS).await? else {
-                    return Ok(text_response(400, "ElevenLabs API key is required").into());
-                };
-                let Some(history_item_id) = optional_string(&body, "historyItemId") else {
-                    return Ok(text_response(400, "ElevenLabs history item ID is required").into());
-                };
-                TtsRequest::ElevenLabs(ElevenLabsTtsRequest::HistoryAudio {
-                    api_key,
-                    history_item_id,
-                })
-            }
-            "speech/elevenlabs/voices/add" => {
-                let Some(api_key) = self.read_secret(SecretKeys::ELEVENLABS).await? else {
-                    return Ok(text_response(400, "ElevenLabs API key is required").into());
-                };
-                let files = match elevenlabs_voice_files(&body) {
-                    Ok(files) => files,
-                    Err(response) => return Ok(response.into()),
-                };
-                TtsRequest::ElevenLabs(ElevenLabsTtsRequest::AddVoice {
-                    api_key,
-                    name: string_or_default(&body, "name", "Custom Voice"),
-                    description: string_or_default(
-                        &body,
-                        "description",
-                        "Uploaded via SillyTavern",
-                    ),
-                    labels: optional_content(&body, "labels").unwrap_or_default(),
-                    files,
-                })
-            }
+            "openai/chutes/generate-voice" => TtsRequest::ChutesGenerate {
+                api_key: self
+                    .require_secret(SecretKeys::CHUTES, 400, "Chutes API key is required")
+                    .await?,
+                input: optional_content(&body, "input").unwrap_or_default(),
+                voice: string_or_default(&body, "voice", "af_heart"),
+                speed: finite_f64_or_default(&body, "speed", 1.0).unwrap_or(1.0),
+            },
             "speech/pollinations/voices" => {
                 TtsRequest::Pollinations(PollinationsTtsRequest::Voices {
                     model: string_or_default(&body, "model", "openai-audio"),
                 })
             }
             "speech/pollinations/generate" => {
-                let Some(api_key) = self.read_secret(SecretKeys::POLLINATIONS).await? else {
-                    return Ok(text_response(400, "Pollinations API key is required").into());
-                };
                 TtsRequest::Pollinations(PollinationsTtsRequest::Generate {
-                    api_key,
+                    api_key: self
+                        .require_secret(
+                            SecretKeys::POLLINATIONS,
+                            400,
+                            "Pollinations API key is required",
+                        )
+                        .await?,
                     text: optional_content(&body, "text").unwrap_or_default(),
                     model: string_or_default(&body, "model", "openai-audio"),
                     voice: string_or_default(&body, "voice", "alloy"),
                 })
             }
             "volcengine/generate-voice" => {
-                let Some(app_id) = self.read_secret(SecretKeys::VOLCENGINE_APP_ID).await? else {
-                    return Ok(text_response(403, "Volcengine App ID is required").into());
-                };
-                let Some(access_key) = self.read_secret(SecretKeys::VOLCENGINE_ACCESS_KEY).await?
-                else {
-                    return Ok(text_response(403, "Volcengine access key is required").into());
-                };
-                let Some(resource_id) = optional_string(&body, "resource_id") else {
-                    return Ok(text_response(400, "Volcengine resource ID is required").into());
-                };
-                let Some(text) = optional_content(&body, "text") else {
-                    return Ok(text_response(400, "No text provided").into());
-                };
-                let Some(voice_speaker) = optional_string(&body, "voice_speaker") else {
-                    return Ok(text_response(400, "Volcengine voice speaker is required").into());
-                };
+                let app_id = self
+                    .require_secret(
+                        SecretKeys::VOLCENGINE_APP_ID,
+                        403,
+                        "Volcengine App ID is required",
+                    )
+                    .await?;
+                let access_key = self
+                    .require_secret(
+                        SecretKeys::VOLCENGINE_ACCESS_KEY,
+                        403,
+                        "Volcengine access key is required",
+                    )
+                    .await?;
+                let resource_id = require_text(
+                    optional_string(&body, "resource_id"),
+                    400,
+                    "Volcengine resource ID is required",
+                )?;
+                let text = require_text(optional_content(&body, "text"), 400, "No text provided")?;
+                let voice_speaker = require_text(
+                    optional_string(&body, "voice_speaker"),
+                    400,
+                    "Volcengine voice speaker is required",
+                )?;
                 let (provider_endpoint, user_configured_endpoint) =
-                    match volcengine_user_endpoint(&body) {
-                        Some(Ok(endpoint)) => (endpoint.into(), true),
-                        Some(Err(response)) => return Ok(response.into()),
+                    match volcengine_user_endpoint(&body).transpose()? {
+                        Some(endpoint) => (endpoint.into(), true),
                         None => (VOLCENGINE_TTS_ENDPOINT.to_string(), false),
                     };
                 TtsRequest::Volcengine(VolcengineTtsRequest {
@@ -336,40 +320,26 @@ impl TtsService {
                     speed: integer_or_default(&body, "speed", 0),
                 })
             }
-            "grok/voices" => {
-                let Some(api_key) = self.read_secret(SecretKeys::XAI).await? else {
-                    return Ok(text_response(400, "xAI API key is required").into());
-                };
-
-                TtsRequest::GrokVoices { api_key }
-            }
+            "grok/voices" => TtsRequest::GrokVoices {
+                api_key: self
+                    .require_secret(SecretKeys::XAI, 400, "xAI API key is required")
+                    .await?,
+            },
             "grok/generate" => {
-                let Some(api_key) = self.read_secret(SecretKeys::XAI).await? else {
-                    return Ok(text_response(400, "xAI API key is required").into());
-                };
-
-                let text = optional_string(&body, "text").unwrap_or_default();
-                if text.is_empty() {
-                    return Ok(text_response(400, "No text provided").into());
-                }
-
-                let voice_id = string_or_default(&body, "voiceId", "eve").to_lowercase();
-                if voice_id.is_empty() {
-                    return Ok(text_response(400, "No Grok voice provided").into());
-                }
-
-                let language = string_or_default(&body, "language", "auto");
+                let api_key = self
+                    .require_secret(SecretKeys::XAI, 400, "xAI API key is required")
+                    .await?;
+                let text = require_text(optional_string(&body, "text"), 400, "No text provided")?;
                 let output_format = body
                     .as_object()
                     .and_then(|object| object.get("outputFormat"))
                     .filter(|value| value.is_object())
                     .unwrap_or(&Value::Null);
-
                 TtsRequest::GrokGenerate {
                     api_key,
                     text,
-                    voice_id,
-                    language,
+                    voice_id: string_or_default(&body, "voiceId", "eve").to_lowercase(),
+                    language: string_or_default(&body, "language", "auto"),
                     output_format: GrokOutputFormat {
                         codec: string_or_default(output_format, "codec", "mp3"),
                         sample_rate: number_or_default(output_format, "sampleRate", 24_000),
@@ -377,68 +347,50 @@ impl TtsService {
                     },
                 }
             }
-            "mimo/generate" => {
-                let Some(api_key) = self.read_secret(SecretKeys::MIMO).await? else {
-                    return Ok(text_response(400, "MiMo API key is required").into());
-                };
-
-                let text = optional_string(&body, "text").unwrap_or_default();
-                if text.is_empty() {
-                    return Ok(text_response(400, "No text provided").into());
-                }
-
-                let voice_id = string_or_default(&body, "voiceId", "mimo_default");
-                let model = string_or_default(&body, "model", "mimo-v2-tts");
-                let format = string_or_default(&body, "format", "wav").to_lowercase();
-
-                TtsRequest::MimoGenerate {
-                    api_key,
-                    text,
-                    voice_id,
-                    model,
-                    format,
-                    instructions: optional_string(&body, "instructions"),
-                }
-            }
+            "mimo/generate" => TtsRequest::MimoGenerate {
+                api_key: self
+                    .require_secret(SecretKeys::MIMO, 400, "MiMo API key is required")
+                    .await?,
+                text: require_text(optional_string(&body, "text"), 400, "No text provided")?,
+                voice_id: string_or_default(&body, "voiceId", "mimo_default"),
+                model: string_or_default(&body, "model", "mimo-v2-tts"),
+                format: string_or_default(&body, "format", "wav").to_lowercase(),
+                instructions: optional_string(&body, "instructions"),
+            },
             "minimax/generate-voice" => {
-                let Some(api_key) = self.read_secret(SecretKeys::MINIMAX).await? else {
-                    return Ok(json_error_response(400, "MiniMax API key is required").into());
-                };
-
-                let text = optional_string(&body, "text").unwrap_or_default();
-                if text.is_empty() {
-                    return Ok(json_error_response(400, "No text provided").into());
-                }
-
-                let voice_id = string_or_default(&body, "voiceId", "");
-                if voice_id.is_empty() {
-                    return Ok(json_error_response(400, "No MiniMax voice provided").into());
-                }
-
-                let api_host = match minimax_api_host(&body) {
-                    Ok(api_host) => api_host.to_string(),
-                    Err(response) => return Ok(response.into()),
-                };
-                let Some(speed) = finite_f64_or_default(&body, "speed", 1.0) else {
-                    return Ok(json_error_response(400, "MiniMax speed must be a number").into());
-                };
-                let Some(volume) = finite_f64_or_default(&body, "volume", 1.0) else {
-                    return Ok(json_error_response(400, "MiniMax volume must be a number").into());
-                };
-                let Some(pitch) = minimax_pitch(&body) else {
-                    return Ok(json_error_response(400, "MiniMax pitch must be an integer").into());
-                };
-
+                let api_key = require_json(
+                    self.read_secret(SecretKeys::MINIMAX).await?,
+                    400,
+                    "MiniMax API key is required",
+                )?;
+                let text = require_json(optional_string(&body, "text"), 400, "No text provided")?;
+                let voice_id = require_json(
+                    optional_string(&body, "voiceId"),
+                    400,
+                    "No MiniMax voice provided",
+                )?;
                 TtsRequest::MinimaxGenerate {
                     request: MinimaxGenerateRequest {
                         api_key,
                         text,
                         voice_id,
-                        api_host,
+                        api_host: minimax_api_host(&body)?.to_string(),
                         model: string_or_default(&body, "model", "speech-02-hd"),
-                        speed,
-                        volume,
-                        pitch,
+                        speed: require_json(
+                            finite_f64_or_default(&body, "speed", 1.0),
+                            400,
+                            "MiniMax speed must be a number",
+                        )?,
+                        volume: require_json(
+                            finite_f64_or_default(&body, "volume", 1.0),
+                            400,
+                            "MiniMax volume must be a number",
+                        )?,
+                        pitch: require_json(
+                            minimax_pitch(&body),
+                            400,
+                            "MiniMax pitch must be an integer",
+                        )?,
                         audio_sample_rate: number_or_default(&body, "audioSampleRate", 32_000),
                         bitrate: number_or_default(&body, "bitrate", 128_000),
                         format: string_or_default(&body, "format", "mp3").to_lowercase(),
@@ -447,13 +399,22 @@ impl TtsService {
                 }
             }
             _ => {
-                return Err(ApplicationError::NotFound(format!(
-                    "Unsupported TTS route: {path}"
-                )));
+                return Err(
+                    ApplicationError::NotFound(format!("Unsupported TTS route: {path}")).into(),
+                );
             }
         };
 
-        Ok(self.tts_repository.handle(request).await?.into())
+        Ok(request)
+    }
+
+    async fn require_secret(
+        &self,
+        key: &str,
+        status: u16,
+        message: &str,
+    ) -> Result<String, TtsRouteError> {
+        require_text(self.read_secret(key).await?, status, message)
     }
 
     async fn read_secret(&self, key: &str) -> Result<Option<String>, ApplicationError> {
@@ -475,6 +436,31 @@ impl From<TtsRouteResponse> for TtsRouteResponseDto {
             status_text: response.status_text,
         }
     }
+}
+
+enum TtsRouteError {
+    App(ApplicationError),
+    Response(TtsRouteResponse),
+}
+
+impl From<ApplicationError> for TtsRouteError {
+    fn from(error: ApplicationError) -> Self {
+        Self::App(error)
+    }
+}
+
+impl From<TtsRouteResponse> for TtsRouteError {
+    fn from(response: TtsRouteResponse) -> Self {
+        Self::Response(response)
+    }
+}
+
+fn require_text<T>(value: Option<T>, status: u16, message: &str) -> Result<T, TtsRouteError> {
+    value.ok_or_else(|| text_response(status, message).into())
+}
+
+fn require_json<T>(value: Option<T>, status: u16, message: &str) -> Result<T, TtsRouteError> {
+    value.ok_or_else(|| json_error_response(status, message).into())
 }
 
 fn text_response(status: u16, message: impl Into<String>) -> TtsRouteResponse {

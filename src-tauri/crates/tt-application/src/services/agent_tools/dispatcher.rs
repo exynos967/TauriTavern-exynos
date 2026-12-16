@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 use super::chat;
+use super::common::ToolStepError;
 use super::dice;
 use super::session::AgentToolSession;
 use super::workspace;
@@ -159,7 +160,7 @@ impl AgentToolDispatcher {
                     args,
                     &session.runtime_context.frozen_macros,
                 )
-                .await?
+                .await
             }
             chat::CHAT_READ_MESSAGES => {
                 chat::read_messages(
@@ -171,29 +172,27 @@ impl AgentToolDispatcher {
                     args,
                     &session.runtime_context.frozen_macros,
                 )
-                .await?
+                .await
             }
             world_info::WORLDINFO_READ_ACTIVATED => {
                 // WorldInfo activation is a hidden run input fact, not a model-visible
                 // workspace file; invocation workspace policy must not gate this read.
                 let prompt_snapshot = Self::read_run_prompt_snapshot(raw_files.as_ref()).await?;
-                world_info::read_activated(&prompt_snapshot, call, args)?
+                world_info::read_activated(&prompt_snapshot, call, args)
             }
-            dice::DICE_ROLL => dice::roll(call, args).await?,
-            workspace::WORKSPACE_LIST_FILES => {
-                workspace::list_files(&workspace, call, args).await?
-            }
+            dice::DICE_ROLL => dice::roll(call, args).await,
+            workspace::WORKSPACE_LIST_FILES => workspace::list_files(&workspace, call, args).await,
             workspace::WORKSPACE_SEARCH_FILES => {
-                workspace::search_files(&workspace, call, args).await?
+                workspace::search_files(&workspace, call, args).await
             }
             workspace::WORKSPACE_READ_FILE => {
-                workspace::read_file(&workspace, call, args, session).await?
+                workspace::read_file(&workspace, call, args, session).await
             }
             workspace::WORKSPACE_WRITE_FILE => {
-                workspace::write_file(&workspace, call, args, session).await?
+                workspace::write_file(&workspace, call, args, session).await
             }
             workspace::WORKSPACE_APPLY_PATCH => {
-                workspace::apply_patch(&workspace, call, args, session).await?
+                workspace::apply_patch(&workspace, call, args, session).await
             }
             workspace::WORKSPACE_SHELL => {
                 workspace::shell(
@@ -204,12 +203,12 @@ impl AgentToolDispatcher {
                     args,
                     cancel,
                 )
-                .await?
+                .await
             }
-            workspace::WORKSPACE_COMMIT => {
-                workspace::commit(&workspace, call, args, profile).await?
+            workspace::WORKSPACE_COMMIT => workspace::commit(&workspace, call, args, profile).await,
+            workspace::WORKSPACE_FINISH => {
+                workspace::finish(call, args).map_err(ToolStepError::Fatal)
             }
-            workspace::WORKSPACE_FINISH => workspace::finish(call, args)?,
             other => {
                 return Err(ApplicationError::InternalError(format!(
                     "tool.dispatch_handler_missing: admitted builtin tool `builtin:{other}` has no execution handler"
@@ -217,11 +216,14 @@ impl AgentToolDispatcher {
             }
         };
 
-        Ok(AgentToolDispatchOutcome::new(
-            outcome.0,
-            outcome.1,
-            started.elapsed().as_millis(),
-        ))
+        let elapsed_ms = started.elapsed().as_millis();
+        match outcome {
+            Ok((result, effect)) => Ok(AgentToolDispatchOutcome::new(result, effect, elapsed_ms)),
+            Err(ToolStepError::Model { code, message }) => Ok(AgentToolDispatchOutcome::error(
+                call, code, &message, elapsed_ms,
+            )),
+            Err(ToolStepError::Fatal(error)) => Err(error),
+        }
     }
 
     async fn read_run_prompt_snapshot(

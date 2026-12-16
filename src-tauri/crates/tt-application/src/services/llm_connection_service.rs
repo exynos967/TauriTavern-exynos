@@ -56,98 +56,45 @@ struct SourceSpecificFieldSpec {
     kind: SourceSpecificValueKind,
 }
 
-const SOURCE_SPECIFIC_FIELD_SPECS: &[SourceSpecificFieldSpec] = &[
+const fn spec(key: &'static str, source: ChatCompletionSource) -> SourceSpecificFieldSpec {
     SourceSpecificFieldSpec {
-        key: "opencode_endpoint",
-        source: ChatCompletionSource::OpenCode,
+        key,
+        source,
         kind: SourceSpecificValueKind::NonEmptyString,
-    },
+    }
+}
+
+const fn spec_bool(key: &'static str, source: ChatCompletionSource) -> SourceSpecificFieldSpec {
     SourceSpecificFieldSpec {
-        key: "opencode_api_format",
-        source: ChatCompletionSource::OpenCode,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "vertexai_auth_mode",
-        source: ChatCompletionSource::VertexAi,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "vertexai_region",
-        source: ChatCompletionSource::VertexAi,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "vertexai_express_project_id",
-        source: ChatCompletionSource::VertexAi,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "zai_endpoint",
-        source: ChatCompletionSource::Zai,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "siliconflow_endpoint",
-        source: ChatCompletionSource::SiliconFlow,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "minimax_endpoint",
-        source: ChatCompletionSource::MiniMax,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "moonshot_endpoint",
-        source: ChatCompletionSource::Moonshot,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "pollinations_endpoint",
-        source: ChatCompletionSource::Pollinations,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "workers_ai_account_id",
-        source: ChatCompletionSource::WorkersAi,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "nanogpt_provider",
-        source: ChatCompletionSource::NanoGpt,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "nanogpt_payg_override",
-        source: ChatCompletionSource::NanoGpt,
+        key,
+        source,
         kind: SourceSpecificValueKind::Boolean,
-    },
-    SourceSpecificFieldSpec {
-        key: "aws_bedrock_region",
-        source: ChatCompletionSource::AwsBedrock,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "aws_bedrock_use_custom_template",
-        source: ChatCompletionSource::AwsBedrock,
-        kind: SourceSpecificValueKind::Boolean,
-    },
-    SourceSpecificFieldSpec {
-        key: "aws_bedrock_custom_template",
-        source: ChatCompletionSource::AwsBedrock,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "aws_bedrock_custom_response_path",
-        source: ChatCompletionSource::AwsBedrock,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-    SourceSpecificFieldSpec {
-        key: "aws_bedrock_custom_stream_path",
-        source: ChatCompletionSource::AwsBedrock,
-        kind: SourceSpecificValueKind::NonEmptyString,
-    },
-];
+    }
+}
+
+const SOURCE_SPECIFIC_FIELD_SPECS: &[SourceSpecificFieldSpec] = {
+    use ChatCompletionSource as S;
+    &[
+        spec("opencode_endpoint", S::OpenCode),
+        spec("opencode_api_format", S::OpenCode),
+        spec("vertexai_auth_mode", S::VertexAi),
+        spec("vertexai_region", S::VertexAi),
+        spec("vertexai_express_project_id", S::VertexAi),
+        spec("zai_endpoint", S::Zai),
+        spec("siliconflow_endpoint", S::SiliconFlow),
+        spec("minimax_endpoint", S::MiniMax),
+        spec("moonshot_endpoint", S::Moonshot),
+        spec("pollinations_endpoint", S::Pollinations),
+        spec("workers_ai_account_id", S::WorkersAi),
+        spec("nanogpt_provider", S::NanoGpt),
+        spec_bool("nanogpt_payg_override", S::NanoGpt),
+        spec("aws_bedrock_region", S::AwsBedrock),
+        spec_bool("aws_bedrock_use_custom_template", S::AwsBedrock),
+        spec("aws_bedrock_custom_template", S::AwsBedrock),
+        spec("aws_bedrock_custom_response_path", S::AwsBedrock),
+        spec("aws_bedrock_custom_stream_path", S::AwsBedrock),
+    ]
+};
 
 pub(crate) fn connection_payload_keys() -> impl Iterator<Item = &'static str> {
     CONNECTION_PAYLOAD_KEYS.iter().copied()
@@ -321,74 +268,31 @@ impl LlmConnectionService {
             payload.insert("proxy_password".to_string(), Value::String(password));
         }
 
-        if let Some(value) = trimmed_option(
-            resolved
-                .connection
-                .adapter_hints
-                .prompt_post_processing
-                .as_deref(),
-        ) {
-            payload.insert(
-                "custom_prompt_post_processing".to_string(),
-                Value::String(value.to_string()),
-            );
+        let hints = &resolved.connection.adapter_hints;
+        for (key, value) in [
+            (
+                "custom_prompt_post_processing",
+                hints.prompt_post_processing.as_deref(),
+            ),
+            (
+                "custom_include_headers",
+                hints.custom_include_headers.as_deref(),
+            ),
+            ("custom_include_body", hints.custom_include_body.as_deref()),
+            ("custom_exclude_body", hints.custom_exclude_body.as_deref()),
+        ] {
+            if let Some(value) = trimmed_option(value) {
+                payload.insert(key.to_string(), Value::String(value.to_string()));
+            }
         }
-        if let Some(value) = trimmed_option(
-            resolved
-                .connection
-                .adapter_hints
-                .custom_include_headers
-                .as_deref(),
-        ) {
-            payload.insert(
-                "custom_include_headers".to_string(),
-                Value::String(value.to_string()),
-            );
-        }
-        if let Some(value) = trimmed_option(
-            resolved
-                .connection
-                .adapter_hints
-                .custom_include_body
-                .as_deref(),
-        ) {
-            payload.insert(
-                "custom_include_body".to_string(),
-                Value::String(value.to_string()),
-            );
-        }
-        if let Some(value) = trimmed_option(
-            resolved
-                .connection
-                .adapter_hints
-                .custom_exclude_body
-                .as_deref(),
-        ) {
-            payload.insert(
-                "custom_exclude_body".to_string(),
-                Value::String(value.to_string()),
-            );
-        }
-        if trimmed_option(
-            resolved
-                .connection
-                .adapter_hints
-                .claude_prompt_caching
-                .as_deref(),
-        ) == Some(ADAPTER_HINT_ENABLED)
-        {
+        if trimmed_option(hints.claude_prompt_caching.as_deref()) == Some(ADAPTER_HINT_ENABLED) {
             payload.insert(
                 "custom_claude_prompt_caching".to_string(),
                 Value::Bool(true),
             );
         }
-        if trimmed_option(
-            resolved
-                .connection
-                .adapter_hints
-                .openai_responses_mode
-                .as_deref(),
-        ) == Some(OPENAI_RESPONSES_MODE_WEBSOCKET)
+        if trimmed_option(hints.openai_responses_mode.as_deref())
+            == Some(OPENAI_RESPONSES_MODE_WEBSOCKET)
         {
             payload.insert(
                 "custom_openai_responses_websocket".to_string(),
@@ -551,37 +455,49 @@ fn validate_adapter_hints(
     source: ChatCompletionSource,
 ) -> Result<(), ApplicationError> {
     let format = normalized_custom_api_format(connection);
+    validate_custom_adapter_hint(
+        connection.adapter_hints.claude_prompt_caching.as_deref(),
+        source,
+        format.as_deref(),
+        ADAPTER_HINT_ENABLED,
+        "claude_messages",
+        "claude_prompt_caching",
+        "claudePromptCaching",
+    )?;
+    validate_custom_adapter_hint(
+        connection.adapter_hints.openai_responses_mode.as_deref(),
+        source,
+        format.as_deref(),
+        OPENAI_RESPONSES_MODE_WEBSOCKET,
+        "openai_responses",
+        "openai_responses_mode",
+        "openaiResponsesMode",
+    )
+}
 
-    if let Some(value) = connection.adapter_hints.claude_prompt_caching.as_deref() {
-        let value = value.trim();
-        if value != ADAPTER_HINT_ENABLED {
-            return Err(ApplicationError::ValidationError(format!(
-                "llm_connection.claude_prompt_caching_unsupported: unsupported adapterHints.claudePromptCaching `{value}`"
-            )));
-        }
-        if source != ChatCompletionSource::Custom || format.as_deref() != Some("claude_messages") {
-            return Err(ApplicationError::ValidationError(
-                "llm_connection.claude_prompt_caching_format_mismatch: adapterHints.claudePromptCaching requires customApiFormat=claude_messages"
-                    .to_string(),
-            ));
-        }
+fn validate_custom_adapter_hint(
+    value: Option<&str>,
+    source: ChatCompletionSource,
+    format: Option<&str>,
+    expected_value: &str,
+    required_format: &str,
+    error_key: &str,
+    field_name: &str,
+) -> Result<(), ApplicationError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let value = value.trim();
+    if value != expected_value {
+        return Err(ApplicationError::ValidationError(format!(
+            "llm_connection.{error_key}_unsupported: unsupported adapterHints.{field_name} `{value}`"
+        )));
     }
-
-    if let Some(value) = connection.adapter_hints.openai_responses_mode.as_deref() {
-        let value = value.trim();
-        if value != OPENAI_RESPONSES_MODE_WEBSOCKET {
-            return Err(ApplicationError::ValidationError(format!(
-                "llm_connection.openai_responses_mode_unsupported: unsupported adapterHints.openaiResponsesMode `{value}`"
-            )));
-        }
-        if source != ChatCompletionSource::Custom || format.as_deref() != Some("openai_responses") {
-            return Err(ApplicationError::ValidationError(
-                "llm_connection.openai_responses_mode_format_mismatch: adapterHints.openaiResponsesMode requires customApiFormat=openai_responses"
-                    .to_string(),
-            ));
-        }
+    if source != ChatCompletionSource::Custom || format != Some(required_format) {
+        return Err(ApplicationError::ValidationError(format!(
+            "llm_connection.{error_key}_format_mismatch: adapterHints.{field_name} requires customApiFormat={required_format}"
+        )));
     }
-
     Ok(())
 }
 

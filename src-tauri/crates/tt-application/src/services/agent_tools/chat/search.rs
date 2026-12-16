@@ -7,8 +7,9 @@ use super::{
     DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_SCAN_LIMIT, chat_unavailable_message,
     parse_role, raw_total_messages, role_as_str, visible_total_messages,
 };
-use crate::errors::ApplicationError;
-use crate::services::agent_tools::common::{optional_usize_arg, required_trimmed_string_arg};
+use crate::services::agent_tools::common::{
+    ToolStepError, optional_usize_arg, required_trimmed_string_arg,
+};
 use crate::services::agent_tools::dispatcher::AgentToolEffect;
 use tt_domain::errors::DomainError;
 use tt_domain::frozen_macros::FrozenMacros;
@@ -51,25 +52,12 @@ pub(in crate::services::agent_tools) async fn search(
     call: &ToolInvocation,
     args: &Map<String, Value>,
     macros: &Arc<FrozenMacros>,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
-    let query = match required_trimmed_string_arg(args, "query") {
-        Some(query) => query.to_string(),
-        None => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", "query is required"),
-                AgentToolEffect::None,
-            ));
-        }
-    };
-    let mut search_query = match parse_search_query(args, query.clone()) {
-        Ok(query) => query,
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
+    let query = required_trimmed_string_arg(args, "query")
+        .ok_or_else(|| ToolStepError::invalid_args("query is required"))?
+        .to_string();
+    let mut search_query =
+        parse_search_query(args, query.clone()).map_err(ToolStepError::invalid_args)?;
 
     search_query.frozen_macros = Some(macros.clone());
     let run = run_repository.load_run(run_id).await?;
@@ -83,13 +71,9 @@ pub(in crate::services::agent_tools) async fn search(
         {
             Ok(total) => total,
             Err(DomainError::NotFound(message)) => {
-                return Ok((
-                    AgentToolResult::error(
-                        call,
-                        "chat.not_found",
-                        &chat_unavailable_message(&message),
-                    ),
-                    AgentToolEffect::None,
+                return Err(ToolStepError::model(
+                    "chat.not_found",
+                    chat_unavailable_message(&message),
                 ));
             }
             Err(error) => return Err(error.into()),
@@ -119,9 +103,9 @@ pub(in crate::services::agent_tools) async fn search(
     let hits = match hits {
         Ok(hits) => hits,
         Err(DomainError::NotFound(message)) => {
-            return Ok((
-                AgentToolResult::error(call, "chat.not_found", &chat_unavailable_message(&message)),
-                AgentToolEffect::None,
+            return Err(ToolStepError::model(
+                "chat.not_found",
+                chat_unavailable_message(&message),
             ));
         }
         Err(error) => return Err(error.into()),

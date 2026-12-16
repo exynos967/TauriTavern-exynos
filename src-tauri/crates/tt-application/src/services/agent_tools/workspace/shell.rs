@@ -9,8 +9,7 @@ use tt_ports::workspace_shell::{
     WorkspaceShellResult,
 };
 
-use super::args::{ensure_only_args, required_raw_string_arg};
-use crate::errors::ApplicationError;
+use super::args::{ToolStepError, ensure_only_args, required_raw_string_arg};
 use crate::services::agent_tools::dispatcher::AgentToolEffect;
 use crate::services::agent_workspace_scope::ScopedWorkspaceFs;
 
@@ -21,23 +20,14 @@ pub(in crate::services::agent_tools) async fn shell(
     call: &ToolInvocation,
     args: &Map<String, Value>,
     cancel: watch::Receiver<bool>,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
-    let invalid = |message: &str| {
-        Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", message),
-            AgentToolEffect::None,
-        ))
-    };
-    if let Err(message) = ensure_only_args(args, &["command", "workdir"]) {
-        return invalid(&message);
-    }
-    let Some(command) = required_raw_string_arg(args, "command") else {
-        return invalid("command must be a string");
-    };
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
+    ensure_only_args(args, &["command", "workdir"]).map_err(ToolStepError::invalid_args)?;
+    let command = required_raw_string_arg(args, "command")
+        .ok_or_else(|| ToolStepError::invalid_args("command must be a string"))?;
     let workdir = match args.get("workdir") {
         None => "/",
         Some(Value::String(path)) => path,
-        Some(_) => return invalid("workdir must be a string"),
+        Some(_) => return Err(ToolStepError::invalid_args("workdir must be a string")),
     };
     let output = engine
         .execute(WorkspaceShellRequest {

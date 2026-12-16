@@ -13,6 +13,7 @@ mod world_info;
 
 pub use registry::BuiltinAgentToolRegistry;
 
+pub(crate) use common::ToolStepError;
 pub(crate) use dispatcher::{
     AgentToolDispatchOutcome, AgentToolDispatcher, AgentToolEffect, IncomingToolImage,
 };

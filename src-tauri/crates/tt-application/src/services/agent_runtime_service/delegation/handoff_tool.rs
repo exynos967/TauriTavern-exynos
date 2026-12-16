@@ -3,16 +3,15 @@ use std::time::Instant;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::policy::AgentOperation;
+use super::policy::{
+    AgentOperation, DelegationStepError, finish_timed_tool, validate_delegation_packet,
+};
 use crate::errors::ApplicationError;
-use crate::services::agent_profile_service::AgentProfileResolveInput;
 use crate::services::agent_runtime_service::AgentRuntimeService;
 use crate::services::agent_tools::{AgentToolDispatchOutcome, AgentToolEffect};
-use tt_domain::models::agent::profile::{AgentProfileId, ResolvedAgentProfile};
+use tt_domain::models::agent::profile::ResolvedAgentProfile;
 use tt_domain::models::agent::{AgentDelegationContinuation, AgentRunEventLevel, AgentToolResult};
 use tt_domain::models::tool::ToolInvocation;
-
-const MAX_AGENT_HANDOFF_FIELD_CHARS: usize = 8_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,36 +38,28 @@ impl AgentRuntimeService {
         profile: &ResolvedAgentProfile,
     ) -> Result<AgentToolDispatchOutcome, ApplicationError> {
         let started = Instant::now();
-        let args = match serde_json::from_value::<AgentHandoffArgs>(Value::Object(args.clone())) {
-            Ok(args) => args,
-            Err(error) => {
-                return Ok(AgentToolDispatchOutcome::error(
-                    call,
-                    "tool.invalid_arguments",
-                    &format!("Invalid agent_handoff arguments: {error}"),
-                    started.elapsed().as_millis(),
-                ));
-            }
-        };
-        if let Err(message) = validate_handoff_packet(&args.handoff) {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
-                "tool.invalid_arguments",
-                &message,
-                started.elapsed().as_millis(),
-            ));
-        }
-        let pending_task_policy = args
-            .pending_task_policy
-            .unwrap_or(PendingTaskPolicy::DenyIfPending);
-        if pending_task_policy != PendingTaskPolicy::DenyIfPending {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
-                "tool.invalid_arguments",
-                "pendingTaskPolicy currently supports only denyIfPending",
-                started.elapsed().as_millis(),
-            ));
-        }
+        let result = self
+            .run_agent_handoff_tool(run_id, invocation_id, call, args, profile)
+            .await;
+        finish_timed_tool(call, started, result)
+    }
+
+    async fn run_agent_handoff_tool(
+        &self,
+        run_id: &str,
+        invocation_id: &str,
+        call: &ToolInvocation,
+        args: &Map<String, Value>,
+        profile: &ResolvedAgentProfile,
+    ) -> Result<(AgentToolResult, AgentToolEffect), DelegationStepError> {
+        let args = serde_json::from_value::<AgentHandoffArgs>(Value::Object(args.clone()))
+            .map_err(|error| {
+                DelegationStepError::invalid_args(format!(
+                    "Invalid agent_handoff arguments: {error}"
+                ))
+            })?;
+        validate_handoff_packet(&args.handoff).map_err(DelegationStepError::invalid_args)?;
+        let _ = args.pending_task_policy;
         self.event(
             run_id,
             AgentRunEventLevel::Info,
@@ -82,80 +73,27 @@ impl AgentRuntimeService {
         .await?;
 
         if !profile.delegation.can_handoff {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
-                "agent.handoff_policy_denied",
+            return Err(DelegationStepError::model(
+                AgentOperation::Handoff.policy_denied_code(),
                 "Handoff is not available to you.",
-                started.elapsed().as_millis(),
             ));
         }
         if self.has_pending_child_tasks(run_id, invocation_id).await? {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
+            return Err(DelegationStepError::model(
                 "agent.handoff_pending_tasks",
                 "You still have unfinished delegated tasks. Use agent_await before handing off.",
-                started.elapsed().as_millis(),
             ));
         }
         if let Err(message) = self.validate_handoff_depth(run_id, profile).await? {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
+            return Err(DelegationStepError::model(
                 "agent.handoff_depth_exhausted",
-                &message,
-                started.elapsed().as_millis(),
+                message,
             ));
         }
 
-        let target_id = match AgentProfileId::parse(&args.agent_id) {
-            Ok(target_id) => target_id,
-            Err(_) => {
-                return self
-                    .agent_target_error(
-                        call,
-                        profile,
-                        AgentOperation::Handoff,
-                        "tool.invalid_arguments",
-                        "Invalid agentId. Use an ID from the available agents below.",
-                        started,
-                    )
-                    .await;
-            }
-        };
-        let target = match self
-            .profile_service
-            .resolve_profile(AgentProfileResolveInput {
-                profile_id: Some(target_id.as_str()),
-                tool_catalog: self.tool_registry.catalog(),
-            })
-            .await
-        {
-            Ok(target) => target,
-            Err(ApplicationError::NotFound(_)) => {
-                return self
-                    .agent_target_error(
-                        call,
-                        profile,
-                        AgentOperation::Handoff,
-                        "agent.target_profile_not_found",
-                        &format!("Agent `{}` is unavailable.", target_id.as_str()),
-                        started,
-                    )
-                    .await;
-            }
-            Err(error) => return Err(error),
-        };
-        if let Err(message) = AgentOperation::Handoff.validate_target(profile, &target) {
-            return self
-                .agent_target_error(
-                    call,
-                    profile,
-                    AgentOperation::Handoff,
-                    "agent.handoff_policy_denied",
-                    &message,
-                    started,
-                )
-                .await;
-        }
+        let target = self
+            .resolve_and_validate_agent_target(profile, AgentOperation::Handoff, &args.agent_id)
+            .await?;
         let task = self
             .create_handoff_task(
                 run_id,
@@ -185,7 +123,7 @@ impl AgentRuntimeService {
             "status": "accepted",
             "agentId": target.id.as_str(),
         });
-        Ok(AgentToolDispatchOutcome::new(
+        Ok((
             AgentToolResult::ok(
                 call,
                 format!(
@@ -198,7 +136,6 @@ impl AgentRuntimeService {
                 task_id: task.id,
                 new_invocation_id: task.child_invocation_id,
             },
-            started.elapsed().as_millis(),
         ))
     }
 
@@ -225,49 +162,7 @@ impl AgentRuntimeService {
 }
 
 fn validate_handoff_packet(handoff: &Value) -> Result<(), String> {
-    let object = handoff
-        .as_object()
-        .ok_or_else(|| "handoff must be an object".to_string())?;
-    validate_required_handoff_string(object, "objective")?;
-    for key in ["title", "reason", "contextSummary"] {
-        if let Some(value) = object.get(key) {
-            validate_optional_handoff_string(value, key)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_required_handoff_string(object: &Map<String, Value>, key: &str) -> Result<(), String> {
-    let value = object
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| format!("handoff.{key} must be a non-empty string"))?;
-    validate_handoff_string_len(value, key)
-}
-
-fn validate_optional_handoff_string(value: &Value, key: &str) -> Result<(), String> {
-    if value.is_null() {
-        return Ok(());
-    }
-    let value = value
-        .as_str()
-        .ok_or_else(|| format!("handoff.{key} must be a string when provided"))?
-        .trim();
-    if value.is_empty() {
-        return Ok(());
-    }
-    validate_handoff_string_len(value, key)
-}
-
-fn validate_handoff_string_len(value: &str, key: &str) -> Result<(), String> {
-    if value.len() > MAX_AGENT_HANDOFF_FIELD_CHARS {
-        return Err(format!(
-            "handoff.{key} must be <= {MAX_AGENT_HANDOFF_FIELD_CHARS} chars"
-        ));
-    }
-    Ok(())
+    validate_delegation_packet(handoff, "handoff", &["title", "reason", "contextSummary"])
 }
 
 #[cfg(test)]

@@ -26,160 +26,101 @@ impl DelegatedResultContinuationHint {
 }
 
 pub(super) fn render_child_task_prompt(task: &AgentTaskRecord) -> String {
-    let object = task.task.as_object();
-    let mut lines = vec![
-        "# Delegated Task".to_string(),
-        String::new(),
-        "You are handling one focused task requested by another Agent.".to_string(),
-        "Work only on this task. When finished, call task_return with your result.".to_string(),
-        String::new(),
-    ];
-
-    push_task_section(
-        &mut lines,
-        "Title",
-        object.and_then(|object| object.get("title")),
-    );
-    push_task_section(
-        &mut lines,
-        "Objective",
-        object.and_then(|object| object.get("objective")),
-    );
-    push_task_section(
-        &mut lines,
-        "Context",
-        object.and_then(|object| object.get("context")),
-    );
-    push_task_section(
-        &mut lines,
-        "Expected Output",
-        object.and_then(|object| object.get("expectedOutput")),
-    );
-
-    if let Some(object) = object {
-        let extras = object
-            .iter()
-            .filter(|(key, _)| {
-                !matches!(
-                    key.as_str(),
-                    "title" | "objective" | "context" | "expectedOutput"
-                )
-            })
-            .collect::<Vec<_>>();
-        if !extras.is_empty() {
-            lines.push("## Additional Instructions".to_string());
-            for (key, value) in extras {
-                lines.push(format!("- **{}**:", key));
-                lines.push(indent_lines(&render_markdown_value(value, 0), 2));
-            }
-            lines.push(String::new());
-        }
-    } else if !task.task.is_null() {
-        lines.push("## Task Details".to_string());
-        lines.push(render_markdown_value(&task.task, 0));
-        lines.push(String::new());
-    }
-
-    lines.extend([
-        "## Working Notes".to_string(),
-        "Use workspace files only when they help complete this task:".to_string(),
-        "- Read or edit the exact workspace paths named in the task brief.".to_string(),
-        "- If you create supporting notes, choose a clear concrete path under a writable workspace root.".to_string(),
-        "- Use writable roots only when the task asks for an artifact, note, or edit there."
-            .to_string(),
-        String::new(),
-        "Reference useful note or artifact paths in task_return.".to_string(),
-    ]);
-
-    lines.join("\n")
+    render_task_brief(
+        task,
+        &[
+            "# Delegated Task",
+            "",
+            "You are handling one focused task requested by another Agent.",
+            "Work only on this task. When finished, call task_return with your result.",
+            "",
+        ],
+        &[
+            ("Title", "title"),
+            ("Objective", "objective"),
+            ("Context", "context"),
+            ("Expected Output", "expectedOutput"),
+        ],
+        "Task Details",
+        &[
+            "## Working Notes",
+            "Use workspace files only when they help complete this task:",
+            "- Read or edit the exact workspace paths named in the task brief.",
+            "- If you create supporting notes, choose a clear concrete path under a writable workspace root.",
+            "- Use writable roots only when the task asks for an artifact, note, or edit there.",
+            "",
+            "Reference useful note or artifact paths in task_return.",
+        ],
+    )
 }
 
 pub(super) fn render_handoff_task_prompt(task: &AgentTaskRecord) -> String {
-    let object = task.task.as_object();
-    let mut lines = vec![
-        "# Handoff Brief".to_string(),
-        String::new(),
-        "You are now responsible for the next stage of this run.".to_string(),
-        "Continue from the shared workspace paths and constraints below.".to_string(),
-        String::new(),
-    ];
+    render_task_brief(
+        task,
+        &[
+            "# Handoff Brief",
+            "",
+            "You are now responsible for the next stage of this run.",
+            "Continue from the shared workspace paths and constraints below.",
+            "",
+        ],
+        &[
+            ("Title", "title"),
+            ("Reason", "reason"),
+            ("Objective", "objective"),
+            ("Context Summary", "contextSummary"),
+            ("Workspace References", "workspaceRefs"),
+            ("Must Preserve", "mustPreserve"),
+            ("Completion Criteria", "completionCriteria"),
+        ],
+        "Handoff Details",
+        &[
+            "## Working Notes",
+            "- Inspect the referenced workspace files before editing existing content.",
+            "- Preserve previous decisions and committed text unless this brief asks you to revise them.",
+            "- If commit and finish tools are available to you, use them only when this run is ready to end.",
+            "- If another Agent should continue after your stage, hand off with a clear brief.",
+        ],
+    )
+}
 
-    push_task_section(
-        &mut lines,
-        "Title",
-        object.and_then(|object| object.get("title")),
-    );
-    push_task_section(
-        &mut lines,
-        "Reason",
-        object.and_then(|object| object.get("reason")),
-    );
-    push_task_section(
-        &mut lines,
-        "Objective",
-        object.and_then(|object| object.get("objective")),
-    );
-    push_task_section(
-        &mut lines,
-        "Context Summary",
-        object.and_then(|object| object.get("contextSummary")),
-    );
-    push_task_section(
-        &mut lines,
-        "Workspace References",
-        object.and_then(|object| object.get("workspaceRefs")),
-    );
-    push_task_section(
-        &mut lines,
-        "Must Preserve",
-        object.and_then(|object| object.get("mustPreserve")),
-    );
-    push_task_section(
-        &mut lines,
-        "Completion Criteria",
-        object.and_then(|object| object.get("completionCriteria")),
-    );
+fn render_task_brief(
+    task: &AgentTaskRecord,
+    intro: &[&str],
+    sections: &[(&str, &str)],
+    fallback_heading: &str,
+    footer: &[&str],
+) -> String {
+    let object = task.task.as_object();
+    let mut lines = intro
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect::<Vec<_>>();
+
+    for &(title, key) in sections {
+        push_task_section(&mut lines, title, object.and_then(|object| object.get(key)));
+    }
 
     if let Some(object) = object {
         let extras = object
             .iter()
-            .filter(|(key, _)| {
-                !matches!(
-                    key.as_str(),
-                    "title"
-                        | "reason"
-                        | "objective"
-                        | "contextSummary"
-                        | "workspaceRefs"
-                        | "mustPreserve"
-                        | "completionCriteria"
-                )
-            })
+            .filter(|(key, _)| !sections.iter().any(|&(_, known)| known == key.as_str()))
             .collect::<Vec<_>>();
         if !extras.is_empty() {
             lines.push("## Additional Instructions".to_string());
             for (key, value) in extras {
-                lines.push(format!("- **{}**:", key));
+                lines.push(format!("- **{key}**:"));
                 lines.push(indent_lines(&render_markdown_value(value, 0), 2));
             }
             lines.push(String::new());
         }
     } else if !task.task.is_null() {
-        lines.push("## Handoff Details".to_string());
+        lines.push(format!("## {fallback_heading}"));
         lines.push(render_markdown_value(&task.task, 0));
         lines.push(String::new());
     }
 
-    lines.extend([
-        "## Working Notes".to_string(),
-        "- Inspect the referenced workspace files before editing existing content.".to_string(),
-        "- Preserve previous decisions and committed text unless this brief asks you to revise them."
-            .to_string(),
-        "- If commit and finish tools are available to you, use them only when this run is ready to end.".to_string(),
-        "- If another Agent should continue after your stage, hand off with a clear brief."
-            .to_string(),
-    ]);
-
+    lines.extend(footer.iter().map(|line| (*line).to_string()));
     lines.join("\n")
 }
 

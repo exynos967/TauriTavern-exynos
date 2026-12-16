@@ -2,10 +2,9 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::args::{
-    classify_workspace_io_error, ensure_writable_workspace_path, optional_bool_arg,
-    parse_workspace_path, required_raw_string_arg, required_trimmed_string_arg,
+    ToolStepError, ensure_writable_workspace_path, optional_bool_arg, parse_workspace_path,
+    required_raw_string_arg, required_trimmed_string_arg,
 };
-use crate::errors::ApplicationError;
 use crate::services::agent_workspace_scope::ScopedWorkspaceFs;
 use tt_domain::errors::{DomainError, WorkspaceWriteConflictKind};
 use tt_domain::models::agent::AgentToolResult;
@@ -33,132 +32,78 @@ pub(in crate::services::agent_tools) async fn apply_patch(
     call: &ToolInvocation,
     args: &Map<String, Value>,
     session: &mut AgentToolSession,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
     let policy = &workspace.policy;
     let workspace_files: &dyn WorkspaceFs = workspace;
-    let Some(path) = required_trimmed_string_arg(args, "path") else {
-        return Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", "path is required"),
-            AgentToolEffect::None,
-        ));
-    };
-    let Some(old_string) = required_raw_string_arg(args, "old_string") else {
-        return Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", "old_string is required"),
-            AgentToolEffect::None,
-        ));
-    };
-    let Some(new_string) = required_raw_string_arg(args, "new_string") else {
-        return Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", "new_string is required"),
-            AgentToolEffect::None,
-        ));
-    };
-    let replace_all = match optional_bool_arg(args, "replace_all") {
-        Ok(replace_all) => replace_all.unwrap_or(false),
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+    let path = required_trimmed_string_arg(args, "path")
+        .ok_or_else(|| ToolStepError::invalid_args("path is required"))?;
+    let old_string = required_raw_string_arg(args, "old_string")
+        .ok_or_else(|| ToolStepError::invalid_args("old_string is required"))?;
+    let new_string = required_raw_string_arg(args, "new_string")
+        .ok_or_else(|| ToolStepError::invalid_args("new_string is required"))?;
+    let replace_all = optional_bool_arg(args, "replace_all")
+        .map_err(ToolStepError::invalid_args)?
+        .unwrap_or(false);
 
     if old_string.is_empty() {
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.patch_empty_old_string",
-                "old_string cannot be empty",
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.patch_empty_old_string",
+            "old_string cannot be empty",
         ));
     }
     if old_string == new_string {
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.patch_no_change",
-                "old_string and new_string are identical",
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.patch_no_change",
+            "old_string and new_string are identical",
         ));
     }
 
-    let path = match parse_workspace_path(path) {
-        Ok(path) => path,
-        Err(error) => return Ok((error.into_tool_result(call), AgentToolEffect::None)),
-    };
-    if let Err(error) = ensure_writable_workspace_path(policy, &path) {
-        return Ok((error.into_tool_result(call), AgentToolEffect::None));
-    }
+    let path = parse_workspace_path(path)?;
+    ensure_writable_workspace_path(policy, &path)?;
     let path_key = path.as_str().to_string();
-    let Some(read_state) = session.read_state(&path_key).cloned() else {
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.patch_requires_read",
-                "file must be read with workspace_read_file before applying a patch",
-            ),
-            AgentToolEffect::None,
-        ));
-    };
+    let read_state = session.read_state(&path_key).cloned().ok_or_else(|| {
+        ToolStepError::model(
+            "workspace.patch_requires_read",
+            "file must be read with workspace_read_file before applying a patch",
+        )
+    })?;
     if read_state.patch_requires_full_read() {
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.patch_requires_full_read",
-                "a previous patch attempt for this file failed. Fully read the file with workspace_read_file before applying another patch.",
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.patch_requires_full_read",
+            "a previous patch attempt for this file failed. Fully read the file with workspace_read_file before applying another patch.",
         ));
     }
     let patch_uses_partial_read = !read_state.full_read;
     if patch_uses_partial_read && replace_all {
         session.require_full_read_before_patch(&path_key);
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.patch_requires_full_read",
-                "replace_all can modify text outside the range you read. Fully read the file with workspace_read_file before using replace_all.",
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.patch_requires_full_read",
+            "replace_all can modify text outside the range you read. Fully read the file with workspace_read_file before using replace_all.",
         ));
     }
     if patch_uses_partial_read && !read_state.old_string_was_observed(old_string) {
         session.require_full_read_before_patch(&path_key);
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.patch_requires_full_read",
-                "old_string was not in the text you have read for this file. Fully read the file with workspace_read_file before retrying the patch.",
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.patch_requires_full_read",
+            "old_string was not in the text you have read for this file. Fully read the file with workspace_read_file before retrying the patch.",
         ));
     }
 
-    let file = match workspace_files.read_text(&path).await {
-        Ok(file) => file,
-        Err(error) => match classify_workspace_io_error(call, error) {
-            Ok(result) => return Ok((result, AgentToolEffect::None)),
-            Err(error) => return Err(error.into()),
-        },
-    };
+    let file = workspace_files
+        .read_text(&path)
+        .await
+        .map_err(ToolStepError::from_workspace_io)?;
     if file.sha256 != read_state.sha256 {
         if patch_uses_partial_read {
             session.require_full_read_before_patch(&path_key);
         }
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.patch_stale_file",
-                if patch_uses_partial_read {
-                    "file changed since your last read. Fully read the file with workspace_read_file before patching it."
-                } else {
-                    "file changed since your last full read. Read the file again before patching it."
-                },
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.patch_stale_file",
+            if patch_uses_partial_read {
+                "file changed since your last read. Fully read the file with workspace_read_file before patching it."
+            } else {
+                "file changed since your last full read. Read the file again before patching it."
+            },
         ));
     }
 
@@ -167,30 +112,22 @@ pub(in crate::services::agent_tools) async fn apply_patch(
         if patch_uses_partial_read {
             session.require_full_read_before_patch(&path_key);
         }
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.patch_old_string_not_found",
-                if patch_uses_partial_read {
-                    "old_string was not found in the file. Fully read the file with workspace_read_file before retrying the patch."
-                } else {
-                    "old_string was not found in the file"
-                },
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.patch_old_string_not_found",
+            if patch_uses_partial_read {
+                "old_string was not found in the file. Fully read the file with workspace_read_file before retrying the patch."
+            } else {
+                "old_string was not found in the file"
+            },
         ));
     }
     if matches > 1 && !replace_all {
         if patch_uses_partial_read {
             session.require_full_read_before_patch(&path_key);
         }
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.patch_old_string_not_unique",
-                &patch_not_unique_message(matches, patch_uses_partial_read),
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.patch_old_string_not_unique",
+            patch_not_unique_message(matches, patch_uses_partial_read),
         ));
     }
 
@@ -213,15 +150,9 @@ pub(in crate::services::agent_tools) async fn apply_patch(
             if patch_uses_partial_read {
                 session.require_full_read_before_patch(&path_key);
             }
-            return Ok((
-                patch_conflict_error(call, kind, patch_uses_partial_read),
-                AgentToolEffect::None,
-            ));
+            return Err(patch_conflict_error(kind, patch_uses_partial_read));
         }
-        Err(error) => match classify_workspace_io_error(call, error) {
-            Ok(result) => return Ok((result, AgentToolEffect::None)),
-            Err(error) => return Err(error.into()),
-        },
+        Err(error) => return Err(ToolStepError::from_workspace_io(error)),
     };
     if patch_uses_partial_read {
         session.remember_partial_patch(&file, old_string, new_string);
@@ -270,30 +201,26 @@ fn patch_not_unique_message(matches: usize, require_full_read: bool) -> String {
 }
 
 fn patch_conflict_error(
-    call: &ToolInvocation,
     kind: WorkspaceWriteConflictKind,
     require_full_read: bool,
-) -> AgentToolResult {
+) -> ToolStepError {
     let changed_message = if require_full_read {
         "file changed before the patch could be written. Fully read the file with workspace_read_file before patching it."
     } else {
         "file changed before the patch could be written. Read the file again before patching it."
     };
-    match kind {
-        WorkspaceWriteConflictKind::AlreadyExists { .. } => {
-            AgentToolResult::error(call, "workspace.patch_stale_file", changed_message)
-        }
-        WorkspaceWriteConflictKind::Stale {
+    let message = match kind {
+        WorkspaceWriteConflictKind::AlreadyExists { .. }
+        | WorkspaceWriteConflictKind::Stale {
             actual_sha256: Some(_),
             ..
-        } => AgentToolResult::error(call, "workspace.patch_stale_file", changed_message),
+        } => changed_message,
         WorkspaceWriteConflictKind::Stale {
             actual_sha256: None,
             ..
-        } => AgentToolResult::error(
-            call,
-            "workspace.patch_stale_file",
-            "file changed before the patch could be written and is no longer present. Read the parent directory before patching again.",
-        ),
-    }
+        } => {
+            "file changed before the patch could be written and is no longer present. Read the parent directory before patching again."
+        }
+    };
+    ToolStepError::model("workspace.patch_stale_file", message)
 }

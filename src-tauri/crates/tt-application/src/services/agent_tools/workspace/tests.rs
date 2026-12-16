@@ -5,10 +5,11 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::{MAX_READ_CHARS, MAX_READ_LINES, apply_patch, read_file, write_file};
+use crate::services::agent_tools::common::ToolStepError;
 use crate::services::agent_tools::{AgentToolEffect, AgentToolSession};
 use crate::services::agent_workspace_scope::{ScopedWorkspaceFs, WorkspaceAccessPolicy};
 use tt_domain::errors::{DomainError, WorkspaceWriteConflictKind};
-use tt_domain::models::agent::{WorkspaceFileWriteMode, WorkspacePath};
+use tt_domain::models::agent::{AgentToolResult, WorkspaceFileWriteMode, WorkspacePath};
 use tt_domain::models::tool::{ToolArguments, ToolId, ToolInvocation};
 use tt_ports::workspace_fs::{
     WorkspaceAppendResult, WorkspaceDirectoryEntry, WorkspaceEntryKind, WorkspaceFs,
@@ -21,9 +22,11 @@ async fn workspace_read_invalid_path_returns_canonical_tool_error() {
     let mut session = AgentToolSession::default();
     let call = workspace_call("workspace.read_file", json!({ "path": "../secrets.json" }));
 
-    let (result, effect) = read_file(&repository, &call, call_args(&call), &mut session)
-        .await
-        .expect("invalid model path must remain recoverable");
+    let (result, effect) = into_recoverable(
+        &call,
+        read_file(&repository, &call, call_args(&call), &mut session).await,
+        "invalid model path must remain recoverable",
+    );
 
     assert!(matches!(effect, AgentToolEffect::None));
     assert!(result.is_error);
@@ -40,9 +43,11 @@ async fn workspace_read_hidden_path_returns_recoverable_tool_error() {
         json!({ "path": "input/prompt_snapshot.json" }),
     );
 
-    let (result, effect) = read_file(&repository, &call, call_args(&call), &mut session)
-        .await
-        .expect("hidden model path must remain recoverable");
+    let (result, effect) = into_recoverable(
+        &call,
+        read_file(&repository, &call, call_args(&call), &mut session).await,
+        "hidden model path must remain recoverable",
+    );
 
     assert!(matches!(effect, AgentToolEffect::None));
     assert!(result.is_error);
@@ -103,9 +108,11 @@ async fn workspace_write_root_returns_recoverable_tool_error() {
         }),
     );
 
-    let (result, effect) = write_file(&repository, &call, call_args(&call), &mut session)
-        .await
-        .expect("non-writable model path must remain recoverable");
+    let (result, effect) = into_recoverable(
+        &call,
+        write_file(&repository, &call, call_args(&call), &mut session).await,
+        "non-writable model path must remain recoverable",
+    );
 
     assert!(matches!(effect, AgentToolEffect::None));
     assert!(result.is_error);
@@ -127,14 +134,17 @@ async fn workspace_write_existing_file_requires_prior_read() {
             "content": "new text",
         }),
     );
-    let (result, _) = write_file(
-        &repository,
+    let (result, _) = into_recoverable(
         &write_call,
-        call_args(&write_call),
-        &mut session,
-    )
-    .await
-    .expect("write existing file");
+        write_file(
+            &repository,
+            &write_call,
+            call_args(&write_call),
+            &mut session,
+        )
+        .await,
+        "write existing file",
+    );
 
     assert!(result.is_error);
     assert_eq!(
@@ -213,22 +223,27 @@ async fn workspace_patch_partial_failure_requires_full_read_before_retry() {
     .await
     .expect("partial read");
 
-    let (result, _) = apply_patch(
-        &repository,
+    let (result, _) = into_recoverable(
         &missing_patch,
-        call_args(&missing_patch),
-        &mut session,
-    )
-    .await
-    .expect("patch miss");
+        apply_patch(
+            &repository,
+            &missing_patch,
+            call_args(&missing_patch),
+            &mut session,
+        )
+        .await,
+        "patch miss",
+    );
     assert_eq!(
         result.error_code.as_deref(),
         Some("workspace.patch_requires_full_read")
     );
 
-    let (result, _) = apply_patch(&repository, &patch, call_args(&patch), &mut session)
-        .await
-        .expect("patch blocked after partial failure");
+    let (result, _) = into_recoverable(
+        &patch,
+        apply_patch(&repository, &patch, call_args(&patch), &mut session).await,
+        "patch blocked after partial failure",
+    );
     assert_eq!(
         result.error_code.as_deref(),
         Some("workspace.patch_requires_full_read")
@@ -258,6 +273,21 @@ fn workspace_call(name: &str, arguments: serde_json::Value) -> ToolInvocation {
         tool_id: ToolId::builtin(name).unwrap(),
         arguments: ToolArguments::decode(Some(&arguments)),
         provider_metadata: serde_json::Value::Null,
+    }
+}
+
+fn into_recoverable(
+    call: &ToolInvocation,
+    outcome: Result<(AgentToolResult, AgentToolEffect), ToolStepError>,
+    expect_msg: &str,
+) -> (AgentToolResult, AgentToolEffect) {
+    match outcome {
+        Ok(pair) => pair,
+        Err(ToolStepError::Model { code, message }) => (
+            AgentToolResult::error(call, code, &message),
+            AgentToolEffect::None,
+        ),
+        Err(ToolStepError::Fatal(error)) => panic!("{expect_msg}: {error}"),
     }
 }
 

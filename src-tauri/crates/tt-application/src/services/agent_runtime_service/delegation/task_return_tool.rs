@@ -3,6 +3,7 @@ use tt_ports::workspace_fs::WorkspaceWriteGuard;
 
 use serde_json::{Map, Value, json};
 
+use super::policy::{DelegationStepError, finish_timed_tool};
 use super::rendering::render_task_return_summary;
 use super::task_status::{task_is_terminal, task_return_status, task_status_label};
 use crate::errors::ApplicationError;
@@ -28,36 +29,31 @@ impl AgentRuntimeService {
         profile: &ResolvedAgentProfile,
     ) -> Result<AgentToolDispatchOutcome, ApplicationError> {
         let started = Instant::now();
+        let result = self
+            .run_task_return_tool(run_id, invocation_id, call, args, exit_policy, profile)
+            .await;
+        finish_timed_tool(call, started, result)
+    }
+
+    async fn run_task_return_tool(
+        &self,
+        run_id: &str,
+        invocation_id: &str,
+        call: &ToolInvocation,
+        args: &Map<String, Value>,
+        exit_policy: AgentInvocationExitPolicy,
+        profile: &ResolvedAgentProfile,
+    ) -> Result<(AgentToolResult, AgentToolEffect), DelegationStepError> {
         if exit_policy != AgentInvocationExitPolicy::TaskReturnRequired {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
+            return Err(DelegationStepError::model(
                 "agent.task_return_denied",
                 "This tool is available only while completing a delegated task.",
-                started.elapsed().as_millis(),
             ));
         }
-        let summary = match required_trimmed_string(args, "summary") {
-            Ok(summary) => summary,
-            Err(message) => {
-                return Ok(AgentToolDispatchOutcome::error(
-                    call,
-                    "tool.invalid_arguments",
-                    &message,
-                    started.elapsed().as_millis(),
-                ));
-            }
-        };
-        let status = match task_return_status(args.get("status")) {
-            Ok(status) => status,
-            Err(message) => {
-                return Ok(AgentToolDispatchOutcome::error(
-                    call,
-                    "tool.invalid_arguments",
-                    &message,
-                    started.elapsed().as_millis(),
-                ));
-            }
-        };
+        let summary =
+            required_trimmed_string(args, "summary").map_err(DelegationStepError::invalid_args)?;
+        let status =
+            task_return_status(args.get("status")).map_err(DelegationStepError::invalid_args)?;
         let task = self
             .task_for_child_invocation(run_id, invocation_id)
             .await?
@@ -67,26 +63,14 @@ impl AgentRuntimeService {
                 ))
             })?;
         if task_is_terminal(task.status) {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
+            return Err(DelegationStepError::model(
                 "agent.task_already_finished",
                 "This delegated task is already finished and cannot be returned again.",
-                started.elapsed().as_millis(),
             ));
         }
         let result_ref = WorkspacePath::parse(format!("agent-results/{invocation_id}.json"))?;
         let summary_ref = task_result_summary_path(&task.workspace_key)?;
-        let result_payload = match normalize_task_return_arguments(args, profile) {
-            Ok(arguments) => arguments,
-            Err(error) => {
-                return Ok(AgentToolDispatchOutcome::error(
-                    call,
-                    error.code,
-                    &error.message,
-                    started.elapsed().as_millis(),
-                ));
-            }
-        };
+        let result_payload = normalize_task_return_arguments(args, profile)?;
         let result_doc = json!({
             "schemaVersion": 1,
             "kind": "tauritavern.agentTaskResult",
@@ -131,11 +115,9 @@ impl AgentRuntimeService {
             )
             .await?;
         if !transition.changed {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
+            return Err(DelegationStepError::model(
                 "agent.task_already_finished",
                 "This delegated task is already finished and cannot be returned again.",
-                started.elapsed().as_millis(),
             ));
         }
         let task = transition.task;
@@ -167,14 +149,13 @@ impl AgentRuntimeService {
             result_ref.as_str().to_string(),
             summary_ref.as_str().to_string(),
         ];
-        Ok(AgentToolDispatchOutcome::new(
+        Ok((
             result,
             AgentToolEffect::TaskReturned {
                 status,
                 result_ref,
                 summary,
             },
-            started.elapsed().as_millis(),
         ))
     }
 
@@ -208,31 +189,16 @@ fn required_trimmed_string(args: &Map<String, Value>, key: &str) -> Result<Strin
         .ok_or_else(|| format!("{key} must be a non-empty string"))
 }
 
-struct TaskReturnArgumentError {
-    code: &'static str,
-    message: String,
-}
-
-impl TaskReturnArgumentError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
 fn normalize_task_return_arguments(
     arguments: &Map<String, Value>,
     profile: &ResolvedAgentProfile,
-) -> Result<Value, TaskReturnArgumentError> {
+) -> Result<Value, DelegationStepError> {
     let mut args = arguments.clone();
     let Some(artifacts_value) = args.get("artifacts") else {
         return Ok(Value::Object(args));
     };
     let Some(artifacts) = artifacts_value.as_array() else {
-        return Err(TaskReturnArgumentError::new(
-            "tool.invalid_arguments",
+        return Err(DelegationStepError::invalid_args(
             "artifacts must be an array",
         ));
     };
@@ -240,26 +206,24 @@ fn normalize_task_return_arguments(
     let mut normalized_artifacts = Vec::with_capacity(artifacts.len());
     for (index, artifact) in artifacts.iter().enumerate() {
         let Some(artifact_object) = artifact.as_object() else {
-            return Err(TaskReturnArgumentError::new(
-                "tool.invalid_arguments",
-                format!("artifacts[{index}] must be an object"),
-            ));
+            return Err(DelegationStepError::invalid_args(format!(
+                "artifacts[{index}] must be an object"
+            )));
         };
         let mut artifact_object = artifact_object.clone();
         let Some(path) = artifact_object.get("path").and_then(Value::as_str) else {
-            return Err(TaskReturnArgumentError::new(
-                "tool.invalid_arguments",
-                format!("artifacts[{index}].path must be a workspace path string"),
-            ));
+            return Err(DelegationStepError::invalid_args(format!(
+                "artifacts[{index}].path must be a workspace path string"
+            )));
         };
         let path = WorkspacePath::parse(path).map_err(|error| {
-            TaskReturnArgumentError::new(
+            DelegationStepError::model(
                 "workspace.invalid_path",
                 format!("artifacts[{index}].path is not a valid workspace path: {error}"),
             )
         })?;
         if !workspace_path_is_under_any_root(&path, &profile.workspace.visible_roots) {
-            return Err(TaskReturnArgumentError::new(
+            return Err(DelegationStepError::model(
                 "workspace.path_not_visible",
                 format!(
                     "artifacts[{index}].path `{}` is not visible to this delegated task. Regenerate task_return with artifact paths under visible roots: {}.",

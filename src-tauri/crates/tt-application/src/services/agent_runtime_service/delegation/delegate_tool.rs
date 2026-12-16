@@ -3,17 +3,15 @@ use std::time::Instant;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::policy::AgentOperation;
+use super::policy::{
+    AgentOperation, DelegationStepError, finish_timed_tool, validate_delegation_packet,
+};
 use crate::errors::ApplicationError;
-use crate::services::agent_profile_service::AgentProfileResolveInput;
-use crate::services::agent_runtime_service::AgentCancelReceiver;
-use crate::services::agent_runtime_service::AgentRuntimeService;
+use crate::services::agent_runtime_service::{AgentCancelReceiver, AgentRuntimeService};
 use crate::services::agent_tools::{AgentToolDispatchOutcome, AgentToolEffect};
-use tt_domain::models::agent::profile::{AgentProfileId, ResolvedAgentProfile};
+use tt_domain::models::agent::profile::ResolvedAgentProfile;
 use tt_domain::models::agent::{AgentRunEventLevel, AgentTaskStatus, AgentToolResult};
 use tt_domain::models::tool::ToolInvocation;
-
-const MAX_AGENT_DELEGATION_TASK_FIELD_CHARS: usize = 8_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -33,92 +31,43 @@ impl AgentRuntimeService {
         _cancel: &AgentCancelReceiver,
     ) -> Result<AgentToolDispatchOutcome, ApplicationError> {
         let started = Instant::now();
-        let args = match serde_json::from_value::<AgentDelegateArgs>(Value::Object(args.clone())) {
-            Ok(args) => args,
-            Err(error) => {
-                return Ok(AgentToolDispatchOutcome::error(
-                    call,
-                    "tool.invalid_arguments",
-                    &format!("Invalid agent_delegate arguments: {error}"),
-                    started.elapsed().as_millis(),
-                ));
-            }
-        };
-        if let Err(message) = validate_delegate_task_packet(&args.task) {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
-                "tool.invalid_arguments",
-                &message,
-                started.elapsed().as_millis(),
-            ));
-        }
+        let result = self
+            .run_agent_delegate_tool(run_id, invocation_id, call, args, profile)
+            .await;
+        finish_timed_tool(call, started, result)
+    }
+
+    async fn run_agent_delegate_tool(
+        &self,
+        run_id: &str,
+        invocation_id: &str,
+        call: &ToolInvocation,
+        args: &Map<String, Value>,
+        profile: &ResolvedAgentProfile,
+    ) -> Result<(AgentToolResult, AgentToolEffect), DelegationStepError> {
+        let args = serde_json::from_value::<AgentDelegateArgs>(Value::Object(args.clone()))
+            .map_err(|error| {
+                DelegationStepError::invalid_args(format!(
+                    "Invalid agent_delegate arguments: {error}"
+                ))
+            })?;
+        validate_delegate_task_packet(&args.task).map_err(DelegationStepError::invalid_args)?;
         if !profile.delegation.can_delegate {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
-                "agent.delegation_policy_denied",
+            return Err(DelegationStepError::model(
+                AgentOperation::Delegate.policy_denied_code(),
                 "Delegation is not available to you.",
-                started.elapsed().as_millis(),
             ));
         }
-        let target_id = match AgentProfileId::parse(&args.agent_id) {
-            Ok(target_id) => target_id,
-            Err(_) => {
-                return self
-                    .agent_target_error(
-                        call,
-                        profile,
-                        AgentOperation::Delegate,
-                        "tool.invalid_arguments",
-                        "Invalid agentId. Use an ID from the available agents below.",
-                        started,
-                    )
-                    .await;
-            }
-        };
-        let target = match self
-            .profile_service
-            .resolve_profile(AgentProfileResolveInput {
-                profile_id: Some(target_id.as_str()),
-                tool_catalog: self.tool_registry.catalog(),
-            })
-            .await
-        {
-            Ok(target) => target,
-            Err(ApplicationError::NotFound(_)) => {
-                return self
-                    .agent_target_error(
-                        call,
-                        profile,
-                        AgentOperation::Delegate,
-                        "agent.target_profile_not_found",
-                        &format!("Agent `{}` is unavailable.", target_id.as_str()),
-                        started,
-                    )
-                    .await;
-            }
-            Err(error) => return Err(error),
-        };
-        if let Err(message) = AgentOperation::Delegate.validate_target(profile, &target) {
-            return self
-                .agent_target_error(
-                    call,
-                    profile,
-                    AgentOperation::Delegate,
-                    "agent.delegation_policy_denied",
-                    &message,
-                    started,
-                )
-                .await;
-        }
+        let target = self
+            .resolve_and_validate_agent_target(profile, AgentOperation::Delegate, &args.agent_id)
+            .await?;
         if let Err(message) = self
             .validate_parent_delegate_budget(run_id, invocation_id, profile)
             .await?
         {
-            return Ok(AgentToolDispatchOutcome::error(
-                call,
+            return Err(DelegationStepError::model(
                 "agent.delegation_budget_exhausted",
-                &message,
-                started.elapsed().as_millis(),
+                message,
             ));
         }
 
@@ -154,7 +103,7 @@ impl AgentRuntimeService {
             "status": task.status,
             "agentId": target.id.as_str(),
         });
-        Ok(AgentToolDispatchOutcome::new(
+        Ok((
             AgentToolResult::ok(
                 call,
                 format!(
@@ -165,7 +114,6 @@ impl AgentRuntimeService {
                 structured,
             ),
             AgentToolEffect::None,
-            started.elapsed().as_millis(),
         ))
     }
 
@@ -206,50 +154,7 @@ impl AgentRuntimeService {
 }
 
 fn validate_delegate_task_packet(task: &Value) -> Result<(), String> {
-    let object = task
-        .as_object()
-        .ok_or_else(|| "task must be an object".to_string())?;
-    validate_required_task_string(object, "objective")?;
-    if let Some(value) = object.get("title") {
-        validate_optional_task_string(value, "title")?;
-    }
-    Ok(())
-}
-
-fn validate_required_task_string(
-    object: &serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<(), String> {
-    let value = object
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| format!("task.{key} must be a non-empty string"))?;
-    validate_task_string_len(value, key)
-}
-
-fn validate_optional_task_string(value: &Value, key: &str) -> Result<(), String> {
-    if value.is_null() {
-        return Ok(());
-    }
-    let value = value
-        .as_str()
-        .ok_or_else(|| format!("task.{key} must be a string when provided"))?
-        .trim();
-    if value.is_empty() {
-        return Ok(());
-    }
-    validate_task_string_len(value, key)
-}
-
-fn validate_task_string_len(value: &str, key: &str) -> Result<(), String> {
-    if value.len() > MAX_AGENT_DELEGATION_TASK_FIELD_CHARS {
-        return Err(format!(
-            "task.{key} must be <= {MAX_AGENT_DELEGATION_TASK_FIELD_CHARS} chars"
-        ));
-    }
-    Ok(())
+    validate_delegation_packet(task, "task", &["title"])
 }
 
 #[cfg(test)]

@@ -1,12 +1,9 @@
-use std::time::Instant;
-
-use super::policy::AgentOperation;
+use super::policy::{AgentOperation, DelegationStepError};
 use crate::errors::ApplicationError;
+use crate::services::agent_profile_service::AgentProfileResolveInput;
 use crate::services::agent_runtime_service::AgentRuntimeService;
-use crate::services::agent_tools::AgentToolDispatchOutcome;
 use tt_domain::models::agent::AgentModelTool;
-use tt_domain::models::agent::profile::ResolvedAgentProfile;
-use tt_domain::models::tool::ToolInvocation;
+use tt_domain::models::agent::profile::{AgentProfileId, ResolvedAgentProfile};
 
 impl AgentRuntimeService {
     pub(in crate::services::agent_runtime_service) async fn agent_catalog(
@@ -71,25 +68,66 @@ impl AgentRuntimeService {
         ))
     }
 
-    pub(super) async fn agent_target_error(
+    pub(super) async fn resolve_and_validate_agent_target(
         &self,
-        call: &ToolInvocation,
         source: &ResolvedAgentProfile,
         operation: AgentOperation,
-        code: &str,
+        raw_agent_id: &str,
+    ) -> Result<ResolvedAgentProfile, DelegationStepError> {
+        let Ok(target_id) = AgentProfileId::parse(raw_agent_id) else {
+            return Err(self
+                .agent_target_error(
+                    source,
+                    operation,
+                    "tool.invalid_arguments",
+                    "Invalid agentId. Use an ID from the available agents below.",
+                )
+                .await);
+        };
+        let target = match self
+            .profile_service
+            .resolve_profile(AgentProfileResolveInput {
+                profile_id: Some(target_id.as_str()),
+                tool_catalog: self.tool_registry.catalog(),
+            })
+            .await
+        {
+            Ok(target) => target,
+            Err(ApplicationError::NotFound(_)) => {
+                return Err(self
+                    .agent_target_error(
+                        source,
+                        operation,
+                        "agent.target_profile_not_found",
+                        &format!("Agent `{}` is unavailable.", target_id.as_str()),
+                    )
+                    .await);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Err(message) = operation.validate_target(source, &target) {
+            return Err(self
+                .agent_target_error(source, operation, operation.policy_denied_code(), &message)
+                .await);
+        }
+        Ok(target)
+    }
+
+    async fn agent_target_error(
+        &self,
+        source: &ResolvedAgentProfile,
+        operation: AgentOperation,
+        code: &'static str,
         message: &str,
-        started: Instant,
-    ) -> Result<AgentToolDispatchOutcome, ApplicationError> {
+    ) -> DelegationStepError {
         // Refresh only when selecting a target fails. The original directory
         // stays in the prepared request, while calls resolve current targets.
-        let catalog = self
+        match self
             .agent_catalog_for_operations(source, &[operation])
-            .await?;
-        Ok(AgentToolDispatchOutcome::error(
-            call,
-            code,
-            &format!("{message}\n\n{catalog}"),
-            started.elapsed().as_millis(),
-        ))
+            .await
+        {
+            Ok(catalog) => DelegationStepError::model(code, format!("{message}\n\n{catalog}")),
+            Err(error) => error.into(),
+        }
     }
 }

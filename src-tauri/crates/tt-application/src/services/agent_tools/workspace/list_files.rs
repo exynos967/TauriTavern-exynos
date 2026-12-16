@@ -1,10 +1,11 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::args::{ensure_visible_workspace_path, optional_list_path_arg, optional_usize_arg};
+use super::args::{
+    ToolStepError, ensure_visible_workspace_path, optional_list_path_arg, optional_usize_arg,
+};
 use super::render::render_file_list;
 use super::{DEFAULT_LIST_DEPTH, MAX_LIST_DEPTH, MAX_LIST_ENTRIES};
-use crate::errors::ApplicationError;
 use crate::services::agent_workspace_scope::ScopedWorkspaceFs;
 use tt_domain::errors::DomainError;
 use tt_domain::models::agent::AgentToolResult;
@@ -32,40 +33,20 @@ pub(in crate::services::agent_tools) async fn list_files(
     workspace: &ScopedWorkspaceFs,
     call: &ToolInvocation,
     args: &Map<String, Value>,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
     let policy = &workspace.policy;
     let workspace_files: &dyn WorkspaceFs = workspace;
-    let path = match optional_list_path_arg(args, "path") {
-        Ok(path) => path,
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
-    if let Some(path) = &path
-        && let Err(error) = ensure_visible_workspace_path(policy, path)
-    {
-        return Ok((error.into_tool_result(call), AgentToolEffect::None));
+    let path = optional_list_path_arg(args, "path").map_err(ToolStepError::invalid_args)?;
+    if let Some(path) = &path {
+        ensure_visible_workspace_path(policy, path)?;
     }
-    let depth = match optional_usize_arg(args, "depth") {
-        Ok(depth) => depth.unwrap_or(DEFAULT_LIST_DEPTH),
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+    let depth = optional_usize_arg(args, "depth")
+        .map_err(ToolStepError::invalid_args)?
+        .unwrap_or(DEFAULT_LIST_DEPTH);
     if depth > MAX_LIST_DEPTH {
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.list_depth_too_large",
-                &format!("depth must be <= {MAX_LIST_DEPTH}"),
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.list_depth_too_large",
+            format!("depth must be <= {MAX_LIST_DEPTH}"),
         ));
     }
 
@@ -75,10 +56,7 @@ pub(in crate::services::agent_tools) async fn list_files(
     {
         Ok(list) => list,
         Err(DomainError::NotFound(message)) => {
-            return Ok((
-                AgentToolResult::error(call, "workspace.path_not_found", &message),
-                AgentToolEffect::None,
-            ));
+            return Err(ToolStepError::model("workspace.path_not_found", message));
         }
         Err(error) => return Err(error.into()),
     };

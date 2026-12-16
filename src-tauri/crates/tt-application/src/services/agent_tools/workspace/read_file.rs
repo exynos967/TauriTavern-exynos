@@ -2,11 +2,10 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::args::{
-    classify_workspace_io_error, ensure_only_args, ensure_visible_workspace_path,
-    optional_usize_arg, parse_workspace_path, required_trimmed_string_arg,
+    ToolStepError, ensure_only_args, ensure_visible_workspace_path, optional_usize_arg,
+    parse_workspace_path, required_trimmed_string_arg,
 };
 use super::{MAX_READ_BYTES, MAX_READ_CHARS, MAX_READ_LINES};
-use crate::errors::ApplicationError;
 use crate::services::agent_workspace_scope::ScopedWorkspaceFs;
 use tt_domain::models::agent::AgentToolResult;
 use tt_domain::models::tool::ToolInvocation;
@@ -33,55 +32,25 @@ pub(in crate::services::agent_tools) async fn read_file(
     call: &ToolInvocation,
     args: &Map<String, Value>,
     session: &mut AgentToolSession,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
     let policy = &workspace.policy;
     let workspace_files: &dyn WorkspaceFs = workspace;
-    if let Err(message) = ensure_only_args(args, &["path", "start_line", "line_count"]) {
-        return Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", &message),
-            AgentToolEffect::None,
-        ));
-    }
-    let Some(path) = required_trimmed_string_arg(args, "path") else {
-        return Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", "path is required"),
-            AgentToolEffect::None,
-        ));
-    };
-    let path = match parse_workspace_path(path) {
-        Ok(path) => path,
-        Err(error) => return Ok((error.into_tool_result(call), AgentToolEffect::None)),
-    };
-    if let Err(error) = ensure_visible_workspace_path(policy, &path) {
-        return Ok((error.into_tool_result(call), AgentToolEffect::None));
-    }
+    ensure_only_args(args, &["path", "start_line", "line_count"])
+        .map_err(ToolStepError::invalid_args)?;
+    let path = required_trimmed_string_arg(args, "path")
+        .ok_or_else(|| ToolStepError::invalid_args("path is required"))?;
+    let path = parse_workspace_path(path)?;
+    ensure_visible_workspace_path(policy, &path)?;
 
-    let start_line = match optional_usize_arg(args, "start_line") {
-        Ok(value) => value.unwrap_or(1),
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
-    let line_count = match optional_usize_arg(args, "line_count") {
-        Ok(value) => value,
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+    let start_line = optional_usize_arg(args, "start_line")
+        .map_err(ToolStepError::invalid_args)?
+        .unwrap_or(1);
+    let line_count = optional_usize_arg(args, "line_count").map_err(ToolStepError::invalid_args)?;
 
-    let file = match workspace_files.read_text(&path).await {
-        Ok(file) => file,
-        Err(error) => match classify_workspace_io_error(call, error) {
-            Ok(result) => return Ok((result, AgentToolEffect::None)),
-            Err(error) => return Err(error.into()),
-        },
-    };
+    let file = workspace_files
+        .read_text(&path)
+        .await
+        .map_err(ToolStepError::from_workspace_io)?;
     let total_metrics = TextMetrics::from_text(&file.text);
     let total_lines = if file.text.is_empty() {
         0
@@ -97,21 +66,14 @@ pub(in crate::services::agent_tools) async fn read_file(
     } else {
         MAX_READ_CHARS
     };
-    let selection = match TextLineSelection::select(
+    let selection = TextLineSelection::select(
         &file.text,
         start_line,
         line_count,
         MAX_READ_LINES,
         max_chars,
-    ) {
-        Ok(selection) => selection,
-        Err(error) => {
-            return Ok((
-                AgentToolResult::error(call, "workspace.invalid_line_range", &error.to_string()),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+    )
+    .map_err(|error| ToolStepError::model("workspace.invalid_line_range", error.to_string()))?;
     let selected_metrics = TextMetrics::from_text(&selection.content);
     let full_read = !selection.truncated();
     session.remember_file_read(&file, full_read, &selection.content);

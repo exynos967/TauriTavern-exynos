@@ -2,10 +2,9 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::args::{
-    classify_workspace_io_error, ensure_writable_workspace_path, parse_workspace_path,
-    required_raw_string_arg, required_trimmed_string_arg,
+    ToolStepError, ensure_writable_workspace_path, parse_workspace_path, required_raw_string_arg,
+    required_trimmed_string_arg,
 };
-use crate::errors::ApplicationError;
 use crate::services::agent_workspace_scope::ScopedWorkspaceFs;
 use tt_domain::errors::{DomainError, WorkspaceWriteConflictKind};
 use tt_domain::models::agent::{AgentToolResult, WorkspaceFileWriteMode};
@@ -34,38 +33,18 @@ pub(in crate::services::agent_tools) async fn write_file(
     call: &ToolInvocation,
     args: &Map<String, Value>,
     session: &mut AgentToolSession,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
     let policy = &workspace.policy;
     let workspace_files: &dyn WorkspaceFs = workspace;
-    let Some(path) = required_trimmed_string_arg(args, "path") else {
-        return Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", "path is required"),
-            AgentToolEffect::None,
-        ));
-    };
-    let Some(content) = required_raw_string_arg(args, "content") else {
-        return Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", "content is required"),
-            AgentToolEffect::None,
-        ));
-    };
-    let mode = match parse_write_mode(args) {
-        Ok(mode) => mode,
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "workspace.write_mode_invalid", message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+    let path = required_trimmed_string_arg(args, "path")
+        .ok_or_else(|| ToolStepError::invalid_args("path is required"))?;
+    let content = required_raw_string_arg(args, "content")
+        .ok_or_else(|| ToolStepError::invalid_args("content is required"))?;
+    let mode = parse_write_mode(args)
+        .map_err(|message| ToolStepError::model("workspace.write_mode_invalid", message))?;
 
-    let path = match parse_workspace_path(path) {
-        Ok(path) => path,
-        Err(error) => return Ok((error.into_tool_result(call), AgentToolEffect::None)),
-    };
-    if let Err(error) = ensure_writable_workspace_path(policy, &path) {
-        return Ok((error.into_tool_result(call), AgentToolEffect::None));
-    }
+    let path = parse_workspace_path(path)?;
+    ensure_writable_workspace_path(policy, &path)?;
     let (file, file_is_fully_known) = match mode {
         WorkspaceFileWriteMode::Replace => {
             let write_guard = match workspace_files.metadata(Some(&path)).await {
@@ -75,10 +54,7 @@ pub(in crate::services::agent_tools) async fn write_file(
                 },
                 // A removed or moved file can be recreated despite an old read state.
                 Err(DomainError::NotFound(_)) => WorkspaceWriteGuard::MustNotExist,
-                Err(error) => match classify_workspace_io_error(call, error) {
-                    Ok(result) => return Ok((result, AgentToolEffect::None)),
-                    Err(error) => return Err(error.into()),
-                },
+                Err(error) => return Err(ToolStepError::from_workspace_io(error)),
             };
             match workspace_files
                 .write_text(&path, content, write_guard)
@@ -86,23 +62,17 @@ pub(in crate::services::agent_tools) async fn write_file(
             {
                 Ok(file) => (file, true),
                 Err(DomainError::WorkspaceWriteConflict { kind, .. }) => {
-                    return Ok((write_conflict_error(call, kind), AgentToolEffect::None));
+                    return Err(write_conflict_error(kind));
                 }
-                Err(error) => match classify_workspace_io_error(call, error) {
-                    Ok(result) => return Ok((result, AgentToolEffect::None)),
-                    Err(error) => return Err(error.into()),
-                },
+                Err(error) => return Err(ToolStepError::from_workspace_io(error)),
             }
         }
         WorkspaceFileWriteMode::Append => {
             workspace_files.create_parent(&path).await?;
-            let result = match workspace_files.append_text(&path, content).await {
-                Ok(result) => result,
-                Err(error) => match classify_workspace_io_error(call, error) {
-                    Ok(result) => return Ok((result, AgentToolEffect::None)),
-                    Err(error) => return Err(error.into()),
-                },
-            };
+            let result = workspace_files
+                .append_text(&path, content)
+                .await
+                .map_err(ToolStepError::from_workspace_io)?;
             let file_is_fully_known = appended_file_is_fully_known(session, path.as_str(), &result);
             (result.file, file_is_fully_known)
         }
@@ -167,29 +137,23 @@ fn write_mode_past_tense(mode: WorkspaceFileWriteMode) -> &'static str {
     }
 }
 
-fn write_conflict_error(
-    call: &ToolInvocation,
-    kind: WorkspaceWriteConflictKind,
-) -> AgentToolResult {
+fn write_conflict_error(kind: WorkspaceWriteConflictKind) -> ToolStepError {
     match kind {
-        WorkspaceWriteConflictKind::AlreadyExists { .. } => AgentToolResult::error(
-            call,
+        WorkspaceWriteConflictKind::AlreadyExists { .. } => ToolStepError::model(
             "workspace.write_requires_read",
             "file already exists; read it with workspace_read_file before rewriting it",
         ),
         WorkspaceWriteConflictKind::Stale {
             actual_sha256: Some(_),
             ..
-        } => AgentToolResult::error(
-            call,
+        } => ToolStepError::model(
             "workspace.write_stale_file",
             "file changed since you last read or wrote it. Read the file again before rewriting it.",
         ),
         WorkspaceWriteConflictKind::Stale {
             actual_sha256: None,
             ..
-        } => AgentToolResult::error(
-            call,
+        } => ToolStepError::model(
             "workspace.write_stale_file",
             "file changed since you last read or wrote it and is no longer present. Read the parent directory before writing again.",
         ),

@@ -6,6 +6,7 @@ use super::{
     MAX_WORLDINFO_TOTAL_READ_CHARS,
 };
 use crate::errors::ApplicationError;
+use crate::services::agent_tools::common::ToolStepError;
 use crate::services::agent_tools::dispatcher::AgentToolEffect;
 use tt_domain::models::agent::AgentToolResult;
 use tt_domain::models::tool::ToolInvocation;
@@ -104,27 +105,15 @@ pub(in crate::services::agent_tools) fn read_activated(
     prompt_snapshot: &Value,
     call: &ToolInvocation,
     args: &Map<String, Value>,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
-    let request = match parse_request(args) {
-        Ok(request) => request,
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
+    let request = parse_request(args).map_err(ToolStepError::invalid_args)?;
 
-    let Some(batch) = prompt_snapshot.get("worldInfoActivation") else {
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "worldinfo.activation_unavailable",
-                "this run has no worldInfoActivation snapshot",
-            ),
-            AgentToolEffect::None,
-        ));
-    };
+    let batch = prompt_snapshot.get("worldInfoActivation").ok_or_else(|| {
+        ToolStepError::model(
+            "worldinfo.activation_unavailable",
+            "this run has no worldInfoActivation snapshot",
+        )
+    })?;
     let entries = batch
         .get("entries")
         .and_then(Value::as_array)
@@ -137,10 +126,8 @@ pub(in crate::services::agent_tools) fn read_activated(
     let result = match request {
         ReadActivatedRequest::Index => build_index_result(call, batch, &entries),
         ReadActivatedRequest::Content(requests) => {
-            match build_content_result(call, batch, &entries, &requests) {
-                Ok(result) => result,
-                Err((code, message)) => AgentToolResult::error(call, code, &message),
-            }
+            build_content_result(call, batch, &entries, &requests)
+                .map_err(|(code, message)| ToolStepError::model(code, message))?
         }
     };
 

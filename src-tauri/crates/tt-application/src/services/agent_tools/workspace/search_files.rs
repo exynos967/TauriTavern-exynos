@@ -2,11 +2,10 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::args::{
-    ensure_visible_workspace_path, optional_list_path_arg, optional_usize_arg,
+    ToolStepError, ensure_visible_workspace_path, optional_list_path_arg, optional_usize_arg,
     required_trimmed_string_arg,
 };
 use super::{MAX_SEARCH_CONTEXT_LINES, MAX_SEARCH_DEPTH, MAX_SEARCH_FILES, MAX_SEARCH_LIMIT};
-use crate::errors::ApplicationError;
 use crate::services::agent_workspace_scope::ScopedWorkspaceFs;
 use crate::services::agent_workspace_scope::WorkspaceAccessPolicy;
 use tt_domain::errors::DomainError;
@@ -63,73 +62,39 @@ pub(in crate::services::agent_tools) async fn search_files(
     workspace: &ScopedWorkspaceFs,
     call: &ToolInvocation,
     args: &Map<String, Value>,
-) -> Result<(AgentToolResult, AgentToolEffect), ApplicationError> {
+) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
     let policy = &workspace.policy;
     let workspace_files: &dyn WorkspaceFs = workspace;
-    let Some(query) = required_trimmed_string_arg(args, "query") else {
-        return Ok((
-            AgentToolResult::error(call, "tool.invalid_arguments", "query is required"),
-            AgentToolEffect::None,
-        ));
-    };
-    let path = match optional_list_path_arg(args, "path") {
-        Ok(path) => path,
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
-    if let Some(path) = &path
-        && let Err(error) = ensure_visible_workspace_path(policy, path)
-    {
-        return Ok((error.into_tool_result(call), AgentToolEffect::None));
+    let query = required_trimmed_string_arg(args, "query")
+        .ok_or_else(|| ToolStepError::invalid_args("query is required"))?;
+    let path = optional_list_path_arg(args, "path").map_err(ToolStepError::invalid_args)?;
+    if let Some(path) = &path {
+        ensure_visible_workspace_path(policy, path)?;
     }
 
-    let limit = match optional_usize_arg(args, "limit") {
-        Ok(limit) => limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+    let limit = optional_usize_arg(args, "limit")
+        .map_err(ToolStepError::invalid_args)?
+        .unwrap_or(DEFAULT_SEARCH_LIMIT);
     if limit == 0 {
-        return Ok((
-            AgentToolResult::error(call, "workspace.search_limit_invalid", "limit must be >= 1"),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.search_limit_invalid",
+            "limit must be >= 1",
         ));
     }
     if limit > MAX_SEARCH_LIMIT {
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.search_limit_too_large",
-                &format!("limit must be <= {MAX_SEARCH_LIMIT}"),
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.search_limit_too_large",
+            format!("limit must be <= {MAX_SEARCH_LIMIT}"),
         ));
     }
 
-    let context_lines = match optional_usize_arg(args, "context_lines") {
-        Ok(context_lines) => context_lines.unwrap_or(DEFAULT_SEARCH_CONTEXT_LINES),
-        Err(message) => {
-            return Ok((
-                AgentToolResult::error(call, "tool.invalid_arguments", &message),
-                AgentToolEffect::None,
-            ));
-        }
-    };
+    let context_lines = optional_usize_arg(args, "context_lines")
+        .map_err(ToolStepError::invalid_args)?
+        .unwrap_or(DEFAULT_SEARCH_CONTEXT_LINES);
     if context_lines > MAX_SEARCH_CONTEXT_LINES {
-        return Ok((
-            AgentToolResult::error(
-                call,
-                "workspace.search_context_too_large",
-                &format!("context_lines must be <= {MAX_SEARCH_CONTEXT_LINES}"),
-            ),
-            AgentToolEffect::None,
+        return Err(ToolStepError::model(
+            "workspace.search_context_too_large",
+            format!("context_lines must be <= {MAX_SEARCH_CONTEXT_LINES}"),
         ));
     }
 
@@ -137,15 +102,9 @@ pub(in crate::services::agent_tools) async fn search_files(
         match collect_search_paths(workspace_files, policy, path.as_ref()).await {
             Ok(result) => result,
             Err(DomainError::NotFound(message)) => {
-                return Ok((
-                    AgentToolResult::error(call, "workspace.path_not_found", &message),
-                    AgentToolEffect::None,
-                ));
+                return Err(ToolStepError::model("workspace.path_not_found", message));
             }
-            Err(error) => match super::args::classify_workspace_io_error(call, error) {
-                Ok(result) => return Ok((result, AgentToolEffect::None)),
-                Err(error) => return Err(error.into()),
-            },
+            Err(error) => return Err(ToolStepError::from_workspace_io(error)),
         };
     let mut searched_files = 0;
     let mut skipped_files = 0;
@@ -159,15 +118,9 @@ pub(in crate::services::agent_tools) async fn search_files(
                 continue;
             }
             Err(DomainError::NotFound(message)) => {
-                return Ok((
-                    AgentToolResult::error(call, "workspace.path_not_found", &message),
-                    AgentToolEffect::None,
-                ));
+                return Err(ToolStepError::model("workspace.path_not_found", message));
             }
-            Err(error) => match super::args::classify_workspace_io_error(call, error) {
-                Ok(result) => return Ok((result, AgentToolEffect::None)),
-                Err(error) => return Err(error.into()),
-            },
+            Err(error) => return Err(ToolStepError::from_workspace_io(error)),
         };
         searched_files += 1;
         hits.extend(search.search(&file.text).into_iter().map(|hit| {
