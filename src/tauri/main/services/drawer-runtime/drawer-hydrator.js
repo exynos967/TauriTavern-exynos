@@ -177,6 +177,23 @@ export function ensureDrawerHydrated(panelId) {
         applyLocaleToContainer(fragment);
 
         for (const placeholder of Array.from(panel.querySelectorAll('[data-tt-lazy-placeholder]'))) {
+            if (
+                placeholder instanceof HTMLElement
+                && placeholder.dataset.ttLazyPlaceholder === 'preserve'
+                && placeholder.id
+            ) {
+                const replacement = fragment.getElementById(placeholder.id);
+                if (replacement && replacement.tagName === placeholder.tagName) {
+                    placeholder.removeAttribute('data-tt-lazy-placeholder');
+                    placeholder.removeAttribute('hidden');
+                    for (const attr of Array.from(replacement.attributes)) {
+                        placeholder.setAttribute(attr.name, attr.value);
+                    }
+                    placeholder.replaceChildren(...Array.from(replacement.childNodes));
+                    replacement.replaceWith(placeholder);
+                    continue;
+                }
+            }
             placeholder.remove();
         }
 

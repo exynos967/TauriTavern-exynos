@@ -306,3 +306,40 @@ test('lazy cold /api/* routes preserve 404 and 400 contracts via fetch and $.aja
     });
     expect(ajaxResult.status).toBe(404);
 });
+
+test('PersonaManagement hydration preserves #user_avatar_block identity and pre-attached MutationObserver', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+
+    const preNode = window.document.getElementById('user_avatar_block');
+    expect(preNode).not.toBeNull();
+    expect(preNode.getAttribute('data-tt-lazy-placeholder')).toBe('preserve');
+    expect(preNode.hasAttribute('hidden')).toBe(true);
+    preNode.classList.add('gridView');
+
+    const observed = [];
+    const observer = new window.MutationObserver((records) => {
+        for (const record of records) {
+            observed.push(...Array.from(record.addedNodes, node => node.nodeName));
+        }
+    });
+    observer.observe(preNode, { childList: true });
+    onTestFinished(() => observer.disconnect());
+
+    const { ensureDrawerHydrated } = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
+    await ensureDrawerHydrated('PersonaManagement');
+
+    const postNode = window.document.getElementById('user_avatar_block');
+    expect(postNode).toBe(preNode);
+    expect(postNode.hasAttribute('data-tt-lazy-placeholder')).toBe(false);
+    expect(postNode.hasAttribute('hidden')).toBe(false);
+    expect(postNode.getAttribute('role')).toBe('list');
+    expect(postNode.classList.contains('gridView')).toBe(true);
+    expect(window.document.querySelectorAll('#user_avatar_block')).toHaveLength(1);
+
+    const item = window.document.createElement('div');
+    postNode.append(item);
+    await Promise.resolve();
+    expect(observed).toContain('DIV');
+});
