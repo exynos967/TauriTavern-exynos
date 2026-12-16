@@ -465,7 +465,9 @@ fn sqlite_archive_import_validates_in_staging_and_rolls_back_on_corrupt_future_o
                 }
                 rollback_lib.reopen_and_verify()
             }
-            ImportedStoragePhase::CloseForRollback => rollback_lib.drop_all_connections_unverified(),
+            ImportedStoragePhase::CloseForRollback => {
+                rollback_lib.drop_all_connections_unverified()
+            }
             ImportedStoragePhase::QuarantineWrites(reason) => {
                 rollback_lib.quarantine_writes(reason);
                 let _ = rollback_lib.drop_all_connections_unverified();
@@ -617,4 +619,160 @@ fn sqlite_archive_import_quarantines_writes_when_state_marker_removal_fails_afte
     restarted
         .set_meta("after_restart", "durable")
         .expect("restarted DB is writable");
+}
+
+#[test]
+fn archive_with_foreign_import_recovery_files_cannot_affect_local_db_after_failure_and_restart() {
+    use std::sync::Arc;
+    use tt_adapter_storage_core::sqlite::{SqliteLibrary, verify_sqlite_file_integrity};
+    use tt_ports::database::{
+        SQLITE_IMPORT_CANDIDATE_FILE, SQLITE_IMPORT_PREVIOUS_FILE, SQLITE_IMPORT_STATE_FILE,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_root = temp.path().join("data");
+    let private_root = data_root.join("_tauritavern");
+    std::fs::create_dir_all(data_root.join("default-user")).unwrap();
+
+    // Seed real live SQLite DB.
+    let live_lib = SqliteLibrary::open(&data_root).expect("open live");
+    live_lib.set_meta("marker", "real-live").unwrap();
+    live_lib.close_all_connections().unwrap();
+
+    // Build an archive carrying a CORRUPT library.db alongside poisoned foreign recovery files.
+    let poisoned_zip = temp.path().join("poisoned.zip");
+    {
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&poisoned_zip).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        archive.start_file("_tauritavern/library.db", opts).unwrap();
+        archive.write_all(b"corrupt-db").unwrap();
+        archive
+            .start_file(format!("_tauritavern/{SQLITE_IMPORT_STATE_FILE}"), opts)
+            .unwrap();
+        archive
+            .write_all(br#"{"phase":"verifying","had_previous":true}"#)
+            .unwrap();
+        archive
+            .start_file(format!("_tauritavern/{SQLITE_IMPORT_PREVIOUS_FILE}"), opts)
+            .unwrap();
+        archive.write_all(b"poisoned-foreign-prev").unwrap();
+        archive
+            .start_file(format!("_tauritavern/{SQLITE_IMPORT_CANDIDATE_FILE}"), opts)
+            .unwrap();
+        archive.write_all(b"poisoned-foreign-cand").unwrap();
+        archive.start_file("default-user/note.txt", opts).unwrap();
+        archive.write_all(b"should-not-apply").unwrap();
+        archive.finish().unwrap();
+    }
+
+    // Also build a flat archive (no library.db) carrying poisoned foreign recovery files.
+    let flat_poisoned_zip = temp.path().join("flat-poisoned.zip");
+    {
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&flat_poisoned_zip).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        archive
+            .start_file(format!("_tauritavern/{SQLITE_IMPORT_STATE_FILE}"), opts)
+            .unwrap();
+        archive
+            .write_all(br#"{"phase":"verifying","had_previous":true}"#)
+            .unwrap();
+        archive
+            .start_file(format!("_tauritavern/{SQLITE_IMPORT_PREVIOUS_FILE}"), opts)
+            .unwrap();
+        archive.write_all(b"poisoned-foreign-prev").unwrap();
+        archive.start_file("default-user/note.txt", opts).unwrap();
+        archive.write_all(b"flat-note").unwrap();
+        archive.finish().unwrap();
+    }
+
+    let make_exec = || FileDataArchiveExecutor {
+        prepare_user_data: prepare_imported_user_data,
+        read_personas: tt_adapter_media::persona_cards::read_personas,
+        export_user_structured_files: None,
+        validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
+        finalize_imported_storage: Some(Arc::new(|_, _| Ok(()))),
+    };
+
+    // 1. Corrupt DB + poisoned recovery files -> rejected, no foreign recovery files written, restart intact.
+    assert!(
+        make_exec()
+            .import_full_data(
+                ImportArchiveExecutionRequest {
+                    data_root: data_root.clone(),
+                    archive_path: poisoned_zip,
+                    workspace_root: temp.path().join("ws-1"),
+                },
+                &mut |_, _, _| {},
+                &|| false,
+            )
+            .is_err()
+    );
+    assert!(!private_root.join(SQLITE_IMPORT_STATE_FILE).exists());
+    assert!(!private_root.join(SQLITE_IMPORT_PREVIOUS_FILE).exists());
+    assert!(!private_root.join(SQLITE_IMPORT_CANDIDATE_FILE).exists());
+
+    // 2. Flat overlay carrying poisoned recovery files -> excluded during extraction/normalization.
+    make_exec()
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: flat_poisoned_zip.clone(),
+                workspace_root: temp.path().join("ws-2"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .expect("flat overlay succeeds with recovery files stripped");
+    assert!(!private_root.join(SQLITE_IMPORT_STATE_FILE).exists());
+    assert!(!private_root.join(SQLITE_IMPORT_PREVIOUS_FILE).exists());
+
+    // Restart must still see real-live DB untouched.
+    let restarted = SqliteLibrary::open(&data_root).expect("restart succeeds");
+    assert_eq!(
+        restarted.get_meta("marker").unwrap().as_deref(),
+        Some("real-live")
+    );
+    restarted.close_all_connections().unwrap();
+    drop(restarted);
+
+    // 3. When local pending recovery artifacts ALREADY exist, import is rejected BEFORE overlay mutation.
+    std::fs::remove_file(data_root.join("default-user/note.txt")).unwrap();
+    let real_live_bytes = std::fs::read(private_root.join("library.db")).unwrap();
+    std::fs::rename(
+        private_root.join("library.db"),
+        private_root.join(SQLITE_IMPORT_PREVIOUS_FILE),
+    )
+    .unwrap();
+    std::fs::write(private_root.join("library.db"), b"unverified-local").unwrap();
+    std::fs::write(
+        private_root.join(SQLITE_IMPORT_STATE_FILE),
+        br#"{"phase":"verifying","had_previous":true}"#,
+    )
+    .unwrap();
+
+    let failure = make_exec()
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: flat_poisoned_zip,
+                workspace_root: temp.path().join("ws-3"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .err()
+        .expect("must reject import when local recovery artifacts exist");
+    assert!(!failure.local_applied.changed());
+    assert!(!data_root.join("default-user/note.txt").exists());
+    assert_eq!(
+        std::fs::read(private_root.join(SQLITE_IMPORT_PREVIOUS_FILE)).unwrap(),
+        real_live_bytes
+    );
+
+    // Restart recovers the genuine local previous DB.
+    let recovered = SqliteLibrary::open(&data_root).expect("recover genuine local prev");
+    assert_eq!(
+        recovered.get_meta("marker").unwrap().as_deref(),
+        Some("real-live")
+    );
 }

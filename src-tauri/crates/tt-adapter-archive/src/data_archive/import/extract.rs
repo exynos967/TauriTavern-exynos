@@ -53,11 +53,19 @@ pub(super) fn target_relative_path(
         return None;
     }
 
-    Some(map_archive_entry_to_data_root_path(
-        &rel_components,
-        layout.policy,
-        detected_user_handles,
-    ))
+    let mapped =
+        map_archive_entry_to_data_root_path(&rel_components, layout.policy, detected_user_handles);
+    let mut comps = mapped.components();
+    if let (Some(std::path::Component::Normal(first)), Some(std::path::Component::Normal(second))) =
+        (comps.next(), comps.next())
+        && first == "_tauritavern"
+        && second
+            .to_str()
+            .is_some_and(tt_ports::database::is_sqlite_import_recovery_file)
+    {
+        return None;
+    }
+    Some(mapped)
 }
 
 fn map_archive_entry_to_data_root_path(

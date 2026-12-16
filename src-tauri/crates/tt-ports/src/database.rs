@@ -40,6 +40,24 @@ pub const SQLITE_IMPORT_CANDIDATE_FILE: &str = "library.db.import-candidate";
 pub const SQLITE_IMPORT_PREVIOUS_FILE: &str = "library.db.import-prev";
 pub const SQLITE_IMPORT_STATE_FILE: &str = "library.db.import-state.json";
 
+/// Returns `true` for local-only two-phase SQLite archive publish/recovery files
+/// under `<data_root>/_tauritavern/` that must never be exported into archives or
+/// imported from external archives.
+pub fn is_sqlite_import_recovery_file(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        SQLITE_IMPORT_CANDIDATE_FILE
+            | SQLITE_IMPORT_PREVIOUS_FILE
+            | SQLITE_IMPORT_STATE_FILE
+            | "library.db.import-candidate-wal"
+            | "library.db.import-candidate-shm"
+            | "library.db.import-candidate-journal"
+            | "library.db.import-prev-wal"
+            | "library.db.import-prev-shm"
+            | "library.db.import-prev-journal"
+    )
+}
+
 /// Hold exclusive database access while Sync reads or replaces native files.
 #[async_trait]
 pub trait DatabaseFileAccess: Send + Sync {

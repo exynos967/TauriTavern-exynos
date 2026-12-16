@@ -6,6 +6,7 @@ use tt_domain::errors::DomainError;
 use tt_domain::models::data_archive::{DataArchiveImportFailure, DataArchiveLocalMutationSummary};
 use tt_ports::database::{
     SQLITE_IMPORT_CANDIDATE_FILE, SQLITE_IMPORT_PREVIOUS_FILE, SQLITE_IMPORT_STATE_FILE,
+    is_sqlite_import_recovery_file,
 };
 
 use crate::archive_executor::ImportedStoragePhase;
@@ -13,6 +14,34 @@ use crate::data_archive::shared::{
     ByteProgress, COPY_BUFFER_BYTES, cleanup_directory_sync, copy_stream_with_cancel,
     ensure_not_cancelled, internal_error, read_directory_sorted,
 };
+
+fn reject_sqlite_import_recovery_conflicts(
+    normalized_root: &Path,
+    data_root: &Path,
+) -> Result<(), DomainError> {
+    let target_private = data_root.join("_tauritavern");
+    if target_private.join(SQLITE_IMPORT_STATE_FILE).exists()
+        || target_private.join(SQLITE_IMPORT_PREVIOUS_FILE).exists()
+    {
+        return Err(DomainError::InternalError(format!(
+            "Refusing to apply archive overlay while pending SQLite import recovery artifacts exist under {}; restart to recover first",
+            target_private.display()
+        )));
+    }
+    let staged_private = normalized_root.join("_tauritavern");
+    if staged_private.is_dir() {
+        for entry in read_directory_sorted(&staged_private)? {
+            if let Some(name) = entry.file_name().to_str()
+                && is_sqlite_import_recovery_file(name)
+            {
+                return Err(DomainError::InvalidData(format!(
+                    "Refusing to apply archive containing forbidden SQLite import recovery artifact '_tauritavern/{name}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 pub fn apply_overlay(
     normalized_root: &Path,
@@ -22,6 +51,9 @@ pub fn apply_overlay(
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<DataArchiveLocalMutationSummary, DataArchiveImportFailure> {
     let mut local_applied = DataArchiveLocalMutationSummary::default();
+    if let Err(error) = reject_sqlite_import_recovery_conflicts(normalized_root, data_root) {
+        return Err(DataArchiveImportFailure::new(error, local_applied));
+    }
     if !data_root.exists() {
         fs::create_dir_all(data_root).map_err(|error| {
             DataArchiveImportFailure::new(
@@ -110,10 +142,10 @@ fn apply_directory_recursive(
         // dedicated rollback-protected publish step after all other overlay files succeed.
         if let Some(name) = entry.file_name().to_str()
             && target_directory.file_name().and_then(|n| n.to_str()) == Some("_tauritavern")
-            && matches!(
+            && (matches!(
                 name,
                 "library.db" | "library.db-wal" | "library.db-shm" | "library.db-journal"
-            )
+            ) || is_sqlite_import_recovery_file(name))
         {
             continue;
         }
@@ -1075,7 +1107,9 @@ mod tests {
             let ro = std::sync::Arc::clone(&reopened);
             let q = std::sync::Arc::clone(&quarantined);
             let finalize = move |_: &Path, phase: ImportedStoragePhase<'_>| match phase {
-                ImportedStoragePhase::ReopenAndVerify { has_sqlite_db: true } => {
+                ImportedStoragePhase::ReopenAndVerify {
+                    has_sqlite_db: true,
+                } => {
                     ro.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 }
@@ -1087,12 +1121,17 @@ mod tests {
                     q.store(true, Ordering::SeqCst);
                     Ok(())
                 }
-                ImportedStoragePhase::ReopenAndVerify { has_sqlite_db: false } => Ok(()),
+                ImportedStoragePhase::ReopenAndVerify {
+                    has_sqlite_db: false,
+                } => Ok(()),
             };
             let rm_attempts = AtomicUsize::new(0);
             let remove_state = |p: &Path| {
                 if rm_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "transient lock"))
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "transient lock",
+                    ))
                 } else {
                     fs::remove_file(p)
                 }
@@ -1148,7 +1187,10 @@ mod tests {
                 }
             };
             let remove_state = |_: &Path| {
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "stuck state marker"))
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "stuck state marker",
+                ))
             };
 
             let mut progress = |_s: &str, _p: f32, _m: &str| {};
@@ -1174,6 +1216,72 @@ mod tests {
             assert!(quarantined.lock().unwrap().is_some());
             assert!(private_root.join(SQLITE_IMPORT_STATE_FILE).exists());
             assert_eq!(std::fs::read(&live_db).unwrap(), b"original-db");
+        }
+    }
+
+    #[test]
+    fn apply_overlay_rejects_pending_local_or_staged_recovery_artifacts_before_mutating_target() {
+        // 1. Target has pending local recovery artifacts -> reject before touching default-user/.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let normalized = temp.path().join("normalized");
+            let data_root = temp.path().join("data");
+            std::fs::create_dir_all(normalized.join("default-user")).unwrap();
+            std::fs::write(normalized.join("default-user/note.txt"), b"incoming").unwrap();
+            std::fs::create_dir_all(data_root.join("_tauritavern")).unwrap();
+            std::fs::write(
+                data_root
+                    .join("_tauritavern")
+                    .join(SQLITE_IMPORT_STATE_FILE),
+                br#"{"phase":"verifying","had_previous":true}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                data_root
+                    .join("_tauritavern")
+                    .join(SQLITE_IMPORT_PREVIOUS_FILE),
+                b"real-local-prev",
+            )
+            .unwrap();
+
+            let mut progress = |_s: &str, _p: f32, _m: &str| {};
+            let failure = apply_overlay(&normalized, &data_root, 8, &mut progress, &|| false)
+                .expect_err("must reject overlay while local recovery artifacts exist");
+            assert!(!failure.local_applied.changed());
+            assert!(!data_root.join("default-user/note.txt").exists());
+            assert_eq!(
+                std::fs::read(
+                    data_root
+                        .join("_tauritavern")
+                        .join(SQLITE_IMPORT_PREVIOUS_FILE)
+                )
+                .unwrap(),
+                b"real-local-prev"
+            );
+        }
+
+        // 2. Normalized overlay contains a forbidden recovery artifact -> reject before mutation.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let normalized = temp.path().join("normalized");
+            let data_root = temp.path().join("data");
+            std::fs::create_dir_all(normalized.join("_tauritavern")).unwrap();
+            std::fs::create_dir_all(normalized.join("default-user")).unwrap();
+            std::fs::write(normalized.join("default-user/note.txt"), b"incoming").unwrap();
+            std::fs::write(
+                normalized
+                    .join("_tauritavern")
+                    .join(SQLITE_IMPORT_PREVIOUS_FILE),
+                b"foreign-prev",
+            )
+            .unwrap();
+
+            let mut progress = |_s: &str, _p: f32, _m: &str| {};
+            let failure = apply_overlay(&normalized, &data_root, 8, &mut progress, &|| false)
+                .expect_err("must reject forbidden staged recovery artifact");
+            assert!(matches!(failure.error, DomainError::InvalidData(_)));
+            assert!(!failure.local_applied.changed());
+            assert!(!data_root.join("default-user/note.txt").exists());
         }
     }
 }

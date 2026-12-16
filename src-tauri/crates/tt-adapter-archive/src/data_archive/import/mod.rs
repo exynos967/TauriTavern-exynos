@@ -9,11 +9,11 @@ use std::path::Path;
 use tt_domain::errors::DomainError;
 use tt_domain::models::data_archive::DataArchiveImportFailure;
 
-use crate::archive_executor::ImportedStoragePhase;
 use super::DataArchiveImportResult;
 use super::shared::{
     IMPORT_TARGET_USER_HANDLE, cleanup_directory_sync, ensure_not_cancelled, internal_error,
 };
+use crate::archive_executor::ImportedStoragePhase;
 
 pub(crate) type ValidateStagedSqliteFn = dyn Fn(&Path) -> Result<(), DomainError> + Send + Sync;
 pub(crate) type FinalizeImportedStorageFn =

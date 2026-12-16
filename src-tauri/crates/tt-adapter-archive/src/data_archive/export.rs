@@ -439,6 +439,7 @@ fn is_sqlite_transient_or_backup_entry(relative_path: &Path) -> bool {
                 entry.as_str(),
                 "library.db-wal" | "library.db-shm" | "library.db-journal" | ".staging"
             ) || entry.starts_with("legacy-flat-backup-")
+                || tt_ports::database::is_sqlite_import_recovery_file(entry.as_str())
         }
         _ => false,
     }
@@ -511,6 +512,52 @@ mod tests {
             }
             assert!(!names.contains(&format!("{prefix}{staging}")));
             assert!(names.contains(&format!("{prefix}{kept}")));
+        }
+    }
+
+    #[test]
+    fn full_data_export_excludes_sqlite_import_recovery_files() {
+        use tt_ports::database::{
+            SQLITE_IMPORT_CANDIDATE_FILE, SQLITE_IMPORT_PREVIOUS_FILE, SQLITE_IMPORT_STATE_FILE,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_root = temp.path().join("source");
+        let private_root = data_root.join("_tauritavern");
+        fs::create_dir_all(&private_root).unwrap();
+        fs::create_dir_all(data_root.join("default-user")).unwrap();
+        fs::write(private_root.join("library.db"), b"live").unwrap();
+        fs::write(private_root.join(SQLITE_IMPORT_STATE_FILE), b"{}").unwrap();
+        fs::write(private_root.join(SQLITE_IMPORT_PREVIOUS_FILE), b"prev").unwrap();
+        fs::write(private_root.join(SQLITE_IMPORT_CANDIDATE_FILE), b"cand").unwrap();
+        fs::write(private_root.join("library.db.import-candidate-wal"), b"wal").unwrap();
+
+        let output_path = temp.path().join("full.zip");
+        run_export_data_archive(
+            &data_root,
+            &output_path,
+            &mut |_, _, _| {},
+            &|| false,
+            |_| Ok(Personas::new()),
+        )
+        .expect("export full data");
+
+        let archive = zip::ZipArchive::new(File::open(&output_path).unwrap()).unwrap();
+        let names = archive
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"data/_tauritavern/library.db".to_string()));
+        for forbidden in [
+            SQLITE_IMPORT_STATE_FILE,
+            SQLITE_IMPORT_PREVIOUS_FILE,
+            SQLITE_IMPORT_CANDIDATE_FILE,
+            "library.db.import-candidate-wal",
+        ] {
+            assert!(
+                !names.iter().any(|n| n.ends_with(forbidden)),
+                "exported archive must exclude {forbidden}: {names:?}"
+            );
         }
     }
 
