@@ -244,11 +244,27 @@ function handleInputWheel() {
     }
 
     const updateValueThrottled = throttle(updateValue, minInterval);
+    const isNumberInput = (element) => element instanceof HTMLInputElement && element.type === 'number';
+    let wheelAttached = false;
 
-    document.addEventListener('wheel', (e) => {
-        // Try to carefully narrow down if we even need to fire this handler
-        const input = document.activeElement instanceof HTMLInputElement ? document.activeElement : null;
-        if (input && input.type === 'number' && input.hasAttribute('step')) {
+    function setWheelAttached(attached) {
+        if (attached === wheelAttached) return;
+        wheelAttached = attached;
+        if (attached) {
+            document.addEventListener('wheel', onWheel, { passive: false });
+        } else {
+            document.removeEventListener('wheel', onWheel);
+        }
+    }
+
+    function onWheel(e) {
+        // Detach if the focused input was removed from the DOM without firing focusout.
+        const input = isNumberInput(document.activeElement) ? document.activeElement : null;
+        if (!input) {
+            setWheelAttached(false);
+            return;
+        }
+        if (input.hasAttribute('step')) {
             const slider = rangeFor(input);
 
             // Stop propagation for either target
@@ -259,5 +275,15 @@ function handleInputWheel() {
                 updateValueThrottled(input, e.deltaY);
             }
         }
-    }, { passive: false });
+    }
+
+    // Keep the document free of non-passive wheel listeners unless a number input is focused,
+    // so compositor-thread scrolling is not stalled in the chat or script overlays.
+    document.addEventListener('focusin', (e) => {
+        setWheelAttached(isNumberInput(e.target) || isNumberInput(document.activeElement));
+    });
+    document.addEventListener('focusout', (e) => {
+        setWheelAttached(isNumberInput(e.relatedTarget));
+    });
+    setWheelAttached(isNumberInput(document.activeElement));
 }
