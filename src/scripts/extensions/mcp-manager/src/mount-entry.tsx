@@ -1,6 +1,8 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 
+import { openInlineDrawerOnNextFrame } from '../../../tauri/ui/inline-drawer';
+
 import {
     confirmActivate,
     confirmRemove,
@@ -58,16 +60,6 @@ export async function mountMcpManagerExpanded(
         </StrictMode>,
     );
     if (wasOpen) {
-        requestAnimationFrame(() => {
-            const nextContent = container.querySelector('#mcp_manager_settings .inline-drawer-content');
-            const nextIcon = container.querySelector('#mcp_manager_settings .inline-drawer-icon');
-            if (nextContent instanceof HTMLElement) {
-                nextContent.style.display = 'block';
-            }
-            if (nextIcon instanceof HTMLElement) {
-                nextIcon.classList.remove('down', 'fa-circle-chevron-down');
-                nextIcon.classList.add('up', 'fa-circle-chevron-up');
-            }
-        });
+        openInlineDrawerOnNextFrame(container, '#mcp_manager_settings');
     }
 }

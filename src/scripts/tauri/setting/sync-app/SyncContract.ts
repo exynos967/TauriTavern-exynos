@@ -7,6 +7,8 @@
  * no state, no React and no host access.
  */
 
+import { requireMethods, requireTranslator } from '../shared/contract-utils';
+
 export type SyncTranslate = (key: string) => string;
 
 // ── Dataset scope (shared with SyncScopeApp) ───────────────────────────────
@@ -210,28 +212,13 @@ const REQUIRED_ACTIONS = [
     'showSyncReportResult',
 ] as const;
 
-function requireMethods(source: unknown, names: readonly string[], label: string): void {
-    const methods = plainObject(source) ? source : {};
-    for (const name of names) {
-        if (typeof methods[name] !== 'function') {
-            throw new Error(`TauriTavern Sync ${label} is unavailable: ${name}`);
-        }
-    }
-}
-
 /** Validates the parts of the JS host boundary that TypeScript cannot see. */
 export function validateSyncMainBoundary(
     options: unknown,
 ): asserts options is SyncMainOptions {
-    if (!plainObject(options) || typeof options.tr !== 'function') {
-        throw new Error('TauriTavern Sync translator is required');
-    }
-    requireMethods(options.client, REQUIRED_CLIENT_METHODS, 'client method');
-    requireMethods(options.actions, REQUIRED_ACTIONS, 'action');
-}
-
-function plainObject(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    requireTranslator(options, 'TauriTavern Sync translator is required');
+    requireMethods(options.client, REQUIRED_CLIENT_METHODS, 'TauriTavern Sync client method');
+    requireMethods(options.actions, REQUIRED_ACTIONS, 'TauriTavern Sync action');
 }
 
 // ── Automation target encoding ("<type>:<id>" in the target select) ────────

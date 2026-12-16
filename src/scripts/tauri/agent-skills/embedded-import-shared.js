@@ -2,6 +2,20 @@
 
 import { t } from '../../i18n.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup } from '../../popup.js';
+import { extractErrorText } from '../../util/command-error-utils.js';
+import { buildSkillImportReminderKey } from './reminders.js';
+
+/**
+ * @param {unknown} value
+ * @param {string} label
+ * @returns {Record<string, any>}
+ */
+export function requirePlainObject(value, label) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error(`${label} must be an object`);
+    }
+    return /** @type {Record<string, any>} */ (value);
+}
 
 /**
  * @param {unknown} value
@@ -192,4 +206,252 @@ export async function showEmbeddedImportPopup({
         return [];
     }
     return collectDecisions();
+}
+
+/**
+ * @param {unknown} embedded
+ * @param {{ label: string; version: number; allowNullItems?: boolean }} options
+ * @returns {unknown[]}
+ */
+export function extractEmbeddedImportItems(embedded, { label, version, allowNullItems = false }) {
+    if (embedded === null || embedded === undefined) {
+        return [];
+    }
+    const payload = requirePlainObject(embedded, `Embedded ${label} payload`);
+    if (Number(payload.version) !== version) {
+        throw new Error(`Unsupported embedded ${label} schema version: ${payload.version}`);
+    }
+    if (allowNullItems && (payload.items === null || payload.items === undefined)) {
+        return [];
+    }
+    if (!Array.isArray(payload.items)) {
+        throw new Error(`Embedded ${label} items must be an array`);
+    }
+    return payload.items;
+}
+
+/**
+ * @template {object} T
+ * @param {{ select: (hostAbi: TauriTavernHostAbi) => T | null | undefined; label: string; requiredMethods: readonly string[] }} options
+ * @returns {T | null}
+ */
+export function getEmbeddedImportApi({ select, label, requiredMethods }) {
+    const hostAbi = window.__TAURITAVERN__;
+    if (!hostAbi) {
+        return null;
+    }
+    const api = select(hostAbi);
+    if (!api || typeof api !== 'object') {
+        throw new Error(`TauriTavern ${label} API is not available`);
+    }
+    const record = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (api));
+    if (requiredMethods.some(method => typeof record[method] !== 'function')) {
+        throw new Error(`TauriTavern ${label} API is incomplete`);
+    }
+    return api;
+}
+
+/**
+ * @param {string} kind
+ * @param {{ newLabel: string; unknownLabel?: string }} options
+ * @returns {string}
+ */
+export function getEmbeddedImportConflictLabel(kind, { newLabel, unknownLabel }) {
+    if (kind === 'new') return newLabel;
+    if (kind === 'same') return t`Already installed`;
+    if (kind === 'different') return t`Different installed version`;
+    return unknownLabel !== undefined ? (kind || unknownLabel) : kind;
+}
+
+/**
+ * @param {{ parent: HTMLElement; titleText: string; statusText: string; gap?: string; alignItems?: string; statusFontSize?: string }} options
+ */
+export function appendEmbeddedImportHeader({ parent, titleText, statusText, gap = '0.75rem', alignItems, statusFontSize }) {
+    const header = document.createElement('div');
+    header.style.display = 'flex';
+    header.style.justifyContent = 'space-between';
+    header.style.gap = gap;
+    if (alignItems !== undefined) {
+        header.style.alignItems = alignItems;
+    }
+    parent.append(header);
+
+    const title = appendText(header, 'strong', titleText);
+    title.style.overflowWrap = 'anywhere';
+
+    const status = appendText(header, 'span', statusText);
+    if (statusFontSize !== undefined) {
+        status.style.fontSize = statusFontSize;
+    }
+    status.style.opacity = '0.8';
+    return header;
+}
+
+/**
+ * @template TEntry
+ * @param {TEntry[]} previews
+ * @param {{ getConflictKind: (entry: TEntry) => string; includeSame?: boolean }} options
+ * @returns {boolean}
+ */
+export function hasImportablePreviews(previews, { getConflictKind, includeSame = false }) {
+    return previews.some(entry => {
+        const kind = getConflictKind(entry);
+        return kind === 'new' || kind === 'different' || (includeSame && kind === 'same');
+    });
+}
+
+/**
+ * @template {{ item: { index: number } }} TEntry
+ * @template TDecision
+ * @typedef {{
+ *   previews: TEntry[];
+ *   getConflictKind: (entry: TEntry) => string;
+ *   importAttr: string;
+ *   conflictAttr: string;
+ *   includeSame?: boolean;
+ *   mapDecision: (entry: TEntry, action: 'new' | 'replace' | 'same') => TDecision;
+ * }} CollectImportDecisionOptions
+ */
+
+/**
+ * @template {{ item: { index: number } }} TEntry
+ * @template TDecision
+ * @param {CollectImportDecisionOptions<TEntry, TDecision> & { root: HTMLElement }} options
+ * @returns {TDecision[]}
+ */
+export function collectImportDecisions({ root, previews, getConflictKind, importAttr, conflictAttr, includeSame = false, mapDecision }) {
+    /** @type {TDecision[]} */
+    const decisions = [];
+    for (const entry of previews) {
+        const conflictKind = getConflictKind(entry);
+        if (conflictKind === 'new') {
+            const checkbox = root.querySelector(`[${importAttr}="${entry.item.index}"]`);
+            if (checkbox instanceof HTMLInputElement && checkbox.checked) {
+                decisions.push(mapDecision(entry, 'new'));
+            }
+            continue;
+        }
+        if (conflictKind === 'different') {
+            const select = root.querySelector(`[${conflictAttr}="${entry.item.index}"]`);
+            if (select instanceof HTMLSelectElement && select.value === 'replace') {
+                decisions.push(mapDecision(entry, 'replace'));
+            }
+            continue;
+        }
+        if (includeSame && conflictKind === 'same') {
+            decisions.push(mapDecision(entry, 'same'));
+        }
+    }
+    return decisions;
+}
+
+/**
+ * @template {{ item: { index: number } }} TEntry
+ * @template TDecision
+ * @param {CollectImportDecisionOptions<TEntry, TDecision> & {
+ *   sourceLabel: string;
+ *   buildContent: (previews: TEntry[], sourceLabel: string) => HTMLElement;
+ *   popupClass: string;
+ *   confirmButtonText: string;
+ * }} options
+ * @returns {Promise<TDecision[] | null>}
+ */
+export async function showImportPopup({
+    previews, sourceLabel, buildContent, popupClass, confirmButtonText,
+    getConflictKind, importAttr, conflictAttr, includeSame = false, mapDecision,
+}) {
+    const root = buildContent(previews, sourceLabel);
+    return showEmbeddedImportPopup({
+        root,
+        popupClass,
+        hasImportable: hasImportablePreviews(previews, { getConflictKind, includeSame }),
+        confirmButtonText,
+        collectDecisions: () => collectImportDecisions({
+            root, previews, getConflictKind, importAttr, conflictAttr, includeSame, mapDecision,
+        }),
+    });
+}
+
+/**
+ * @param {unknown} error
+ * @param {{ logMessage: string; title: string }} options
+ */
+export function reportEmbeddedImportError(error, { logMessage, title }) {
+    console.error(logMessage, error);
+    const message = extractErrorText(error) || t`Unknown error`;
+    getToastr().error(message, title);
+}
+
+/**
+ * @template TItem
+ * @typedef {{
+ *   getApi: () => unknown;
+ *   reportError: (error: unknown) => void;
+ *   extensionKey: string;
+ *   reminderPrefix: string;
+ *   prompt: (options: { items: TItem[]; sourceLabel: string; storageKey: string }) => Promise<void>;
+ * }} EmbeddedImportPromptBase
+ */
+
+/**
+ * @template TItem
+ * @typedef {{ embedded: unknown; items: TItem[]; reminderParts: unknown[]; sourceLabel: string }} ResolvedEmbeddedImport
+ */
+
+/**
+ * @template TItem
+ * @param {Pick<EmbeddedImportPromptBase<TItem>, 'getApi' | 'reportError' | 'prompt'>} base
+ * @param {() => ResolvedEmbeddedImport<TItem> | Promise<ResolvedEmbeddedImport<TItem>>} resolve
+ */
+async function runEmbeddedImportPrompt({ getApi, reportError, prompt }, resolve) {
+    try {
+        if (!getApi()) {
+            return;
+        }
+        const { embedded, items, reminderParts, sourceLabel } = await resolve();
+        if (items.length === 0) {
+            return;
+        }
+        const storageKey = buildSkillImportReminderKey([...reminderParts, fnv1aHex(stableStringify(embedded))]);
+        await prompt({ items, sourceLabel, storageKey });
+    } catch (error) {
+        reportError(error);
+    }
+}
+
+/**
+ * @template TItem
+ * @param {EmbeddedImportPromptBase<TItem> & { apiId: string; name: string; preset: any; extractItems: () => TItem[] }} options
+ */
+export async function maybePromptForPresetEmbeddedImport({
+    getApi, reportError, apiId, name, preset, extensionKey, reminderPrefix, extractItems, prompt,
+}) {
+    return runEmbeddedImportPrompt({ getApi, reportError, prompt }, () => ({
+        embedded: preset?.extensions?.tauritavern?.[extensionKey],
+        items: extractItems(),
+        reminderParts: [reminderPrefix, apiId, name],
+        sourceLabel: String(name || t`Imported preset`),
+    }));
+}
+
+/**
+ * @template TItem
+ * @param {EmbeddedImportPromptBase<TItem> & { avatarFileName: string; label: string; loadCharacter: () => Promise<any>; extractItems: (character: any) => TItem[] }} options
+ */
+export async function maybePromptForCharacterEmbeddedImport({
+    getApi, reportError, avatarFileName, label, loadCharacter, extensionKey, reminderPrefix, extractItems, prompt,
+}) {
+    return runEmbeddedImportPrompt({ getApi, reportError, prompt }, async () => {
+        if (typeof loadCharacter !== 'function') {
+            throw new Error('loadCharacter is required');
+        }
+        const character = await loadCharacter();
+        return {
+            embedded: character?.data?.extensions?.tauritavern?.[extensionKey]
+                ?? character?.extensions?.tauritavern?.[extensionKey],
+            items: extractItems(character),
+            reminderParts: [reminderPrefix, avatarFileName],
+            sourceLabel: String(label || character?.name || character?.data?.name || t`Imported character`),
+        };
+    });
 }

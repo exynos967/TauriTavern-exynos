@@ -19,6 +19,7 @@ import {
     textBlock,
 } from './run-detail-text';
 import { textMetricsSummary } from './run-text-metrics';
+import { stringValue } from './run-value-utils';
 import type {
     TimelineDetailAction,
     TimelineDetailBlock,
@@ -233,8 +234,4 @@ function formatTextFileSection(target: FileDetailTarget, file: WorkspaceFile): T
         fields,
         blocks: [textBlock('timelineContent', file.text)],
     };
-}
-
-function stringValue(value: unknown): string {
-    return typeof value === 'string' ? value : '';
 }

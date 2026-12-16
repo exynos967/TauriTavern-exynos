@@ -1,54 +1,41 @@
 // @ts-check
 
 import { t } from '../../i18n.js';
-import { extractErrorText } from '../../util/command-error-utils.js';
 import { sanitizePortableAgentProfile } from '../../tauritavern/agent/agent-profile-portable.js';
 import {
     appendConflictActionRow,
+    appendEmbeddedImportHeader,
     appendText,
     createEmbeddedImportSection,
     createEmbeddedImportShell,
-    fnv1aHex,
+    extractEmbeddedImportItems,
+    getEmbeddedImportApi,
+    getEmbeddedImportConflictLabel,
     getToastr,
+    maybePromptForCharacterEmbeddedImport,
+    maybePromptForPresetEmbeddedImport,
+    reportEmbeddedImportError,
     requireNonEmptyString,
-    showEmbeddedImportPopup,
+    requirePlainObject,
+    showImportPopup,
     stableStringify,
 } from '../agent-skills/embedded-import-shared.js';
-import { buildSkillImportReminderKey, hasSkillImportReminder, setSkillImportReminder } from '../agent-skills/reminders.js';
+import { hasSkillImportReminder, setSkillImportReminder } from '../agent-skills/reminders.js';
 
 const EMBEDDED_PROFILES_VERSION = 1;
-
-/**
- * @param {unknown} value
- * @returns {Record<string, any>}
- */
-function requirePlainObject(value) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error('Embedded Agent Profile payload must be an object');
-    }
-
-    return /** @type {Record<string, any>} */ (value);
-}
+const EMBEDDED_PROFILE_LABEL = 'Agent Profile';
+const EMBEDDED_PROFILE_PAYLOAD_LABEL = 'Embedded Agent Profile payload';
 
 /**
  * @param {unknown} embedded
  */
 function normalizeEmbeddedProfiles(embedded) {
-    if (embedded === null || embedded === undefined) {
-        return [];
-    }
-
-    const payload = requirePlainObject(embedded);
-    if (Number(payload.version) !== EMBEDDED_PROFILES_VERSION) {
-        throw new Error(`Unsupported embedded Agent Profile schema version: ${payload.version}`);
-    }
-    if (!Array.isArray(payload.items)) {
-        throw new Error('Embedded Agent Profile items must be an array');
-    }
-
-    return payload.items.map((item, index) => {
-        const object = requirePlainObject(item);
-        const profile = sanitizePortableAgentProfile(requirePlainObject(object.profile));
+    return extractEmbeddedImportItems(embedded, {
+        label: EMBEDDED_PROFILE_LABEL,
+        version: EMBEDDED_PROFILES_VERSION,
+    }).map((item, index) => {
+        const object = requirePlainObject(item, EMBEDDED_PROFILE_PAYLOAD_LABEL);
+        const profile = sanitizePortableAgentProfile(requirePlainObject(object.profile, EMBEDDED_PROFILE_PAYLOAD_LABEL));
         const id = requireNonEmptyString(profile.id, `items[${index}].profile.id`);
         if (id === 'default-writer') {
             throw new Error('Embedded Agent Profile cannot replace built-in profile: default-writer');
@@ -75,21 +62,11 @@ export function extractCharacterEmbeddedProfiles(character) {
 }
 
 function getAgentProfileApi() {
-    const hostAbi = window.__TAURITAVERN__;
-    if (!hostAbi) {
-        return null;
-    }
-
-    const profileApi = hostAbi.api?.agent?.profiles;
-    if (!profileApi || typeof profileApi !== 'object') {
-        throw new Error('TauriTavern Agent Profile API is not available');
-    }
-
-    if (typeof profileApi.load !== 'function' || typeof profileApi.save !== 'function') {
-        throw new Error('TauriTavern Agent Profile API is incomplete');
-    }
-
-    return profileApi;
+    return getEmbeddedImportApi({
+        select: hostAbi => hostAbi.api?.agent?.profiles,
+        label: EMBEDDED_PROFILE_LABEL,
+        requiredMethods: ['load', 'save'],
+    });
 }
 
 /**
@@ -111,22 +88,6 @@ function profileConflictKind(existing, profile) {
 }
 
 /**
- * @param {string} kind
- */
-function conflictLabel(kind) {
-    if (kind === 'new') {
-        return t`New Agent Profile`;
-    }
-    if (kind === 'same') {
-        return t`Already installed`;
-    }
-    if (kind === 'different') {
-        return t`Different installed version`;
-    }
-    return kind;
-}
-
-/**
  * @param {{ item: any; existing: any; conflictKind: string }[]} previews
  * @param {string} sourceLabel
  */
@@ -142,17 +103,14 @@ function buildPreviewPopupContent(previews, sourceLabel) {
         const section = createEmbeddedImportSection();
         list.append(section);
 
-        const header = document.createElement('div');
-        header.style.display = 'flex';
-        header.style.justifyContent = 'space-between';
-        header.style.gap = '0.75rem';
-        section.append(header);
-
-        const name = appendText(header, 'strong', profileTitle(profile));
-        name.style.overflowWrap = 'anywhere';
-
-        const conflict = appendText(header, 'span', conflictLabel(entry.conflictKind));
-        conflict.style.opacity = '0.8';
+        appendEmbeddedImportHeader({
+            parent: section,
+            titleText: profileTitle(profile),
+            statusText: getEmbeddedImportConflictLabel(entry.conflictKind, {
+                newLabel: t`New Agent Profile`,
+            }),
+            gap: '0.75rem',
+        });
 
         const id = appendText(section, 'div', String(profile.id));
         id.style.fontSize = '0.9em';
@@ -179,53 +137,6 @@ function buildPreviewPopupContent(previews, sourceLabel) {
 }
 
 /**
- * @param {HTMLElement} root
- * @param {{ item: any; existing: any; conflictKind: string }[]} previews
- */
-function collectImportDecisions(root, previews) {
-    const decisions = [];
-    for (const entry of previews) {
-        if (entry.conflictKind === 'new') {
-            const checkbox = root.querySelector(`[data-profile-import-index="${entry.item.index}"]`);
-            if (checkbox instanceof HTMLInputElement && checkbox.checked) {
-                decisions.push(entry.item);
-            }
-            continue;
-        }
-
-        if (entry.conflictKind === 'different') {
-            const select = root.querySelector(`[data-profile-conflict-index="${entry.item.index}"]`);
-            if (select instanceof HTMLSelectElement && select.value === 'replace') {
-                decisions.push(entry.item);
-            }
-        }
-    }
-    return decisions;
-}
-
-/**
- * @param {{ item: any; existing: any; conflictKind: string }[]} previews
- */
-function hasImportablePreviews(previews) {
-    return previews.some(entry => entry.conflictKind === 'new' || entry.conflictKind === 'different');
-}
-
-/**
- * @param {{ item: any; existing: any; conflictKind: string }[]} previews
- * @param {string} sourceLabel
- */
-async function showImportPopup(previews, sourceLabel) {
-    const root = buildPreviewPopupContent(previews, sourceLabel);
-    return showEmbeddedImportPopup({
-        root,
-        popupClass: 'tauritavern-agent-profile-import-popup',
-        hasImportable: hasImportablePreviews(previews),
-        confirmButtonText: t`Import selected Profiles`,
-        collectDecisions: () => collectImportDecisions(root, previews),
-    });
-}
-
-/**
  * @param {{ items: any[]; sourceLabel: string; storageKey: string }} options
  */
 async function previewAndPromptEmbeddedProfiles({ items, sourceLabel, storageKey }) {
@@ -248,7 +159,17 @@ async function previewAndPromptEmbeddedProfiles({ items, sourceLabel, storageKey
         });
     }
 
-    const decisions = await showImportPopup(previews, sourceLabel);
+    const decisions = await showImportPopup({
+        previews,
+        sourceLabel,
+        buildContent: buildPreviewPopupContent,
+        popupClass: 'tauritavern-agent-profile-import-popup',
+        confirmButtonText: t`Import selected Profiles`,
+        getConflictKind: entry => entry.conflictKind,
+        importAttr: 'data-profile-import-index',
+        conflictAttr: 'data-profile-conflict-index',
+        mapDecision: entry => entry.item,
+    });
     if (decisions === null) {
         setSkillImportReminder(storageKey);
         return;
@@ -267,67 +188,42 @@ async function previewAndPromptEmbeddedProfiles({ items, sourceLabel, storageKey
  * @param {unknown} error
  */
 function reportEmbeddedProfileError(error) {
-    console.error('Agent Profile embedded import failed', error);
-    const message = extractErrorText(error) || t`Unknown error`;
-    getToastr().error(message, t`Agent Profile import failed`);
+    reportEmbeddedImportError(error, {
+        logMessage: 'Agent Profile embedded import failed',
+        title: t`Agent Profile import failed`,
+    });
 }
 
 /**
  * @param {{ apiId: string; name: string; preset: any }} options
  */
 export async function maybePromptForPresetEmbeddedProfiles({ apiId, name, preset }) {
-    try {
-        if (!getAgentProfileApi()) {
-            return;
-        }
-
-        const embedded = preset?.extensions?.tauritavern?.agentProfiles;
-        const items = extractPresetEmbeddedProfiles(preset);
-        if (items.length === 0) {
-            return;
-        }
-
-        const hash = fnv1aHex(stableStringify(embedded));
-        const storageKey = buildSkillImportReminderKey(['AlertProfilePreset', apiId, name, hash]);
-        await previewAndPromptEmbeddedProfiles({
-            items,
-            sourceLabel: String(name || t`Imported preset`),
-            storageKey,
-        });
-    } catch (error) {
-        reportEmbeddedProfileError(error);
-    }
+    return maybePromptForPresetEmbeddedImport({
+        getApi: getAgentProfileApi,
+        reportError: reportEmbeddedProfileError,
+        apiId,
+        name,
+        preset,
+        extensionKey: 'agentProfiles',
+        reminderPrefix: 'AlertProfilePreset',
+        extractItems: () => extractPresetEmbeddedProfiles(preset),
+        prompt: previewAndPromptEmbeddedProfiles,
+    });
 }
 
 /**
  * @param {{ avatarFileName: string; label: string; loadCharacter: () => Promise<any> }} options
  */
 export async function maybePromptForCharacterEmbeddedProfiles({ avatarFileName, label, loadCharacter }) {
-    try {
-        if (!getAgentProfileApi()) {
-            return;
-        }
-
-        if (typeof loadCharacter !== 'function') {
-            throw new Error('loadCharacter is required');
-        }
-
-        const character = await loadCharacter();
-        const embedded = character?.data?.extensions?.tauritavern?.agentProfiles
-            ?? character?.extensions?.tauritavern?.agentProfiles;
-        const items = extractCharacterEmbeddedProfiles(character);
-        if (items.length === 0) {
-            return;
-        }
-
-        const hash = fnv1aHex(stableStringify(embedded));
-        const storageKey = buildSkillImportReminderKey(['AlertProfileCharacter', avatarFileName, hash]);
-        await previewAndPromptEmbeddedProfiles({
-            items,
-            sourceLabel: String(label || character?.name || character?.data?.name || t`Imported character`),
-            storageKey,
-        });
-    } catch (error) {
-        reportEmbeddedProfileError(error);
-    }
+    return maybePromptForCharacterEmbeddedImport({
+        getApi: getAgentProfileApi,
+        reportError: reportEmbeddedProfileError,
+        avatarFileName,
+        label,
+        loadCharacter,
+        extensionKey: 'agentProfiles',
+        reminderPrefix: 'AlertProfileCharacter',
+        extractItems: extractCharacterEmbeddedProfiles,
+        prompt: previewAndPromptEmbeddedProfiles,
+    });
 }

@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 
 import { RunRetentionPanel } from './RunRetentionPanel';
+import { formatRunTitle, shortValue } from './run-panel-format';
 import type { RunHistoryController } from './RunHistoryController';
 import type { RunRetentionController } from './RunRetentionController';
 import type { Tr } from './AgentSystemPanelContract';
@@ -10,42 +11,6 @@ export type RunHistoryPanelProps = {
     retention: RunRetentionController;
     tr: Tr;
 };
-
-function stripChatFileName(value: string): string {
-    return value
-        .trim()
-        .replace(/\.(jsonl?|chat)$/i, '');
-}
-
-function shortValue(value: string): string {
-    const text = value.trim();
-    if (text.length <= 14) {
-        return text;
-    }
-    return `${text.slice(0, 10)}...`;
-}
-
-function characterChatTitle(ref: { characterId: string; fileName: string }, tr: Tr): string {
-    const characterId = ref.characterId.trim();
-    const fileName = stripChatFileName(ref.fileName);
-    if (characterId && fileName && characterId !== fileName) {
-        return `${characterId} / ${fileName}`;
-    }
-    return characterId || fileName || tr('runHistoryUnknownChat');
-}
-
-function runTitle(run: TauriTavernAgentRunSummary, tr: Tr): string {
-    const ref = run.chatRef;
-    if (ref.kind === 'character') {
-        return characterChatTitle(ref, tr);
-    }
-    if (ref.kind === 'group') {
-        return ref.chatId
-            ? tr('runHistoryGroupTitle', { id: ref.chatId })
-            : tr('runHistoryUnknownChat');
-    }
-    return run.stableChatId ? shortValue(run.stableChatId) : tr('runHistoryUnknownChat');
-}
 
 function generationLabel(value: string, tr: Tr): string {
     const generationType = value.trim();
@@ -208,7 +173,7 @@ export function RunHistoryPanel({ controller, retention, tr }: RunHistoryPanelPr
                                     </span>
                                     <span className="ttas-run-history-main">
                                         <span className="ttas-run-history-line">
-                                            <strong>{runTitle(run, tr)}</strong>
+                                            <strong>{formatRunTitle(run, tr, { includeChatFileName: true })}</strong>
                                             <em>{chatKindLabel(run, tr)}</em>
                                         </span>
                                         <small>{runSubtitle(run, tr)}</small>

@@ -1,5 +1,7 @@
 // @ts-check
 
+import { isPlainObject } from './api-helpers.js';
+
 export function normalizeAgentRunOptions(value, presentationOverride = undefined) {
     if (value != null && !isPlainObject(value)) {
         throw new Error('agent.options_invalid: options must be an object');
@@ -32,8 +34,4 @@ function normalizeAgentRunPresentation(value) {
         throw new Error('agent.presentation_invalid: presentation must be foreground or background');
     }
     return presentation;
-}
-
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

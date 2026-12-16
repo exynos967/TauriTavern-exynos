@@ -1,3 +1,5 @@
+import { createSillyTavernTranslator } from '../../../tauri/ui/host';
+
 const messages = {
     "builtin": "Built-in tools",
     "evaluateHelp": "Inspect and operate the app, then read back the result.",
@@ -170,14 +172,7 @@ const messages = {
 } as const;
 export type MessageKey = keyof typeof messages;
 export type Tr = (key: MessageKey, params?: Record<string, string | number>) => string;
-type Translate = (fallback: string, key: string) => string;
-// SillyTavern's translate stays the same function for the page's lifetime.
-let translate: Translate | undefined;
-export const tr: Tr = (key, params = {}) => {
-    translate ??= (window as Window & { SillyTavern?: { getContext: () => { translate?: Translate } } }).SillyTavern?.getContext().translate;
-    const text = translate?.(messages[key], `in_app_agent.${key}`) ?? messages[key];
-    return text.replace(/\{(\w+)\}/g, (match, name: string) => name in params ? String(params[name]) : match);
-};
+export const tr: Tr = createSillyTavernTranslator('in_app_agent.', messages);
 export function errorText(error: unknown): string {
     if (error instanceof AggregateError) return error.errors.map(errorText).join('\n');
     if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') return error.message;

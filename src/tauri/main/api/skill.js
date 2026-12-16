@@ -101,14 +101,16 @@ function createSkillApi({
         return scope ? safeInvoke('list_skills', { scope }) : safeInvoke('list_skills');
     }
 
-    async function listFiles(options) {
+    async function invokeSkill(command, options) {
         const name = requireNonEmptyString(options?.name, 'skill name');
         const scope = normalizeSkillScope(options?.scope, 'scope');
-        return safeInvoke('list_skill_files', {
+        return safeInvoke(command, {
             name,
             ...(scope ? { scope } : {}),
         });
     }
+
+    const listFiles = (options) => invokeSkill('list_skill_files', options);
 
     async function pickImportArchive() {
         const inputs = await pickImportArchiveInputs(false);
@@ -189,23 +191,8 @@ function createSkillApi({
         });
     }
 
-    async function exportSkill(options) {
-        const name = requireNonEmptyString(options?.name, 'skill name');
-        const scope = normalizeSkillScope(options?.scope, 'scope');
-        return safeInvoke('export_skill', {
-            name,
-            ...(scope ? { scope } : {}),
-        });
-    }
-
-    async function deleteSkill(options) {
-        const name = requireNonEmptyString(options?.name, 'skill name');
-        const scope = normalizeSkillScope(options?.scope, 'scope');
-        return safeInvoke('delete_skill', {
-            name,
-            ...(scope ? { scope } : {}),
-        });
-    }
+    const exportSkill = (options) => invokeSkill('export_skill', options);
+    const deleteSkill = (options) => invokeSkill('delete_skill', options);
 
     async function move(request) {
         return safeInvoke('move_skill', {

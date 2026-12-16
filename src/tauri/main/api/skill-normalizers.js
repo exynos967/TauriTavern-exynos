@@ -1,29 +1,8 @@
 // @ts-check
 
-/**
- * @param {unknown} value
- * @param {string} label
- */
-export function requireNonEmptyString(value, label) {
-    const resolved = String(value || '').trim();
-    if (!resolved) {
-        throw new Error(`${label} is required`);
-    }
-    return resolved;
-}
+import { requireNonEmptyString, requirePlainObject } from './api-helpers.js';
 
-/**
- * @param {unknown} value
- * @param {string} label
- * @returns {Record<string, any>}
- */
-export function requirePlainObject(value, label) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error(`${label} must be an object`);
-    }
-
-    return /** @type {Record<string, any>} */ (value);
-}
+export { requireNonEmptyString, requirePlainObject };
 
 /**
  * @param {unknown} value
@@ -69,7 +48,7 @@ export function normalizeOptionalNonNegativeInteger(value, label) {
 /**
  * @param {unknown} value
  */
-function normalizeSkillInlineFile(value) {
+export function normalizeSkillInlineFile(value) {
     const file = requirePlainObject(value, 'skill inline file');
     /** @type {Record<string, any>} */
     const output = {
@@ -134,6 +113,7 @@ export function normalizeSkillImportInput(value) {
     }
 
     if (kind === 'archiveBase64') {
+        /** @type {Record<string, any>} */
         const output = {
             kind,
             fileName: requireNonEmptyString(input.fileName, 'skill archive file name'),

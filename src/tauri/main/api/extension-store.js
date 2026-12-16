@@ -5,13 +5,7 @@ import { streamResponse } from '../http-utils.js';
 import { textFragmentsToByteChunks } from '../kernel/utf8.js';
 import { commitBytes } from '../services/files/byte-commit.js';
 import { createByteStreamService } from '../services/files/byte-stream-service.js';
-
-/** @param {unknown} value @param {string} label */
-function requireNonEmptyString(value, label) {
-    const resolved = String(value || '').trim();
-    if (!resolved) throw new Error(`${label} is required`);
-    return resolved;
-}
+import { requireNonEmptyString } from './api-helpers.js';
 
 /** @param {any} options */
 function tableOptions(options) {

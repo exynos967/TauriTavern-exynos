@@ -11,6 +11,7 @@ import {
     normalizeInvocationId,
     TRANSFER_CONTROL_CONTINUATION,
 } from './run-invocation-projector';
+import { stringValue } from './run-value-utils';
 import type {
     TimelineDelegationEdge,
     TimelineDetailTarget,
@@ -294,9 +295,5 @@ function eventBelongsToForegroundChain(
     }
     if (event.type.startsWith('agent_task_') || event.type === 'task_return_completed') return false;
     return foregroundInvocationIds.has(normalizeInvocationId(payload.invocationId));
-}
-
-function stringValue(value: unknown): string {
-    return typeof value === 'string' ? value : '';
 }
 

@@ -20,6 +20,48 @@ export type ProfileSectionProps = {
     tr: Tr;
 };
 
+type CallableAgentMetadataFieldsProps = {
+    draft: AgentSystemPanelSnapshot['draft'];
+    builtin: boolean;
+    controller: AgentSystemPanelController;
+    tr: Tr;
+};
+
+function CallableAgentMetadataFields({ draft, builtin, controller, tr }: CallableAgentMetadataFieldsProps) {
+    return (
+        <div className="ttas-form-grid ttas-delegation-controls">
+            <label className="ttas-field ttas-span-2">
+                <span>{tr('agentFacingDescription')}</span>
+                <textarea
+                    className="text_pole textarea_compact"
+                    rows={4}
+                    value={draft.delegation.descriptionForAgents ?? ''}
+                    disabled={builtin}
+                    placeholder={draft.description ?? ''}
+                    onChange={(event) => controller.setDelegationDescription(event.target.value)}
+                ></textarea>
+                <small className="ttas-field-hint">
+                    <i className="fa-solid fa-circle-info" aria-hidden="true"></i>
+                    <span>{tr('agentFacingDescriptionHint')}</span>
+                </small>
+            </label>
+            <label className="ttas-field ttas-span-2">
+                <span>{tr('allowedCallers')}</span>
+                <input
+                    className="text_pole"
+                    value={draft.delegation.allowedCallersCsv ?? ''}
+                    disabled={builtin}
+                    onChange={(event) => controller.setAllowedCallersCsv(event.target.value)}
+                />
+                <small className="ttas-field-hint">
+                    <i className="fa-solid fa-circle-info" aria-hidden="true"></i>
+                    <span>{tr('allowedCallersHint')}</span>
+                </small>
+            </label>
+        </div>
+    );
+}
+
 export function ProfileMainDelegationSection({ snapshot, controller, tr }: ProfileSectionProps) {
     const { draft } = snapshot;
     const builtin = isBuiltinProfile(draft);
@@ -109,36 +151,7 @@ export function ProfileMainDelegationSection({ snapshot, controller, tr }: Profi
                     </span>
                 </label>
                 {callableHandoffTarget && (
-                    <div className="ttas-form-grid ttas-delegation-controls">
-                        <label className="ttas-field ttas-span-2">
-                            <span>{tr('agentFacingDescription')}</span>
-                            <textarea
-                                className="text_pole textarea_compact"
-                                rows={4}
-                                value={draft.delegation.descriptionForAgents ?? ''}
-                                disabled={builtin}
-                                placeholder={draft.description ?? ''}
-                                onChange={(event) => controller.setDelegationDescription(event.target.value)}
-                            ></textarea>
-                            <small className="ttas-field-hint">
-                                <i className="fa-solid fa-circle-info" aria-hidden="true"></i>
-                                <span>{tr('agentFacingDescriptionHint')}</span>
-                            </small>
-                        </label>
-                        <label className="ttas-field ttas-span-2">
-                            <span>{tr('allowedCallers')}</span>
-                            <input
-                                className="text_pole"
-                                value={draft.delegation.allowedCallersCsv ?? ''}
-                                disabled={builtin}
-                                onChange={(event) => controller.setAllowedCallersCsv(event.target.value)}
-                            />
-                            <small className="ttas-field-hint">
-                                <i className="fa-solid fa-circle-info" aria-hidden="true"></i>
-                                <span>{tr('allowedCallersHint')}</span>
-                            </small>
-                        </label>
-                    </div>
+                    <CallableAgentMetadataFields draft={draft} builtin={builtin} controller={controller} tr={tr} />
                 )}
             </div>
         </div>
@@ -169,36 +182,7 @@ export function ProfileSubAgentAccessSection({ snapshot, controller, tr }: Profi
                     </span>
                 </label>
                 {callableSubAgent && (
-                    <div className="ttas-form-grid ttas-delegation-controls">
-                        <label className="ttas-field ttas-span-2">
-                            <span>{tr('agentFacingDescription')}</span>
-                            <textarea
-                                className="text_pole textarea_compact"
-                                rows={4}
-                                value={draft.delegation.descriptionForAgents ?? ''}
-                                disabled={builtin}
-                                placeholder={draft.description ?? ''}
-                                onChange={(event) => controller.setDelegationDescription(event.target.value)}
-                            ></textarea>
-                            <small className="ttas-field-hint">
-                                <i className="fa-solid fa-circle-info" aria-hidden="true"></i>
-                                <span>{tr('agentFacingDescriptionHint')}</span>
-                            </small>
-                        </label>
-                        <label className="ttas-field ttas-span-2">
-                            <span>{tr('allowedCallers')}</span>
-                            <input
-                                className="text_pole"
-                                value={draft.delegation.allowedCallersCsv ?? ''}
-                                disabled={builtin}
-                                onChange={(event) => controller.setAllowedCallersCsv(event.target.value)}
-                            />
-                            <small className="ttas-field-hint">
-                                <i className="fa-solid fa-circle-info" aria-hidden="true"></i>
-                                <span>{tr('allowedCallersHint')}</span>
-                            </small>
-                        </label>
-                    </div>
+                    <CallableAgentMetadataFields draft={draft} builtin={builtin} controller={controller} tr={tr} />
                 )}
             </div>
         </div>

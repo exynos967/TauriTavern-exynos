@@ -2,6 +2,7 @@ import type { AgentSystemMessageKey, AgentSystemTr } from './i18n';
 import { isPlainObject as plainObject } from './plain-object';
 import type { SubAgentTask, TimelineItem, TimelinePanelStatus } from './RunTimelineContract';
 import { isActiveTaskStatus } from './run-invocation-projector';
+import { stringValue } from './run-value-utils';
 
 export function timelineItemTitle(item: TimelineItem, tr: AgentSystemTr): string {
     return tr(item.titleKey, item.titleParams);
@@ -111,9 +112,5 @@ export function subAgentTaskTone(task: SubAgentTask): string {
     if (task.status === 'cancelled') return 'cancelled';
     if (task.status === 'completed') return 'completed';
     return isActiveTaskStatus(task.status) ? 'running' : 'queued';
-}
-
-function stringValue(value: unknown): string {
-    return typeof value === 'string' ? value : '';
 }
 

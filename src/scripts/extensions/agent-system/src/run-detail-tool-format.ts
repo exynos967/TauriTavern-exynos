@@ -9,6 +9,7 @@ import {
 } from './run-detail-text';
 import { displayToolLabel, displayToolName, nativeToolName } from './run-tool-labels';
 import { textMetricsSummary } from './run-text-metrics';
+import { firstString, isPrimitive, stringValue } from './run-value-utils';
 import type {
     TimelineDetailBlock,
     TimelineDetailField,
@@ -180,16 +181,4 @@ function primitiveText(value: string | number | boolean): string {
 function positiveNumber(value: unknown): number | null {
     const number = Number(value);
     return Number.isFinite(number) && number > 0 ? number : null;
-}
-
-function firstString(...values: unknown[]): string {
-    return values.map(stringValue).find(Boolean) ?? '';
-}
-
-function stringValue(value: unknown): string {
-    return typeof value === 'string' ? value : '';
-}
-
-function isPrimitive(value: unknown): value is string | number | boolean {
-    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
 }

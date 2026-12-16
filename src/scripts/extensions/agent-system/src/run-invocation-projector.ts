@@ -1,5 +1,6 @@
 import type { SubAgentTask, TimelineDelegationEdge, TimelineProjection } from './RunTimelineContract';
 import { isPlainObject as plainObject } from './plain-object';
+import { scalarText } from './run-value-utils';
 
 const ROOT_INVOCATION_ID = 'inv_root';
 export const RETURN_TO_PARENT_CONTINUATION = 'return_to_parent';
@@ -65,7 +66,7 @@ export function eventBelongsToInvocation(event: TauriTavernAgentRunEvent, invoca
 }
 
 export function normalizeInvocationId(value: unknown): string {
-    return stringValue(value).trim() || ROOT_INVOCATION_ID;
+    return scalarText(value).trim() || ROOT_INVOCATION_ID;
 }
 
 export function isRootInvocation(value: unknown): boolean {
@@ -86,19 +87,13 @@ function eventBelongsToCanonicalScope(payload: Record<string, unknown>, invocati
     if (!scope) {
         return null;
     }
-    const scopeInvocationId = stringValue(scope.invocationId).trim();
+    const scopeInvocationId = scalarText(scope.invocationId).trim();
     const relatedInvocationIds = Array.isArray(scope.relatedInvocationIds)
-        ? scope.relatedInvocationIds.map((value) => stringValue(value).trim()).filter(Boolean)
+        ? scope.relatedInvocationIds.map((value) => scalarText(value).trim()).filter(Boolean)
         : null;
     if (!scopeInvocationId && relatedInvocationIds == null) {
         return null;
     }
     return (scopeInvocationId ? normalizeInvocationId(scopeInvocationId) === invocationId : false)
         || (relatedInvocationIds || []).some((value) => normalizeInvocationId(value) === invocationId);
-}
-
-function stringValue(value: unknown): string {
-    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-        ? String(value)
-        : '';
 }

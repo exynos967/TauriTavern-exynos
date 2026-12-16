@@ -1,3 +1,4 @@
+import { createExternalStore } from '../../../tauri/ui/mount';
 import { DEFAULT_PROFILE_ID } from './constants';
 import { errorText, prettyJson } from './host-api';
 import { loadAgentSystemProfileRuntime } from './AgentSystemProfileRuntime';
@@ -54,10 +55,9 @@ export type AgentSystemPanelController = AgentSystemPanelSession
 
 /** Mount-local panel state; dispose blocks every late completion and subscription. */
 export function createAgentSystemPanelController(deps: AgentSystemPanelControllerDeps): AgentSystemPanelController {
-    let snapshot = createInitialPanelSnapshot();
-    const listeners = new Set<() => void>();
+    const store = createExternalStore(createInitialPanelSnapshot());
+    const { getSnapshot, isDisposed, patch } = store;
     const unsubscribes: Array<() => void> = [];
-    let disposed = false;
     let initPromise: Promise<void> | null = null;
     let lastLoadedProfileJson = prettyJson(defaultProfile());
     let profileSelectionToken = 0;
@@ -69,18 +69,8 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
         unsubscribes.splice(0).forEach((unsubscribe) => unsubscribe());
     }
 
-    function patch(patchValue: Partial<AgentSystemPanelSnapshot>): void {
-        if (disposed) {
-            return;
-        }
-        snapshot = { ...snapshot, ...patchValue };
-        for (const listener of listeners) {
-            listener();
-        }
-    }
-
     function reportError(error: unknown): void {
-        if (disposed) {
+        if (isDisposed()) {
             return;
         }
         const message = errorText(error);
@@ -92,7 +82,7 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
         try {
             return await operation();
         } catch (error) {
-            if (snapshot.error !== errorText(error)) {
+            if (getSnapshot().error !== errorText(error)) {
                 reportError(error);
             }
             throw error;
@@ -116,21 +106,21 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
     }
 
     async function saveSettingsPatch(patchValue: Partial<AgentSystemSettings>): Promise<void> {
-        const settings = await deps.patchSettings(snapshot.settings, patchValue);
+        const settings = await deps.patchSettings(getSnapshot().settings, patchValue);
         patch({ settings });
     }
 
     function profileExists(profileId: string): boolean {
-        return snapshot.profiles.some((profile) => profile.id === profileId);
+        return getSnapshot().profiles.some((profile) => profile.id === profileId);
     }
 
     function profileIsDirectRunnable(profileId: string): boolean {
-        const profile = snapshot.profiles.find((item) => item.id === profileId);
+        const profile = getSnapshot().profiles.find((item) => item.id === profileId);
         return Boolean(profile && profile.directRunnable !== false);
     }
 
     function catalogToolIds(): string[] {
-        return snapshot.toolItems.map((tool) => tool.id);
+        return getSnapshot().toolItems.map((tool) => tool.id);
     }
 
     function toolIdsForDraft(
@@ -150,7 +140,7 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
     function seedMainAgentPresentation(draft: AgentProfileDraft): void {
         rememberMainAgentPresentation(
             mainAgentPresentationByProfileId,
-            profilePresentationMemoryKey(draft.id, snapshot.editingProfileId),
+            profilePresentationMemoryKey(draft.id, getSnapshot().editingProfileId),
             draft.run.presentation || 'foreground',
         );
     }
@@ -178,34 +168,36 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
         if (selectionToken !== profileSelectionToken) {
             return false;
         }
-        return profileId === null || snapshot.editingProfileId === profileId;
+        return profileId === null || getSnapshot().editingProfileId === profileId;
     }
 
     async function refreshProfileRuntimeState(profileId: string, selectionToken: number): Promise<void> {
         const runtime = await loadAgentSystemProfileRuntime(deps.getProfilesApi(), profileId);
-        if (!disposed && isCurrentProfileSelection(selectionToken, profileId)) patch(runtime);
+        if (!isDisposed() && isCurrentProfileSelection(selectionToken, profileId)) patch(runtime);
     }
 
     async function refreshCurrentProfileRuntimeState(): Promise<void> {
-        if (!isProfileRuntimeStateCurrent(snapshot.draft, snapshot.profileRuntimeStateJson)) {
+        const current = getSnapshot();
+        if (!isProfileRuntimeStateCurrent(current.draft, current.profileRuntimeStateJson)) {
             return;
         }
-        const profileId = snapshot.editingProfileId || DEFAULT_PROFILE_ID;
+        const profileId = current.editingProfileId || DEFAULT_PROFILE_ID;
         const selectionToken = profileSelectionToken;
         await refreshProfileRuntimeState(profileId, selectionToken);
     }
 
     async function refreshToolCatalog(): Promise<void> {
         const result = await deps.listTools({ context: 'chat' });
-        if (disposed) {
+        if (isDisposed()) {
             return;
         }
-        const toolIds = toolIdsForDraft(snapshot.draft, result.tools);
+        const current = getSnapshot();
+        const toolIds = toolIdsForDraft(current.draft, result.tools);
         patch({
             toolItems: result.tools,
             toolCatalogDiagnostics: result.diagnostics,
             toolIds,
-            selectedToolId: toolIds.includes(snapshot.selectedToolId) ? snapshot.selectedToolId : (toolIds[0] ?? ''),
+            selectedToolId: toolIds.includes(current.selectedToolId) ? current.selectedToolId : (toolIds[0] ?? ''),
         });
     }
 
@@ -226,8 +218,9 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
     }
 
     async function normalizeProfileSelections(): Promise<void> {
-        const activeProfileId = (snapshot.settings.activeProfileId || DEFAULT_PROFILE_ID).trim() || DEFAULT_PROFILE_ID;
-        const editingProfileId = (snapshot.settings.editingProfileId || activeProfileId).trim() || activeProfileId;
+        const { settings } = getSnapshot();
+        const activeProfileId = (settings.activeProfileId || DEFAULT_PROFILE_ID).trim() || DEFAULT_PROFILE_ID;
+        const editingProfileId = (settings.editingProfileId || activeProfileId).trim() || activeProfileId;
         const patchValue: Partial<AgentSystemSettings> = {};
         const activeProfileNeedsReset = !profileIsDirectRunnable(activeProfileId);
         if (activeProfileNeedsReset) {
@@ -248,7 +241,7 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
         const id = profileId || DEFAULT_PROFILE_ID;
         const selectionToken = ++profileSelectionToken;
         const result = await deps.getProfilesApi().load({ profileId: id });
-        if (disposed || !isCurrentProfileSelection(selectionToken)) {
+        if (isDisposed() || !isCurrentProfileSelection(selectionToken)) {
             return;
         }
         if (!result?.profile) {
@@ -259,14 +252,14 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
         seedMainAgentPresentation(draft);
         if (options.persistEditing !== false) {
             const persist: Promise<void> = profileSelectionSettingsQueue.then(async () => {
-                if (disposed || !isCurrentProfileSelection(selectionToken)) {
+                if (isDisposed() || !isCurrentProfileSelection(selectionToken)) {
                     return;
                 }
                 await saveSettingsPatch({ editingProfileId: id });
             });
             profileSelectionSettingsQueue = persist.then<void, void>(() => undefined, () => undefined);
             await persist;
-            if (disposed || !isCurrentProfileSelection(selectionToken)) {
+            if (isDisposed() || !isCurrentProfileSelection(selectionToken)) {
                 return;
             }
         }
@@ -275,7 +268,7 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
             editingProfileId: id,
             externalProfileChangePending: false,
             draft,
-            toolIds: toolIdsForDraft(draft, snapshot.toolItems),
+            toolIds: toolIdsForDraft(draft, getSnapshot().toolItems),
             ...editModeSyncPatch(draft),
             draftJson: prettyJson(normalizeProfileForSave(draft)),
             ...clearedRuntimeState(),
@@ -285,20 +278,21 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
     }
 
     function currentProfileDraftHasUnsavedChanges(): boolean {
-        return prettyJson(normalizeProfileForSave(snapshot.draft)) !== lastLoadedProfileJson;
+        return prettyJson(normalizeProfileForSave(getSnapshot().draft)) !== lastLoadedProfileJson;
     }
 
     async function handleProfilesChanged(): Promise<void> {
-        if (!snapshot.initialized || snapshot.saving) {
+        const current = getSnapshot();
+        if (!current.initialized || current.saving) {
             return;
         }
         await persistence.refreshProfiles({ repairListIssues: false });
-        if (disposed) {
+        if (isDisposed()) {
             return;
         }
-        const profileId = snapshot.editingProfileId || DEFAULT_PROFILE_ID;
+        const profileId = getSnapshot().editingProfileId || DEFAULT_PROFILE_ID;
         const result = await deps.getProfilesApi().load({ profileId });
-        if (disposed) {
+        if (isDisposed()) {
             return;
         }
         const loadedProfileJson = result?.profile
@@ -306,7 +300,7 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
             : null;
         if (currentProfileDraftHasUnsavedChanges()) {
             if (lastLoadedProfileJson && loadedProfileJson !== lastLoadedProfileJson) {
-                if (!snapshot.externalProfileChangePending) {
+                if (!getSnapshot().externalProfileChangePending) {
                     deps.notifyWarning(deps.tr('agentProfileExternalChangePending'));
                 }
                 patch({ externalProfileChangePending: true });
@@ -321,18 +315,19 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
     }
 
     async function handleModelTargetsChanged(): Promise<void> {
-        if (!snapshot.initialized) {
+        if (!getSnapshot().initialized) {
             return;
         }
         refreshModelTargets();
-        if (disposed || snapshot.saving) {
+        if (isDisposed() || getSnapshot().saving) {
             return;
         }
         await refreshCurrentProfileRuntimeState();
     }
 
     async function handleLlmConnectionsChanged(): Promise<void> {
-        if (!snapshot.initialized || snapshot.saving) {
+        const current = getSnapshot();
+        if (!current.initialized || current.saving) {
             return;
         }
         await refreshCurrentProfileRuntimeState();
@@ -340,9 +335,9 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
 
     const persistence = createAgentSystemPanelPersistence({
         deps,
-        getSnapshot: () => snapshot,
+        getSnapshot,
         commit: patch,
-        isDisposed: () => disposed,
+        isDisposed,
         saveSettingsPatch,
         selectProfile,
         reportError,
@@ -350,13 +345,13 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
 
     const draftEditorContext: AgentSystemDraftEditorContext = {
         deps,
-        getSnapshot: () => snapshot,
+        getSnapshot,
         commit: patch,
-        isDisposed: () => disposed,
+        isDisposed,
         presentationMemory: mainAgentPresentationByProfileId,
         seedMainAgentPresentation,
         editModeSyncPatch,
-        toolIdsForDraft: draft => toolIdsForDraft(draft, snapshot.toolItems),
+        toolIdsForDraft: draft => toolIdsForDraft(draft, getSnapshot().toolItems),
         catalogToolIds,
         clearedRuntimeState,
         bumpProfileSelectionToken: () => {
@@ -373,27 +368,27 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
             patch({ loading: true });
             try {
                 let settings = await deps.loadSettings();
-                if (disposed) {
+                if (isDisposed()) {
                     return;
                 }
                 if (!PANEL_TABS.some((tab) => tab.id === settings.activeTab)) {
                     settings = await deps.patchSettings(settings, { activeTab: 'profiles' });
-                    if (disposed) {
+                    if (isDisposed()) {
                         return;
                     }
                 }
                 patch({ settings });
                 await persistence.refreshProfiles();
-                if (disposed) {
+                if (isDisposed()) {
                     return;
                 }
                 await normalizeProfileSelections();
-                if (disposed) {
+                if (isDisposed()) {
                     return;
                 }
-                const editingProfileId = snapshot.settings.editingProfileId || DEFAULT_PROFILE_ID;
+                const editingProfileId = getSnapshot().settings.editingProfileId || DEFAULT_PROFILE_ID;
                 await selectProfile(editingProfileId, { persistEditing: false });
-                if (disposed) {
+                if (isDisposed()) {
                     return;
                 }
                 // Subscribe only after initialization so a panel closed while
@@ -408,7 +403,7 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
                     runEventTask(handleLlmConnectionsChanged);
                 }));
                 patch({ initialized: true });
-                if (snapshot.settings.activeTab === 'runs') {
+                if (getSnapshot().settings.activeTab === 'runs') {
                     deps.onRunsTabActivated();
                 }
                 await Promise.all([
@@ -421,7 +416,7 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
                 reportError(error);
                 throw error;
             } finally {
-                if (!disposed) {
+                if (!isDisposed()) {
                     patch({ loading: false });
                 }
             }
@@ -430,22 +425,16 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
     }
 
     function dispose(): void {
-        if (disposed) {
+        if (isDisposed()) {
             return;
         }
-        disposed = true;
+        store.dispose();
         unsubscribeAll();
-        listeners.clear();
     }
 
     return {
-        getSnapshot: () => snapshot,
-        subscribe(listener) {
-            listeners.add(listener);
-            return () => {
-                listeners.delete(listener);
-            };
-        },
+        getSnapshot,
+        subscribe: store.subscribe,
         init,
         dispose,
         setActiveProfile(profileId: string): Promise<void> {
@@ -462,9 +451,9 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
         },
         setTab(tab: string): Promise<void> {
             return execute(async () => {
-                const previousTab = snapshot.settings.activeTab;
+                const previousTab = getSnapshot().settings.activeTab;
                 await saveSettingsPatch({ activeTab: tab });
-                if (disposed) {
+                if (isDisposed()) {
                     return;
                 }
                 if (tab === 'runs' && previousTab !== 'runs') {
@@ -477,12 +466,13 @@ export function createAgentSystemPanelController(deps: AgentSystemPanelControlle
             patch({ profileEditMode: mode, activeProfileSectionId: firstProfileSectionIdForMode(mode) });
         },
         scrollToProfileSection(sectionId: AgentProfileSectionId): void {
-            if (!profileSectionsForMode(snapshot.profileEditMode).some((section) => section.id === sectionId)) {
+            const current = getSnapshot();
+            if (!profileSectionsForMode(current.profileEditMode).some((section) => section.id === sectionId)) {
                 throw new Error(`Unknown Agent profile section: ${sectionId}`);
             }
             patch({
                 activeProfileSectionId: sectionId,
-                profileSectionScrollRequest: snapshot.profileSectionScrollRequest + 1,
+                profileSectionScrollRequest: current.profileSectionScrollRequest + 1,
             });
         },
         ...draftEditor,

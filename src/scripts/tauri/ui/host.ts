@@ -47,9 +47,14 @@ export function requireSillyTavernContext<T = Record<string, unknown>>(
     return context;
 }
 
+type SillyTavernTranslate = (fallback: string, key: string) => string;
+
+export type TemplateParamValue = string | number | boolean | null | undefined;
+export type TemplateParams = Readonly<Record<string, TemplateParamValue>>;
+
 export function formatTemplate(
     message: string,
-    params?: Readonly<Record<string, string | number>>,
+    params?: TemplateParams,
 ): string {
     if (!params) {
         return message;
@@ -57,6 +62,25 @@ export function formatTemplate(
     return message.replace(/\{(\w+)\}/g, (match, name: string) => (
         Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match
     ));
+}
+
+export function createSillyTavernTranslator<TMessages extends Readonly<Record<string, string>>>(
+    prefix: string,
+    messages: TMessages,
+): (key: keyof TMessages & string, params?: TemplateParams) => string {
+    // SillyTavern's translate stays the same function for the page's lifetime.
+    let translate: SillyTavernTranslate | undefined;
+    return (key, params) => {
+        const fallback = messages[key] ?? '';
+        if (translate === undefined && typeof window !== 'undefined') {
+            const candidate = getSillyTavernContext<{ translate?: SillyTavernTranslate }>()?.translate;
+            if (typeof candidate === 'function') {
+                translate = candidate;
+            }
+        }
+        const message = translate ? (translate(fallback, `${prefix}${key}`) ?? fallback) : fallback;
+        return formatTemplate(message, params);
+    };
 }
 
 export function errorText(error: unknown, fallback = 'Unknown error'): string {

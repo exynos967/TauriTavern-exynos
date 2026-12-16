@@ -1,4 +1,4 @@
-import { createExternalStore } from './external-store';
+import { createExternalStore } from '../../../tauri/ui/mount';
 import { errorText } from './host-api';
 import { translateAgentSystem as tr } from './i18n';
 import type { Tr } from './AgentSystemPanelContract';
@@ -119,7 +119,7 @@ export function createRunRetentionController(deps: RunRetentionControllerDeps): 
         },
         plan: null,
     });
-    const { commit, getSnapshot } = store;
+    const { patch: commit, getSnapshot } = store;
 
     function applyRetention(retention: TauriTavernAgentRunRetentionSettings): void {
         commit({ retention, draft: { ...retention }, plan: null });

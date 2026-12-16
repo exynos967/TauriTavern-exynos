@@ -13,6 +13,7 @@ import {
     isAutoCommitTextPath,
 } from './agent-chat-message.js';
 import { CHAT_COMMIT_REASON } from '../../../scripts/chat-payload-transport.js';
+import { reportAsyncError } from './api-helpers.js';
 
 // The chat preview of a foreground run's live write_file content, on the commit bridge state.
 
@@ -204,10 +205,4 @@ export function stopLiveProjection(state) {
     }
     cancelPendingLiveWriteFrame(state);
     endLiveWrite(state);
-}
-
-function reportAsyncError(error) {
-    queueMicrotask(() => {
-        throw error;
-    });
 }

@@ -2,6 +2,7 @@ import { DEFAULT_PROFILE_ID } from './constants';
 import { clone, requireSillyTavernContext, requireSkillApi } from './host-api';
 import { translateAgentSystem as tr } from './i18n';
 import { requirePlainObject } from './plain-object';
+import { scalarText } from './run-value-utils';
 import { skillScopeLabel } from './skill-scope';
 import type {
     EmbeddedAssetsRead,
@@ -79,6 +80,20 @@ type CharacterTarget = {
 
 type ResolvedTarget = PresetTarget | CharacterTarget;
 
+type EmbeddedPackageByField = {
+    agentProfiles: EmbeddedProfilePackage;
+    skills: EmbeddedSkillPackage;
+};
+
+type EmbeddedPackageField = keyof EmbeddedPackageByField;
+
+const EMBEDDED_PACKAGE_READERS: {
+    readonly [K in EmbeddedPackageField]: (existing: unknown) => EmbeddedPackageByField[K];
+} = {
+    agentProfiles: readEmbeddedProfilePackage,
+    skills: readEmbeddedSkillPackage,
+};
+
 function requirePresetTarget(target: { apiId?: string; name?: string }): PresetTarget {
     const context = requireSillyTavernContext() as EmbeddedAssetsHostContext;
     const apiId = target.apiId?.trim() ?? '';
@@ -92,8 +107,8 @@ function requirePresetTarget(target: { apiId?: string; name?: string }): PresetT
         return requirePresetByName({ apiId, name, presetManager });
     }
 
-    const selectedValue = stringValue(presetManager.getSelectedPreset?.()).trim();
-    const selectedName = stringValue(presetManager.getSelectedPresetName?.()).trim();
+    const selectedValue = scalarText(presetManager.getSelectedPreset?.()).trim();
+    const selectedName = scalarText(presetManager.getSelectedPresetName?.()).trim();
     if (selectedValue === 'gui') {
         throw new Error(tr('presetMustBeSaved'));
     }
@@ -122,7 +137,7 @@ function requirePresetByName(input: { apiId: string; name: string; presetManager
 
 function requireCharacterTarget(): CharacterTarget {
     const context = requireSillyTavernContext() as EmbeddedAssetsHostContext;
-    const characterId = stringValue(context.characterId);
+    const characterId = scalarText(context.characterId);
     const characters = context.characters as Record<string, EmbeddedCharacter> | undefined;
     const character = characters?.[characterId];
     if (!character) {
@@ -198,7 +213,7 @@ function targetSummary(target: ResolvedTarget): EmbeddedAssetTargetSummary {
     return {
         kind: target.kind,
         characterId: target.characterId,
-        name: stringValue(target.character.name).trim() || characterAvatarFileName(target.character),
+        name: scalarText(target.character.name).trim() || characterAvatarFileName(target.character),
         subtitle: characterAvatarFileName(target.character),
     };
 }
@@ -252,24 +267,17 @@ function removeSkill(packageValue: EmbeddedSkillPackage, skillName: string): Emb
     return packageValue;
 }
 
-function readProfilePackage(target: ResolvedTarget): EmbeddedProfilePackage {
-    if (target.kind === TARGET_KIND.PRESET) {
-        return readEmbeddedProfilePackage(target.presetManager.readPresetExtensionField({
+function readPackage<K extends EmbeddedPackageField>(
+    target: ResolvedTarget,
+    field: K,
+): EmbeddedPackageByField[K] {
+    const raw = target.kind === TARGET_KIND.PRESET
+        ? target.presetManager.readPresetExtensionField({
             name: target.name,
-            path: 'tauritavern.agentProfiles',
-        }));
-    }
-    return readEmbeddedProfilePackage(target.character?.data?.extensions?.tauritavern?.agentProfiles);
-}
-
-function readSkillPackage(target: ResolvedTarget): EmbeddedSkillPackage {
-    if (target.kind === TARGET_KIND.PRESET) {
-        return readEmbeddedSkillPackage(target.presetManager.readPresetExtensionField({
-            name: target.name,
-            path: 'tauritavern.skills',
-        }));
-    }
-    return readEmbeddedSkillPackage(target.character?.data?.extensions?.tauritavern?.skills);
+            path: `tauritavern.${field}`,
+        })
+        : target.character?.data?.extensions?.tauritavern?.[field];
+    return EMBEDDED_PACKAGE_READERS[field](raw);
 }
 
 function findCharacterJsonDataField(): HTMLInputElement | null {
@@ -338,43 +346,35 @@ async function writeCharacterTauriTavernPatch(target: CharacterTarget, patch: Re
     }
 }
 
-async function writeProfiles(target: ResolvedTarget, packageValue: EmbeddedProfilePackage): Promise<void> {
+async function writePackage<K extends EmbeddedPackageField>(
+    target: ResolvedTarget,
+    field: K,
+    packageValue: EmbeddedPackageByField[K],
+): Promise<void> {
     if (target.kind === TARGET_KIND.PRESET) {
         await target.presetManager.writePresetExtensionField({
             name: target.name,
-            path: 'tauritavern.agentProfiles',
+            path: `tauritavern.${field}`,
             value: packageValue,
         });
         return;
     }
-    await writeCharacterTauriTavernPatch(target, { agentProfiles: packageValue });
-}
-
-async function writeSkills(target: ResolvedTarget, packageValue: EmbeddedSkillPackage): Promise<void> {
-    if (target.kind === TARGET_KIND.PRESET) {
-        await target.presetManager.writePresetExtensionField({
-            name: target.name,
-            path: 'tauritavern.skills',
-            value: packageValue,
-        });
-        return;
-    }
-    await writeCharacterTauriTavernPatch(target, { skills: packageValue });
+    await writeCharacterTauriTavernPatch(target, { [field]: packageValue });
 }
 
 export function readEmbeddedAssets(targetInput: EmbeddedAssetTargetInput): EmbeddedAssetsRead {
     const target = resolveTarget(targetInput);
     return {
         target: targetSummary(target),
-        profiles: readProfilePackage(target).items.map(embeddedProfileSummary),
-        skills: readSkillPackage(target).items.map(embeddedSkillSummary),
+        profiles: readPackage(target, 'agentProfiles').items.map(embeddedProfileSummary),
+        skills: readPackage(target, 'skills').items.map(embeddedSkillSummary),
     };
 }
 
 export async function embedProfile(targetInput: EmbeddedAssetTargetInput, profile: unknown): Promise<void> {
     const target = resolveTarget(targetInput);
-    const next = upsertProfile(readProfilePackage(target), profile);
-    await writeProfiles(target, next);
+    const next = upsertProfile(readPackage(target, 'agentProfiles'), profile);
+    await writePackage(target, 'agentProfiles', next);
 }
 
 export async function embedSkill(
@@ -382,32 +382,32 @@ export async function embedSkill(
     skillRef: { scope: TauriTavernSkillScope; name: string },
 ): Promise<void> {
     const target = resolveTarget(targetInput);
-    const next = upsertSkill(readSkillPackage(target), await buildEmbeddedSkillItem(skillRef));
-    await writeSkills(target, next);
+    const next = upsertSkill(readPackage(target, 'skills'), await buildEmbeddedSkillItem(skillRef));
+    await writePackage(target, 'skills', next);
 }
 
 export async function embedSkillForScope(scope: TauriTavernSkillScope, skillName: string): Promise<void> {
     const target = resolveScopeTarget(scope);
-    const next = upsertSkill(readSkillPackage(target), await buildEmbeddedSkillItem({
+    const next = upsertSkill(readPackage(target, 'skills'), await buildEmbeddedSkillItem({
         scope,
         name: skillName,
     }));
-    await writeSkills(target, next);
+    await writePackage(target, 'skills', next);
 }
 
 export async function removeEmbeddedProfile(targetInput: EmbeddedAssetTargetInput, profileId: string): Promise<void> {
     const target = resolveTarget(targetInput);
-    await writeProfiles(target, removeProfile(readProfilePackage(target), profileId));
+    await writePackage(target, 'agentProfiles', removeProfile(readPackage(target, 'agentProfiles'), profileId));
 }
 
 export async function removeEmbeddedSkill(targetInput: EmbeddedAssetTargetInput, skillName: string): Promise<void> {
     const target = resolveTarget(targetInput);
-    await writeSkills(target, removeSkill(readSkillPackage(target), skillName));
+    await writePackage(target, 'skills', removeSkill(readPackage(target, 'skills'), skillName));
 }
 
 export async function removeEmbeddedSkillForScope(scope: TauriTavernSkillScope, skillName: string): Promise<void> {
     const target = resolveScopeTarget(scope);
-    await writeSkills(target, removeSkill(readSkillPackage(target), skillName));
+    await writePackage(target, 'skills', removeSkill(readPackage(target, 'skills'), skillName));
 }
 
 async function buildEmbeddedSkillItem(
@@ -428,10 +428,4 @@ async function buildEmbeddedSkillItem(
         contentBase64: payload.contentBase64,
         sha256: payload.sha256,
     };
-}
-
-function stringValue(value: unknown): string {
-    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-        ? String(value)
-        : '';
 }

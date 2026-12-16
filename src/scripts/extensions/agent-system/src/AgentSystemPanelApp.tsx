@@ -38,11 +38,38 @@ export type AgentSystemPanelAppProps = {
     onRequestClose: () => void;
 };
 
+type ActiveProfileFieldProps = {
+    className: string;
+    value: string;
+    profiles: readonly TauriTavernAgentProfileSummary[];
+    onChange: (profileId: string) => void;
+    tr: Tr;
+};
+
+function ActiveProfileField({ className, value, profiles, onChange, tr }: ActiveProfileFieldProps) {
+    return (
+        <label className={className}>
+            <span>{tr('activeProfile')}</span>
+            <select
+                value={value}
+                onChange={(event) => onChange(event.target.value)}
+            >
+                {profiles.map((profile) => (
+                    <option key={profile.id} value={profile.id}>{profile.displayName || profile.id}</option>
+                ))}
+            </select>
+        </label>
+    );
+}
+
 export function AgentSystemPanelApp({ controller, runHistory, runRetention, tr, onRequestClose }: AgentSystemPanelAppProps) {
     const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
     const { draft, settings, profiles } = snapshot;
     const activeProfileId = activeProfileIdOf(settings);
     const runnableProfiles = activeProfileOptions(profiles);
+    const handleActiveProfileChange = (profileId: string): void => {
+        void controller.setActiveProfile(profileId);
+    };
     const builtin = isBuiltinProfile(draft);
     const visibleSections = profileSectionsForMode(snapshot.profileEditMode);
     const stats = profileStatsView({
@@ -113,17 +140,13 @@ export function AgentSystemPanelApp({ controller, runHistory, runRetention, tr, 
                                         <h4>{tr('profiles')}</h4>
                                         <span>{tr('profileCount', { count: profiles.length })}</span>
                                     </div>
-                                    <label className="ttas-field ttas-side-active-profile">
-                                        <span>{tr('activeProfile')}</span>
-                                        <select
-                                            value={activeProfileId}
-                                            onChange={(event) => void controller.setActiveProfile(event.target.value)}
-                                        >
-                                            {runnableProfiles.map((profile) => (
-                                                <option key={profile.id} value={profile.id}>{profile.displayName || profile.id}</option>
-                                            ))}
-                                        </select>
-                                    </label>
+                                    <ActiveProfileField
+                                        className="ttas-field ttas-side-active-profile"
+                                        value={activeProfileId}
+                                        profiles={runnableProfiles}
+                                        onChange={handleActiveProfileChange}
+                                        tr={tr}
+                                    />
                                     {profiles.map((profile) => (
                                         <button
                                             key={profile.id}
@@ -172,17 +195,13 @@ export function AgentSystemPanelApp({ controller, runHistory, runRetention, tr, 
                                                 ))}
                                             </select>
                                         </label>
-                                        <label className="ttas-field">
-                                            <span>{tr('activeProfile')}</span>
-                                            <select
-                                                value={activeProfileId}
-                                                onChange={(event) => void controller.setActiveProfile(event.target.value)}
-                                            >
-                                                {runnableProfiles.map((profile) => (
-                                                    <option key={profile.id} value={profile.id}>{profile.displayName || profile.id}</option>
-                                                ))}
-                                            </select>
-                                        </label>
+                                        <ActiveProfileField
+                                            className="ttas-field"
+                                            value={activeProfileId}
+                                            profiles={runnableProfiles}
+                                            onChange={handleActiveProfileChange}
+                                            tr={tr}
+                                        />
                                     </div>
 
                                     <div className="ttas-editor-hero">

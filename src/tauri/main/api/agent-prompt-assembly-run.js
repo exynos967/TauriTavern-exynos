@@ -1,5 +1,13 @@
 // @ts-check
 
+import {
+    createActionHandle,
+    isPlainObject,
+    normalizeGenerationType,
+    normalizeOptionalString,
+    requireNonEmptyString,
+    requirePlainObject,
+} from './api-helpers.js';
 import { buildPromptAssemblySnapshot } from './agent-prompt-assembly.js';
 import { materializeCurrentPromptSnapshot } from './agent-prompt-snapshot.js';
 
@@ -7,18 +15,16 @@ import { materializeCurrentPromptSnapshot } from './agent-prompt-snapshot.js';
  * @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps
  */
 export function createPromptAssemblyApi({ safeInvoke }) {
+    const profileHandle = createActionHandle(safeInvoke, 'agent_profile_handle');
+
     async function prepare(input = {}) {
         const dto = normalizePreparePromptAssemblyInput(input);
-        return safeInvoke('agent_profile_handle', {
-            request: { action: 'prepare_prompt_assembly', dto },
-        });
+        return profileHandle('prepare_prompt_assembly', dto);
     }
 
     async function buildCurrentModelConnectionSnapshot(input = {}) {
         const dto = normalizeBuildCurrentModelConnectionSnapshotInput(input);
-        const result = await safeInvoke('agent_profile_handle', {
-            request: { action: 'build_current_model_connection_snapshot', dto },
-        });
+        const result = await profileHandle('build_current_model_connection_snapshot', dto);
         return requirePlainObject(
             result?.currentModelConnection ?? result?.current_model_connection,
             'agent.current_model_connection_snapshot_invalid: backend did not return currentModelConnection',
@@ -27,9 +33,7 @@ export function createPromptAssemblyApi({ safeInvoke }) {
 
     async function applyCurrentModelConnectionSnapshot(input = {}) {
         const dto = normalizeApplyCurrentModelConnectionSnapshotInput(input);
-        const result = await safeInvoke('agent_profile_handle', {
-            request: { action: 'apply_current_model_connection_snapshot', dto },
-        });
+        const result = await profileHandle('apply_current_model_connection_snapshot', dto);
         return requirePlainObject(
             result?.settings,
             'agent.current_model_connection_settings_invalid: backend did not return settings',
@@ -123,35 +127,4 @@ function normalizeApplyCurrentModelConnectionSnapshotInput(input) {
             'currentModelConnection',
         ),
     };
-}
-
-function normalizeGenerationType(value) {
-    return String(value || 'normal').trim() || 'normal';
-}
-
-function normalizeOptionalString(value) {
-    if (value == null || value === '') {
-        return undefined;
-    }
-    const text = String(value).trim();
-    return text || undefined;
-}
-
-function requireNonEmptyString(value, label) {
-    const text = normalizeOptionalString(value);
-    if (!text) {
-        throw new Error(`${label} is required`);
-    }
-    return text;
-}
-
-function requirePlainObject(value, label) {
-    if (!isPlainObject(value)) {
-        throw new Error(`${label} must be an object`);
-    }
-    return value;
-}
-
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

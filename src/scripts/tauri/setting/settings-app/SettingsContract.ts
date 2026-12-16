@@ -7,6 +7,9 @@
  * state, no React and no host access.
  */
 
+import { isPlainObject } from '../../ui/host';
+import { requireMethods, requireTranslator } from '../shared/contract-utils';
+
 export type SettingsTranslate = (key: string) => string;
 
 // ── Host-normalized view model (see setting-panel/settings-view-model.js) ──
@@ -99,10 +102,7 @@ export const CHAT_BACKUP_STORAGE_UNITS: ChatBackupStorageUnit[] = ['MiB', 'GiB']
  * field never collapses into a destructive `0`; the final conversion and
  * validation stay with setting-panel/settings-patch.js.
  */
-export type SettingsDraft = {
-    chatVirtualizationEnabled: boolean;
-    coldSwipesEnabled: boolean;
-    codeMirrorEditorEnabled: boolean;
+export type SettingsDraft = Omit<SettingsValues, 'allowKeysExposure' | 'chatBackups' | 'requestProxy'> & {
     chatBackups: {
         automaticEnabled: boolean;
         zstdCompressionEnabled: boolean;
@@ -111,24 +111,11 @@ export type SettingsDraft = {
         maxTotalValue: string;
         maxTotalUnit: ChatBackupStorageUnit;
     };
-    closeToTrayOnClose: boolean;
-    generationNotificationsEnabled: boolean;
     requestProxy: {
         enabled: boolean;
         url: string;
         bypass: string;
     };
-    avatarPersonaOriginalImagesEnabled: boolean;
-    oledBackgroundEnabled: boolean;
-    dynamicTheme: {
-        themeEnabled: boolean;
-        dayTheme: string;
-        nightTheme: string;
-        wallpaperEnabled: boolean;
-        dayWallpaper: string;
-        nightWallpaper: string;
-    };
-    promptCacheTtl: string;
 };
 
 /**
@@ -235,23 +222,12 @@ const REQUIRED_ACTIONS = [
 export function validateSettingsBoundary(
     options: unknown,
 ): asserts options is SettingsMountOptions {
-    if (!plainObject(options)
-        || !plainObject(options.viewModel)
+    if (!isPlainObject(options)
+        || !isPlainObject(options.viewModel)
         || !options.viewModel.capabilities
         || !options.viewModel.values) {
         throw new Error('TauriTavern settings view model is required');
     }
-    if (typeof options.tr !== 'function') {
-        throw new Error('TauriTavern settings translator is required');
-    }
-    const actions = plainObject(options.actions) ? options.actions : {};
-    for (const name of REQUIRED_ACTIONS) {
-        if (typeof actions[name] !== 'function') {
-            throw new Error(`TauriTavern settings action is unavailable: ${name}`);
-        }
-    }
-}
-
-function plainObject(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    requireTranslator(options, 'TauriTavern settings translator is required');
+    requireMethods(options.actions, REQUIRED_ACTIONS, 'TauriTavern settings action');
 }

@@ -1,6 +1,7 @@
 import type { EmbeddedProfileItem, EmbeddedSkillItem } from './EmbeddedAssetsContract';
 import { translateAgentSystem as tr } from './i18n';
 import { requirePlainObject as plainObject } from './plain-object';
+import { scalarText } from './run-value-utils';
 import {
     sanitizePortableAgentProfile,
     sanitizePortableAgentProfilePackage,
@@ -123,10 +124,4 @@ function nonEmptyString(value: unknown, label: string): string {
     const text = requireString(value, label).trim();
     if (!text) throw new Error(`${label} is required`);
     return text;
-}
-
-function scalarText(value: unknown): string {
-    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-        ? String(value)
-        : '';
 }

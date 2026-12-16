@@ -1,11 +1,19 @@
 // @ts-check
 
+import {
+    TERMINAL_EVENTS,
+    createActionHandle,
+    reportAsyncError,
+    requireNonEmptyString,
+    requirePlainObject,
+    requireRunId,
+} from './api-helpers.js';
+
 /** @typedef {(command: string, args?: any) => Promise<any>} SafeInvoke */
 /** @typedef {{ runId: string; resolvedAssemblyIds: Set<string>; stop: (() => void) | null }} AssemblyBridgeState */
 
 /** @type {Map<string, AssemblyBridgeState>} */
 const activePromptAssemblyBridges = new Map();
-const TERMINAL_EVENTS = new Set(['run_completed', 'run_partial_success', 'run_cancelled', 'run_failed']);
 
 /** @param {{ runId: string; safeInvoke: SafeInvoke; promptAssembly: TauriTavernAgentPromptAssemblyApi; subscribe: TauriTavernAgentApi['subscribe'] }} deps */
 export function attachHostPromptAssemblyBridge({ runId, safeInvoke, promptAssembly, subscribe }) {
@@ -30,24 +38,14 @@ export function attachHostPromptAssemblyBridge({ runId, safeInvoke, promptAssemb
                 event,
                 safeInvoke,
                 promptAssembly,
-            }).catch((error) => {
-                queueMicrotask(() => {
-                    throw error;
-                });
-            });
+            }).catch(reportAsyncError);
             return;
         }
 
         if (TERMINAL_EVENTS.has(event?.type)) {
             detachHostPromptAssemblyBridge(normalizedRunId);
         }
-    }, {
-        onError(error) {
-            queueMicrotask(() => {
-                throw error;
-            });
-        },
-    });
+    }, { onError: reportAsyncError });
 
     state.stop = stop;
     activePromptAssemblyBridges.set(normalizedRunId, state);
@@ -69,84 +67,44 @@ function detachHostPromptAssemblyBridge(runId) {
 
 /** @param {{ state: AssemblyBridgeState; event: TauriTavernAgentRunEvent; safeInvoke: SafeInvoke; promptAssembly: TauriTavernAgentPromptAssemblyApi }} input */
 async function handlePromptAssemblyRequested({ state, event, safeInvoke, promptAssembly }) {
+    const runHandle = createActionHandle(safeInvoke, 'agent_run_handle');
     const payload = event?.payload || {};
-    const assemblyId = requirePayloadString(payload, 'assemblyId');
+    const assemblyId = requireNonEmptyString(payload?.assemblyId, 'assemblyId');
     if (state.resolvedAssemblyIds.has(assemblyId)) {
         return;
     }
     state.resolvedAssemblyIds.add(assemblyId);
 
     try {
-        const request = await readPromptAssemblyRequest({ safeInvoke, runId: state.runId, assemblyId });
+        const request = await readPromptAssemblyRequest({ runHandle, runId: state.runId, assemblyId });
         if (request === null) return;
         const assembled = await promptAssembly.buildSnapshot(request);
-        await safeInvoke('agent_run_handle', {
-            request: {
-                action: 'resolve_prompt_assembly',
-                dto: {
-                    runId: state.runId,
-                    assemblyId,
-                    promptSnapshot: assembled.promptSnapshot,
-                    frozenRunInputSnapshot: assembled.frozenRunInputSnapshot,
-                    generationIntent: assembled.generationIntent,
-                    assembly: assembled.assembly,
-                },
-            },
+        await runHandle('resolve_prompt_assembly', {
+            runId: state.runId,
+            assemblyId,
+            promptSnapshot: assembled.promptSnapshot,
+            frozenRunInputSnapshot: assembled.frozenRunInputSnapshot,
+            generationIntent: assembled.generationIntent,
+            assembly: assembled.assembly,
         });
     } catch (error) {
-        await safeInvoke('agent_run_handle', {
-            request: {
-                action: 'resolve_prompt_assembly',
-                dto: {
-                    runId: state.runId,
-                    assemblyId,
-                    error: String(/** @type {any} */ (error)?.message ?? error),
-                },
-            },
+        await runHandle('resolve_prompt_assembly', {
+            runId: state.runId,
+            assemblyId,
+            error: String(/** @type {any} */ (error)?.message ?? error),
         });
     }
 }
 
-/** @param {{ safeInvoke: SafeInvoke; runId: string; assemblyId: string }} input */
-async function readPromptAssemblyRequest({ safeInvoke, runId, assemblyId }) {
-    const request = await safeInvoke('agent_run_handle', {
-        request: {
-            action: 'read_prompt_assembly_request',
-            dto: {
-                runId,
-                assemblyId,
-            },
-        },
+/** @param {{ runHandle: ReturnType<typeof createActionHandle>; runId: string; assemblyId: string }} input */
+async function readPromptAssemblyRequest({ runHandle, runId, assemblyId }) {
+    const request = await runHandle('read_prompt_assembly_request', {
+        runId,
+        assemblyId,
     });
     if (request === null) return null;
     return requirePlainObject(
         request,
-        'agent.prompt_assembly_request_invalid: pending prompt assembly request must be an object',
+        'agent.prompt_assembly_request_invalid: pending prompt assembly request',
     );
-}
-
-/** @param {unknown} value */
-function requireRunId(value) {
-    const runId = String(value || '').trim();
-    if (!runId) {
-        throw new Error('runId is required');
-    }
-    return runId;
-}
-
-/** @param {any} payload @param {string} field */
-function requirePayloadString(payload, field) {
-    const value = String(payload?.[field] || '').trim();
-    if (!value) {
-        throw new Error(`${field} is required`);
-    }
-    return value;
-}
-
-/** @param {any} value @param {string} message @returns {any} */
-function requirePlainObject(value, message) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error(message);
-    }
-    return value;
 }

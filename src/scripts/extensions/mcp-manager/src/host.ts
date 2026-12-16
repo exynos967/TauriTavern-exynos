@@ -1,6 +1,6 @@
 import {
+    createSillyTavernTranslator,
     errorText as sharedErrorText,
-    formatTemplate,
     getSillyTavernContext,
     requireHostApi,
     waitForHostReady as sharedWaitForHostReady,
@@ -142,7 +142,6 @@ type PopupConstructor = new (
 ) => PopupInstance;
 
 type SillyTavernContext = {
-    translate?: (fallback: string, key?: string) => string;
     Popup?: PopupConstructor;
     POPUP_TYPE?: { TEXT: number; CONFIRM: number; INPUT: number };
     POPUP_RESULT?: { AFFIRMATIVE: unknown };
@@ -160,15 +159,7 @@ function requirePopup(): PopupConstructor {
     return Popup;
 }
 
-// SillyTavern's translate stays the same function for the page's lifetime.
-let translate: SillyTavernContext['translate'];
-
-export const tr: McpTranslator = (key, params = {}) => {
-    const fallback = DEFAULT_MESSAGES[key];
-    translate ??= context()?.translate;
-    const message = translate?.(fallback, `${PREFIX}${key}`) ?? fallback;
-    return formatTemplate(message, params);
-};
+export const tr: McpTranslator = createSillyTavernTranslator(PREFIX, DEFAULT_MESSAGES);
 
 export function errorText(error: unknown, fallback: string): string {
     return sharedErrorText(error, fallback);

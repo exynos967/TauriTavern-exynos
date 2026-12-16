@@ -3,6 +3,7 @@
 import { extractErrorText } from '../../../scripts/util/command-error-utils.js';
 import { createChannel } from '../../../tauri-bridge.js';
 import { encodeBytesToBase64 } from '../binary-utils.js';
+import { createActionHandle } from './api-helpers.js';
 
 /**
  * @param {{
@@ -12,13 +13,10 @@ import { encodeBytesToBase64 } from '../binary-utils.js';
  * @returns {TauriTavernAgentToolsApi}
  */
 export function createAgentToolsApi({ safeInvoke, channelFactory = createChannel }) {
+    const profileHandle = createActionHandle(safeInvoke, 'agent_profile_handle');
     return {
         list(options) {
-            return safeInvoke('agent_profile_handle', {
-                request: options === undefined
-                    ? { action: 'list_tools' }
-                    : { action: 'list_tools', dto: options },
-            });
+            return profileHandle('list_tools', options);
         },
         setEnabled(toolId, enabled) {
             return safeInvoke('set_agent_extension_tool_enabled', { dto: { toolId, enabled } });

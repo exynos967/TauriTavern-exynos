@@ -4,6 +4,13 @@ import { isPlainObject as plainObject } from './plain-object';
 import { normalizeInvocationId } from './run-invocation-projector';
 import { displayToolName } from './run-tool-labels';
 import { textMetricsSummary } from './run-text-metrics';
+import {
+    firstString,
+    isPrimitive,
+    normalizeGuidanceIds,
+    scalarText,
+    stringValue,
+} from './run-value-utils';
 import type { TimelineItem } from './RunTimelineContract';
 
 type RunEventPayload = Record<string, unknown>;
@@ -302,7 +309,7 @@ function fileSummary(payload: RunEventPayload): string {
     const parts: string[] = [];
     const metrics = textMetricsSummary(payload);
     if (metrics) parts.push(metrics);
-    const replacements = scalarString(payload.replacements);
+    const replacements = scalarText(payload.replacements);
     if (replacements) parts.push(`${replacements} replacements`);
     return parts.join(' | ');
 }
@@ -327,18 +334,6 @@ function guidanceSummary(payload: RunEventPayload): string {
     return stringValue(payload.preview).trim()
         || textMetricsSummary(payload)
         || normalizeGuidanceIds(payload).join(', ');
-}
-
-function normalizeGuidanceIds(payload: RunEventPayload): string[] {
-    const ids = normalizeStringArray(payload.guidanceIds);
-    const guidanceId = stringValue(payload.guidanceId).trim();
-    return guidanceId ? [guidanceId, ...ids] : ids;
-}
-
-function normalizeStringArray(value: unknown): string[] {
-    return Array.isArray(value)
-        ? value.map(stringValue).map(item => item.trim()).filter(Boolean)
-        : [];
 }
 
 function findCommitRequestedEvent(
@@ -375,26 +370,10 @@ function failureSummary(payload: RunEventPayload): string {
 }
 
 function messageValue(value: unknown, fallback: string | number): string | number | boolean {
-    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-        ? value
-        : fallback;
-}
-
-function scalarString(value: unknown): string {
-    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-        ? String(value)
-        : '';
-}
-
-function firstString(...values: unknown[]): string {
-    return values.map(stringValue).find(Boolean) ?? '';
+    return isPrimitive(value) ? value : fallback;
 }
 
 function joinValues(...values: unknown[]): string {
-    return values.map(scalarString).filter(Boolean).join(' | ');
-}
-
-function stringValue(value: unknown): string {
-    return typeof value === 'string' ? value : '';
+    return values.map(scalarText).filter(Boolean).join(' | ');
 }
 

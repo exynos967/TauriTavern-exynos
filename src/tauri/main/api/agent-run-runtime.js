@@ -1,7 +1,13 @@
 // @ts-check
-import { resolveStableChatId } from './agent-chat-identity.js';
+import { resolveRequiredChatIdentity } from './agent-chat-identity.js';
 import { createAgentRunGuidanceApi } from './agent-run-guidance.js';
 import { createAgentRunRetentionApi } from './agent-run-retention.js';
+import {
+    createActionHandle,
+    isPlainObject,
+    reportAsyncError,
+    requireRunId,
+} from './api-helpers.js';
 import { readByteResponse } from '../kernel/byte-protocol.js';
 const DEFAULT_EVENT_POLL_MS = 500;
 const MAX_RUN_LIST_LIMIT = 200;
@@ -26,13 +32,12 @@ const AGENT_RUN_STATUSES = new Set([
  * @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps
  */
 export function createAgentRunRuntimeApi({ safeInvoke }) {
+    const runHandle = createActionHandle(safeInvoke, 'agent_run_handle');
     const guidance = createAgentRunGuidanceApi({ safeInvoke });
 
     async function cancel(runId) {
         const normalizedRunId = requireRunId(runId);
-        return safeInvoke('agent_run_handle', {
-            request: { action: 'cancel_run', dto: { runId: normalizedRunId } },
-        });
+        return runHandle('cancel_run', { runId: normalizedRunId });
     }
 
     async function listRuns(input = {}) {
@@ -53,17 +58,12 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         const before = normalizeRunListBefore(input.before);
         const limit = normalizeRunListLimit(input.limit);
 
-        return safeInvoke('agent_run_handle', {
-            request: {
-                action: 'list_runs',
-                dto: {
-                    ...(chatRef ? { chatRef } : {}),
-                    ...(stableChatId == null ? {} : { stableChatId }),
-                    ...(statuses ? { statuses } : {}),
-                    ...(before ? { before } : {}),
-                    ...(limit == null ? {} : { limit }),
-                },
-            },
+        return runHandle('list_runs', {
+            ...(chatRef ? { chatRef } : {}),
+            ...(stableChatId == null ? {} : { stableChatId }),
+            ...(statuses ? { statuses } : {}),
+            ...(before ? { before } : {}),
+            ...(limit == null ? {} : { limit }),
         });
     }
 
@@ -74,25 +74,18 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         if (hasInvocationId && !invocationId) {
             throw new Error('invocationId cannot be empty');
         }
-        return safeInvoke('agent_run_handle', {
-            request: {
-                action: 'read_events',
-                dto: {
-                    runId,
-                    afterSeq: input?.afterSeq,
-                    beforeSeq: input?.beforeSeq,
-                    limit: input?.limit,
-                    ...(invocationId ? { invocationId } : {}),
-                    ...(input?.includeTimelineProjection === true ? { includeTimelineProjection: true } : {}),
-                },
-            },
+        return runHandle('read_events', {
+            runId,
+            afterSeq: input?.afterSeq,
+            beforeSeq: input?.beforeSeq,
+            limit: input?.limit,
+            ...(invocationId ? { invocationId } : {}),
+            ...(input?.includeTimelineProjection === true ? { includeTimelineProjection: true } : {}),
         });
     }
 
     async function readWorkspaceFile(input) {
-        return safeInvoke('agent_run_handle', {
-            request: { action: 'read_workspace_file', dto: workspaceReadInput(input) },
-        });
+        return runHandle('read_workspace_file', workspaceReadInput(input));
     }
 
     async function readWorkspaceBytes(input) {
@@ -108,9 +101,7 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         if (typeof includeResult !== 'boolean') {
             throw new Error('includeResult must be a boolean');
         }
-        return safeInvoke('agent_run_handle', {
-            request: { action: 'read_task_detail', dto: { runId, taskId, includeResult } },
-        });
+        return runHandle('read_task_detail', { runId, taskId, includeResult });
     }
 
     async function readModelTurn(input) {
@@ -125,45 +116,28 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         }
         const invocationId = String(input?.invocationId || '').trim();
 
-        return safeInvoke('agent_run_handle', {
-            request: {
-                action: 'read_model_turn',
-                dto: {
-                    runId,
-                    round,
-                    ...(invocationId ? { invocationId } : {}),
-                    ...(maxChars == null ? {} : { maxChars }),
-                },
-            },
+        return runHandle('read_model_turn', {
+            runId,
+            round,
+            ...(invocationId ? { invocationId } : {}),
+            ...(maxChars == null ? {} : { maxChars }),
         });
     }
 
     async function pruneChatPersistentStates(input = {}) {
-        if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        if (!isPlainObject(input)) {
             throw new Error('Agent pruneChatPersistentStates input must be an object');
         }
-        const chatRef = input.chatRef || window.__TAURITAVERN__?.api?.chat?.current?.ref?.();
-        if (!chatRef || typeof chatRef !== 'object') {
-            throw new Error('chatRef is required');
-        }
-        const stableChatId = input.stableChatId ?? await resolveStableChatId(chatRef);
-        if (typeof stableChatId !== 'string' || stableChatId.length === 0) {
-            throw new Error('stableChatId must be a non-empty string');
-        }
+        const { chatRef, stableChatId } = await resolveRequiredChatIdentity(input);
         const candidateStateIdsInput = Object.prototype.hasOwnProperty.call(input, 'candidateStateIds')
             ? input.candidateStateIds
             : input.candidate_state_ids;
         const candidateStateIds = normalizeStateIdList(candidateStateIdsInput);
 
-        return safeInvoke('agent_run_handle', {
-            request: {
-                action: 'prune_chat_persistent_states',
-                dto: {
-                    chatRef,
-                    stableChatId,
-                    candidateStateIds,
-                },
-            },
+        return runHandle('prune_chat_persistent_states', {
+            chatRef,
+            stableChatId,
+            candidateStateIds,
         });
     }
 
@@ -200,9 +174,7 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
                 if (typeof options?.onError === 'function') {
                     options.onError(error);
                 } else {
-                    queueMicrotask(() => {
-                        throw error;
-                    });
+                    reportAsyncError(error);
                 }
             } finally {
                 if (!stopped) {
@@ -244,39 +216,42 @@ function workspaceReadInput(input) {
     return { runId, path };
 }
 
-function requireRunId(value) {
-    const runId = String(value || '').trim();
-    if (!runId) {
-        throw new Error('runId is required');
+function normalizeUniqueStringList(value, { arrayError, emptyError, validate, emptyResult }) {
+    if (!Array.isArray(value)) {
+        throw new Error(arrayError);
     }
-    return runId;
+
+    const items = [];
+    const seen = new Set();
+    for (const raw of value) {
+        const item = String(raw ?? '').trim();
+        if (!item) {
+            throw new Error(emptyError);
+        }
+        validate?.(item);
+        if (seen.has(item)) {
+            continue;
+        }
+        seen.add(item);
+        items.push(item);
+    }
+    return items.length ? items : emptyResult;
 }
 
 function normalizeRunStatuses(value) {
     if (value == null) {
         return undefined;
     }
-    if (!Array.isArray(value)) {
-        throw new Error('statuses must be an array');
-    }
-
-    const statuses = [];
-    const seen = new Set();
-    for (const item of value) {
-        const status = String(item ?? '').trim();
-        if (!status) {
-            throw new Error('statuses contains an empty status');
-        }
-        if (!AGENT_RUN_STATUSES.has(status)) {
-            throw new Error(`unknown agent run status: ${status}`);
-        }
-        if (seen.has(status)) {
-            continue;
-        }
-        seen.add(status);
-        statuses.push(status);
-    }
-    return statuses.length ? statuses : undefined;
+    return normalizeUniqueStringList(value, {
+        arrayError: 'statuses must be an array',
+        emptyError: 'statuses contains an empty status',
+        validate: (status) => {
+            if (!AGENT_RUN_STATUSES.has(status)) {
+                throw new Error(`unknown agent run status: ${status}`);
+            }
+        },
+        emptyResult: undefined,
+    });
 }
 
 function normalizeRunListBefore(value) {
@@ -325,24 +300,11 @@ function normalizeRunListLimit(value) {
 }
 
 function normalizeStateIdList(value) {
-    if (!Array.isArray(value)) {
-        throw new Error('candidateStateIds must be an array');
-    }
-
-    const stateIds = [];
-    const seen = new Set();
-    for (const item of value) {
-        const stateId = String(item ?? '').trim();
-        if (!stateId) {
-            throw new Error('candidateStateIds contains an empty state id');
-        }
-        if (seen.has(stateId)) {
-            continue;
-        }
-        seen.add(stateId);
-        stateIds.push(stateId);
-    }
-    return stateIds;
+    return normalizeUniqueStringList(value, {
+        arrayError: 'candidateStateIds must be an array',
+        emptyError: 'candidateStateIds contains an empty state id',
+        emptyResult: [],
+    });
 }
 
 function normalizePollInterval(value) {
@@ -351,8 +313,4 @@ function normalizePollInterval(value) {
         return DEFAULT_EVENT_POLL_MS;
     }
     return intervalMs;
-}
-
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

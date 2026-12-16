@@ -1,9 +1,18 @@
 // @ts-check
 
+import {
+    createActionHandle,
+    isPlainObject,
+    normalizeOptionalString,
+    requireRunId,
+} from './api-helpers.js';
+
 /**
  * @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps
  */
 export function createAgentRunGuidanceApi({ safeInvoke }) {
+    const runHandle = createActionHandle(safeInvoke, 'agent_run_handle');
+
     async function submitGuidance(input = {}) {
         if (!isPlainObject(input)) {
             throw new Error('Agent submitGuidance input must be an object');
@@ -16,39 +25,14 @@ export function createAgentRunGuidanceApi({ safeInvoke }) {
         }
         const clientGuidanceId = normalizeOptionalString(input.clientGuidanceId ?? input.client_guidance_id);
 
-        return safeInvoke('agent_run_handle', {
-            request: {
-                action: 'submit_guidance',
-                dto: {
-                    runId,
-                    text,
-                    ...(clientGuidanceId ? { clientGuidanceId } : {}),
-                },
-            },
+        return runHandle('submit_guidance', {
+            runId,
+            text,
+            ...(clientGuidanceId ? { clientGuidanceId } : {}),
         });
     }
 
     return {
         submitGuidance,
     };
-}
-
-function requireRunId(value) {
-    const runId = String(value || '').trim();
-    if (!runId) {
-        throw new Error('runId is required');
-    }
-    return runId;
-}
-
-function normalizeOptionalString(value) {
-    if (value == null || value === '') {
-        return undefined;
-    }
-    const text = String(value).trim();
-    return text || undefined;
-}
-
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

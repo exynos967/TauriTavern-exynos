@@ -1,3 +1,4 @@
+import { openInlineDrawerOnNextFrame } from '../../../../tauri/ui/inline-drawer';
 import { mountStrictRoot } from '../../../../tauri/ui/mount';
 import { deliverBlob } from '../../../../file-export.js';
 import { subscribeAgentProfilesChanged } from '../../../../tauritavern/agent/agent-profile-events.js';
@@ -123,14 +124,6 @@ export function mountSkillManagerSettingsPanel(options?: { openImmediately?: boo
     );
     if (options?.openImmediately) {
         ensureInitialized();
-        requestAnimationFrame(() => {
-            const drawerContent = mount.querySelector('#skill_manager_settings .inline-drawer-content');
-            const drawerIcon = mount.querySelector('#skill_manager_settings .inline-drawer-icon');
-            if (drawerContent instanceof HTMLElement) drawerContent.style.display = 'block';
-            if (drawerIcon instanceof HTMLElement) {
-                drawerIcon.classList.remove('down', 'fa-circle-chevron-down');
-                drawerIcon.classList.add('up', 'fa-circle-chevron-up');
-            }
-        });
+        openInlineDrawerOnNextFrame(mount, '#skill_manager_settings');
     }
 }

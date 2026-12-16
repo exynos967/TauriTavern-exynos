@@ -1,3 +1,4 @@
+import { createExternalStore } from '../../../tauri/ui/mount';
 import { errorText } from './host-api';
 import type {
     AgentSystemSettings,
@@ -59,7 +60,6 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
     const { deps } = options;
     const main = createRunTimelineSession({ includeTimelineProjection: true });
     const detail = createTimelineDetailState();
-    const listeners = new Set<() => void>();
     const unsubscribes: Array<() => void> = [];
     let settings: AgentSystemSettings | null = null;
     let currentRun: TimelineRun | null = options.mode === 'history' ? options.run : null;
@@ -78,7 +78,6 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
     let resizeBounds: TimelineResizeBounds = { min: 0, max: 0 };
     let viewGesture: RunTimelineViewGesture | null = null;
     let projectionTimer: ReturnType<typeof setTimeout> | null = null;
-    let disposed = false;
     let initPromise: Promise<void> | null = null;
     const liveLane = createRunTimelineLiveLane({
         liveSource: options.mode === 'active' ? options.deps.liveSource : null,
@@ -103,7 +102,7 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
         tr: deps.tr,
         onChange: publish,
     });
-    let snapshot = buildSnapshot(false); // No run is active before init().
+    const store = createExternalStore(buildSnapshot(false)); // No run is active before init().
 
     function deriveMain(): DerivedTimeline {
         if (!derivedEventBase || derivedEventRef !== main.events || derivedProjectionRef !== main.timelineProjection) {
@@ -198,11 +197,10 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
     }
 
     function publish(): void {
-        if (disposed) return;
+        if (store.isDisposed()) return;
         const isRunning = Boolean(activeRun?.runId && currentRun?.runId === activeRun.runId);
         syncLiveLane(isRunning);
-        snapshot = buildSnapshot(isRunning);
-        listeners.forEach(listener => listener());
+        store.setState(buildSnapshot(isRunning));
     }
 
     function fire(task: Promise<unknown>): void {
@@ -322,7 +320,7 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
                 unsubscribes.push(options.deps.subscribeRunState(state => fire(handleRunState(state.activeRun, state.lastEvent, state.presentationError))));
                 unsubscribes.push(options.deps.subscribeRunEvents(event => receiveRunEvent(event)));
                 settings = await options.deps.loadSettings();
-                if (disposed) return;
+                if (store.isDisposed()) return;
                 panelHeightPx = normalizeRunTimelineHeightPx(settings.runTimelineHeightPx);
                 publish();
                 await handleRunState(options.deps.getActiveRun(), null);
@@ -336,15 +334,12 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
     }
 
     const controller: RunTimelineController = {
-        getSnapshot: () => snapshot,
-        subscribe(listener) {
-            listeners.add(listener);
-            return () => listeners.delete(listener);
-        },
+        getSnapshot: store.getSnapshot,
+        subscribe: store.subscribe,
         init,
         dispose() {
-            if (disposed) return;
-            disposed = true;
+            if (store.isDisposed()) return;
+            store.dispose();
             if (projectionTimer) clearTimeout(projectionTimer);
             projectionTimer = null;
             resizing = false;
@@ -354,7 +349,6 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
             subAgent.dispose();
             liveLane.dispose();
             unsubscribes.splice(0).reverse().forEach(unsubscribe => unsubscribe());
-            listeners.clear();
         },
         loadOlder: () => loadEventPage('older'),
         selectItem(seq) {
@@ -375,7 +369,7 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
             publish();
         },
         openDetails() {
-            if (!snapshot.selectedHasDetails) return;
+            if (!store.getSnapshot().selectedHasDetails) return;
             detailsOpen = true;
             void loadDetails();
         },
@@ -423,7 +417,8 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
         setTimelineViewport(next) {
             viewport = { ...viewport, ...next };
             const shown = eventWindow(currentDerived().eventItems, viewport.scrollTop, viewport.viewportHeight);
-            if (shown !== snapshot.virtualItems || viewport.nearBottom !== snapshot.autoStick) publish();
+            const current = store.getSnapshot();
+            if (shown !== current.virtualItems || viewport.nearBottom !== current.autoStick) publish();
         },
         setSubAgentViewport: next => subAgent.setViewport(next),
         startViewGesture(event) {
@@ -432,7 +427,7 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
                 collapsed,
                 resizing,
                 detailsOpen,
-                selectedHasDetails: snapshot.selectedHasDetails,
+                selectedHasDetails: store.getSnapshot().selectedHasDetails,
             })) return;
             viewGesture = createRunTimelineViewGesture(event, detailsOpen);
         },
@@ -445,7 +440,7 @@ export function createRunTimelineController(options: RunTimelineOptions): RunTim
             viewGesture = null;
             const action = resolveRunTimelineViewGesture(gesture, event, {
                 detailsOpen,
-                selectedHasDetails: snapshot.selectedHasDetails,
+                selectedHasDetails: store.getSnapshot().selectedHasDetails,
             });
             if (action === RUN_TIMELINE_VIEW_GESTURE_ACTION_DETAILS) controller.openDetails();
             else if (action === RUN_TIMELINE_VIEW_GESTURE_ACTION_TIMELINE) controller.showTimeline();

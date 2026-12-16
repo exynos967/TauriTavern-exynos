@@ -37,11 +37,15 @@ export type ExternalStore<T> = {
     getSnapshot: () => T;
     setState: (next: T) => void;
     update: (updater: (current: T) => T) => void;
+    patch: [T] extends [object] ? (partial: Partial<T>) => void : never;
     subscribe: (listener: () => void) => () => void;
+    isDisposed: () => boolean;
+    dispose: () => void;
 };
 
 export function createExternalStore<T>(initial: T): ExternalStore<T> {
     let snapshot = initial;
+    let disposed = false;
     const listeners = new Set<() => void>();
 
     const notify = () => {
@@ -50,16 +54,30 @@ export function createExternalStore<T>(initial: T): ExternalStore<T> {
         }
     };
 
+    const patch = (partial: Partial<T>) => {
+        if (disposed) {
+            return;
+        }
+        if (typeof snapshot !== 'object' || snapshot === null) {
+            throw new TypeError('ExternalStore.patch requires an object snapshot');
+        }
+        snapshot = Object.assign({}, snapshot, partial);
+        notify();
+    };
+
     return {
         getSnapshot: () => snapshot,
         setState: (next: T) => {
-            if (Object.is(snapshot, next)) {
+            if (disposed || Object.is(snapshot, next)) {
                 return;
             }
             snapshot = next;
             notify();
         },
         update: (updater: (current: T) => T) => {
+            if (disposed) {
+                return;
+            }
             const next = updater(snapshot);
             if (Object.is(snapshot, next)) {
                 return;
@@ -67,11 +85,20 @@ export function createExternalStore<T>(initial: T): ExternalStore<T> {
             snapshot = next;
             notify();
         },
+        patch: patch as ExternalStore<T>['patch'],
         subscribe: (listener: () => void) => {
             listeners.add(listener);
             return () => {
                 listeners.delete(listener);
             };
+        },
+        isDisposed: () => disposed,
+        dispose: () => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            listeners.clear();
         },
     };
 }

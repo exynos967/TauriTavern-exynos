@@ -1,6 +1,7 @@
 import { translateAgentSystem as tr } from './i18n';
 import type { AgentSystemMessageKey } from './i18n';
 import { totalTextMetricsSummary } from './run-text-metrics';
+import { isPrimitive, scalarText } from './run-value-utils';
 import type {
     TimelineDetailBlock,
     TimelineDetailField,
@@ -186,14 +187,4 @@ function describeInlineValue(value: unknown): string {
 
 function formatPrimitive(value: string | number | boolean): string {
     return typeof value === 'boolean' ? (value ? 'yes' : 'no') : String(value);
-}
-
-function scalarText(value: unknown): string {
-    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-        ? String(value)
-        : '';
-}
-
-function isPrimitive(value: unknown): value is string | number | boolean {
-    return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
 }

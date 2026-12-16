@@ -6,6 +6,7 @@ import {
 } from './run-invocation-projector';
 import { findToolRequest, modelTurnNarration } from './run-event-presentation';
 import { textMetricFields } from './run-text-metrics';
+import { normalizeGuidanceIds, normalizeStringArray, stringValue } from './run-value-utils';
 import type { TimelineDetailTarget, TimelineItem } from './RunTimelineContract';
 
 type RunEventPayload = Record<string, unknown>;
@@ -233,22 +234,10 @@ function invocationTargetFields(invocationId: string): { invocationId?: string }
     return isRootInvocation(normalized) ? {} : { invocationId: normalized };
 }
 
-function normalizeGuidanceIds(payload: RunEventPayload): string[] {
-    const ids = normalizeStringArray(payload.guidanceIds);
-    const guidanceId = stringValue(payload.guidanceId).trim();
-    return guidanceId ? [guidanceId, ...ids] : ids;
-}
-
 function normalizeClientGuidanceIds(payload: RunEventPayload): string[] {
     const ids = normalizeStringArray(payload.clientGuidanceIds);
     const clientGuidanceId = stringValue(payload.clientGuidanceId).trim();
     return clientGuidanceId ? [clientGuidanceId, ...ids] : ids;
-}
-
-function normalizeStringArray(value: unknown): string[] {
-    return Array.isArray(value)
-        ? value.map(stringValue).map(item => item.trim()).filter(Boolean)
-        : [];
 }
 
 function isSubAgentTaskEvent(type: string): boolean {
@@ -271,9 +260,5 @@ function isWorkspaceFileEvent(type: string): boolean {
 function optionalNumber(value: unknown): number | undefined {
     const number = Number(value);
     return Number.isFinite(number) ? number : undefined;
-}
-
-function stringValue(value: unknown): string {
-    return typeof value === 'string' ? value : '';
 }
 

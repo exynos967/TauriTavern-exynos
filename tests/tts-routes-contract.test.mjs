@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { getSillyTavernLocale } from '../src/tauri/main/adapters/st/sillytavern-i18n.js';
 import { createRouteRegistry } from '../src/tauri/main/router.js';
+import { TTS_POST_ROUTES } from '../src/tauri/main/routes/index.js';
 import { registerTtsRoutes } from '../src/tauri/main/routes/tts-routes.js';
 
 function encodeBytes(bytes) {
@@ -28,7 +29,7 @@ test('grok tts route delegates generation to backend command', async () => {
         },
     };
 
-    registerTtsRoutes(router, context);
+    registerTtsRoutes(router, context, TTS_POST_ROUTES);
 
     const body = {
         text: 'Hello world',
@@ -77,7 +78,7 @@ test('tts route preserves backend validation response bodies', async () => {
         }),
     };
 
-    registerTtsRoutes(router, context);
+    registerTtsRoutes(router, context, TTS_POST_ROUTES);
 
     const response = await router.handle({
         method: 'POST',
@@ -103,7 +104,7 @@ test('minimax tts route exposes backend errors as json without invalid statusTex
         }),
     };
 
-    registerTtsRoutes(router, context);
+    registerTtsRoutes(router, context, TTS_POST_ROUTES);
 
     const response = await router.handle({
         method: 'POST',

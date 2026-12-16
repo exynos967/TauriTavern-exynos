@@ -4,6 +4,8 @@
  * boundary.
  */
 
+import { requireMethods, requireTranslator } from '../shared/contract-utils';
+
 export type Translate = (key: string) => string;
 export type Unsubscribe = () => void | Promise<void>;
 
@@ -81,27 +83,13 @@ const ACTIONS = ['copyText', 'openTextViewer', 'reportError', 'errorText'];
 export function validateRequestInspectorBoundary(
     options: unknown,
 ): asserts options is RequestInspectorMountOptions {
-    if (!plainObject(options) || typeof options.tr !== 'function') {
-        throw new Error('TauriTavern request inspector translator is required');
-    }
+    requireTranslator(options, 'TauriTavern request inspector translator is required');
     if (!Number.isSafeInteger(options.keep) || !Array.isArray(options.entries)) {
         throw new Error('TauriTavern request inspector log index is required');
     }
     if (options.select !== 'preview' && options.select !== 'latest') {
         throw new Error('TauriTavern request inspector selection is required');
     }
-    requireMethods(options.client, CLIENT_METHODS, 'client method');
-    requireMethods(options.actions, ACTIONS, 'action');
-}
-
-function requireMethods(target: unknown, names: string[], kind: string): void {
-    for (const name of names) {
-        if (!plainObject(target) || typeof target[name] !== 'function') {
-            throw new Error(`TauriTavern request inspector ${kind} is unavailable: ${name}`);
-        }
-    }
-}
-
-function plainObject(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    requireMethods(options.client, CLIENT_METHODS, 'TauriTavern request inspector client method');
+    requireMethods(options.actions, ACTIONS, 'TauriTavern request inspector action');
 }

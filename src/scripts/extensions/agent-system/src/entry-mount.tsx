@@ -8,6 +8,7 @@ import {
     subscribeAgentSystemSettings as subscribeSettings,
 } from '../../../tauritavern/agent/agent-system-settings.js';
 import { subscribeAgentProfilesChanged } from '../../../tauritavern/agent/agent-profile-events.js';
+import { openInlineDrawerOnNextFrame } from '../../../tauri/ui/inline-drawer';
 import { mountStrictRoot } from '../../../tauri/ui/mount';
 
 export async function mountAgentSystemEntryExpanded(
@@ -41,17 +42,7 @@ export async function mountAgentSystemEntryExpanded(
         <AgentSystemEntryApp controller={controller} tr={tr} onOpenPanel={onOpenPanel} />,
     );
     if (wasOpen) {
-        requestAnimationFrame(() => {
-            const nextContent = mount.querySelector('#agent_system_settings .inline-drawer-content');
-            const nextIcon = mount.querySelector('#agent_system_settings .inline-drawer-icon');
-            if (nextContent instanceof HTMLElement) {
-                nextContent.style.display = 'block';
-            }
-            if (nextIcon instanceof HTMLElement) {
-                nextIcon.classList.remove('down', 'fa-circle-chevron-down');
-                nextIcon.classList.add('up', 'fa-circle-chevron-up');
-            }
-        });
+        openInlineDrawerOnNextFrame(mount, '#agent_system_settings');
     }
     await controller.init();
 }

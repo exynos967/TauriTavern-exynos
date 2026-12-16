@@ -14,6 +14,7 @@ import {
     createMacroContextFromSnapshot,
     normalizeFrozenRunInputSnapshot,
 } from '../../../scripts/tauritavern/agent/frozen-run-input-snapshot.js';
+import { normalizeGenerationType, requirePlainObject } from './api-helpers.js';
 
 const LEGACY_DRY_RUN_SOURCE = 'legacy-generate-dry-run';
 
@@ -92,10 +93,10 @@ export async function materializeCurrentPromptSnapshot(input) {
 
 /** @param {{ currentPromptSnapshotSeed: any; frozenRunInputSnapshot: any }} input */
 export async function prepareCurrentPromptPayload(input) {
-    const seed = input?.currentPromptSnapshotSeed;
-    if (!seed || typeof seed !== 'object' || Array.isArray(seed)) {
-        throw new Error('agent.current_prompt_snapshot_seed_required: currentPromptSnapshotSeed must be an object');
-    }
+    const seed = requirePlainObject(
+        input?.currentPromptSnapshotSeed,
+        'agent.current_prompt_snapshot_seed_required: currentPromptSnapshotSeed',
+    );
     const generationType = normalizeGenerationType(seed.generationType);
     const messages = seed.messages;
     assertMessagesReady(messages);
@@ -142,20 +143,12 @@ export async function prepareCurrentPromptPayload(input) {
     };
 }
 
-/** @param {unknown} value */
-function normalizeGenerationType(value) {
-    return String(value || 'normal').trim() || 'normal';
-}
-
 /** @param {any} value */
 function normalizeGenerateOptions(value) {
     if (value == null) {
         return {};
     }
-    if (typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error('agent.generate_options_invalid: generateOptions must be an object');
-    }
-    return value;
+    return requirePlainObject(value, 'agent.generate_options_invalid: generateOptions');
 }
 
 /** @param {any} messages */

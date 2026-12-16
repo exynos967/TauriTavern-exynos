@@ -1,3 +1,4 @@
+import { createExternalStore } from '../../../tauri/ui/mount';
 import { DEFAULT_AGENT_PROFILE_ID } from '../../../tauritavern/agent/agent-system-settings.js';
 import type { AgentSystemTr } from './i18n';
 import type { AgentSystemSettings } from './RunTimelineContract';
@@ -45,29 +46,21 @@ const DEFAULT_SETTINGS: AgentSystemSettings = {
  * duplicate Host subscriptions or writes.
  */
 export function createAgentSystemEntryController(deps: AgentSystemEntryControllerDeps): AgentSystemEntryController {
-    let snapshot: AgentSystemEntrySnapshot = {
+    const store = createExternalStore<AgentSystemEntrySnapshot>({
         loading: false,
         settings: { ...DEFAULT_SETTINGS },
         profiles: [],
-    };
-    const listeners = new Set<() => void>();
+    });
+    const { getSnapshot, isDisposed, patch: commit } = store;
     const unsubscribes: Array<() => void> = [];
-    let disposed = false;
     let initPromise: Promise<void> | null = null;
 
     function unsubscribeAll(): void {
         unsubscribes.splice(0).forEach((unsubscribe) => unsubscribe());
     }
 
-    function commit(patch: Partial<AgentSystemEntrySnapshot>): void {
-        snapshot = { ...snapshot, ...patch };
-        for (const listener of listeners) {
-            listener();
-        }
-    }
-
     function activeProfileOptions(): TauriTavernAgentProfileSummary[] {
-        return snapshot.profiles.filter((profile) => profile.directRunnable !== false);
+        return getSnapshot().profiles.filter((profile) => profile.directRunnable !== false);
     }
 
     function reportAndRethrow(error: unknown): never {
@@ -92,7 +85,7 @@ export function createAgentSystemEntryController(deps: AgentSystemEntryControlle
 
     async function refreshProfiles(): Promise<void> {
         const profiles = await deps.listProfiles();
-        if (disposed) {
+        if (isDisposed()) {
             return;
         }
         commit({ profiles });
@@ -100,28 +93,29 @@ export function createAgentSystemEntryController(deps: AgentSystemEntryControlle
 
     async function setActiveProfile(profileId: string): Promise<void> {
         const id = profileId.trim();
-        const profile = snapshot.profiles.find((item) => item.id === id);
+        const current = getSnapshot();
+        const profile = current.profiles.find((item) => item.id === id);
         if (!profile) {
             throw new Error(deps.tr('agentProfileNotFound', { id }));
         }
         if (profile.directRunnable === false) {
             throw new Error(deps.tr('agentProfileNotDirectRunnable', { id }));
         }
-        const settings = await deps.patchSettings(snapshot.settings, { activeProfileId: id });
-        if (disposed) {
+        const settings = await deps.patchSettings(current.settings, { activeProfileId: id });
+        if (isDisposed()) {
             return;
         }
         commit({ settings });
     }
 
     async function ensureActiveProfileSelectable(): Promise<void> {
-        const activeId = snapshot.settings.activeProfileId || DEFAULT_AGENT_PROFILE_ID;
+        const activeId = getSnapshot().settings.activeProfileId || DEFAULT_AGENT_PROFILE_ID;
         if (activeProfileOptions().some((profile) => profile.id === activeId)) {
             return;
         }
         const previousProfileId = activeId;
         await setActiveProfile(DEFAULT_AGENT_PROFILE_ID);
-        if (disposed) {
+        if (isDisposed()) {
             return;
         }
         if (previousProfileId !== DEFAULT_AGENT_PROFILE_ID) {
@@ -134,20 +128,20 @@ export function createAgentSystemEntryController(deps: AgentSystemEntryControlle
             commit({ loading: true });
             try {
                 const settings = await deps.loadSettings();
-                if (disposed) {
+                if (isDisposed()) {
                     return;
                 }
                 commit({ settings });
                 await refreshProfiles();
-                if (disposed) {
+                if (isDisposed()) {
                     return;
                 }
                 await ensureActiveProfileSelectable();
-                if (disposed) {
+                if (isDisposed()) {
                     return;
                 }
                 unsubscribes.push(deps.subscribeSettings((settings) => {
-                    if (disposed) {
+                    if (isDisposed()) {
                         return;
                     }
                     commit({ settings });
@@ -155,7 +149,7 @@ export function createAgentSystemEntryController(deps: AgentSystemEntryControlle
                 unsubscribes.push(deps.subscribeProfilesChanged(() => {
                     runEventTask(async () => {
                         await refreshProfiles();
-                        if (disposed) {
+                        if (isDisposed()) {
                             return;
                         }
                         await ensureActiveProfileSelectable();
@@ -165,7 +159,7 @@ export function createAgentSystemEntryController(deps: AgentSystemEntryControlle
                 unsubscribeAll();
                 throw error;
             } finally {
-                if (!disposed) {
+                if (!isDisposed()) {
                     commit({ loading: false });
                 }
             }
@@ -174,30 +168,25 @@ export function createAgentSystemEntryController(deps: AgentSystemEntryControlle
     }
 
     function dispose(): void {
-        if (disposed) {
+        if (isDisposed()) {
             return;
         }
-        disposed = true;
+        store.dispose();
         unsubscribeAll();
-        listeners.clear();
     }
 
     return {
-        getSnapshot: () => snapshot,
-        subscribe(listener) {
-            listeners.add(listener);
-            return () => {
-                listeners.delete(listener);
-            };
-        },
+        getSnapshot,
+        subscribe: store.subscribe,
         init,
         dispose,
         async toggleAgentMode() {
             try {
-                const settings = await deps.patchSettings(snapshot.settings, {
-                    agentModeEnabled: !snapshot.settings.agentModeEnabled,
+                const current = getSnapshot().settings;
+                const settings = await deps.patchSettings(current, {
+                    agentModeEnabled: !current.agentModeEnabled,
                 });
-                if (disposed) {
+                if (isDisposed()) {
                     return;
                 }
                 commit({ settings });
@@ -207,10 +196,11 @@ export function createAgentSystemEntryController(deps: AgentSystemEntryControlle
         },
         async toggleChatInputToggleVisibility() {
             try {
-                const settings = await deps.patchSettings(snapshot.settings, {
-                    chatInputToggleHidden: !snapshot.settings.chatInputToggleHidden,
+                const current = getSnapshot().settings;
+                const settings = await deps.patchSettings(current, {
+                    chatInputToggleHidden: !current.chatInputToggleHidden,
                 });
-                if (disposed) {
+                if (isDisposed()) {
                     return;
                 }
                 commit({ settings });

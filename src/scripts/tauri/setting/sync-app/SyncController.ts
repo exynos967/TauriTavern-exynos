@@ -1,3 +1,4 @@
+import { createExternalStore } from '../../ui/mount';
 import {
     parseAutomationTargetValue,
     type SyncActions,
@@ -117,30 +118,12 @@ export function createSyncController({
     actions: SyncActions;
     tr: SyncTranslate;
 }): SyncController {
-    let state = initialState();
-    const listeners = new Set<() => void>();
+    const store = createExternalStore(initialState());
+    const { getSnapshot, subscribe, patch: setState } = store;
     const discovery = createSyncDiscovery(client, setState);
 
-    function getSnapshot(): SyncMainState {
-        return state;
-    }
-
-    function subscribe(listener: () => void): () => void {
-        listeners.add(listener);
-        return () => {
-            listeners.delete(listener);
-        };
-    }
-
-    function setState(patch: Partial<SyncMainState>): void {
-        state = { ...state, ...patch };
-        for (const listener of listeners) {
-            listener();
-        }
-    }
-
     function patchAutomationDraft(patch: Partial<SyncAutomationConfig>): void {
-        setState({ automationDraft: { ...state.automationDraft, ...patch } });
+        setState({ automationDraft: { ...getSnapshot().automationDraft, ...patch } });
     }
 
     function reportError(error: unknown): void {
@@ -154,7 +137,7 @@ export function createSyncController({
         } catch (error) {
             reportError(error);
         } finally {
-            if (state.busy === name) {
+            if (getSnapshot().busy === name) {
                 setState({ busy: '' });
             }
         }
@@ -163,7 +146,7 @@ export function createSyncController({
     function applySnapshot(snapshot: SyncLoadedState): void {
         setState({
             status: snapshot.status,
-            pairingInfo: snapshot.status.running ? state.pairingInfo : null,
+            pairingInfo: snapshot.status.running ? getSnapshot().pairingInfo : null,
             devices: snapshot.devices,
             servers: snapshot.servers,
             datasetCatalog: snapshot.datasetCatalog,
@@ -194,7 +177,7 @@ export function createSyncController({
     }
 
     async function persistAutomationConfig(config: SyncAutomationConfig): Promise<void> {
-        const saved = await client.updateAutomationConfig(config, state.syncSelection);
+        const saved = await client.updateAutomationConfig(config, getSnapshot().syncSelection);
         setState({ automationConfig: saved });
         await refreshAutomationStatus();
     }
@@ -206,44 +189,45 @@ export function createSyncController({
     }
 
     function syncOperationOptions(): SyncOperationOptions {
-        if (!state.syncSelection) {
+        const { syncSelection, status } = getSnapshot();
+        if (!syncSelection) {
             throw new Error(tr('Sync content selection is unavailable'));
         }
-        if (!state.status) {
+        if (!status) {
             throw new Error(tr('Sync status is unavailable'));
         }
 
         return {
-            selection: state.syncSelection,
-            overwrite_policy: state.status.overwritePolicy,
+            selection: syncSelection,
+            overwrite_policy: status.overwritePolicy,
             require_bundle_zstd: true,
         };
     }
 
     async function changeSyncMode(): Promise<void> {
         await withBusy('mode', async () => {
-            if (!state.status) {
+            if (!getSnapshot().status) {
                 await refresh();
             }
-            if (await actions.changeSyncMode(state.status)) {
+            if (await actions.changeSyncMode(getSnapshot().status)) {
                 await refresh();
             }
         });
     }
 
     async function setOverwritePolicy(overwritePolicy: SyncOverwritePolicy): Promise<void> {
-        if (!state.status) {
+        const previous = getSnapshot().status;
+        if (!previous) {
             return;
         }
-
-        const previous = state.status;
         await withBusy('overwrite-policy', async () => {
             setState({ status: { ...previous, overwritePolicy } });
             try {
                 await client.setOverwritePolicy(overwritePolicy);
             } catch (error) {
-                if (state.status) {
-                    setState({ status: { ...state.status, overwritePolicy: previous.overwritePolicy } });
+                const currentStatus = getSnapshot().status;
+                if (currentStatus) {
+                    setState({ status: { ...currentStatus, overwritePolicy: previous.overwritePolicy } });
                 }
                 throw error;
             }
@@ -252,30 +236,32 @@ export function createSyncController({
 
     async function editSyncScope(): Promise<void> {
         await withBusy('scope', async () => {
+            const { datasetCatalog, syncSelection } = getSnapshot();
             const next = await actions.editSyncScope({
-                catalog: state.datasetCatalog,
-                selection: state.syncSelection,
+                catalog: datasetCatalog,
+                selection: syncSelection,
             });
             if (next) {
                 setState({ syncSelection: next });
-                await persistAutomationConfig(state.automationConfig);
+                await persistAutomationConfig(getSnapshot().automationConfig);
             }
         });
     }
 
     async function saveAutomation(): Promise<void> {
         await withBusy('automation', async () => {
-            await persistAutomationConfig({ ...state.automationConfig, ...state.automationDraft });
+            const { automationConfig, automationDraft } = getSnapshot();
+            await persistAutomationConfig({ ...automationConfig, ...automationDraft });
             setState({ automationDraft: null });
         });
     }
 
     async function saveAutomationPatch(patch: Partial<SyncAutomationConfig>): Promise<void> {
         await withBusy('automation', async () => {
-            const previous = state.automationConfig;
+            const previous = getSnapshot().automationConfig;
             setState({ automationConfig: { ...previous, ...patch } });
             try {
-                await persistAutomationConfig(state.automationConfig);
+                await persistAutomationConfig(getSnapshot().automationConfig);
             } catch (error) {
                 setState({ automationConfig: previous });
                 throw error;
@@ -288,7 +274,7 @@ export function createSyncController({
     }
 
     async function setAutoSyncEnabled(enabled: boolean): Promise<void> {
-        if (!state.automationConfig.target) {
+        if (!getSnapshot().automationConfig.target) {
             // A first-time target and its enable flag are committed together by Save.
             patchAutomationDraft({ autoSyncEnabled: enabled });
             return;
@@ -342,7 +328,7 @@ export function createSyncController({
 
     async function copyPairUri(): Promise<void> {
         await withBusy('copyPairUri', async () => {
-            const value = (state.pairingInfo?.pairUri || '').trim();
+            const value = (getSnapshot().pairingInfo?.pairUri || '').trim();
             if (!value) {
                 throw new Error(tr('Pair URI is empty'));
             }
@@ -352,7 +338,7 @@ export function createSyncController({
 
     async function connectPairing(): Promise<void> {
         await withBusy('connect', async () => {
-            const value = state.requestPairUri.trim();
+            const value = getSnapshot().requestPairUri.trim();
             if (!value) {
                 throw new Error(tr('Pair URI is empty'));
             }
@@ -397,7 +383,7 @@ export function createSyncController({
                 return;
             }
 
-            const mode = state.status?.syncMode ?? 'Incremental';
+            const mode = getSnapshot().status?.syncMode ?? 'Incremental';
             await runSyncCommand(() => client.pullTtSyncServer(target.id, mode, options));
         });
     }
@@ -416,7 +402,7 @@ export function createSyncController({
                 return;
             }
 
-            const mode = state.status?.syncMode ?? 'Incremental';
+            const mode = getSnapshot().status?.syncMode ?? 'Incremental';
             await runSyncCommand(() => client.pushTtSyncServer(target.id, mode, options));
         });
     }
@@ -461,7 +447,8 @@ export function createSyncController({
             await refresh();
         }),
         renameLocalDevice: () => withBusy('rename-local', async () => {
-            if (state.status && await actions.renameLocalDevice(state.status.deviceName)) await refresh();
+            const { status } = getSnapshot();
+            if (status && await actions.renameLocalDevice(status.deviceName)) await refresh();
         }),
         setRequestPairUri,
         renameTarget,

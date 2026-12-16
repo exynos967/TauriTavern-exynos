@@ -1,14 +1,18 @@
 // @ts-check
 
 import { emitAgentProfilesChanged } from '../../../scripts/tauritavern/agent/agent-profile-events.js';
+import {
+    createActionHandle,
+    isPlainObject,
+    normalizeOptionalString,
+    requireNonEmptyString,
+} from './api-helpers.js';
 
 /**
  * @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps
  */
 export function createAgentProfilesApi({ safeInvoke }) {
-    const profileHandle = (action, dto) => safeInvoke('agent_profile_handle', {
-        request: dto === undefined ? { action } : { action, dto },
-    });
+    const profileHandle = createActionHandle(safeInvoke, 'agent_profile_handle');
 
     async function listProfiles() {
         return profileHandle('list_profiles');
@@ -95,11 +99,7 @@ function normalizeRetargetPresetRef(value, label) {
 }
 
 function requireProfileId(value) {
-    const profileId = String(value || '').trim();
-    if (!profileId) {
-        throw new Error('profileId is required');
-    }
-    return profileId;
+    return requireNonEmptyString(value, 'profileId');
 }
 
 function normalizeProfileFileRepairAction(value) {
@@ -108,16 +108,4 @@ function normalizeProfileFileRepairAction(value) {
         throw new Error('agent.profile_repair_action_invalid: repair action must be delete or normalizeIdentity');
     }
     return action;
-}
-
-function normalizeOptionalString(value) {
-    if (value == null || value === '') {
-        return undefined;
-    }
-    const text = String(value).trim();
-    return text || undefined;
-}
-
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

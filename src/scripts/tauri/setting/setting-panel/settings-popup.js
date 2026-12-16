@@ -2,7 +2,7 @@ import { callGenericPopup, POPUP_RESULT, POPUP_TYPE } from '../../../popup.js';
 import { getCurrentLocale, translate } from '../../../i18n.js';
 import { invoke, pickDataRoot, updateTauriTavernSettings } from '../../../../tauri-bridge.js';
 import { isCommandCancelled } from '../../../util/command-error-utils.js';
-import { runTaskOrPopup, showErrorPopup } from './popup-utils.js';
+import { createPopupColumn, runTaskOrPopup, showErrorPopup, showTextPopup } from './popup-utils.js';
 import {
     loadChatBackupStorageStats,
     loadTauriTavernSettingsViewModel,
@@ -155,13 +155,6 @@ async function readBackgroundOptions() {
     };
 }
 
-function createPopupColumn() {
-    const root = document.createElement('div');
-    root.className = 'flex-container flexFlowColumn';
-    root.style.gap = '10px';
-    return root;
-}
-
 function setWallpaperPickerSelection(root, selectedValue) {
     for (const item of root.querySelectorAll('.tt-wallpaper-picker-item')) {
         item.classList.toggle('is-selected', item.getAttribute('data-value') === selectedValue);
@@ -192,12 +185,7 @@ function createWallpaperPickerItem(option, selected, onSelect) {
 
 async function chooseWallpaper(backgroundOptions, request = {}) {
     if (backgroundOptions.length === 0) {
-        await callGenericPopup(translate('No backgrounds available'), POPUP_TYPE.TEXT, '', {
-            okButton: translate('OK'),
-            allowVerticalScrolling: true,
-            wide: false,
-            large: false,
-        });
+        await showTextPopup(translate('No backgrounds available'));
         return null;
     }
 
@@ -244,12 +232,7 @@ async function showHelpTopic(topicId) {
         content.appendChild(line);
     }
 
-    await callGenericPopup(content, POPUP_TYPE.TEXT, '', {
-        okButton: translate('Close'),
-        allowVerticalScrolling: true,
-        wide: false,
-        large: false,
-    });
+    await showTextPopup(content, { okButton: translate('Close') });
 }
 
 async function showChatVirtualizationCompatibility() {
@@ -282,12 +265,7 @@ async function showChatVirtualizationCompatibility() {
     );
     content.appendChild(repositoryNotice);
 
-    await callGenericPopup(content, POPUP_TYPE.TEXT, '', {
-        okButton: translate('Close'),
-        allowVerticalScrolling: true,
-        wide: false,
-        large: false,
-    });
+    await showTextPopup(content, { okButton: translate('Close') });
 }
 
 async function showGenerationNotificationsOffNotice() {
@@ -300,12 +278,7 @@ async function showGenerationNotificationsOffNotice() {
     );
     content.append(title, explanation);
 
-    await callGenericPopup(content, POPUP_TYPE.TEXT, '', {
-        okButton: translate('Close'),
-        allowVerticalScrolling: true,
-        wide: false,
-        large: false,
-    });
+    await showTextPopup(content, { okButton: translate('Close') });
 }
 
 async function reconcileGenerationNotificationsChange(update, capabilities) {
@@ -386,12 +359,7 @@ async function chooseDataRoot() {
     pathPreview.style.whiteSpace = 'pre-wrap';
     pathPreview.textContent = selected;
     saved.append(message, pathPreview);
-    await callGenericPopup(saved, POPUP_TYPE.TEXT, '', {
-        okButton: translate('OK'),
-        allowVerticalScrolling: true,
-        wide: false,
-        large: false,
-    });
+    await showTextPopup(saved);
 
     return selected;
 }

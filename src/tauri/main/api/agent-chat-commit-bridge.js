@@ -1,6 +1,13 @@
 // @ts-check
 
 import { extractErrorText } from '../../../scripts/util/command-error-utils.js';
+import {
+    TERMINAL_EVENTS,
+    createActionHandle,
+    normalizeGenerationType,
+    reportAsyncError,
+    requireRunId,
+} from './api-helpers.js';
 import { assertCurrentChat } from './agent-chat-identity.js';
 import {
     assertActiveAgentMessage,
@@ -32,8 +39,6 @@ import {
     flushLiveWriteFrame,
     stopLiveProjection,
 } from './agent-chat-live-write.js';
-
-const TERMINAL_EVENTS = new Set(['run_completed', 'run_partial_success', 'run_cancelled', 'run_failed']);
 
 export function attachHostCommitBridge({
     runId,
@@ -95,7 +100,7 @@ export function attachHostCommitBridge({
         ...presentation,
         chatRef,
         stableChatId,
-        generationType: String(generationType || 'normal').trim() || 'normal',
+        generationType: normalizeGenerationType(generationType),
     };
     const stop = subscribe(normalizedRunId, (event) => {
         trackCommitReasoningEvent(state.reasoning, event);
@@ -159,12 +164,6 @@ function detachHostCommitBridge(state) {
         state.stop();
     }
     stopLiveProjection(state);
-}
-
-function reportAsyncError(error) {
-    queueMicrotask(() => {
-        throw error;
-    });
 }
 
 async function handleChatCommitRequested({ state, event, safeInvoke, readWorkspaceFile, readModelTurn }) {
@@ -252,15 +251,15 @@ async function handleChatCommitRequested({ state, event, safeInvoke, readWorkspa
             stopLiveProjection(state);
         }
     }
-    await safeInvoke('agent_run_handle', {
-        request: {
-            action: 'resolve_chat_commit',
-            dto: { runId: state.runId, commitId, ...resolution },
-        },
+    await createActionHandle(safeInvoke, 'agent_run_handle')('resolve_chat_commit', {
+        runId: state.runId,
+        commitId,
+        ...resolution,
     });
 }
 
 async function handlePersistentStateMetadataUpdateRequested({ state, event, safeInvoke }) {
+    const runHandle = createActionHandle(safeInvoke, 'agent_run_handle');
     const payload = event?.payload || {};
     const updateId = requirePayloadString(payload, 'updateId');
 
@@ -273,39 +272,21 @@ async function handlePersistentStateMetadataUpdateRequested({ state, event, safe
         mergePersistentStateExtraIntoMessage(script.chat, messageId, payload, stateId);
         await state.persistChat(script, CHAT_COMMIT_REASON.MUTATION);
 
-        await safeInvoke('agent_run_handle', {
-            request: {
-                action: 'resolve_persistent_state_metadata_update',
-                dto: {
-                    runId: state.runId,
-                    updateId,
-                },
-            },
+        await runHandle('resolve_persistent_state_metadata_update', {
+            runId: state.runId,
+            updateId,
         });
     } catch (error) {
-        await safeInvoke('agent_run_handle', {
-            request: {
-                action: 'resolve_persistent_state_metadata_update',
-                dto: {
-                    runId: state.runId,
-                    updateId,
-                    error: extractErrorText(error),
-                },
-            },
+        await runHandle('resolve_persistent_state_metadata_update', {
+            runId: state.runId,
+            updateId,
+            error: extractErrorText(error),
         });
     }
 }
 
 async function loadMainScript() {
     return import('../../../script.js');
-}
-
-function requireRunId(value) {
-    const runId = String(value || '').trim();
-    if (!runId) {
-        throw new Error('runId is required');
-    }
-    return runId;
 }
 
 function requirePayloadString(payload, key) {

@@ -1,3 +1,4 @@
+import { mountLazyInlineDrawer } from '../../../tauri/ui/inline-drawer';
 import {
     errorText,
     tr,
@@ -38,46 +39,24 @@ async function mountMcpManager(): Promise<void> {
         return;
     }
 
-    const shell = document.createElement('section');
-    shell.id = 'mcp_manager_settings';
-    shell.className = 'tt-mcp-root';
-    const drawer = document.createElement('div');
-    drawer.className = 'inline-drawer';
-    const header = document.createElement('div');
-    header.className = 'inline-drawer-toggle inline-drawer-header tt-mcp-drawer-header';
-    const title = document.createElement('span');
-    title.className = 'tt-mcp-title';
-    const plugIcon = document.createElement('i');
-    plugIcon.className = 'fa-solid fa-plug-circle-bolt';
-    plugIcon.setAttribute('aria-hidden', 'true');
-    const bold = document.createElement('b');
-    bold.textContent = tr('mcp');
-    title.append(plugIcon, bold);
-    const chevron = document.createElement('div');
-    chevron.className = 'inline-drawer-icon fa-solid fa-circle-chevron-down down';
-    header.append(title, chevron);
-    const content = document.createElement('div');
-    content.className = 'inline-drawer-content';
-    drawer.append(header, content);
-    shell.append(drawer);
-    container.append(shell);
-
-    let mountPromise: Promise<void> | null = null;
-    const mountOnExpand = () => {
-        if (mountPromise) {
-            return;
-        }
-        mountPromise = (async () => {
+    mountLazyInlineDrawer({
+        container,
+        tagName: 'section',
+        id: 'mcp_manager_settings',
+        className: 'tt-mcp-root',
+        headerClassName: 'tt-mcp-drawer-header',
+        titleClassName: 'tt-mcp-title',
+        iconClass: 'fa-solid fa-plug-circle-bolt',
+        title: tr('mcp'),
+        onExpand: async ({ shell, content }) => {
             const { mountMcpManagerExpanded } = await import('./mount-entry');
             await mountMcpManagerExpanded(container, shell, content);
-        })().catch((error) => {
-            mountPromise = null;
+        },
+        onError: (error) => {
             console.error('[McpManager] Failed to mount on expand:', error);
             window.toastr?.error?.(errorText(error, tr('unknownError')));
-        });
-    };
-
-    header.addEventListener('click', mountOnExpand, { once: true });
+        },
+    });
 }
 
 await mountMcpManager();

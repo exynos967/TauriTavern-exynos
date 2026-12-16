@@ -1,76 +1,33 @@
 // @ts-check
 
 import { emitLlmConnectionsChanged } from '../../../scripts/tauritavern/agent/llm-connection-events.js';
-
-/**
- * @param {unknown} value
- * @param {string} label
- * @returns {Record<string, any>}
- */
-function requirePlainObject(value, label) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error(`${label} must be an object`);
-    }
-    return /** @type {Record<string, any>} */ (value);
-}
-
-/**
- * @param {unknown} value
- * @param {string} label
- * @returns {string}
- */
-function requireNonEmptyString(value, label) {
-    const text = String(value || '').trim();
-    if (!text) {
-        throw new Error(`${label} is required`);
-    }
-    return text;
-}
+import { createActionHandle, requireNonEmptyString, requirePlainObject } from './api-helpers.js';
 
 /**
  * @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps
  */
 function createLlmConnectionsApi({ safeInvoke }) {
+    const connectionHandle = createActionHandle(safeInvoke, 'llm_connection_handle');
+
     async function list() {
-        return safeInvoke('llm_connection_handle', { request: { action: 'list' } });
+        return connectionHandle('list');
     }
 
     async function load(input) {
         const connectionId = requireNonEmptyString(input?.connectionId ?? input?.connection_id ?? input, 'connectionId');
-        return safeInvoke('llm_connection_handle', {
-            request: {
-                action: 'load',
-                dto: {
-                    connectionId,
-                },
-            },
-        });
+        return connectionHandle('load', { connectionId });
     }
 
     async function save(input) {
         const connection = requirePlainObject(input?.connection ?? input, 'connection');
-        const result = await safeInvoke('llm_connection_handle', {
-            request: {
-                action: 'save',
-                dto: {
-                    connection,
-                },
-            },
-        });
+        const result = await connectionHandle('save', { connection });
         emitLlmConnectionsChanged();
         return result;
     }
 
     async function deleteConnection(input) {
         const connectionId = requireNonEmptyString(input?.connectionId ?? input?.connection_id ?? input, 'connectionId');
-        const result = await safeInvoke('llm_connection_handle', {
-            request: {
-                action: 'delete',
-                dto: {
-                    connectionId,
-                },
-            },
-        });
+        const result = await connectionHandle('delete', { connectionId });
         emitLlmConnectionsChanged();
         return result;
     }

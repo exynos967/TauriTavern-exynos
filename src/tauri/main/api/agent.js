@@ -4,7 +4,13 @@ import { buildAgentPromptSnapshotSeed } from './agent-prompt-snapshot.js';
 import { assemblePromptSnapshotForProfile, createPromptAssemblyApi } from './agent-prompt-assembly-run.js';
 import { attachHostCommitBridge, settleHostCommitBridge } from './agent-chat-commit-bridge.js';
 import { attachHostPromptAssemblyBridge } from './agent-prompt-assembly-bridge.js';
-import { resolveStableChatId } from './agent-chat-identity.js';
+import { resolveRequiredChatIdentity, resolveStableChatId } from './agent-chat-identity.js';
+import {
+    createActionHandle,
+    isPlainObject,
+    normalizeGenerationType,
+    normalizeOptionalString,
+} from './api-helpers.js';
 import { createAgentProfilesApi } from './agent-profiles.js';
 import { createSharedRunEventSubscribe } from './agent-run-event-subscription.js';
 import { createAgentRunLiveSubscribe } from './agent-run-live-subscription.js';
@@ -27,6 +33,7 @@ import { restoreHostPresentation } from './agent-chat-presentation-checkpoint.js
  * @param {{ safeInvoke: (command: string, args?: any) => Promise<any>; loadScript?: () => Promise<any> }} deps
  */
 export function createAgentApi({ safeInvoke, loadScript = () => import('../../../script.js') }) {
+    const runHandle = createActionHandle(safeInvoke, 'agent_run_handle');
     const promptAssembly = createPromptAssemblyApi({ safeInvoke });
     const profiles = createAgentProfilesApi({ safeInvoke });
     const runtime = createAgentRunRuntimeApi({ safeInvoke });
@@ -42,7 +49,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
     }
 
     async function restoreAssemblyBridges() {
-        const runs = await safeInvoke('agent_run_handle', { request: { action: 'list_active_runs' } });
+        const runs = await runHandle('list_active_runs');
         for (const run of runs) attachAssemblyBridge(run);
     }
 
@@ -59,7 +66,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         const chatLength = (await loadScript()).chat.length;
         let handle;
         try {
-            handle = await safeInvoke('agent_run_handle', { request: { action: 'start_run', dto } });
+            handle = await runHandle('start_run', dto);
         } catch (error) {
             // Only a missing inherited version can be replaced by an explicit empty start.
             if (!/^(?:Bad request: |Not found: )?agent\.(?:persist_state_missing|persistent_state_not_found):/u.test(error.message)) {
@@ -70,7 +77,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
             }
             dto.persistBaseStateId = undefined;
             dto.options.startWithEmptyPersist = true;
-            handle = await safeInvoke('agent_run_handle', { request: { action: 'start_run', dto } });
+            handle = await runHandle('start_run', dto);
         }
         attachRunBridges(handle, dto, null, chatLength);
         return handle;
@@ -91,7 +98,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
             presentation,
             chatLength,
             finishPresentation: async dto => {
-                await safeInvoke('agent_run_handle', { request: { action: 'finish_run_presentation', dto } });
+                await runHandle('finish_run_presentation', dto);
                 commitBridges.delete(handle.runId);
             },
             subscribeLiveProjection: dto.options?.stream !== false
@@ -108,7 +115,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         runId = runId.trim();
         const pending = commitBridges.get(runId);
         if (pending?.terminalEvent) await settleHostCommitBridge(pending);
-        return safeInvoke('agent_run_handle', { request: { action: 'read_run_checkpoint', dto: { runId } } });
+        return runHandle('read_run_checkpoint', { runId });
     }
 
     async function resume({ runId, checkpoint = null, revisionGuidance = null } = {}) {
@@ -123,14 +130,14 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         const presentation = await restoreHostPresentation(runId, checkpoint.presentation, await loadScript(), revision);
         const chatRef = window.__TAURITAVERN__?.api?.chat?.current?.ref?.();
         const stableChatId = await resolveStableChatId(chatRef);
-        const handle = await safeInvoke('agent_run_handle', { request: { action: 'resume_run', dto: {
+        const handle = await runHandle('resume_run', {
             runId,
             expectedTerminalSeq: checkpoint.terminalSeq,
             chatRef,
             stableChatId,
             hostPresentation: true,
             ...(revision ? { revision: { guidance: revisionGuidance, previousOutput: presentation.rawCommittedText } } : {}),
-        } } });
+        });
         attachRunBridges(handle, {
             chatRef,
             stableChatId,
@@ -141,7 +148,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
     }
 
     async function startRunFromLegacyGenerate(input = {}) {
-        if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        if (!isPlainObject(input)) {
             throw new Error('Agent startRunFromLegacyGenerate input must be an object');
         }
 
@@ -178,7 +185,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
     }
 
     async function copyChatPersistentStates(input) {
-        return safeInvoke('agent_run_handle', { request: { action: 'copy_chat_persistent_states', dto: input } });
+        return runHandle('copy_chat_persistent_states', input);
     }
 
     async function settleChatPresentation({ runId }) {
@@ -213,24 +220,12 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
     return { api, restoreAssemblyBridges };
 }
 
-function normalizeGenerationType(value) {
-    return String(value || 'normal').trim() || 'normal';
-}
-
 async function normalizePromptSnapshotRunInput(input, { safeInvoke, ensureModelTargetConnection = true, runProfile = null }) {
     if (!input || typeof input !== 'object') {
         throw new Error('Agent startRunWithPromptSnapshot input is required');
     }
 
-    const chatRef = input.chatRef || window.__TAURITAVERN__?.api?.chat?.current?.ref?.();
-    if (!chatRef || typeof chatRef !== 'object') {
-        throw new Error('chatRef is required');
-    }
-
-    const stableChatId = input.stableChatId ?? await resolveStableChatId(chatRef);
-    if (typeof stableChatId !== 'string' || stableChatId.length === 0) {
-        throw new Error('stableChatId must be a non-empty string');
-    }
+    const { chatRef, stableChatId } = await resolveRequiredChatIdentity(input);
 
     const options = normalizeAgentRunOptions(input.options, input.presentation);
     let resolvedRunProfile = runProfile;
@@ -252,13 +247,8 @@ async function normalizePromptSnapshotRunInput(input, { safeInvoke, ensureModelT
 
 async function loadRunProfile(profileId, safeInvoke) {
     const resolvedProfileId = normalizeOptionalString(profileId) || DEFAULT_AGENT_PROFILE_ID;
-    const result = await safeInvoke('agent_profile_handle', {
-        request: {
-            action: 'load_profile',
-            dto: {
-                profileId: resolvedProfileId,
-            },
-        },
+    const result = await createActionHandle(safeInvoke, 'agent_profile_handle')('load_profile', {
+        profileId: resolvedProfileId,
     });
     const profile = result?.profile;
     if (!profile) {
@@ -271,14 +261,6 @@ async function ensureRunProfileModelTargetConnection(profileId, safeInvoke) {
     const profile = await loadRunProfile(profileId, safeInvoke);
     await ensureModelTargetLlmConnectionForProfile(profile);
     return profile;
-}
-
-function normalizeOptionalString(value) {
-    if (value == null || value === '') {
-        return undefined;
-    }
-    const text = String(value).trim();
-    return text || undefined;
 }
 
 function mergePlainObject(base, patch) {
@@ -296,10 +278,6 @@ function mergePlainObject(base, patch) {
     }
 
     return output;
-}
-
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**

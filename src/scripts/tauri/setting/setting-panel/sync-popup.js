@@ -9,7 +9,7 @@ import {
     SYNC_AUTOMATION_STATUS_CHANGED_EVENT,
     TT_SYNC_SERVERS_CHANGED_EVENT,
 } from './constants.js';
-import { runTaskOrPopup, showErrorPopup } from './popup-utils.js';
+import { createPopupColumn, runTaskOrPopup, showErrorPopup, showTextPopup } from './popup-utils.js';
 import { callTauriTavernPanelPopup, ensureStylesheet } from '../panel-popup.js';
 import { showSyncReportResult } from './sync-listeners.js';
 import { connectLanAddress, renameLocalDevice } from './sync-device-dialogs.js';
@@ -26,13 +26,6 @@ const SYNC_STYLE_ID = 'tauritavern-sync-style';
 
 async function importSyncBundle() {
     return import(new URL('../dist/sync.bundle.js', import.meta.url).href);
-}
-
-function createPopupColumn() {
-    const root = document.createElement('div');
-    root.className = 'flex-container flexFlowColumn';
-    root.style.gap = '10px';
-    return root;
 }
 
 async function showOverwritePolicyHelp() {
@@ -57,12 +50,7 @@ async function showOverwritePolicyHelp() {
         content.appendChild(item);
     }
 
-    await callGenericPopup(content, POPUP_TYPE.TEXT, '', {
-        okButton: translate('Close'),
-        allowVerticalScrolling: true,
-        wide: false,
-        large: false,
-    });
+    await showTextPopup(content, { okButton: translate('Close') });
 }
 
 function buildMirrorWarningContent(titleText, detailText) {

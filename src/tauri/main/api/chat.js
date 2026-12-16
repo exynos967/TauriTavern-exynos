@@ -25,21 +25,16 @@ import { mustArray, mustNumber, normalizeChatRef, parseJsonLines } from './chat-
 function createChatHandle({ safeInvoke, ref }) {
     const normalized = normalizeChatRef(ref);
     const searchMessages = createChatSearchMessages({ safeInvoke, normalized });
+    const chatApi = (action, extra) => safeInvoke('chat_api_handle', {
+        request: { action, target: normalized, ...extra },
+    });
 
     async function summary(options = {}) {
-        return safeInvoke('chat_api_handle', {
-            request: {
-                action: 'get_summary',
-                target: normalized,
-                includeMetadata: Boolean(options?.includeMetadata),
-            },
-        });
+        return chatApi('get_summary', { includeMetadata: Boolean(options?.includeMetadata) });
     }
 
     async function getMetadata() {
-        return safeInvoke('chat_api_handle', {
-            request: { action: 'get_metadata', target: normalized },
-        });
+        return chatApi('get_metadata');
     }
 
     async function setMetadataExtension(options) {
@@ -70,36 +65,11 @@ function createChatHandle({ safeInvoke, ref }) {
     }
 
     async function getStoreJson(options) {
-        const { namespace, key } = requireNamespaceAndKey(options);
-        return safeInvoke('chat_api_handle', {
-            request: { action: 'get_store_json', target: normalized, namespace, key },
-        });
+        return chatApi('get_store_json', requireNamespaceAndKey(options));
     }
 
-    async function setStoreJson(options) {
-        const { namespace, key } = requireNamespaceAndKey(options);
-        return safeInvoke('chat_api_handle', {
-            request: {
-                action: 'set_store_json',
-                target: normalized,
-                namespace,
-                key,
-                valueJson: storeValueJson(options),
-            },
-        });
-    }
-
-    async function updateStoreJson(options) {
-        const { namespace, key } = requireNamespaceAndKey(options);
-        return safeInvoke('chat_api_handle', {
-            request: {
-                action: 'update_store_json',
-                target: normalized,
-                namespace,
-                key,
-                valueJson: storeValueJson(options),
-            },
-        });
+    async function writeStoreJson(action, options) {
+        return chatApi(action, { ...requireNamespaceAndKey(options), valueJson: storeValueJson(options) });
     }
 
     async function renameStoreKey(options) {
@@ -109,16 +79,11 @@ function createChatHandle({ safeInvoke, ref }) {
         if (!namespace || !key || !newKey) {
             throw new Error('namespace, key, and newKey are required');
         }
-        return safeInvoke('chat_api_handle', {
-            request: { action: 'rename_store_key', target: normalized, namespace, key, newKey },
-        });
+        return chatApi('rename_store_key', { namespace, key, newKey });
     }
 
     async function deleteStoreJson(options) {
-        const { namespace, key } = requireNamespaceAndKey(options);
-        return safeInvoke('chat_api_handle', {
-            request: { action: 'delete_store_json', target: normalized, namespace, key },
-        });
+        return chatApi('delete_store_json', requireNamespaceAndKey(options));
     }
 
     async function listStoreKeys(options) {
@@ -126,15 +91,11 @@ function createChatHandle({ safeInvoke, ref }) {
         if (!namespace) {
             throw new Error('namespace is required');
         }
-        return safeInvoke('chat_api_handle', {
-            request: { action: 'list_store_keys', target: normalized, namespace },
-        });
+        return chatApi('list_store_keys', { namespace });
     }
 
     async function findLastMessage(query) {
-        return safeInvoke('chat_api_handle', {
-            request: { action: 'find_last_message', target: normalized, query: query ?? {} },
-        });
+        return chatApi('find_last_message', { query: query ?? {} });
     }
 
     async function stableId() {
@@ -183,57 +144,20 @@ function createChatHandle({ safeInvoke, ref }) {
 
     /**
      * @param {ChatHistoryPage} page
-     * @param {{ limit: number }} options
-     * @returns {Promise<ChatHistoryPage>}
+     * @param {{ limit?: number; pages?: number }} options
+     * @param {boolean} requirePages
      */
-    async function historyBefore(page, options) {
+    function requireHistoryBeforeInput(page, options, requirePages) {
         if (!page || typeof page !== 'object') {
             throw new Error('page is required');
         }
 
         const limit = Number(options?.limit || 0);
+        const pages = requirePages ? Number(options?.pages || 0) : undefined;
         if (!Number.isFinite(limit) || limit <= 0) {
             throw new Error('limit must be greater than 0');
         }
-
-        const cursor = page.cursor;
-        if (!cursor) {
-            throw new Error('page.cursor is required');
-        }
-
-        const chunk = await safeInvoke('get_chat_payload_before', {
-            target: normalized,
-            cursor,
-            maxLines: limit,
-        });
-
-        const messages = parseJsonLines(mustArray(chunk?.lines, 'chunk.lines'));
-        const startIndex = Number(page.startIndex) - messages.length;
-
-        return {
-            startIndex,
-            totalCount: Number(page.totalCount),
-            messages,
-            cursor: chunk.cursor,
-            hasMoreBefore: Boolean(chunk.hasMoreBefore),
-        };
-    }
-
-    /**
-     * @param {ChatHistoryPage} page
-     * @param {{ limit: number; pages: number }} options
-     */
-    async function historyBeforePages(page, options) {
-        if (!page || typeof page !== 'object') {
-            throw new Error('page is required');
-        }
-
-        const limit = Number(options?.limit || 0);
-        const pages = Number(options?.pages || 0);
-        if (!Number.isFinite(limit) || limit <= 0) {
-            throw new Error('limit must be greater than 0');
-        }
-        if (!Number.isFinite(pages) || pages <= 0) {
+        if (requirePages && (!Number.isFinite(pages) || /** @type {number} */ (pages) <= 0)) {
             throw new Error('pages must be greater than 0');
         }
 
@@ -241,31 +165,65 @@ function createChatHandle({ safeInvoke, ref }) {
         if (!cursor) {
             throw new Error('page.cursor is required');
         }
+        return { limit, pages, cursor };
+    }
 
+    /**
+     * @param {any[]} chunks
+     * @param {ChatHistoryPage} page
+     * @returns {ChatHistoryPage[]}
+     */
+    function decodeHistoryChunksBefore(chunks, page) {
+        const results = [];
+        let nextStartIndex = Number(page.startIndex);
+        const totalCount = Number(page.totalCount);
+
+        for (const chunk of chunks) {
+            const messages = parseJsonLines(mustArray(chunk?.lines, 'chunk.lines'));
+            nextStartIndex -= messages.length;
+            results.push({
+                startIndex: nextStartIndex,
+                totalCount,
+                messages,
+                cursor: chunk.cursor,
+                hasMoreBefore: Boolean(chunk.hasMoreBefore),
+            });
+        }
+        return results;
+    }
+
+    /**
+     * @param {ChatHistoryPage} page
+     * @param {{ limit: number }} options
+     * @returns {Promise<ChatHistoryPage>}
+     */
+    async function historyBefore(page, options) {
+        const { limit, cursor } = requireHistoryBeforeInput(page, options, false);
+        const chunk = await safeInvoke('get_chat_payload_before', {
+            target: normalized,
+            cursor,
+            maxLines: limit,
+        });
+        return decodeHistoryChunksBefore([chunk], page)[0];
+    }
+
+    /**
+     * @param {ChatHistoryPage} page
+     * @param {{ limit: number; pages: number }} options
+     */
+    async function historyBeforePages(page, options) {
+        const { limit, pages, cursor } = requireHistoryBeforeInput(page, options, true);
         const chunks = await safeInvoke('get_chat_payload_before_pages', {
             target: normalized,
             cursor,
             maxLines: limit,
             maxPages: pages,
         });
-
-        const results = [];
-        let nextStartIndex = Number(page.startIndex);
-
-        for (const chunk of mustArray(chunks, 'chunks')) {
-            const messages = parseJsonLines(mustArray(chunk?.lines, 'chunk.lines'));
-            nextStartIndex -= messages.length;
-            results.push({
-                startIndex: nextStartIndex,
-                totalCount: Number(page.totalCount),
-                messages,
-                cursor: chunk.cursor,
-                hasMoreBefore: Boolean(chunk.hasMoreBefore),
-            });
-        }
-
-        return results;
+        return decodeHistoryChunksBefore(mustArray(chunks, 'chunks'), page);
     }
+
+    const setStoreJson = (options) => writeStoreJson('set_store_json', options);
+    const updateStoreJson = (options) => writeStoreJson('update_store_json', options);
 
     return {
         ref: normalized,

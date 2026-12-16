@@ -1,3 +1,4 @@
+import { createExternalStore } from '../../ui/mount';
 import {
     createSettingsDraft,
     type ChatBackupStorageStats,
@@ -37,33 +38,15 @@ export function createSettingsController({
     values: SettingsValues;
     chatBackupStorageStats: ChatBackupStorageStats | null;
 }): SettingsController {
-    let state: SettingsSnapshot = {
+    const store = createExternalStore<SettingsSnapshot>({
         draft: createSettingsDraft(values),
         chatBackupStorageStats,
-    };
-    const listeners = new Set<() => void>();
-
-    function getSnapshot(): SettingsSnapshot {
-        return state;
-    }
-
-    function subscribe(listener: () => void): () => void {
-        listeners.add(listener);
-        return () => {
-            listeners.delete(listener);
-        };
-    }
-
-    function setState(patch: Partial<SettingsSnapshot>): void {
-        state = { ...state, ...patch };
-        for (const listener of listeners) {
-            listener();
-        }
-    }
+    });
+    const { getSnapshot, subscribe, patch: setState } = store;
 
     /** Returns a fresh nested copy so the popup shell can never mutate the store. */
     function getDraft(): SettingsDraft {
-        const { draft } = state;
+        const { draft } = getSnapshot();
         return {
             ...draft,
             chatBackups: { ...draft.chatBackups },
@@ -73,19 +56,22 @@ export function createSettingsController({
     }
 
     function updateDraft<K extends keyof SettingsDraft>(field: K, value: SettingsDraft[K]): void {
-        setState({ draft: { ...state.draft, [field]: value } });
+        setState({ draft: { ...getSnapshot().draft, [field]: value } });
     }
 
     function patchChatBackups(patch: Partial<SettingsDraft['chatBackups']>): void {
-        setState({ draft: { ...state.draft, chatBackups: { ...state.draft.chatBackups, ...patch } } });
+        const { draft } = getSnapshot();
+        setState({ draft: { ...draft, chatBackups: { ...draft.chatBackups, ...patch } } });
     }
 
     function patchRequestProxy(patch: Partial<SettingsDraft['requestProxy']>): void {
-        setState({ draft: { ...state.draft, requestProxy: { ...state.draft.requestProxy, ...patch } } });
+        const { draft } = getSnapshot();
+        setState({ draft: { ...draft, requestProxy: { ...draft.requestProxy, ...patch } } });
     }
 
     function patchDynamicTheme(patch: Partial<SettingsDraft['dynamicTheme']>): void {
-        setState({ draft: { ...state.draft, dynamicTheme: { ...state.draft.dynamicTheme, ...patch } } });
+        const { draft } = getSnapshot();
+        setState({ draft: { ...draft, dynamicTheme: { ...draft.dynamicTheme, ...patch } } });
     }
 
     function setChatBackupStorageStats(stats: ChatBackupStorageStats | null): void {

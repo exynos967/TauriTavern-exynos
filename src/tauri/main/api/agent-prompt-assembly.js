@@ -11,6 +11,12 @@ import {
 } from '../../../scripts/tauritavern/agent/agent-system-prompt.js';
 import { createMacroContextFromSnapshot, normalizeFrozenRunInputSnapshot } from '../../../scripts/tauritavern/agent/frozen-run-input-snapshot.js';
 import { setParamOmitted } from '../../../scripts/tauri/generation-params/omission.js';
+import {
+    isPlainObject,
+    normalizeGenerationType,
+    normalizeOptionalString,
+    requirePlainObject,
+} from './api-helpers.js';
 
 const PROMPT_ASSEMBLY_SOURCE = 'frontend-prompt-assembly-broker';
 
@@ -92,7 +98,7 @@ export async function buildPromptAssemblyPayload(input = {}) {
 
 /** @param {Record<string, unknown>} input */
 async function normalizePromptAssemblyRequest(input) {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    if (!isPlainObject(input)) {
         throw new Error('prompt_assembly.input_invalid: input must be an object');
     }
 
@@ -118,7 +124,7 @@ async function normalizePromptAssemblyRequest(input) {
     }
     const capturedPromptInputs = requirePlainObject(
         frozenRunInputSnapshot.promptInputs,
-        'prompt_assembly.prompt_inputs_required: promptInputs must be an object',
+        'prompt_assembly.prompt_inputs_required: promptInputs',
     );
     const settings = normalizeSettings(input);
     const agentContextPolicy = input.agentContextPolicy || input.contextPolicy
@@ -162,10 +168,10 @@ async function normalizePromptAssemblyRequest(input) {
 
 /** @param {Record<string, unknown>} input */
 function normalizeRequiredFrozenRunInputSnapshot(input) {
-    const snapshot = input.frozenRunInputSnapshot ?? input.frozen_run_input_snapshot;
-    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
-        throw new Error('prompt_assembly.frozen_run_input_snapshot_required: frozenRunInputSnapshot must be an object');
-    }
+    const snapshot = requirePlainObject(
+        input.frozenRunInputSnapshot ?? input.frozen_run_input_snapshot,
+        'prompt_assembly.frozen_run_input_snapshot_required: frozenRunInputSnapshot',
+    );
     return normalizeFrozenRunInputSnapshot(snapshot);
 }
 
@@ -176,18 +182,7 @@ function normalizeSettings(input) {
         throw new Error('prompt_assembly.settings_required: settings are required');
     }
 
-    return requirePlainObject(settings, 'prompt_assembly.settings_invalid: settings must be an object');
-}
-
-/** @param {unknown} value */
-function normalizeGenerationType(value) {
-    return String(value || 'normal').trim() || 'normal';
-}
-
-/** @param {unknown} value */
-function normalizeOptionalString(value) {
-    const text = String(value ?? '').trim();
-    return text || undefined;
+    return requirePlainObject(settings, 'prompt_assembly.settings_invalid: settings');
 }
 
 /** @param {unknown} value */
@@ -207,18 +202,6 @@ function normalizeRequiredAgentPromptComponents(value) {
     return value
         .map(component => String(component || '').trim())
         .filter(Boolean);
-}
-
-/**
- * @param {unknown} value
- * @param {string} message
- * @returns {Record<string, unknown>}
- */
-function requirePlainObject(value, message) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error(message);
-    }
-    return /** @type {Record<string, unknown>} */ (value);
 }
 
 /** @param {Record<string, unknown>} settings */

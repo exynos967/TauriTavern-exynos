@@ -1,5 +1,6 @@
 import { isPlainObject as plainObject } from './plain-object';
 import { normalizeInvocationId } from './run-invocation-projector';
+import { optionalString } from './run-value-utils';
 import type {
     TimelineDelegationEdge,
     TimelineProjection,
@@ -78,9 +79,5 @@ function requiredString(value: unknown, field: string): string {
     const normalized = typeof value === 'string' ? value.trim() : '';
     if (!normalized) throw new Error(`agent.timeline_projection_invalid: ${field} is required`);
     return normalized;
-}
-
-function optionalString(value: unknown): string {
-    return typeof value === 'string' ? value.trim() : '';
 }
 

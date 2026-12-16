@@ -14,6 +14,20 @@ export async function resolveStableChatId(chatRef) {
     return handle.stableId();
 }
 
+export async function resolveRequiredChatIdentity(input = {}) {
+    const chatRef = input.chatRef || window.__TAURITAVERN__?.api?.chat?.current?.ref?.();
+    if (!chatRef || typeof chatRef !== 'object') {
+        throw new Error('chatRef is required');
+    }
+
+    const stableChatId = input.stableChatId ?? await resolveStableChatId(chatRef);
+    if (typeof stableChatId !== 'string' || stableChatId.length === 0) {
+        throw new Error('stableChatId must be a non-empty string');
+    }
+
+    return { chatRef, stableChatId };
+}
+
 export async function assertCurrentChat(expectedRef, expectedStableChatId = null) {
     const currentRef = window.__TAURITAVERN__?.api?.chat?.current?.ref?.();
     if (sameChatRef(currentRef, expectedRef)) return;

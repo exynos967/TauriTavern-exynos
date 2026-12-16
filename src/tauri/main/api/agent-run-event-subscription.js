@@ -1,5 +1,7 @@
 // @ts-check
 
+import { reportAsyncError, requireRunId } from './api-helpers.js';
+
 /**
  * @param {string} runId
  * @param {TauriTavernAgentApi['subscribe']} subscribe
@@ -21,9 +23,7 @@ export function createSharedRunEventSubscribe(runId, subscribe, afterSeq = 0) {
             subscriber.onError(error);
             return;
         }
-        queueMicrotask(() => {
-            throw error;
-        });
+        reportAsyncError(error);
     };
 
     /** @param {TauriTavernAgentRunEvent} event */
@@ -71,13 +71,4 @@ export function createSharedRunEventSubscribe(runId, subscribe, afterSeq = 0) {
             }
         };
     };
-}
-
-/** @param {unknown} value */
-function requireRunId(value) {
-    const runId = String(value || '').trim();
-    if (!runId) {
-        throw new Error('runId is required');
-    }
-    return runId;
 }

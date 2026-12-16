@@ -1,6 +1,7 @@
 // @ts-check
 
 import { createChannel } from '../../../tauri-bridge.js';
+import { reportAsyncError, requireRunId } from './api-helpers.js';
 
 /**
  * Each subscription opens its own host live projection handle and streams it over its own Channel. The handle is
@@ -76,15 +77,5 @@ function reportError(error, onError) {
             error = callbackError;
         }
     }
-    queueMicrotask(() => {
-        throw error;
-    });
-}
-
-function requireRunId(value) {
-    const runId = String(value || '').trim();
-    if (!runId) {
-        throw new Error('runId is required');
-    }
-    return runId;
+    reportAsyncError(error);
 }

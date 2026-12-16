@@ -1,3 +1,4 @@
+import { mountLazyInlineDrawer } from '../../../tauri/ui/inline-drawer';
 import {
     ensureAgentPanelStylesheet,
     reportAgentSystemError,
@@ -27,38 +28,17 @@ function mountAgentSystemEntryLazyShell(container: HTMLElement): void {
         return;
     }
 
-    const shell = document.createElement('div');
-    shell.id = 'agent_system_settings';
-    shell.className = 'ttas-root';
-    const drawer = document.createElement('div');
-    drawer.className = 'inline-drawer';
-    const header = document.createElement('div');
-    header.className = 'inline-drawer-toggle inline-drawer-header';
-    const bold = document.createElement('b');
-    bold.textContent = tr('agentSystem');
-    const icon = document.createElement('div');
-    icon.className = 'inline-drawer-icon fa-solid fa-circle-chevron-down down';
-    header.append(bold, icon);
-    const content = document.createElement('div');
-    content.className = 'inline-drawer-content';
-    drawer.append(header, content);
-    shell.appendChild(drawer);
-    container.appendChild(shell);
-
-    let loading: Promise<void> | null = null;
-    const expand = () => {
-        if (loading) return;
-        loading = (async () => {
+    mountLazyInlineDrawer({
+        container,
+        id: 'agent_system_settings',
+        className: 'ttas-root',
+        title: tr('agentSystem'),
+        bindKeyboard: true,
+        onExpand: async ({ shell, content }) => {
             const { mountAgentSystemEntryExpanded } = await import('./entry-mount');
             await mountAgentSystemEntryExpanded(container, shell, content, openAgentSystemPanelLazy);
-        })().catch((error) => {
-            loading = null;
-            reportAgentSystemError(error);
-        });
-    };
-    header.addEventListener('click', expand, { once: true });
-    header.addEventListener('keydown', (event: KeyboardEvent) => {
-        if (event.key === 'Enter' || event.key === ' ') expand();
+        },
+        onError: reportAgentSystemError,
     });
 }
 
@@ -80,41 +60,20 @@ function mountSkillManagerLazyShell(): void {
         agentContainer.insertAdjacentElement('afterend', container);
     }
 
-    const shell = document.createElement('div');
-    shell.id = 'skill_manager_settings';
-    shell.className = 'ttas-root ttas-skill-manager-settings';
-    const drawer = document.createElement('div');
-    drawer.className = 'inline-drawer';
-    const header = document.createElement('div');
-    header.className = 'inline-drawer-toggle inline-drawer-header';
-    const bold = document.createElement('b');
-    bold.textContent = tr('skillExtension');
-    const icon = document.createElement('div');
-    icon.className = 'inline-drawer-icon fa-solid fa-circle-chevron-down down';
-    header.append(bold, icon);
-    const content = document.createElement('div');
-    content.className = 'inline-drawer-content';
-    drawer.append(header, content);
-    shell.appendChild(drawer);
-    container.appendChild(shell);
-
-    let loading: Promise<void> | null = null;
-    const expand = () => {
-        if (loading) return;
-        loading = (async () => {
+    mountLazyInlineDrawer({
+        container,
+        id: 'skill_manager_settings',
+        className: 'ttas-root ttas-skill-manager-settings',
+        title: tr('skillExtension'),
+        bindKeyboard: true,
+        onExpand: async ({ shell, content }) => {
             ensureAgentPanelStylesheet();
             const wasOpen = content.style.display !== 'none';
             const { mountSkillManagerSettingsPanel } = await import('./skill-manager/settings-entry');
             shell.remove();
             mountSkillManagerSettingsPanel({ openImmediately: wasOpen });
-        })().catch((error) => {
-            loading = null;
-            reportAgentSystemError(error);
-        });
-    };
-    header.addEventListener('click', expand, { once: true });
-    header.addEventListener('keydown', (event: KeyboardEvent) => {
-        if (event.key === 'Enter' || event.key === ' ') expand();
+        },
+        onError: reportAgentSystemError,
     });
 }
 

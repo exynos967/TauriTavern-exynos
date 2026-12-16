@@ -9,6 +9,7 @@ import {
 } from './run-detail-format';
 import { formatAgentTaskDetail } from './run-detail-agent-format';
 import { isRootInvocation } from './run-invocation-projector';
+import { requireRunId } from './run-value-utils';
 import type {
     TimelineDetailReadInput,
     TimelineDetailSection,
@@ -85,12 +86,4 @@ async function readTimelineDetailTarget(input: {
         return formatDetailFile(target, file);
     }
     throw new Error('Unsupported Agent timeline detail target');
-}
-
-function requireRunId(value: string): string {
-    const runId = value.trim();
-    if (!runId) {
-        throw new Error('Agent run id is required.');
-    }
-    return runId;
 }

@@ -11,6 +11,7 @@ import {
     RUN_EVENT_TAIL_SEQ,
 } from './run-timeline-event-store';
 import { emptyTimelineProjection, normalizeTimelineProjection } from './run-timeline-projection';
+import { optionalString, requireRunId } from './run-value-utils';
 
 type RunTimelineSessionOptions = {
     runId?: string;
@@ -166,14 +167,4 @@ function applyResult(session: RunTimelineSession, result: TimelineReadResult): v
 
 function isCurrent(session: RunTimelineSession, requestId: number): boolean {
     return session.requestId === requestId;
-}
-
-function requireRunId(value: string): string {
-    const runId = optionalString(value);
-    if (!runId) throw new Error('Agent run id is required.');
-    return runId;
-}
-
-function optionalString(value: string | undefined): string {
-    return value?.trim() ?? '';
 }

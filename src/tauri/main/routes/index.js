@@ -15,7 +15,7 @@ import { registerStatsRoutes } from './stats-routes.js';
 import { registerWorldInfoRoutes } from './worldinfo-routes.js';
 import { registerContentRoutes } from './content-routes.js';
 
-const TTS_POST_ROUTES = [
+export const TTS_POST_ROUTES = [
     '/api/azure/list',
     '/api/azure/generate',
     '/api/google/list-voices',
@@ -93,7 +93,7 @@ export function registerRoutes(router, context, responses) {
     );
     router.lazy(
         TTS_POST_ROUTES,
-        async r => (await import('./tts-routes.js')).registerTtsRoutes(r, context, responses),
+        async r => (await import('./tts-routes.js')).registerTtsRoutes(r, context, TTS_POST_ROUTES),
     );
     router.lazy(
         VECTOR_POST_ROUTES,

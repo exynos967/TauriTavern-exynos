@@ -2,71 +2,42 @@
 
 import { t, translate } from '../../i18n.js';
 import { extractErrorText } from '../../util/command-error-utils.js';
+import { normalizeSkillInlineFile } from '../../../tauri/main/api/skill-normalizers.js';
 import { characterStemFromAvatarFileName } from '../../../tauri/main/services/characters/character-identity.js';
 import {
     appendConflictActionRow,
+    appendEmbeddedImportHeader,
     appendText,
     createEmbeddedImportSection,
     createEmbeddedImportShell,
-    fnv1aHex,
+    extractEmbeddedImportItems,
+    getEmbeddedImportApi,
+    getEmbeddedImportConflictLabel,
     getToastr,
+    hasImportablePreviews,
+    maybePromptForCharacterEmbeddedImport,
+    maybePromptForPresetEmbeddedImport,
+    reportEmbeddedImportError,
     requireNonEmptyString,
-    showEmbeddedImportPopup,
-    stableStringify,
+    requirePlainObject,
+    showImportPopup,
 } from './embedded-import-shared.js';
-import { buildSkillImportReminderKey, hasSkillImportReminder, setSkillImportReminder } from './reminders.js';
+import { hasSkillImportReminder, setSkillImportReminder } from './reminders.js';
 
 const EMBEDDED_SKILLS_VERSION = 1;
+const EMBEDDED_SKILL_LABEL = 'Agent Skill';
+const EMBEDDED_SKILL_PAYLOAD_LABEL = 'Embedded Agent Skill payload';
 const INLINE_FILES_BUNDLE_FORMAT = 'inline-files-v1';
 const ARCHIVE_BASE64_BUNDLE_FORMAT = 'ttskill-archive-base64-v1';
-
-/**
- * @param {unknown} value
- * @returns {Record<string, any>}
- */
-function requirePlainObject(value) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error('Embedded Agent Skill payload must be an object');
-    }
-
-    return /** @type {Record<string, any>} */ (value);
-}
-
-/**
- * @param {unknown} value
- */
-function normalizeEncoding(value) {
-    const encoding = String(value || 'utf8').trim().toLowerCase();
-    if (!['utf8', 'utf-8', 'base64'].includes(encoding)) {
-        throw new Error(`Unsupported embedded Agent Skill file encoding: ${encoding}`);
-    }
-
-    return encoding;
-}
-
-/**
- * @param {unknown} value
- * @param {string} label
- */
-function normalizeOptionalNonNegativeInteger(value, label) {
-    if (value === null || value === undefined) {
-        return undefined;
-    }
-
-    const number = Number(value);
-    if (!Number.isInteger(number) || number < 0) {
-        throw new Error(`${label} must be a non-negative integer`);
-    }
-
-    return number;
-}
 
 /**
  * @param {unknown} value
  * @param {{ kind: string; id: string; label: string }} fallbackSource
  */
 function normalizeEmbeddedSource(value, fallbackSource) {
-    const source = value === null || value === undefined ? {} : requirePlainObject(value);
+    const source = value === null || value === undefined
+        ? /** @type {Record<string, any>} */ ({})
+        : requirePlainObject(value, EMBEDDED_SKILL_PAYLOAD_LABEL);
     const kind = requireNonEmptyString(fallbackSource.kind || source.kind, 'source.kind');
     const id = requireNonEmptyString(fallbackSource.id || source.id, 'source.id');
     return {
@@ -79,46 +50,11 @@ function normalizeEmbeddedSource(value, fallbackSource) {
 
 /**
  * @param {unknown} value
- */
-function normalizeEmbeddedFile(value) {
-    const file = requirePlainObject(value);
-
-    /** @type {Record<string, any>} */
-    const output = {
-        path: requireNonEmptyString(file.path, 'skill file path'),
-        encoding: normalizeEncoding(file.encoding),
-        content: file.content,
-    };
-
-    if (typeof output.content !== 'string') {
-        throw new Error('skill file content must be a string');
-    }
-
-    const mediaType = String(file.mediaType || '').trim();
-    if (mediaType) {
-        output.mediaType = mediaType;
-    }
-
-    const sizeBytes = normalizeOptionalNonNegativeInteger(file.sizeBytes, 'sizeBytes');
-    if (sizeBytes !== undefined) {
-        output.sizeBytes = sizeBytes;
-    }
-
-    const sha256 = String(file.sha256 || '').trim();
-    if (sha256) {
-        output.sha256 = sha256;
-    }
-
-    return output;
-}
-
-/**
- * @param {unknown} value
  * @param {number} index
  * @param {{ kind: string; id: string; label: string }} fallbackSource
  */
 function normalizeEmbeddedItem(value, index, fallbackSource) {
-    const item = requirePlainObject(value);
+    const item = requirePlainObject(value, EMBEDDED_SKILL_PAYLOAD_LABEL);
     const bundleFormat = requireNonEmptyString(item.bundleFormat, `items[${index}].bundleFormat`);
     const skillName = String(item.skillName || '').trim();
 
@@ -133,7 +69,7 @@ function normalizeEmbeddedItem(value, index, fallbackSource) {
             ...(skillName ? { skillName } : {}),
             input: {
                 kind: 'inlineFiles',
-                files: item.files.map(normalizeEmbeddedFile),
+                files: item.files.map(normalizeSkillInlineFile),
                 source,
             },
         };
@@ -166,24 +102,11 @@ function normalizeEmbeddedItem(value, index, fallbackSource) {
  * @param {{ kind: string; id: string; label: string }} fallbackSource
  */
 function normalizeEmbeddedSkills(embedded, fallbackSource) {
-    if (embedded === null || embedded === undefined) {
-        return [];
-    }
-
-    const payload = requirePlainObject(embedded);
-    if (Number(payload.version) !== EMBEDDED_SKILLS_VERSION) {
-        throw new Error(`Unsupported embedded Agent Skill schema version: ${payload.version}`);
-    }
-
-    if (payload.items === null || payload.items === undefined) {
-        return [];
-    }
-
-    if (!Array.isArray(payload.items)) {
-        throw new Error('Embedded Agent Skill items must be an array');
-    }
-
-    return payload.items.map((item, index) => normalizeEmbeddedItem(item, index, fallbackSource));
+    return extractEmbeddedImportItems(embedded, {
+        label: EMBEDDED_SKILL_LABEL,
+        version: EMBEDDED_SKILLS_VERSION,
+        allowNullItems: true,
+    }).map((item, index) => normalizeEmbeddedItem(item, index, fallbackSource));
 }
 
 /**
@@ -234,21 +157,11 @@ function buildCharacterSkillSourceId(value) {
 }
 
 function getSkillApi() {
-    const hostAbi = window.__TAURITAVERN__;
-    if (!hostAbi) {
-        return null;
-    }
-
-    const skillApi = hostAbi.api?.skill;
-    if (!skillApi || typeof skillApi !== 'object') {
-        throw new Error('TauriTavern Agent Skill API is not available');
-    }
-
-    if (typeof skillApi.previewImport !== 'function' || typeof skillApi.installImport !== 'function') {
-        throw new Error('TauriTavern Agent Skill API is incomplete');
-    }
-
-    return skillApi;
+    return getEmbeddedImportApi({
+        select: hostAbi => hostAbi.api?.skill,
+        label: EMBEDDED_SKILL_LABEL,
+        requiredMethods: ['previewImport', 'installImport'],
+    });
 }
 
 /**
@@ -271,21 +184,10 @@ function formatBytes(bytes) {
 }
 
 /**
- * @param {any} preview
+ * @param {{ preview: any }} entry
  */
-function getConflictLabel(preview) {
-    const kind = String(preview?.conflict?.kind || '');
-    if (kind === 'new') {
-        return t`New Agent Skill`;
-    }
-    if (kind === 'same') {
-        return t`Already installed`;
-    }
-    if (kind === 'different') {
-        return t`Different installed version`;
-    }
-
-    return kind || t`Unknown`;
+function skillConflictKind(entry) {
+    return String(entry.preview?.conflict?.kind || '');
 }
 
 /**
@@ -302,24 +204,22 @@ function buildPreviewPopupContent(previews, sourceLabel) {
     for (const entry of previews) {
         const preview = entry.preview;
         const skill = preview?.skill || {};
-        const conflictKind = String(preview?.conflict?.kind || '');
+        const conflictKind = skillConflictKind(entry);
 
         const item = createEmbeddedImportSection();
         list.append(item);
 
-        const header = document.createElement('div');
-        header.style.display = 'flex';
-        header.style.gap = '0.6rem';
-        header.style.alignItems = 'center';
-        header.style.justifyContent = 'space-between';
-        item.append(header);
-
-        const title = appendText(header, 'strong', String(skill.displayName || skill.name || t`Unnamed Skill`));
-        title.style.overflowWrap = 'anywhere';
-
-        const conflict = appendText(header, 'span', getConflictLabel(preview));
-        conflict.style.fontSize = '0.9em';
-        conflict.style.opacity = '0.8';
+        appendEmbeddedImportHeader({
+            parent: item,
+            titleText: String(skill.displayName || skill.name || t`Unnamed Skill`),
+            statusText: getEmbeddedImportConflictLabel(conflictKind, {
+                newLabel: t`New Agent Skill`,
+                unknownLabel: t`Unknown`,
+            }),
+            gap: '0.6rem',
+            alignItems: 'center',
+            statusFontSize: '0.9em',
+        });
 
         const description = appendText(item, 'div', String(skill.description || ''));
         description.style.overflowWrap = 'anywhere';
@@ -374,63 +274,6 @@ function buildPreviewPopupContent(previews, sourceLabel) {
 }
 
 /**
- * @param {HTMLElement} root
- * @param {{ preview: any; item: any }[]} previews
- */
-function collectImportDecisions(root, previews) {
-    const decisions = [];
-    for (const entry of previews) {
-        const conflictKind = String(entry.preview?.conflict?.kind || '');
-        if (conflictKind === 'new') {
-            const checkbox = root.querySelector(`[data-skill-import-index="${entry.item.index}"]`);
-            if (checkbox instanceof HTMLInputElement && checkbox.checked) {
-                decisions.push({ item: entry.item });
-            }
-            continue;
-        }
-
-        if (conflictKind === 'different') {
-            const select = root.querySelector(`[data-skill-conflict-index="${entry.item.index}"]`);
-            if (select instanceof HTMLSelectElement && select.value === 'replace') {
-                decisions.push({ item: entry.item, conflictStrategy: 'replace' });
-            }
-            continue;
-        }
-
-        if (conflictKind === 'same') {
-            decisions.push({ item: entry.item });
-        }
-    }
-
-    return decisions;
-}
-
-/**
- * @param {{ preview: any; item: any }[]} previews
- * @param {string} sourceLabel
- */
-async function showImportPopup(previews, sourceLabel) {
-    const root = buildPreviewPopupContent(previews, sourceLabel);
-    return showEmbeddedImportPopup({
-        root,
-        popupClass: 'tauritavern-agent-skill-import-popup',
-        hasImportable: hasImportablePreviews(previews),
-        confirmButtonText: t`Import or link selected Skills`,
-        collectDecisions: () => collectImportDecisions(root, previews),
-    });
-}
-
-/**
- * @param {{ preview: any; item: any }[]} previews
- */
-function hasImportablePreviews(previews) {
-    return previews.some(entry => {
-        const kind = String(entry.preview?.conflict?.kind || '');
-        return kind === 'new' || kind === 'different' || kind === 'same';
-    });
-}
-
-/**
  * @param {any[]} results
  */
 function reportInstallResults(results) {
@@ -456,9 +299,10 @@ function reportInstallResults(results) {
  * @param {unknown} error
  */
 function reportEmbeddedSkillError(error) {
-    console.error('Agent Skill embedded import failed', error);
-    const message = extractErrorText(error) || t`Unknown error`;
-    getToastr().error(message, t`Agent Skill import failed`);
+    reportEmbeddedImportError(error, {
+        logMessage: 'Agent Skill embedded import failed',
+        title: t`Agent Skill import failed`,
+    });
 }
 
 /**
@@ -520,7 +364,22 @@ async function previewAndPromptEmbeddedSkills({ items, sourceLabel, storageKey, 
         return;
     }
 
-    const decisions = await showImportPopup(previews, sourceLabel);
+    const decisions = await showImportPopup({
+        previews,
+        sourceLabel,
+        buildContent: buildPreviewPopupContent,
+        popupClass: 'tauritavern-agent-skill-import-popup',
+        confirmButtonText: t`Import or link selected Skills`,
+        getConflictKind: skillConflictKind,
+        importAttr: 'data-skill-import-index',
+        conflictAttr: 'data-skill-conflict-index',
+        includeSame: true,
+        mapDecision: (entry, action) => (
+            /** @type {{ item: any; conflictStrategy?: 'replace' }} */ (
+                action === 'replace' ? { item: entry.item, conflictStrategy: 'replace' } : { item: entry.item }
+            )
+        ),
+    });
     if (decisions === null) {
         if (!hadItemError) {
             setSkillImportReminder(storageKey);
@@ -532,7 +391,7 @@ async function previewAndPromptEmbeddedSkills({ items, sourceLabel, storageKey, 
         if (!hadItemError) {
             setSkillImportReminder(storageKey);
         }
-        if (hasImportablePreviews(previews)) {
+        if (hasImportablePreviews(previews, { getConflictKind: skillConflictKind, includeSame: true })) {
             getToastr().info(t`No Agent Skills imported`);
         }
         return;
@@ -568,60 +427,38 @@ async function previewAndPromptEmbeddedSkills({ items, sourceLabel, storageKey, 
  * @param {{ apiId: string; name: string; preset: any }} options
  */
 export async function maybePromptForPresetEmbeddedSkills({ apiId, name, preset }) {
-    try {
-        if (!getSkillApi()) {
-            return;
-        }
-
-        const embedded = preset?.extensions?.tauritavern?.skills;
-        const items = extractPresetEmbeddedSkills(preset, { apiId, name });
-        if (items.length === 0) {
-            return;
-        }
-
-        const hash = fnv1aHex(stableStringify(embedded));
-        const storageKey = buildSkillImportReminderKey(['AlertSkillPreset', apiId, name, hash]);
-        await previewAndPromptEmbeddedSkills({
-            items,
-            sourceLabel: String(name || t`Imported preset`),
-            storageKey,
+    return maybePromptForPresetEmbeddedImport({
+        getApi: getSkillApi,
+        reportError: reportEmbeddedSkillError,
+        apiId,
+        name,
+        preset,
+        extensionKey: 'skills',
+        reminderPrefix: 'AlertSkillPreset',
+        extractItems: () => extractPresetEmbeddedSkills(preset, { apiId, name }),
+        prompt: options => previewAndPromptEmbeddedSkills({
+            ...options,
             targetScope: { kind: 'preset', apiId, name },
-        });
-    } catch (error) {
-        reportEmbeddedSkillError(error);
-    }
+        }),
+    });
 }
 
 /**
  * @param {{ avatarFileName: string; label: string; loadCharacter: () => Promise<any> }} options
  */
 export async function maybePromptForCharacterEmbeddedSkills({ avatarFileName, label, loadCharacter }) {
-    try {
-        if (!getSkillApi()) {
-            return;
-        }
-
-        if (typeof loadCharacter !== 'function') {
-            throw new Error('loadCharacter is required');
-        }
-
-        const character = await loadCharacter();
-        const embedded = character?.data?.extensions?.tauritavern?.skills
-            ?? character?.extensions?.tauritavern?.skills;
-        const items = extractCharacterEmbeddedSkills(character, { label, avatarFileName });
-        if (items.length === 0) {
-            return;
-        }
-
-        const hash = fnv1aHex(stableStringify(embedded));
-        const storageKey = buildSkillImportReminderKey(['AlertSkillCharacter', avatarFileName, hash]);
-        await previewAndPromptEmbeddedSkills({
-            items,
-            sourceLabel: String(label || character?.name || character?.data?.name || t`Imported character`),
-            storageKey,
+    return maybePromptForCharacterEmbeddedImport({
+        getApi: getSkillApi,
+        reportError: reportEmbeddedSkillError,
+        avatarFileName,
+        label,
+        loadCharacter,
+        extensionKey: 'skills',
+        reminderPrefix: 'AlertSkillCharacter',
+        extractItems: character => extractCharacterEmbeddedSkills(character, { label, avatarFileName }),
+        prompt: options => previewAndPromptEmbeddedSkills({
+            ...options,
             targetScope: { kind: 'character', characterId: characterIdFromAvatarName(avatarFileName) },
-        });
-    } catch (error) {
-        reportEmbeddedSkillError(error);
-    }
+        }),
+    });
 }

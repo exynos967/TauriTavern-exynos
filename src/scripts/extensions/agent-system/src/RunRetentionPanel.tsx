@@ -11,6 +11,7 @@ import {
     retentionPlanHasWork,
     type RunRetentionController,
 } from './RunRetentionController';
+import { formatRunTitle, shortValue } from './run-panel-format';
 import type { Tr } from './AgentSystemPanelContract';
 
 export type RunRetentionPanelProps = {
@@ -107,28 +108,8 @@ function blockReasonLabel(reason: string, tr: Tr): string {
     }
 }
 
-function stripChatFileName(value: string): string {
-    return value
-        .trim()
-        .replace(/\.(jsonl?|chat)$/i, '');
-}
-
-function shortValue(value: string): string {
-    const text = value.trim();
-    return text.length <= 14 ? text : `${text.slice(0, 10)}...`;
-}
-
 function runTitle(run: TauriTavernAgentRunPruneCandidate, tr: Tr): string {
-    const ref = run.chatRef;
-    if (ref.kind === 'character') {
-        const characterId = ref.characterId.trim();
-        const fileName = stripChatFileName(ref.fileName);
-        return characterId || fileName || tr('runHistoryUnknownChat');
-    }
-    if (ref.kind === 'group' && ref.chatId) {
-        return tr('runHistoryGroupTitle', { id: ref.chatId });
-    }
-    return run.stableChatId ? shortValue(run.stableChatId) : tr('runHistoryUnknownChat');
+    return formatRunTitle(run, tr, { fallbackEmptyGroupToStableId: true });
 }
 
 export function RunRetentionPanel({ controller, tr, onPruned }: RunRetentionPanelProps) {

@@ -1,5 +1,7 @@
 // @ts-check
 
+import { createActionHandle, isPlainObject } from './api-helpers.js';
+
 const MAX_RUN_PRUNE_DETAIL_LIMIT = 1000;
 const MAX_AGENT_RETENTION_KEEP_RUNS = 10000;
 
@@ -7,6 +9,8 @@ const MAX_AGENT_RETENTION_KEEP_RUNS = 10000;
  * @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps
  */
 export function createAgentRunRetentionApi({ safeInvoke }) {
+    const runHandle = createActionHandle(safeInvoke, 'agent_run_handle');
+
     async function readRetentionSettings() {
         const settings = await safeInvoke('get_tauritavern_settings');
         return normalizeRetentionSettings(settings?.agent?.retention);
@@ -38,14 +42,9 @@ export function createAgentRunRetentionApi({ safeInvoke }) {
             : normalizeRetentionSettings(input.retention);
         const detailLimit = normalizeRunPruneDetailLimit(input.detailLimit ?? input.detail_limit);
 
-        return safeInvoke('agent_run_handle', {
-            request: {
-                action,
-                dto: {
-                    ...(retention ? { retention: toRunPruneRetention(retention) } : {}),
-                    ...(detailLimit == null ? {} : { detailLimit }),
-                },
-            },
+        return runHandle(action, {
+            ...(retention ? { retention: toRunPruneRetention(retention) } : {}),
+            ...(detailLimit == null ? {} : { detailLimit }),
         });
     }
 
@@ -57,68 +56,43 @@ export function createAgentRunRetentionApi({ safeInvoke }) {
     };
 }
 
-function normalizeRetentionSettings(value) {
+const RETENTION_FIELDS = /** @type {const} */ ([
+    { key: 'autoPruneEnabled', snakeKey: 'auto_prune_enabled', normalize: normalizeRetentionAutoPrune, fallback: false },
+    { key: 'keepRecentTerminalRuns', snakeKey: 'keep_recent_terminal_runs', normalize: normalizeRetentionRunCount, fallback: undefined },
+    { key: 'keepFullRecentRuns', snakeKey: 'keep_full_recent_runs', normalize: normalizeRetentionRunCount, fallback: undefined },
+]);
+
+function normalizeRetentionRecord(value, { label, partial }) {
     if (!isPlainObject(value)) {
-        throw new Error('Agent retention settings must be an object');
+        throw new Error(`${label} must be an object`);
     }
 
-    const autoPruneEnabled = normalizeRetentionAutoPrune(
-        value.autoPruneEnabled ?? value.auto_prune_enabled ?? false,
-        'autoPruneEnabled',
-    );
-    const keepRecentTerminalRuns = normalizeRetentionRunCount(
-        value.keepRecentTerminalRuns ?? value.keep_recent_terminal_runs,
-        'keepRecentTerminalRuns',
-    );
-    const keepFullRecentRuns = normalizeRetentionRunCount(
-        value.keepFullRecentRuns ?? value.keep_full_recent_runs,
-        'keepFullRecentRuns',
-    );
+    /** @type {Record<string, any>} */
+    const result = {};
+    for (const { key, snakeKey, normalize, fallback } of RETENTION_FIELDS) {
+        if (partial
+            && !Object.prototype.hasOwnProperty.call(value, key)
+            && !Object.prototype.hasOwnProperty.call(value, snakeKey)) {
+            continue;
+        }
+        const raw = value[key] ?? value[snakeKey];
+        result[key] = normalize(partial ? raw : (raw ?? fallback), key);
+    }
 
-    if (keepFullRecentRuns > keepRecentTerminalRuns) {
+    if (result.keepRecentTerminalRuns != null
+        && result.keepFullRecentRuns != null
+        && result.keepFullRecentRuns > result.keepRecentTerminalRuns) {
         throw new Error('keepFullRecentRuns must be less than or equal to keepRecentTerminalRuns');
     }
+    return result;
+}
 
-    return {
-        autoPruneEnabled,
-        keepRecentTerminalRuns,
-        keepFullRecentRuns,
-    };
+function normalizeRetentionSettings(value) {
+    return normalizeRetentionRecord(value, { label: 'Agent retention settings', partial: false });
 }
 
 function normalizeRetentionSettingsPatch(value) {
-    if (!isPlainObject(value)) {
-        throw new Error('Agent retention settings update must be an object');
-    }
-
-    const patch = {};
-    if (Object.prototype.hasOwnProperty.call(value, 'autoPruneEnabled')
-        || Object.prototype.hasOwnProperty.call(value, 'auto_prune_enabled')) {
-        patch.autoPruneEnabled = normalizeRetentionAutoPrune(
-            value.autoPruneEnabled ?? value.auto_prune_enabled,
-            'autoPruneEnabled',
-        );
-    }
-    if (Object.prototype.hasOwnProperty.call(value, 'keepRecentTerminalRuns')
-        || Object.prototype.hasOwnProperty.call(value, 'keep_recent_terminal_runs')) {
-        patch.keepRecentTerminalRuns = normalizeRetentionRunCount(
-            value.keepRecentTerminalRuns ?? value.keep_recent_terminal_runs,
-            'keepRecentTerminalRuns',
-        );
-    }
-    if (Object.prototype.hasOwnProperty.call(value, 'keepFullRecentRuns')
-        || Object.prototype.hasOwnProperty.call(value, 'keep_full_recent_runs')) {
-        patch.keepFullRecentRuns = normalizeRetentionRunCount(
-            value.keepFullRecentRuns ?? value.keep_full_recent_runs,
-            'keepFullRecentRuns',
-        );
-    }
-    if (patch.keepRecentTerminalRuns != null
-        && patch.keepFullRecentRuns != null
-        && patch.keepFullRecentRuns > patch.keepRecentTerminalRuns) {
-        throw new Error('keepFullRecentRuns must be less than or equal to keepRecentTerminalRuns');
-    }
-    return patch;
+    return normalizeRetentionRecord(value, { label: 'Agent retention settings update', partial: true });
 }
 
 function normalizeRetentionAutoPrune(value, label) {
@@ -169,8 +143,4 @@ function toRunPruneRetention(retention) {
         keepRecentTerminalRuns: retention.keepRecentTerminalRuns,
         keepFullRecentRuns: retention.keepFullRecentRuns,
     };
-}
-
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

@@ -1,4 +1,4 @@
-import { createExternalStore } from './external-store';
+import { createExternalStore } from '../../../tauri/ui/mount';
 import { errorText } from './host-api';
 
 const RUN_HISTORY_PAGE_LIMIT = 50;
@@ -62,7 +62,7 @@ export function createRunHistoryController(deps: RunHistoryControllerDeps): RunH
         error: '',
         resumingRunId: null,
     });
-    const { commit, getSnapshot } = store;
+    const { patch: commit, getSnapshot } = store;
     let requestEpoch = 0;
 
     async function buildListInput(extra: { before?: TauriTavernAgentRunListCursor } = {}): Promise<RunHistoryListInput> {

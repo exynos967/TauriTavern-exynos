@@ -1,18 +1,17 @@
 import { ensureModelTargetLlmConnectionForProfile } from '../../../scripts/tauritavern/agent/model-target-llm-connection.js';
 import { updateFrozenMacroContext } from '../../../scripts/tauritavern/agent/frozen-run-input-snapshot.js';
+import { createActionHandle, isPlainObject } from './api-helpers.js';
 
 export function createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssemblyBridge }) {
     const preparing = new Set();
-    const sessionHandle = (action, dto) => safeInvoke('agent_session_handle', {
-        request: dto === undefined ? { action } : { action, dto },
-    });
+    const sessionHandle = createActionHandle(safeInvoke, 'agent_session_handle');
 
     async function load() {
         return sessionHandle('load_profile');
     }
 
     async function save(profile) {
-        if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
+        if (!isPlainObject(profile)) {
             throw new Error('agent.profile_required: profile must be an object');
         }
         await ensureModelTargetLlmConnectionForProfile(profile);

@@ -6,6 +6,9 @@
  * no state, no React and no host access.
  */
 
+import { isPlainObject } from '../../ui/host';
+import { requireMethods, requireTranslator } from '../shared/contract-utils';
+
 export type DevLogsTranslate = (key: string) => string;
 
 /** A subscription disposer returned by the host; sync or async. */
@@ -62,31 +65,16 @@ export type DevLogsHandle = {
 export function validateDevLogsBoundary(
     options: unknown,
 ): asserts options is DevLogsMountOptions {
-    if (!plainObject(options) || typeof options.tr !== 'function') {
-        throw new Error('TauriTavern dev logs translator is required');
-    }
-    if (!plainObject(options.client)) {
+    requireTranslator(options, 'TauriTavern dev logs translator is required');
+    if (!isPlainObject(options.client)) {
         throw new Error('TauriTavern dev logs client is required');
     }
-    if (!plainObject(options.actions)) {
+    if (!isPlainObject(options.actions)) {
         throw new Error('TauriTavern dev logs actions are required');
     }
     const requiredMethods = options.showConsoleCapture === true
         ? ['subscribe', 'setConsoleCaptureEnabled']
         : ['subscribe'];
-    for (const name of requiredMethods) {
-        if (typeof options.client[name] !== 'function') {
-            throw new Error(`TauriTavern dev logs client method is unavailable: ${name}`);
-        }
-    }
-
-    for (const name of ['copyText', 'reportError']) {
-        if (typeof options.actions[name] !== 'function') {
-            throw new Error(`TauriTavern dev logs action is unavailable: ${name}`);
-        }
-    }
-}
-
-function plainObject(value: unknown): value is Record<string, unknown> {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    requireMethods(options.client, requiredMethods, 'TauriTavern dev logs client method');
+    requireMethods(options.actions, ['copyText', 'reportError'], 'TauriTavern dev logs action');
 }

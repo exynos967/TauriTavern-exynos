@@ -1,3 +1,4 @@
+import { createExternalStore } from '../../../../tauri/ui/mount';
 import { DEFAULT_PROFILE_ID } from '../constants';
 import { skillScopeLabel } from '../skill-scope';
 import { discoverSkillImports, installSkillImports, manualSkillImportInput, previewSkillImports, skillImportItemLabel } from './SkillImportOperation';
@@ -21,7 +22,7 @@ import type {
 import { SKILL_HOST_EVENT_KEYS, emptySkillImportDraft } from './SkillManagerContract';
 export function createSkillManagerController(deps: SkillManagerDeps): SkillManagerController {
     let sequence = 0;
-    let snapshot: SkillManagerSnapshot = {
+    const store = createExternalStore<SkillManagerSnapshot>({
         initialized: false,
         loading: false,
         error: '',
@@ -36,25 +37,19 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
         preview: null,
         fileViewer: null,
         supportsDirectoryImport: deps.supportsDirectoryImport,
-    };
-    const listeners = new Set<() => void>();
+    });
+    const { getSnapshot, isDisposed, patch: commit } = store;
     const unsubscribes: Array<() => void> = [];
     let previewFilesEpoch = 0;
     let fileViewerEpoch = 0;
-    let disposed = false;
     let initPromise: Promise<void> | null = null;
     let importRelease: (() => Promise<void>) | null = null;
     async function releaseImport(): Promise<void> {
         const release = importRelease;
         try { await release?.(); } finally { if (importRelease === release) importRelease = null; }
     }
-    function commit(patch: Partial<SkillManagerSnapshot>): void {
-        if (disposed) return;
-        snapshot = { ...snapshot, ...patch };
-        listeners.forEach(listener => listener());
-    }
     function report(error: unknown): void {
-        if (disposed) return;
+        if (isDisposed()) return;
         commit({ error: deps.errorText(error) });
         deps.reportError(error);
     }
@@ -63,7 +58,7 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
         try {
             return await operation();
         } catch (error) {
-            if (snapshot.error !== deps.errorText(error)) report(error);
+            if (getSnapshot().error !== deps.errorText(error)) report(error);
             throw error;
         }
     }
@@ -75,16 +70,16 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
     async function refreshChanged(ids: readonly SkillSectionId[]): Promise<void> {
         const changed = [...new Set(ids)];
         if (changed.length === 0) return;
-        if (snapshot.preview && changed.includes(snapshot.preview.sectionId)) closePreview();
-        if (snapshot.importDraft.sectionId && changed.includes(snapshot.importDraft.sectionId)) {
+        const { preview } = getSnapshot(); if (preview && changed.includes(preview.sectionId)) closePreview();
+        const { importDraft } = getSnapshot(); if (importDraft.sectionId && changed.includes(importDraft.sectionId)) {
             try {
                 await clearDraft();
             } catch (error) {
                 report(error);
             }
         }
-        if (snapshot.scopeDialog.mode) commit({ scopeDialog: { mode: '' } });
-        if (snapshot.sourceDialog.mode) commit({ sourceDialog: { mode: '' } });
+        if (getSnapshot().scopeDialog.mode) commit({ scopeDialog: { mode: '' } });
+        if (getSnapshot().sourceDialog.mode) commit({ sourceDialog: { mode: '' } });
         await Promise.all(changed.map(refreshSection));
     }
 
@@ -94,31 +89,32 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
 
     async function refreshProfiles(): Promise<void> {
         const profiles = await deps.listProfiles();
-        if (disposed) return;
-        const selectedProfileId = profiles.some(profile => profile.id === snapshot.selectedProfileId)
-            ? snapshot.selectedProfileId
+        if (isDisposed()) return;
+        const currentProfileId = getSnapshot().selectedProfileId;
+        const selectedProfileId = profiles.some(profile => profile.id === currentProfileId)
+            ? currentProfileId
             : profiles[0]?.id ?? DEFAULT_PROFILE_ID;
         commit({ profiles, selectedProfileId });
     }
 
     async function syncHostScopes(): Promise<void> {
-        if (!disposed && snapshot.initialized) await refreshChanged(rebuildSections());
+        if (!isDisposed() && getSnapshot().initialized) await refreshChanged(rebuildSections());
     }
 
     async function syncSelectedProfile(settings: { editingProfileId?: string }): Promise<void> {
-        if (disposed || !snapshot.initialized) return;
+        const current = getSnapshot(); if (isDisposed() || !current.initialized) return;
         const next = String(settings.editingProfileId || DEFAULT_PROFILE_ID).trim() || DEFAULT_PROFILE_ID;
-        if (next === snapshot.selectedProfileId) return;
+        if (next === current.selectedProfileId) return;
         commit({ selectedProfileId: next });
         await refreshProfiles();
-        if (disposed) return;
+        if (isDisposed()) return;
         await refreshChanged([...rebuildSections(), 'profile']);
     }
 
     async function syncProfiles(): Promise<void> {
-        if (disposed || !snapshot.initialized) return;
+        if (isDisposed() || !getSnapshot().initialized) return;
         await refreshProfiles();
-        if (disposed) return;
+        if (isDisposed()) return;
         await refreshChanged([...rebuildSections(), 'profile']);
     }
 
@@ -150,12 +146,12 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
             commit({ loading: true, error: '' });
             try {
                 const settings = await deps.loadSettings();
-                if (disposed) return;
+                if (isDisposed()) return;
                 commit({ selectedProfileId: String(settings.editingProfileId || DEFAULT_PROFILE_ID) });
                 await refreshProfiles();
                 rebuildSections();
-                await Promise.all(snapshot.sections.map(item => refreshSection(item.id)));
-                if (disposed) return;
+                await Promise.all(getSnapshot().sections.map(item => refreshSection(item.id)));
+                if (isDisposed()) return;
                 subscribeExternalEvents();
                 commit({ initialized: true });
                 await syncHostScopes();
@@ -176,12 +172,12 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
         }
     }
 
-    async function clearDraft(expectedId = snapshot.importDraft.id): Promise<void> {
-        if (snapshot.importDraft.id !== expectedId) return;
-        const hasItems = snapshot.importDraft.items.length > 0;
+    async function clearDraft(expectedId = getSnapshot().importDraft.id): Promise<void> {
+        const { importDraft } = getSnapshot(); if (importDraft.id !== expectedId) return;
+        const hasItems = importDraft.items.length > 0;
         commit({ importDraft: emptySkillImportDraft(++sequence) });
         // A running operation releases its sources after its current IO finishes.
-        if (hasItems && !snapshot.importBusy) {
+        if (hasItems && !getSnapshot().importBusy) {
             commit({ importBusy: true });
             try {
                 await releaseImport();
@@ -192,10 +188,10 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
     }
 
     function patchImportItem(draftId: number, index: number, patch: Partial<SkillImportItem>): void {
-        if (snapshot.importDraft.id !== draftId) return;
+        const { importDraft } = getSnapshot(); if (importDraft.id !== draftId) return;
         commit({ importDraft: {
-            ...snapshot.importDraft,
-            items: snapshot.importDraft.items.map((item, itemIndex) => itemIndex === index ? { ...item, ...patch } : item),
+            ...importDraft,
+            items: importDraft.items.map((item, itemIndex) => itemIndex === index ? { ...item, ...patch } : item),
         } });
     }
 
@@ -203,17 +199,17 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
         target: SkillSection,
         pickInputs: () => Promise<readonly TauriTavernSkillImportInput[] | null>,
     ): Promise<void> {
-        if (snapshot.importBusy) return;
+        if (getSnapshot().importBusy) return;
         if (!target.scope) throw new Error(deps.tr('skillScopeNotFound', { id: target.id }));
         const api = deps.getSkillApi();
         await clearDraft();
-        if (disposed) return;
+        if (isDisposed()) return;
         importRelease = api.acquireImport();
         const draft: SkillImportDraft = {
             ...emptySkillImportDraft(++sequence), sectionId: target.id, scope: target.scope,
         };
         commit({ importDraft: draft, importBusy: true });
-        const isActive = () => !disposed && snapshot.importDraft.id === draft.id;
+        const isActive = () => !isDisposed() && getSnapshot().importDraft.id === draft.id;
         try {
             const inputs = await pickInputs();
             if (!isActive()) return;
@@ -238,7 +234,7 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
             await clearDraft(draft.id);
             throw error;
         } finally {
-            if (!isActive() || !snapshot.importDraft.items.some(item => item.preview && !item.error)) {
+            if (!isActive() || !getSnapshot().importDraft.items.some(item => item.preview && !item.error)) {
                 await releaseImport();
             }
             commit({ importBusy: false });
@@ -246,28 +242,27 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
     }
 
     async function confirmSource(): Promise<void> {
-        const request = snapshot.sourceDialog;
+        const request = getSnapshot().sourceDialog;
         if (!request.mode) return;
+        const isCurrent = () => { const dialog = getSnapshot().sourceDialog; return Boolean(dialog.mode && dialog.id === request.id); };
         const target = availableSection(request.sectionId);
         commit({ sourceDialog: { ...request, loading: true } });
         try {
-            if (snapshot.sourceDialog.mode && snapshot.sourceDialog.id === request.id) {
+            if (isCurrent()) {
                 await prepareImports(target, async () => [request.mode === 'download'
                     ? await deps.getSkillApi().downloadImport({ url: request.url })
                     : manualSkillImportInput(request.content, deps.tr)]);
-                if (snapshot.sourceDialog.mode && snapshot.sourceDialog.id === request.id) commit({ sourceDialog: { mode: '' } });
+                if (isCurrent()) commit({ sourceDialog: { mode: '' } });
             }
         } catch (error) {
-            if (snapshot.sourceDialog.mode && snapshot.sourceDialog.id === request.id) {
-                commit({ sourceDialog: { ...request, loading: false } });
-            }
+            if (isCurrent()) commit({ sourceDialog: { ...request, loading: false } });
             throw error;
         }
     }
 
     async function confirmScope(): Promise<void> {
-        if (snapshot.importBusy) return;
-        const request = snapshot.scopeDialog;
+        const current = getSnapshot(); if (current.importBusy) return;
+        const request = current.scopeDialog;
         if (!request.mode) return;
         const target = availableSection(request.selectedSectionId);
         if (request.mode === 'import') {
@@ -287,8 +282,8 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
     }
 
     async function installDraft(): Promise<void> {
-        if (snapshot.importBusy) return;
-        const draft = snapshot.importDraft;
+        const current = getSnapshot(); if (current.importBusy) return;
+        const draft = current.importDraft;
         const items = draft.items.filter(item => item.preview && !item.error);
         if (!draft.scope || !draft.sectionId || items.length === 0) throw new Error(deps.tr('previewSkillImportFirst'));
         commit({ importBusy: true, importDraft: { ...draft, installing: true } });
@@ -321,17 +316,18 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
     }
 
     async function loadPreviewFiles(previewId: number): Promise<void> {
-        const current = snapshot.preview;
+        const current = getSnapshot().preview;
         if (!current || current.id !== previewId) return;
         const epoch = ++previewFilesEpoch;
         commit({ preview: { ...current, loading: true } });
+        const activePreview = () => { const preview = getSnapshot().preview; return !isDisposed() && preview?.id === previewId && previewFilesEpoch === epoch ? preview : null; };
         try {
             const files = await deps.getSkillApi().listFiles({ scope: current.scope, name: current.skill.name });
-            if (!disposed && snapshot.preview?.id === previewId && previewFilesEpoch === epoch) commit({ preview: { ...snapshot.preview, files } });
+            const preview = activePreview(); if (preview) commit({ preview: { ...preview, files } });
         } catch (error) {
-            if (!disposed && snapshot.preview?.id === previewId && previewFilesEpoch === epoch) throw error;
+            if (activePreview()) throw error;
         } finally {
-            if (!disposed && snapshot.preview?.id === previewId && previewFilesEpoch === epoch) commit({ preview: { ...snapshot.preview, loading: false } });
+            const preview = activePreview(); if (preview) commit({ preview: { ...preview, loading: false } });
         }
     }
 
@@ -348,33 +344,32 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
 
     const { availableSection, rebuildSections, refreshSection } = createSkillManagerSections({
         deps,
-        getSnapshot: () => snapshot,
+        getSnapshot,
         commit,
-        isDisposed: () => disposed,
+        isDisposed,
         closePreview,
     });
 
     async function openFile(file: TauriTavernSkillFileRef): Promise<void> {
-        const preview = snapshot.preview;
+        const preview = getSnapshot().preview;
         if (!preview) throw new Error(deps.tr('selectSkillFirst'));
         if (file.kind === 'binary') throw new Error(deps.tr('cannotDisplayBinarySkillFile', { path: file.path }));
         const id = ++fileViewerEpoch;
         try {
             const result = await deps.getSkillApi().readFile({ scope: preview.scope, name: preview.skill.name, path: file.path });
-            if (!disposed && snapshot.preview?.id === preview.id && fileViewerEpoch === id) commit({ fileViewer: { id, file: result } });
+            if (!isDisposed() && getSnapshot().preview?.id === preview.id && fileViewerEpoch === id) commit({ fileViewer: { id, file: result } });
         } catch (error) {
-            if (!disposed && snapshot.preview?.id === preview.id && fileViewerEpoch === id) throw error;
+            if (!isDisposed() && getSnapshot().preview?.id === preview.id && fileViewerEpoch === id) throw error;
         }
     }
 
     async function saveOpenFile(content: string): Promise<TauriTavernSkillReadResult> {
         return execute(async () => {
-            const preview = snapshot.preview;
-            const viewer = snapshot.fileViewer;
+            const { preview, fileViewer: viewer } = getSnapshot();
             if (!preview || !viewer) throw new Error(deps.tr('selectSkillFirst'));
             const result = await writeSkillFile(deps, preview, viewer.file, content, {
                 onCommitted: file => {
-                    if (snapshot.fileViewer?.id === viewer.id) commit({ fileViewer: { ...viewer, file } });
+                    if (getSnapshot().fileViewer?.id === viewer.id) commit({ fileViewer: { ...viewer, file } });
                 },
                 reconcile: () => Promise.allSettled([
                     execute(() => refreshSection(preview.sectionId)),
@@ -389,7 +384,7 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
     async function moveSkill(source: SkillSection & { scope: TauriTavernSkillScope }, skill: TauriTavernSkillIndexEntry, target: SkillSection & { scope: TauriTavernSkillScope }): Promise<void> {
         const moved = await moveSkillMutation(deps, source, skill, target, {
             onCommitted: () => {
-                if (snapshot.preview?.sectionId === source.id && snapshot.preview.skill.name === skill.name) closePreview();
+                const { preview } = getSnapshot(); if (preview?.sectionId === source.id && preview.skill.name === skill.name) closePreview();
             },
             reconcile: () => refreshCommittedSections([source.id, target.id]),
         });
@@ -408,7 +403,7 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
         const source = availableSection(sectionId);
         if (!await deleteSkillMutation(deps, source.scope, skill, {
             onCommitted: () => {
-                if (snapshot.preview?.sectionId === source.id && snapshot.preview.skill.name === skill.name) closePreview();
+                const { preview } = getSnapshot(); if (preview?.sectionId === source.id && preview.skill.name === skill.name) closePreview();
             },
             reconcile: () => refreshCommittedSections([source.id]),
         })) return;
@@ -416,15 +411,14 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
     }
 
     return {
-        getSnapshot: () => snapshot,
-        subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+        getSnapshot,
+        subscribe: store.subscribe,
         init,
         dispose() {
-            if (disposed) return;
-            const discard = snapshot.importDraft.items.length > 0 && !snapshot.importBusy;
-            disposed = true;
+            if (isDisposed()) return;
+            const current = getSnapshot(); const discard = current.importDraft.items.length > 0 && !current.importBusy;
+            store.dispose();
             unsubscribes.splice(0).reverse().forEach(unsubscribe => unsubscribe());
-            listeners.clear();
             if (discard) void releaseImport().catch(error => { deps.reportError(error); queueMicrotask(() => { throw error; }); });
         },
         setSearchQuery: value => commit({ searchQuery: value }),
@@ -435,7 +429,7 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
             });
         },
         refreshAll: () => fire(async () => {
-            if (!snapshot.initialized) {
+            if (!getSnapshot().initialized) {
                 await init();
                 return;
             }
@@ -443,28 +437,28 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
             closePreview();
             await refreshProfiles();
             rebuildSections();
-            await Promise.all(snapshot.sections.map(item => refreshSection(item.id)));
+            await Promise.all(getSnapshot().sections.map(item => refreshSection(item.id)));
         }),
         openImportScopeDialog(kind) {
-            if (snapshot.importBusy) return;
-            const target = snapshot.sections.find(item => item.available);
+            const current = getSnapshot(); if (current.importBusy) return;
+            const target = current.sections.find(item => item.available);
             if (!target) { fire(() => Promise.reject(new Error(deps.tr('skillScopeUnavailable')))); return; }
             commit({ scopeDialog: { mode: 'import', importKind: kind, selectedSectionId: target.id } });
         },
         openMoveScopeDialog(sectionId, skill) {
-            const target = snapshot.sections.find(item => item.available && item.id !== sectionId);
+            const target = getSnapshot().sections.find(item => item.available && item.id !== sectionId);
             if (!target) { fire(() => Promise.reject(new Error(deps.tr('skillMoveTargetUnavailable')))); return; }
             commit({ scopeDialog: { mode: 'move', sourceSectionId: sectionId, selectedSectionId: target.id, skill } });
         },
-        setScopeDialogTarget(id) { if (snapshot.scopeDialog.mode) commit({ scopeDialog: { ...snapshot.scopeDialog, selectedSectionId: id } }); },
-        setScopeImportKind(kind) { if (snapshot.scopeDialog.mode === 'import') commit({ scopeDialog: { ...snapshot.scopeDialog, importKind: kind } }); },
+        setScopeDialogTarget(id) { const { scopeDialog } = getSnapshot(); if (scopeDialog.mode) commit({ scopeDialog: { ...scopeDialog, selectedSectionId: id } }); },
+        setScopeImportKind(kind) { const { scopeDialog } = getSnapshot(); if (scopeDialog.mode === 'import') commit({ scopeDialog: { ...scopeDialog, importKind: kind } }); },
         closeScopeDialog: () => commit({ scopeDialog: { mode: '' } }),
         confirmScopeDialog: () => fire(confirmScope),
-        setSourceContent(value) { if (snapshot.sourceDialog.mode) commit({ sourceDialog: { ...snapshot.sourceDialog, content: value } }); },
-        setSourceUrl(value) { if (snapshot.sourceDialog.mode) commit({ sourceDialog: { ...snapshot.sourceDialog, url: value.trim() } }); },
+        setSourceContent(value) { const { sourceDialog } = getSnapshot(); if (sourceDialog.mode) commit({ sourceDialog: { ...sourceDialog, content: value } }); },
+        setSourceUrl(value) { const { sourceDialog } = getSnapshot(); if (sourceDialog.mode) commit({ sourceDialog: { ...sourceDialog, url: value.trim() } }); },
         closeSourceDialog: () => commit({ sourceDialog: { mode: '' } }),
         confirmSourceDialog: () => fire(confirmSource),
-        setImportConflict(index, strategy) { patchImportItem(snapshot.importDraft.id, index, { conflictStrategy: strategy }); },
+        setImportConflict(index, strategy) { patchImportItem(getSnapshot().importDraft.id, index, { conflictStrategy: strategy }); },
         clearImportDraft: () => fire(clearDraft),
         installImports: () => execute(installDraft),
         openSkillPreview(sectionId, skill) {
@@ -477,9 +471,9 @@ export function createSkillManagerController(deps: SkillManagerDeps): SkillManag
         },
         closePreview,
         previewClosed: closePreview,
-        previewCancelled() { if (snapshot.fileViewer) closeFileViewer(); else closePreview(); },
+        previewCancelled() { if (getSnapshot().fileViewer) closeFileViewer(); else closePreview(); },
         togglePreviewFolder(path) {
-            const preview = snapshot.preview;
+            const preview = getSnapshot().preview;
             if (!preview) return;
             const key = `${preview.scopeLabel}:${preview.skill.name}:${path}`;
             commit({ preview: { ...preview, expandedFolders: { ...preview.expandedFolders, [key]: !preview.expandedFolders[key] } } });
