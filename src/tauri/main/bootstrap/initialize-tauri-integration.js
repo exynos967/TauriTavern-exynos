@@ -1,8 +1,12 @@
 // @ts-check
 
-import { getTauriTavernSettings, invoke } from '../../../tauri-bridge.js';
+import { getTauriTavernSettings, invoke, listen } from '../../../tauri-bridge.js';
 import { initializeChatVirtualization } from '../services/chat-surface/chat-virtualization-state.js';
 import { installBackendErrorBridge } from './backend-error-bridge.js';
+
+const TAURI_STARTUP_STATUS_EVENT = 'tauritavern-startup-status';
+const FRONTEND_STARTUP_STATUS_EVENT = 'tauritavern:startup-status';
+const STARTUP_BACKEND_STAGE_KEY = '__TAURITAVERN_STARTUP_BACKEND_STAGE__';
 
 export async function initializeTauriIntegration(
     context,
@@ -29,7 +33,20 @@ export async function initializeTauriIntegration(
         safePerfMark('tt:tauri:init:error-bridge-ready');
     }
 
-    await invoke('wait_for_backend_ready');
+    const unlistenStartupStatus = await listen(TAURI_STARTUP_STATUS_EVENT, (event) => {
+        const stage = typeof event?.payload === 'string' ? event.payload.trim() : '';
+        if (!stage) {
+            return;
+        }
+        window[STARTUP_BACKEND_STAGE_KEY] = stage;
+        window.dispatchEvent(new CustomEvent(FRONTEND_STARTUP_STATUS_EVENT, { detail: { stage } }));
+    });
+    try {
+        await invoke('wait_for_backend_ready');
+    } finally {
+        unlistenStartupStatus();
+        delete window[STARTUP_BACKEND_STAGE_KEY];
+    }
     if (perfEnabled) {
         safePerfMark('tt:tauri:init:backend-ready');
     }

@@ -46,7 +46,11 @@ pub(super) async fn safe_mode_service(
     .map_err(|error| {
         DomainError::InternalError(format!("Default user.css load task failed: {error}"))
     })??;
-    let sqlite_library = repositories::open_and_migrate_sqlite_library(&data_directory).await?;
+    let sqlite_library = repositories::open_and_migrate_sqlite_library_with_progress(
+        &data_directory,
+        environment.startup_status.clone(),
+    )
+    .await?;
     let settings_repository =
         repositories::settings_repository(sqlite_library, environment, &data_directory, None);
     repositories::prepare_user_data(&settings_repository).await?;

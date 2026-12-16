@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::app::HostEnvironment;
+use crate::app::backend_readiness::{BackendReadiness, STARTUP_STATUS_EVENT};
 use crate::infrastructure::agent_extension_tools::AgentExtensionTools;
 use crate::infrastructure::bundled_resources::BundledResourceStore;
 use crate::infrastructure::logging::llm_api_logs::LlmApiLogStore;
@@ -26,5 +27,13 @@ pub(crate) fn host_environment(app_handle: &AppHandle) -> HostEnvironment {
         sync_host_events: sync_host::sync_host_events(app_handle),
         pairing_approval: sync_host::pairing_approval(app_handle),
         local_model_download_events: vector_host::local_model_download_events(app_handle),
+        startup_status: {
+            let app_handle = app_handle.clone();
+            let readiness = app_handle.state::<Arc<BackendReadiness>>().inner().clone();
+            Arc::new(move |stage: &str| {
+                readiness.set_stage(stage);
+                let _ = app_handle.emit(STARTUP_STATUS_EVENT, stage);
+            })
+        },
     }
 }

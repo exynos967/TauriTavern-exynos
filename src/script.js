@@ -1191,7 +1191,40 @@ async function firstLoadInit() {
 
         // Ensure bridge/interceptors are installed before first /api/* calls.
         setStage('core', t`Starting: connecting to the backend…`);
-        await window.__TAURITAVERN_MAIN_READY__;
+        const applyBackendStartupStage = (backendStage) => {
+            switch (backendStage) {
+                case 'migrating_schema':
+                    setStage('core', t`Starting: upgrading database schema…`);
+                    break;
+                case 'migrating_compact':
+                    setStage('core', t`Starting: compacting database storage…`);
+                    break;
+                case 'migrating_backup':
+                    setStage('core', t`Starting: backing up existing data before migration…`);
+                    break;
+                case 'migrating_data':
+                    setStage('core', t`Starting: migrating data to local database (first run may take a moment)…`);
+                    break;
+                case 'migrating_index':
+                    setStage('core', t`Starting: rebuilding search index…`);
+                    break;
+                case 'migrating_cleanup':
+                    setStage('core', t`Starting: finalizing database migration…`);
+                    break;
+                default:
+                    break;
+            }
+        };
+        const onBackendStartupStatus = (event) => applyBackendStartupStage(event?.detail?.stage);
+        window.addEventListener('tauritavern:startup-status', onBackendStartupStatus);
+        if (typeof window.__TAURITAVERN_STARTUP_BACKEND_STAGE__ === 'string') {
+            applyBackendStartupStage(window.__TAURITAVERN_STARTUP_BACKEND_STAGE__);
+        }
+        try {
+            await window.__TAURITAVERN_MAIN_READY__;
+        } finally {
+            window.removeEventListener('tauritavern:startup-status', onBackendStartupStatus);
+        }
         await settleSafeModePrompt();
         await loadUserStylesheet();
         const tauriTavernSettings = await getTauriTavernSettings();

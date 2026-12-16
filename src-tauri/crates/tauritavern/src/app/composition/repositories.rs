@@ -28,7 +28,7 @@ use tt_adapter_storage_core::{
     SqliteMcpServerRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
     SqliteSecretRepository, SqliteSettingsRepository, SqliteThemeRepository,
 };
-use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed_with_personas;
+use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed_with_progress;
 use tt_adapter_storage_userdata::{
     FileSkillRepository, FileSpriteRepository, SqliteAgentProfileRepository, SqliteAgentRepository,
     SqliteCharacterRepository, SqliteWorldInfoRepository,
@@ -135,20 +135,30 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) local_embedding_repository: Arc<dyn LocalEmbeddingRepository>,
 }
 
+#[cfg(test)]
+pub(in crate::app::composition) async fn open_and_migrate_sqlite_library(
+    data_directory: &DataDirectory,
+) -> Result<Arc<SqliteLibrary>, DomainError> {
+    open_and_migrate_sqlite_library_with_progress(data_directory, Arc::new(|_| {})).await
+}
+
 /// Opens the primary SQLite WAL library and, on first upgrade from a legacy flat
 /// directory, creates a full backup first, stages legacy Persona conversion, runs
 /// the verified single-transaction flat→SQLite migration, publishes staged avatars
 /// with rollback protection, and strictly removes only verified migrated shadow files.
-pub(in crate::app::composition) async fn open_and_migrate_sqlite_library(
+pub(in crate::app::composition) async fn open_and_migrate_sqlite_library_with_progress(
     data_directory: &DataDirectory,
+    on_stage: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> Result<Arc<SqliteLibrary>, DomainError> {
     let data_root = data_directory.root().to_path_buf();
 
     tokio::task::spawn_blocking(move || -> Result<Arc<SqliteLibrary>, DomainError> {
-        let library = SqliteLibrary::open(&data_root)?;
-        if let Some(report) = run_full_flat_migration_if_needed_with_personas(
+        let report_stage = |stage: &str| on_stage(stage);
+        let library = SqliteLibrary::open_with_progress(&data_root, &report_stage)?;
+        if let Some(report) = run_full_flat_migration_if_needed_with_progress(
             &library,
             tt_adapter_media::persona_cards::migrate_personas,
+            &report_stage,
         )? {
             if !report.retained_legacy_cleanup_paths.is_empty() {
                 tracing::warn!(
@@ -233,7 +243,11 @@ pub(super) async fn build(
     let data_root = data_directory.root().to_path_buf();
     let default_user_dir = data_directory.default_user().to_path_buf();
 
-    let sqlite_library = open_and_migrate_sqlite_library(data_directory).await?;
+    let sqlite_library = open_and_migrate_sqlite_library_with_progress(
+        data_directory,
+        environment.startup_status.clone(),
+    )
+    .await?;
 
     let sqlite_chat_repository = Arc::new(SqliteChatRepository::new(
         Arc::clone(&sqlite_library),

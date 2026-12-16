@@ -2,9 +2,11 @@ use std::fmt;
 
 use tokio::sync::watch;
 
+pub(crate) const STARTUP_STATUS_EVENT: &str = "tauritavern-startup-status";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BackendStatus {
-    Initializing,
+    Initializing(Option<String>),
     Ready,
     Failed(String),
 }
@@ -21,8 +23,26 @@ pub(crate) enum BackendReadinessError {
 
 impl BackendReadiness {
     pub(crate) fn new() -> Self {
-        let (status, _receiver) = watch::channel(BackendStatus::Initializing);
+        let (status, _receiver) = watch::channel(BackendStatus::Initializing(None));
         Self { status }
+    }
+
+    pub(crate) fn set_stage(&self, stage: impl Into<String>) {
+        let stage = stage.into();
+        self.status.send_if_modified(|current| match current {
+            BackendStatus::Initializing(slot) if slot.as_deref() != Some(stage.as_str()) => {
+                *slot = Some(stage);
+                true
+            }
+            _ => false,
+        });
+    }
+
+    pub(crate) fn current_stage(&self) -> Option<String> {
+        match self.status.borrow().clone() {
+            BackendStatus::Initializing(stage) => stage,
+            BackendStatus::Ready | BackendStatus::Failed(_) => None,
+        }
     }
 
     pub(crate) fn mark_ready(&self) {
@@ -39,7 +59,7 @@ impl BackendReadiness {
 
         loop {
             match status.borrow_and_update().clone() {
-                BackendStatus::Initializing => {}
+                BackendStatus::Initializing(_) => {}
                 BackendStatus::Ready => return Ok(()),
                 BackendStatus::Failed(message) => {
                     return Err(BackendReadinessError::Failed(message));

@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use crate::app::backend_errors::BackendErrorHub;
-use crate::app::{AppState, BackendReadiness};
+use crate::app::{AppState, BackendReadiness, STARTUP_STATUS_EVENT};
 use crate::presentation::commands::helpers::{log_command, map_command_error};
 use crate::presentation::errors::CommandError;
 use tt_application::dto::bootstrap_dto::BootstrapMetadataDto;
@@ -102,9 +102,13 @@ pub async fn backend_error_bridge_ready(
 
 #[tauri::command]
 pub async fn wait_for_backend_ready(
+    app_handle: AppHandle,
     backend_readiness: State<'_, Arc<BackendReadiness>>,
 ) -> Result<(), CommandError> {
     log_command("wait_for_backend_ready");
+    if let Some(stage) = backend_readiness.current_stage() {
+        let _ = app_handle.emit(STARTUP_STATUS_EVENT, stage);
+    }
     backend_readiness
         .wait_ready()
         .await

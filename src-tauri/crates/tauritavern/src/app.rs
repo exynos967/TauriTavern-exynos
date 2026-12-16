@@ -15,7 +15,7 @@ mod safe_mode;
 mod startup_profile;
 mod state;
 
-pub(crate) use backend_readiness::BackendReadiness;
+pub(crate) use backend_readiness::{BackendReadiness, STARTUP_STATUS_EVENT};
 pub(crate) use composition::HostEnvironment;
 pub(crate) use safe_mode::SafeMode;
 pub(crate) use startup_profile::StartupProfile;
