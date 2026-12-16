@@ -313,9 +313,10 @@ class MacroLexerImpl extends Lexer {
     /** @readonly */ get def() { return getDef(); }
 
     /** @private */
-    constructor() {
+    constructor(skipValidations = true) {
         super(getDef(), {
             traceInitPerf: false,
+            skipValidations,
         });
     }
 
@@ -327,6 +328,16 @@ class MacroLexerImpl extends Lexer {
             tokens: result.tokens.map(({ tokenType, ...rest }) => ({ type: tokenType.name, ...rest, tokenType: tokenType })),
         };
     }
+}
+
+/**
+ * Runs Chevrotain's runtime lexer-definition checks against the static token
+ * grammar. Production skips these checks on first lazy init; tests call this to
+ * guard against malformed token edits.
+ * @returns {ReadonlyArray<unknown>}
+ */
+export function validateMacroLexerDefinition() {
+    return new MacroLexerImpl(false).lexerDefinitionErrors;
 }
 
 /**

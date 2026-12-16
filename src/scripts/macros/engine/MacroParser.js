@@ -13,11 +13,12 @@ class MacroParserImpl extends CstParser {
     /** @type {MacroParserImpl} */ static get instance() { return MacroParserImpl.#instance ?? (MacroParserImpl.#instance = new MacroParserImpl()); }
 
     /** @private */
-    constructor() {
+    constructor(skipValidations = true) {
         super(MacroLexer.def, {
             traceInitPerf: false,
             nodeLocationTracking: 'full',
             recoveryEnabled: true,
+            skipValidations,
         });
         const Tokens = MacroLexer.tokens;
 
@@ -214,6 +215,16 @@ class MacroParserImpl extends CstParser {
 
         return { cst, errors: errors };
     }
+}
+
+/**
+ * Runs Chevrotain's runtime parser-grammar checks (`skipValidations: false`).
+ * Production skips these checks on the static grammar to avoid repeated cold
+ * self-analysis cost; tests call this to guard against invalid grammar edits.
+ * @returns {ReadonlyArray<unknown>}
+ */
+export function validateMacroParserGrammar() {
+    return new MacroParserImpl(false).definitionErrors;
 }
 
 /**

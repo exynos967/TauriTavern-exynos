@@ -98,6 +98,13 @@ test('explicit evaluations retain captured names and reset per-text fields', () 
     }
 });
 
+test('static macro lexer and parser grammars pass full Chevrotain validation', async () => {
+    const { validateMacroLexerDefinition } = await load('scripts/macros/engine/MacroLexer.js');
+    const { validateMacroParserGrammar } = await load('scripts/macros/engine/MacroParser.js');
+    expect(validateMacroLexerDefinition()).toEqual([]);
+    expect(validateMacroParserGrammar()).toEqual([]);
+});
+
 test('text without a macro still passes through the processors around the parser', () => {
     const context = macros.captureContext();
     expect(macros.evaluateWithContext('a \\{ b \\}', context)).toBe('a { b }');
