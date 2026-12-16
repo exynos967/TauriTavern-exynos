@@ -213,14 +213,16 @@ export function setInlineDrawerOpen(drawer, open) {
 /** @param {Element} element */
 function initializeDrawer(element) {
     if (!isHTMLElement(element)) return;
-    if (element.matches('.drawer')) initializeTopLevelDrawer(element);
-    if (element.matches('.inline-drawer')) initializeInlineDrawer(element);
+    if (element.classList.contains('drawer')) initializeTopLevelDrawer(element);
+    if (element.classList.contains('inline-drawer')) initializeInlineDrawer(element);
 }
 
 /** @param {Element} root */
 function initializeSubtree(root) {
     initializeDrawer(root);
-    root.querySelectorAll('.drawer, .inline-drawer').forEach(initializeDrawer);
+    if (root.childElementCount > 0) {
+        root.querySelectorAll('.drawer, .inline-drawer').forEach(initializeDrawer);
+    }
 }
 
 /** Discover instances; observe only their state-bearing elements, including moved panels. */
@@ -240,11 +242,17 @@ export function initDrawers() {
     });
     initializeSubtree(document.body);
     subscribeDocumentObserver({
+        bodyOnly: true,
         onAddedElements(elements) {
+            /** @type {Element | null | undefined} */
+            let lastParent;
             for (const node of elements) {
-                if (!document.body.contains(node)) continue;
-                const drawer = node.parentElement?.closest('.drawer, .inline-drawer');
-                if (drawer) initializeDrawer(drawer);
+                const parent = node.parentElement;
+                if (parent !== lastParent) {
+                    lastParent = parent;
+                    const drawer = parent?.closest('.drawer, .inline-drawer');
+                    if (drawer) initializeDrawer(drawer);
+                }
                 initializeSubtree(node);
             }
         },

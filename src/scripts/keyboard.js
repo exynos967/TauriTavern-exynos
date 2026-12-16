@@ -26,8 +26,10 @@ function applyScrollResetBehavior(container) {
 
 /** @param {Element} root */
 function initializeScrollResetBehaviors(root) {
-    if (root.matches('.scroll-reset-container')) applyScrollResetBehavior(root);
-    root.querySelectorAll('.scroll-reset-container').forEach(applyScrollResetBehavior);
+    if (root.classList.contains('scroll-reset-container')) applyScrollResetBehavior(root);
+    if (root.childElementCount > 0) {
+        root.querySelectorAll('.scroll-reset-container').forEach(applyScrollResetBehavior);
+    }
 }
 
 export function initKeyboard() {
@@ -37,14 +39,15 @@ export function initKeyboard() {
     initializeScrollResetBehaviors(document.body);
     subscribeDocumentObserver({
         attributes: ['class'],
+        bodyOnly: true,
         skipInsideChat: true,
         onAddedElements(elements) {
             for (const node of elements) {
-                if (document.body.contains(node)) initializeScrollResetBehaviors(node);
+                initializeScrollResetBehaviors(node);
             }
         },
         onAttribute(target) {
-            if (document.body.contains(target) && target.matches('.scroll-reset-container')) {
+            if (target.classList.contains('scroll-reset-container')) {
                 applyScrollResetBehavior(target);
             }
         },

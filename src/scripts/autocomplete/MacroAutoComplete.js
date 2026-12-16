@@ -222,10 +222,12 @@ function handleNodeChange(node) {
     }
 
     // Check child elements - select all elements with the attribute (any value or no value)
-    const children = node.querySelectorAll(`[${MACRO_AUTOCOMPLETE_ATTRIBUTE}]`);
-    for (const child of children) {
-        if (hasMacroAttribute(child) && (child instanceof HTMLTextAreaElement || child instanceof HTMLInputElement)) {
-            initializeElement(child);
+    if (node.childElementCount > 0) {
+        const children = node.querySelectorAll(`[${MACRO_AUTOCOMPLETE_ATTRIBUTE}]`);
+        for (const child of children) {
+            if (hasMacroAttribute(child) && (child instanceof HTMLTextAreaElement || child instanceof HTMLInputElement)) {
+                initializeElement(child);
+            }
         }
     }
 }
@@ -258,18 +260,15 @@ export function initMacroAutoComplete() {
     if (!unsubscribeMacroObserver) {
         unsubscribeMacroObserver = subscribeDocumentObserver({
             attributes: [MACRO_AUTOCOMPLETE_ATTRIBUTE, MACRO_AUTOCOMPLETE_MODE_ATTRIBUTE, MACRO_AUTOCOMPLETE_STYLE_ATTRIBUTE],
+            bodyOnly: true,
             skipInsideChat: true,
             onAddedElements(addedElements) {
                 for (const node of addedElements) {
-                    if (document.body.contains(node)) {
-                        handleNodeChange(node);
-                    }
+                    handleNodeChange(node);
                 }
             },
             onAttribute(target) {
-                if (document.body.contains(target)) {
-                    handleNodeChange(target);
-                }
+                handleNodeChange(target);
             },
         });
     }

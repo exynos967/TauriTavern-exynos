@@ -245,6 +245,34 @@ test('label proxies retain checkbox, file and submit activation without taking o
     }
 });
 
+test('non-class built-in interactable selectors and not_focusable class token boundaries remain accurate', async () => {
+    await render(`
+        <div id="options"><a id="optLink">Option</a></div>
+        <div class="paginationjs-pages"><ul><li><a id="pageLink">1</a></li><li class="paginationjs-ellipsis"><a id="ellipsisLink">...</a></li></ul></div>
+        <div class="extraMesButtons"><div id="extraDiv">Extra</div><div id="extraMesBtn" class="mes_button">Btn</div></div>
+        <div id="show_more_messages">More</div>
+        <div id="wrapper"><div id="innerBtn" class="menu_button">Inner</div></div>
+    `);
+    for (const id of ['optLink', 'pageLink', 'extraDiv', 'extraMesBtn', 'show_more_messages']) {
+        const el = document.getElementById(id);
+        expect(el.getAttribute('role')).toBe('button');
+        expect(el.getAttribute('tabindex')).toBe('0');
+    }
+    expect(document.getElementById('ellipsisLink').hasAttribute('role')).toBe(false);
+
+    const wrapper = document.getElementById('wrapper');
+    const innerBtn = document.getElementById('innerBtn');
+    wrapper.classList.add('my_not_focusable');
+    await nextTask();
+    expect(innerBtn.getAttribute('tabindex')).toBe('0');
+    wrapper.classList.add('not_focusable');
+    await nextTask();
+    expect(innerBtn.hasAttribute('tabindex')).toBe(false);
+    wrapper.classList.remove('not_focusable');
+    await nextTask();
+    expect(innerBtn.getAttribute('tabindex')).toBe('0');
+});
+
 test('registered extension actions are discovered dynamically and native transitions stop synthetic activation', async () => {
     await render('<div id="extension" class="extension-action">Extension</div><a id="changing" class="menu_button"><i id="changingIcon" class="menu_button">Action</i></a>');
     registerInteractableType('.extension-action');

@@ -44,6 +44,7 @@ const structuralRoles = [
     ['#toast-container .toast', 'status'],
 ];
 const structuralSelectors = structuralRoles.map(([selector]) => selector).join(',');
+let allManagedSelectors = `${interactableSelectors},${structuralSelectors}`;
 // Narrow selector used when initializing freshly mounted `.mes` subtrees if no third-party
 // custom interactable selectors have been registered. Avoids scanning rich `.mes_text` HTML
 // against unrelated global selectors (`#options`, `#extensionsMenu`, `#userList`, etc.).
@@ -56,11 +57,18 @@ const mesSubtreeSelectors = [
 ].join(',');
 const SIMPLE_NATIVE_TAGS = new Set(['button', 'input', 'select', 'textarea', 'summary', 'iframe', 'object', 'embed']);
 const FORM_DISABLEABLE_TAGS = new Set(['button', 'fieldset', 'input', 'optgroup', 'option', 'select', 'textarea']);
-const SPECIAL_FALLBACK_CLASSES = [
+const INTERACTABLE_MARKER_CLASSES = new Set([
+    'interactable', 'custom_interactable', 'menu_button', 'right_menu_button',
+    'drawer-icon', 'inline-drawer-icon', 'bg_example', 'userSelect',
+    'tag_remove', 'jg-button', 'mobile-only-menu-toggle', 'mes_button',
+    'swipe_left', 'swipe_right', 'stscript_btn', 'select2-selection__choice__display',
+    'avatar_load_preview', 'list-group-item',
+]);
+const SPECIAL_FALLBACK_CLASSES = new Set([
     'extension_container', 'bg_example', 'userSelect', 'jg-menu', 'toast',
     'tag_view_list_tags', 'secretKeyManagerList', 'dataMaidCategoryContent', 'bg_list',
     'tag_view_item', 'secretKeyManagerItem', 'dataMaidItem',
-];
+]);
 let hasCustomInteractableSelectors = false;
 const initializedDocuments = new WeakSet();
 const inferredRoles = new WeakMap();
@@ -68,8 +76,31 @@ const addedTabIndices = new WeakSet();
 /** @type {WeakMap<Element, { role?: string | null; className?: string | null }>} */
 const selfWrittenAttrs = new WeakMap();
 
+/** @param {Element} control @param {Set<string>} classSet */
+function hasAnyClass(control, classSet) {
+    const cl = control.classList;
+    for (let i = 0; i < cl.length; i += 1) {
+        if (classSet.has(cl[i])) return true;
+    }
+    return false;
+}
+
+/**
+ * O(1) gate matching every rightmost class/id/tag branch of the built-in `interactableSelectors`
+ * so unrelated third-party script DOM skips the 22-branch `Element.matches` call.
+ * @param {Element} control
+ */
+function mayBeKeyboardInteractable(control) {
+    if (control.id === 'show_more_messages') return true;
+    const tag = control.localName;
+    if (tag === 'a') return true;
+    if (tag === 'div' && control.parentElement?.classList.contains('extraMesButtons')) return true;
+    return hasAnyClass(control, INTERACTABLE_MARKER_CLASSES);
+}
+
 /** @param {Element} control */
 export function isKeyboardInteractable(control) {
+    if (!hasCustomInteractableSelectors && !mayBeKeyboardInteractable(control)) return false;
     return control.matches(interactableSelectors);
 }
 
@@ -147,12 +178,7 @@ function needsLegacyActivation(control) {
 
 /** @param {Element} control */
 function hasSpecialFallbackMarker(control) {
-    if (control.id === 'userList') return true;
-    const cl = control.classList;
-    for (let i = 0; i < SPECIAL_FALLBACK_CLASSES.length; i += 1) {
-        if (cl.contains(SPECIAL_FALLBACK_CLASSES[i])) return true;
-    }
-    return false;
+    return control.id === 'userList' || hasAnyClass(control, SPECIAL_FALLBACK_CLASSES);
 }
 
 /**
@@ -189,6 +215,9 @@ function recordSelfWrite(control, key, value) {
 function syncControl(control) {
     const interactable = isKeyboardInteractable(control);
     const previousRole = inferredRoles.get(control);
+    if (!interactable && previousRole === undefined && !hasSpecialFallbackMarker(control)) {
+        return;
+    }
     const currentRole = control.getAttribute('role');
     const infer = currentRole === null || currentRole === previousRole;
     const isStructural = !interactable && infer && hasSpecialFallbackMarker(control) && control.matches(structuralSelectors);
@@ -261,7 +290,7 @@ function initializeSubtree(root) {
             return;
         }
     }
-    root.querySelectorAll(`${interactableSelectors},${structuralSelectors}`).forEach(syncControl);
+    root.querySelectorAll(allManagedSelectors).forEach(syncControl);
 }
 
 /**
@@ -288,6 +317,7 @@ export function registerInteractableType(selector, { disabledByDefault = false, 
     // break every later scan.
     const controls = document.querySelectorAll(selector);
     interactableSelectors += `,${selector}`;
+    allManagedSelectors = `${interactableSelectors},${structuralSelectors}`;
     hasCustomInteractableSelectors = true;
     for (const control of controls) {
         if (disabledByDefault) control.classList.add(DISABLED_CONTROL_CLASS);
@@ -320,13 +350,13 @@ export function initLegacyControls() {
     subscribeDocumentObserver({
         attributes: ['class', 'role', 'disabled', 'aria-disabled', 'href', 'contenteditable', 'for'],
         attributeOldValue: true,
+        bodyOnly: true,
         onAddedElements(elements) {
             for (const node of elements) {
-                if (node.isConnected && doc.body.contains(node)) initializeSubtree(node);
+                initializeSubtree(node);
             }
         },
         onAttribute(control, attrName, oldValue) {
-            if (!control.isConnected || !doc.body.contains(control)) return;
             const selfWritten = selfWrittenAttrs.get(control);
             if (selfWritten) {
                 if (attrName === 'role' && 'role' in selfWritten) {
@@ -342,8 +372,9 @@ export function initLegacyControls() {
             if (attrName === 'class') {
                 const nextClass = control.getAttribute('class');
                 if (nextClass === oldValue) return;
-                const wasNotFocusable = oldValue?.split(/\s+/).includes(NOT_FOCUSABLE_CONTROL_CLASS) ?? false;
-                if (wasNotFocusable !== control.classList.contains(NOT_FOCUSABLE_CONTROL_CLASS)) {
+                const wasNotFocusable = Boolean(oldValue && oldValue.includes(NOT_FOCUSABLE_CONTROL_CLASS))
+                    && oldValue.split(/\s+/).includes(NOT_FOCUSABLE_CONTROL_CLASS);
+                if (wasNotFocusable !== control.classList.contains(NOT_FOCUSABLE_CONTROL_CLASS) && control.childElementCount > 0) {
                     control.querySelectorAll(interactableSelectors).forEach(syncControl);
                 }
             }
