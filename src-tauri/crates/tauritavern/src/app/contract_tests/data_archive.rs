@@ -1,7 +1,7 @@
 use std::io::Write;
 
 use crate::infrastructure::persistence::data_archive_adapters::prepare_imported_user_data;
-use tt_adapter_archive::FileDataArchiveExecutor;
+use tt_adapter_archive::{FileDataArchiveExecutor, ImportedStoragePhase};
 use tt_ports::data_archive::{DataArchiveExecutor, ImportArchiveExecutionRequest};
 
 #[test]
@@ -130,13 +130,22 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
         validate_staged_sqlite: Some(Arc::new(
             tt_adapter_storage_core::sqlite::verify_sqlite_file_integrity,
         )),
-        finalize_imported_storage: Some(Arc::new(move |d_root, has_sqlite_db| {
-            if has_sqlite_db {
-                import_lib.reopen_and_verify()
-            } else {
+        finalize_imported_storage: Some(Arc::new(move |d_root, phase| match phase {
+            ImportedStoragePhase::ReopenAndVerify {
+                has_sqlite_db: true,
+            } => import_lib.reopen_and_verify(),
+            ImportedStoragePhase::ReopenAndVerify {
+                has_sqlite_db: false,
+            } => {
                 import_lib.reopen_and_verify()?;
                 let (_report, migrated_files) = import_flat_directory_overlay(&import_lib, d_root)?;
                 cleanup_migrated_files_strict(d_root, &migrated_files)?;
+                Ok(())
+            }
+            ImportedStoragePhase::CloseForRollback => import_lib.drop_all_connections_unverified(),
+            ImportedStoragePhase::QuarantineWrites(reason) => {
+                import_lib.quarantine_writes(reason);
+                let _ = import_lib.drop_all_connections_unverified();
                 Ok(())
             }
         })),
@@ -228,13 +237,27 @@ fn sqlite_user_backup_export_materializes_sillytavern_files_and_legacy_import_ov
         validate_staged_sqlite: Some(Arc::new(
             tt_adapter_storage_core::sqlite::verify_sqlite_file_integrity,
         )),
-        finalize_imported_storage: Some(Arc::new(move |d_root, has_sqlite_db| {
-            assert!(!has_sqlite_db);
-            restored_import_lib.reopen_and_verify()?;
-            let (_report, migrated_files) =
-                import_flat_directory_overlay(&restored_import_lib, d_root)?;
-            cleanup_migrated_files_strict(d_root, &migrated_files)?;
-            Ok(())
+        finalize_imported_storage: Some(Arc::new(move |d_root, phase| match phase {
+            ImportedStoragePhase::ReopenAndVerify {
+                has_sqlite_db: false,
+            } => {
+                restored_import_lib.reopen_and_verify()?;
+                let (_report, migrated_files) =
+                    import_flat_directory_overlay(&restored_import_lib, d_root)?;
+                cleanup_migrated_files_strict(d_root, &migrated_files)?;
+                Ok(())
+            }
+            ImportedStoragePhase::CloseForRollback => {
+                restored_import_lib.drop_all_connections_unverified()
+            }
+            ImportedStoragePhase::QuarantineWrites(reason) => {
+                restored_import_lib.quarantine_writes(reason);
+                let _ = restored_import_lib.drop_all_connections_unverified();
+                Ok(())
+            }
+            ImportedStoragePhase::ReopenAndVerify {
+                has_sqlite_db: true,
+            } => panic!("expected legacy flat archive import"),
         })),
     };
     restore_executor
@@ -329,9 +352,19 @@ fn sqlite_archive_import_validates_in_staging_and_rolls_back_on_corrupt_future_o
         read_personas: tt_adapter_media::persona_cards::read_personas,
         export_user_structured_files: None,
         validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
-        finalize_imported_storage: Some(Arc::new(move |_d_root, has_sqlite_db| {
-            assert!(has_sqlite_db);
-            lib.reopen_and_verify()
+        finalize_imported_storage: Some(Arc::new(move |_d_root, phase| match phase {
+            ImportedStoragePhase::ReopenAndVerify {
+                has_sqlite_db: true,
+            } => lib.reopen_and_verify(),
+            ImportedStoragePhase::CloseForRollback => lib.drop_all_connections_unverified(),
+            ImportedStoragePhase::QuarantineWrites(reason) => {
+                lib.quarantine_writes(reason);
+                let _ = lib.drop_all_connections_unverified();
+                Ok(())
+            }
+            ImportedStoragePhase::ReopenAndVerify {
+                has_sqlite_db: false,
+            } => panic!("expected sqlite archive import"),
         })),
     };
 
@@ -422,14 +455,22 @@ fn sqlite_archive_import_validates_in_staging_and_rolls_back_on_corrupt_future_o
         read_personas: tt_adapter_media::persona_cards::read_personas,
         export_user_structured_files: None,
         validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
-        finalize_imported_storage: Some(Arc::new(move |_d_root, _has_sqlite_db| {
-            call_counter.fetch_add(1, Ordering::SeqCst);
-            if fail_flag.swap(false, Ordering::SeqCst) {
-                return Err(DomainError::InternalError(
-                    "injected publish verification failure".to_string(),
-                ));
+        finalize_imported_storage: Some(Arc::new(move |_d_root, phase| match phase {
+            ImportedStoragePhase::ReopenAndVerify { .. } => {
+                call_counter.fetch_add(1, Ordering::SeqCst);
+                if fail_flag.swap(false, Ordering::SeqCst) {
+                    return Err(DomainError::InternalError(
+                        "injected publish verification failure".to_string(),
+                    ));
+                }
+                rollback_lib.reopen_and_verify()
             }
-            rollback_lib.reopen_and_verify()
+            ImportedStoragePhase::CloseForRollback => rollback_lib.drop_all_connections_unverified(),
+            ImportedStoragePhase::QuarantineWrites(reason) => {
+                rollback_lib.quarantine_writes(reason);
+                let _ = rollback_lib.drop_all_connections_unverified();
+                Ok(())
+            }
         })),
     };
 
@@ -469,4 +510,111 @@ fn sqlite_archive_import_validates_in_staging_and_rolls_back_on_corrupt_future_o
         })
         .unwrap();
     assert_eq!(imported_count, 0);
+}
+
+#[test]
+fn sqlite_archive_import_quarantines_writes_when_state_marker_removal_fails_after_finalize() {
+    use std::sync::{Arc, Mutex};
+    use tt_adapter_storage_core::sqlite::{SqliteLibrary, verify_sqlite_file_integrity};
+    use tt_ports::database::{SQLITE_IMPORT_PREVIOUS_FILE, SQLITE_IMPORT_STATE_FILE};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_root = temp.path().join("data");
+    std::fs::create_dir_all(data_root.join("default-user")).unwrap();
+
+    let library = SqliteLibrary::open(&data_root).expect("open live sqlite");
+    library.set_meta("owner_marker", "original-value").unwrap();
+
+    // Build a valid staged candidate DB with a distinct marker.
+    let cand_dir = temp.path().join("cand-src");
+    let cand_lib = SqliteLibrary::open(&cand_dir).expect("open candidate");
+    cand_lib
+        .set_meta("owner_marker", "imported-uncommitted")
+        .unwrap();
+    cand_lib.close_all_connections().unwrap();
+    let cand_bytes = std::fs::read(cand_dir.join("_tauritavern/library.db")).unwrap();
+
+    let zip_path = temp.path().join("cand.zip");
+    {
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        archive.start_file("_tauritavern/library.db", opts).unwrap();
+        archive.write_all(&cand_bytes).unwrap();
+        archive.finish().unwrap();
+    }
+
+    let saved_state_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let saved_clone = Arc::clone(&saved_state_bytes);
+    let hook_lib = Arc::clone(&library);
+    let executor = FileDataArchiveExecutor {
+        prepare_user_data: prepare_imported_user_data,
+        read_personas: tt_adapter_media::persona_cards::read_personas,
+        export_user_structured_files: None,
+        validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
+        finalize_imported_storage: Some(Arc::new(move |d_root, phase| match phase {
+            ImportedStoragePhase::ReopenAndVerify {
+                has_sqlite_db: true,
+            } => {
+                // Reopen and verify the candidate DB successfully first.
+                hook_lib.reopen_and_verify()?;
+                // Cross-platform deterministic fault: swap `import-state.json` to a non-empty
+                // directory right after finalize returns Ok so `fs::remove_file` fails cleanly.
+                let state_path = d_root.join("_tauritavern").join(SQLITE_IMPORT_STATE_FILE);
+                let orig = std::fs::read(&state_path).unwrap();
+                *saved_clone.lock().unwrap() = orig;
+                std::fs::remove_file(&state_path).unwrap();
+                std::fs::create_dir_all(state_path.join("unremovable")).unwrap();
+                Ok(())
+            }
+            ImportedStoragePhase::CloseForRollback => hook_lib.drop_all_connections_unverified(),
+            ImportedStoragePhase::QuarantineWrites(reason) => {
+                hook_lib.quarantine_writes(reason);
+                let _ = hook_lib.drop_all_connections_unverified();
+                Ok(())
+            }
+            ImportedStoragePhase::ReopenAndVerify {
+                has_sqlite_db: false,
+            } => panic!("expected sqlite archive"),
+        })),
+    };
+
+    library.close_all_connections().unwrap();
+    let failure = executor
+        .import_full_data(
+            ImportArchiveExecutionRequest {
+                data_root: data_root.clone(),
+                archive_path: zip_path,
+                workspace_root: temp.path().join("ws"),
+            },
+            &mut |_, _, _| {},
+            &|| false,
+        )
+        .err()
+        .expect("import must fail when commit state marker cannot be cleared");
+    let msg = failure.error.to_string();
+    assert!(msg.contains(SQLITE_IMPORT_STATE_FILE), "got: {msg}");
+    assert!(msg.contains(SQLITE_IMPORT_PREVIOUS_FILE), "got: {msg}");
+    assert!(library.write_quarantine_reason().is_some());
+
+    // Subsequent writes and reopens MUST be rejected so no write reports success and vanishes on restart.
+    assert!(library.set_meta("lost_write", "must-not-succeed").is_err());
+    assert!(library.reopen_and_verify().is_err());
+
+    // Restore the directory fault back to the original verifying marker and simulate restart.
+    let state_path = data_root
+        .join("_tauritavern")
+        .join(SQLITE_IMPORT_STATE_FILE);
+    std::fs::remove_dir_all(&state_path).unwrap();
+    std::fs::write(&state_path, saved_state_bytes.lock().unwrap().as_slice()).unwrap();
+
+    let restarted = SqliteLibrary::open(&data_root).expect("restart recovers cleanly");
+    assert_eq!(
+        restarted.get_meta("owner_marker").unwrap().as_deref(),
+        Some("original-value")
+    );
+    assert_eq!(restarted.get_meta("lost_write").unwrap(), None);
+    assert!(!state_path.exists());
+    restarted
+        .set_meta("after_restart", "durable")
+        .expect("restarted DB is writable");
 }

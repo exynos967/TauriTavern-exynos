@@ -9,6 +9,7 @@ use std::path::Path;
 use tt_domain::errors::DomainError;
 use tt_domain::models::data_archive::DataArchiveImportFailure;
 
+use crate::archive_executor::ImportedStoragePhase;
 use super::DataArchiveImportResult;
 use super::shared::{
     IMPORT_TARGET_USER_HANDLE, cleanup_directory_sync, ensure_not_cancelled, internal_error,
@@ -16,7 +17,7 @@ use super::shared::{
 
 pub(crate) type ValidateStagedSqliteFn = dyn Fn(&Path) -> Result<(), DomainError> + Send + Sync;
 pub(crate) type FinalizeImportedStorageFn =
-    dyn Fn(&Path, bool) -> Result<(), DomainError> + Send + Sync;
+    dyn Fn(&Path, ImportedStoragePhase<'_>) -> Result<(), DomainError> + Send + Sync;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_import_data_archive(
@@ -29,12 +30,7 @@ pub(crate) fn run_import_data_archive(
     validate_staged_sqlite: Option<&ValidateStagedSqliteFn>,
     finalize_imported_storage: Option<&FinalizeImportedStorageFn>,
 ) -> Result<DataArchiveImportResult, DataArchiveImportFailure> {
-    let reopen_existing_storage = || {
-        if let Some(finalize) = finalize_imported_storage {
-            let _ = finalize(data_root, true);
-        }
-    };
-
+    let mut sqlite_swap_started = false;
     let result = run_import_data_archive_inner(
         data_root,
         archive_path,
@@ -44,9 +40,21 @@ pub(crate) fn run_import_data_archive(
         prepare_user_data,
         validate_staged_sqlite,
         finalize_imported_storage,
+        &mut sqlite_swap_started,
     );
-    if result.is_err() {
-        reopen_existing_storage();
+    // Once `publish_sqlite_with_rollback` writes the swap state marker, it owns
+    // reopening the previous DB on clean rollback or quarantining writes on
+    // unrecoverable failure; never blindly reopen an uncommitted or quarantined DB.
+    if result.is_err()
+        && !sqlite_swap_started
+        && let Some(finalize) = finalize_imported_storage
+    {
+        let _ = finalize(
+            data_root,
+            ImportedStoragePhase::ReopenAndVerify {
+                has_sqlite_db: true,
+            },
+        );
     }
     result
 }
@@ -61,6 +69,7 @@ fn run_import_data_archive_inner(
     prepare_user_data: fn(&Path, &Path) -> Result<(), DomainError>,
     validate_staged_sqlite: Option<&ValidateStagedSqliteFn>,
     finalize_imported_storage: Option<&FinalizeImportedStorageFn>,
+    sqlite_publish_started: &mut bool,
 ) -> Result<DataArchiveImportResult, DataArchiveImportFailure> {
     report_progress("preparing", 0.0, "Preparing import");
     ensure_not_cancelled(is_cancelled)?;
@@ -153,11 +162,17 @@ fn run_import_data_archive_inner(
             is_cancelled,
             &mut local_applied,
             finalize_imported_storage,
+            sqlite_publish_started,
         ) {
             return Err(DataArchiveImportFailure::new(error, local_applied));
         }
     } else if let Some(finalize) = finalize_imported_storage
-        && let Err(error) = finalize(data_root, false)
+        && let Err(error) = finalize(
+            data_root,
+            ImportedStoragePhase::ReopenAndVerify {
+                has_sqlite_db: false,
+            },
+        )
     {
         return Err(DataArchiveImportFailure::new(error, local_applied));
     }

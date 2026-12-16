@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::infrastructure::persistence::data_archive_adapters::prepare_imported_user_data;
-use tt_adapter_archive::FileDataArchiveExecutor;
+use tt_adapter_archive::{FileDataArchiveExecutor, ImportedStoragePhase};
 use tt_adapter_storage_core::sqlite::export::export_user_structured_files;
 use tt_adapter_storage_core::sqlite::migration::cleanup_migrated_files_strict;
 use tt_adapter_storage_core::sqlite::{SqliteLibrary, verify_sqlite_file_integrity};
@@ -37,14 +37,25 @@ pub(super) fn build(
                 )
             })),
             validate_staged_sqlite: Some(Arc::new(verify_sqlite_file_integrity)),
-            finalize_imported_storage: Some(Arc::new(move |data_root, has_sqlite_db| {
-                if has_sqlite_db {
-                    import_lib.reopen_and_verify()
-                } else {
+            finalize_imported_storage: Some(Arc::new(move |data_root, phase| match phase {
+                ImportedStoragePhase::ReopenAndVerify {
+                    has_sqlite_db: true,
+                } => import_lib.reopen_and_verify(),
+                ImportedStoragePhase::ReopenAndVerify {
+                    has_sqlite_db: false,
+                } => {
                     import_lib.reopen_and_verify()?;
                     let (_report, migrated_files) =
                         import_flat_directory_overlay(&import_lib, data_root)?;
                     cleanup_migrated_files_strict(data_root, &migrated_files)?;
+                    Ok(())
+                }
+                ImportedStoragePhase::CloseForRollback => {
+                    import_lib.drop_all_connections_unverified()
+                }
+                ImportedStoragePhase::QuarantineWrites(reason) => {
+                    import_lib.quarantine_writes(reason);
+                    let _ = import_lib.drop_all_connections_unverified();
                     Ok(())
                 }
             })),

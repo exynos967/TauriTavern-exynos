@@ -247,6 +247,7 @@ pub struct SqliteLibrary {
     readers: Mutex<Vec<Connection>>,
     maintenance: Arc<RwLock<()>>,
     reopen_epoch: AtomicU64,
+    write_quarantine: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for SqliteLibrary {
@@ -397,6 +398,7 @@ impl SqliteLibrary {
             readers: Mutex::new(Vec::with_capacity(MAX_READ_POOL)),
             maintenance: Arc::new(RwLock::new(())),
             reopen_epoch: AtomicU64::new(1),
+            write_quarantine: Mutex::new(None),
         }))
     }
 
@@ -412,7 +414,71 @@ impl SqliteLibrary {
         self.reopen_epoch.load(Ordering::Acquire)
     }
 
+    /// Permanently blocks subsequent writes and reopens on this `SqliteLibrary`
+    /// instance after an unrecoverable archive import publish/rollback failure,
+    /// ensuring no write can report success against an uncommitted candidate DB
+    /// that the next startup would discard.
+    pub fn quarantine_writes(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        tracing::error!(
+            db_path = %self.db_path.display(),
+            reason = %reason,
+            "SQLite library entered write-quarantine; restart after resolving recovery artifacts"
+        );
+        if let Ok(mut guard) = self.write_quarantine.lock()
+            && guard.is_none()
+        {
+            *guard = Some(reason);
+        }
+    }
+
+    pub fn write_quarantine_reason(&self) -> Option<String> {
+        self.write_quarantine
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn recovery_artifacts_summary(&self) -> String {
+        match self.db_path.parent() {
+            Some(private_root) => format!(
+                "live={}, previous={}, state={}",
+                self.db_path.display(),
+                private_root.join(SQLITE_IMPORT_PREVIOUS_FILE).display(),
+                private_root.join(SQLITE_IMPORT_STATE_FILE).display(),
+            ),
+            None => format!("live={}", self.db_path.display()),
+        }
+    }
+
+    fn ensure_not_quarantined(&self) -> Result<(), DomainError> {
+        if let Some(reason) = self.write_quarantine_reason() {
+            return Err(DomainError::InternalError(format!(
+                "SQLite storage is write-quarantined due to interrupted archive import recovery ({}): {}",
+                self.recovery_artifacts_summary(),
+                reason
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_writes_allowed(&self) -> Result<(), DomainError> {
+        self.ensure_not_quarantined()?;
+        if let Some(private_root) = self.db_path.parent() {
+            let state_path = private_root.join(SQLITE_IMPORT_STATE_FILE);
+            if state_path.exists() {
+                return Err(DomainError::InternalError(format!(
+                    "Refusing SQLite write while uncommitted import publish state marker {} is present ({}); restart to recover first",
+                    state_path.display(),
+                    self.recovery_artifacts_summary()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_writer_open(&self) -> Result<(), DomainError> {
+        self.ensure_not_quarantined()?;
         let mut guard = self
             .writer
             .lock()
@@ -497,6 +563,7 @@ impl SqliteLibrary {
     where
         F: FnOnce(&mut Connection) -> Result<T, DomainError>,
     {
+        self.ensure_writes_allowed()?;
         let mut guard = self
             .writer
             .lock()
@@ -779,12 +846,33 @@ impl SqliteLibrary {
         Ok(())
     }
 
+    /// Drops all pooled readers and the writer handle without checkpointing or
+    /// touching sidecar files. Used strictly to release OS file handles on an
+    /// uncommitted candidate database during archive import rollback or quarantine.
+    pub fn drop_all_connections_unverified(&self) -> Result<(), DomainError> {
+        {
+            let mut pool = self.readers.lock().map_err(|_| {
+                DomainError::InternalError("SQLite reader pool mutex poisoned".to_string())
+            })?;
+            pool.clear();
+        }
+        {
+            let mut writer = self.writer.lock().map_err(|_| {
+                DomainError::InternalError("SQLite writer mutex poisoned".to_string())
+            })?;
+            drop(writer.take());
+        }
+        self.reopen_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
     /// Reopens the writer connection and runs `PRAGMA quick_check` to validate
     /// database integrity (e.g. after Archive/Sync replacement).
     ///
     /// On failure, no broken handle is stored in `self.writer` so callers on
     /// Windows can immediately roll back `library.db` and reopen the previous file.
     pub fn reopen_and_verify(&self) -> Result<(), DomainError> {
+        self.ensure_not_quarantined()?;
         {
             let mut pool = self.readers.lock().map_err(|_| {
                 DomainError::InternalError("SQLite reader pool mutex poisoned".to_string())
@@ -1276,5 +1364,42 @@ mod tests {
             assert!(!state.exists());
             assert!(!prev.exists());
         }
+    }
+
+    #[test]
+    fn with_write_refuses_writes_while_quarantined_or_import_state_marker_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        lib.set_meta("before", "ok").expect("initial write ok");
+
+        // 1. Presence of uncommitted import state marker alone blocks writes.
+        let state_path = temp
+            .path()
+            .join("_tauritavern")
+            .join(SQLITE_IMPORT_STATE_FILE);
+        fs::write(&state_path, r#"{"phase":"verifying","had_previous":true}"#).unwrap();
+        let err = lib
+            .set_meta("blocked_by_marker", "nope")
+            .expect_err("write must fail while import-state.json exists");
+        let msg = err.to_string();
+        assert!(msg.contains(SQLITE_IMPORT_STATE_FILE), "got: {msg}");
+        assert!(msg.contains(SQLITE_IMPORT_PREVIOUS_FILE), "got: {msg}");
+
+        // Removing marker without quarantine allows writes again.
+        fs::remove_file(&state_path).unwrap();
+        lib.set_meta("after_marker_removed", "ok")
+            .expect("write resumes after marker removed");
+
+        // 2. Permanent write-quarantine blocks both writes and reopen_and_verify.
+        lib.quarantine_writes("injected unrecoverable rollback");
+        let q_err = lib
+            .set_meta("blocked_by_quarantine", "nope")
+            .expect_err("write must fail once quarantined");
+        assert!(q_err.to_string().contains("write-quarantined"));
+        let r_err = lib
+            .reopen_and_verify()
+            .expect_err("reopen must fail once quarantined");
+        assert!(r_err.to_string().contains("write-quarantined"));
+        assert!(lib.write_quarantine_reason().is_some());
     }
 }

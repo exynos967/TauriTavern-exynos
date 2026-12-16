@@ -16,8 +16,20 @@ use crate::data_archive::{
 pub type StructuredUserBackupExporter =
     Arc<dyn Fn(&Path, bool) -> Result<Vec<(String, Vec<u8>)>, DomainError> + Send + Sync>;
 pub type StagedSqliteValidator = Arc<dyn Fn(&Path) -> Result<(), DomainError> + Send + Sync>;
+pub enum ImportedStoragePhase<'a> {
+    /// Reopen and verify the live SQLite library (`has_sqlite_db == true`), or
+    /// absorb overlaid legacy flat files into SQLite and remove verified copies (`false`).
+    ReopenAndVerify { has_sqlite_db: bool },
+    /// Release open handles to an uncommitted candidate database so rollback can
+    /// swap `library.db.import-prev` back into place (required on Windows).
+    CloseForRollback,
+    /// Seal the live storage engine against any further writes or reopens after
+    /// both commit-marker clearing and rollback failed.
+    QuarantineWrites(&'a str),
+}
+
 pub type ImportedStorageFinalizer =
-    Arc<dyn Fn(&Path, bool) -> Result<(), DomainError> + Send + Sync>;
+    Arc<dyn Fn(&Path, ImportedStoragePhase<'_>) -> Result<(), DomainError> + Send + Sync>;
 
 pub struct FileDataArchiveExecutor {
     /// Runs on the staged user files and the target's; an error stops the import before the target changes.
