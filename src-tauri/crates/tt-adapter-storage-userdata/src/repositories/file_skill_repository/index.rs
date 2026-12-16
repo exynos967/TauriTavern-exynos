@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +7,7 @@ use tokio::fs as tokio_fs;
 
 use super::fs_ops::{
     SkillDirCleanup, cleanup_committed_skill_dirs, copy_skill_dir_to_empty_target,
-    ensure_installed_skill_dir, rollback_prepared_skill_dirs,
+    ensure_installed_skill_dir, inspect_skill_dir, rollback_prepared_skill_dirs,
 };
 use super::package::validate_skill_root;
 use super::paths::{validate_skill_name, validate_skill_scope};
@@ -158,34 +157,12 @@ impl FileSkillRepository {
         skill: &SkillIndexEntry,
     ) -> Result<SkillDirectoryState, DomainError> {
         let root = self.installed_scope_root(&skill.scope)?.join(&skill.name);
-        let metadata = match fs::symlink_metadata(&root) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(SkillDirectoryState::Missing);
-            }
-            Err(error) => {
-                return Err(DomainError::InternalError(format!(
-                    "Failed to read Skill directory metadata '{}': {}",
-                    root.display(),
-                    error
-                )));
-            }
-        };
-        if metadata.file_type().is_symlink() {
-            return Err(DomainError::InvalidData(format!(
-                "Skill directory cannot be a symlink: {}/{}",
-                skill.scope.label(),
-                skill.name
-            )));
+        let label = format!("{}/{}", skill.scope.label(), skill.name);
+        if inspect_skill_dir(&root, &label)? {
+            Ok(SkillDirectoryState::Present)
+        } else {
+            Ok(SkillDirectoryState::Missing)
         }
-        if !metadata.is_dir() {
-            return Err(DomainError::InvalidData(format!(
-                "Skill installed path is not a directory: {}/{}",
-                skill.scope.label(),
-                skill.name
-            )));
-        }
-        Ok(SkillDirectoryState::Present)
     }
 
     fn filter_missing_skill_dirs(
@@ -258,30 +235,9 @@ impl FileSkillRepository {
         let name = validate_skill_name(name)?;
         validate_skill_scope(scope)?;
         let root = self.installed_scope_root(scope)?.join(&name);
-        let metadata = match fs::symlink_metadata(&root) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(DomainError::InternalError(format!(
-                    "Failed to read Skill directory metadata '{}': {}",
-                    root.display(),
-                    error
-                )));
-            }
-        };
-        if metadata.file_type().is_symlink() {
-            return Err(DomainError::InvalidData(format!(
-                "Skill directory cannot be a symlink: {}/{}",
-                scope.label(),
-                name
-            )));
-        }
-        if !metadata.is_dir() {
-            return Err(DomainError::InvalidData(format!(
-                "Skill installed path is not a directory: {}/{}",
-                scope.label(),
-                name
-            )));
+        let label = format!("{}/{}", scope.label(), name);
+        if !inspect_skill_dir(&root, &label)? {
+            return Ok(None);
         }
 
         let mut entry = validate_skill_root(&root, Value::Null)?.entry;
@@ -308,78 +264,61 @@ impl FileSkillRepository {
         let mut prepared_targets: Vec<PathBuf> = Vec::new();
         let mut legacy_dirs = Vec::new();
 
-        for skill in &mut index.skills {
-            if let Err(error) = validate_skill_name(&skill.name) {
-                return Err(rollback_prepared_skill_dirs(&prepared_targets, error));
-            }
-            skill.scope = SkillScope::Global;
-            let old_root = self.installed_root().join(&skill.name);
-            let new_scope_root = self.installed_scope_root(&SkillScope::Global)?;
-            let new_root = new_scope_root.join(&skill.name);
-            let old_exists = old_root.exists();
-            let new_exists = new_root.exists();
+        async {
+            for skill in &mut index.skills {
+                validate_skill_name(&skill.name)?;
+                skill.scope = SkillScope::Global;
+                let old_root = self.installed_root().join(&skill.name);
+                let new_scope_root = self.installed_scope_root(&SkillScope::Global)?;
+                let new_root = new_scope_root.join(&skill.name);
+                let old_exists = old_root.exists();
+                let new_exists = new_root.exists();
 
-            match (old_exists, new_exists) {
-                (true, false) => {
-                    if let Err(error) = ensure_installed_skill_dir(&old_root, &skill.name) {
-                        return Err(rollback_prepared_skill_dirs(&prepared_targets, error));
-                    }
-                    if let Err(error) =
+                match (old_exists, new_exists) {
+                    (true, false) => {
+                        ensure_installed_skill_dir(&old_root, &skill.name)?;
                         copy_skill_dir_to_empty_target(&old_root, &new_root, &skill.name)
-                    {
-                        let migration_error = DomainError::InternalError(format!(
-                            "Failed to migrate Skill '{}' into global scope: {}",
-                            skill.name, error
-                        ));
-                        return Err(rollback_prepared_skill_dirs(
-                            &prepared_targets,
-                            migration_error,
-                        ));
+                            .map_err(|error| {
+                                DomainError::InternalError(format!(
+                                    "Failed to migrate Skill '{}' into global scope: {}",
+                                    skill.name, error
+                                ))
+                            })?;
+                        prepared_targets.push(new_root);
+                        legacy_dirs.push(SkillDirCleanup {
+                            name: skill.name.clone(),
+                            path: old_root,
+                        });
                     }
-                    prepared_targets.push(new_root);
-                    legacy_dirs.push(SkillDirCleanup {
-                        name: skill.name.clone(),
-                        path: old_root,
-                    });
-                }
-                (false, true) => {
-                    if let Err(error) = ensure_installed_skill_dir(&new_root, &skill.name) {
-                        return Err(rollback_prepared_skill_dirs(&prepared_targets, error));
+                    (false, true) => {
+                        ensure_installed_skill_dir(&new_root, &skill.name)?;
+                        tracing::warn!(
+                            "Skill index v1 migration found '{}' already under global scope while the legacy directory is missing; treating it as a completed prior move",
+                            skill.name
+                        );
                     }
-                    tracing::warn!(
-                        "Skill index v1 migration found '{}' already under global scope while the legacy directory is missing; treating it as a completed prior move",
-                        skill.name
-                    );
-                }
-                (true, true) => {
-                    return Err(rollback_prepared_skill_dirs(
-                        &prepared_targets,
-                        DomainError::InvalidData(format!(
+                    (true, true) => {
+                        return Err(DomainError::InvalidData(format!(
                             "Skill index v1 migration target already exists for '{}'",
                             skill.name
-                        )),
-                    ));
-                }
-                (false, false) => {
-                    return Err(rollback_prepared_skill_dirs(
-                        &prepared_targets,
-                        DomainError::NotFound(format!(
+                        )));
+                    }
+                    (false, false) => {
+                        return Err(DomainError::NotFound(format!(
                             "Skill directory not found during v1 migration: {}",
                             skill.name
-                        )),
-                    ));
+                        )));
+                    }
                 }
             }
-        }
 
-        index.version = INDEX_VERSION;
-        sort_index(&mut index);
-        if let Err(error) = validate_index(&index) {
-            return Err(rollback_prepared_skill_dirs(&prepared_targets, error));
+            index.version = INDEX_VERSION;
+            sort_index(&mut index);
+            validate_index(&index)?;
+            self.save_index(&index).await
         }
-        if let Err(error) = self.save_index(&index).await {
-            return Err(rollback_prepared_skill_dirs(&prepared_targets, error));
-        }
+        .await
+        .map_err(|error| rollback_prepared_skill_dirs(&prepared_targets, error))?;
         cleanup_committed_skill_dirs("migrate_v1_index", &legacy_dirs);
         Ok(index)
     }

@@ -11,11 +11,9 @@ use crate::png_card_metadata::read_text_chunks_from_png;
 use crate::repositories::world_info_doc::replacement_world_info_document;
 use crate::sqlite_migration::upsert_world_info_in_tx;
 use tt_adapter_storage_core::commit_stage::{CommitSessions, PageGeneration};
-use tt_adapter_storage_core::sillytavern_sorting::{
-    compare_sillytavern_name, sort_strings_sillytavern_name,
-};
-use tt_adapter_storage_core::sqlite::rusqlite::OptionalExtension;
-use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error, now_epoch_ms};
+use tt_adapter_storage_core::repositories::list_sorted_world_names;
+use tt_adapter_storage_core::sillytavern_sorting::compare_sillytavern_name;
+use tt_adapter_storage_core::sqlite::{SqliteLibrary, now_epoch_ms, query_optional, query_vec};
 use tt_contracts::byte_commit::CommitBegin;
 use tt_contracts::world_info::WorldInfoListItem;
 use tt_domain::errors::DomainError;
@@ -141,14 +139,13 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
         let db_name = Self::normalize_world_db_name(name)?;
         self.library
             .read_async(move |conn| {
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT raw_json FROM world_infos WHERE name = ?1",
-                        [&db_name],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Read world_info raw_json", e))?;
+                let raw: Option<String> = query_optional(
+                    conn,
+                    "SELECT raw_json FROM world_infos WHERE name = ?1",
+                    [&db_name],
+                    |r| r.get(0),
+                    "Read world_info raw_json",
+                )?;
                 let Some(raw) = raw else {
                     return Ok(None);
                 };
@@ -192,13 +189,13 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
             .finish(session_id, expected_size, |session| async move {
                 let stage = session.stage;
                 let now = now_epoch_ms();
-                let bytes = tokio::task::spawn_blocking(move || stage.take_bytes_blocking())
-                    .await
-                    .map_err(|error| {
+                let bytes = stage
+                    .take_bytes_async(|error| {
                         DomainError::InternalError(format!(
                             "World info commit task failed: {error}"
                         ))
-                    })??;
+                    })
+                    .await?;
 
                 library
                     .tx_async(move |tx| {
@@ -220,18 +217,12 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
         let db_name = Self::normalize_world_db_name(name)?;
         let file_name = format!("{db_name}.json");
         self.library
-            .write_async(move |conn| {
-                let deleted = conn
-                    .execute("DELETE FROM world_infos WHERE name = ?1", [&db_name])
-                    .map_err(|e| map_sqlite_error("Delete world_info", e))?;
-                if deleted == 0 {
-                    return Err(DomainError::NotFound(format!(
-                        "World info file {} doesn't exist",
-                        file_name
-                    )));
-                }
-                Ok(())
-            })
+            .delete_row_async(
+                "DELETE FROM world_infos WHERE name = ?1",
+                db_name,
+                "Delete world_info",
+                Some(format!("World info file {file_name} doesn't exist")),
+            )
             .await
     }
 
@@ -250,16 +241,14 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
     async fn list_world_names(&self) -> Result<Vec<String>, DomainError> {
         self.library
             .read_async(|conn| {
-                let mut stmt = conn
-                    .prepare_cached("SELECT name FROM world_infos")
-                    .map_err(|e| map_sqlite_error("Prepare list world_names", e))?;
-                let mut names = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(|e| map_sqlite_error("Query list world_names", e))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| map_sqlite_error("Read list world_names row", e))?;
-                sort_strings_sillytavern_name(&mut names);
-                Ok(names)
+                list_sorted_world_names(
+                    conn,
+                    [
+                        "Prepare list world_names",
+                        "Query list world_names",
+                        "Read list world_names row",
+                    ],
+                )
             })
             .await
     }
@@ -267,40 +256,44 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
     async fn list_world_info(&self) -> Result<Vec<WorldInfoListItem>, DomainError> {
         self.library
             .read_async(|conn| {
-                let mut stmt = conn
-                    .prepare_cached("SELECT name, display_name, extensions_raw FROM world_infos")
-                    .map_err(|e| map_sqlite_error("Prepare list world_info", e))?;
-                let mut rows: Vec<(String, WorldInfoListItem)> = stmt
-                    .query_map([], |row| {
-                        let file_id: String = row.get(0)?;
-                        let display_name: String = row.get(1)?;
-                        let extensions_raw: String = row.get(2)?;
-                        Ok((file_id, display_name, extensions_raw))
-                    })
-                    .map_err(|e| map_sqlite_error("Query list world_info", e))?
-                    .map(|res| {
-                        let (file_id, display_name, extensions_raw) =
-                            res.map_err(|e| map_sqlite_error("Read list world_info row", e))?;
-                        let name = if display_name.is_empty() {
-                            file_id.clone()
-                        } else {
-                            display_name
-                        };
-                        let extensions =
-                            RawValue::from_string(extensions_raw).unwrap_or_else(|_| {
-                                RawValue::from_string("{}".to_owned()).expect("`{}` is JSON")
-                            });
-                        let sort_key = format!("{file_id}.json");
+                let mut rows: Vec<(String, WorldInfoListItem)> = query_vec(
+                    conn,
+                    "SELECT name, display_name, extensions_raw FROM world_infos",
+                    [],
+                    |row| {
                         Ok((
-                            sort_key,
-                            WorldInfoListItem {
-                                file_id,
-                                name,
-                                extensions,
-                            },
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
                         ))
-                    })
-                    .collect::<Result<Vec<_>, DomainError>>()?;
+                    },
+                    [
+                        "Prepare list world_info",
+                        "Query list world_info",
+                        "Read list world_info row",
+                    ],
+                )?
+                .into_iter()
+                .map(|(file_id, display_name, extensions_raw)| {
+                    let name = if display_name.is_empty() {
+                        file_id.clone()
+                    } else {
+                        display_name
+                    };
+                    let extensions = RawValue::from_string(extensions_raw).unwrap_or_else(|_| {
+                        RawValue::from_string("{}".to_owned()).expect("`{}` is JSON")
+                    });
+                    let sort_key = format!("{file_id}.json");
+                    (
+                        sort_key,
+                        WorldInfoListItem {
+                            file_id,
+                            name,
+                            extensions,
+                        },
+                    )
+                })
+                .collect();
 
                 rows.sort_by(|(left_key, _), (right_key, _)| {
                     compare_sillytavern_name(left_key, right_key)

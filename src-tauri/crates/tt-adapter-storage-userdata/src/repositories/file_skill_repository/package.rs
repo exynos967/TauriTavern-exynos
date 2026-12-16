@@ -221,8 +221,4 @@ fn directory_hash(root: &Path, files: &[SkillFileRef]) -> Result<String, DomainE
     Ok(hex_lower(&hasher.finalize()))
 }
 
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex_lower(&hasher.finalize())
-}
+pub(super) use tt_ports::workspace_fs::sha256_hex;

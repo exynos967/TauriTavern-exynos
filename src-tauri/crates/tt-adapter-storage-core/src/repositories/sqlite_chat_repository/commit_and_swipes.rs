@@ -3,16 +3,16 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::repositories::VecByteReader;
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use rusqlite::{OptionalExtension, params};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::chat_jsonl::RecordPrefix;
-use crate::sqlite::{SqliteLibrary, map_sqlite_error};
+use crate::sqlite::{SqliteLibrary, query_vec};
 use tt_contracts::byte_commit::CommitBegin;
 use tt_domain::errors::DomainError;
 use tt_ports::byte_reader::ByteReader;
@@ -21,7 +21,7 @@ use tt_ports::repositories::chat_commit_repository::{
     RestoredChatPayload,
 };
 
-use super::{CommitMeta, SqliteChatRepository};
+use super::{CommitMeta, SqliteChatRepository, append_message_rows, require_chat_row};
 
 const COLD_KEY: &str = "tt_swipe_cold";
 type Fields<'a> = IndexMap<String, &'a RawValue>;
@@ -31,30 +31,6 @@ type Fields<'a> = IndexMap<String, &'a RawValue>;
 struct ColdReference {
     source_id: u32,
     record: usize,
-}
-
-pub(super) struct VecByteReader {
-    data: Vec<u8>,
-    offset: usize,
-}
-
-impl VecByteReader {
-    pub(super) fn new(data: Vec<u8>) -> Self {
-        Self { data, offset: 0 }
-    }
-}
-
-#[async_trait]
-impl ByteReader for VecByteReader {
-    async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
-        if self.offset >= self.data.len() || max_bytes == 0 {
-            return Ok(Vec::new());
-        }
-        let end = (self.offset + max_bytes).min(self.data.len());
-        let chunk = self.data[self.offset..end].to_vec();
-        self.offset = end;
-        Ok(chunk)
-    }
 }
 
 /// Snapshot of a chat opened for cold-swipes projection. Captures the header and
@@ -74,30 +50,26 @@ impl SqliteSwipeSource {
     ) -> Result<Arc<dyn ChatSwipeSource>, DomainError> {
         let (header_raw, records) = library
             .read_async(move |conn| {
-                let row: Option<(i64, String)> = conn
-                    .query_row(
-                        "SELECT id, header_raw FROM chats
-                         WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-                        params![kind, owner_key, stem],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Open swipe source header", e))?;
-                let Some((chat_id, header_raw)) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Chat not found: {kind}/{owner_key}/{stem}"
-                    )));
-                };
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx ASC",
-                    )
-                    .map_err(|e| map_sqlite_error("Prepare swipe source messages", e))?;
-                let records = stmt
-                    .query_map([chat_id], |r| r.get::<_, String>(0))
-                    .map_err(|e| map_sqlite_error("Query swipe source messages", e))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| map_sqlite_error("Collect swipe source messages", e))?;
+                let (chat_id, header_raw): (i64, String) = require_chat_row(
+                    conn,
+                    kind,
+                    &owner_key,
+                    &stem,
+                    "id, header_raw",
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "Open swipe source header",
+                )?;
+                let records = query_vec(
+                    conn,
+                    super::CHAT_MESSAGES_SQL,
+                    [chat_id],
+                    |r| r.get(0),
+                    [
+                        "Prepare swipe source messages",
+                        "Query swipe source messages",
+                        "Collect swipe source messages",
+                    ],
+                )?;
                 Ok((header_raw, records))
             })
             .await?;
@@ -375,36 +347,29 @@ impl ChatCommitRepository for SqliteChatRepository {
         let json_bytes = self
             .library
             .read_async(move |conn| {
-                let row: Option<(i64, String)> = conn
-                    .query_row(
-                        "SELECT id, header_raw FROM chats
-                         WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-                        params![kind, owner_key, stem],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Open JSON array header", e))?;
-                let Some((chat_id, header_raw)) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Chat not found: {kind}/{owner_key}/{stem}"
-                    )));
-                };
+                let (chat_id, header_raw): (i64, String) = require_chat_row(
+                    conn,
+                    kind,
+                    &owner_key,
+                    &stem,
+                    "id, header_raw",
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "Open JSON array header",
+                )?;
                 let mut out = Vec::with_capacity(header_raw.len() + 256);
                 out.push(b'[');
                 out.extend_from_slice(header_raw.as_bytes());
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx ASC",
-                    )
-                    .map_err(|e| map_sqlite_error("Prepare open_payload_json messages", e))?;
-                let rows = stmt
-                    .query_map([chat_id], |r| r.get::<_, String>(0))
-                    .map_err(|e| map_sqlite_error("Query open_payload_json messages", e))?;
-                for row in rows {
-                    let raw = row.map_err(|e| map_sqlite_error("Read json message row", e))?;
-                    out.push(b',');
-                    out.extend_from_slice(raw.as_bytes());
-                }
+                append_message_rows(
+                    conn,
+                    chat_id,
+                    &mut out,
+                    b',',
+                    [
+                        "Prepare open_payload_json messages",
+                        "Query open_payload_json messages",
+                        "Read json message row",
+                    ],
+                )?;
                 out.push(b']');
                 Ok(out)
             })
@@ -450,23 +415,22 @@ impl ChatCommitRepository for SqliteChatRepository {
                 let target = session.metadata.target;
                 let (kind, owner_key, stem) = Self::target_keys(&target)?;
                 let op = session.metadata.operation;
+                let temp_in = session.stage.path().to_path_buf();
+                let temp_out = session.stage.publish_path();
+                let bytes = session
+                    .stage
+                    .take_bytes_async(|e| DomainError::InternalError(e.to_string()))
+                    .await?;
 
                 match op {
                     ChatCommitOperation::Payload {
                         force,
                         cold_source: Some(cold),
                     } => {
-                        let temp_in = session.stage.path().to_path_buf();
-                        let temp_out = session.stage.publish_path();
-                        let raw_in = tokio::task::spawn_blocking(move || {
-                            session.stage.take_bytes_blocking()
-                        })
-                        .await
-                        .map_err(|e| DomainError::InternalError(e.to_string()))??;
                         if let Some(parent) = temp_in.parent() {
                             let _ = tokio::fs::create_dir_all(parent).await;
                         }
-                        tokio::fs::write(&temp_in, &raw_in).await.map_err(|e| {
+                        tokio::fs::write(&temp_in, &bytes).await.map_err(|e| {
                             DomainError::InternalError(format!("Write cold stage input: {e}"))
                         })?;
                         let res = cold
@@ -492,11 +456,6 @@ impl ChatCommitRepository for SqliteChatRepository {
                         force,
                         cold_source: None,
                     } => {
-                        let bytes = tokio::task::spawn_blocking(move || {
-                            session.stage.take_bytes_blocking()
-                        })
-                        .await
-                        .map_err(|e| DomainError::InternalError(e.to_string()))??;
                         library
                             .tx_async(move |tx| {
                                 Self::upsert_chat_bytes_in_tx(
@@ -507,11 +466,6 @@ impl ChatCommitRepository for SqliteChatRepository {
                             .await?;
                     }
                     ChatCommitOperation::Metadata => {
-                        let bytes = tokio::task::spawn_blocking(move || {
-                            session.stage.take_bytes_blocking()
-                        })
-                        .await
-                        .map_err(|e| DomainError::InternalError(e.to_string()))??;
                         library
                             .tx_async(move |tx| {
                                 Self::update_chat_metadata_in_tx(
@@ -521,11 +475,6 @@ impl ChatCommitRepository for SqliteChatRepository {
                             .await?;
                     }
                     ChatCommitOperation::MetadataExtension { namespace } => {
-                        let bytes = tokio::task::spawn_blocking(move || {
-                            session.stage.take_bytes_blocking()
-                        })
-                        .await
-                        .map_err(|e| DomainError::InternalError(e.to_string()))??;
                         library
                             .tx_async(move |tx| {
                                 Self::update_chat_metadata_in_tx(

@@ -156,7 +156,4 @@ pub trait GroupChatRepository: Send + Sync {
         chat_id: &str,
         query: ChatMessageSearchQuery,
     ) -> Result<Vec<ChatMessageSearchHit>, DomainError>;
-
-    /// Clear any cached data for group chats.
-    async fn clear_cache(&self) -> Result<(), DomainError>;
 }

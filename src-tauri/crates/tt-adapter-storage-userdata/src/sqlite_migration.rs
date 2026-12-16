@@ -13,14 +13,17 @@ use tt_adapter_storage_core::sqlite::migration::{
     META_FLAT_MIGRATION_REPORT, META_FLAT_MIGRATION_STATE, MIGRATION_STATE_CLEANUP_PENDING,
     MIGRATION_STATE_COMPLETED, MigratedFileRecord, MigrationMode, cleanup_migrated_files_strict,
     collect_existing_legacy_unverified_paths, create_legacy_flat_backup, existing_dir,
-    existing_file, file_mtime_ms, has_legacy_flat_data, migrate_core_flat_data_in_tx,
-    migrate_core_flat_data_in_tx_with_options, parse_pending_cleanup_manifest, probe_path_metadata,
-    read_dir_entries_sorted, read_utf8_json_file, record_migrated_file_bytes, sha256_hex,
-    sorted_json_files,
+    existing_file, file_mtime_ms, has_legacy_flat_data, import_named_json_dir_in_tx,
+    migrate_core_flat_data_in_tx, migrate_core_flat_data_in_tx_with_options,
+    parse_pending_cleanup_manifest, probe_path_metadata, read_dir_entries_sorted,
+    read_utf8_json_file, record_migrated_file_bytes, sha256_hex, sorted_json_files,
+    verify_table_count_in_tx,
 };
 use tt_adapter_storage_core::sqlite::rusqlite::{Transaction, params};
 use tt_adapter_storage_core::sqlite::schema::CHAT_MESSAGES_FTS_TRIGGERS_SQL;
-use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
+use tt_adapter_storage_core::sqlite::{
+    SqliteLibrary, exec, map_sqlite_error, mark_migration_completed_in_tx, set_meta_in_tx,
+};
 use tt_domain::errors::DomainError;
 use uuid::Uuid;
 
@@ -29,6 +32,7 @@ use crate::repositories::character_card_codec::{
     decode_character, file_ctime_millis, file_modified_millis,
 };
 use crate::repositories::world_info_doc::parse_world_info_for_sqlite;
+use crate::repositories::{CharacterDbRow, SqliteCharacterRepository};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct UserdataMigrationCounts {
@@ -160,23 +164,14 @@ where
             };
             library.with_tx(|tx| {
                 if let Some(json) = retained_json.as_deref() {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-                        params![META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP, json],
-                    )
-                    .map_err(|e| map_sqlite_error("Record retained legacy cleanup paths", e))?;
+                    set_meta_in_tx(
+                        tx,
+                        META_FLAT_MIGRATION_LEGACY_UNVERIFIED_CLEANUP,
+                        json,
+                        "Record retained legacy cleanup paths",
+                    )?;
                 }
-                tx.execute(
-                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-                    params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED],
-                )
-                .map_err(|e| map_sqlite_error("Record migration completion state", e))?;
-                tx.execute(
-                    "DELETE FROM schema_meta WHERE key = ?1",
-                    params![META_FLAT_MIGRATION_PENDING_CLEANUP],
-                )
-                .map_err(|e| map_sqlite_error("Clear pending migration cleanup manifest", e))?;
-                Ok(())
+                mark_migration_completed_in_tx(tx)
             })?;
             if let Err(error) = library.checkpoint_truncate(false) {
                 tracing::warn!("Failed to truncate SQLite WAL after migration resume: {error}");
@@ -309,27 +304,31 @@ where
         let pending_json = serde_json::to_string(&migrated_files).map_err(|e| {
             DomainError::InternalError(format!("Failed to serialize pending cleanup manifest: {e}"))
         })?;
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-            params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_CLEANUP_PENDING],
-        )
-        .map_err(|e| map_sqlite_error("Record cleanup_pending migration state", e))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-            params![META_FLAT_MIGRATION_PENDING_CLEANUP, pending_json],
-        )
-        .map_err(|e| map_sqlite_error("Record pending migration cleanup manifest", e))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-            params![META_FLAT_MIGRATION_BACKUP_DIR, backup_str],
-        )
-        .map_err(|e| map_sqlite_error("Record migration backup directory", e))?;
+        set_meta_in_tx(
+            tx,
+            META_FLAT_MIGRATION_STATE,
+            MIGRATION_STATE_CLEANUP_PENDING,
+            "Record cleanup_pending migration state",
+        )?;
+        set_meta_in_tx(
+            tx,
+            META_FLAT_MIGRATION_PENDING_CLEANUP,
+            &pending_json,
+            "Record pending migration cleanup manifest",
+        )?;
+        set_meta_in_tx(
+            tx,
+            META_FLAT_MIGRATION_BACKUP_DIR,
+            &backup_str,
+            "Record migration backup directory",
+        )?;
         let report_json = serde_json::to_string(&report).unwrap_or_default();
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-            params![META_FLAT_MIGRATION_REPORT, report_json],
-        )
-        .map_err(|e| map_sqlite_error("Record migration report JSON", e))?;
+        set_meta_in_tx(
+            tx,
+            META_FLAT_MIGRATION_REPORT,
+            &report_json,
+            "Record migration report JSON",
+        )?;
 
         if let Some(ref staged_avatars) = staged_avatars_dir {
             publish_staged_avatars(
@@ -377,19 +376,7 @@ where
     cleanup_migrated_files_strict(&data_root, &migrated_files)?;
 
     // 5. Mark migration completed and drop the pending cleanup manifest.
-    library.with_tx(|tx| {
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-            params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED],
-        )
-        .map_err(|e| map_sqlite_error("Record migration completion state", e))?;
-        tx.execute(
-            "DELETE FROM schema_meta WHERE key = ?1",
-            params![META_FLAT_MIGRATION_PENDING_CLEANUP],
-        )
-        .map_err(|e| map_sqlite_error("Clear pending migration cleanup manifest", e))?;
-        Ok(())
-    })?;
+    library.with_tx(mark_migration_completed_in_tx)?;
 
     if let Err(error) = library.checkpoint_truncate(false) {
         tracing::warn!("Failed to truncate SQLite WAL after migration: {error}");
@@ -715,52 +702,32 @@ pub fn migrate_userdata_flat_data_in_tx(
                 .to_string(),
             };
 
-            tx.execute(
-                "INSERT OR REPLACE INTO characters (
-                    avatar, name, chat_stem, shallow_json, full_card_json,
-                    png_size, png_mtime_ms, png_ctime_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    avatar,
-                    char_name,
+            SqliteCharacterRepository::upsert_row_in_conn(
+                tx,
+                &CharacterDbRow {
+                    avatar: avatar.to_owned(),
+                    name: char_name,
                     chat_stem,
                     shallow_json,
-                    card_json,
+                    full_card_json: card_json,
                     png_size,
                     png_mtime_ms,
                     png_ctime_ms,
-                    png_mtime_ms,
-                ],
-            )
-            .map_err(|e| map_sqlite_error("Insert migrated character metadata", e))?;
+                },
+            )?;
             counts.characters += 1;
         }
     }
 
     // 3. Agent profiles (`_tauritavern/agent-profiles/profiles/*.json`)
     let profiles_dir = private_root.join("agent-profiles").join("profiles");
-    if existing_dir(&profiles_dir)? {
-        for file_path in sorted_json_files(&profiles_dir)? {
-            let Some(id) = file_path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let raw = read_utf8_json_file(&file_path)?;
-            let mtime_ms = file_mtime_ms(&file_path);
-            tx.execute(
-                "INSERT OR REPLACE INTO agent_profiles (id, raw_json, updated_at_ms)
-                 VALUES (?1, ?2, ?3)",
-                params![id, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Insert agent_profile", e))?;
-            record_migrated_file_bytes(
-                &mut migrated_files,
-                source_root,
-                &file_path,
-                raw.as_bytes(),
-            )?;
-            counts.agent_profiles += 1;
-        }
-    }
+    counts.agent_profiles = import_named_json_dir_in_tx(
+        tx,
+        &profiles_dir,
+        source_root,
+        "INSERT OR REPLACE INTO agent_profiles (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+        &mut migrated_files,
+    )?;
 
     // 4. Agent workspaces structured data (`_tauritavern/agent-workspaces/`)
     let ws_root = private_root.join("agent-workspaces");
@@ -979,6 +946,74 @@ fn import_agent_session_history_in_tx(
     Ok((count, text))
 }
 
+pub(crate) fn parse_agent_run_header_meta(
+    raw_json: &str,
+    fallback_mtime_ms: i64,
+    source_label: impl std::fmt::Display,
+) -> Result<(String, i64, i64), DomainError> {
+    let parsed: Value = serde_json::from_str(raw_json).map_err(|e| {
+        DomainError::InvalidData(format!("Invalid agent run JSON {source_label}: {e}"))
+    })?;
+    let status = parsed
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_owned();
+    let created_at_ms = parsed
+        .get("created_at_ms")
+        .or_else(|| parsed.get("createdAtMs"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(fallback_mtime_ms);
+    let updated_at_ms = parsed
+        .get("updated_at_ms")
+        .or_else(|| parsed.get("updatedAtMs"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(fallback_mtime_ms);
+    Ok((status, created_at_ms, updated_at_ms))
+}
+
+pub(crate) fn insert_agent_run_events_jsonl_in_tx(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    jsonl: &str,
+    source_label: impl std::fmt::Display,
+) -> Result<usize, DomainError> {
+    let mut stmt = tx
+        .prepare_cached(
+            "INSERT INTO agent_run_events (run_id, seq, invocation_id, raw_json)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|e| map_sqlite_error("Prepare agent_run_events insert", e))?;
+    let mut seq_counter = 0i64;
+    let mut count = 0usize;
+    for (idx, line) in jsonl.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+            DomainError::InvalidData(format!(
+                "Invalid event JSON in {source_label} line {}: {e}",
+                idx + 1
+            ))
+        })?;
+        seq_counter += 1;
+        let seq = val
+            .get("seq")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(seq_counter);
+        let invocation_id = val
+            .get("invocation_id")
+            .or_else(|| val.get("invocationId"))
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        stmt.execute(params![run_id, seq, invocation_id, trimmed])
+            .map_err(|e| map_sqlite_error("Insert agent_run_event", e))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_agent_runs_dir_in_tx(
     tx: &Transaction<'_>,
@@ -1006,28 +1041,9 @@ fn import_agent_runs_dir_in_tx(
             continue;
         }
         let raw_json = read_utf8_json_file(&run_file)?;
-        let parsed_run: Value = serde_json::from_str(&raw_json).map_err(|e| {
-            DomainError::InvalidData(format!(
-                "Invalid agent run JSON {}: {e}",
-                run_file.display()
-            ))
-        })?;
-        let status = parsed_run
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
         let mtime_ms = file_mtime_ms(&run_file);
-        let created_at_ms = parsed_run
-            .get("created_at_ms")
-            .or_else(|| parsed_run.get("createdAtMs"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(mtime_ms);
-        let updated_at_ms = parsed_run
-            .get("updated_at_ms")
-            .or_else(|| parsed_run.get("updatedAtMs"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(mtime_ms);
+        let (status, created_at_ms, updated_at_ms) =
+            parse_agent_run_header_meta(&raw_json, mtime_ms, run_file.display())?;
 
         let summary_path = ws_root
             .join("index")
@@ -1084,80 +1100,47 @@ fn import_agent_runs_dir_in_tx(
             let text = fs::read_to_string(&events_file).map_err(|e| {
                 DomainError::InternalError(format!("Failed to read {}: {e}", events_file.display()))
             })?;
-            let mut stmt = tx
-                .prepare_cached(
-                    "INSERT INTO agent_run_events (run_id, seq, invocation_id, raw_json)
-                     VALUES (?1, ?2, ?3, ?4)",
-                )
-                .map_err(|e| map_sqlite_error("Prepare agent_run_events insert", e))?;
-            let mut seq_counter = 0i64;
-            for (idx, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-                    DomainError::InvalidData(format!(
-                        "Invalid event JSON in {} line {}: {e}",
-                        events_file.display(),
-                        idx + 1
-                    ))
-                })?;
-                seq_counter += 1;
-                let seq = val
-                    .get("seq")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(seq_counter);
-                let invocation_id = val
-                    .get("invocation_id")
-                    .or_else(|| val.get("invocationId"))
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned);
-                stmt.execute(params![run_id, seq, invocation_id, trimmed])
-                    .map_err(|e| map_sqlite_error("Insert agent_run_event", e))?;
-                counts.agent_run_events += 1;
-            }
+            counts.agent_run_events +=
+                insert_agent_run_events_jsonl_in_tx(tx, run_id, &text, events_file.display())?;
             record_migrated_file_bytes(migrated_files, source_root, &events_file, text.as_bytes())?;
         }
 
-        let inv_dir = run_dir.join("invocations");
-        if existing_dir(&inv_dir)? {
-            for inv_path in sorted_json_files(&inv_dir)? {
-                let Some(inv_id) = inv_path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let raw = read_utf8_json_file(&inv_path)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO agent_run_invocations (run_id, invocation_id, raw_json)
-                     VALUES (?1, ?2, ?3)",
-                    params![run_id, inv_id, raw],
-                )
-                .map_err(|e| map_sqlite_error("Insert agent_run_invocation", e))?;
-                record_migrated_file_bytes(migrated_files, source_root, &inv_path, raw.as_bytes())?;
-                counts.agent_run_invocations += 1;
+        for (dir_name, sql, label, counter) in [
+            (
+                "invocations",
+                "INSERT OR REPLACE INTO agent_run_invocations (run_id, invocation_id, raw_json) VALUES (?1, ?2, ?3)",
+                "agent_run_invocation",
+                &mut counts.agent_run_invocations,
+            ),
+            (
+                "tasks",
+                "INSERT OR REPLACE INTO agent_run_tasks (run_id, task_id, raw_json) VALUES (?1, ?2, ?3)",
+                "agent_run_task",
+                &mut counts.agent_run_tasks,
+            ),
+        ] {
+            let child_dir = run_dir.join(dir_name);
+            if !existing_dir(&child_dir)? {
+                continue;
             }
-        }
-
-        let tasks_dir = run_dir.join("tasks");
-        if existing_dir(&tasks_dir)? {
-            for task_path in sorted_json_files(&tasks_dir)? {
-                let Some(task_id) = task_path.file_stem().and_then(|s| s.to_str()) else {
+            for child_path in sorted_json_files(&child_dir)? {
+                let Some(child_id) = child_path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let raw = read_utf8_json_file(&task_path)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO agent_run_tasks (run_id, task_id, raw_json)
-                     VALUES (?1, ?2, ?3)",
-                    params![run_id, task_id, raw],
-                )
-                .map_err(|e| map_sqlite_error("Insert agent_run_task", e))?;
+                let raw = read_utf8_json_file(&child_path)?;
+                exec(
+                    tx,
+                    sql,
+                    params![run_id, child_id, raw],
+                    &format!("Insert {label}"),
+                )?;
                 record_migrated_file_bytes(
                     migrated_files,
                     source_root,
-                    &task_path,
+                    &child_path,
                     raw.as_bytes(),
                 )?;
-                counts.agent_run_tasks += 1;
+                *counter += 1;
             }
         }
     }
@@ -1179,46 +1162,28 @@ fn optional_json_file(
     }
 }
 
-fn verify_userdata_table_count(
-    tx: &Transaction<'_>,
-    table: &str,
-    expected: usize,
-) -> Result<(), DomainError> {
-    let sql = format!("SELECT COUNT(*) FROM {table}");
-    let actual: i64 = tx
-        .query_row(&sql, [], |r| r.get(0))
-        .map_err(|e| map_sqlite_error(&format!("Verify {table} count"), e))?;
-    if actual as usize != expected {
-        return Err(DomainError::InternalError(format!(
-            "SQLite userdata migration count verification mismatch for {table}: expected {expected}, got {actual}"
-        )));
-    }
-    Ok(())
-}
-
 fn verify_userdata_migration_in_tx(
     tx: &Transaction<'_>,
     expected: &UserdataMigrationCounts,
     expected_world_hashes: &BTreeMap<String, String>,
 ) -> Result<(), DomainError> {
-    verify_userdata_table_count(tx, "world_infos", expected.world_infos)?;
-    verify_userdata_table_count(tx, "characters", expected.characters)?;
-    verify_userdata_table_count(tx, "agent_profiles", expected.agent_profiles)?;
-    verify_userdata_table_count(tx, "agent_sessions", expected.agent_sessions)?;
-    verify_userdata_table_count(
-        tx,
-        "agent_session_messages",
-        expected.agent_session_messages,
-    )?;
-    verify_userdata_table_count(tx, "agent_runs", expected.agent_runs)?;
-    verify_userdata_table_count(tx, "agent_run_events", expected.agent_run_events)?;
-    verify_userdata_table_count(tx, "agent_run_invocations", expected.agent_run_invocations)?;
-    verify_userdata_table_count(tx, "agent_run_tasks", expected.agent_run_tasks)?;
-    verify_userdata_table_count(
-        tx,
-        "agent_persistent_state_manifests",
-        expected.agent_persistent_state_manifests,
-    )?;
+    for (table, count) in [
+        ("world_infos", expected.world_infos),
+        ("characters", expected.characters),
+        ("agent_profiles", expected.agent_profiles),
+        ("agent_sessions", expected.agent_sessions),
+        ("agent_session_messages", expected.agent_session_messages),
+        ("agent_runs", expected.agent_runs),
+        ("agent_run_events", expected.agent_run_events),
+        ("agent_run_invocations", expected.agent_run_invocations),
+        ("agent_run_tasks", expected.agent_run_tasks),
+        (
+            "agent_persistent_state_manifests",
+            expected.agent_persistent_state_manifests,
+        ),
+    ] {
+        verify_table_count_in_tx(tx, table, &format!("SELECT COUNT(*) FROM {table}"), count)?;
+    }
 
     // Verify every world_info document retained exact byte-for-byte SHA-256 fidelity.
     let mut stmt = tx

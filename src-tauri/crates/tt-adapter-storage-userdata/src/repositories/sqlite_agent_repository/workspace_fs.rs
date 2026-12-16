@@ -164,30 +164,13 @@ impl WorkspaceFs for FileWorkspaceFs {
         let _guard = self.lock.write().await;
         let target = self.file_target(path).await?;
         self.verify_guard(&target, path, guard).await?;
-        let temp = unique_temp_path(&target);
-        let result = async {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-                .await
-                .map_err(|e| DomainError::file_io("write", path.as_str(), e))?;
+        write_via_temp(&target, "write", path.as_str(), |mut file| async move {
             file.write_all(bytes)
                 .await
                 .map_err(|e| DomainError::file_io("write", path.as_str(), e))?;
-            file.flush()
-                .await
-                .map_err(|e| DomainError::file_io("write", path.as_str(), e))?;
-            drop(file);
-            fs::rename(&temp, &target)
-                .await
-                .map_err(|e| DomainError::file_io("replace", path.as_str(), e))
-        }
-        .await;
-        if result.is_err() {
-            let _ = fs::remove_file(&temp).await;
-        }
-        result
+            Ok(file)
+        })
+        .await
     }
 
     async fn append_file(&self, path: &WorkspacePath, bytes: &[u8]) -> Result<(), DomainError> {
@@ -342,35 +325,51 @@ impl WorkspaceFs for FileWorkspaceFs {
         let _guard = self.lock.write().await;
         let from = self.file_target(source).await?;
         let to = self.file_target(target).await?;
-        let temp = unique_temp_path(&to);
-        let result = async {
-            let mut reader = fs::File::open(from)
-                .await
-                .map_err(|e| DomainError::file_io("copy", source.as_str(), e))?;
-            let mut writer = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-                .await
-                .map_err(|e| DomainError::file_io("copy", target.as_str(), e))?;
+        let mut reader = fs::File::open(from)
+            .await
+            .map_err(|e| DomainError::file_io("copy", source.as_str(), e))?;
+        write_via_temp(&to, "copy", target.as_str(), |mut writer| async move {
             tokio::io::copy(&mut reader, &mut writer)
                 .await
                 .map_err(|e| DomainError::file_io("copy", target.as_str(), e))?;
-            writer
-                .flush()
-                .await
-                .map_err(|e| DomainError::file_io("copy", target.as_str(), e))?;
-            drop(writer);
-            fs::rename(&temp, &to)
-                .await
-                .map_err(|e| DomainError::file_io("replace", target.as_str(), e))
-        }
-        .await;
-        if result.is_err() {
-            let _ = fs::remove_file(&temp).await;
-        }
-        result
+            Ok(writer)
+        })
+        .await
     }
+}
+
+async fn write_via_temp<F, Fut>(
+    target: &Path,
+    operation: &'static str,
+    label: &str,
+    write: F,
+) -> Result<(), DomainError>
+where
+    F: FnOnce(fs::File) -> Fut,
+    Fut: std::future::Future<Output = Result<fs::File, DomainError>>,
+{
+    let temp = unique_temp_path(target);
+    let result = async {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .await
+            .map_err(|e| DomainError::file_io(operation, label, e))?;
+        let mut file = write(file).await?;
+        file.flush()
+            .await
+            .map_err(|e| DomainError::file_io(operation, label, e))?;
+        drop(file);
+        fs::rename(&temp, target)
+            .await
+            .map_err(|e| DomainError::file_io("replace", label, e))
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&temp).await;
+    }
+    result
 }
 
 async fn append_bytes(

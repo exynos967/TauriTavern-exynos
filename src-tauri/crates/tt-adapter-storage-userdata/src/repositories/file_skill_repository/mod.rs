@@ -219,12 +219,9 @@ impl SkillRepository for FileSkillRepository {
         target_scope: SkillScope,
     ) -> Result<SkillImportPreview, DomainError> {
         let prepared = self.materialize_input(&input).await?;
-        let result = self
-            .preview_prepared(&prepared, target_scope)
+        self.preview_prepared(&prepared, target_scope)
             .await
-            .map(|validated| validated.preview);
-        fs_ops::cleanup_dir(&prepared.cleanup_root);
-        result
+            .map(|validated| validated.preview)
     }
 
     async fn install_import(
@@ -233,16 +230,9 @@ impl SkillRepository for FileSkillRepository {
     ) -> Result<SkillInstallResult, DomainError> {
         let _guard = self.mutation_lock.lock().await;
         let prepared = self.materialize_input(&request.input).await?;
-        let validated = match self
+        let validated = self
             .preview_prepared(&prepared, request.target_scope.clone())
-            .await
-        {
-            Ok(validated) => validated,
-            Err(error) => {
-                fs_ops::cleanup_dir(&prepared.cleanup_root);
-                return Err(error);
-            }
-        };
+            .await?;
         self.install_validated(prepared, validated, request.conflict_strategy)
             .await
     }
@@ -268,21 +258,7 @@ impl SkillRepository for FileSkillRepository {
         name: &str,
     ) -> Result<SkillExportResult, DomainError> {
         let name = paths::validate_skill_name(name)?;
-        paths::validate_skill_scope(&scope)?;
-        let index = self.load_index().await?;
-        if !index
-            .skills
-            .iter()
-            .any(|skill| skill.scope == scope && skill.name == name)
-        {
-            return Err(DomainError::NotFound(format!(
-                "Skill not found: {}/{}",
-                scope.label(),
-                name
-            )));
-        }
-
-        let root = self.installed_scope_root(&scope)?.join(&name);
+        let root = self.installed_skill_root(&scope, &name).await?;
         let bytes = archive::export_skill_dir(&root)?;
         let sha256 = package::sha256_hex(&bytes);
         Ok(SkillExportResult {

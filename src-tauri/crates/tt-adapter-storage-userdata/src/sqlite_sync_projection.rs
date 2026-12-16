@@ -1,18 +1,19 @@
 use std::sync::Arc;
 
-use serde_json::Value;
 use tt_adapter_storage_core::sqlite::migration::{
     import_chat_backup_bytes_in_tx, parse_chat_jsonl_records, sha256_hex, upsert_parsed_chat_in_tx,
 };
-use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, Transaction, params};
-use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
+use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Params, Transaction, params};
+use tt_adapter_storage_core::sqlite::{SqliteLibrary, exec, map_sqlite_error, query_optional};
 use tt_contracts::settings::{
     APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
 };
 use tt_domain::errors::DomainError;
 use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation};
 
-use crate::sqlite_migration::upsert_world_info_in_tx;
+use crate::sqlite_migration::{
+    insert_agent_run_events_jsonl_in_tx, parse_agent_run_header_meta, upsert_world_info_in_tx,
+};
 
 const SETTINGS_SECTIONS: [(&str, &str); 5] = [
     ("core", CORE_FILE),
@@ -44,24 +45,66 @@ impl SqliteSyncProjection {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+struct NamedJsonTable {
+    dir: &'static str,
+    table: &'static str,
+    key_col: &'static str,
+    label: &'static str,
+}
+
+const WORLD_INFO_TABLE: NamedJsonTable = NamedJsonTable {
+    dir: "default-user/worlds",
+    table: "world_infos",
+    key_col: "name",
+    label: "world_info",
+};
+
+const NAMED_JSON_TABLES: [NamedJsonTable; 5] = [
+    NamedJsonTable {
+        dir: "default-user/groups",
+        table: "groups",
+        key_col: "id",
+        label: "group",
+    },
+    NamedJsonTable {
+        dir: "default-user/themes",
+        table: "themes",
+        key_col: "name",
+        label: "theme",
+    },
+    NamedJsonTable {
+        dir: "default-user/QuickReplies",
+        table: "quick_replies",
+        key_col: "name",
+        label: "quick_reply",
+    },
+    NamedJsonTable {
+        dir: "_tauritavern/agent-profiles/profiles",
+        table: "agent_profiles",
+        key_col: "id",
+        label: "agent_profile",
+    },
+    NamedJsonTable {
+        dir: "_tauritavern/llm-connections/connections",
+        table: "llm_connections",
+        key_col: "id",
+        label: "llm_connection",
+    },
+];
+
+#[derive(Debug, Eq, PartialEq)]
 enum SyncTarget<'a> {
     SettingsSection(&'static str),
     NativeSetting(&'static str),
     Secrets,
-    CharacterChat {
+    Chat {
+        kind: &'static str,
         owner_key: &'a str,
         stem: &'a str,
     },
-    CharacterChatStore {
+    ChatStore {
+        scope_kind: &'static str,
         owner_key: &'a str,
-        owner_identity: &'a str,
-        namespace: &'a str,
-        entry_key: &'a str,
-    },
-    GroupChat {
-        stem: &'a str,
-    },
-    GroupChatStore {
         owner_identity: &'a str,
         namespace: &'a str,
         entry_key: &'a str,
@@ -69,25 +112,11 @@ enum SyncTarget<'a> {
     WorldInfo {
         name: &'a str,
     },
-    Group {
-        id: &'a str,
-    },
-    Theme {
-        name: &'a str,
-    },
-    QuickReply {
-        name: &'a str,
-    },
+    NamedJson(&'static NamedJsonTable, &'a str),
     ChatBackup {
         file_name: &'a str,
     },
     SettingsSnapshot {
-        id: &'a str,
-    },
-    AgentProfile {
-        id: &'a str,
-    },
-    LlmConnection {
         id: &'a str,
     },
     McpRegistration {
@@ -124,6 +153,68 @@ enum AgentRunFileKind<'a> {
     Task(&'a str),
 }
 
+impl<'a> AgentRunFileKind<'a> {
+    fn column(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::ManifestJson => Some(("manifest_json", "manifest")),
+            Self::CheckpointLatest => Some(("checkpoint_json", "checkpoint")),
+            Self::InputPrompt => Some(("input_prompt_json", "input prompt")),
+            Self::InputProfile => Some(("input_profile_json", "input profile")),
+            Self::InputPersist => Some(("input_persist_json", "input persist")),
+            _ => None,
+        }
+    }
+
+    fn child_table(&self) -> Option<(&'static str, &'static str, &'a str, &'static str)> {
+        match self {
+            Self::Invocation(id) => Some((
+                "agent_run_invocations",
+                "invocation_id",
+                id,
+                "agent_run_invocation",
+            )),
+            Self::Task(id) => Some(("agent_run_tasks", "task_id", id, "agent_run_task")),
+            _ => None,
+        }
+    }
+}
+
+fn json_stem_under<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let file = path.strip_prefix(prefix)?;
+    if file.contains('/') {
+        return None;
+    }
+    file.strip_suffix(".json").filter(|stem| !stem.is_empty())
+}
+
+fn parse_chat_or_store<'a>(
+    kind: &'static str,
+    owner_key: &'a str,
+    tail: &[&'a str],
+) -> Option<SyncTarget<'a>> {
+    match tail {
+        [file] => {
+            let stem = file.strip_suffix(".jsonl").filter(|s| !s.is_empty())?;
+            Some(SyncTarget::Chat {
+                kind,
+                owner_key,
+                stem,
+            })
+        }
+        [".tauritavern", owner_identity, namespace, file] => {
+            let entry_key = file.strip_suffix(".json").filter(|s| !s.is_empty())?;
+            Some(SyncTarget::ChatStore {
+                scope_kind: kind,
+                owner_key,
+                owner_identity,
+                namespace,
+                entry_key,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
     for (section, rel) in SETTINGS_SECTIONS {
         if relative_path
@@ -143,92 +234,29 @@ fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
     }
 
     if let Some(rest) = relative_path.strip_prefix("default-user/chats/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() == 2 && !parts[0].starts_with('.') {
-            if let Some(stem) = parts[1].strip_suffix(".jsonl")
-                && !stem.is_empty()
-            {
-                return Some(SyncTarget::CharacterChat {
-                    owner_key: parts[0],
-                    stem,
-                });
-            }
-        } else if parts.len() == 5
-            && !parts[0].starts_with('.')
-            && parts[1] == ".tauritavern"
-            && let Some(entry_key) = parts[4].strip_suffix(".json")
-            && !entry_key.is_empty()
-        {
-            return Some(SyncTarget::CharacterChatStore {
-                owner_key: parts[0],
-                owner_identity: parts[2],
-                namespace: parts[3],
-                entry_key,
-            });
+        let (owner_key, tail) = rest.split_once('/')?;
+        if owner_key.starts_with('.') {
+            return None;
         }
-        return None;
+        let parts: Vec<&str> = tail.split('/').collect();
+        return parse_chat_or_store("character", owner_key, &parts);
     }
 
     if let Some(rest) = relative_path.strip_prefix("default-user/group chats/") {
         let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() == 1 {
-            if let Some(stem) = parts[0].strip_suffix(".jsonl")
-                && !stem.is_empty()
-            {
-                return Some(SyncTarget::GroupChat { stem });
-            }
-        } else if parts.len() == 4
-            && parts[0] == ".tauritavern"
-            && let Some(entry_key) = parts[3].strip_suffix(".json")
-            && !entry_key.is_empty()
-        {
-            return Some(SyncTarget::GroupChatStore {
-                owner_identity: parts[1],
-                namespace: parts[2],
-                entry_key,
-            });
-        }
-        return None;
+        return parse_chat_or_store("group", "", &parts);
     }
 
-    if let Some(file) = relative_path.strip_prefix("default-user/worlds/") {
-        if !file.contains('/')
-            && let Some(name) = file.strip_suffix(".json")
-            && !name.is_empty()
-        {
-            return Some(SyncTarget::WorldInfo { name });
-        }
-        return None;
+    if let Some(name) = json_stem_under(relative_path, "default-user/worlds/") {
+        return Some(SyncTarget::WorldInfo { name });
     }
 
-    if let Some(file) = relative_path.strip_prefix("default-user/groups/") {
-        if !file.contains('/')
-            && let Some(id) = file.strip_suffix(".json")
-            && !id.is_empty()
+    for table in &NAMED_JSON_TABLES {
+        if let Some(rest) = relative_path.strip_prefix(table.dir)
+            && let Some(key) = json_stem_under(rest, "/")
         {
-            return Some(SyncTarget::Group { id });
+            return Some(SyncTarget::NamedJson(table, key));
         }
-        return None;
-    }
-
-    if let Some(file) = relative_path.strip_prefix("default-user/themes/") {
-        if !file.contains('/')
-            && let Some(name) = file.strip_suffix(".json")
-            && !name.is_empty()
-        {
-            return Some(SyncTarget::Theme { name });
-        }
-        return None;
-    }
-
-    if let Some(file) = relative_path.strip_prefix("default-user/QuickReplies/") {
-        if !file.contains('/')
-            && let Some(name) = file.strip_suffix(".json")
-            && !name.is_empty()
-        {
-            return Some(SyncTarget::QuickReply { name });
-        }
-        return None;
     }
 
     if let Some(file) = relative_path.strip_prefix("default-user/backups/") {
@@ -251,44 +279,12 @@ fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
         return None;
     }
 
-    if let Some(file) = relative_path.strip_prefix("_tauritavern/agent-profiles/profiles/") {
-        if !file.contains('/')
-            && let Some(id) = file.strip_suffix(".json")
-            && !id.is_empty()
-        {
-            return Some(SyncTarget::AgentProfile { id });
-        }
-        return None;
+    if let Some(id) = json_stem_under(relative_path, "_tauritavern/mcp/registrations/") {
+        return Some(SyncTarget::McpRegistration { id });
     }
 
-    if let Some(file) = relative_path.strip_prefix("_tauritavern/llm-connections/connections/") {
-        if !file.contains('/')
-            && let Some(id) = file.strip_suffix(".json")
-            && !id.is_empty()
-        {
-            return Some(SyncTarget::LlmConnection { id });
-        }
-        return None;
-    }
-
-    if let Some(file) = relative_path.strip_prefix("_tauritavern/mcp/registrations/") {
-        if !file.contains('/')
-            && let Some(id) = file.strip_suffix(".json")
-            && !id.is_empty()
-        {
-            return Some(SyncTarget::McpRegistration { id });
-        }
-        return None;
-    }
-
-    if let Some(file) = relative_path.strip_prefix("_tauritavern/mcp/catalogs/") {
-        if !file.contains('/')
-            && let Some(id) = file.strip_suffix(".json")
-            && !id.is_empty()
-        {
-            return Some(SyncTarget::McpCatalog { id });
-        }
-        return None;
+    if let Some(id) = json_stem_under(relative_path, "_tauritavern/mcp/catalogs/") {
+        return Some(SyncTarget::McpCatalog { id });
     }
 
     if let Some(rest) = relative_path.strip_prefix("_tauritavern/extension-store/") {
@@ -307,14 +303,10 @@ fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
         return None;
     }
 
-    if let Some(file) = relative_path.strip_prefix("_tauritavern/agent-workspaces/index/runs/") {
-        if !file.contains('/')
-            && let Some(run_id) = file.strip_suffix(".json")
-            && !run_id.is_empty()
-        {
-            return Some(SyncTarget::AgentRunSummary { run_id });
-        }
-        return None;
+    if let Some(run_id) =
+        json_stem_under(relative_path, "_tauritavern/agent-workspaces/index/runs/")
+    {
+        return Some(SyncTarget::AgentRunSummary { run_id });
     }
 
     if let Some(rest) = relative_path.strip_prefix("_tauritavern/agent-workspaces/chats/") {
@@ -468,65 +460,40 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
             // 1. Settings sections (each section independently selectable per Sync.md)
             for (section, rel) in SETTINGS_SECTIONS {
                 let path = format!("default-user/{rel}");
-                if !include_path(&path) {
-                    continue;
-                }
-                if let Some((raw, updated_at_ms)) = conn
-                    .query_row(
-                        "SELECT raw_json, updated_at_ms FROM settings_sections WHERE section = ?1",
-                        [section],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Project settings_section", e))?
-                {
-                    files.push(SyncProjectedFile {
-                        relative_path: path,
-                        bytes: raw.into_bytes(),
-                        modified_ms: non_negative_ms(updated_at_ms),
-                    });
-                }
+                project_single_json(
+                    conn,
+                    "SELECT raw_json, updated_at_ms FROM settings_sections WHERE section = ?1",
+                    [section],
+                    &path,
+                    "Project settings_section",
+                    include_path,
+                    &mut files,
+                )?;
             }
 
             // 2. Native settings
             for (key, full_rel) in NATIVE_SETTINGS {
-                if !include_path(full_rel) {
-                    continue;
-                }
-                if let Some((raw, updated_at_ms)) = conn
-                    .query_row(
-                        "SELECT raw_json, updated_at_ms FROM native_settings WHERE key = ?1",
-                        [key],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Project native_settings", e))?
-                {
-                    files.push(SyncProjectedFile {
-                        relative_path: full_rel.to_owned(),
-                        bytes: raw.into_bytes(),
-                        modified_ms: non_negative_ms(updated_at_ms),
-                    });
-                }
+                project_single_json(
+                    conn,
+                    "SELECT raw_json, updated_at_ms FROM native_settings WHERE key = ?1",
+                    [key],
+                    full_rel,
+                    "Project native_settings",
+                    include_path,
+                    &mut files,
+                )?;
             }
 
             // 3. Secrets — strictly opt-in; never queried unless explicitly included
-            if include_path("default-user/secrets.json")
-                && let Some((raw, updated_at_ms)) = conn
-                    .query_row(
-                        "SELECT raw_json, updated_at_ms FROM secrets WHERE id = 1",
-                        [],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Project secrets", e))?
-            {
-                files.push(SyncProjectedFile {
-                    relative_path: "default-user/secrets.json".to_owned(),
-                    bytes: raw.into_bytes(),
-                    modified_ms: non_negative_ms(updated_at_ms),
-                });
-            }
+            project_single_json(
+                conn,
+                "SELECT raw_json, updated_at_ms FROM secrets WHERE id = 1",
+                [],
+                "default-user/secrets.json",
+                "Project secrets",
+                include_path,
+                &mut files,
+            )?;
 
             // 4. Character & Group Chats + per-chat `.tauritavern` KV
             let include_char_chats = include_path("default-user/chats/_probe/_probe.jsonl");
@@ -624,60 +591,20 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                             "default-user/chats/{owner_key}/.tauritavern/{owner_identity}/{namespace}/{entry_key}.json"
                         )
                     };
-                    if !include_path(&rel_path) {
-                        continue;
-                    }
-                    files.push(SyncProjectedFile {
-                        relative_path: rel_path,
-                        bytes: raw.into_bytes(),
-                        modified_ms: non_negative_ms(mtime),
-                    });
+                    push_if_included(
+                        &mut files,
+                        include_path,
+                        rel_path,
+                        raw.into_bytes(),
+                        mtime,
+                    );
                 }
             }
 
             // 5. Worlds, Groups, Themes, QuickReplies, Agent Profiles, LLM Connections
-            project_named_json_table(
-                conn,
-                "SELECT name, raw_json, updated_at_ms FROM world_infos ORDER BY name ASC",
-                "default-user/worlds",
-                include_path,
-                &mut files,
-            )?;
-            project_named_json_table(
-                conn,
-                "SELECT id, raw_json, updated_at_ms FROM groups ORDER BY id ASC",
-                "default-user/groups",
-                include_path,
-                &mut files,
-            )?;
-            project_named_json_table(
-                conn,
-                "SELECT name, raw_json, updated_at_ms FROM themes ORDER BY name ASC",
-                "default-user/themes",
-                include_path,
-                &mut files,
-            )?;
-            project_named_json_table(
-                conn,
-                "SELECT name, raw_json, updated_at_ms FROM quick_replies ORDER BY name ASC",
-                "default-user/QuickReplies",
-                include_path,
-                &mut files,
-            )?;
-            project_named_json_table(
-                conn,
-                "SELECT id, raw_json, updated_at_ms FROM agent_profiles ORDER BY id ASC",
-                "_tauritavern/agent-profiles/profiles",
-                include_path,
-                &mut files,
-            )?;
-            project_named_json_table(
-                conn,
-                "SELECT id, raw_json, updated_at_ms FROM llm_connections ORDER BY id ASC",
-                "_tauritavern/llm-connections/connections",
-                include_path,
-                &mut files,
-            )?;
+            for table in std::iter::once(&WORLD_INFO_TABLE).chain(&NAMED_JSON_TABLES) {
+                project_named_json_table(conn, table, include_path, &mut files)?;
+            }
 
             // 6. Chat Backups & Settings Snapshots
             if include_path("default-user/backups/chat_probe.jsonl.zst") {
@@ -705,13 +632,7 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                     } else {
                         format!("default-user/backups/{file_name}")
                     };
-                    if include_path(&rel_path) {
-                        files.push(SyncProjectedFile {
-                            relative_path: rel_path,
-                            bytes: payload,
-                            modified_ms: non_negative_ms(created_at_ms),
-                        });
-                    }
+                    push_if_included(&mut files, include_path, rel_path, payload, created_at_ms);
                 }
             }
 
@@ -743,13 +664,13 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                     } else {
                         format!("default-user/snapshots/{id}.json")
                     };
-                    if include_path(&rel_path) {
-                        files.push(SyncProjectedFile {
-                            relative_path: rel_path,
-                            bytes: raw.into_bytes(),
-                            modified_ms: non_negative_ms(created_at_ms),
-                        });
-                    }
+                    push_if_included(
+                        &mut files,
+                        include_path,
+                        rel_path,
+                        raw.into_bytes(),
+                        created_at_ms,
+                    );
                 }
             }
 
@@ -776,23 +697,21 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                 for row in rows {
                     let (id, raw, catalog, mtime) =
                         row.map_err(|e| map_sqlite_error("Read project mcp_server", e))?;
-                    let reg_path = format!("_tauritavern/mcp/registrations/{id}.json");
-                    if include_path(&reg_path) {
-                        files.push(SyncProjectedFile {
-                            relative_path: reg_path,
-                            bytes: raw.into_bytes(),
-                            modified_ms: non_negative_ms(mtime),
-                        });
-                    }
+                    push_if_included(
+                        &mut files,
+                        include_path,
+                        format!("_tauritavern/mcp/registrations/{id}.json"),
+                        raw.into_bytes(),
+                        mtime,
+                    );
                     if let Some(cat) = catalog {
-                        let cat_path = format!("_tauritavern/mcp/catalogs/{id}.json");
-                        if include_path(&cat_path) {
-                            files.push(SyncProjectedFile {
-                                relative_path: cat_path,
-                                bytes: cat.into_bytes(),
-                                modified_ms: non_negative_ms(mtime),
-                            });
-                        }
+                        push_if_included(
+                            &mut files,
+                            include_path,
+                            format!("_tauritavern/mcp/catalogs/{id}.json"),
+                            cat.into_bytes(),
+                            mtime,
+                        );
                     }
                 }
             }
@@ -819,14 +738,13 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                 for row in rows {
                     let (ns, tbl, key, raw, mtime) =
                         row.map_err(|e| map_sqlite_error("Read project extension_kv", e))?;
-                    let rel_path = format!("_tauritavern/extension-store/{ns}/kv/{tbl}/{key}.json");
-                    if include_path(&rel_path) {
-                        files.push(SyncProjectedFile {
-                            relative_path: rel_path,
-                            bytes: raw.into_bytes(),
-                            modified_ms: non_negative_ms(mtime),
-                        });
-                    }
+                    push_if_included(
+                        &mut files,
+                        include_path,
+                        format!("_tauritavern/extension-store/{ns}/kv/{tbl}/{key}.json"),
+                        raw.into_bytes(),
+                        mtime,
+                    );
                 }
             }
 
@@ -889,19 +807,66 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
     }
 }
 
-fn project_named_json_table(
-    conn: &tt_adapter_storage_core::sqlite::rusqlite::Connection,
+fn push_if_included(
+    files: &mut Vec<SyncProjectedFile>,
+    include_path: &(dyn Fn(&str) -> bool + Sync),
+    relative_path: String,
+    bytes: Vec<u8>,
+    modified_ms: i64,
+) {
+    if include_path(&relative_path) {
+        files.push(SyncProjectedFile {
+            relative_path,
+            bytes,
+            modified_ms: non_negative_ms(modified_ms),
+        });
+    }
+}
+
+fn project_single_json(
+    conn: &Connection,
     sql: &str,
-    dir_prefix: &str,
+    params: impl Params,
+    relative_path: &str,
+    context: &str,
     include_path: &(dyn Fn(&str) -> bool + Sync),
     files: &mut Vec<SyncProjectedFile>,
 ) -> Result<(), DomainError> {
-    let probe = format!("{dir_prefix}/_probe.json");
+    if !include_path(relative_path) {
+        return Ok(());
+    }
+    if let Some((raw, updated_at_ms)) = query_optional(
+        conn,
+        sql,
+        params,
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        context,
+    )? {
+        files.push(SyncProjectedFile {
+            relative_path: relative_path.to_owned(),
+            bytes: raw.into_bytes(),
+            modified_ms: non_negative_ms(updated_at_ms),
+        });
+    }
+    Ok(())
+}
+
+fn project_named_json_table(
+    conn: &Connection,
+    table: &NamedJsonTable,
+    include_path: &(dyn Fn(&str) -> bool + Sync),
+    files: &mut Vec<SyncProjectedFile>,
+) -> Result<(), DomainError> {
+    let probe = format!("{}/_probe.json", table.dir);
     if !include_path(&probe) {
         return Ok(());
     }
+    let sql = format!(
+        "SELECT {}, raw_json, updated_at_ms FROM {} ORDER BY {} ASC",
+        table.key_col, table.table, table.key_col
+    );
     let mut stmt = conn
-        .prepare(sql)
+        .prepare(&sql)
         .map_err(|e| map_sqlite_error("Prepare project named json table", e))?;
     let rows = stmt
         .query_map([], |r| {
@@ -915,20 +880,19 @@ fn project_named_json_table(
     for row in rows {
         let (key, raw, updated_at_ms) =
             row.map_err(|e| map_sqlite_error("Read project named json row", e))?;
-        let rel_path = format!("{dir_prefix}/{key}.json");
-        if include_path(&rel_path) {
-            files.push(SyncProjectedFile {
-                relative_path: rel_path,
-                bytes: raw.into_bytes(),
-                modified_ms: non_negative_ms(updated_at_ms),
-            });
-        }
+        push_if_included(
+            files,
+            include_path,
+            format!("{}/{key}.json", table.dir),
+            raw.into_bytes(),
+            updated_at_ms,
+        );
     }
     Ok(())
 }
 
 fn project_chat_agent_runs(
-    conn: &tt_adapter_storage_core::sqlite::rusqlite::Connection,
+    conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
     files: &mut Vec<SyncProjectedFile>,
 ) -> Result<(), DomainError> {
@@ -1013,14 +977,14 @@ fn project_chat_agent_runs(
                 input_persist_json,
             ),
         ] {
-            if let Some(raw) = opt_raw
-                && include_path(&rel_path)
-            {
-                files.push(SyncProjectedFile {
-                    relative_path: rel_path,
-                    bytes: raw.into_bytes(),
-                    modified_ms: mtime,
-                });
+            if let Some(raw) = opt_raw {
+                push_if_included(
+                    files,
+                    include_path,
+                    rel_path,
+                    raw.into_bytes(),
+                    updated_at_ms,
+                );
             }
         }
 
@@ -1044,43 +1008,28 @@ fn project_chat_agent_runs(
             }
         }
 
-        if include_path(&format!("{run_prefix}/invocations/_probe.json")) {
-            let inv_rows = inv_stmt
-                .query_map([&run_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(|e| map_sqlite_error("Query project agent_run_invocations", e))?;
-            for inv in inv_rows {
-                let (inv_id, raw) =
-                    inv.map_err(|e| map_sqlite_error("Read project agent_run_invocation", e))?;
-                let rel_path = format!("{run_prefix}/invocations/{inv_id}.json");
-                if include_path(&rel_path) {
-                    files.push(SyncProjectedFile {
-                        relative_path: rel_path,
-                        bytes: raw.into_bytes(),
-                        modified_ms: mtime,
-                    });
-                }
+        for (sub_dir, child_stmt, label) in [
+            ("invocations", &mut inv_stmt, "agent_run_invocation"),
+            ("tasks", &mut task_stmt, "agent_run_task"),
+        ] {
+            if !include_path(&format!("{run_prefix}/{sub_dir}/_probe.json")) {
+                continue;
             }
-        }
-
-        if include_path(&format!("{run_prefix}/tasks/_probe.json")) {
-            let task_rows = task_stmt
+            let child_rows = child_stmt
                 .query_map([&run_id], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })
-                .map_err(|e| map_sqlite_error("Query project agent_run_tasks", e))?;
-            for task in task_rows {
-                let (task_id, raw) =
-                    task.map_err(|e| map_sqlite_error("Read project agent_run_task", e))?;
-                let rel_path = format!("{run_prefix}/tasks/{task_id}.json");
-                if include_path(&rel_path) {
-                    files.push(SyncProjectedFile {
-                        relative_path: rel_path,
-                        bytes: raw.into_bytes(),
-                        modified_ms: mtime,
-                    });
-                }
+                .map_err(|e| map_sqlite_error(&format!("Query project {label}s"), e))?;
+            for child in child_rows {
+                let (child_id, raw) =
+                    child.map_err(|e| map_sqlite_error(&format!("Read project {label}"), e))?;
+                push_if_included(
+                    files,
+                    include_path,
+                    format!("{run_prefix}/{sub_dir}/{child_id}.json"),
+                    raw.into_bytes(),
+                    updated_at_ms,
+                );
             }
         }
     }
@@ -1127,97 +1076,59 @@ fn apply_upsert_in_tx(
             )
             .map_err(|e| map_sqlite_error("Apply sync secrets", e))?;
         }
-        SyncTarget::CharacterChat { owner_key, stem } => {
+        SyncTarget::Chat {
+            kind,
+            owner_key,
+            stem,
+        } => {
             let parsed = parse_chat_jsonl_records(bytes)?;
-            upsert_parsed_chat_in_tx(tx, "character", owner_key, stem, &parsed, mtime_ms)?;
+            upsert_parsed_chat_in_tx(tx, kind, owner_key, stem, &parsed, mtime_ms)?;
         }
-        SyncTarget::CharacterChatStore {
+        SyncTarget::ChatStore {
+            scope_kind,
             owner_key,
             owner_identity,
             namespace,
             entry_key,
         } => {
             let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
+            exec(
+                tx,
                 "INSERT OR REPLACE INTO chat_store_kv
                     (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
-                 VALUES ('character', ?1, ?2, ?3, ?4, ?5, ?6)",
-                params![owner_key, owner_identity, namespace, entry_key, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync character chat_store_kv", e))?;
-        }
-        SyncTarget::GroupChat { stem } => {
-            let parsed = parse_chat_jsonl_records(bytes)?;
-            upsert_parsed_chat_in_tx(tx, "group", "", stem, &parsed, mtime_ms)?;
-        }
-        SyncTarget::GroupChatStore {
-            owner_identity,
-            namespace,
-            entry_key,
-        } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO chat_store_kv
-                    (scope_kind, owner_key, owner_identity, namespace, entry_key, raw_json, updated_at_ms)
-                 VALUES ('group', '', ?1, ?2, ?3, ?4, ?5)",
-                params![owner_identity, namespace, entry_key, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync group chat_store_kv", e))?;
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![scope_kind, owner_key, owner_identity, namespace, entry_key, raw, mtime_ms],
+                &format!("Apply sync {scope_kind} chat_store_kv"),
+            )?;
         }
         SyncTarget::WorldInfo { name } => {
             let _ = upsert_world_info_in_tx(tx, name, bytes, mtime_ms)?;
         }
-        SyncTarget::Group { id } => {
+        SyncTarget::NamedJson(table, key) => {
             let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO groups (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                params![id, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync group", e))?;
-        }
-        SyncTarget::Theme { name } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO themes (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                params![name, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync theme", e))?;
-        }
-        SyncTarget::QuickReply { name } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO quick_replies (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                params![name, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync quick_reply", e))?;
+            let sql = format!(
+                "INSERT OR REPLACE INTO {} ({}, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                table.table, table.key_col
+            );
+            exec(
+                tx,
+                &sql,
+                params![key, raw, mtime_ms],
+                &format!("Apply sync {}", table.label),
+            )?;
         }
         SyncTarget::ChatBackup { file_name } => {
             let _ = import_chat_backup_bytes_in_tx(tx, file_name, bytes, mtime_ms)?;
         }
         SyncTarget::SettingsSnapshot { id } => {
             let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
+            exec(
+                tx,
                 "INSERT OR REPLACE INTO settings_snapshots (id, created_at_ms, raw_json)
                  VALUES (?1, ?2, ?3)",
                 params![id, mtime_ms, raw],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync settings_snapshot", e))?;
-        }
-        SyncTarget::AgentProfile { id } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO agent_profiles (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                params![id, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync agent_profile", e))?;
-        }
-        SyncTarget::LlmConnection { id } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO llm_connections (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                params![id, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync llm_connection", e))?;
+                "Apply sync settings_snapshot",
+            )?;
         }
         SyncTarget::McpRegistration { id } => {
             let raw = validate_utf8_json(relative_path, bytes)?;
@@ -1305,24 +1216,10 @@ fn apply_agent_run_upsert_in_tx(
     match kind {
         AgentRunFileKind::RunJson => {
             let raw = validate_utf8_json(relative_path, bytes)?;
-            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
-                DomainError::InvalidData(format!("Invalid agent run JSON {relative_path}: {e}"))
-            })?;
-            let status = parsed
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let created_at_ms = parsed
-                .get("created_at_ms")
-                .or_else(|| parsed.get("createdAtMs"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(mtime_ms);
-            let updated_at_ms = parsed
-                .get("updated_at_ms")
-                .or_else(|| parsed.get("updatedAtMs"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(mtime_ms);
-            tx.execute(
+            let (status, created_at_ms, updated_at_ms) =
+                parse_agent_run_header_meta(&raw, mtime_ms, relative_path)?;
+            exec(
+                tx,
                 "INSERT INTO agent_runs (
                     run_id, scope_kind, scope_id, session_id, status,
                     created_at_ms, updated_at_ms, raw_json
@@ -1341,109 +1238,48 @@ fn apply_agent_run_upsert_in_tx(
                     updated_at_ms,
                     raw
                 ],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync agent_run", e))?;
+                "Apply sync agent_run",
+            )?;
         }
         AgentRunFileKind::EventsJsonl => {
             ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
-            let text = String::from_utf8(bytes.to_vec()).map_err(|e| {
+            let text = std::str::from_utf8(bytes).map_err(|e| {
                 DomainError::InvalidData(format!("Sync events {relative_path} not UTF-8: {e}"))
             })?;
-            tx.execute("DELETE FROM agent_run_events WHERE run_id = ?1", [run_id])
-                .map_err(|e| map_sqlite_error("Clear agent_run_events", e))?;
-            let mut stmt = tx
-                .prepare_cached(
-                    "INSERT INTO agent_run_events (run_id, seq, invocation_id, raw_json)
-                     VALUES (?1, ?2, ?3, ?4)",
-                )
-                .map_err(|e| map_sqlite_error("Prepare sync agent_run_events", e))?;
-            let mut seq_counter = 0i64;
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-                    DomainError::InvalidData(format!("Invalid event JSON in {relative_path}: {e}"))
-                })?;
-                seq_counter += 1;
-                let seq = val
-                    .get("seq")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(seq_counter);
-                let invocation_id = val
-                    .get("invocation_id")
-                    .or_else(|| val.get("invocationId"))
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned);
-                stmt.execute(params![run_id, seq, invocation_id, trimmed])
-                    .map_err(|e| map_sqlite_error("Insert sync agent_run_event", e))?;
+            exec(
+                tx,
+                "DELETE FROM agent_run_events WHERE run_id = ?1",
+                [run_id],
+                "Clear agent_run_events",
+            )?;
+            let _ = insert_agent_run_events_jsonl_in_tx(tx, run_id, text, relative_path)?;
+        }
+        other @ (AgentRunFileKind::ManifestJson
+        | AgentRunFileKind::CheckpointLatest
+        | AgentRunFileKind::InputPrompt
+        | AgentRunFileKind::InputProfile
+        | AgentRunFileKind::InputPersist
+        | AgentRunFileKind::Invocation(_)
+        | AgentRunFileKind::Task(_)) => {
+            ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
+            let raw = validate_utf8_json(relative_path, bytes)?;
+            if let Some((col, label)) = other.column() {
+                exec(
+                    tx,
+                    &format!("UPDATE agent_runs SET {col} = ?1 WHERE run_id = ?2"),
+                    params![raw, run_id],
+                    &format!("Apply sync agent_run {label}"),
+                )?;
+            } else if let Some((table, id_col, child_id, label)) = other.child_table() {
+                exec(
+                    tx,
+                    &format!(
+                        "INSERT OR REPLACE INTO {table} (run_id, {id_col}, raw_json) VALUES (?1, ?2, ?3)"
+                    ),
+                    params![run_id, child_id, raw],
+                    &format!("Apply sync {label}"),
+                )?;
             }
-        }
-        AgentRunFileKind::ManifestJson => {
-            ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "UPDATE agent_runs SET manifest_json = ?1 WHERE run_id = ?2",
-                params![raw, run_id],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync agent_run manifest", e))?;
-        }
-        AgentRunFileKind::CheckpointLatest => {
-            ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "UPDATE agent_runs SET checkpoint_json = ?1 WHERE run_id = ?2",
-                params![raw, run_id],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync agent_run checkpoint", e))?;
-        }
-        AgentRunFileKind::InputPrompt => {
-            ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "UPDATE agent_runs SET input_prompt_json = ?1 WHERE run_id = ?2",
-                params![raw, run_id],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync agent_run input prompt", e))?;
-        }
-        AgentRunFileKind::InputProfile => {
-            ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "UPDATE agent_runs SET input_profile_json = ?1 WHERE run_id = ?2",
-                params![raw, run_id],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync agent_run input profile", e))?;
-        }
-        AgentRunFileKind::InputPersist => {
-            ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "UPDATE agent_runs SET input_persist_json = ?1 WHERE run_id = ?2",
-                params![raw, run_id],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync agent_run input persist", e))?;
-        }
-        AgentRunFileKind::Invocation(inv_id) => {
-            ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO agent_run_invocations (run_id, invocation_id, raw_json)
-                 VALUES (?1, ?2, ?3)",
-                params![run_id, inv_id, raw],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync agent_run_invocation", e))?;
-        }
-        AgentRunFileKind::Task(task_id) => {
-            ensure_agent_run_placeholder_in_tx(tx, workspace_key, run_id, mtime_ms)?;
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO agent_run_tasks (run_id, task_id, raw_json)
-                 VALUES (?1, ?2, ?3)",
-                params![run_id, task_id, raw],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync agent_run_task", e))?;
         }
     }
     Ok(())
@@ -1471,79 +1307,66 @@ fn apply_delete_in_tx(tx: &Transaction<'_>, relative_path: &str) -> Result<(), D
             tx.execute("DELETE FROM secrets WHERE id = 1", [])
                 .map_err(|e| map_sqlite_error("Delete sync secrets", e))?;
         }
-        SyncTarget::CharacterChat { owner_key, stem } => {
-            tx.execute(
-                "DELETE FROM chats WHERE kind = 'character' AND owner_key = ?1 AND file_name = ?2",
-                params![owner_key, stem],
-            )
-            .map_err(|e| map_sqlite_error("Delete sync character chat", e))?;
+        SyncTarget::Chat {
+            kind,
+            owner_key,
+            stem,
+        } => {
+            exec(
+                tx,
+                "DELETE FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                params![kind, owner_key, stem],
+                &format!("Delete sync {kind} chat"),
+            )?;
         }
-        SyncTarget::CharacterChatStore {
+        SyncTarget::ChatStore {
+            scope_kind,
             owner_key,
             owner_identity,
             namespace,
             entry_key,
         } => {
-            tx.execute(
+            exec(
+                tx,
                 "DELETE FROM chat_store_kv
-                 WHERE scope_kind = 'character' AND owner_key = ?1 AND owner_identity = ?2
-                   AND namespace = ?3 AND entry_key = ?4",
-                params![owner_key, owner_identity, namespace, entry_key],
-            )
-            .map_err(|e| map_sqlite_error("Delete sync character chat_store_kv", e))?;
-        }
-        SyncTarget::GroupChat { stem } => {
-            tx.execute(
-                "DELETE FROM chats WHERE kind = 'group' AND owner_key = '' AND file_name = ?1",
-                [stem],
-            )
-            .map_err(|e| map_sqlite_error("Delete sync group chat", e))?;
-        }
-        SyncTarget::GroupChatStore {
-            owner_identity,
-            namespace,
-            entry_key,
-        } => {
-            tx.execute(
-                "DELETE FROM chat_store_kv
-                 WHERE scope_kind = 'group' AND owner_key = '' AND owner_identity = ?1
-                   AND namespace = ?2 AND entry_key = ?3",
-                params![owner_identity, namespace, entry_key],
-            )
-            .map_err(|e| map_sqlite_error("Delete sync group chat_store_kv", e))?;
+                 WHERE scope_kind = ?1 AND owner_key = ?2 AND owner_identity = ?3
+                   AND namespace = ?4 AND entry_key = ?5",
+                params![scope_kind, owner_key, owner_identity, namespace, entry_key],
+                &format!("Delete sync {scope_kind} chat_store_kv"),
+            )?;
         }
         SyncTarget::WorldInfo { name } => {
-            tx.execute("DELETE FROM world_infos WHERE name = ?1", [name])
-                .map_err(|e| map_sqlite_error("Delete sync world_info", e))?;
+            exec(
+                tx,
+                "DELETE FROM world_infos WHERE name = ?1",
+                [name],
+                "Delete sync world_info",
+            )?;
         }
-        SyncTarget::Group { id } => {
-            tx.execute("DELETE FROM groups WHERE id = ?1", [id])
-                .map_err(|e| map_sqlite_error("Delete sync group", e))?;
-        }
-        SyncTarget::Theme { name } => {
-            tx.execute("DELETE FROM themes WHERE name = ?1", [name])
-                .map_err(|e| map_sqlite_error("Delete sync theme", e))?;
-        }
-        SyncTarget::QuickReply { name } => {
-            tx.execute("DELETE FROM quick_replies WHERE name = ?1", [name])
-                .map_err(|e| map_sqlite_error("Delete sync quick_reply", e))?;
+        SyncTarget::NamedJson(table, key) => {
+            exec(
+                tx,
+                &format!("DELETE FROM {} WHERE {} = ?1", table.table, table.key_col),
+                [key],
+                &format!("Delete sync {}", table.label),
+            )?;
         }
         SyncTarget::ChatBackup { file_name } => {
             let logical = file_name.strip_suffix(".zst").unwrap_or(file_name);
-            tx.execute("DELETE FROM chat_backups WHERE file_name = ?1", [logical])
-                .map_err(|e| map_sqlite_error("Delete sync chat_backup", e))?;
+            exec(
+                tx,
+                "DELETE FROM chat_backups WHERE file_name = ?1",
+                [logical],
+                "Delete sync chat_backup",
+            )?;
         }
         SyncTarget::SettingsSnapshot { id } => {
-            tx.execute("DELETE FROM settings_snapshots WHERE id = ?1", [id])
-                .map_err(|e| map_sqlite_error("Delete sync settings_snapshot", e))?;
-        }
-        SyncTarget::AgentProfile { id } => {
-            tx.execute("DELETE FROM agent_profiles WHERE id = ?1", [id])
-                .map_err(|e| map_sqlite_error("Delete sync agent_profile", e))?;
-        }
-        SyncTarget::LlmConnection { id } => {
-            tx.execute("DELETE FROM llm_connections WHERE id = ?1", [id])
-                .map_err(|e| map_sqlite_error("Delete sync llm_connection", e))?;
+            exec(
+                tx,
+                "DELETE FROM settings_snapshots WHERE id = ?1",
+                [id],
+                "Delete sync settings_snapshot",
+            )?;
         }
         SyncTarget::McpRegistration { id } => {
             tx.execute("DELETE FROM mcp_servers WHERE id = ?1", [id])
@@ -1583,54 +1406,28 @@ fn apply_delete_in_tx(tx: &Transaction<'_>, relative_path: &str) -> Result<(), D
                 tx.execute("DELETE FROM agent_run_events WHERE run_id = ?1", [run_id])
                     .map_err(|e| map_sqlite_error("Delete sync agent_run_events", e))?;
             }
-            AgentRunFileKind::ManifestJson => {
-                tx.execute(
-                    "UPDATE agent_runs SET manifest_json = NULL WHERE run_id = ?1",
-                    [run_id],
-                )
-                .map_err(|e| map_sqlite_error("Delete sync agent_run manifest", e))?;
-            }
-            AgentRunFileKind::CheckpointLatest => {
-                tx.execute(
-                    "UPDATE agent_runs SET checkpoint_json = NULL WHERE run_id = ?1",
-                    [run_id],
-                )
-                .map_err(|e| map_sqlite_error("Delete sync agent_run checkpoint", e))?;
-            }
-            AgentRunFileKind::InputPrompt => {
-                tx.execute(
-                    "UPDATE agent_runs SET input_prompt_json = NULL WHERE run_id = ?1",
-                    [run_id],
-                )
-                .map_err(|e| map_sqlite_error("Delete sync agent_run input prompt", e))?;
-            }
-            AgentRunFileKind::InputProfile => {
-                tx.execute(
-                    "UPDATE agent_runs SET input_profile_json = NULL WHERE run_id = ?1",
-                    [run_id],
-                )
-                .map_err(|e| map_sqlite_error("Delete sync agent_run input profile", e))?;
-            }
-            AgentRunFileKind::InputPersist => {
-                tx.execute(
-                    "UPDATE agent_runs SET input_persist_json = NULL WHERE run_id = ?1",
-                    [run_id],
-                )
-                .map_err(|e| map_sqlite_error("Delete sync agent_run input persist", e))?;
-            }
-            AgentRunFileKind::Invocation(inv_id) => {
-                tx.execute(
-                    "DELETE FROM agent_run_invocations WHERE run_id = ?1 AND invocation_id = ?2",
-                    params![run_id, inv_id],
-                )
-                .map_err(|e| map_sqlite_error("Delete sync agent_run_invocation", e))?;
-            }
-            AgentRunFileKind::Task(task_id) => {
-                tx.execute(
-                    "DELETE FROM agent_run_tasks WHERE run_id = ?1 AND task_id = ?2",
-                    params![run_id, task_id],
-                )
-                .map_err(|e| map_sqlite_error("Delete sync agent_run_task", e))?;
+            other @ (AgentRunFileKind::ManifestJson
+            | AgentRunFileKind::CheckpointLatest
+            | AgentRunFileKind::InputPrompt
+            | AgentRunFileKind::InputProfile
+            | AgentRunFileKind::InputPersist
+            | AgentRunFileKind::Invocation(_)
+            | AgentRunFileKind::Task(_)) => {
+                if let Some((col, label)) = other.column() {
+                    exec(
+                        tx,
+                        &format!("UPDATE agent_runs SET {col} = NULL WHERE run_id = ?1"),
+                        [run_id],
+                        &format!("Delete sync agent_run {label}"),
+                    )?;
+                } else if let Some((table, id_col, child_id, label)) = other.child_table() {
+                    exec(
+                        tx,
+                        &format!("DELETE FROM {table} WHERE run_id = ?1 AND {id_col} = ?2"),
+                        params![run_id, child_id],
+                        &format!("Delete sync {label}"),
+                    )?;
+                }
             }
         },
     }

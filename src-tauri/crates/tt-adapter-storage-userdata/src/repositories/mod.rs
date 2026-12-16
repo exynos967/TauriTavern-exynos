@@ -14,5 +14,6 @@ pub use file_skill_repository::FileSkillRepository;
 pub use file_sprite_repository::FileSpriteRepository;
 pub use sqlite_agent_profile_repository::SqliteAgentProfileRepository;
 pub use sqlite_agent_repository::SqliteAgentRepository;
+pub(crate) use sqlite_character_repository::CharacterDbRow;
 pub use sqlite_character_repository::SqliteCharacterRepository;
 pub use sqlite_world_info_repository::SqliteWorldInfoRepository;

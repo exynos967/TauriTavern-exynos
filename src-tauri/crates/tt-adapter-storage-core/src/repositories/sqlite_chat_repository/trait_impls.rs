@@ -353,47 +353,7 @@ impl ChatRepository for SqliteChatRepository {
     ) -> Result<ChatSearchResult, DomainError> {
         let owner_key = Self::owner_key_for_character(character_name);
         let stem = Self::normalize_stem(file_name)?;
-        self.library
-            .read_async(move |conn| {
-                let row = conn
-                    .query_row(
-                        "SELECT owner_key, file_name, byte_size, message_count,
-                                last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw
-                         FROM chats
-                         WHERE kind = 'character' AND owner_key = ?1 AND file_name = ?2",
-                        params![owner_key, stem],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, i64>(2)?,
-                                r.get::<_, i64>(3)?,
-                                r.get::<_, String>(4)?,
-                                r.get::<_, i64>(5)?,
-                                r.get::<_, Option<String>>(6)?,
-                                r.get::<_, Option<String>>(7)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Query character chat summary", e))?;
-                let Some((ok, fnm, bs, mc, prev, upd, cid, meta)) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Chat not found: {owner_key}/{stem}"
-                    )));
-                };
-                Ok(Self::row_to_search_result(
-                    ok,
-                    fnm,
-                    bs,
-                    mc,
-                    prev,
-                    upd,
-                    cid,
-                    meta,
-                    include_metadata,
-                ))
-            })
+        self.get_chat_summary_internal("character", owner_key, stem, include_metadata)
             .await
     }
 
@@ -404,27 +364,7 @@ impl ChatRepository for SqliteChatRepository {
     ) -> Result<Box<RawValue>, DomainError> {
         let owner_key = Self::owner_key_for_character(character_name);
         let stem = Self::normalize_stem(file_name)?;
-        self.library
-            .read_async(move |conn| {
-                let row: Option<Option<String>> = conn
-                    .query_row(
-                        "SELECT chat_metadata_raw FROM chats
-                         WHERE kind = 'character' AND owner_key = ?1 AND file_name = ?2",
-                        params![owner_key, stem],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Query character chat metadata", e))?;
-                let Some(meta_opt) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Chat not found: {owner_key}/{stem}"
-                    )));
-                };
-                let text = meta_opt.unwrap_or_else(|| "{}".to_owned());
-                RawValue::from_string(text).map_err(|e| {
-                    DomainError::InvalidData(format!("Invalid chat metadata raw JSON: {e}"))
-                })
-            })
+        self.get_chat_metadata_internal("character", owner_key, stem)
             .await
     }
 
@@ -635,10 +575,6 @@ impl ChatRepository for SqliteChatRepository {
         )
         .await
     }
-
-    async fn clear_cache(&self) -> Result<(), DomainError> {
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -837,73 +773,13 @@ impl GroupChatRepository for SqliteChatRepository {
         include_metadata: bool,
     ) -> Result<ChatSearchResult, DomainError> {
         let stem = Self::normalize_stem(chat_id)?;
-        self.library
-            .read_async(move |conn| {
-                let row = conn
-                    .query_row(
-                        "SELECT owner_key, file_name, byte_size, message_count,
-                                last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw
-                         FROM chats
-                         WHERE kind = 'group' AND owner_key = '' AND file_name = ?1",
-                        [&stem],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, i64>(2)?,
-                                r.get::<_, i64>(3)?,
-                                r.get::<_, String>(4)?,
-                                r.get::<_, i64>(5)?,
-                                r.get::<_, Option<String>>(6)?,
-                                r.get::<_, Option<String>>(7)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Query group chat summary", e))?;
-                let Some((ok, fnm, bs, mc, prev, upd, cid, meta)) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Group chat not found: {stem}"
-                    )));
-                };
-                Ok(Self::row_to_search_result(
-                    ok,
-                    fnm,
-                    bs,
-                    mc,
-                    prev,
-                    upd,
-                    cid,
-                    meta,
-                    include_metadata,
-                ))
-            })
+        self.get_chat_summary_internal("group", String::new(), stem, include_metadata)
             .await
     }
 
     async fn get_group_chat_metadata(&self, chat_id: &str) -> Result<Box<RawValue>, DomainError> {
         let stem = Self::normalize_stem(chat_id)?;
-        self.library
-            .read_async(move |conn| {
-                let row: Option<Option<String>> = conn
-                    .query_row(
-                        "SELECT chat_metadata_raw FROM chats
-                         WHERE kind = 'group' AND owner_key = '' AND file_name = ?1",
-                        [&stem],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Query group chat metadata", e))?;
-                let Some(meta_opt) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Group chat not found: {stem}"
-                    )));
-                };
-                let text = meta_opt.unwrap_or_else(|| "{}".to_owned());
-                RawValue::from_string(text).map_err(|e| {
-                    DomainError::InvalidData(format!("Invalid group chat metadata JSON: {e}"))
-                })
-            })
+        self.get_chat_metadata_internal("group", String::new(), stem)
             .await
     }
 
@@ -1047,10 +923,6 @@ impl GroupChatRepository for SqliteChatRepository {
             query,
         )
         .await
-    }
-
-    async fn clear_cache(&self) -> Result<(), DomainError> {
-        Ok(())
     }
 }
 

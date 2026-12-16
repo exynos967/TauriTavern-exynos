@@ -4,7 +4,6 @@ use crate::dto::secret_dto::{
     AllSecretsDto, FindSecretResponseDto, SecretSettingsDto, SecretStateDto, SecretStateItemDto,
 };
 use crate::errors::ApplicationError;
-use tt_domain::errors::DomainError;
 use tt_domain::models::secret::SecretKeys;
 use tt_ports::repositories::secret_repository::SecretRepository;
 
@@ -19,10 +18,6 @@ impl SecretService {
             secret_repository,
             allow_keys_exposure,
         }
-    }
-
-    pub async fn clear_cache(&self) -> Result<(), DomainError> {
-        self.secret_repository.clear_cache().await
     }
 
     pub fn read_settings(&self) -> SecretSettingsDto {

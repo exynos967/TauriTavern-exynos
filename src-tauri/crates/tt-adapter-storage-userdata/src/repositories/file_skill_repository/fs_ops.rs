@@ -175,29 +175,37 @@ pub(super) fn prepare_skill_dir_replacement(
     Ok(replacement)
 }
 
-pub(super) fn ensure_installed_skill_dir(path: &Path, name: &str) -> Result<(), DomainError> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            DomainError::NotFound(format!("Skill directory not found: {name}"))
-        } else {
-            DomainError::InternalError(format!(
+pub(super) fn inspect_skill_dir(path: &Path, label: &str) -> Result<bool, DomainError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(DomainError::InternalError(format!(
                 "Failed to read Skill directory metadata '{}': {}",
                 path.display(),
                 error
-            ))
+            )));
         }
-    })?;
+    };
     if metadata.file_type().is_symlink() {
         return Err(DomainError::InvalidData(format!(
-            "Skill directory cannot be a symlink: {name}"
+            "Skill directory cannot be a symlink: {label}"
         )));
     }
     if !metadata.is_dir() {
         return Err(DomainError::InvalidData(format!(
-            "Skill installed path is not a directory: {name}"
+            "Skill installed path is not a directory: {label}"
         )));
     }
+    Ok(true)
+}
 
+pub(super) fn ensure_installed_skill_dir(path: &Path, name: &str) -> Result<(), DomainError> {
+    if !inspect_skill_dir(path, name)? {
+        return Err(DomainError::NotFound(format!(
+            "Skill directory not found: {name}"
+        )));
+    }
     Ok(())
 }
 
@@ -246,15 +254,7 @@ pub(super) fn remove_dir_if_exists(path: &Path) -> Result<(), DomainError> {
 }
 
 pub(super) fn rollback_prepared_skill_dir(target: &Path, error: DomainError) -> DomainError {
-    match remove_dir_if_exists(target) {
-        Ok(()) => error,
-        Err(cleanup_error) => DomainError::InternalError(format!(
-            "{}; additionally failed to roll back prepared Skill directory '{}': {}",
-            error,
-            target.display(),
-            cleanup_error
-        )),
-    }
+    rollback_prepared_skill_dirs(&[target.to_path_buf()], error)
 }
 
 pub(super) fn rollback_prepared_skill_dirs(targets: &[PathBuf], error: DomainError) -> DomainError {

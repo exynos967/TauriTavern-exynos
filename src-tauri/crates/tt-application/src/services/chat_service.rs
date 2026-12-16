@@ -17,7 +17,6 @@ use crate::services::chat_file_validation::{
     validate_character_path_component, validate_chat_file_name,
 };
 use crate::services::chat_history_coordinator::ChatHistoryCoordinator;
-use tt_domain::errors::DomainError;
 use tt_ports::repositories::agent_workspace_lifecycle_repository::{
     AgentPersistentStatePrune, AgentPersistentStatePruneRequest,
 };
@@ -394,12 +393,6 @@ impl ChatService {
             .chat_repository
             .search_character_chat_messages(character_name, file_name, query)
             .await?)
-    }
-
-    /// Clear the chat cache
-    pub async fn clear_cache(&self) -> Result<(), DomainError> {
-        tracing::info!("Clearing chat cache");
-        self.chat_repository.clear_cache().await
     }
 
     pub async fn get_chat_payload(

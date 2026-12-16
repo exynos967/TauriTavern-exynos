@@ -7,7 +7,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::{Value, value::RawValue};
 use tokio::sync::RwLock;
 
@@ -19,7 +19,7 @@ use crate::extension_store_json;
 use crate::sqlite::migration::{
     ParsedChatPayload, parse_chat_jsonl_records, upsert_parsed_chat_in_tx,
 };
-use crate::sqlite::{SqliteLibrary, map_sqlite_error, now_epoch_ms};
+use crate::sqlite::{SqliteLibrary, map_sqlite_error, now_epoch_ms, query_optional};
 use tt_contracts::chat::{
     CharacterChatIdentity, ChatMessageReadItem, ChatMessageRole, ChatMessageSearchHit,
     ChatMessageSearchQuery, ChatMessagesReadResult, ChatPayloadChunk, ChatPayloadCursor,
@@ -37,10 +37,105 @@ use tt_domain::models::settings::ChatBackupSettings;
 use tt_domain::text_search::normalize_search_query;
 use tt_ports::repositories::chat_commit_repository::ChatCommitOperation;
 
+use super::validate_store_identifier;
+
 const SNIPPET_MAX_CHARS: usize = 200;
 const SNIPPET_CONTEXT_BEFORE: usize = 40;
 const MAX_QUERY_TOKENS: usize = 64;
 const MAX_BIGRAM_TOKENS_PER_SEGMENT: usize = 32;
+
+const CHAT_SUMMARY_COLS: &str = "owner_key, file_name, byte_size, message_count,
+    last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw";
+const CHAT_MESSAGES_SQL: &str =
+    "SELECT raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx ASC";
+
+fn require_chat_row<T>(
+    conn: &Connection,
+    kind: &str,
+    owner_key: &str,
+    stem: &str,
+    columns: &'static str,
+    map: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    context: &str,
+) -> Result<T, DomainError> {
+    let sql = format!(
+        "SELECT {columns} FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3"
+    );
+    query_optional(conn, &sql, params![kind, owner_key, stem], map, context)?
+        .ok_or_else(|| DomainError::NotFound(format!("Chat not found: {kind}/{owner_key}/{stem}")))
+}
+
+fn append_message_rows(
+    conn: &Connection,
+    chat_id: i64,
+    out: &mut Vec<u8>,
+    separator: u8,
+    [prepare, query, read]: [&str; 3],
+) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare_cached(CHAT_MESSAGES_SQL)
+        .map_err(|e| map_sqlite_error(prepare, e))?;
+    let rows = stmt
+        .query_map([chat_id], |r| r.get::<_, String>(0))
+        .map_err(|e| map_sqlite_error(query, e))?;
+    for row in rows {
+        let raw = row.map_err(|e| map_sqlite_error(read, e))?;
+        out.push(separator);
+        out.extend_from_slice(raw.as_bytes());
+    }
+    Ok(())
+}
+
+fn search_result_from_row(
+    r: &Row<'_>,
+    include_metadata: bool,
+) -> rusqlite::Result<ChatSearchResult> {
+    let file_stem: String = r.get(1)?;
+    let raw: Option<String> = r.get(7)?;
+    Ok(ChatSearchResult {
+        character_name: r.get(0)?,
+        file_name: format!("{file_stem}.jsonl"),
+        file_size: r.get::<_, i64>(2)?.max(0) as u64,
+        message_count: r.get::<_, i64>(3)?.max(0) as usize,
+        preview: r.get(4)?,
+        date: r.get(5)?,
+        chat_id: r.get(6)?,
+        chat_metadata: raw
+            .filter(|_| include_metadata)
+            .and_then(|s| RawValue::from_string(s).ok()),
+    })
+}
+
+fn select_recent_with_pinned<K, F>(
+    mut all: Vec<ChatSearchResult>,
+    pinned: &HashSet<K>,
+    mut remaining: usize,
+    key: F,
+) -> Vec<ChatSearchResult>
+where
+    K: Eq + std::hash::Hash,
+    F: Fn(&ChatSearchResult) -> K,
+{
+    all.retain(|item| {
+        if pinned.contains(&key(item)) {
+            return true;
+        }
+        if remaining == 0 {
+            return false;
+        }
+        remaining -= 1;
+        true
+    });
+    all
+}
+
+fn missing_chat(kind: &str, owner_key: &str, stem: &str) -> DomainError {
+    DomainError::NotFound(if kind == "group" {
+        format!("Group chat not found: {stem}")
+    } else {
+        format!("Chat not found: {owner_key}/{stem}")
+    })
+}
 
 pub(super) struct CommitMeta {
     pub(super) target: ChatTarget,
@@ -146,37 +241,30 @@ impl SqliteChatRepository {
         owner_key: &str,
         stem: &str,
     ) -> Result<Vec<u8>, DomainError> {
-        let row: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT id, header_raw FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-                params![kind, owner_key, stem],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| map_sqlite_error("Query chat header", e))?;
-        let Some((chat_id, header_raw)) = row else {
-            return Err(DomainError::NotFound(format!(
-                "Chat not found: {kind}/{owner_key}/{stem}"
-            )));
-        };
+        let (chat_id, header_raw): (i64, String) = require_chat_row(
+            conn,
+            kind,
+            owner_key,
+            stem,
+            "id, header_raw",
+            |r| Ok((r.get(0)?, r.get(1)?)),
+            "Query chat header",
+        )?;
 
         let mut bytes = Vec::with_capacity(header_raw.len() + 256);
         bytes.extend_from_slice(header_raw.as_bytes());
+        append_message_rows(
+            conn,
+            chat_id,
+            &mut bytes,
+            b'\n',
+            [
+                "Prepare read chat_messages",
+                "Query chat_messages",
+                "Read chat_message row",
+            ],
+        )?;
         bytes.push(b'\n');
-
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx ASC",
-            )
-            .map_err(|e| map_sqlite_error("Prepare read chat_messages", e))?;
-        let rows = stmt
-            .query_map([chat_id], |r| r.get::<_, String>(0))
-            .map_err(|e| map_sqlite_error("Query chat_messages", e))?;
-        for row in rows {
-            let line = row.map_err(|e| map_sqlite_error("Read chat_message row", e))?;
-            bytes.extend_from_slice(line.as_bytes());
-            bytes.push(b'\n');
-        }
         Ok(bytes)
     }
 
@@ -218,20 +306,16 @@ impl SqliteChatRepository {
         new_metadata_bytes: &[u8],
         namespace: Option<&str>,
     ) -> Result<(), DomainError> {
-        let row: Option<(i64, String, Option<String>)> = tx
-            .query_row(
-                "SELECT id, header_raw, integrity FROM chats
-                 WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-                params![kind, owner_key, stem],
+        let (chat_id, header_raw, existing_integrity): (i64, String, Option<String>) =
+            require_chat_row(
+                tx,
+                kind,
+                owner_key,
+                stem,
+                "id, header_raw, integrity",
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| map_sqlite_error("Read chat header for metadata update", e))?;
-        let Some((chat_id, header_raw, existing_integrity)) = row else {
-            return Err(DomainError::NotFound(format!(
-                "Chat not found: {kind}/{owner_key}/{stem}"
-            )));
-        };
+                "Read chat header for metadata update",
+            )?;
 
         let mut header_doc = JsonDocument::parse(header_raw.as_bytes())
             .map_err(|e| DomainError::InvalidData(format!("Invalid stored chat header: {e}")))?;
@@ -296,33 +380,43 @@ impl SqliteChatRepository {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn row_to_search_result(
+    async fn get_chat_summary_internal(
+        &self,
+        kind: &'static str,
         owner_key: String,
-        file_stem: String,
-        byte_size: i64,
-        message_count: i64,
-        preview: String,
-        updated_at_ms: i64,
-        chat_id_hash: Option<String>,
-        chat_metadata_raw: Option<String>,
+        stem: String,
         include_metadata: bool,
-    ) -> ChatSearchResult {
-        let chat_metadata = if include_metadata {
-            chat_metadata_raw.and_then(|s| RawValue::from_string(s).ok())
-        } else {
-            None
-        };
-        ChatSearchResult {
-            character_name: owner_key,
-            file_name: format!("{file_stem}.jsonl"),
-            file_size: byte_size.max(0) as u64,
-            message_count: message_count.max(0) as usize,
-            preview,
-            date: updated_at_ms,
-            chat_id: chat_id_hash,
-            chat_metadata,
-        }
+    ) -> Result<ChatSearchResult, DomainError> {
+        self.library.read_async(move |conn| {
+            query_optional(
+                conn,
+                &format!("SELECT {CHAT_SUMMARY_COLS} FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3"),
+                params![kind, owner_key, stem],
+                |r| search_result_from_row(r, include_metadata),
+                &format!("Query {kind} chat summary"),
+            )?.ok_or_else(|| missing_chat(kind, &owner_key, &stem))
+        }).await
+    }
+
+    async fn get_chat_metadata_internal(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+    ) -> Result<Box<RawValue>, DomainError> {
+        self.library.read_async(move |conn| {
+            let meta: Option<String> = query_optional(
+                conn,
+                "SELECT chat_metadata_raw FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                params![kind, owner_key, stem],
+                |r| r.get(0),
+                &format!("Query {kind} chat metadata"),
+            )?.ok_or_else(|| missing_chat(kind, &owner_key, &stem))?;
+            RawValue::from_string(meta.unwrap_or_else(|| "{}".to_owned())).map_err(|e| {
+                let label = if kind == "group" { "group chat metadata" } else { "chat metadata raw" };
+                DomainError::InvalidData(format!("Invalid {label} JSON: {e}"))
+            })
+        }).await
     }
 
     pub(super) async fn list_summaries_internal(
@@ -334,94 +428,38 @@ impl SqliteChatRepository {
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
         self.library
             .read_async(move |conn| {
-                let mut results = Vec::new();
-                if let Some(owner) = owner_filter {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT owner_key, file_name, byte_size, message_count,
-                                    last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw
-                             FROM chats
-                             WHERE kind = ?1 AND owner_key = ?2
-                             ORDER BY updated_at_ms DESC",
-                        )
-                        .map_err(|e| map_sqlite_error("Prepare list_summaries by owner", e))?;
-                    let rows = stmt
-                        .query_map(params![kind, owner], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, i64>(2)?,
-                                r.get::<_, i64>(3)?,
-                                r.get::<_, String>(4)?,
-                                r.get::<_, i64>(5)?,
-                                r.get::<_, Option<String>>(6)?,
-                                r.get::<_, Option<String>>(7)?,
-                            ))
-                        })
-                        .map_err(|e| map_sqlite_error("Query list_summaries by owner", e))?;
-                    for row in rows {
-                        let (ok, fnm, bs, mc, prev, upd, cid, meta) =
-                            row.map_err(|e| map_sqlite_error("Read summary row", e))?;
-                        results.push(Self::row_to_search_result(
-                            ok,
-                            fnm,
-                            bs,
-                            mc,
-                            prev,
-                            upd,
-                            cid,
-                            meta,
-                            include_metadata,
-                        ));
-                    }
+                let (predicate, contexts) = if owner_filter.is_some() {
+                    (" AND owner_key = ?2", ["Prepare list_summaries by owner", "Query list_summaries by owner", "Read summary row"])
                 } else {
-                    let filter_set: Option<HashSet<String>> = chat_ids.map(|ids| {
-                        ids.into_iter()
-                            .map(|id| strip_jsonl_extension(&id).to_owned())
-                            .collect()
-                    });
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT owner_key, file_name, byte_size, message_count,
-                                    last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw
-                             FROM chats
-                             WHERE kind = ?1
-                             ORDER BY updated_at_ms DESC",
-                        )
-                        .map_err(|e| map_sqlite_error("Prepare list_summaries", e))?;
-                    let rows = stmt
-                        .query_map([kind], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, i64>(2)?,
-                                r.get::<_, i64>(3)?,
-                                r.get::<_, String>(4)?,
-                                r.get::<_, i64>(5)?,
-                                r.get::<_, Option<String>>(6)?,
-                                r.get::<_, Option<String>>(7)?,
-                            ))
-                        })
-                        .map_err(|e| map_sqlite_error("Query list_summaries", e))?;
-                    for row in rows {
-                        let (ok, fnm, bs, mc, prev, upd, cid, meta) =
-                            row.map_err(|e| map_sqlite_error("Read summary row", e))?;
-                        if let Some(ref allowed) = filter_set
-                            && !allowed.contains(&fnm)
-                        {
-                            continue;
+                    ("", ["Prepare list_summaries", "Query list_summaries", "Read summary row"])
+                };
+                let sql = format!("SELECT {CHAT_SUMMARY_COLS} FROM chats WHERE kind = ?1{predicate} ORDER BY updated_at_ms DESC");
+                let args = std::iter::once(kind).chain(owner_filter.as_deref());
+                let allowed: Option<HashSet<&str>> = if owner_filter.is_none() {
+                    chat_ids
+                        .as_ref()
+                        .map(|ids| ids.iter().map(|id| strip_jsonl_extension(id)).collect())
+                } else {
+                    None
+                };
+                let mut stmt = conn
+                    .prepare_cached(&sql)
+                    .map_err(|e| map_sqlite_error(contexts[0], e))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(args), |r| {
+                        if let Some(allowed) = &allowed {
+                            let stem: String = r.get(1)?;
+                            if !allowed.contains(strip_jsonl_extension(&stem)) {
+                                return Ok(None);
+                            }
                         }
-                        results.push(Self::row_to_search_result(
-                            ok,
-                            fnm,
-                            bs,
-                            mc,
-                            prev,
-                            upd,
-                            cid,
-                            meta,
-                            include_metadata,
-                        ));
+                        search_result_from_row(r, include_metadata).map(Some)
+                    })
+                    .map_err(|e| map_sqlite_error(contexts[1], e))?;
+                let mut results = Vec::new();
+                for row in rows {
+                    if let Some(item) = row.map_err(|e| map_sqlite_error(contexts[2], e))? {
+                        results.push(item);
                     }
                 }
                 Ok(results)
@@ -436,7 +474,7 @@ impl SqliteChatRepository {
         max_entries: usize,
         pinned: &[PinnedCharacterChat],
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
-        let mut all = self
+        let all = self
             .list_summaries_internal(
                 "character",
                 character_filter.map(Self::owner_key_for_character),
@@ -453,21 +491,17 @@ impl SqliteChatRepository {
                 )
             })
             .collect();
-        let mut selected = Vec::new();
-        let mut non_pinned_count = 0usize;
-        for item in all.drain(..) {
-            let key = (
-                item.character_name.clone(),
-                strip_jsonl_extension(&item.file_name).to_owned(),
-            );
-            if pinned_keys.contains(&key) {
-                selected.push(item);
-            } else if non_pinned_count < max_entries {
-                non_pinned_count += 1;
-                selected.push(item);
-            }
-        }
-        Ok(selected)
+        Ok(select_recent_with_pinned(
+            all,
+            &pinned_keys,
+            max_entries,
+            |item| {
+                (
+                    item.character_name.clone(),
+                    strip_jsonl_extension(&item.file_name).to_owned(),
+                )
+            },
+        ))
     }
 
     pub(super) async fn list_recent_group_internal(
@@ -477,7 +511,7 @@ impl SqliteChatRepository {
         max_entries: usize,
         pinned: &[PinnedGroupChat],
     ) -> Result<Vec<ChatSearchResult>, DomainError> {
-        let mut all = self
+        let all = self
             .list_summaries_internal(
                 "group",
                 None,
@@ -489,18 +523,12 @@ impl SqliteChatRepository {
             .iter()
             .map(|p| strip_jsonl_extension(&p.chat_id).to_owned())
             .collect();
-        let mut selected = Vec::new();
-        let mut non_pinned_count = 0usize;
-        for item in all.drain(..) {
-            let key = strip_jsonl_extension(&item.file_name).to_owned();
-            if pinned_keys.contains(&key) {
-                selected.push(item);
-            } else if non_pinned_count < max_entries {
-                non_pinned_count += 1;
-                selected.push(item);
-            }
-        }
-        Ok(selected)
+        Ok(select_recent_with_pinned(
+            all,
+            &pinned_keys,
+            max_entries,
+            |item| strip_jsonl_extension(&item.file_name).to_owned(),
+        ))
     }
 
     /// Full-text search across chats using FTS5 trigram index (with LIKE fallback for 1-2 char terms).
@@ -593,45 +621,27 @@ impl SqliteChatRepository {
                 let ids = candidate_ids.unwrap_or_default();
                 let mut results = Vec::new();
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT owner_key, file_name, byte_size, message_count,
-                                last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw
-                         FROM chats
-                         WHERE id = ?1 AND kind = ?2",
-                    )
+                    .prepare_cached(&format!("SELECT {CHAT_SUMMARY_COLS} FROM chats WHERE id = ?1 AND kind = ?2"))
                     .map_err(|e| map_sqlite_error("Prepare matched chat summary", e))?;
                 for chat_id in ids {
                     let row = stmt
-                        .query_row(params![chat_id, kind], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, i64>(2)?,
-                                r.get::<_, i64>(3)?,
-                                r.get::<_, String>(4)?,
-                                r.get::<_, i64>(5)?,
-                                r.get::<_, Option<String>>(6)?,
-                                r.get::<_, Option<String>>(7)?,
-                            ))
-                        })
+                        .query_row(params![chat_id, kind], |r| search_result_from_row(r, false))
                         .optional()
                         .map_err(|e| map_sqlite_error("Query matched chat summary", e))?;
-                    let Some((ok, fnm, bs, mc, prev, upd, cid, meta)) = row else {
+                    let Some(item) = row else {
                         continue;
                     };
                     if let Some(ref filter) = owner_filter
-                        && &ok != filter
+                        && &item.character_name != filter
                     {
                         continue;
                     }
                     if let Some(ref allowed) = allowed_set
-                        && !allowed.contains(&fnm)
+                        && !allowed.contains(strip_jsonl_extension(&item.file_name))
                     {
                         continue;
                     }
-                    results.push(Self::row_to_search_result(
-                        ok, fnm, bs, mc, prev, upd, cid, meta, false,
-                    ));
+                    results.push(item);
                 }
                 results.sort_by_key(|r| Reverse(r.date));
                 Ok(results)
@@ -648,20 +658,16 @@ impl SqliteChatRepository {
     ) -> Result<ChatPayloadTail, DomainError> {
         self.library
             .read_async(move |conn| {
-                let row: Option<(i64, String, i64, i64)> = conn
-                    .query_row(
-                        "SELECT id, header_raw, byte_size, revision FROM chats
-                         WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-                        params![kind, owner_key, stem],
+                let (chat_id, header, byte_size, revision): (i64, String, i64, i64) =
+                    require_chat_row(
+                        conn,
+                        kind,
+                        &owner_key,
+                        &stem,
+                        "id, header_raw, byte_size, revision",
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Query chat for tail_lines", e))?;
-                let Some((chat_id, header, byte_size, revision)) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Chat not found: {kind}/{owner_key}/{stem}"
-                    )));
-                };
+                        "Query chat for tail_lines",
+                    )?;
 
                 if max_lines == 0 {
                     let count: i64 = conn
@@ -726,20 +732,15 @@ impl SqliteChatRepository {
     ) -> Result<ChatPayloadChunk, DomainError> {
         self.library
             .read_async(move |conn| {
-                let row: Option<(i64, i64, i64)> = conn
-                    .query_row(
-                        "SELECT id, byte_size, revision FROM chats
-                         WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-                        params![kind, owner_key, stem],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Query chat for before_lines", e))?;
-                let Some((chat_id, byte_size, revision)) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Chat not found: {kind}/{owner_key}/{stem}"
-                    )));
-                };
+                let (chat_id, byte_size, revision): (i64, i64, i64) = require_chat_row(
+                    conn,
+                    kind,
+                    &owner_key,
+                    &stem,
+                    "id, byte_size, revision",
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    "Query chat for before_lines",
+                )?;
 
                 if cursor.size != byte_size.max(0) as u64 || cursor.modified_millis != revision {
                     return Err(DomainError::InvalidData(
@@ -810,19 +811,15 @@ impl SqliteChatRepository {
 
         self.library
             .read_async(move |conn| {
-                let chat_id: Option<i64> = conn
-                    .query_row(
-                        "SELECT id FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-                        params![kind, owner_key, stem],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Lookup chat for locate", e))?;
-                let Some(chat_id) = chat_id else {
-                    return Err(DomainError::NotFound(format!(
-                        "Chat not found: {kind}/{owner_key}/{stem}"
-                    )));
-                };
+                let chat_id: i64 = require_chat_row(
+                    conn,
+                    kind,
+                    &owner_key,
+                    &stem,
+                    "id",
+                    |r| r.get(0),
+                    "Lookup chat for locate",
+                )?;
 
                 let mut stmt = conn
                     .prepare_cached(
@@ -880,20 +877,15 @@ impl SqliteChatRepository {
         let indices = indices.to_vec();
         self.library
             .read_async(move |conn| {
-                let row: Option<(i64, i64)> = conn
-                    .query_row(
-                        "SELECT id, message_count FROM chats
-                         WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-                        params![kind, owner_key, stem],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Lookup chat for read_messages", e))?;
-                let Some((chat_id, total_messages)) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Chat not found: {kind}/{owner_key}/{stem}"
-                    )));
-                };
+                let (chat_id, total_messages): (i64, i64) = require_chat_row(
+                    conn,
+                    kind,
+                    &owner_key,
+                    &stem,
+                    "id, message_count",
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "Lookup chat for read_messages",
+                )?;
 
                 let mut stmt = conn
                     .prepare_cached(
@@ -956,20 +948,15 @@ impl SqliteChatRepository {
 
         self.library
             .read_async(move |conn| {
-                let row: Option<(i64, i64)> = conn
-                    .query_row(
-                        "SELECT id, message_count FROM chats
-                         WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-                        params![kind, owner_key, stem],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Lookup chat for message search", e))?;
-                let Some((chat_id, total_count)) = row else {
-                    return Err(DomainError::NotFound(format!(
-                        "Chat not found: {kind}/{owner_key}/{stem}"
-                    )));
-                };
+                let (chat_id, total_count): (i64, i64) = require_chat_row(
+                    conn,
+                    kind,
+                    &owner_key,
+                    &stem,
+                    "id, message_count",
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "Lookup chat for message search",
+                )?;
 
                 let total = total_count.max(0) as usize;
                 let mut start_idx = filters.as_ref().and_then(|f| f.start_index).unwrap_or(0);
@@ -1138,8 +1125,8 @@ impl SqliteChatRepository {
         namespace: &str,
         key: &str,
     ) -> Result<Box<RawValue>, DomainError> {
-        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
-        let k = validate_chat_store_part(key, "key")?.to_owned();
+        let ns = validate_store_identifier(namespace, "chat", "namespace")?.to_owned();
+        let k = validate_store_identifier(key, "chat", "key")?.to_owned();
         self.library
             .read_async(move |conn| {
                 let (store_owner_key, owner_id) =
@@ -1174,8 +1161,8 @@ impl SqliteChatRepository {
         key: &str,
         value_json: &str,
     ) -> Result<(), DomainError> {
-        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
-        let k = validate_chat_store_part(key, "key")?.to_owned();
+        let ns = validate_store_identifier(namespace, "chat", "namespace")?.to_owned();
+        let k = validate_store_identifier(key, "chat", "key")?.to_owned();
         extension_store_json::validate(value_json.as_bytes())
             .map_err(|e| DomainError::InvalidData(format!("Invalid chat store JSON: {e}")))?;
         let val = value_json.to_owned();
@@ -1204,8 +1191,8 @@ impl SqliteChatRepository {
         key: &str,
         value_json: &str,
     ) -> Result<(), DomainError> {
-        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
-        let k = validate_chat_store_part(key, "key")?.to_owned();
+        let ns = validate_store_identifier(namespace, "chat", "namespace")?.to_owned();
+        let k = validate_store_identifier(key, "chat", "key")?.to_owned();
         extension_store_json::validate(value_json.as_bytes())
             .map_err(|e| DomainError::InvalidData(format!("Invalid chat store patch JSON: {e}")))?;
         let patch = value_json.to_owned();
@@ -1250,9 +1237,9 @@ impl SqliteChatRepository {
         key: &str,
         new_key: &str,
     ) -> Result<(), DomainError> {
-        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
-        let from = validate_chat_store_part(key, "key")?.to_owned();
-        let to = validate_chat_store_part(new_key, "newKey")?.to_owned();
+        let ns = validate_store_identifier(namespace, "chat", "namespace")?.to_owned();
+        let from = validate_store_identifier(key, "chat", "key")?.to_owned();
+        let to = validate_store_identifier(new_key, "chat", "newKey")?.to_owned();
         if from == to {
             return Ok(());
         }
@@ -1300,8 +1287,8 @@ impl SqliteChatRepository {
         namespace: &str,
         key: &str,
     ) -> Result<(), DomainError> {
-        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
-        let k = validate_chat_store_part(key, "key")?.to_owned();
+        let ns = validate_store_identifier(namespace, "chat", "namespace")?.to_owned();
+        let k = validate_store_identifier(key, "chat", "key")?.to_owned();
         self.library
             .tx_async(move |tx| {
                 let (store_owner_key, owner_id) =
@@ -1330,7 +1317,7 @@ impl SqliteChatRepository {
         stem: String,
         namespace: &str,
     ) -> Result<Vec<String>, DomainError> {
-        let ns = validate_chat_store_part(namespace, "namespace")?.to_owned();
+        let ns = validate_store_identifier(namespace, "chat", "namespace")?.to_owned();
         self.library
             .read_async(move |conn| {
                 let (store_owner_key, owner_id) =
@@ -1536,21 +1523,6 @@ pub(super) fn next_unique_chat_stem(
         candidate = format!("{base} ({counter})");
         counter += 1;
     }
-}
-
-fn validate_chat_store_part<'a>(raw: &'a str, label: &str) -> Result<&'a str, DomainError> {
-    let value = raw.trim();
-    if value.is_empty()
-        || value.starts_with('.')
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-    {
-        return Err(DomainError::InvalidData(format!(
-            "Invalid chat store {label}: use [A-Za-z0-9_.-], without a leading dot"
-        )));
-    }
-    Ok(value)
 }
 
 fn bigram_tokens(value: &str, limit: usize) -> Vec<String> {

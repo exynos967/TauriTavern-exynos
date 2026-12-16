@@ -1,11 +1,14 @@
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::fs;
 
-use tt_adapter_storage_core::sqlite::map_sqlite_error;
-use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
+use tt_adapter_storage_core::sqlite::rusqlite::params;
+use tt_adapter_storage_core::sqlite::{exec, exec_or_not_found, query_optional, query_vec};
 use tt_domain::errors::DomainError;
 use tt_domain::models::agent::profile::ResolvedAgentProfile;
 use tt_domain::models::agent::{
@@ -15,7 +18,138 @@ use tt_domain::models::agent::{
 use tt_ports::repositories::workspace_repository::WorkspaceRepository;
 use tt_ports::workspace_fs::WorkspaceFs;
 
-use super::{SqliteAgentRepository, validate_segment, validate_workspace_root_path};
+use super::{
+    SqliteAgentRepository, ensure_run_exists, read_run_json_column, validate_segment,
+    validate_workspace_root_path,
+};
+
+struct RunChildTable {
+    table: &'static str,
+    id_col: &'static str,
+    label: &'static str,
+}
+
+const INVOCATION_TABLE: RunChildTable = RunChildTable {
+    table: "agent_run_invocations",
+    id_col: "invocation_id",
+    label: "agent invocation",
+};
+
+const TASK_TABLE: RunChildTable = RunChildTable {
+    table: "agent_run_tasks",
+    id_col: "task_id",
+    label: "agent task",
+};
+
+impl SqliteAgentRepository {
+    async fn save_run_child<T: Serialize>(
+        &self,
+        spec: &'static RunChildTable,
+        run_id: &str,
+        child_id: &str,
+        value: &T,
+    ) -> Result<(), DomainError> {
+        validate_segment(run_id, "run_id")?;
+        validate_segment(child_id, spec.id_col)?;
+        let rid = run_id.to_owned();
+        let cid = child_id.to_owned();
+        let raw_json = serde_json::to_string(value).map_err(|e| {
+            DomainError::InvalidData(format!("Failed to serialize {}: {e}", spec.label))
+        })?;
+        self.library
+            .write_async(move |conn| {
+                ensure_run_exists(conn, &rid)?;
+                let sql = format!(
+                    "INSERT OR REPLACE INTO {} (run_id, {}, raw_json) VALUES (?1, ?2, ?3)",
+                    spec.table, spec.id_col
+                );
+                exec(
+                    conn,
+                    &sql,
+                    params![rid, cid, raw_json],
+                    &format!("Save {}", spec.table),
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn try_load_run_child<T: DeserializeOwned + Send + 'static>(
+        &self,
+        spec: &'static RunChildTable,
+        run_id: &str,
+        child_id: &str,
+    ) -> Result<Option<T>, DomainError> {
+        validate_segment(run_id, "run_id")?;
+        validate_segment(child_id, spec.id_col)?;
+        let rid = run_id.to_owned();
+        let cid = child_id.to_owned();
+        self.library
+            .read_async(move |conn| {
+                ensure_run_exists(conn, &rid)?;
+                let sql = format!(
+                    "SELECT raw_json FROM {} WHERE run_id = ?1 AND {} = ?2",
+                    spec.table, spec.id_col
+                );
+                let raw: Option<String> = query_optional(
+                    conn,
+                    &sql,
+                    params![&rid, &cid],
+                    |r| r.get(0),
+                    &format!("Load {}", spec.table),
+                )?;
+                raw.map(|json| {
+                    serde_json::from_str(&json).map_err(|error| {
+                        DomainError::InvalidData(format!(
+                            "Invalid {} {rid}/{cid}: {error}",
+                            spec.label
+                        ))
+                    })
+                })
+                .transpose()
+            })
+            .await
+    }
+
+    async fn list_run_children<T: DeserializeOwned + Send + 'static>(
+        &self,
+        spec: &'static RunChildTable,
+        run_id: &str,
+        cmp: fn(&T, &T) -> Ordering,
+    ) -> Result<Vec<T>, DomainError> {
+        validate_segment(run_id, "run_id")?;
+        let rid = run_id.to_owned();
+        self.library
+            .read_async(move |conn| {
+                ensure_run_exists(conn, &rid)?;
+                let sql = format!("SELECT raw_json FROM {} WHERE run_id = ?1", spec.table);
+                let prepare_ctx = format!("Prepare list {}", spec.table);
+                let query_ctx = format!("Query list {}", spec.table);
+                let read_ctx = format!("Read {} row", spec.label);
+                let rows = query_vec(
+                    conn,
+                    &sql,
+                    [&rid],
+                    |r| r.get::<_, String>(0),
+                    [&prepare_ctx, &query_ctx, &read_ctx],
+                )?;
+                let mut items = rows
+                    .into_iter()
+                    .map(|raw| {
+                        serde_json::from_str(&raw).map_err(|error| {
+                            DomainError::InvalidData(format!(
+                                "Invalid {} in {rid}: {error}",
+                                spec.label
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<T>, DomainError>>()?;
+                items.sort_by(cmp);
+                Ok(items)
+            })
+            .await
+    }
+}
 
 #[async_trait]
 impl WorkspaceRepository for SqliteAgentRepository {
@@ -96,19 +230,16 @@ impl WorkspaceRepository for SqliteAgentRepository {
 
         self.library
             .write_async(move |conn| {
-                let updated = conn
-                    .execute(
-                        "UPDATE agent_runs
-                         SET manifest_json = ?1,
-                             input_persist_json = ?2
-                         WHERE run_id = ?3",
-                        params![manifest_json, persist_json, rid],
-                    )
-                    .map_err(|e| map_sqlite_error("Initialize agent_run metadata", e))?;
-                if updated == 0 {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
-                Ok(())
+                exec_or_not_found(
+                    conn,
+                    "UPDATE agent_runs
+                     SET manifest_json = ?1,
+                         input_persist_json = ?2
+                     WHERE run_id = ?3",
+                    params![manifest_json, persist_json, &rid],
+                    "Initialize agent_run metadata",
+                    || format!("Agent run not found: {rid}"),
+                )
             })
             .await
     }
@@ -118,24 +249,9 @@ impl WorkspaceRepository for SqliteAgentRepository {
         let rid = run_id.to_owned();
         self.library
             .read_async(move |conn| {
-                let raw: Option<Option<String>> = conn
-                    .query_row(
-                        "SELECT manifest_json FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load agent_run manifest", e))?;
-                let Some(Some(raw)) = raw else {
-                    return Err(DomainError::NotFound(format!(
-                        "Workspace manifest not found for run {rid}"
-                    )));
-                };
-                serde_json::from_str(&raw).map_err(|error| {
-                    DomainError::InvalidData(format!(
-                        "Invalid workspace manifest for run {rid}: {error}"
-                    ))
-                })
+                read_run_json_column(conn, "manifest_json", &rid, "workspace manifest")?.ok_or_else(
+                    || DomainError::NotFound(format!("Workspace manifest not found for run {rid}")),
+                )
             })
             .await
     }
@@ -157,33 +273,13 @@ impl WorkspaceRepository for SqliteAgentRepository {
     }
 
     async fn save_invocation(&self, invocation: &AgentInvocation) -> Result<(), DomainError> {
-        validate_segment(&invocation.run_id, "run_id")?;
-        validate_segment(&invocation.id, "invocation_id")?;
-        let rid = invocation.run_id.clone();
-        let inv_id = invocation.id.clone();
-        let raw_json = serde_json::to_string(invocation).map_err(|e| {
-            DomainError::InvalidData(format!("Failed to serialize agent invocation: {e}"))
-        })?;
-        self.library
-            .write_async(move |conn| {
-                let exists: Option<i64> = conn
-                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
-                if exists.is_none() {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
-                conn.execute(
-                    "INSERT OR REPLACE INTO agent_run_invocations (run_id, invocation_id, raw_json)
-                     VALUES (?1, ?2, ?3)",
-                    params![rid, inv_id, raw_json],
-                )
-                .map_err(|e| map_sqlite_error("Save agent_run_invocation", e))?;
-                Ok(())
-            })
-            .await
+        self.save_run_child(
+            &INVOCATION_TABLE,
+            &invocation.run_id,
+            &invocation.id,
+            invocation,
+        )
+        .await
     }
 
     async fn load_invocation(
@@ -205,184 +301,46 @@ impl WorkspaceRepository for SqliteAgentRepository {
         run_id: &str,
         invocation_id: &str,
     ) -> Result<Option<AgentInvocation>, DomainError> {
-        validate_segment(run_id, "run_id")?;
-        validate_segment(invocation_id, "invocation_id")?;
-        let rid = run_id.to_owned();
-        let inv_id = invocation_id.to_owned();
-        self.library
-            .read_async(move |conn| {
-                let exists: Option<i64> = conn
-                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
-                if exists.is_none() {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT raw_json FROM agent_run_invocations
-                         WHERE run_id = ?1 AND invocation_id = ?2",
-                        params![rid, inv_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load agent_run_invocation", e))?;
-                raw.map(|json| {
-                    serde_json::from_str(&json).map_err(|error| {
-                        DomainError::InvalidData(format!(
-                            "Invalid agent invocation {rid}/{inv_id}: {error}"
-                        ))
-                    })
-                })
-                .transpose()
-            })
+        self.try_load_run_child(&INVOCATION_TABLE, run_id, invocation_id)
             .await
     }
 
     async fn list_invocations(&self, run_id: &str) -> Result<Vec<AgentInvocation>, DomainError> {
-        validate_segment(run_id, "run_id")?;
-        let rid = run_id.to_owned();
-        self.library
-            .read_async(move |conn| {
-                let exists: Option<i64> = conn
-                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
-                if exists.is_none() {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
-                let mut stmt = conn
-                    .prepare_cached("SELECT raw_json FROM agent_run_invocations WHERE run_id = ?1")
-                    .map_err(|e| map_sqlite_error("Prepare list agent_run_invocations", e))?;
-                let rows = stmt
-                    .query_map([&rid], |r| r.get::<_, String>(0))
-                    .map_err(|e| map_sqlite_error("Query list agent_run_invocations", e))?;
-                let mut invocations = Vec::new();
-                for row in rows {
-                    let raw = row.map_err(|e| map_sqlite_error("Read invocation row", e))?;
-                    let inv: AgentInvocation = serde_json::from_str(&raw).map_err(|error| {
-                        DomainError::InvalidData(format!(
-                            "Invalid agent invocation in {rid}: {error}"
-                        ))
-                    })?;
-                    invocations.push(inv);
-                }
-                invocations.sort_by(|left, right| {
-                    left.created_at
-                        .cmp(&right.created_at)
-                        .then_with(|| left.id.cmp(&right.id))
-                });
-                Ok(invocations)
-            })
-            .await
+        self.list_run_children(
+            &INVOCATION_TABLE,
+            run_id,
+            |left: &AgentInvocation, right: &AgentInvocation| {
+                left.created_at
+                    .cmp(&right.created_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            },
+        )
+        .await
     }
 
     async fn save_task(&self, task: &AgentTaskRecord) -> Result<(), DomainError> {
-        validate_segment(&task.run_id, "run_id")?;
-        validate_segment(&task.id, "task_id")?;
-        let rid = task.run_id.clone();
-        let tid = task.id.clone();
-        let raw_json = serde_json::to_string(task).map_err(|e| {
-            DomainError::InvalidData(format!("Failed to serialize agent task: {e}"))
-        })?;
-        self.library
-            .write_async(move |conn| {
-                let exists: Option<i64> = conn
-                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
-                if exists.is_none() {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
-                conn.execute(
-                    "INSERT OR REPLACE INTO agent_run_tasks (run_id, task_id, raw_json)
-                     VALUES (?1, ?2, ?3)",
-                    params![rid, tid, raw_json],
-                )
-                .map_err(|e| map_sqlite_error("Save agent_run_task", e))?;
-                Ok(())
-            })
+        self.save_run_child(&TASK_TABLE, &task.run_id, &task.id, task)
             .await
     }
 
     async fn load_task(&self, run_id: &str, task_id: &str) -> Result<AgentTaskRecord, DomainError> {
-        validate_segment(run_id, "run_id")?;
-        validate_segment(task_id, "task_id")?;
-        let rid = run_id.to_owned();
-        let tid = task_id.to_owned();
-        self.library
-            .read_async(move |conn| {
-                let exists: Option<i64> = conn
-                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
-                if exists.is_none() {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT raw_json FROM agent_run_tasks
-                         WHERE run_id = ?1 AND task_id = ?2",
-                        params![rid, tid],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load agent_run_task", e))?;
-                let Some(raw) = raw else {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent task not found: {rid}/{tid}"
-                    )));
-                };
-                serde_json::from_str(&raw).map_err(|error| {
-                    DomainError::InvalidData(format!("Invalid agent task {rid}/{tid}: {error}"))
-                })
+        self.try_load_run_child(&TASK_TABLE, run_id, task_id)
+            .await?
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("Agent task not found: {run_id}/{task_id}"))
             })
-            .await
     }
 
     async fn list_tasks(&self, run_id: &str) -> Result<Vec<AgentTaskRecord>, DomainError> {
-        validate_segment(run_id, "run_id")?;
-        let rid = run_id.to_owned();
-        self.library
-            .read_async(move |conn| {
-                let exists: Option<i64> = conn
-                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
-                if exists.is_none() {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
-                let mut stmt = conn
-                    .prepare_cached("SELECT raw_json FROM agent_run_tasks WHERE run_id = ?1")
-                    .map_err(|e| map_sqlite_error("Prepare list agent_run_tasks", e))?;
-                let rows = stmt
-                    .query_map([&rid], |r| r.get::<_, String>(0))
-                    .map_err(|e| map_sqlite_error("Query list agent_run_tasks", e))?;
-                let mut tasks = Vec::new();
-                for row in rows {
-                    let raw = row.map_err(|e| map_sqlite_error("Read task row", e))?;
-                    let task: AgentTaskRecord = serde_json::from_str(&raw).map_err(|error| {
-                        DomainError::InvalidData(format!("Invalid agent task in {rid}: {error}"))
-                    })?;
-                    tasks.push(task);
-                }
-                tasks.sort_by(|left, right| {
-                    left.created_at
-                        .cmp(&right.created_at)
-                        .then_with(|| left.id.cmp(&right.id))
-                });
-                Ok(tasks)
-            })
-            .await
+        self.list_run_children(
+            &TASK_TABLE,
+            run_id,
+            |left: &AgentTaskRecord, right: &AgentTaskRecord| {
+                left.created_at
+                    .cmp(&right.created_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            },
+        )
+        .await
     }
 }

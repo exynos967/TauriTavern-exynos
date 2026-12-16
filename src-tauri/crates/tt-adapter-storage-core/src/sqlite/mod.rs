@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use rusqlite;
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior,
+};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 use tt_domain::errors::DomainError;
 use tt_ports::database::{
@@ -25,6 +27,90 @@ const DEFAULT_WAL_AUTOCHECKPOINT: i64 = 1_000;
 
 pub fn map_sqlite_error(context: &str, error: rusqlite::Error) -> DomainError {
     DomainError::InternalError(format!("{}: {}", context, error))
+}
+
+pub fn query_optional<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    map: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    context: &str,
+) -> Result<Option<T>, DomainError> {
+    conn.query_row(sql, params, map)
+        .optional()
+        .map_err(|e| map_sqlite_error(context, e))
+}
+
+/// Only use for fixed SQL shapes. Runtime values belong in bound parameters.
+pub fn query_vec<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    [prepare, query, read]: [&str; 3],
+) -> Result<Vec<T>, DomainError> {
+    let mut stmt = conn
+        .prepare_cached(sql)
+        .map_err(|e| map_sqlite_error(prepare, e))?;
+    let rows = stmt
+        .query_map(params, map)
+        .map_err(|e| map_sqlite_error(query, e))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| map_sqlite_error(read, e))
+}
+
+pub fn exec(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    context: &str,
+) -> Result<usize, DomainError> {
+    conn.execute(sql, params)
+        .map_err(|e| map_sqlite_error(context, e))
+}
+
+pub fn exec_or_not_found(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    context: &str,
+    missing: impl FnOnce() -> String,
+) -> Result<(), DomainError> {
+    if exec(conn, sql, params, context)? == 0 {
+        return Err(DomainError::NotFound(missing()));
+    }
+    Ok(())
+}
+
+pub fn set_meta_in_tx(
+    conn: &Connection,
+    key: &str,
+    value: &str,
+    context: &str,
+) -> Result<(), DomainError> {
+    exec(
+        conn,
+        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+        [key, value],
+        context,
+    )?;
+    Ok(())
+}
+
+pub fn mark_migration_completed_in_tx(tx: &Transaction<'_>) -> Result<(), DomainError> {
+    set_meta_in_tx(
+        tx,
+        migration::META_FLAT_MIGRATION_STATE,
+        migration::MIGRATION_STATE_COMPLETED,
+        "Record migration completion state",
+    )?;
+    exec(
+        tx,
+        "DELETE FROM schema_meta WHERE key = ?1",
+        [migration::META_FLAT_MIGRATION_PENDING_CLEANUP],
+        "Clear pending migration cleanup manifest",
+    )?;
+    Ok(())
 }
 
 pub fn now_epoch_ms() -> i64 {
@@ -731,6 +817,49 @@ impl SqliteLibrary {
         })
     }
 
+    pub async fn read_raw_json_async(
+        self: &Arc<Self>,
+        sql: &'static str,
+        key: &str,
+        context: &'static str,
+    ) -> Result<Option<String>, DomainError> {
+        let key = key.to_owned();
+        self.read_async(move |conn| query_optional(conn, sql, [key], |r| r.get(0), context))
+            .await
+    }
+
+    pub async fn upsert_raw_json_async(
+        self: &Arc<Self>,
+        sql: &'static str,
+        key: String,
+        raw_json: String,
+        context: &'static str,
+    ) -> Result<(), DomainError> {
+        let now = now_epoch_ms();
+        self.write_async(move |conn| {
+            exec(conn, sql, rusqlite::params![key, raw_json, now], context)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_row_async(
+        self: &Arc<Self>,
+        sql: &'static str,
+        key: String,
+        context: &'static str,
+        missing: Option<String>,
+    ) -> Result<(), DomainError> {
+        self.write_async(move |conn| {
+            if let Some(message) = missing {
+                return exec_or_not_found(conn, sql, [key], context, || message);
+            }
+            exec(conn, sql, [key], context)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn read_async<T, F>(self: &Arc<Self>, f: F) -> Result<T, DomainError>
     where
         T: Send + 'static,
@@ -898,14 +1027,7 @@ impl SqliteLibrary {
 
     /// Writes a value into `schema_meta`.
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), DomainError> {
-        self.with_write(|conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-                [key, value],
-            )
-            .map_err(|error| map_sqlite_error("Failed to write schema_meta", error))?;
-            Ok(())
-        })
+        self.with_write(|conn| set_meta_in_tx(conn, key, value, "Failed to write schema_meta"))
     }
 
     /// Flushes all WAL frames back into `library.db` and truncates the WAL file.

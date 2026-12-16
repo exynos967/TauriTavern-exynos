@@ -1,10 +1,9 @@
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use tokio::fs;
 
 use tt_adapter_storage_core::sqlite::rusqlite::params;
-use tt_adapter_storage_core::sqlite::{map_sqlite_error, now_epoch_ms};
+use tt_adapter_storage_core::sqlite::{exec, now_epoch_ms, query_vec};
 use tt_domain::errors::DomainError;
 use tt_ports::repositories::agent_workspace_lifecycle_repository::{
     AgentChatWorkspaceDeletion, AgentPersistentStatePrune, AgentPersistentStatePruneRequest,
@@ -12,7 +11,7 @@ use tt_ports::repositories::agent_workspace_lifecycle_repository::{
 };
 
 use super::SqliteAgentRepository;
-use super::fs_tree::copy_directory_contents;
+use super::fs_tree::{copy_directory_contents, inspect_optional_dir, remove_optional_dir};
 use super::validate_segment;
 
 #[async_trait]
@@ -36,15 +35,16 @@ impl AgentWorkspaceLifecycleRepository for SqliteAgentRepository {
         let now = now_epoch_ms();
         self.library
             .tx_async(move |tx| {
-                tx.execute(
+                exec(
+                    tx,
                     "INSERT OR REPLACE INTO agent_persistent_state_manifests
                         (workspace_key, state_id, raw_json, updated_at_ms)
                      SELECT ?1, state_id, raw_json, ?2
                      FROM agent_persistent_state_manifests
                      WHERE workspace_key = ?3",
                     params![dst_key, now, src_key],
-                )
-                .map_err(|e| map_sqlite_error("Copy agent_persistent_state_manifests", e))?;
+                    "Copy agent_persistent_state_manifests",
+                )?;
                 Ok(())
             })
             .await
@@ -61,65 +61,38 @@ impl AgentWorkspaceLifecycleRepository for SqliteAgentRepository {
         let (run_ids, db_removed) = self
             .library
             .tx_async(move |tx| {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT run_id FROM agent_runs
-                         WHERE scope_kind = 'chat' AND scope_id = ?1
-                         ORDER BY run_id ASC",
-                    )
-                    .map_err(|e| map_sqlite_error("List chat workspace run_ids", e))?;
-                let run_ids = stmt
-                    .query_map([&wid], |r| r.get::<_, String>(0))
-                    .map_err(|e| map_sqlite_error("Query chat workspace run_ids", e))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| map_sqlite_error("Read chat workspace run_id", e))?;
-                drop(stmt);
+                let run_ids = query_vec(
+                    tx,
+                    "SELECT run_id FROM agent_runs
+                     WHERE scope_kind = 'chat' AND scope_id = ?1
+                     ORDER BY run_id ASC",
+                    [&wid],
+                    |r| r.get::<_, String>(0),
+                    [
+                        "List chat workspace run_ids",
+                        "Query chat workspace run_ids",
+                        "Read chat workspace run_id",
+                    ],
+                )?;
 
-                let deleted_runs = tx
-                    .execute(
-                        "DELETE FROM agent_runs WHERE scope_kind = 'chat' AND scope_id = ?1",
-                        [&wid],
-                    )
-                    .map_err(|e| map_sqlite_error("Delete chat workspace agent_runs", e))?;
-                let deleted_manifests = tx
-                    .execute(
-                        "DELETE FROM agent_persistent_state_manifests WHERE workspace_key = ?1",
-                        [&wid],
-                    )
-                    .map_err(|e| {
-                        map_sqlite_error("Delete chat workspace persistent manifests", e)
-                    })?;
+                let deleted_runs = exec(
+                    tx,
+                    "DELETE FROM agent_runs WHERE scope_kind = 'chat' AND scope_id = ?1",
+                    [&wid],
+                    "Delete chat workspace agent_runs",
+                )?;
+                let deleted_manifests = exec(
+                    tx,
+                    "DELETE FROM agent_persistent_state_manifests WHERE workspace_key = ?1",
+                    [&wid],
+                    "Delete chat workspace persistent manifests",
+                )?;
 
                 Ok((run_ids, deleted_runs > 0 || deleted_manifests > 0))
             })
             .await?;
 
-        let disk_removed = match fs::symlink_metadata(&chat_dir).await {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                return Err(DomainError::InvalidData(format!(
-                    "Agent chat workspace is not a directory: {}",
-                    chat_dir.display()
-                )));
-            }
-            Ok(_) => {
-                fs::remove_dir_all(&chat_dir).await.map_err(|error| {
-                    DomainError::InternalError(format!(
-                        "Failed to delete agent chat workspace {}: {}",
-                        chat_dir.display(),
-                        error
-                    ))
-                })?;
-                true
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => {
-                return Err(DomainError::InternalError(format!(
-                    "Failed to inspect agent chat workspace {}: {}",
-                    chat_dir.display(),
-                    error
-                )));
-            }
-        };
+        let disk_removed = remove_optional_dir(&chat_dir, "Agent chat workspace").await?;
 
         Ok(AgentChatWorkspaceDeletion {
             workspace_id: workspace_id.to_owned(),
@@ -152,71 +125,33 @@ impl AgentWorkspaceLifecycleRepository for SqliteAgentRepository {
         }
 
         let states_dir = self.chat_dir(workspace_id)?.join("persistent-states");
-        let states_dir_exists = match fs::symlink_metadata(&states_dir).await {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                return Err(DomainError::InvalidData(format!(
-                    "Persistent states path is not a directory: {}",
-                    states_dir.display()
-                )));
-            }
-            Ok(_) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => {
-                return Err(DomainError::InternalError(format!(
-                    "Failed to inspect persistent states directory {}: {}",
-                    states_dir.display(),
-                    error
-                )));
-            }
-        };
+        let states_dir_exists =
+            inspect_optional_dir(&states_dir, "Persistent states directory").await?;
 
         let mut removed_state_ids = Vec::new();
         for state_id in candidates {
             if retained.contains(state_id) {
                 continue;
             }
-            let mut removed_any = false;
-            if states_dir_exists {
+            let removed_any = if states_dir_exists {
                 let state_dir = self.persistent_state_dir(workspace_id, state_id)?;
-                match fs::symlink_metadata(&state_dir).await {
-                    Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                        return Err(DomainError::InvalidData(format!(
-                            "Persistent state path is not a directory: {}",
-                            state_dir.display()
-                        )));
-                    }
-                    Ok(_) => {
-                        fs::remove_dir_all(&state_dir).await.map_err(|error| {
-                            DomainError::InternalError(format!(
-                                "Failed to delete persistent state {}: {}",
-                                state_dir.display(),
-                                error
-                            ))
-                        })?;
-                        removed_any = true;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(DomainError::InternalError(format!(
-                            "Failed to inspect persistent state {}: {}",
-                            state_dir.display(),
-                            error
-                        )));
-                    }
-                }
-            }
+                remove_optional_dir(&state_dir, "Persistent state").await?
+            } else {
+                false
+            };
 
             let wid = workspace_id.to_owned();
             let sid = state_id.to_owned();
             let db_deleted: usize = self
                 .library
                 .write_async(move |conn| {
-                    conn.execute(
+                    exec(
+                        conn,
                         "DELETE FROM agent_persistent_state_manifests
                          WHERE workspace_key = ?1 AND state_id = ?2",
                         params![wid, sid],
+                        "Delete pruned persistent state manifest",
                     )
-                    .map_err(|e| map_sqlite_error("Delete pruned persistent state manifest", e))
                 })
                 .await?;
             if removed_any || db_deleted > 0 {

@@ -19,7 +19,4 @@ pub trait GroupRepository: Send + Sync {
 
     /// Delete a group by ID
     async fn delete_group(&self, id: &str) -> Result<(), DomainError>;
-
-    /// Clear the group cache (if implemented)
-    async fn clear_cache(&self) -> Result<(), DomainError>;
 }

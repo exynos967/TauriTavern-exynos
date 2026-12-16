@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use tokio::fs;
@@ -28,32 +28,92 @@ pub(super) fn should_skip_platform_metadata_file(
     )))
 }
 
+async fn inspect_optional_dir_with_io(
+    path: &Path,
+    label: &str,
+    map_io: impl FnOnce(std::io::Error) -> DomainError,
+) -> Result<bool, DomainError> {
+    let metadata = match fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(map_io(error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(DomainError::InvalidData(format!(
+            "{label} targets a symlink: {}",
+            path.display()
+        )));
+    }
+    if !metadata.is_dir() {
+        return Err(DomainError::InvalidData(format!(
+            "{label} is not a directory: {}",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
+pub(super) async fn inspect_optional_dir(path: &Path, label: &str) -> Result<bool, DomainError> {
+    inspect_optional_dir_with_io(path, label, |error| {
+        DomainError::InternalError(format!(
+            "Failed to inspect {label} {}: {error}",
+            path.display()
+        ))
+    })
+    .await
+}
+
+pub(super) async fn remove_optional_dir_with_io(
+    path: &Path,
+    label: &str,
+    map_io: impl Fn(&'static str, std::io::Error) -> DomainError,
+) -> Result<bool, DomainError> {
+    if !inspect_optional_dir_with_io(path, label, |error| map_io("inspect", error)).await? {
+        return Ok(false);
+    }
+    match fs::remove_dir_all(path).await {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(map_io("delete", error)),
+    }
+}
+
+pub(super) async fn remove_optional_dir(path: &Path, label: &str) -> Result<bool, DomainError> {
+    remove_optional_dir_with_io(path, label, |op, error| {
+        DomainError::InternalError(format!(
+            "Failed to {op} {label} {}: {error}",
+            path.display()
+        ))
+    })
+    .await
+}
+
+pub(super) async fn sorted_dir_children(
+    dir: &Path,
+    label: &str,
+) -> Result<Vec<PathBuf>, DomainError> {
+    let mut children = fs::read_dir(dir).await.map_err(|error| {
+        DomainError::InternalError(format!("Failed to read {label} {}: {error}", dir.display()))
+    })?;
+    let mut child_paths = Vec::new();
+    while let Some(entry) = children.next_entry().await.map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to read {label} entry {}: {error}",
+            dir.display()
+        ))
+    })? {
+        child_paths.push(entry.path());
+    }
+    child_paths.sort();
+    Ok(child_paths)
+}
+
 pub(super) async fn copy_directory_contents(
     source: &Path,
     target: &Path,
 ) -> Result<(), DomainError> {
-    let source_metadata = match fs::symlink_metadata(source).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(DomainError::InternalError(format!(
-                "Failed to inspect persistent root {}: {}",
-                source.display(),
-                error
-            )));
-        }
-    };
-    if source_metadata.file_type().is_symlink() {
-        return Err(DomainError::InvalidData(format!(
-            "Persistent root targets a symlink: {}",
-            source.display()
-        )));
-    }
-    if !source_metadata.is_dir() {
-        return Err(DomainError::InvalidData(format!(
-            "Persistent root is not a directory: {}",
-            source.display()
-        )));
+    if !inspect_optional_dir(source, "persistent root").await? {
+        return Ok(());
     }
 
     let mut stack = vec![(source.to_path_buf(), target.to_path_buf())];
@@ -66,24 +126,7 @@ pub(super) async fn copy_directory_contents(
             ))
         })?;
 
-        let mut children = fs::read_dir(&source_dir).await.map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to read persistent root {}: {}",
-                source_dir.display(),
-                error
-            ))
-        })?;
-        let mut child_paths = Vec::new();
-        while let Some(entry) = children.next_entry().await.map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to read persistent root entry {}: {}",
-                source_dir.display(),
-                error
-            ))
-        })? {
-            child_paths.push(entry.path());
-        }
-        child_paths.sort();
+        let child_paths = sorted_dir_children(&source_dir, "persistent root").await?;
 
         for child in child_paths {
             let metadata = fs::symlink_metadata(&child).await.map_err(|error| {
@@ -138,31 +181,9 @@ pub(super) async fn scan_workspace_tree(
     root_path: &str,
     include_files: bool,
 ) -> Result<PersistentTree, DomainError> {
-    let root_metadata = match fs::symlink_metadata(root).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(DomainError::NotFound(format!(
-                "Persistent root missing: {}",
-                root.display()
-            )));
-        }
-        Err(error) => {
-            return Err(DomainError::InternalError(format!(
-                "Failed to inspect workspace root {}: {}",
-                root.display(),
-                error
-            )));
-        }
-    };
-    if root_metadata.file_type().is_symlink() {
-        return Err(DomainError::InvalidData(format!(
-            "Workspace root targets a symlink: {}",
-            root.display()
-        )));
-    }
-    if !root_metadata.is_dir() {
-        return Err(DomainError::InvalidData(format!(
-            "Workspace root is not a directory: {}",
+    if !inspect_optional_dir(root, "workspace root").await? {
+        return Err(DomainError::NotFound(format!(
+            "Persistent root missing: {}",
             root.display()
         )));
     }
@@ -170,24 +191,7 @@ pub(super) async fn scan_workspace_tree(
     let mut tree = PersistentTree::default();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let mut children = fs::read_dir(&dir).await.map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to read workspace root {}: {}",
-                dir.display(),
-                error
-            ))
-        })?;
-        let mut child_paths = Vec::new();
-        while let Some(entry) = children.next_entry().await.map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to read workspace root entry {}: {}",
-                dir.display(),
-                error
-            ))
-        })? {
-            child_paths.push(entry.path());
-        }
-        child_paths.sort();
+        let child_paths = sorted_dir_children(&dir, "workspace root").await?;
 
         for child in child_paths.into_iter().rev() {
             let metadata = fs::symlink_metadata(&child).await.map_err(|error| {

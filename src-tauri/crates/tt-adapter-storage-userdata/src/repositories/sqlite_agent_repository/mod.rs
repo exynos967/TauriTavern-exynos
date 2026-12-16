@@ -10,9 +10,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
+use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex, RwLock};
 
-use tt_adapter_storage_core::sqlite::SqliteLibrary;
+use tt_adapter_storage_core::sqlite::rusqlite::Connection;
+use tt_adapter_storage_core::sqlite::{SqliteLibrary, query_optional};
 use tt_domain::errors::DomainError;
 use tt_domain::models::agent::{AgentRun, WorkspacePath};
 
@@ -127,4 +129,44 @@ pub(super) fn validate_segment(value: &str, label: &str) -> Result<(), DomainErr
         )));
     }
     Ok(())
+}
+
+pub(super) fn ensure_run_exists(conn: &Connection, run_id: &str) -> Result<(), DomainError> {
+    if query_optional(
+        conn,
+        "SELECT 1 FROM agent_runs WHERE run_id = ?1",
+        [run_id],
+        |r| r.get::<_, i64>(0),
+        "Check agent_run exists",
+    )?
+    .is_none()
+    {
+        return Err(DomainError::NotFound(format!(
+            "Agent run not found: {run_id}"
+        )));
+    }
+    Ok(())
+}
+
+/// `col` must be a static column identifier on `agent_runs`.
+pub(super) fn read_run_json_column<T: DeserializeOwned>(
+    conn: &Connection,
+    col: &str,
+    run_id: &str,
+    label: &str,
+) -> Result<Option<T>, DomainError> {
+    let sql = format!("SELECT {col} FROM agent_runs WHERE run_id = ?1");
+    let raw: Option<Option<String>> = query_optional(
+        conn,
+        &sql,
+        [run_id],
+        |r| r.get(0),
+        &format!("Load agent_run {col}"),
+    )?;
+    let Some(Some(raw)) = raw else {
+        return Ok(None);
+    };
+    serde_json::from_str(&raw).map(Some).map_err(|error| {
+        DomainError::InvalidData(format!("Invalid {label} for run {run_id}: {error}"))
+    })
 }

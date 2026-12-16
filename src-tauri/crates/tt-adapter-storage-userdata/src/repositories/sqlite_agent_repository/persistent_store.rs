@@ -7,8 +7,8 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
-use tt_adapter_storage_core::sqlite::{map_sqlite_error, now_epoch_ms};
+use tt_adapter_storage_core::sqlite::rusqlite::params;
+use tt_adapter_storage_core::sqlite::{exec, now_epoch_ms, query_optional};
 use tt_domain::errors::DomainError;
 use tt_domain::models::agent::{
     AgentRun, WorkspaceManifest, WorkspacePersistentChange, WorkspacePersistentChangeSet,
@@ -17,9 +17,8 @@ use tt_domain::models::agent::{
 use tt_ports::repositories::agent_run_repository::AgentRunRepository;
 use tt_ports::repositories::workspace_repository::WorkspaceRepository;
 
-use super::SqliteAgentRepository;
 use super::fs_tree::{copy_directory_contents, scan_workspace_tree};
-use super::validate_workspace_root_path;
+use super::{SqliteAgentRepository, read_run_json_column, validate_workspace_root_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,24 +112,12 @@ impl SqliteAgentRepository {
         let snapshot: PersistentSnapshot = self
             .library
             .read_async(move |conn| {
-                let raw: Option<Option<String>> = conn
-                    .query_row(
-                        "SELECT input_persist_json FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load input_persist_json", e))?;
-                let Some(Some(raw)) = raw else {
-                    return Err(DomainError::NotFound(format!(
-                        "Persistent snapshot not found for run {rid}"
-                    )));
-                };
-                serde_json::from_str(&raw).map_err(|error| {
-                    DomainError::InvalidData(format!(
-                        "Invalid persist snapshot for run {rid}: {error}"
-                    ))
-                })
+                read_run_json_column(conn, "input_persist_json", &rid, "persist snapshot")?
+                    .ok_or_else(|| {
+                        DomainError::NotFound(format!(
+                            "Persistent snapshot not found for run {rid}"
+                        ))
+                    })
             })
             .await?;
 
@@ -220,13 +207,14 @@ impl SqliteAgentRepository {
         let db_res = self
             .library
             .write_async(move |conn| {
-                conn.execute(
+                exec(
+                    conn,
                     "INSERT OR REPLACE INTO agent_persistent_state_manifests
                         (workspace_key, state_id, raw_json, updated_at_ms)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![ws_key, st_id, manifest_json, now],
-                )
-                .map_err(|e| map_sqlite_error("Insert agent_persistent_state_manifest", e))?;
+                    "Insert agent_persistent_state_manifest",
+                )?;
                 Ok(())
             })
             .await;
@@ -267,14 +255,14 @@ impl SqliteAgentRepository {
         let raw_opt: Option<String> = self
             .library
             .read_async(move |conn| {
-                conn.query_row(
+                query_optional(
+                    conn,
                     "SELECT raw_json FROM agent_persistent_state_manifests
                      WHERE workspace_key = ?1 AND state_id = ?2",
                     params![ws_key, st_id],
                     |r| r.get(0),
+                    "Load agent_persistent_state_manifest",
                 )
-                .optional()
-                .map_err(|e| map_sqlite_error("Load agent_persistent_state_manifest", e))
             })
             .await?;
 

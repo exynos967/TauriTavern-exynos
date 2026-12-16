@@ -285,6 +285,15 @@ impl CommitStage {
         matches!(self.backing, StageBacking::File(_))
     }
 
+    pub async fn take_bytes_async(
+        self,
+        join_error: impl FnOnce(tokio::task::JoinError) -> DomainError,
+    ) -> Result<Vec<u8>, DomainError> {
+        tokio::task::spawn_blocking(move || self.take_bytes_blocking())
+            .await
+            .map_err(join_error)?
+    }
+
     /// Consumes the stage and returns its full bytes without disk readback when kept in memory.
     pub fn take_bytes_blocking(self) -> Result<Vec<u8>, DomainError> {
         match self.backing {

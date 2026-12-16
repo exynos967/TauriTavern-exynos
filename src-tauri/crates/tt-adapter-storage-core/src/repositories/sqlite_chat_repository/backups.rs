@@ -13,8 +13,8 @@ use tt_domain::models::settings::ChatBackupSettings;
 use tt_ports::byte_reader::ByteReader;
 use tt_ports::settings::ChatBackupRuntime;
 
-use super::commit_and_swipes::VecByteReader;
 use super::{SqliteChatRepository, next_unique_chat_stem};
+use crate::repositories::VecByteReader;
 
 impl SqliteChatRepository {
     pub(super) async fn create_chat_backup_internal(

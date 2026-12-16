@@ -145,10 +145,4 @@ impl GroupService {
             .await?;
         Ok(())
     }
-
-    /// Clear the group cache
-    pub async fn clear_cache(&self) -> Result<(), DomainError> {
-        tracing::debug!("GroupService: Clearing group cache");
-        self.repository.clear_cache().await
-    }
 }

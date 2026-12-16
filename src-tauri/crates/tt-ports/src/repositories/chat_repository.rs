@@ -263,7 +263,4 @@ pub trait ChatRepository: Send + Sync {
         file_name: &str,
         query: ChatMessageSearchQuery,
     ) -> Result<Vec<ChatMessageSearchHit>, DomainError>;
-
-    /// Clear the chat cache
-    async fn clear_cache(&self) -> Result<(), DomainError>;
 }

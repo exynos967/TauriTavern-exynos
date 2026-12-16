@@ -6,8 +6,10 @@ use serde_json::Value;
 use tokio::fs;
 use uuid::Uuid;
 
-use tt_adapter_storage_core::sqlite::map_sqlite_error;
-use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params, types::ValueRef};
+use tt_adapter_storage_core::sqlite::rusqlite::{params, types::ValueRef};
+use tt_adapter_storage_core::sqlite::{
+    exec, exec_or_not_found, map_sqlite_error, query_optional, query_vec,
+};
 use tt_contracts::agent_run_record::canonicalize_agent_run_record;
 use tt_domain::errors::DomainError;
 use tt_domain::models::agent::storage::AgentRunStorageClass;
@@ -19,7 +21,8 @@ use tt_ports::repositories::agent_run_repository::{
     AgentRunStorageEntryStats, AgentRunStorageStats, event_belongs_to_invocation,
 };
 
-use super::{SqliteAgentRepository, validate_segment};
+use super::fs_tree::inspect_optional_dir;
+use super::{SqliteAgentRepository, ensure_run_exists, read_run_json_column, validate_segment};
 
 fn parse_run_json(run_id: &str, raw_json: &str) -> Result<AgentRun, DomainError> {
     let mut value: Value = serde_json::from_str(raw_json).map_err(|error| {
@@ -73,46 +76,7 @@ impl AgentRunRepository for SqliteAgentRepository {
                 error
             ))
         })?;
-
-        let (scope_kind, scope_id, session_id) = run_scope_fields(run);
-        let status = run_status_str(run);
-        let created_at_ms = run.created_at.timestamp_millis();
-        let updated_at_ms = run.updated_at.timestamp_millis();
-        let raw_json = serde_json::to_string(run).map_err(|error| {
-            DomainError::InvalidData(format!("Failed to serialize agent run: {error}"))
-        })?;
-        let run_id = run.id.clone();
-
-        self.library
-            .write_async(move |conn| {
-                conn.execute(
-                    "INSERT INTO agent_runs (
-                        run_id, scope_kind, scope_id, session_id, status,
-                        created_at_ms, updated_at_ms, raw_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(run_id) DO UPDATE SET
-                        scope_kind = excluded.scope_kind,
-                        scope_id = excluded.scope_id,
-                        session_id = excluded.session_id,
-                        status = excluded.status,
-                        created_at_ms = excluded.created_at_ms,
-                        updated_at_ms = excluded.updated_at_ms,
-                        raw_json = excluded.raw_json",
-                    params![
-                        run_id,
-                        scope_kind,
-                        scope_id,
-                        session_id,
-                        status,
-                        created_at_ms,
-                        updated_at_ms,
-                        raw_json,
-                    ],
-                )
-                .map_err(|e| map_sqlite_error("Create agent_run", e))?;
-                Ok(())
-            })
-            .await
+        self.save_run(run).await
     }
 
     async fn load_run(&self, run_id: &str) -> Result<AgentRun, DomainError> {
@@ -120,14 +84,13 @@ impl AgentRunRepository for SqliteAgentRepository {
         let rid = run_id.to_owned();
         self.library
             .read_async(move |conn| {
-                let row: Option<(String, String)> = conn
-                    .query_row(
-                        "SELECT scope_kind, raw_json FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load agent_run", e))?;
+                let row: Option<(String, String)> = query_optional(
+                    conn,
+                    "SELECT scope_kind, raw_json FROM agent_runs WHERE run_id = ?1",
+                    [&rid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "Load agent_run",
+                )?;
                 let Some((scope_kind, raw_json)) = row else {
                     return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
                 };
@@ -154,20 +117,21 @@ impl AgentRunRepository for SqliteAgentRepository {
     async fn list_all_runs(&self) -> Result<Vec<AgentRun>, DomainError> {
         self.library
             .read_async(|conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT run_id, raw_json FROM agent_runs
-                         WHERE scope_kind = 'chat'
-                         ORDER BY created_at_ms DESC, run_id DESC",
-                    )
-                    .map_err(|e| map_sqlite_error("Prepare list agent_runs", e))?;
-                let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                    .map_err(|e| map_sqlite_error("Query list agent_runs", e))?;
-                let mut runs = Vec::new();
-                for row in rows {
-                    let (run_id, raw_json) =
-                        row.map_err(|e| map_sqlite_error("Read agent_run row", e))?;
+                let rows = query_vec(
+                    conn,
+                    "SELECT run_id, raw_json FROM agent_runs
+                     WHERE scope_kind = 'chat'
+                     ORDER BY created_at_ms DESC, run_id DESC",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    [
+                        "Prepare list agent_runs",
+                        "Query list agent_runs",
+                        "Read agent_run row",
+                    ],
+                )?;
+                let mut runs = Vec::with_capacity(rows.len());
+                for (run_id, raw_json) in rows {
                     validate_segment(&run_id, "run_id")?;
                     let run = parse_run_json(&run_id, &raw_json)?;
                     if run.id != run_id || run.target.session_id().is_some() {
@@ -237,7 +201,8 @@ impl AgentRunRepository for SqliteAgentRepository {
             .library
             .tx_async(move |tx| {
                 let db_stats = inspect_run_sqlite_stats(tx, &rid)?;
-                tx.execute(
+                exec(
+                    tx,
                     "UPDATE agent_runs
                      SET manifest_json = NULL,
                          checkpoint_json = NULL,
@@ -246,15 +211,20 @@ impl AgentRunRepository for SqliteAgentRepository {
                          input_persist_json = NULL
                      WHERE run_id = ?1",
                     [&rid],
-                )
-                .map_err(|e| map_sqlite_error("Slim agent_run heavy columns", e))?;
-                tx.execute(
+                    "Slim agent_run heavy columns",
+                )?;
+                exec(
+                    tx,
                     "DELETE FROM agent_run_invocations WHERE run_id = ?1",
                     [&rid],
-                )
-                .map_err(|e| map_sqlite_error("Slim agent_run_invocations", e))?;
-                tx.execute("DELETE FROM agent_run_tasks WHERE run_id = ?1", [&rid])
-                    .map_err(|e| map_sqlite_error("Slim agent_run_tasks", e))?;
+                    "Slim agent_run_invocations",
+                )?;
+                exec(
+                    tx,
+                    "DELETE FROM agent_run_tasks WHERE run_id = ?1",
+                    [&rid],
+                    "Slim agent_run_tasks",
+                )?;
                 Ok(db_stats.heavy_artifacts)
             })
             .await?;
@@ -267,14 +237,14 @@ impl AgentRunRepository for SqliteAgentRepository {
     async fn delete_run(&self, run: &AgentRun) -> Result<AgentRunStorageEntryStats, DomainError> {
         let stats = self.inspect_run_storage(run).await?.total;
         let run_dir = self.run_dir(run)?;
-        let rid = run.id.clone();
 
         self.library
-            .write_async(move |conn| {
-                conn.execute("DELETE FROM agent_runs WHERE run_id = ?1", [&rid])
-                    .map_err(|e| map_sqlite_error("Delete agent_run", e))?;
-                Ok(())
-            })
+            .delete_row_async(
+                "DELETE FROM agent_runs WHERE run_id = ?1",
+                run.id.clone(),
+                "Delete agent_run",
+                None,
+            )
             .await?;
 
         match fs::remove_dir_all(&run_dir).await {
@@ -300,23 +270,11 @@ impl AgentRunRepository for SqliteAgentRepository {
         let rid = run_id.to_owned();
         self.library
             .read_async(move |conn| {
-                let raw: Option<Option<String>> = conn
-                    .query_row(
-                        "SELECT summary_json FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load agent_run summary_json", e))?;
-                let Some(Some(raw)) = raw else {
+                let Some(projection): Option<AgentRunSummaryProjection> =
+                    read_run_json_column(conn, "summary_json", &rid, "agent run summary")?
+                else {
                     return Ok(None);
                 };
-                let projection: AgentRunSummaryProjection =
-                    serde_json::from_str(&raw).map_err(|error| {
-                        DomainError::InvalidData(format!(
-                            "Invalid agent run summary for {rid}: {error}"
-                        ))
-                    })?;
                 if projection.run_id != rid {
                     return Err(DomainError::InvalidData(format!(
                         "Agent run summary id mismatch for {rid}: found {}",
@@ -339,16 +297,13 @@ impl AgentRunRepository for SqliteAgentRepository {
         })?;
         self.library
             .write_async(move |conn| {
-                let updated = conn
-                    .execute(
-                        "UPDATE agent_runs SET summary_json = ?1 WHERE run_id = ?2",
-                        params![raw_json, rid],
-                    )
-                    .map_err(|e| map_sqlite_error("Save agent_run summary_json", e))?;
-                if updated == 0 {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
-                Ok(())
+                exec_or_not_found(
+                    conn,
+                    "UPDATE agent_runs SET summary_json = ?1 WHERE run_id = ?2",
+                    params![raw_json, &rid],
+                    "Save agent_run summary_json",
+                    || format!("Agent run not found: {rid}"),
+                )
             })
             .await
     }
@@ -366,7 +321,8 @@ impl AgentRunRepository for SqliteAgentRepository {
 
         self.library
             .write_async(move |conn| {
-                conn.execute(
+                exec(
+                    conn,
                     "INSERT INTO agent_runs (
                         run_id, scope_kind, scope_id, session_id, status,
                         created_at_ms, updated_at_ms, raw_json
@@ -389,8 +345,8 @@ impl AgentRunRepository for SqliteAgentRepository {
                         updated_at_ms,
                         raw_json,
                     ],
-                )
-                .map_err(|e| map_sqlite_error("Save agent_run", e))?;
+                    "Save agent_run",
+                )?;
                 Ok(())
             })
             .await
@@ -402,24 +358,24 @@ impl AgentRunRepository for SqliteAgentRepository {
         let payload = data.to_vec();
         self.library
             .write_async(move |conn| {
-                let updated = match std::str::from_utf8(&payload) {
-                    Ok(text) => conn
-                        .execute(
-                            "UPDATE agent_runs SET checkpoint_json = ?1 WHERE run_id = ?2",
-                            params![text, rid],
-                        )
-                        .map_err(|e| map_sqlite_error("Save agent_run checkpoint", e))?,
-                    Err(_) => conn
-                        .execute(
-                            "UPDATE agent_runs SET checkpoint_json = ?1 WHERE run_id = ?2",
-                            params![payload.as_slice(), rid],
-                        )
-                        .map_err(|e| map_sqlite_error("Save agent_run checkpoint blob", e))?,
-                };
-                if updated == 0 {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
+                let sql = "UPDATE agent_runs SET checkpoint_json = ?1 WHERE run_id = ?2";
+                let missing = || format!("Agent run not found: {rid}");
+                match std::str::from_utf8(&payload) {
+                    Ok(text) => exec_or_not_found(
+                        conn,
+                        sql,
+                        params![text, &rid],
+                        "Save agent_run checkpoint",
+                        missing,
+                    ),
+                    Err(_) => exec_or_not_found(
+                        conn,
+                        sql,
+                        params![payload.as_slice(), &rid],
+                        "Save agent_run checkpoint blob",
+                        missing,
+                    ),
                 }
-                Ok(())
             })
             .await
     }
@@ -429,24 +385,18 @@ impl AgentRunRepository for SqliteAgentRepository {
         let rid = run_id.to_owned();
         self.library
             .read_async(move |conn| {
-                let result: Option<Option<Vec<u8>>> = conn
-                    .query_row(
-                        "SELECT checkpoint_json FROM agent_runs WHERE run_id = ?1",
-                        [&rid],
-                        |row| match row.get_ref(0)? {
-                            ValueRef::Null => Ok(None),
-                            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
-                                Ok(Some(bytes.to_vec()))
-                            }
-                            _ => Ok(None),
-                        },
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load agent_run checkpoint", e))?;
-                match result {
-                    None => Err(DomainError::NotFound(format!("Agent run not found: {rid}"))),
-                    Some(opt) => Ok(opt),
-                }
+                query_optional(
+                    conn,
+                    "SELECT checkpoint_json FROM agent_runs WHERE run_id = ?1",
+                    [&rid],
+                    |row| match row.get_ref(0)? {
+                        ValueRef::Null => Ok(None),
+                        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Ok(Some(bytes.to_vec())),
+                        _ => Ok(None),
+                    },
+                    "Load agent_run checkpoint",
+                )?
+                .ok_or_else(|| DomainError::NotFound(format!("Agent run not found: {rid}")))
             })
             .await
     }
@@ -471,15 +421,7 @@ impl AgentRunRepository for SqliteAgentRepository {
 
         self.library
             .tx_async(move |tx| {
-                let exists: Option<i64> = tx
-                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Check agent_run exists", e))?;
-                if exists.is_none() {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
+                ensure_run_exists(tx, &rid)?;
 
                 let last_seq: i64 = tx
                     .query_row(
@@ -503,12 +445,13 @@ impl AgentRunRepository for SqliteAgentRepository {
                     DomainError::InvalidData(format!("Failed to serialize agent event: {error}"))
                 })?;
 
-                tx.execute(
+                exec(
+                    tx,
                     "INSERT INTO agent_run_events (run_id, seq, invocation_id, raw_json)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![rid, seq as i64, invocation_id, raw_json],
-                )
-                .map_err(|e| map_sqlite_error("Insert agent_run_event", e))?;
+                    "Insert agent_run_event",
+                )?;
 
                 Ok(event)
             })
@@ -520,145 +463,120 @@ impl AgentRunRepository for SqliteAgentRepository {
         run_id: &str,
         query: AgentRunEventReadQuery,
     ) -> Result<Vec<AgentRunEvent>, DomainError> {
-        validate_segment(run_id, "run_id")?;
-        let rid = run_id.to_owned();
-        let limit = query.limit.clamp(1, 500);
-        let before_seq = query.before_seq;
-        let after_seq = query.after_seq.unwrap_or(0);
-        let invocation_id = query.invocation_id;
-
-        self.library
-            .read_async(move |conn| {
-                let exists: Option<i64> = conn
-                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Verify agent_run exists", e))?;
-                if exists.is_none() {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
-
-                let mut events = Vec::with_capacity(limit);
-                if let Some(before) = before_seq {
-                    if invocation_id.is_none() {
-                        let mut stmt = conn
-                            .prepare_cached(
-                                "SELECT raw_json FROM agent_run_events
-                                 WHERE run_id = ?1 AND seq < ?2
-                                 ORDER BY seq DESC
-                                 LIMIT ?3",
-                            )
-                            .map_err(|e| map_sqlite_error("Prepare read_events before", e))?;
-                        let rows = stmt
-                            .query_map(params![rid, before as i64, limit as i64], |r| {
-                                r.get::<_, String>(0)
-                            })
-                            .map_err(|e| map_sqlite_error("Query read_events before", e))?;
-                        for row in rows {
-                            let raw = row.map_err(|e| map_sqlite_error("Read event row", e))?;
-                            events.push(parse_event(&rid, &raw)?);
-                        }
-                    } else {
-                        let inv_filter = invocation_id.as_deref().unwrap_or("");
-                        let mut stmt = conn
-                            .prepare_cached(
-                                "SELECT raw_json FROM agent_run_events
-                                 WHERE run_id = ?1 AND seq < ?2
-                                 ORDER BY seq DESC",
-                            )
-                            .map_err(|e| {
-                                map_sqlite_error("Prepare read_events before filtered", e)
-                            })?;
-                        let rows = stmt
-                            .query_map(params![rid, before as i64], |r| r.get::<_, String>(0))
-                            .map_err(|e| {
-                                map_sqlite_error("Query read_events before filtered", e)
-                            })?;
-                        for row in rows {
-                            let raw = row.map_err(|e| map_sqlite_error("Read event row", e))?;
-                            let event = parse_event(&rid, &raw)?;
-                            if event_belongs_to_invocation(&event, inv_filter) {
-                                events.push(event);
-                                if events.len() == limit {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    events.reverse();
-                } else if invocation_id.is_none() {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT raw_json FROM agent_run_events
-                             WHERE run_id = ?1 AND seq > ?2
-                             ORDER BY seq ASC
-                             LIMIT ?3",
-                        )
-                        .map_err(|e| map_sqlite_error("Prepare read_events after", e))?;
-                    let rows = stmt
-                        .query_map(params![rid, after_seq as i64, limit as i64], |r| {
-                            r.get::<_, String>(0)
-                        })
-                        .map_err(|e| map_sqlite_error("Query read_events after", e))?;
-                    for row in rows {
-                        let raw = row.map_err(|e| map_sqlite_error("Read event row", e))?;
-                        events.push(parse_event(&rid, &raw)?);
-                    }
-                } else {
-                    let inv_filter = invocation_id.as_deref().unwrap_or("");
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT raw_json FROM agent_run_events
-                             WHERE run_id = ?1 AND seq > ?2
-                             ORDER BY seq ASC",
-                        )
-                        .map_err(|e| map_sqlite_error("Prepare read_events after filtered", e))?;
-                    let rows = stmt
-                        .query_map(params![rid, after_seq as i64], |r| r.get::<_, String>(0))
-                        .map_err(|e| map_sqlite_error("Query read_events after filtered", e))?;
-                    for row in rows {
-                        let raw = row.map_err(|e| map_sqlite_error("Read event row", e))?;
-                        let event = parse_event(&rid, &raw)?;
-                        if event_belongs_to_invocation(&event, inv_filter) {
-                            events.push(event);
-                            if events.len() == limit {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Ok(events)
-            })
-            .await
+        let range = match query.before_seq {
+            Some(seq) => EventReadRange::Before(seq),
+            None => EventReadRange::After(query.after_seq.unwrap_or(0)),
+        };
+        self.query_run_events(
+            run_id,
+            range,
+            Some(query.limit.clamp(1, 500)),
+            query.invocation_id,
+        )
+        .await
     }
 
     async fn read_all_events(&self, run_id: &str) -> Result<Vec<AgentRunEvent>, DomainError> {
+        self.query_run_events(run_id, EventReadRange::All, None, None)
+            .await
+    }
+}
+
+enum EventReadRange {
+    Before(u64),
+    After(u64),
+    All,
+}
+
+impl SqliteAgentRepository {
+    async fn query_run_events(
+        &self,
+        run_id: &str,
+        range: EventReadRange,
+        limit: Option<usize>,
+        invocation_id: Option<String>,
+    ) -> Result<Vec<AgentRunEvent>, DomainError> {
         validate_segment(run_id, "run_id")?;
         let rid = run_id.to_owned();
         self.library
             .read_async(move |conn| {
-                let exists: Option<i64> = conn
-                    .query_row("SELECT 1 FROM agent_runs WHERE run_id = ?1", [&rid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Verify agent_run exists", e))?;
-                if exists.is_none() {
-                    return Err(DomainError::NotFound(format!("Agent run not found: {rid}")));
-                }
+                ensure_run_exists(conn, &rid)?;
+                let invocation_filter = invocation_id.as_deref();
+                let sql_limit = limit.filter(|_| invocation_filter.is_none());
+                let (sql, ctx, bound_seq, reverse) = match (&range, sql_limit.is_some()) {
+                    (EventReadRange::Before(seq), true) => (
+                        "SELECT raw_json FROM agent_run_events
+                         WHERE run_id = ?1 AND seq < ?2
+                         ORDER BY seq DESC
+                         LIMIT ?3",
+                        "read_events before",
+                        Some(*seq as i64),
+                        true,
+                    ),
+                    (EventReadRange::Before(seq), false) => (
+                        "SELECT raw_json FROM agent_run_events
+                         WHERE run_id = ?1 AND seq < ?2
+                         ORDER BY seq DESC",
+                        "read_events before filtered",
+                        Some(*seq as i64),
+                        true,
+                    ),
+                    (EventReadRange::After(seq), true) => (
+                        "SELECT raw_json FROM agent_run_events
+                         WHERE run_id = ?1 AND seq > ?2
+                         ORDER BY seq ASC
+                         LIMIT ?3",
+                        "read_events after",
+                        Some(*seq as i64),
+                        false,
+                    ),
+                    (EventReadRange::After(seq), false) => (
+                        "SELECT raw_json FROM agent_run_events
+                         WHERE run_id = ?1 AND seq > ?2
+                         ORDER BY seq ASC",
+                        "read_events after filtered",
+                        Some(*seq as i64),
+                        false,
+                    ),
+                    (EventReadRange::All, _) => (
+                        "SELECT raw_json FROM agent_run_events
+                         WHERE run_id = ?1
+                         ORDER BY seq ASC",
+                        "read_all_events",
+                        None,
+                        false,
+                    ),
+                };
+
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT raw_json FROM agent_run_events WHERE run_id = ?1 ORDER BY seq ASC",
-                    )
-                    .map_err(|e| map_sqlite_error("Prepare read_all_events", e))?;
-                let rows = stmt
-                    .query_map([&rid], |r| r.get::<_, String>(0))
-                    .map_err(|e| map_sqlite_error("Query read_all_events", e))?;
-                let mut events = Vec::new();
-                for row in rows {
-                    let raw = row.map_err(|e| map_sqlite_error("Read event row", e))?;
-                    events.push(parse_event(&rid, &raw)?);
+                    .prepare_cached(sql)
+                    .map_err(|e| map_sqlite_error(&format!("Prepare {ctx}"), e))?;
+                let mut rows = match (bound_seq, sql_limit) {
+                    (Some(seq), Some(lim)) => stmt.query(params![&rid, seq, lim as i64]),
+                    (Some(seq), None) => stmt.query(params![&rid, seq]),
+                    (None, _) => stmt.query(params![&rid]),
+                }
+                .map_err(|e| map_sqlite_error(&format!("Query {ctx}"), e))?;
+
+                let mut events = Vec::with_capacity(limit.unwrap_or(0));
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|e| map_sqlite_error("Read event row", e))?
+                {
+                    let raw: String = row
+                        .get(0)
+                        .map_err(|e| map_sqlite_error("Read event row", e))?;
+                    let event = parse_event(&rid, &raw)?;
+                    if invocation_filter.is_none_or(|inv| event_belongs_to_invocation(&event, inv))
+                    {
+                        events.push(event);
+                        if limit.is_some_and(|max| events.len() == max) {
+                            break;
+                        }
+                    }
+                }
+                if reverse {
+                    events.reverse();
                 }
                 Ok(events)
             })
@@ -685,33 +603,32 @@ fn inspect_run_sqlite_stats(
         prof_len: Option<i64>,
         persist_len: Option<i64>,
     }
-    let row: Option<RunByteLengths> = conn
-        .query_row(
-            "SELECT
-                LENGTH(CAST(raw_json AS BLOB)),
-                LENGTH(CAST(summary_json AS BLOB)),
-                LENGTH(CAST(checkpoint_json AS BLOB)),
-                LENGTH(CAST(manifest_json AS BLOB)),
-                LENGTH(CAST(input_prompt_json AS BLOB)),
-                LENGTH(CAST(input_profile_json AS BLOB)),
-                LENGTH(CAST(input_persist_json AS BLOB))
-             FROM agent_runs
-             WHERE run_id = ?1",
-            [run_id],
-            |r| {
-                Ok(RunByteLengths {
-                    raw_len: r.get(0)?,
-                    sum_len: r.get(1)?,
-                    ckpt_len: r.get(2)?,
-                    man_len: r.get(3)?,
-                    prompt_len: r.get(4)?,
-                    prof_len: r.get(5)?,
-                    persist_len: r.get(6)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|e| map_sqlite_error("Inspect agent_run SQLite stats", e))?;
+    let row: Option<RunByteLengths> = query_optional(
+        conn,
+        "SELECT
+            LENGTH(CAST(raw_json AS BLOB)),
+            LENGTH(CAST(summary_json AS BLOB)),
+            LENGTH(CAST(checkpoint_json AS BLOB)),
+            LENGTH(CAST(manifest_json AS BLOB)),
+            LENGTH(CAST(input_prompt_json AS BLOB)),
+            LENGTH(CAST(input_profile_json AS BLOB)),
+            LENGTH(CAST(input_persist_json AS BLOB))
+         FROM agent_runs
+         WHERE run_id = ?1",
+        [run_id],
+        |r| {
+            Ok(RunByteLengths {
+                raw_len: r.get(0)?,
+                sum_len: r.get(1)?,
+                ckpt_len: r.get(2)?,
+                man_len: r.get(3)?,
+                prompt_len: r.get(4)?,
+                prof_len: r.get(5)?,
+                persist_len: r.get(6)?,
+            })
+        },
+        "Inspect agent_run SQLite stats",
+    )?;
 
     let Some(RunByteLengths {
         raw_len,
@@ -793,22 +710,8 @@ struct RunStorageFile {
 }
 
 async fn scan_run_storage_if_exists(run_dir: &Path) -> Result<Option<RunStorageScan>, DomainError> {
-    let metadata = match fs::symlink_metadata(run_dir).await {
-        Ok(m) => m,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(DomainError::InternalError(format!(
-                "Failed to inspect agent run workspace {}: {}",
-                run_dir.display(),
-                error
-            )));
-        }
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(DomainError::InvalidData(format!(
-            "Agent run workspace is not a directory: {}",
-            run_dir.display()
-        )));
+    if !inspect_optional_dir(run_dir, "Agent run workspace").await? {
+        return Ok(None);
     }
 
     let mut files = Vec::new();

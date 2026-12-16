@@ -80,10 +80,6 @@ impl SecretRepository for TestSecretRepository {
         unreachable!("unexpected SecretRepository::load in test")
     }
 
-    async fn clear_cache(&self) -> Result<(), DomainError> {
-        Ok(())
-    }
-
     async fn write_secret(
         &self,
         _key: &str,

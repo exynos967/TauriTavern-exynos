@@ -261,10 +261,6 @@ pub(super) async fn build(
     let data_change_reconciler = Arc::new(adapters::ServiceCacheReconciler {
         sqlite_library: Arc::clone(&repositories.sqlite_library),
         character_service: character_service.clone(),
-        chat_service: chat_service.clone(),
-        group_chat_service: group_chat_service.clone(),
-        group_service: group_service.clone(),
-        secret_service: secret_service.clone(),
         settings_service: settings_service.clone(),
         mcp_service: mcp_service.clone(),
         chat_history_coordinator: chat_history_coordinator.clone(),

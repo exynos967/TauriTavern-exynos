@@ -776,8 +776,7 @@ pub(super) fn build_real_reconciler(
     use tt_adapter_media::{FileAvatarRepository, MediaAvatarImageProcessor};
     use tt_adapter_storage_core::file_system::DataDirectory;
     use tt_adapter_storage_core::{
-        SqliteChatRepository, SqliteGroupRepository, SqliteMcpServerRepository,
-        SqliteSecretRepository, SqliteSettingsRepository,
+        SqliteChatRepository, SqliteMcpServerRepository, SqliteSettingsRepository,
     };
     use tt_adapter_storage_userdata::{
         SqliteAgentRepository, SqliteCharacterRepository, SqliteWorldInfoRepository,
@@ -785,12 +784,8 @@ pub(super) fn build_real_reconciler(
     use tt_application::services::agent_workspace_lifecycle_service::AgentWorkspaceLifecycleService;
     use tt_application::services::character_service::CharacterService;
     use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
-    use tt_application::services::chat_service::ChatService;
     use tt_application::services::generation_runtime::GenerationRuntime;
-    use tt_application::services::group_chat_service::GroupChatService;
-    use tt_application::services::group_service::GroupService;
     use tt_application::services::mcp_service::McpService;
-    use tt_application::services::secret_service::SecretService;
     use tt_application::services::settings_service::SettingsService;
     use tt_domain::models::settings::{ChatBackupSettings, TauriTavernSettings};
     use tt_ports::repositories::agent_workspace_lifecycle_repository::AgentWorkspaceLifecycleRepository;
@@ -813,8 +808,6 @@ pub(super) fn build_real_reconciler(
         Arc::default(),
         4 * 1024 * 1024,
     ));
-    let group_repo = Arc::new(SqliteGroupRepository::new(Arc::clone(&library)));
-    let secret_repo = Arc::new(SqliteSecretRepository::new(Arc::clone(&library)));
     let settings_repo = Arc::new(SqliteSettingsRepository::new(
         Arc::clone(&library),
         data_dir.default_user().to_path_buf(),
@@ -846,25 +839,9 @@ pub(super) fn build_real_reconciler(
             char_repo,
             chat_repo.clone(),
             world_repo,
-            lifecycle_service.clone(),
-            coordinator.clone(),
-        )),
-        chat_service: Arc::new(ChatService::new(
-            chat_repo.clone(),
-            lifecycle_service.clone(),
-            coordinator.clone(),
-        )),
-        group_chat_service: Arc::new(GroupChatService::new(
-            chat_repo.clone(),
-            lifecycle_service.clone(),
-            coordinator.clone(),
-        )),
-        group_service: Arc::new(GroupService::new(
-            group_repo,
             lifecycle_service,
             coordinator.clone(),
         )),
-        secret_service: Arc::new(SecretService::new(secret_repo, false)),
         settings_service: Arc::new(SettingsService::new(
             Arc::new(FileAvatarRepository::new(
                 data_dir.default_user().join("User Avatars"),

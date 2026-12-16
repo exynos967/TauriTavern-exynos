@@ -12,7 +12,6 @@ use crate::errors::ApplicationError;
 use crate::services::agent_workspace_lifecycle_service::AgentWorkspaceLifecycleService;
 use crate::services::chat_file_validation::validate_chat_file_name;
 use crate::services::chat_history_coordinator::ChatHistoryCoordinator;
-use tt_domain::errors::DomainError;
 use tt_ports::repositories::chat_types::{
     ChatMessageSearchHit, ChatMessageSearchQuery, ChatPayloadChunk, ChatPayloadCursor,
     ChatPayloadTail, FindLastMessageQuery, LocatedChatMessage, PinnedGroupChat,
@@ -198,11 +197,6 @@ impl GroupChatService {
             .group_chat_repository
             .search_group_chat_messages(chat_id, query)
             .await?)
-    }
-
-    /// Clear the group chat cache.
-    pub async fn clear_cache(&self) -> Result<(), DomainError> {
-        self.group_chat_repository.clear_cache().await
     }
 
     /// Get the tail window for a group chat JSONL payload.

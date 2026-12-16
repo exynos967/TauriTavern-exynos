@@ -20,8 +20,8 @@ use crate::repositories::settings_fields::{
 use crate::sillytavern_sorting::{
     compare_js_default, sort_paths_by_file_name_js_default, sort_strings_sillytavern_name,
 };
-use crate::sqlite::migration::sha256_hex;
-use crate::sqlite::{SqliteLibrary, map_sqlite_error, now_epoch_ms};
+use crate::sqlite::migration::{finalize_sha256_hex, sha256_hex};
+use crate::sqlite::{SqliteLibrary, exec, map_sqlite_error, now_epoch_ms, query_vec};
 use tt_contracts::byte_commit::CommitBegin;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
@@ -166,18 +166,13 @@ impl SqliteSettingsRepository {
     }
 
     fn compute_revision(texts: &[Vec<u8>; 5]) -> UserSettingsRevision {
-        let mut hasher = Sha256::new();
-        for text in texts {
-            let digest: [u8; 32] = Sha256::digest(text).into();
-            hasher.update(digest);
+        let mut digests = [0u8; 32 * 5];
+        for (slot, text) in digests.chunks_exact_mut(32).zip(texts) {
+            slot.copy_from_slice(&Sha256::digest(text));
         }
         UserSettingsRevision {
             hash_algorithm: REVISION_ALGORITHM.into(),
-            settings_hash: hasher
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
+            settings_hash: sha256_hex(&digests),
         }
     }
 
@@ -222,6 +217,23 @@ impl SqliteSettingsRepository {
         )
         .map_err(|e| map_sqlite_error("Persist settings_section", e))?;
         Ok(())
+    }
+
+    fn load_or_init_section(
+        tx: &rusqlite::Transaction<'_>,
+        index: usize,
+        stored: &[u8],
+        default: &[u8],
+        now: i64,
+    ) -> Result<(Vec<u8>, JsonDocument), DomainError> {
+        if !stored.is_empty()
+            && let Ok(doc) = JsonDocument::parse(stored)
+        {
+            return Ok((stored.to_vec(), doc));
+        }
+        Self::persist_section_in_tx(tx, SECTION_KEYS[index], default, now)?;
+        let doc = JsonDocument::parse(default).expect("default section JSON");
+        Ok((default.to_vec(), doc))
     }
 
     fn replace_user_in_tx(
@@ -308,14 +320,17 @@ impl SqliteSettingsRepository {
         self.library
             .read_async(move |conn| {
                 let sql = format!("SELECT name, raw_json FROM {table}");
-                let mut stmt = conn
-                    .prepare_cached(&sql)
-                    .map_err(|e| map_sqlite_error("Prepare read table objects", e))?;
-                let mut items: Vec<(String, String)> = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .map_err(|e| map_sqlite_error("Query table objects", e))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| map_sqlite_error("Collect table objects", e))?;
+                let mut items: Vec<(String, String)> = query_vec(
+                    conn,
+                    &sql,
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    [
+                        "Prepare read table objects",
+                        "Query table objects",
+                        "Collect table objects",
+                    ],
+                )?;
                 items.sort_by(|a, b| {
                     compare_js_default(&format!("{}.json", a.0), &format!("{}.json", b.0))
                 });
@@ -378,6 +393,22 @@ pub fn load_native_settings_from_sqlite(
     library.with_tx(|tx| load_native_in_tx(tx, initial_settings))
 }
 
+fn write_native_setting(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    text: &str,
+    now: i64,
+    context: &str,
+) -> Result<(), DomainError> {
+    exec(
+        tx,
+        "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+        params![key, text, now],
+        context,
+    )?;
+    Ok(())
+}
+
 fn load_native_in_tx(
     tx: &rusqlite::Transaction<'_>,
     initial_settings: &TauriTavernSettings,
@@ -414,12 +445,13 @@ fn load_native_in_tx(
     if let Some(legacy) = &legacy_theme {
         let text = serde_json::to_string_pretty(legacy)
             .map_err(|e| DomainError::InvalidData(format!("Serialize dynamic theme: {e}")))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
-             VALUES ('dynamic_theme', ?1, ?2)",
-            params![text, now],
-        )
-        .map_err(|e| map_sqlite_error("Persist migrated dynamic_theme", e))?;
+        write_native_setting(
+            tx,
+            "dynamic_theme",
+            &text,
+            now,
+            "Persist migrated dynamic_theme",
+        )?;
     }
 
     let stored_theme: Option<String> = tx
@@ -431,43 +463,34 @@ fn load_native_in_tx(
         .optional()
         .map_err(|e| map_sqlite_error("Read native dynamic_theme", e))?;
 
-    settings.dynamic_theme = match stored_theme {
-        Some(text) => match serde_json::from_str::<DynamicThemeSettings>(&text) {
-            Ok(parsed) => parsed,
-            Err(_) => {
-                let default_theme = DynamicThemeSettings::default();
-                let default_text = serde_json::to_string_pretty(&default_theme).unwrap_or_default();
-                tx.execute(
-                    "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
-                     VALUES ('dynamic_theme', ?1, ?2)",
-                    params![default_text, now],
-                )
-                .map_err(|e| map_sqlite_error("Reset corrupt dynamic_theme", e))?;
-                default_theme
-            }
-        },
-        None => {
-            let default_theme = DynamicThemeSettings::default();
-            let default_text = serde_json::to_string_pretty(&default_theme).unwrap_or_default();
-            tx.execute(
-                "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
-                 VALUES ('dynamic_theme', ?1, ?2)",
-                params![default_text, now],
-            )
-            .map_err(|e| map_sqlite_error("Initialize dynamic_theme", e))?;
-            default_theme
+    settings.dynamic_theme = match stored_theme
+        .as_deref()
+        .map(serde_json::from_str::<DynamicThemeSettings>)
+    {
+        Some(Ok(parsed)) => parsed,
+        Some(Err(_)) | None => {
+            let context = if stored_theme.is_some() {
+                "Reset corrupt dynamic_theme"
+            } else {
+                "Initialize dynamic_theme"
+            };
+            let theme = DynamicThemeSettings::default();
+            let text = serde_json::to_string_pretty(&theme).unwrap_or_default();
+            write_native_setting(tx, "dynamic_theme", &text, now, context)?;
+            theme
         }
     };
 
     if missing_core || legacy_theme.is_some() {
         let core_text = serde_json::to_string_pretty(&value)
             .map_err(|e| DomainError::InvalidData(format!("Serialize native settings: {e}")))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
-             VALUES ('tauritavern', ?1, ?2)",
-            params![core_text, now],
-        )
-        .map_err(|e| map_sqlite_error("Persist native settings", e))?;
+        write_native_setting(
+            tx,
+            "tauritavern",
+            &core_text,
+            now,
+            "Persist native settings",
+        )?;
     }
 
     Ok(settings)
@@ -490,19 +513,20 @@ fn save_native_in_tx(
     let theme_text = serde_json::to_string_pretty(&theme)
         .map_err(|e| DomainError::InvalidData(format!("Serialize dynamic theme: {e}")))?;
 
-    tx.execute(
-        "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
-         VALUES ('tauritavern', ?1, ?2)",
-        params![core_text, now],
+    write_native_setting(
+        tx,
+        "tauritavern",
+        &core_text,
+        now,
+        "Save native tauritavern settings",
+    )?;
+    write_native_setting(
+        tx,
+        "dynamic_theme",
+        &theme_text,
+        now,
+        "Save native dynamic_theme",
     )
-    .map_err(|e| map_sqlite_error("Save native tauritavern settings", e))?;
-    tx.execute(
-        "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
-         VALUES ('dynamic_theme', ?1, ?2)",
-        params![theme_text, now],
-    )
-    .map_err(|e| map_sqlite_error("Save native dynamic_theme", e))?;
-    Ok(())
 }
 
 #[async_trait]
@@ -576,22 +600,13 @@ impl SettingsRepository for SqliteSettingsRepository {
                 let mut texts: [Vec<u8>; 5] = Default::default();
 
                 // Read core section first; legacy flat fields in core take precedence.
-                let (core_bytes, core_doc) = if stored[CORE_INDEX].is_empty() {
-                    let bytes = default_files[CORE_INDEX].clone();
-                    Self::persist_section_in_tx(tx, SECTION_KEYS[CORE_INDEX], &bytes, now)?;
-                    let doc = JsonDocument::parse(&bytes).expect("default core JSON");
-                    (bytes, doc)
-                } else {
-                    match JsonDocument::parse(&stored[CORE_INDEX]) {
-                        Ok(doc) => (stored[CORE_INDEX].clone(), doc),
-                        Err(_) => {
-                            let bytes = default_files[CORE_INDEX].clone();
-                            Self::persist_section_in_tx(tx, SECTION_KEYS[CORE_INDEX], &bytes, now)?;
-                            let doc = JsonDocument::parse(&bytes).expect("default core JSON");
-                            (bytes, doc)
-                        }
-                    }
-                };
+                let (core_bytes, core_doc) = Self::load_or_init_section(
+                    tx,
+                    CORE_INDEX,
+                    &stored[CORE_INDEX],
+                    &default_files[CORE_INDEX],
+                    now,
+                )?;
                 texts[CORE_INDEX] = core_bytes;
 
                 let mut split_sections = UserSettingsSections::split(core_doc)
@@ -600,32 +615,13 @@ impl SettingsRepository for SqliteSettingsRepository {
                 let mut migrated = false;
                 for idx in 0..CORE_INDEX {
                     if split_sections[idx].is_empty() {
-                        if stored[idx].is_empty() {
-                            let bytes = default_files[idx].clone();
-                            Self::persist_section_in_tx(tx, SECTION_KEYS[idx], &bytes, now)?;
-                            split_sections[idx] =
-                                JsonDocument::parse(&bytes).expect("default section JSON");
-                            texts[idx] = bytes;
-                        } else {
-                            match JsonDocument::parse(&stored[idx]) {
-                                Ok(doc) => {
-                                    split_sections[idx] = doc;
-                                    texts[idx] = stored[idx].clone();
-                                }
-                                Err(_) => {
-                                    let bytes = default_files[idx].clone();
-                                    Self::persist_section_in_tx(
-                                        tx,
-                                        SECTION_KEYS[idx],
-                                        &bytes,
-                                        now,
-                                    )?;
-                                    split_sections[idx] =
-                                        JsonDocument::parse(&bytes).expect("default section JSON");
-                                    texts[idx] = bytes;
-                                }
-                            }
-                        }
+                        (texts[idx], split_sections[idx]) = Self::load_or_init_section(
+                            tx,
+                            idx,
+                            &stored[idx],
+                            &default_files[idx],
+                            now,
+                        )?;
                     } else {
                         let bytes = split_sections[idx].to_vec();
                         Self::persist_section_in_tx(tx, SECTION_KEYS[idx], &bytes, now)?;
@@ -725,12 +721,12 @@ impl SettingsRepository for SqliteSettingsRepository {
         self.commit_sessions
             .finish(session_id, expected_size, |session| async move {
                 let expected = session.metadata;
-                let bytes =
-                    tokio::task::spawn_blocking(move || session.stage.take_bytes_blocking())
-                        .await
-                        .map_err(|e| {
-                            DomainError::InternalError(format!("Settings stage read failed: {e}"))
-                        })??;
+                let bytes = session
+                    .stage
+                    .take_bytes_async(|e| {
+                        DomainError::InternalError(format!("Settings stage read failed: {e}"))
+                    })
+                    .await?;
                 let doc = JsonDocument::parse(&bytes)
                     .map_err(|e| DomainError::InvalidData(format!("Invalid settings JSON: {e}")))?;
                 library
@@ -886,13 +882,7 @@ impl SettingsRepository for SqliteSettingsRepository {
                     hasher.update(mtime.to_le_bytes());
                 }
 
-                let digest = hasher.finalize();
-                let mut hex = String::with_capacity(64);
-                for byte in digest {
-                    use std::fmt::Write as _;
-                    let _ = write!(&mut hex, "{byte:02x}");
-                }
-                Ok(SettingsAggregateSignature::new(hex))
+                Ok(SettingsAggregateSignature::new(finalize_sha256_hex(hasher)))
             })
             .await
     }
@@ -944,19 +934,32 @@ impl SettingsRepository for SqliteSettingsRepository {
     async fn get_world_names(&self) -> Result<Vec<String>, DomainError> {
         self.library
             .read_async(|conn| {
-                let mut stmt = conn
-                    .prepare_cached("SELECT name FROM world_infos")
-                    .map_err(|e| map_sqlite_error("Prepare get_world_names", e))?;
-                let mut names: Vec<String> = stmt
-                    .query_map([], |row| row.get(0))
-                    .map_err(|e| map_sqlite_error("Query get_world_names", e))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| map_sqlite_error("Collect get_world_names", e))?;
-                sort_strings_sillytavern_name(&mut names);
-                Ok(names)
+                list_sorted_world_names(
+                    conn,
+                    [
+                        "Prepare get_world_names",
+                        "Query get_world_names",
+                        "Collect get_world_names",
+                    ],
+                )
             })
             .await
     }
+}
+
+pub fn list_sorted_world_names(
+    conn: &rusqlite::Connection,
+    contexts: [&str; 3],
+) -> Result<Vec<String>, DomainError> {
+    let mut names = query_vec(
+        conn,
+        "SELECT name FROM world_infos",
+        [],
+        |row| row.get(0),
+        contexts,
+    )?;
+    sort_strings_sillytavern_name(&mut names);
+    Ok(names)
 }
 
 fn collect_fs_sig(

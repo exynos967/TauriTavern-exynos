@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 use tokio::fs;
 
+use super::{VecByteReader, validate_store_identifier};
 use crate::commit_stage::{CommitSession, CommitSessions, PageGeneration};
 use crate::extension_store_json;
 use crate::file_system::replace_file_blocking;
-use crate::sqlite::{SqliteLibrary, map_sqlite_error, now_epoch_ms};
+use crate::sqlite::{SqliteLibrary, exec, map_sqlite_error, now_epoch_ms, query_vec};
 use tt_contracts::byte_commit::CommitBegin;
 use tt_contracts::extension_store::{EntryKind, WriteOperation};
 use tt_domain::errors::DomainError;
@@ -50,6 +51,15 @@ use tt_ports::repositories::theme_repository::ThemeRepository;
 // ThemeRepository
 // ============================================================================
 
+fn normalize_named_json_key(name: &str, invalid: &str) -> Result<String, DomainError> {
+    let sanitized = sanitize_filename(&format!("{name}.json"));
+    let stem = sanitized.strip_suffix(".json").unwrap_or(&sanitized);
+    if stem.is_empty() {
+        return Err(DomainError::InvalidData(invalid.to_owned()));
+    }
+    Ok(stem.to_owned())
+}
+
 pub struct SqliteThemeRepository {
     library: Arc<SqliteLibrary>,
 }
@@ -58,54 +68,33 @@ impl SqliteThemeRepository {
     pub fn new(library: Arc<SqliteLibrary>) -> Self {
         Self { library }
     }
-
-    fn normalize_key(name: &str) -> Result<String, DomainError> {
-        let sanitized = sanitize_filename(&format!("{name}.json"));
-        let stem = sanitized.strip_suffix(".json").unwrap_or(&sanitized);
-        if stem.is_empty() {
-            return Err(DomainError::InvalidData(
-                "Theme name is invalid for storage".to_string(),
-            ));
-        }
-        Ok(stem.to_owned())
-    }
 }
 
 #[async_trait]
 impl ThemeRepository for SqliteThemeRepository {
     async fn save_theme(&self, theme: &Theme) -> Result<(), DomainError> {
-        let key = Self::normalize_key(&theme.name)?;
+        let key = normalize_named_json_key(&theme.name, "Theme name is invalid for storage")?;
         let raw_json = String::from_utf8(theme.data.to_pretty_vec())
             .map_err(|e| DomainError::InvalidData(format!("Theme JSON is not valid UTF-8: {e}")))?;
-        let now = now_epoch_ms();
         self.library
-            .write_async(move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO themes (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                    params![key, raw_json, now],
-                )
-                .map_err(|e| map_sqlite_error("Failed to save theme", e))?;
-                Ok(())
-            })
+            .upsert_raw_json_async(
+                "INSERT OR REPLACE INTO themes (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                key,
+                raw_json,
+                "Failed to save theme",
+            )
             .await
     }
 
     async fn delete_theme(&self, name: &str) -> Result<(), DomainError> {
-        let key = Self::normalize_key(name)?;
-        let display_name = name.to_owned();
+        let key = normalize_named_json_key(name, "Theme name is invalid for storage")?;
         self.library
-            .write_async(move |conn| {
-                let deleted = conn
-                    .execute("DELETE FROM themes WHERE name = ?1", [key])
-                    .map_err(|e| map_sqlite_error("Failed to delete theme", e))?;
-                if deleted == 0 {
-                    return Err(DomainError::NotFound(format!(
-                        "Theme not found: {}",
-                        display_name
-                    )));
-                }
-                Ok(())
-            })
+            .delete_row_async(
+                "DELETE FROM themes WHERE name = ?1",
+                key,
+                "Failed to delete theme",
+                Some(format!("Theme not found: {name}")),
+            )
             .await
     }
 }
@@ -122,47 +111,32 @@ impl SqliteQuickReplyRepository {
     pub fn new(library: Arc<SqliteLibrary>) -> Self {
         Self { library }
     }
-
-    fn normalize_key(name: &str) -> Result<String, DomainError> {
-        let sanitized = sanitize_filename(&format!("{name}.json"));
-        let stem = sanitized.strip_suffix(".json").unwrap_or(&sanitized);
-        if stem.is_empty() {
-            return Err(DomainError::InvalidData(
-                "Quick Reply set name is invalid".to_string(),
-            ));
-        }
-        Ok(stem.to_owned())
-    }
 }
 
 #[async_trait]
 impl QuickReplyRepository for SqliteQuickReplyRepository {
     async fn save_quick_reply_set(&self, set: &QuickReplySet) -> Result<(), DomainError> {
-        let key = Self::normalize_key(&set.name)?;
+        let key = normalize_named_json_key(&set.name, "Quick Reply set name is invalid")?;
         let raw_json = String::from_utf8(set.data.to_pretty_vec()).map_err(|e| {
             DomainError::InvalidData(format!("Quick reply JSON is not valid UTF-8: {e}"))
         })?;
-        let now = now_epoch_ms();
         self.library
-            .write_async(move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO quick_replies (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                    params![key, raw_json, now],
-                )
-                .map_err(|e| map_sqlite_error("Failed to save quick reply set", e))?;
-                Ok(())
-            })
+            .upsert_raw_json_async(
+                "INSERT OR REPLACE INTO quick_replies (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                key, raw_json, "Failed to save quick reply set",
+            )
             .await
     }
 
     async fn delete_quick_reply_set(&self, name: &str) -> Result<(), DomainError> {
-        let key = Self::normalize_key(name)?;
+        let key = normalize_named_json_key(name, "Quick Reply set name is invalid")?;
         self.library
-            .write_async(move |conn| {
-                conn.execute("DELETE FROM quick_replies WHERE name = ?1", [key])
-                    .map_err(|e| map_sqlite_error("Failed to delete quick reply set", e))?;
-                Ok(())
-            })
+            .delete_row_async(
+                "DELETE FROM quick_replies WHERE name = ?1",
+                key,
+                "Failed to delete quick reply set",
+                None,
+            )
             .await
     }
 }
@@ -200,26 +174,20 @@ impl PromptCacheRepository for SqlitePromptCacheRepository {
         key: PromptCacheKey,
     ) -> Result<Option<PromptDigestSnapshot>, DomainError> {
         let cache_key = Self::cache_key(key);
-        self.library
-            .read_async(move |conn| {
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT raw_json FROM prompt_cache WHERE cache_key = ?1",
-                        [&cache_key],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Failed to load prompt cache", e))?;
-                match raw {
-                    Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
-                        DomainError::InvalidData(format!(
-                            "Invalid prompt cache JSON for {cache_key}: {e}"
-                        ))
-                    }),
-                    None => Ok(None),
-                }
-            })
-            .await
+        let raw = self
+            .library
+            .read_raw_json_async(
+                "SELECT raw_json FROM prompt_cache WHERE cache_key = ?1",
+                &cache_key,
+                "Failed to load prompt cache",
+            )
+            .await?;
+        match raw {
+            Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
+                DomainError::InvalidData(format!("Invalid prompt cache JSON for {cache_key}: {e}"))
+            }),
+            None => Ok(None),
+        }
     }
 
     async fn save_prompt_digests(
@@ -231,16 +199,11 @@ impl PromptCacheRepository for SqlitePromptCacheRepository {
         let raw_json = serde_json::to_string(&snapshot).map_err(|e| {
             DomainError::InvalidData(format!("Failed to serialize prompt cache snapshot: {e}"))
         })?;
-        let now = now_epoch_ms();
         self.library
-            .write_async(move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO prompt_cache (cache_key, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                    params![cache_key, raw_json, now],
-                )
-                .map_err(|e| map_sqlite_error("Failed to save prompt cache", e))?;
-                Ok(())
-            })
+            .upsert_raw_json_async(
+                "INSERT OR REPLACE INTO prompt_cache (cache_key, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                cache_key, raw_json, "Failed to save prompt cache",
+            )
             .await
     }
 }
@@ -329,6 +292,21 @@ impl SqliteSecretRepository {
         .map_err(|e| map_sqlite_error("Failed to persist secrets", e))?;
         Ok(())
     }
+
+    async fn mutate_if_changed_in_tx(
+        &self,
+        mutate: impl FnOnce(&mut Secrets) -> bool + Send + 'static,
+    ) -> Result<(), DomainError> {
+        self.library
+            .tx_async(move |tx| {
+                let mut secrets = Self::load_in_tx(tx)?;
+                if mutate(&mut secrets) {
+                    Self::save_in_tx(tx, &secrets)?;
+                }
+                Ok(())
+            })
+            .await
+    }
 }
 
 #[async_trait]
@@ -342,10 +320,6 @@ impl SecretRepository for SqliteSecretRepository {
 
     async fn load(&self) -> Result<Secrets, DomainError> {
         self.library.tx_async(Self::load_in_tx).await
-    }
-
-    async fn clear_cache(&self) -> Result<(), DomainError> {
-        Ok(())
     }
 
     async fn write_secret(
@@ -379,28 +353,14 @@ impl SecretRepository for SqliteSecretRepository {
     async fn delete_secret(&self, key: &str, id: Option<&str>) -> Result<(), DomainError> {
         let key = key.to_owned();
         let id = id.map(ToOwned::to_owned);
-        self.library
-            .tx_async(move |tx| {
-                let mut secrets = Self::load_in_tx(tx)?;
-                if secrets.delete_secret(&key, id.as_deref()) {
-                    Self::save_in_tx(tx, &secrets)?;
-                }
-                Ok(())
-            })
+        self.mutate_if_changed_in_tx(move |secrets| secrets.delete_secret(&key, id.as_deref()))
             .await
     }
 
     async fn rotate_secret(&self, key: &str, id: &str) -> Result<(), DomainError> {
         let key = key.to_owned();
         let id = id.to_owned();
-        self.library
-            .tx_async(move |tx| {
-                let mut secrets = Self::load_in_tx(tx)?;
-                if secrets.rotate_secret(&key, &id) {
-                    Self::save_in_tx(tx, &secrets)?;
-                }
-                Ok(())
-            })
+        self.mutate_if_changed_in_tx(move |secrets| secrets.rotate_secret(&key, &id))
             .await
     }
 
@@ -408,14 +368,7 @@ impl SecretRepository for SqliteSecretRepository {
         let key = key.to_owned();
         let id = id.to_owned();
         let label = label.to_owned();
-        self.library
-            .tx_async(move |tx| {
-                let mut secrets = Self::load_in_tx(tx)?;
-                if secrets.rename_secret(&key, &id, label) {
-                    Self::save_in_tx(tx, &secrets)?;
-                }
-                Ok(())
-            })
+        self.mutate_if_changed_in_tx(move |secrets| secrets.rename_secret(&key, &id, label))
             .await
     }
 }
@@ -423,6 +376,23 @@ impl SecretRepository for SqliteSecretRepository {
 // ============================================================================
 // LlmConnectionRepository
 // ============================================================================
+
+fn validate_envelope(
+    version: u32,
+    expected_version: u32,
+    kind: &str,
+    expected_kind: &str,
+    version_error: impl FnOnce() -> String,
+    kind_error: impl FnOnce() -> String,
+) -> Result<(), DomainError> {
+    if version != expected_version {
+        return Err(DomainError::InvalidData(version_error()));
+    }
+    if kind != expected_kind {
+        return Err(DomainError::InvalidData(kind_error()));
+    }
+    Ok(())
+}
 
 pub struct SqliteLlmConnectionRepository {
     library: Arc<SqliteLibrary>,
@@ -437,20 +407,26 @@ impl SqliteLlmConnectionRepository {
         connection: &LlmConnectionDefinition,
         expected_id: &LlmConnectionId,
     ) -> Result<(), DomainError> {
-        if connection.schema_version != LLM_CONNECTION_SCHEMA_VERSION {
-            return Err(DomainError::InvalidData(format!(
-                "LLM connection schemaVersion {} is unsupported for {}",
-                connection.schema_version,
-                expected_id.as_str()
-            )));
-        }
-        if connection.kind != LLM_CONNECTION_KIND {
-            return Err(DomainError::InvalidData(format!(
-                "LLM connection kind must be {} for {}",
-                LLM_CONNECTION_KIND,
-                expected_id.as_str()
-            )));
-        }
+        validate_envelope(
+            connection.schema_version,
+            LLM_CONNECTION_SCHEMA_VERSION,
+            &connection.kind,
+            LLM_CONNECTION_KIND,
+            || {
+                format!(
+                    "LLM connection schemaVersion {} is unsupported for {}",
+                    connection.schema_version,
+                    expected_id.as_str()
+                )
+            },
+            || {
+                format!(
+                    "LLM connection kind must be {} for {}",
+                    LLM_CONNECTION_KIND,
+                    expected_id.as_str()
+                )
+            },
+        )?;
         if connection.id != *expected_id {
             return Err(DomainError::InvalidData(format!(
                 "LLM connection id '{}' does not match stored key '{}'",
@@ -479,18 +455,19 @@ impl LlmConnectionRepository for SqliteLlmConnectionRepository {
     async fn list_connections(&self) -> Result<Vec<LlmConnectionSummary>, DomainError> {
         self.library
             .read_async(|conn| {
-                let mut stmt = conn
-                    .prepare_cached("SELECT id, raw_json FROM llm_connections ORDER BY id ASC")
-                    .map_err(|e| map_sqlite_error("Prepare list llm_connections", e))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .map_err(|e| map_sqlite_error("Query llm_connections", e))?;
+                let rows = query_vec(
+                    conn,
+                    "SELECT id, raw_json FROM llm_connections ORDER BY id ASC",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    [
+                        "Prepare list llm_connections",
+                        "Query llm_connections",
+                        "Read llm_connection row",
+                    ],
+                )?;
                 let mut result = Vec::new();
-                for row in rows {
-                    let (id, raw) =
-                        row.map_err(|e| map_sqlite_error("Read llm_connection row", e))?;
+                for (id, raw) in rows {
                     result.push(Self::parse_row(&id, &raw)?.summary());
                 }
                 Ok(result)
@@ -502,23 +479,15 @@ impl LlmConnectionRepository for SqliteLlmConnectionRepository {
         &self,
         id: &LlmConnectionId,
     ) -> Result<Option<LlmConnectionDefinition>, DomainError> {
-        let id_str = id.as_str().to_owned();
         self.library
-            .read_async(move |conn| {
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT raw_json FROM llm_connections WHERE id = ?1",
-                        [&id_str],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load llm_connection", e))?;
-                match raw {
-                    Some(text) => Self::parse_row(&id_str, &text).map(Some),
-                    None => Ok(None),
-                }
-            })
-            .await
+            .read_raw_json_async(
+                "SELECT raw_json FROM llm_connections WHERE id = ?1",
+                id.as_str(),
+                "Load llm_connection",
+            )
+            .await?
+            .map(|text| Self::parse_row(id.as_str(), &text))
+            .transpose()
     }
 
     async fn save_connection(
@@ -530,33 +499,23 @@ impl LlmConnectionRepository for SqliteLlmConnectionRepository {
         let raw_json = serde_json::to_string_pretty(connection).map_err(|e| {
             DomainError::InvalidData(format!("Failed to serialize LLM connection: {e}"))
         })?;
-        let now = now_epoch_ms();
         self.library
-            .write_async(move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO llm_connections (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
-                    params![id_str, raw_json, now],
-                )
-                .map_err(|e| map_sqlite_error("Save llm_connection", e))?;
-                Ok(())
-            })
+            .upsert_raw_json_async(
+                "INSERT OR REPLACE INTO llm_connections (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                id_str, raw_json, "Save llm_connection",
+            )
             .await
     }
 
     async fn delete_connection(&self, id: &LlmConnectionId) -> Result<(), DomainError> {
-        let id_str = id.as_str().to_owned();
+        let id_str = id.as_str();
         self.library
-            .write_async(move |conn| {
-                let deleted = conn
-                    .execute("DELETE FROM llm_connections WHERE id = ?1", [&id_str])
-                    .map_err(|e| map_sqlite_error("Delete llm_connection", e))?;
-                if deleted == 0 {
-                    return Err(DomainError::NotFound(format!(
-                        "LLM connection not found: {id_str}"
-                    )));
-                }
-                Ok(())
-            })
+            .delete_row_async(
+                "DELETE FROM llm_connections WHERE id = ?1",
+                id_str.to_owned(),
+                "Delete llm_connection",
+                Some(format!("LLM connection not found: {id_str}")),
+            )
             .await
     }
 }
@@ -609,18 +568,19 @@ impl StoredMcpRegistrationV1 {
         self,
         expected_id: &McpRegistrationId,
     ) -> Result<McpServerRegistration, DomainError> {
-        if self.schema_version != MCP_REGISTRATION_SCHEMA_VERSION {
-            return Err(DomainError::InvalidData(format!(
-                "mcp.registration_schema_unsupported: schemaVersion {}",
-                self.schema_version
-            )));
-        }
-        if self.kind != MCP_REGISTRATION_KIND {
-            return Err(DomainError::InvalidData(format!(
-                "mcp.registration_kind_invalid: kind `{}`",
-                self.kind
-            )));
-        }
+        validate_envelope(
+            self.schema_version,
+            MCP_REGISTRATION_SCHEMA_VERSION,
+            &self.kind,
+            MCP_REGISTRATION_KIND,
+            || {
+                format!(
+                    "mcp.registration_schema_unsupported: schemaVersion {}",
+                    self.schema_version
+                )
+            },
+            || format!("mcp.registration_kind_invalid: kind `{}`", self.kind),
+        )?;
         let id = McpRegistrationId::parse(&self.id)?;
         if id != *expected_id {
             return Err(DomainError::InvalidData(format!(
@@ -670,18 +630,19 @@ impl StoredMcpCatalogSnapshotV1 {
         expected_id: &McpRegistrationId,
         expected_endpoint: &McpEndpoint,
     ) -> Result<McpDiscoveryResult, DomainError> {
-        if self.schema_version != MCP_CATALOG_SCHEMA_VERSION {
-            return Err(DomainError::InvalidData(format!(
-                "mcp.catalog_schema_unsupported: schemaVersion {}",
-                self.schema_version
-            )));
-        }
-        if self.kind != MCP_CATALOG_KIND {
-            return Err(DomainError::InvalidData(format!(
-                "mcp.catalog_kind_invalid: kind `{}`",
-                self.kind
-            )));
-        }
+        validate_envelope(
+            self.schema_version,
+            MCP_CATALOG_SCHEMA_VERSION,
+            &self.kind,
+            MCP_CATALOG_KIND,
+            || {
+                format!(
+                    "mcp.catalog_schema_unsupported: schemaVersion {}",
+                    self.schema_version
+                )
+            },
+            || format!("mcp.catalog_kind_invalid: kind `{}`", self.kind),
+        )?;
         let id = McpRegistrationId::parse(&self.registration_id)?;
         if id != *expected_id {
             return Err(DomainError::InvalidData(format!(
@@ -723,18 +684,19 @@ impl McpServerRepository for SqliteMcpServerRepository {
     async fn scan(&self) -> Result<McpRegistrationScan, DomainError> {
         self.library
             .read_async(|conn| {
-                let mut stmt = conn
-                    .prepare_cached("SELECT id, raw_json FROM mcp_servers ORDER BY id ASC")
-                    .map_err(|e| map_sqlite_error("Prepare mcp_servers scan", e))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .map_err(|e| map_sqlite_error("Query mcp_servers scan", e))?;
+                let rows = query_vec(
+                    conn,
+                    "SELECT id, raw_json FROM mcp_servers ORDER BY id ASC",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    [
+                        "Prepare mcp_servers scan",
+                        "Query mcp_servers scan",
+                        "Read mcp_servers row",
+                    ],
+                )?;
                 let mut scan = McpRegistrationScan::default();
-                for row in rows {
-                    let (id_str, raw_json) =
-                        row.map_err(|e| map_sqlite_error("Read mcp_servers row", e))?;
+                for (id_str, raw_json) in rows {
                     let file_name = format!("{id_str}.json");
                     let id = match McpRegistrationId::parse(&id_str) {
                         Ok(id) => id,
@@ -765,23 +727,15 @@ impl McpServerRepository for SqliteMcpServerRepository {
         &self,
         id: &McpRegistrationId,
     ) -> Result<Option<McpServerRegistration>, DomainError> {
-        let id = id.clone();
         self.library
-            .read_async(move |conn| {
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT raw_json FROM mcp_servers WHERE id = ?1",
-                        [id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load mcp_server", e))?;
-                match raw {
-                    Some(text) => Self::parse_registration(&text, &id).map(Some),
-                    None => Ok(None),
-                }
-            })
-            .await
+            .read_raw_json_async(
+                "SELECT raw_json FROM mcp_servers WHERE id = ?1",
+                &id.to_string(),
+                "Load mcp_server",
+            )
+            .await?
+            .map(|text| Self::parse_registration(&text, id))
+            .transpose()
     }
 
     async fn save(&self, registration: &McpServerRegistration) -> Result<(), DomainError> {
@@ -791,18 +745,13 @@ impl McpServerRepository for SqliteMcpServerRepository {
                 .map_err(|e| {
                     DomainError::InvalidData(format!("Serialize MCP registration: {e}"))
                 })?;
-        let now = now_epoch_ms();
         self.library
-            .write_async(move |conn| {
-                conn.execute(
-                    "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
+            .upsert_raw_json_async(
+                "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
                      VALUES (?1, ?2, NULL, ?3)
                      ON CONFLICT(id) DO UPDATE SET raw_json = excluded.raw_json, updated_at_ms = excluded.updated_at_ms",
-                    params![id_str, raw_json, now],
-                )
-                .map_err(|e| map_sqlite_error("Save mcp_server", e))?;
-                Ok(())
-            })
+                id_str, raw_json, "Save mcp_server",
+            )
             .await
     }
 
@@ -883,13 +832,13 @@ impl McpServerRepository for SqliteMcpServerRepository {
     }
 
     async fn remove(&self, id: &McpRegistrationId) -> Result<(), DomainError> {
-        let id_str = id.to_string();
         self.library
-            .write_async(move |conn| {
-                conn.execute("DELETE FROM mcp_servers WHERE id = ?1", [id_str])
-                    .map_err(|e| map_sqlite_error("Delete mcp_server", e))?;
-                Ok(())
-            })
+            .delete_row_async(
+                "DELETE FROM mcp_servers WHERE id = ?1",
+                id.to_string(),
+                "Delete mcp_server",
+                None,
+            )
             .await
     }
 }
@@ -1089,22 +1038,25 @@ impl GroupRepository for SqliteGroupRepository {
         self.library
             .read_async(|conn| {
                 let chat_meta = Self::query_group_chat_meta(conn)?;
-                let mut stmt = conn
-                    .prepare_cached("SELECT id, raw_json, updated_at_ms FROM groups")
-                    .map_err(|e| map_sqlite_error("Prepare get_all_groups", e))?;
-                let rows = stmt
-                    .query_map([], |row| {
+                let rows = query_vec(
+                    conn,
+                    "SELECT id, raw_json, updated_at_ms FROM groups",
+                    [],
+                    |r| {
                         Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
                         ))
-                    })
-                    .map_err(|e| map_sqlite_error("Query get_all_groups", e))?;
+                    },
+                    [
+                        "Prepare get_all_groups",
+                        "Query get_all_groups",
+                        "Read group row",
+                    ],
+                )?;
                 let mut groups = Vec::new();
-                for row in rows {
-                    let (id, raw_json, updated_at_ms) =
-                        row.map_err(|e| map_sqlite_error("Read group row", e))?;
+                for (id, raw_json, updated_at_ms) in rows {
                     match Self::decode_group(&id, &raw_json, updated_at_ms, &chat_meta) {
                         Ok(group) => groups.push(group),
                         Err(error) => {
@@ -1226,10 +1178,6 @@ impl GroupRepository for SqliteGroupRepository {
             })
             .await
     }
-
-    async fn clear_cache(&self) -> Result<(), DomainError> {
-        Ok(())
-    }
 }
 
 // ============================================================================
@@ -1242,24 +1190,6 @@ struct WriteTarget {
     key: String,
     blob_path: Option<PathBuf>,
     operation: WriteOperation,
-}
-
-struct MemoryByteReader {
-    data: Vec<u8>,
-    offset: usize,
-}
-
-#[async_trait]
-impl ByteReader for MemoryByteReader {
-    async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
-        if self.offset >= self.data.len() || max_bytes == 0 {
-            return Ok(Vec::new());
-        }
-        let end = (self.offset + max_bytes).min(self.data.len());
-        let chunk = self.data[self.offset..end].to_vec();
-        self.offset = end;
-        Ok(chunk)
-    }
 }
 
 struct BlobFileReader {
@@ -1333,31 +1263,20 @@ impl SqliteExtensionStoreRepository {
     fn blob_table_dir(&self, namespace: &str, table: &str) -> Result<PathBuf, DomainError> {
         Ok(self
             .blobs_base_dir
-            .join(validate_ext_component(namespace, "namespace")?)
+            .join(validate_store_identifier(
+                namespace,
+                "extension",
+                "namespace",
+            )?)
             .join("blobs")
-            .join(validate_ext_component(table, "table")?))
+            .join(validate_store_identifier(table, "extension", "table")?))
     }
 
     fn blob_path(&self, namespace: &str, table: &str, key: &str) -> Result<PathBuf, DomainError> {
         Ok(self
             .blob_table_dir(namespace, table)?
-            .join(validate_ext_component(key, "key")?))
+            .join(validate_store_identifier(key, "extension", "key")?))
     }
-}
-
-fn validate_ext_component<'a>(raw: &'a str, label: &str) -> Result<&'a str, DomainError> {
-    let value = raw.trim();
-    if value.is_empty()
-        || value.starts_with('.')
-        || !value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-    {
-        return Err(DomainError::InvalidData(format!(
-            "Invalid extension store {label}: use [A-Za-z0-9_.-], without a leading dot"
-        )));
-    }
-    Ok(value)
 }
 
 fn ext_io_error(operation: &'static str, path: &Path, source: io::Error) -> DomainError {
@@ -1406,7 +1325,17 @@ fn publish_ext_session(
                 DomainError::InvalidData(format!("Invalid extension store JSON: {e}"))
             })?;
             let now = now_epoch_ms();
-            library.write_sync_kv(&namespace, &table, &key, &text, now)
+            library.with_write(|conn| {
+                upsert_extension_kv(
+                    conn,
+                    &namespace,
+                    &table,
+                    &key,
+                    &text,
+                    now,
+                    "Persist extension_kv",
+                )
+            })
         }
         WriteOperation::UpdateJson => {
             let patch_bytes = session.stage.take_bytes_blocking()?;
@@ -1436,50 +1365,38 @@ fn publish_ext_session(
                         "Merged extension store JSON invalid UTF-8: {e}"
                     ))
                 })?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO extension_kv
-                        (namespace, table_name, entry_key, raw_json, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![namespace, table, key, merged_text, now],
+                upsert_extension_kv(
+                    tx,
+                    &namespace,
+                    &table,
+                    &key,
+                    &merged_text,
+                    now,
+                    "Persist merged extension_kv",
                 )
-                .map_err(|e| map_sqlite_error("Persist merged extension_kv", e))?;
-                Ok(())
             })
         }
     }
 }
 
-trait SqliteExtensionKvExt {
-    fn write_sync_kv(
-        &self,
-        namespace: &str,
-        table: &str,
-        key: &str,
-        raw_json: &str,
-        now: i64,
-    ) -> Result<(), DomainError>;
-}
-
-impl SqliteExtensionKvExt for SqliteLibrary {
-    fn write_sync_kv(
-        &self,
-        namespace: &str,
-        table: &str,
-        key: &str,
-        raw_json: &str,
-        now: i64,
-    ) -> Result<(), DomainError> {
-        self.with_write(|conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO extension_kv
-                    (namespace, table_name, entry_key, raw_json, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![namespace, table, key, raw_json, now],
-            )
-            .map_err(|e| map_sqlite_error("Persist extension_kv", e))?;
-            Ok(())
-        })
-    }
+fn upsert_extension_kv(
+    conn: &rusqlite::Connection,
+    namespace: &str,
+    table: &str,
+    key: &str,
+    raw_json: &str,
+    now: i64,
+    context: &str,
+) -> Result<(), DomainError> {
+    exec(
+        conn,
+        "INSERT OR REPLACE INTO extension_kv
+            (namespace, table_name, entry_key, raw_json, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![namespace, table, key, raw_json, now],
+        context,
+    )?;
+    Ok(())
 }
 
 #[async_trait]
@@ -1491,9 +1408,9 @@ impl ExtensionStoreRepository for SqliteExtensionStoreRepository {
         key: &str,
         kind: EntryKind,
     ) -> Result<Option<Box<dyn ByteReader>>, DomainError> {
-        let ns = validate_ext_component(namespace, "namespace")?.to_owned();
-        let tbl = validate_ext_component(table, "table")?.to_owned();
-        let k = validate_ext_component(key, "key")?.to_owned();
+        let ns = validate_store_identifier(namespace, "extension", "namespace")?.to_owned();
+        let tbl = validate_store_identifier(table, "extension", "table")?.to_owned();
+        let k = validate_store_identifier(key, "extension", "key")?.to_owned();
         match kind {
             EntryKind::Json => {
                 let raw: Option<String> = self
@@ -1510,10 +1427,7 @@ impl ExtensionStoreRepository for SqliteExtensionStoreRepository {
                     })
                     .await?;
                 Ok(raw.map(|text| {
-                    Box::new(MemoryByteReader {
-                        data: text.into_bytes(),
-                        offset: 0,
-                    }) as Box<dyn ByteReader>
+                    Box::new(VecByteReader::new(text.into_bytes())) as Box<dyn ByteReader>
                 }))
             }
             EntryKind::Blob => {
@@ -1548,9 +1462,9 @@ impl ExtensionStoreRepository for SqliteExtensionStoreRepository {
         key: &str,
         operation: WriteOperation,
     ) -> Result<CommitBegin, DomainError> {
-        let ns = validate_ext_component(namespace, "namespace")?.to_owned();
-        let tbl = validate_ext_component(table, "table")?.to_owned();
-        let k = validate_ext_component(key, "key")?.to_owned();
+        let ns = validate_store_identifier(namespace, "extension", "namespace")?.to_owned();
+        let tbl = validate_store_identifier(table, "extension", "table")?.to_owned();
+        let k = validate_store_identifier(key, "extension", "key")?.to_owned();
         let blob_path = match operation.kind() {
             EntryKind::Blob => Some(self.blob_path(&ns, &tbl, &k)?),
             EntryKind::Json => None,
@@ -1601,10 +1515,10 @@ impl ExtensionStoreRepository for SqliteExtensionStoreRepository {
         key: &str,
         new_key: &str,
     ) -> Result<(), DomainError> {
-        let ns = validate_ext_component(namespace, "namespace")?.to_owned();
-        let tbl = validate_ext_component(table, "table")?.to_owned();
-        let from = validate_ext_component(key, "key")?.to_owned();
-        let to = validate_ext_component(new_key, "key")?.to_owned();
+        let ns = validate_store_identifier(namespace, "extension", "namespace")?.to_owned();
+        let tbl = validate_store_identifier(table, "extension", "table")?.to_owned();
+        let from = validate_store_identifier(key, "extension", "key")?.to_owned();
+        let to = validate_store_identifier(new_key, "extension", "key")?.to_owned();
         if from == to {
             return Ok(());
         }
@@ -1649,9 +1563,9 @@ impl ExtensionStoreRepository for SqliteExtensionStoreRepository {
         key: &str,
         kind: EntryKind,
     ) -> Result<(), DomainError> {
-        let ns = validate_ext_component(namespace, "namespace")?.to_owned();
-        let tbl = validate_ext_component(table, "table")?.to_owned();
-        let k = validate_ext_component(key, "key")?.to_owned();
+        let ns = validate_store_identifier(namespace, "extension", "namespace")?.to_owned();
+        let tbl = validate_store_identifier(table, "extension", "table")?.to_owned();
+        let k = validate_store_identifier(key, "extension", "key")?.to_owned();
         match kind {
             EntryKind::Json => {
                 self.library
@@ -1687,8 +1601,8 @@ impl ExtensionStoreRepository for SqliteExtensionStoreRepository {
         table: &str,
         kind: EntryKind,
     ) -> Result<Vec<String>, DomainError> {
-        let ns = validate_ext_component(namespace, "namespace")?.to_owned();
-        let tbl = validate_ext_component(table, "table")?.to_owned();
+        let ns = validate_store_identifier(namespace, "extension", "namespace")?.to_owned();
+        let tbl = validate_store_identifier(table, "extension", "table")?.to_owned();
         match kind {
             EntryKind::Json => {
                 self.library
@@ -1716,7 +1630,7 @@ impl ExtensionStoreRepository for SqliteExtensionStoreRepository {
     }
 
     async fn list_tables(&self, namespace: &str) -> Result<Vec<String>, DomainError> {
-        let ns = validate_ext_component(namespace, "namespace")?.to_owned();
+        let ns = validate_store_identifier(namespace, "extension", "namespace")?.to_owned();
         let ns_clone = ns.clone();
         let mut tables = self
             .library
@@ -1741,8 +1655,8 @@ impl ExtensionStoreRepository for SqliteExtensionStoreRepository {
     }
 
     async fn delete_table(&self, namespace: &str, table: &str) -> Result<(), DomainError> {
-        let ns = validate_ext_component(namespace, "namespace")?.to_owned();
-        let tbl = validate_ext_component(table, "table")?.to_owned();
+        let ns = validate_store_identifier(namespace, "extension", "namespace")?.to_owned();
+        let tbl = validate_store_identifier(table, "extension", "table")?.to_owned();
         let ns_clone = ns.clone();
         let tbl_clone = tbl.clone();
         let kv_deleted = self
@@ -1795,7 +1709,7 @@ async fn list_valid_dir_names(
             continue;
         }
         if let Some(name) = entry.file_name().to_str()
-            && validate_ext_component(name, "entry").is_ok_and(|norm| norm == name)
+            && validate_store_identifier(name, "extension", "entry").is_ok_and(|norm| norm == name)
         {
             names.push(name.to_owned());
         }

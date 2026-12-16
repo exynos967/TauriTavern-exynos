@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -20,7 +20,7 @@ use tt_contracts::settings::{
 use tt_domain::errors::DomainError;
 use tt_ports::database::SQLITE_CLEANUP_CLAIMS_DIR;
 
-use super::{SqliteLibrary, map_sqlite_error, now_epoch_ms};
+use super::{SqliteLibrary, exec, map_sqlite_error, now_epoch_ms, query_optional, query_vec};
 
 pub const META_FLAT_MIGRATION_STATE: &str = "flat_migration_state";
 pub const META_FLAT_MIGRATION_BACKUP_DIR: &str = "flat_migration_backup_dir";
@@ -118,14 +118,19 @@ pub fn truncate_preview(text: &str, max_chars: usize) -> String {
     }
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+pub(crate) fn finalize_sha256_hex(hasher: Sha256) -> String {
     let mut out = String::with_capacity(64);
-    for byte in digest {
+    for byte in hasher.finalize() {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    finalize_sha256_hex(hasher)
 }
 
 pub fn file_mtime_ms(path: &Path) -> i64 {
@@ -709,19 +714,17 @@ pub fn upsert_parsed_chat_in_tx(
     parsed: &ParsedChatPayload,
     mtime_ms: i64,
 ) -> Result<i64, DomainError> {
-    let existing_chat_id: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
-            params![kind, owner_key, file_name],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| {
-            map_sqlite_error("Failed to check existing chat row during upsert", error)
-        })?;
+    let existing_chat_id: Option<i64> = query_optional(
+        tx,
+        "SELECT id FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+        params![kind, owner_key, file_name],
+        |row| row.get(0),
+        "Failed to check existing chat row during upsert",
+    )?;
 
     let chat_id = if let Some(chat_id) = existing_chat_id {
-        tx.execute(
+        exec(
+            tx,
             "UPDATE chats
              SET integrity = ?1,
                  chat_id_hash = ?2,
@@ -750,38 +753,31 @@ pub fn upsert_parsed_chat_in_tx(
                 mtime_ms,
                 chat_id,
             ],
-        )
-        .map_err(|error| map_sqlite_error("Failed to update chat row", error))?;
+            "Failed to update chat row",
+        )?;
 
-        let mut existing_rows = HashMap::<i64, String>::new();
-        {
-            let mut select_stmt = tx
-                .prepare_cached("SELECT msg_idx, raw_json FROM chat_messages WHERE chat_id = ?1")
-                .map_err(|error| {
-                    map_sqlite_error("Failed to prepare chat_messages diff scan", error)
-                })?;
-            let rows = select_stmt
-                .query_map([chat_id], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|error| {
-                    map_sqlite_error("Failed to scan existing chat_messages", error)
-                })?;
-            for row in rows {
-                let (idx, raw) = row.map_err(|error| {
-                    map_sqlite_error("Failed to read existing chat_message", error)
-                })?;
-                existing_rows.insert(idx, raw);
-            }
-        }
+        let existing_rows: HashMap<i64, String> = query_vec(
+            tx,
+            "SELECT msg_idx, raw_json FROM chat_messages WHERE chat_id = ?1",
+            [chat_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            [
+                "Failed to prepare chat_messages diff scan",
+                "Failed to scan existing chat_messages",
+                "Failed to read existing chat_message",
+            ],
+        )?
+        .into_iter()
+        .collect();
 
         let new_len = parsed.messages.len() as i64;
         if existing_rows.keys().any(|&idx| idx >= new_len) {
-            tx.execute(
+            exec(
+                tx,
                 "DELETE FROM chat_messages WHERE chat_id = ?1 AND msg_idx >= ?2",
                 params![chat_id, new_len],
-            )
-            .map_err(|error| map_sqlite_error("Failed to delete truncated chat_messages", error))?;
+                "Failed to delete truncated chat_messages",
+            )?;
         }
 
         let mut update_stmt = tx
@@ -835,7 +831,8 @@ pub fn upsert_parsed_chat_in_tx(
         }
         chat_id
     } else {
-        tx.execute(
+        exec(
+            tx,
             "INSERT INTO chats (
                 kind, owner_key, file_name, integrity, chat_id_hash,
                 header_raw, chat_metadata_raw, message_count,
@@ -858,8 +855,8 @@ pub fn upsert_parsed_chat_in_tx(
                 parsed.byte_size,
                 mtime_ms,
             ],
-        )
-        .map_err(|error| map_sqlite_error("Failed to insert chat row", error))?;
+            "Failed to insert chat row",
+        )?;
 
         let chat_id = tx.last_insert_rowid();
         let mut stmt = tx
@@ -1078,12 +1075,13 @@ pub fn migrate_core_flat_data_in_tx_with_options(
             if name.starts_with("settings_") && name.ends_with(".json") {
                 let raw = read_utf8_json_file(&file_path)?;
                 let mtime_ms = file_mtime_ms(&file_path);
-                tx.execute(
+                exec(
+                    tx,
                     "INSERT OR REPLACE INTO settings_snapshots (id, created_at_ms, raw_json)
                      VALUES (?1, ?2, ?3)",
                     params![name, mtime_ms, raw],
-                )
-                .map_err(|e| map_sqlite_error("Failed to insert settings_snapshot", e))?;
+                    "Failed to insert settings_snapshot",
+                )?;
                 record_migrated_file_bytes(
                     &mut migrated_files,
                     source_root,
@@ -1112,12 +1110,13 @@ pub fn migrate_core_flat_data_in_tx_with_options(
             };
             let raw = read_utf8_json_file(&file_path)?;
             let mtime_ms = file_mtime_ms(&file_path);
-            tx.execute(
+            exec(
+                tx,
                 "INSERT OR IGNORE INTO settings_snapshots (id, created_at_ms, raw_json)
                  VALUES (?1, ?2, ?3)",
                 params![name, mtime_ms, raw],
-            )
-            .map_err(|e| map_sqlite_error("Failed to insert legacy settings_snapshot", e))?;
+                "Failed to insert legacy settings_snapshot",
+            )?;
             record_migrated_file_bytes(
                 &mut migrated_files,
                 source_root,
@@ -1166,12 +1165,13 @@ pub fn migrate_core_flat_data_in_tx_with_options(
             section_digests[idx] = digest;
             let hex = sha256_hex(text.as_bytes());
             let mtime_ms = file_mtime_ms(&source_file_path);
-            tx.execute(
+            exec(
+                tx,
                 "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![section_key, text, hex, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Failed to insert settings_section", e))?;
+                "Failed to insert settings_section",
+            )?;
             if live_exists {
                 let fingerprint_bytes = if source_file_path != live_file_path {
                     options.settings_json_source_bytes.ok_or_else(|| {
@@ -1201,13 +1201,7 @@ pub fn migrate_core_flat_data_in_tx_with_options(
         for digest in &section_digests {
             hasher.update(digest);
         }
-        let hash_bytes = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for byte in hash_bytes {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        Some(hex)
+        Some(finalize_sha256_hex(hasher))
     } else {
         None
     };
@@ -1220,12 +1214,13 @@ pub fn migrate_core_flat_data_in_tx_with_options(
         if existing_file(&file_path)? {
             let raw = read_utf8_json_file(&file_path)?;
             let mtime_ms = file_mtime_ms(&file_path);
-            tx.execute(
+            exec(
+                tx,
                 "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
                  VALUES (?1, ?2, ?3)",
                 params![key, raw, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Failed to insert native_settings", e))?;
+                "Failed to insert native_settings",
+            )?;
             record_migrated_file_bytes(
                 &mut migrated_files,
                 source_root,
@@ -1263,11 +1258,12 @@ pub fn migrate_core_flat_data_in_tx_with_options(
     if existing_file(&secrets_path)? {
         let raw = read_utf8_json_file(&secrets_path)?;
         let mtime_ms = file_mtime_ms(&secrets_path);
-        tx.execute(
+        exec(
+            tx,
             "INSERT OR REPLACE INTO secrets (id, raw_json, updated_at_ms) VALUES (1, ?1, ?2)",
             params![raw, mtime_ms],
-        )
-        .map_err(|e| map_sqlite_error("Failed to insert secrets", e))?;
+            "Failed to insert secrets",
+        )?;
         record_migrated_file_bytes(
             &mut migrated_files,
             source_root,
@@ -1316,12 +1312,13 @@ pub fn migrate_core_flat_data_in_tx_with_options(
                 None
             };
             let mtime_ms = file_mtime_ms(&file_path);
-            tx.execute(
+            exec(
+                tx,
                 "INSERT OR REPLACE INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![stem, raw, catalog_json, mtime_ms],
-            )
-            .map_err(|e| map_sqlite_error("Failed to insert mcp_server", e))?;
+                "Failed to insert mcp_server",
+            )?;
             record_migrated_file_bytes(
                 &mut migrated_files,
                 source_root,
@@ -1393,7 +1390,7 @@ pub fn migrate_core_flat_data_in_tx_with_options(
     ))
 }
 
-fn verify_table_count_in_tx(
+pub fn verify_table_count_in_tx(
     tx: &Connection,
     table_label: &str,
     sql: &str,
@@ -1416,101 +1413,85 @@ fn verify_core_migration_in_tx(
     expected_settings_rev: Option<&str>,
     expected_chat_digest: &str,
 ) -> Result<(), DomainError> {
-    verify_table_count_in_tx(
-        tx,
-        "chats(character)",
-        "SELECT COUNT(*) FROM chats WHERE kind = 'character'",
-        expected.character_chats,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "chats(group)",
-        "SELECT COUNT(*) FROM chats WHERE kind = 'group'",
-        expected.group_chats,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "chat_messages",
-        "SELECT COUNT(*) FROM chat_messages",
-        expected.chat_messages,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "chat_store_kv",
-        "SELECT COUNT(*) FROM chat_store_kv",
-        expected.chat_store_entries,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "chat_backups",
-        "SELECT COUNT(*) FROM chat_backups",
-        expected.chat_backups,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "settings_sections",
-        "SELECT COUNT(*) FROM settings_sections",
-        expected.settings_sections,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "native_settings",
-        "SELECT COUNT(*) FROM native_settings",
-        expected.native_settings,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "settings_snapshots",
-        "SELECT COUNT(*) FROM settings_snapshots",
-        expected.settings_snapshots,
-    )?;
-    verify_table_count_in_tx(tx, "groups", "SELECT COUNT(*) FROM groups", expected.groups)?;
-    verify_table_count_in_tx(tx, "themes", "SELECT COUNT(*) FROM themes", expected.themes)?;
-    verify_table_count_in_tx(
-        tx,
-        "quick_replies",
-        "SELECT COUNT(*) FROM quick_replies",
-        expected.quick_replies,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "secrets",
-        "SELECT COUNT(*) FROM secrets",
-        expected.secrets,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "prompt_cache",
-        "SELECT COUNT(*) FROM prompt_cache",
-        expected.prompt_cache,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "llm_connections",
-        "SELECT COUNT(*) FROM llm_connections",
-        expected.llm_connections,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "mcp_servers",
-        "SELECT COUNT(*) FROM mcp_servers",
-        expected.mcp_servers,
-    )?;
-    verify_table_count_in_tx(
-        tx,
-        "extension_kv",
-        "SELECT COUNT(*) FROM extension_kv",
-        expected.extension_kv,
-    )?;
+    for (label, sql, count) in [
+        (
+            "chats(character)",
+            "SELECT COUNT(*) FROM chats WHERE kind = 'character'",
+            expected.character_chats,
+        ),
+        (
+            "chats(group)",
+            "SELECT COUNT(*) FROM chats WHERE kind = 'group'",
+            expected.group_chats,
+        ),
+        (
+            "chat_messages",
+            "SELECT COUNT(*) FROM chat_messages",
+            expected.chat_messages,
+        ),
+        (
+            "chat_store_kv",
+            "SELECT COUNT(*) FROM chat_store_kv",
+            expected.chat_store_entries,
+        ),
+        (
+            "chat_backups",
+            "SELECT COUNT(*) FROM chat_backups",
+            expected.chat_backups,
+        ),
+        (
+            "settings_sections",
+            "SELECT COUNT(*) FROM settings_sections",
+            expected.settings_sections,
+        ),
+        (
+            "native_settings",
+            "SELECT COUNT(*) FROM native_settings",
+            expected.native_settings,
+        ),
+        (
+            "settings_snapshots",
+            "SELECT COUNT(*) FROM settings_snapshots",
+            expected.settings_snapshots,
+        ),
+        ("groups", "SELECT COUNT(*) FROM groups", expected.groups),
+        ("themes", "SELECT COUNT(*) FROM themes", expected.themes),
+        (
+            "quick_replies",
+            "SELECT COUNT(*) FROM quick_replies",
+            expected.quick_replies,
+        ),
+        ("secrets", "SELECT COUNT(*) FROM secrets", expected.secrets),
+        (
+            "prompt_cache",
+            "SELECT COUNT(*) FROM prompt_cache",
+            expected.prompt_cache,
+        ),
+        (
+            "llm_connections",
+            "SELECT COUNT(*) FROM llm_connections",
+            expected.llm_connections,
+        ),
+        (
+            "mcp_servers",
+            "SELECT COUNT(*) FROM mcp_servers",
+            expected.mcp_servers,
+        ),
+        (
+            "extension_kv",
+            "SELECT COUNT(*) FROM extension_kv",
+            expected.extension_kv,
+        ),
+    ] {
+        verify_table_count_in_tx(tx, label, sql, count)?;
+    }
 
-    let mut stmt = tx
-        .prepare(
-            "SELECT kind, owner_key, file_name, COALESCE(integrity, ''), message_count
-             FROM chats",
-        )
-        .map_err(|e| map_sqlite_error("Prepare chat digest verification", e))?;
-    let mut actual_digests: Vec<String> = stmt
-        .query_map([], |row| {
+    let mut actual_digests: Vec<String> = query_vec(
+        tx,
+        "SELECT kind, owner_key, file_name, COALESCE(integrity, ''), message_count
+         FROM chats",
+        [],
+        |row| {
             Ok(format!(
                 "{}|{}|{}|{}|{}",
                 row.get::<_, String>(0)?,
@@ -1519,10 +1500,13 @@ fn verify_core_migration_in_tx(
                 row.get::<_, String>(3)?,
                 row.get::<_, i64>(4)?,
             ))
-        })
-        .map_err(|e| map_sqlite_error("Query chat digest verification", e))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| map_sqlite_error("Collect chat digest verification", e))?;
+        },
+        [
+            "Prepare chat digest verification",
+            "Query chat digest verification",
+            "Collect chat digest verification",
+        ],
+    )?;
     actual_digests.sort();
     let actual_chat_digest = sha256_hex(actual_digests.join("\n").as_bytes());
     if actual_chat_digest != expected_chat_digest {
@@ -1532,20 +1516,20 @@ fn verify_core_migration_in_tx(
     }
 
     if let Some(expected_rev) = expected_settings_rev {
-        let mut by_section = BTreeMap::<String, Vec<u8>>::new();
-        let mut stmt = tx
-            .prepare("SELECT section, raw_json FROM settings_sections")
-            .map_err(|e| map_sqlite_error("Prepare settings verification", e))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|e| map_sqlite_error("Query settings verification", e))?;
-        for row in rows {
-            let (section, raw) =
-                row.map_err(|e| map_sqlite_error("Read settings verification row", e))?;
-            by_section.insert(section, raw.into_bytes());
-        }
+        let by_section: BTreeMap<String, Vec<u8>> = query_vec(
+            tx,
+            "SELECT section, raw_json FROM settings_sections",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            [
+                "Prepare settings verification",
+                "Query settings verification",
+                "Read settings verification row",
+            ],
+        )?
+        .into_iter()
+        .map(|(section, raw)| (section, raw.into_bytes()))
+        .collect();
         let mut hasher = Sha256::new();
         for (section_key, _) in SETTINGS_SECTION_FILES {
             let bytes = by_section
@@ -1555,11 +1539,7 @@ fn verify_core_migration_in_tx(
             let digest: [u8; 32] = Sha256::digest(bytes).into();
             hasher.update(digest);
         }
-        let actual_rev: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let actual_rev = finalize_sha256_hex(hasher);
         if actual_rev != expected_rev {
             return Err(DomainError::InternalError(format!(
                 "SQLite settings revision verification failed: expected {}, got {}",
@@ -1720,7 +1700,8 @@ pub fn import_chat_backup_bytes_in_tx(
         .unwrap_or(logical_name);
     let content_sig = sha256_hex(&decoded_bytes);
 
-    tx.execute(
+    exec(
+        tx,
         "INSERT OR REPLACE INTO chat_backups (
             file_name, backup_kind, prefix, source_name, content_sig, format,
             byte_size, compressed_size, message_count, last_message_preview,
@@ -1740,8 +1721,8 @@ pub fn import_chat_backup_bytes_in_tx(
             mtime_ms,
             compressed_payload,
         ],
-    )
-    .map_err(|e| map_sqlite_error("Failed to insert chat_backup", e))?;
+        "Failed to insert chat_backup",
+    )?;
     Ok(logical_name.to_string())
 }
 
@@ -1782,13 +1763,14 @@ fn import_extension_kv_tree_in_tx(
                 };
                 let raw = read_utf8_json_file(&file_path)?;
                 let mtime_ms = file_mtime_ms(&file_path);
-                tx.execute(
+                exec(
+                    tx,
                     "INSERT OR REPLACE INTO extension_kv
                         (namespace, table_name, entry_key, raw_json, updated_at_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![namespace, table_name, entry_key, raw, mtime_ms],
-                )
-                .map_err(|e| map_sqlite_error("Failed to insert extension_kv", e))?;
+                    "Failed to insert extension_kv",
+                )?;
                 record_migrated_file_bytes(
                     migrated_files,
                     source_root,
@@ -1802,7 +1784,7 @@ fn import_extension_kv_tree_in_tx(
     Ok(inserted)
 }
 
-fn import_named_json_dir_in_tx(
+pub fn import_named_json_dir_in_tx(
     tx: &Transaction<'_>,
     dir: &Path,
     source_root: &Path,
@@ -1819,8 +1801,12 @@ fn import_named_json_dir_in_tx(
         };
         let raw = read_utf8_json_file(&file_path)?;
         let mtime_ms = file_mtime_ms(&file_path);
-        tx.execute(sql, params![stem, raw, mtime_ms])
-            .map_err(|e| map_sqlite_error("Failed to insert named JSON row", e))?;
+        exec(
+            tx,
+            sql,
+            params![stem, raw, mtime_ms],
+            "Failed to insert named JSON row",
+        )?;
         record_migrated_file_bytes(migrated_files, source_root, &file_path, raw.as_bytes())?;
         count += 1;
     }
@@ -1861,7 +1847,8 @@ pub fn is_flat_migration_completed(library: &SqliteLibrary) -> Result<bool, Doma
 
 /// Standalone core-only startup migration helper (for tests and core tools; full
 /// runtime composition uses the full userdata+core migration orchestrator).
-pub fn migrate_core_only_if_needed(
+#[cfg(test)]
+fn migrate_core_only_if_needed(
     library: &SqliteLibrary,
 ) -> Result<Option<(PathBuf, CoreMigrationSummary)>, DomainError> {
     if is_flat_migration_completed(library)? {
@@ -1878,22 +1865,25 @@ pub fn migrate_core_only_if_needed(
     let summary = library.with_tx(|tx| {
         let (summary, _migrated_files) =
             migrate_core_flat_data_in_tx(tx, &data_root, MigrationMode::StartupAutoMigrate)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-            params![META_FLAT_MIGRATION_STATE, MIGRATION_STATE_COMPLETED],
-        )
-        .map_err(|e| map_sqlite_error("Record migration state", e))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-            params![META_FLAT_MIGRATION_BACKUP_DIR, backup_str],
-        )
-        .map_err(|e| map_sqlite_error("Record migration backup dir", e))?;
+        super::set_meta_in_tx(
+            tx,
+            META_FLAT_MIGRATION_STATE,
+            MIGRATION_STATE_COMPLETED,
+            "Record migration state",
+        )?;
+        super::set_meta_in_tx(
+            tx,
+            META_FLAT_MIGRATION_BACKUP_DIR,
+            &backup_str,
+            "Record migration backup dir",
+        )?;
         let report_json = serde_json::to_string(&summary).unwrap_or_default();
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
-            params![META_FLAT_MIGRATION_REPORT, report_json],
-        )
-        .map_err(|e| map_sqlite_error("Record migration report", e))?;
+        super::set_meta_in_tx(
+            tx,
+            META_FLAT_MIGRATION_REPORT,
+            &report_json,
+            "Record migration report",
+        )?;
         Ok(summary)
     })?;
 
@@ -2674,15 +2664,15 @@ mod tests {
         let read_kv_opt =
             |lib: &SqliteLibrary, owner: &str, id: &str, key: &str| -> Option<String> {
                 lib.with_read(|conn| {
-                    conn.query_row(
+                    query_optional(
+                        conn,
                         "SELECT raw_json FROM chat_store_kv
                      WHERE scope_kind = 'character' AND owner_key = ?1 AND owner_identity = ?2
                        AND namespace = 'ext' AND entry_key = ?3",
                         params![owner, id, key],
                         |r| r.get(0),
+                        "read kv opt",
                     )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("read kv opt", e))
                 })
                 .expect("read kv opt")
             };

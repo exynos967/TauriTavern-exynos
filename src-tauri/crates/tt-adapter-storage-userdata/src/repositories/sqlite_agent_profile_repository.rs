@@ -3,8 +3,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
-use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error, now_epoch_ms};
+use tt_adapter_storage_core::sqlite::rusqlite::params;
+use tt_adapter_storage_core::sqlite::{
+    SqliteLibrary, exec, now_epoch_ms, query_optional, query_vec,
+};
 use tt_domain::errors::DomainError;
 use tt_domain::models::agent::profile::{
     AGENT_PROFILE_KIND, AGENT_PROFILE_SCHEMA_VERSION, AgentProfileDefinition, AgentProfileId,
@@ -31,29 +33,24 @@ impl AgentProfileRepository for SqliteAgentProfileRepository {
         &self,
         id: &AgentProfileId,
     ) -> Result<Option<AgentProfileDefinition>, DomainError> {
-        let id_owned = id.clone();
-        self.library
-            .read_async(move |conn| {
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT raw_json FROM agent_profiles WHERE id = ?1",
-                        [id_owned.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load agent_profile", e))?;
-                let Some(raw) = raw else {
-                    return Ok(None);
-                };
-                let value: Value = serde_json::from_str(&raw).map_err(|error| {
-                    DomainError::InvalidData(format!(
-                        "Invalid Agent profile JSON for {}: {error}",
-                        id_owned.as_str()
-                    ))
-                })?;
-                Ok(Some(profile_from_value(value, &id_owned)?))
-            })
-            .await
+        let raw = self
+            .library
+            .read_raw_json_async(
+                "SELECT raw_json FROM agent_profiles WHERE id = ?1",
+                id.as_str(),
+                "Load agent_profile",
+            )
+            .await?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let value: Value = serde_json::from_str(&raw).map_err(|error| {
+            DomainError::InvalidData(format!(
+                "Invalid Agent profile JSON for {}: {error}",
+                id.as_str()
+            ))
+        })?;
+        Ok(Some(profile_from_value(value, id)?))
     }
 
     async fn save_profile(&self, profile: &AgentProfileDefinition) -> Result<(), DomainError> {
@@ -62,54 +59,48 @@ impl AgentProfileRepository for SqliteAgentProfileRepository {
         let raw_json = serde_json::to_string_pretty(profile).map_err(|error| {
             DomainError::InvalidData(format!("Failed to serialize Agent profile: {error}"))
         })?;
-        let now = now_epoch_ms();
         self.library
-            .write_async(move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO agent_profiles (id, raw_json, updated_at_ms)
+            .upsert_raw_json_async(
+                "INSERT OR REPLACE INTO agent_profiles (id, raw_json, updated_at_ms)
                      VALUES (?1, ?2, ?3)",
-                    params![id, raw_json, now],
-                )
-                .map_err(|e| map_sqlite_error("Save agent_profile", e))?;
-                Ok(())
-            })
+                id,
+                raw_json,
+                "Save agent_profile",
+            )
             .await
     }
 
     async fn delete_profile(&self, id: &AgentProfileId) -> Result<(), DomainError> {
-        let id_str = id.as_str().to_owned();
         self.library
-            .write_async(move |conn| {
-                let deleted = conn
-                    .execute("DELETE FROM agent_profiles WHERE id = ?1", [&id_str])
-                    .map_err(|e| map_sqlite_error("Delete agent_profile", e))?;
-                if deleted == 0 {
-                    return Err(DomainError::NotFound(format!(
-                        "Agent profile not found: {id_str}"
-                    )));
-                }
-                Ok(())
-            })
+            .delete_row_async(
+                "DELETE FROM agent_profiles WHERE id = ?1",
+                id.as_str().to_owned(),
+                "Delete agent_profile",
+                Some(format!("Agent profile not found: {}", id.as_str())),
+            )
             .await
     }
 
     async fn scan_profiles(&self) -> Result<AgentProfileStorageScan, DomainError> {
         self.library
             .read_async(|conn| {
-                let mut stmt = conn
-                    .prepare_cached("SELECT id, raw_json FROM agent_profiles ORDER BY id ASC")
-                    .map_err(|e| map_sqlite_error("Prepare scan agent_profiles", e))?;
-                let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                    .map_err(|e| map_sqlite_error("Query scan agent_profiles", e))?;
+                let rows = query_vec(
+                    conn,
+                    "SELECT id, raw_json FROM agent_profiles ORDER BY id ASC",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    [
+                        "Prepare scan agent_profiles",
+                        "Query scan agent_profiles",
+                        "Read agent_profile row",
+                    ],
+                )?;
 
                 let mut scan = AgentProfileStorageScan {
                     profiles: Vec::new(),
                     issues: Vec::new(),
                 };
-                for row in rows {
-                    let (raw_id, content) =
-                        row.map_err(|e| map_sqlite_error("Read agent_profile row", e))?;
+                for (raw_id, content) in rows {
                     let file_id =
                         AgentProfileId::parse(&raw_id).map_err(DomainError::InvalidData)?;
                     let file_name = format!("{}.json", file_id.as_str());
@@ -131,14 +122,13 @@ impl AgentProfileRepository for SqliteAgentProfileRepository {
         let now = now_epoch_ms();
         self.library
             .tx_async(move |tx| {
-                let content: Option<String> = tx
-                    .query_row(
-                        "SELECT raw_json FROM agent_profiles WHERE id = ?1",
-                        [id_owned.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load agent_profile for identity repair", e))?;
+                let content: Option<String> = query_optional(
+                    tx,
+                    "SELECT raw_json FROM agent_profiles WHERE id = ?1",
+                    [id_owned.as_str()],
+                    |r| r.get(0),
+                    "Load agent_profile for identity repair",
+                )?;
                 let Some(content) = content else {
                     return Err(DomainError::NotFound(format!(
                         "Agent profile not found: {}",
@@ -166,11 +156,12 @@ impl AgentProfileRepository for SqliteAgentProfileRepository {
                         "Failed to serialize Agent profile repair: {error}"
                     ))
                 })?;
-                tx.execute(
+                exec(
+                    tx,
                     "UPDATE agent_profiles SET raw_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
                     params![updated, now, id_owned.as_str()],
-                )
-                .map_err(|e| map_sqlite_error("Update repaired agent_profile", e))?;
+                    "Update repaired agent_profile",
+                )?;
                 Ok(())
             })
             .await

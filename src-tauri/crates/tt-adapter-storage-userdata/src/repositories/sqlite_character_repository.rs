@@ -21,8 +21,10 @@ use tt_adapter_storage_core::chat_directory_identity::sanitize_chat_dir_key;
 use tt_adapter_storage_core::file_system::{
     list_files_with_extension, replace_file, unique_temp_path,
 };
-use tt_adapter_storage_core::sqlite::rusqlite::{Connection, OptionalExtension, params};
-use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error, now_epoch_ms};
+use tt_adapter_storage_core::sqlite::rusqlite::{Connection, params};
+use tt_adapter_storage_core::sqlite::{
+    SqliteLibrary, exec, map_sqlite_error, now_epoch_ms, query_optional, query_vec,
+};
 use tt_contracts::client_asset_paths::validate_path_segment;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
@@ -202,15 +204,15 @@ struct CreateAvatarCarrier {
     warnings: Vec<CharacterCreateWarning>,
 }
 
-struct CharacterDbRow {
-    avatar: String,
-    name: String,
-    chat_stem: Option<String>,
-    shallow_json: String,
-    full_card_json: String,
-    png_size: i64,
-    png_mtime_ms: i64,
-    png_ctime_ms: i64,
+pub(crate) struct CharacterDbRow {
+    pub(crate) avatar: String,
+    pub(crate) name: String,
+    pub(crate) chat_stem: Option<String>,
+    pub(crate) shallow_json: String,
+    pub(crate) full_card_json: String,
+    pub(crate) png_size: i64,
+    pub(crate) png_mtime_ms: i64,
+    pub(crate) png_ctime_ms: i64,
 }
 
 struct DiskPngStat {
@@ -382,9 +384,13 @@ impl SqliteCharacterRepository {
         })
     }
 
-    fn upsert_row_in_conn(conn: &Connection, row: &CharacterDbRow) -> Result<(), DomainError> {
+    pub(crate) fn upsert_row_in_conn(
+        conn: &Connection,
+        row: &CharacterDbRow,
+    ) -> Result<(), DomainError> {
         let now = now_epoch_ms();
-        conn.execute(
+        exec(
+            conn,
             "INSERT OR REPLACE INTO characters (
                 avatar, name, chat_stem, shallow_json, full_card_json,
                 png_size, png_mtime_ms, png_ctime_ms, updated_at_ms
@@ -400,8 +406,8 @@ impl SqliteCharacterRepository {
                 row.png_ctime_ms,
                 now,
             ],
-        )
-        .map_err(|e| map_sqlite_error("Upsert character row", e))?;
+            "Upsert character row",
+        )?;
         Ok(())
     }
 
@@ -420,28 +426,27 @@ impl SqliteCharacterRepository {
     }
 
     fn query_all_chat_stats(conn: &Connection) -> Result<HashMap<String, (u64, i64)>, DomainError> {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT owner_key, COALESCE(SUM(byte_size), 0), COALESCE(MAX(last_message_epoch_ms), 0)
-                 FROM chats
-                 WHERE kind = 'character'
-                 GROUP BY owner_key",
-            )
-            .map_err(|e| map_sqlite_error("Prepare all character chat stats", e))?;
-        let rows = stmt
-            .query_map([], |r| {
+        Ok(query_vec(
+            conn,
+            "SELECT owner_key, COALESCE(SUM(byte_size), 0), COALESCE(MAX(last_message_epoch_ms), 0)
+             FROM chats
+             WHERE kind = 'character'
+             GROUP BY owner_key",
+            [],
+            |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     (r.get::<_, i64>(1)?.max(0) as u64, r.get::<_, i64>(2)?),
                 ))
-            })
-            .map_err(|e| map_sqlite_error("Query all character chat stats", e))?;
-        let mut map = HashMap::new();
-        for row in rows {
-            let (k, v) = row.map_err(|e| map_sqlite_error("Read character chat stat row", e))?;
-            map.insert(k, v);
-        }
-        Ok(map)
+            },
+            [
+                "Prepare all character chat stats",
+                "Query all character chat stats",
+                "Read character chat stat row",
+            ],
+        )?
+        .into_iter()
+        .collect())
     }
 
     async fn upsert_character_after_disk_write(
@@ -540,15 +545,17 @@ impl SqliteCharacterRepository {
                     "SELECT DISTINCT owner_key FROM chats WHERE kind = 'character'",
                     "SELECT DISTINCT owner_key FROM chat_store_kv WHERE scope_kind = 'character'",
                 ] {
-                    let mut stmt = conn
-                        .prepare(sql)
-                        .map_err(|e| map_sqlite_error("Prepare occupied owners query", e))?;
-                    let rows = stmt
-                        .query_map([], |r| r.get::<_, String>(0))
-                        .map_err(|e| map_sqlite_error("Query occupied owners", e))?;
-                    for row in rows {
-                        set.insert(row.map_err(|e| map_sqlite_error("Read occupied owner", e))?);
-                    }
+                    set.extend(query_vec(
+                        conn,
+                        sql,
+                        [],
+                        |r| r.get::<_, String>(0),
+                        [
+                            "Prepare occupied owners query",
+                            "Query occupied owners",
+                            "Read occupied owner",
+                        ],
+                    )?);
                 }
                 Ok(set)
             })
@@ -739,14 +746,14 @@ impl CharacterRepository for SqliteCharacterRepository {
             Ok(stat) => stat,
             Err(DomainError::NotFound(_)) => {
                 self.hot_cache.lock().await.remove(name);
-                let avatar_del = avatar.clone();
                 let _ = self
                     .library
-                    .write_async(move |conn| {
-                        conn.execute("DELETE FROM characters WHERE avatar = ?1", [&avatar_del])
-                            .map_err(|e| map_sqlite_error("Prune missing character", e))?;
-                        Ok(())
-                    })
+                    .delete_row_async(
+                        "DELETE FROM characters WHERE avatar = ?1",
+                        avatar,
+                        "Prune missing character",
+                        None,
+                    )
                     .await;
                 return Err(DomainError::NotFound(format!(
                     "Character not found: {name}"
@@ -760,14 +767,13 @@ impl CharacterRepository for SqliteCharacterRepository {
         let (db_hit, (chat_size, date_last_chat)) = self
             .library
             .read_async(move |conn| {
-                let row: Option<(String, i64, i64)> = conn
-                    .query_row(
-                        "SELECT full_card_json, png_size, png_mtime_ms FROM characters WHERE avatar = ?1",
-                        [&avatar_q],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(|e| map_sqlite_error("Load character row", e))?;
+                let row: Option<(String, i64, i64)> = query_optional(
+                    conn,
+                    "SELECT full_card_json, png_size, png_mtime_ms FROM characters WHERE avatar = ?1",
+                    [&avatar_q],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    "Load character row",
+                )?;
                 let stats = Self::query_owner_chat_stats(conn, &owner_key)?;
                 Ok((row, stats))
             })
@@ -881,11 +887,11 @@ impl CharacterRepository for SqliteCharacterRepository {
                 } else {
                     "SELECT avatar, full_card_json, png_size, png_mtime_ms FROM characters"
                 };
-                let mut stmt = conn
-                    .prepare_cached(sql)
-                    .map_err(|e| map_sqlite_error("Prepare list characters", e))?;
-                let rows = stmt
-                    .query_map([], |r| {
+                let map: HashMap<_, _> = query_vec(
+                    conn,
+                    sql,
+                    [],
+                    |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             (
@@ -894,14 +900,15 @@ impl CharacterRepository for SqliteCharacterRepository {
                                 r.get::<_, i64>(3)?,
                             ),
                         ))
-                    })
-                    .map_err(|e| map_sqlite_error("Query list characters", e))?;
-                let mut map = HashMap::new();
-                for row in rows {
-                    let (avatar, tuple) =
-                        row.map_err(|e| map_sqlite_error("Read character row", e))?;
-                    map.insert(avatar, tuple);
-                }
+                    },
+                    [
+                        "Prepare list characters",
+                        "Query list characters",
+                        "Read character row",
+                    ],
+                )?
+                .into_iter()
+                .collect();
                 let stats = Self::query_all_chat_stats(conn)?;
                 Ok((map, stats))
             })
@@ -995,8 +1002,12 @@ impl CharacterRepository for SqliteCharacterRepository {
                 .library
                 .tx_async(move |tx| {
                     for avatar in stale_avatars {
-                        tx.execute("DELETE FROM characters WHERE avatar = ?1", [&avatar])
-                            .map_err(|e| map_sqlite_error("Prune deleted character row", e))?;
+                        exec(
+                            tx,
+                            "DELETE FROM characters WHERE avatar = ?1",
+                            [&avatar],
+                            "Prune deleted character row",
+                        )?;
                     }
                     for row in upserts {
                         Self::upsert_row_in_conn(tx, &row)?;
@@ -1040,19 +1051,25 @@ impl CharacterRepository for SqliteCharacterRepository {
         let sql_result = self
             .library
             .tx_async(move |tx| {
-                tx.execute("DELETE FROM characters WHERE avatar = ?1", [&avatar])
-                    .map_err(|e| map_sqlite_error("Delete character row", e))?;
+                exec(
+                    tx,
+                    "DELETE FROM characters WHERE avatar = ?1",
+                    [&avatar],
+                    "Delete character row",
+                )?;
                 if delete_chats {
-                    tx.execute(
+                    exec(
+                        tx,
                         "DELETE FROM chats WHERE kind = 'character' AND owner_key = ?1",
                         [&owner_key],
-                    )
-                    .map_err(|e| map_sqlite_error("Delete character chats", e))?;
-                    tx.execute(
+                        "Delete character chats",
+                    )?;
+                    exec(
+                        tx,
                         "DELETE FROM chat_store_kv WHERE scope_kind = 'character' AND owner_key = ?1",
                         [&owner_key],
-                    )
-                    .map_err(|e| map_sqlite_error("Delete character chat_store_kv", e))?;
+                        "Delete character chat_store_kv",
+                    )?;
                 }
                 Ok(())
             })
@@ -1442,14 +1459,14 @@ impl CharacterRepository for SqliteCharacterRepository {
         let cached: Option<String> = self
             .library
             .read_async(move |conn| {
-                conn.query_row(
+                query_optional(
+                    conn,
                     "SELECT full_card_json FROM characters
                      WHERE avatar = ?1 AND png_size = ?2 AND png_mtime_ms = ?3",
                     params![avatar, png_size, png_mtime_ms],
                     |r| r.get(0),
+                    "Read cached character card json",
                 )
-                .optional()
-                .map_err(|e| map_sqlite_error("Read cached character card json", e))
             })
             .await?;
 
@@ -1515,16 +1532,14 @@ impl CharacterRepository for SqliteCharacterRepository {
         let owner_key = Self::owner_key(name);
         self.library
             .read_async(move |conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT file_name, byte_size, message_count, last_message_full, last_message_epoch_ms
-                         FROM chats
-                         WHERE kind = 'character' AND owner_key = ?1
-                         ORDER BY last_message_epoch_ms DESC, file_name ASC",
-                    )
-                    .map_err(|e| map_sqlite_error("Prepare get_character_chats", e))?;
-                let rows = stmt
-                    .query_map([&owner_key], |r| {
+                let rows = query_vec(
+                    conn,
+                    "SELECT file_name, byte_size, message_count, last_message_full, last_message_epoch_ms
+                     FROM chats
+                     WHERE kind = 'character' AND owner_key = ?1
+                     ORDER BY last_message_epoch_ms DESC, file_name ASC",
+                    [&owner_key],
+                    |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, i64>(1)?,
@@ -1532,13 +1547,18 @@ impl CharacterRepository for SqliteCharacterRepository {
                             r.get::<_, String>(3)?,
                             r.get::<_, i64>(4)?,
                         ))
-                    })
-                    .map_err(|e| map_sqlite_error("Query get_character_chats", e))?;
+                    },
+                    [
+                        "Prepare get_character_chats",
+                        "Query get_character_chats",
+                        "Read character chat row",
+                    ],
+                )?;
 
-                let mut result = Vec::new();
-                for row in rows {
-                    let (stem, byte_size, message_count, last_message_full, last_message_epoch_ms) =
-                        row.map_err(|e| map_sqlite_error("Read character chat row", e))?;
+                let mut result = Vec::with_capacity(rows.len());
+                for (stem, byte_size, message_count, last_message_full, last_message_epoch_ms) in
+                    rows
+                {
                     let file_name = if stem.ends_with(".jsonl") {
                         stem
                     } else {

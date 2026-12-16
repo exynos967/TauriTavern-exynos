@@ -1,8 +1,7 @@
 use super::FileSkillRepository;
 use super::fs_ops::{
-    cleanup_dir, copy_skill_dir_to_empty_target, prepare_skill_dir_replacement,
-    rollback_prepared_skill_dir, rollback_prepared_skill_dir_replacement,
-    warn_committed_cleanup_errors,
+    copy_skill_dir_to_empty_target, prepare_skill_dir_replacement, rollback_prepared_skill_dir,
+    rollback_prepared_skill_dir_replacement, warn_committed_cleanup_errors,
 };
 use super::index::{SkillIndexFile, sort_index};
 use super::materialize::PreparedImport;
@@ -36,16 +35,9 @@ impl FileSkillRepository {
         validated: ValidatedSkill,
         strategy: Option<SkillInstallConflictStrategy>,
     ) -> Result<SkillInstallResult, DomainError> {
-        let mut index = match self
+        let mut index = self
             .repair_index_for_target(&validated.entry.scope, &validated.entry.name)
-            .await
-        {
-            Ok(index) => index,
-            Err(error) => {
-                cleanup_dir(&prepared.cleanup_root);
-                return Err(error);
-            }
-        };
+            .await?;
         let existing_position = index.skills.iter().position(|skill| {
             skill.scope == validated.entry.scope && skill.name == validated.entry.name
         });
@@ -62,15 +54,11 @@ impl FileSkillRepository {
                         index.skills[position].source_refs.sort_by(|left, right| {
                             left.kind.cmp(&right.kind).then(left.id.cmp(&right.id))
                         });
-                        if let Err(error) = self.save_index(&index).await {
-                            cleanup_dir(&prepared.cleanup_root);
-                            return Err(error);
-                        }
+                        self.save_index(&index).await?;
                         Some(index.skills[position].clone())
                     }
                     None => None,
                 };
-                cleanup_dir(&prepared.cleanup_root);
                 return Ok(SkillInstallResult {
                     scope: validated.entry.scope,
                     name: validated.entry.name,
@@ -80,7 +68,6 @@ impl FileSkillRepository {
             }
             SkillImportConflictKind::Different => match strategy {
                 Some(SkillInstallConflictStrategy::Skip) => {
-                    cleanup_dir(&prepared.cleanup_root);
                     return Ok(SkillInstallResult {
                         scope: validated.entry.scope,
                         name: validated.entry.name,
@@ -90,7 +77,6 @@ impl FileSkillRepository {
                 }
                 Some(SkillInstallConflictStrategy::Replace) => {}
                 None => {
-                    cleanup_dir(&prepared.cleanup_root);
                     return Err(DomainError::InvalidData(format!(
                         "Skill '{}' already exists with different content; conflict_strategy is required",
                         validated.entry.name
@@ -100,22 +86,17 @@ impl FileSkillRepository {
             SkillImportConflictKind::New => {}
         }
 
-        let target = match self.installed_scope_root(&validated.entry.scope) {
-            Ok(scope_root) => scope_root.join(&validated.entry.name),
-            Err(error) => {
-                cleanup_dir(&prepared.cleanup_root);
-                return Err(error);
-            }
-        };
-        if let Some(parent) = target.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            cleanup_dir(&prepared.cleanup_root);
-            return Err(DomainError::InternalError(format!(
-                "Failed to create Skill scope directory '{}': {}",
-                parent.display(),
-                error
-            )));
+        let target = self
+            .installed_scope_root(&validated.entry.scope)?
+            .join(&validated.entry.name);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to create Skill scope directory '{}': {}",
+                    parent.display(),
+                    error
+                ))
+            })?;
         }
         match existing_position {
             Some(position) => index.skills[position] = validated.entry.clone(),
@@ -125,41 +106,23 @@ impl FileSkillRepository {
 
         let replaced = existing_position.is_some();
         if replaced {
-            let replacement = match prepare_skill_dir_replacement(
+            let replacement = prepare_skill_dir_replacement(
                 &prepared.package_root,
                 &target,
                 &validated.entry.name,
-            ) {
-                Ok(replacement) => replacement,
-                Err(error) => {
-                    cleanup_dir(&prepared.cleanup_root);
-                    return Err(error);
-                }
-            };
-            if let Err(error) = self.save_index(&index).await {
-                let error = rollback_prepared_skill_dir_replacement(&replacement, error);
-                cleanup_dir(&prepared.cleanup_root);
-                return Err(error);
-            }
+            )?;
+            self.save_index(&index)
+                .await
+                .map_err(|error| rollback_prepared_skill_dir_replacement(&replacement, error))?;
             if let Err(error) = replacement.discard_backup() {
                 warn_committed_cleanup_errors("install_skill_import", vec![error.to_string()]);
             }
         } else {
-            if let Err(error) = copy_skill_dir_to_empty_target(
-                &prepared.package_root,
-                &target,
-                &validated.entry.name,
-            ) {
-                cleanup_dir(&prepared.cleanup_root);
-                return Err(error);
-            }
-            if let Err(error) = self.save_index(&index).await {
-                let error = rollback_prepared_skill_dir(&target, error);
-                cleanup_dir(&prepared.cleanup_root);
-                return Err(error);
-            }
+            copy_skill_dir_to_empty_target(&prepared.package_root, &target, &validated.entry.name)?;
+            self.save_index(&index)
+                .await
+                .map_err(|error| rollback_prepared_skill_dir(&target, error))?;
         }
-        cleanup_dir(&prepared.cleanup_root);
 
         Ok(SkillInstallResult {
             scope: validated.entry.scope.clone(),

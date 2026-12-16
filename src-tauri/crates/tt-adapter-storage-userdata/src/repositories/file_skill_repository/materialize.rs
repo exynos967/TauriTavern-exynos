@@ -20,9 +20,15 @@ use tt_domain::errors::DomainError;
 use tt_domain::models::skill::{SkillImportInput, SkillInlineFile};
 
 pub(super) struct PreparedImport {
-    pub(super) cleanup_root: PathBuf,
+    cleanup_root: PathBuf,
     pub(super) package_root: PathBuf,
     pub(super) source: Value,
+}
+
+impl Drop for PreparedImport {
+    fn drop(&mut self) {
+        cleanup_dir(&self.cleanup_root);
+    }
 }
 
 pub(super) struct DiscoveredArchive {
@@ -163,10 +169,10 @@ impl FileSkillRepository {
                 ))
             })?;
 
-        let result = async {
-            match input {
+        let package_root = staging_dir.join("package");
+        let result: Result<PreparedImport, DomainError> = async {
+            let source = match input {
                 SkillImportInput::InlineFiles { files, source } => {
-                    let package_root = staging_dir.join("package");
                     fs::create_dir_all(&package_root).map_err(|error| {
                         DomainError::InternalError(format!(
                             "Failed to create Skill inline package root '{}': {}",
@@ -175,26 +181,15 @@ impl FileSkillRepository {
                         ))
                     })?;
                     write_inline_files(files, &package_root)?;
-                    Ok(PreparedImport {
-                        cleanup_root: staging_dir.clone(),
-                        package_root,
-                        source: source.clone(),
-                    })
+                    source
                 }
                 SkillImportInput::Directory {
                     path,
                     skill_root,
                     source,
                 } => {
-                    let selected_root =
-                        select_skill_root(&PathBuf::from(path), skill_root.as_deref())?;
-                    let package_root = staging_dir.join("package");
-                    copy_dir_contents(&selected_root, &package_root)?;
-                    Ok(PreparedImport {
-                        cleanup_root: staging_dir.clone(),
-                        package_root,
-                        source: source.clone(),
-                    })
+                    copy_selected_skill(Path::new(path), skill_root.as_deref(), &package_root)?;
+                    source
                 }
                 SkillImportInput::ArchiveFile {
                     path,
@@ -209,28 +204,16 @@ impl FileSkillRepository {
                         });
                         archives.get(path).map(|(archive, _)| Arc::clone(archive))
                     };
-                    let archive_root = discovered.as_ref().map_or_else(
-                        || staging_dir.join("archive"),
-                        |archive| archive.root.clone(),
-                    );
-                    if discovered.is_none() {
-                        fs::create_dir_all(&archive_root).map_err(|error| {
-                            DomainError::InternalError(format!(
-                                "Failed to create Skill archive extraction root '{}': {}",
-                                archive_root.display(),
-                                error
-                            ))
-                        })?;
-                        extract_archive(Path::new(path), &archive_root)?;
-                    }
-                    let selected_root = select_skill_root(&archive_root, skill_root.as_deref())?;
-                    let package_root = staging_dir.join("package");
-                    copy_dir_contents(&selected_root, &package_root)?;
-                    Ok(PreparedImport {
-                        cleanup_root: staging_dir.clone(),
-                        package_root,
-                        source: source.clone(),
-                    })
+                    let archive_root = match &discovered {
+                        Some(archive) => archive.root.clone(),
+                        None => {
+                            let archive_root = staging_dir.join("archive");
+                            extract_archive_into(Path::new(path), &archive_root)?;
+                            archive_root
+                        }
+                    };
+                    copy_selected_skill(&archive_root, skill_root.as_deref(), &package_root)?;
+                    source
                 }
                 SkillImportInput::ArchiveBase64 {
                     file_name,
@@ -271,24 +254,16 @@ impl FileSkillRepository {
                     })?;
 
                     let archive_root = staging_dir.join("archive");
-                    fs::create_dir_all(&archive_root).map_err(|error| {
-                        DomainError::InternalError(format!(
-                            "Failed to create Skill archive extraction root '{}': {}",
-                            archive_root.display(),
-                            error
-                        ))
-                    })?;
-                    extract_archive(&archive_path, &archive_root)?;
-                    let selected_root = select_skill_root(&archive_root, None)?;
-                    let package_root = staging_dir.join("package");
-                    copy_dir_contents(&selected_root, &package_root)?;
-                    Ok(PreparedImport {
-                        cleanup_root: staging_dir.clone(),
-                        package_root,
-                        source: source.clone(),
-                    })
+                    extract_archive_into(&archive_path, &archive_root)?;
+                    copy_selected_skill(&archive_root, None, &package_root)?;
+                    source
                 }
-            }
+            };
+            Ok(PreparedImport {
+                cleanup_root: staging_dir.clone(),
+                package_root,
+                source: source.clone(),
+            })
         }
         .await;
 
@@ -297,6 +272,26 @@ impl FileSkillRepository {
         }
         result
     }
+}
+
+fn extract_archive_into(archive_path: &Path, archive_root: &Path) -> Result<(), DomainError> {
+    fs::create_dir_all(archive_root).map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to create Skill archive extraction root '{}': {}",
+            archive_root.display(),
+            error
+        ))
+    })?;
+    extract_archive(archive_path, archive_root)
+}
+
+fn copy_selected_skill(
+    root: &Path,
+    skill_root: Option<&str>,
+    package_root: &Path,
+) -> Result<(), DomainError> {
+    let selected_root = select_skill_root(root, skill_root)?;
+    copy_dir_contents(&selected_root, package_root)
 }
 
 /// `root` relative to `container`, or `None` when they are the same directory.
