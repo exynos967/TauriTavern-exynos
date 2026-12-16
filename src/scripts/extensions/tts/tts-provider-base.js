@@ -297,6 +297,32 @@ export class BaseTtsProvider {
         this.disposeSecrets();
     }
 
+    /**
+     * Standard lifecycle helper: merges settings, binds schema fields and optional secrets, then checks readiness.
+     * @param {Record<string, any>} settings
+     * @param {{ strict?: boolean, secrets?: Array<{ key: string, selector: string, onChange?: () => Promise<void> | void }>, swallowReadyError?: boolean, logLabel?: string, logLevel?: 'debug' | 'info' }} [options]
+     */
+    async loadSettings(settings, { strict = true, secrets, swallowReadyError = false, logLabel, logLevel = 'debug' } = {}) {
+        this.mergeSettings(settings, { strict });
+        this.bindSchemaFields();
+        if (secrets) {
+            this.bindSecretKeys(secrets);
+        }
+        if (swallowReadyError) {
+            try {
+                await this.checkReady();
+                if (logLabel) console[logLevel](`${logLabel}: Settings loaded`);
+            } catch {
+                if (logLabel) console[logLevel](`${logLabel}: Settings loaded, but not ready`);
+            }
+            return;
+        }
+        await this.checkReady();
+        if (logLabel) {
+            console[logLevel](`${logLabel}: Settings loaded`);
+        }
+    }
+
     onSettingsChange() {
         this.readSchemaFields();
         saveTtsProviderSettings();
@@ -323,6 +349,10 @@ export class BaseTtsProvider {
 
     async generateTts(text, voiceId) {
         return await this.fetchTtsGeneration(text, voiceId);
+    }
+
+    async fetchTtsFromHistory(history_item_id) {
+        return history_item_id;
     }
 
     /**
@@ -375,6 +405,22 @@ export class BaseTtsProvider {
     }
 
     /**
+     * Throws an error (and optionally shows a toast) if a TTS response is not OK.
+     * @param {Response} response
+     * @param {{ toastOnError?: boolean }} [options]
+     * @returns {Promise<Response>}
+     */
+    async assertTtsResponse(response, { toastOnError = true } = {}) {
+        if (!response.ok) {
+            if (toastOnError) {
+                toastr.error(response.statusText, 'TTS Generation Failed');
+            }
+            throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+        }
+        return response;
+    }
+
+    /**
      * Shared JSON POST helper for backend TTS endpoints.
      * @param {string} url
      * @param {any} body
@@ -390,12 +436,6 @@ export class BaseTtsProvider {
             init.body = JSON.stringify(body);
         }
         const response = await fetch(url, init);
-        if (!response.ok) {
-            if (toastOnError) {
-                toastr.error(response.statusText, 'TTS Generation Failed');
-            }
-            throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-        }
-        return response;
+        return await this.assertTtsResponse(response, { toastOnError });
     }
 }

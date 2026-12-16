@@ -123,14 +123,6 @@ class XTTSTtsProvider extends BaseTtsProvider {
             headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' },
             body: JSON.stringify({ text: inputText, speaker_wav: voiceId, language: this.settings.language }),
         });
-        if (!response.ok) {
-            toastr.error(response.statusText, 'TTS Generation Failed');
-            throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-        }
-        return response;
-    }
-
-    async fetchTtsFromHistory(history_item_id) {
-        return history_item_id;
+        return await this.assertTtsResponse(response);
     }
 }

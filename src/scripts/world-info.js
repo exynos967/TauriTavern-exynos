@@ -2001,19 +2001,51 @@ function registerWorldInfoSlashCommands() {
         `,
         aliases: [],
     }));
+    const makeLorebookNameArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'name',
+        description: 'lorebook name if creating a new one, will be auto-generated otherwise',
+        typeList: [ARGUMENT_TYPE.STRING],
+        isRequired: false,
+        acceptsMultiple: false,
+    });
+    const makeCreateLorebookArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'create',
+        description: 'create a new lorebook if it doesn\'t exist',
+        typeList: [ARGUMENT_TYPE.BOOLEAN],
+        isRequired: false,
+        acceptsMultiple: false,
+        enumList: commonEnumProviders.boolean('trueFalse')(),
+        defaultValue: 'false',
+    });
+    const makeBookFileArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'file',
+        description: 'book name',
+        typeList: [ARGUMENT_TYPE.STRING],
+        isRequired: true,
+        enumProvider: commonEnumProviders.worlds,
+    });
+    const makeEntryUidArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'uid',
+        description: 'record UID',
+        typeList: [ARGUMENT_TYPE.STRING],
+        isRequired: true,
+        enumProvider: localEnumProviders.wiUids,
+    });
+    const makeTimedEffectArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'effect',
+        description: 'effect name',
+        typeList: [ARGUMENT_TYPE.STRING],
+        isRequired: true,
+        enumProvider: localEnumProviders.timedEffects,
+    });
+
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'getchatbook',
         callback: getChatBookCallback,
         returns: 'lorebook name',
         helpString: 'Get a name of the chat-bound lorebook or create a new one if was unbound, and pass it down the pipe.',
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'name',
-                description: 'lorebook name if creating a new one, will be auto-generated otherwise',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: false,
-                acceptsMultiple: false,
-            }),
+            makeLorebookNameArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'create',
                 description: 'create a new lorebook if it doesn\'t exist',
@@ -2039,22 +2071,8 @@ function registerWorldInfoSlashCommands() {
         returns: 'lorebook name',
 
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'name',
-                description: 'lorebook name if creating a new one, will be auto-generated otherwise',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: false,
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'create',
-                description: 'create a new lorebook if it doesn\'t exist',
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                isRequired: false,
-                acceptsMultiple: false,
-                enumList: commonEnumProviders.boolean('trueFalse')(),
-                defaultValue: 'false',
-            }),
+            makeLorebookNameArg(),
+            makeCreateLorebookArg(),
         ],
         helpString: 'Get a name of the current persona-bound lorebook and pass it down the pipe. Returns empty string if persona lorebook is not set.',
         aliases: ['getpersonalore', 'getpersonawi'],
@@ -2071,22 +2089,8 @@ function registerWorldInfoSlashCommands() {
                 enumList: ['primary', 'additional', 'all'],
                 defaultValue: 'primary',
             }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'name',
-                description: 'lorebook name if creating a new one, will be auto-generated otherwise',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: false,
-                acceptsMultiple: false,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'create',
-                description: 'create a new lorebook if it doesn\'t exist',
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                isRequired: false,
-                acceptsMultiple: false,
-                enumList: commonEnumProviders.boolean('trueFalse')(),
-                defaultValue: 'false',
-            }),
+            makeLorebookNameArg(),
+            makeCreateLorebookArg(),
         ],
         unnamedArgumentList: [
             SlashCommandArgument.fromProps({
@@ -2106,13 +2110,7 @@ function registerWorldInfoSlashCommands() {
         returns: 'UID',
         callback: findBookEntryCallback,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'file',
-                description: 'book name',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.worlds,
-            }),
+            makeBookFileArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'field',
                 description: 'field value for fuzzy match (default: key)',
@@ -2146,13 +2144,7 @@ function registerWorldInfoSlashCommands() {
         callback: getEntryFieldCallback,
         returns: 'field value',
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'file',
-                description: 'book name',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.worlds,
-            }),
+            makeBookFileArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'field',
                 description: 'field to retrieve (default: content)',
@@ -2189,13 +2181,7 @@ function registerWorldInfoSlashCommands() {
         aliases: ['createlore', 'createwi'],
         returns: 'UID of the new record',
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'file',
-                description: 'book name',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.worlds,
-            }),
+            makeBookFileArg(),
             new SlashCommandNamedArgument(
                 'key', 'record key', [ARGUMENT_TYPE.STRING], false,
             ),
@@ -2224,20 +2210,8 @@ function registerWorldInfoSlashCommands() {
         callback: setEntryFieldCallback,
         aliases: ['setlorefield', 'setwifield'],
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'file',
-                description: 'book name',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.worlds,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'uid',
-                description: 'record UID',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: localEnumProviders.wiUids,
-            }),
+            makeBookFileArg(),
+            makeEntryUidArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'field',
                 description: 'field name (default: content)',
@@ -2269,27 +2243,9 @@ function registerWorldInfoSlashCommands() {
         name: 'wi-set-timed-effect',
         callback: setTimedEffectCallback,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'file',
-                description: 'book name',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.worlds,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'uid',
-                description: 'record UID',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: localEnumProviders.wiUids,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'effect',
-                description: 'effect name',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: localEnumProviders.timedEffects,
-            }),
+            makeBookFileArg(),
+            makeEntryUidArg(),
+            makeTimedEffectArg(),
         ],
         unnamedArgumentList: [
             SlashCommandArgument.fromProps({
@@ -2337,20 +2293,8 @@ function registerWorldInfoSlashCommands() {
         `,
         returns: 'state of the effect',
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'file',
-                description: 'book name',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.worlds,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'effect',
-                description: 'effect name',
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: localEnumProviders.timedEffects,
-            }),
+            makeBookFileArg(),
+            makeTimedEffectArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'format',
                 description: 'output format',
@@ -5952,144 +5896,63 @@ function filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanSt
     }
 }
 
-function convertAgnaiMemoryBook(inputObj) {
-    const outputObj = { entries: {} };
+function convertLorebookEntries(items, mapEntry) {
+    const entries = {};
 
-    inputObj.entries.forEach((entry, index) => {
-        outputObj.entries[index] = {
-            ...newWorldInfoEntryTemplate,
+    items.forEach((entry, index) => {
+        entries[index] = {
+            ...structuredClone(newWorldInfoEntryTemplate),
             uid: index,
-            key: entry.keywords,
-            keysecondary: [],
-            comment: entry.name,
-            content: entry.entry,
-            constant: false,
-            selective: false,
-            vectorized: false,
-            selectiveLogic: world_info_logic.AND_ANY,
-            order: entry.weight,
-            position: 0,
-            disable: !entry.enabled,
-            addMemo: !!entry.name,
-            excludeRecursion: false,
             delayUntilRecursion: false,
             displayIndex: index,
-            probability: 100,
-            useProbability: true,
-            outletName: '',
-            group: '',
-            groupOverride: false,
-            groupWeight: DEFAULT_WEIGHT,
-            scanDepth: null,
-            caseSensitive: null,
-            matchWholeWords: null,
-            useGroupScoring: null,
-            automationId: '',
-            role: extension_prompt_roles.SYSTEM,
-            sticky: null,
-            cooldown: null,
-            delay: null,
-            triggers: [],
-            ignoreBudget: false,
+            ...mapEntry(entry, index),
         };
     });
 
-    return outputObj;
+    return { entries };
+}
+
+function convertAgnaiMemoryBook(inputObj) {
+    return convertLorebookEntries(inputObj.entries, entry => ({
+        key: entry.keywords,
+        comment: entry.name,
+        content: entry.entry,
+        selective: false,
+        order: entry.weight,
+        disable: !entry.enabled,
+        addMemo: !!entry.name,
+    }));
 }
 
 function convertRisuLorebook(inputObj) {
-    const outputObj = { entries: {} };
-
-    inputObj.data.forEach((entry, index) => {
-        outputObj.entries[index] = {
-            ...newWorldInfoEntryTemplate,
-            uid: index,
-            key: entry.key.split(',').map(x => x.trim()),
-            keysecondary: entry.secondkey ? entry.secondkey.split(',').map(x => x.trim()) : [],
-            comment: entry.comment,
-            content: entry.content,
-            constant: entry.alwaysActive,
-            selective: entry.selective,
-            vectorized: false,
-            selectiveLogic: world_info_logic.AND_ANY,
-            order: entry.insertorder,
-            position: world_info_position.before,
-            disable: false,
-            addMemo: true,
-            excludeRecursion: false,
-            delayUntilRecursion: false,
-            displayIndex: index,
-            probability: entry.activationPercent ?? 100,
-            useProbability: entry.activationPercent ?? true,
-            outletName: '',
-            group: '',
-            groupOverride: false,
-            groupWeight: DEFAULT_WEIGHT,
-            scanDepth: null,
-            caseSensitive: null,
-            matchWholeWords: null,
-            useGroupScoring: null,
-            automationId: '',
-            role: extension_prompt_roles.SYSTEM,
-            sticky: null,
-            cooldown: null,
-            delay: null,
-            triggers: [],
-            ignoreBudget: false,
-        };
-    });
-
-    return outputObj;
+    return convertLorebookEntries(inputObj.data, entry => ({
+        key: entry.key.split(',').map(x => x.trim()),
+        keysecondary: entry.secondkey ? entry.secondkey.split(',').map(x => x.trim()) : [],
+        comment: entry.comment,
+        content: entry.content,
+        constant: entry.alwaysActive,
+        selective: entry.selective,
+        order: entry.insertorder,
+        addMemo: true,
+        probability: entry.activationPercent ?? 100,
+        useProbability: entry.activationPercent ?? true,
+    }));
 }
 
 function convertNovelLorebook(inputObj) {
-    const outputObj = {
-        entries: {},
-    };
-
-    inputObj.entries.forEach((entry, index) => {
+    return convertLorebookEntries(inputObj.entries, entry => {
         const displayName = entry.displayName;
         const addMemo = displayName !== undefined && displayName.trim() !== '';
-
-        outputObj.entries[index] = {
-            ...newWorldInfoEntryTemplate,
-            uid: index,
+        return {
             key: entry.keys,
-            keysecondary: [],
             comment: displayName || '',
             content: entry.text,
-            constant: false,
             selective: false,
-            vectorized: false,
-            selectiveLogic: world_info_logic.AND_ANY,
             order: entry.contextConfig?.budgetPriority ?? 0,
-            position: 0,
             disable: !entry.enabled,
-            addMemo: addMemo,
-            excludeRecursion: false,
-            delayUntilRecursion: false,
-            displayIndex: index,
-            probability: 100,
-            useProbability: true,
-            outletName: '',
-            group: '',
-            groupOverride: false,
-            groupWeight: DEFAULT_WEIGHT,
-            scanDepth: null,
-            caseSensitive: null,
-            matchWholeWords: null,
-            useGroupScoring: null,
-            automationId: '',
-            role: extension_prompt_roles.SYSTEM,
-            sticky: null,
-            cooldown: null,
-            delay: null,
-            triggers: [],
-            ignoreBudget: false,
+            addMemo,
         };
     });
-
-    return outputObj;
 }
 
 export function convertCharacterBook(characterBook) {
@@ -6768,88 +6631,55 @@ export function initWorldInfo() {
             }
         });
 
-        $('#world_info_depth').on('input', function () {
-            world_info_depth = Number($(this).val());
-            $('#world_info_depth_counter').val($(this).val());
-            saveSettings();
+        const bindRange = (selector, set, { rawCounter = false, exclusive } = {}) => {
+            $(selector).on('input', function () {
+                const raw = $(this).val();
+                const value = Number(raw);
+                set(value);
+                $(`${selector}_counter`).val(rawCounter ? raw : value);
+                if (exclusive && value !== 0 && exclusive.get() !== 0) {
+                    $(exclusive.selector).val(0).trigger('input');
+                    flashHighlight($(exclusive.selector).parent()); // flash the other control to show it has changed
+                    console.info(exclusive.message, value);
+                } else {
+                    saveSettings();
+                }
+            });
+        };
+        const bindCheckbox = (selector, event, set, save = saveSettings) => {
+            $(selector).on(event, function () {
+                set(!!$(this).prop('checked'));
+                save();
+            });
+        };
+
+        bindRange('#world_info_depth', v => { world_info_depth = v; }, { rawCounter: true });
+        bindRange('#world_info_min_activations', v => { world_info_min_activations = v; }, {
+            exclusive: {
+                selector: '#world_info_max_recursion_steps',
+                get: () => world_info_max_recursion_steps,
+                message: '[WI] Max recursion steps set to 0, as min activations is set to',
+            },
         });
-
-        $('#world_info_min_activations').on('input', function () {
-            world_info_min_activations = Number($(this).val());
-            $('#world_info_min_activations_counter').val(world_info_min_activations);
-
-            if (world_info_min_activations !== 0 && world_info_max_recursion_steps !== 0) {
-                $('#world_info_max_recursion_steps').val(0).trigger('input');
-                flashHighlight($('#world_info_max_recursion_steps').parent()); // flash the other control to show it has changed
-                console.info('[WI] Max recursion steps set to 0, as min activations is set to', world_info_min_activations);
-            } else {
-                saveSettings();
-            }
-        });
-
-        $('#world_info_min_activations_depth_max').on('input', function () {
-            world_info_min_activations_depth_max = Number($(this).val());
-            $('#world_info_min_activations_depth_max_counter').val($(this).val());
-            saveSettings();
-        });
-
-        $('#world_info_budget').on('input', function () {
-            world_info_budget = Number($(this).val());
-            $('#world_info_budget_counter').val($(this).val());
-            saveSettings();
-        });
-
-        $('#world_info_include_names').on('input', function () {
-            world_info_include_names = !!$(this).prop('checked');
-            saveSettings();
-        });
-
-        $('#world_info_recursive').on('input', function () {
-            world_info_recursive = !!$(this).prop('checked');
-            saveSettings();
-        });
-
-        $('#world_info_case_sensitive').on('input', function () {
-            world_info_case_sensitive = !!$(this).prop('checked');
-            saveSettings();
-        });
-
-        $('#world_info_match_whole_words').on('input', function () {
-            world_info_match_whole_words = !!$(this).prop('checked');
-            saveSettings();
-        });
-
+        bindRange('#world_info_min_activations_depth_max', v => { world_info_min_activations_depth_max = v; }, { rawCounter: true });
+        bindRange('#world_info_budget', v => { world_info_budget = v; }, { rawCounter: true });
+        bindCheckbox('#world_info_include_names', 'input', v => { world_info_include_names = v; });
+        bindCheckbox('#world_info_recursive', 'input', v => { world_info_recursive = v; });
+        bindCheckbox('#world_info_case_sensitive', 'input', v => { world_info_case_sensitive = v; });
+        bindCheckbox('#world_info_match_whole_words', 'input', v => { world_info_match_whole_words = v; });
         $('#world_info_character_strategy').on('change', function () {
             world_info_character_strategy = Number($(this).val());
             saveSettings();
         });
-
-        $('#world_info_overflow_alert').on('change', function () {
-            world_info_overflow_alert = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-        $('#world_info_use_group_scoring').on('change', function () {
-            world_info_use_group_scoring = !!$(this).prop('checked');
-            saveSettingsDebounced();
-        });
-
-        $('#world_info_budget_cap').on('input', function () {
-            world_info_budget_cap = Number($(this).val());
-            $('#world_info_budget_cap_counter').val(world_info_budget_cap);
-            saveSettings();
-        });
-
-        $('#world_info_max_recursion_steps').on('input', function () {
-            world_info_max_recursion_steps = Number($(this).val());
-            $('#world_info_max_recursion_steps_counter').val(world_info_max_recursion_steps);
-            if (world_info_max_recursion_steps !== 0 && world_info_min_activations !== 0) {
-                $('#world_info_min_activations').val(0).trigger('input');
-                flashHighlight($('#world_info_min_activations').parent()); // flash the other control to show it has changed
-                console.info('[WI] Min activations set to 0, as max recursion steps is set to', world_info_max_recursion_steps);
-            } else {
-                saveSettings();
-            }
+        bindCheckbox('#world_info_overflow_alert', 'change', v => { world_info_overflow_alert = v; }, saveSettingsDebounced);
+        bindCheckbox('#world_info_use_group_scoring', 'change', v => { world_info_use_group_scoring = v; }, saveSettingsDebounced);
+        bindRange('#world_info_budget_cap', v => { world_info_budget_cap = v; });
+        bindRange('#world_info_max_recursion_steps', v => { world_info_max_recursion_steps = v; }, {
+            exclusive: {
+                selector: '#world_info_min_activations',
+                get: () => world_info_min_activations,
+                message: '[WI] Min activations set to 0, as max recursion steps is set to',
+            },
         });
 
         $('#world_info_search').on('input', function () {

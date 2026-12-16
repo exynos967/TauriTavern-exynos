@@ -15,13 +15,7 @@ class GoogleTranslateTtsProvider extends BaseTtsProvider {
     }
 
     async loadSettings(settings) {
-        this.mergeSettings(settings);
-        try {
-            await this.checkReady();
-            console.debug('Google Translate TTS: Settings loaded');
-        } catch {
-            console.debug('Google Translate TTS: Settings loaded, but not ready');
-        }
+        await super.loadSettings(settings, { swallowReadyError: true, logLabel: 'Google Translate TTS' });
     }
 
     async getVoice(voiceName) {

@@ -46,20 +46,12 @@ class GptSoVITSAdapterProvider extends BaseTtsProvider {
         ];
     }
 
-    onSettingsChange() {
-        super.onSettingsChange();
-        this.changeTTSSettings();
-    }
-
     async loadSettings(settings) {
-        this.mergeSettings(settings, { strict: false });
-        this.bindSchemaFields();
-        await this.checkReady();
-        console.info('ITS: Settings loaded');
+        await super.loadSettings(settings, { strict: false, logLabel: 'ITS', logLevel: 'info' });
     }
 
     async checkReady() {
-        await Promise.allSettled([this.fetchTtsVoiceObjects(), this.changeTTSSettings()]);
+        await Promise.allSettled([this.fetchTtsVoiceObjects()]);
     }
 
     async fetchTtsVoiceObjects() {
@@ -71,8 +63,6 @@ class GptSoVITSAdapterProvider extends BaseTtsProvider {
         this.voices = responseJson;
         return responseJson;
     }
-
-    async changeTTSSettings() {}
 
     async previewTtsVoice(voiceId) {
         const lang = this.langKey2LangCode[this.settings.text_lang] || 'zh-CN';
@@ -96,14 +86,6 @@ class GptSoVITSAdapterProvider extends BaseTtsProvider {
                 streaming_mode: 'true',
             }),
         });
-        if (!response.ok) {
-            toastr.error(response.statusText, 'TTS Generation Failed');
-            throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-        }
-        return response;
-    }
-
-    async fetchTtsFromHistory(history_item_id) {
-        return history_item_id;
+        return await this.assertTtsResponse(response);
     }
 }

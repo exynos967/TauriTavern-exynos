@@ -14,13 +14,7 @@ export class PollinationsTtsProvider extends BaseTtsProvider {
     }
 
     async loadSettings(settings) {
-        this.mergeSettings(settings);
-        try {
-            await this.checkReady();
-            console.debug('Pollinations TTS: Settings loaded');
-        } catch {
-            console.debug('Pollinations TTS: Settings loaded, but not ready');
-        }
+        await super.loadSettings(settings, { swallowReadyError: true, logLabel: 'Pollinations TTS' });
     }
 
     async getVoice(voiceName) {

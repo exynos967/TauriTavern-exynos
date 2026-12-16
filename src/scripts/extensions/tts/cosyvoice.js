@@ -26,20 +26,12 @@ class CosyVoiceProvider extends BaseTtsProvider {
         ];
     }
 
-    onSettingsChange() {
-        super.onSettingsChange();
-        this.changeTTSSettings();
-    }
-
     async loadSettings(settings) {
-        this.mergeSettings(settings, { strict: false });
-        this.bindSchemaFields();
-        await this.checkReady();
-        console.info('ITS: Settings loaded');
+        await super.loadSettings(settings, { strict: false, logLabel: 'ITS', logLevel: 'info' });
     }
 
     async checkReady() {
-        await Promise.allSettled([this.fetchTtsVoiceObjects(), this.changeTTSSettings()]);
+        await Promise.allSettled([this.fetchTtsVoiceObjects()]);
     }
 
     async fetchTtsVoiceObjects() {
@@ -52,8 +44,6 @@ class CosyVoiceProvider extends BaseTtsProvider {
         return responseJson;
     }
 
-    async changeTTSSettings() {}
-
     async fetchTtsGeneration(inputText, voiceId) {
         console.info(`Generating new TTS for voice_id ${voiceId}`);
         const params = { text: inputText, speaker: voiceId };
@@ -63,14 +53,6 @@ class CosyVoiceProvider extends BaseTtsProvider {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(params),
         });
-        if (!response.ok) {
-            toastr.error(response.statusText, 'TTS Generation Failed');
-            throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-        }
-        return response;
-    }
-
-    async fetchTtsFromHistory(history_item_id) {
-        return history_item_id;
+        return await this.assertTtsResponse(response);
     }
 }

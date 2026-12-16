@@ -337,6 +337,87 @@ export function initDefaultSlashCommands() {
         return '';
     }
 
+    const makeReturnArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'return',
+        description: t`The way how you want the return value to be provided`,
+        typeList: [ARGUMENT_TYPE.STRING],
+        defaultValue: 'none',
+        enumList: slashCommandReturnHelper.enumList({ allowObject: true }),
+        forceEnum: true,
+    });
+    const makeRawArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'raw',
+        description: t`If true, does not alter quoted literal unnamed arguments`,
+        typeList: [ARGUMENT_TYPE.BOOLEAN],
+        defaultValue: 'true',
+        enumProvider: commonEnumProviders.boolean('trueFalse'),
+        isRequired: false,
+    });
+    const makeInsertAtArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'at',
+        description: t`position to insert the message (index-based, corresponding to message id). If not set, the message will be inserted at the end of the chat.\nNegative values (including -0) are accepted and will work similarly to how 'depth' usually works. For example, -1 will insert the message right before the last message in chat.`,
+        typeList: [ARGUMENT_TYPE.NUMBER],
+        enumProvider: commonEnumProviders.messages({ allowIdAfter: true }),
+    });
+    const makeCharArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'char',
+        description: t`Character name or avatar key. If omitted, uses the current character.`,
+        typeList: [ARGUMENT_TYPE.STRING],
+        enumProvider: commonEnumProviders.characters('character'),
+    });
+    const makeQuietTemplateChangeArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'quiet',
+        description: t`Suppress the toast message on template change`,
+        typeList: [ARGUMENT_TYPE.BOOLEAN],
+        defaultValue: 'false',
+        enumList: commonEnumProviders.boolean('trueFalse')(),
+    });
+    const makeModifyMessageAtArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'at',
+        description: 'the ID of the message to modify (index-based, corresponding to message id). If omitted, the last message is chosen.\nNegative values are accepted and will work similarly to how \'depth\' usually works. For example, -1 will modify the message right before the last message in chat. At must be nonzero.',
+        typeList: [ARGUMENT_TYPE.NUMBER],
+        defaultValue: '',
+        enumProvider: commonEnumProviders.messages({ allowIdAfter: true }),
+    });
+    const makeRequiredCharNameArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'name',
+        description: t`Character name - or unique character identifier (avatar key)`,
+        typeList: [ARGUMENT_TYPE.STRING],
+        isRequired: true,
+        enumProvider: commonEnumProviders.characters('character'),
+    });
+    const makeNarratorNameArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'name',
+        description: t`Optional custom display name to use for this system narrator message.`,
+        typeList: [ARGUMENT_TYPE.STRING],
+    });
+    const makeTrimOutputArg = () => SlashCommandNamedArgument.fromProps({
+        name: 'trim',
+        description: t`Trim the output by the last sentence boundary`,
+        typeList: [ARGUMENT_TYPE.BOOLEAN],
+        defaultValue: 'false',
+        isRequired: false,
+        enumProvider: commonEnumProviders.boolean('trueFalse'),
+    });
+    const makeGroupMemberArg = () => SlashCommandArgument.fromProps({
+        description: t`member index (starts with 0) or name`,
+        typeList: [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING],
+        isRequired: true,
+        enumProvider: commonEnumProviders.groupMembers(),
+    });
+    const makeMessageRangeArg = () => SlashCommandArgument.fromProps({
+        description: t`message index (starts with 0) or range, defaults to the last message index if not provided`,
+        typeList: [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.RANGE],
+        isRequired: false,
+        enumProvider: commonEnumProviders.messages(),
+    });
+    const makeAnyValueArg = () => SlashCommandArgument.fromProps({
+        description: t`value`,
+        acceptsMultiple: false,
+        isRequired: true,
+        typeList: [ARGUMENT_TYPE.STRING, ARGUMENT_TYPE.DICTIONARY, ARGUMENT_TYPE.BOOLEAN, ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.LIST],
+    });
+
     const availableConnectApis = Object.entries(CONNECT_API_MAP)
         .filter(([, apiConfig]) => isConnectApiAvailable(apiConfig))
         .sort(([a], [b]) => a.localeCompare(b));
@@ -727,13 +808,7 @@ export function initDefaultSlashCommands() {
         },
         returns: t`current template`,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'quiet',
-                description: t`Suppress the toast message on template change`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                defaultValue: 'false',
-                enumList: commonEnumProviders.boolean('trueFalse')(),
-            }),
+            makeQuietTemplateChangeArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'forceGet',
                 description: t`Force getting a name even if instruct mode is disabled`,
@@ -818,13 +893,7 @@ export function initDefaultSlashCommands() {
         },
         returns: t`template name`,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'quiet',
-                description: t`Suppress the toast message on template change`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                defaultValue: 'false',
-                enumList: commonEnumProviders.boolean('trueFalse')(),
-            }),
+            makeQuietTemplateChangeArg(),
         ],
         unnamedArgumentList: [
             SlashCommandArgument.fromProps({
@@ -959,140 +1028,46 @@ export function initDefaultSlashCommands() {
         `,
     }));
 
-    const getCharacterFieldArgs = ({ requiredFields = [] } = {}) => [
-        SlashCommandNamedArgument.fromProps({
-            name: 'name',
-            description: t`The name of the character`,
+    const getCharacterFieldArgs = ({ requiredFields = [] } = {}) => {
+        const makeFieldArg = (name, description, extra = {}) => SlashCommandNamedArgument.fromProps({
+            name,
+            description,
             typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('name'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'description',
-            description: t`The character's description/personality definition`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('description'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'firstMessage',
-            description: t`The character's first message/greeting`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('firstMessage'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'personality',
-            description: t`A brief description of the personality`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('personality'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'scenario',
-            description: t`The scenario or circumstances for the conversation`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('scenario'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'messageExamples',
-            description: t`Example messages for the character`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('messageExamples'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'creatorNotes',
-            description: t`Notes from the character creator`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('creatorNotes'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'systemPrompt',
-            description: t`The character's system prompt`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('systemPrompt'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'postHistoryInstructions',
-            description: t`Post-history instructions (jailbreak)`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('postHistoryInstructions'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'creator',
-            description: t`The creator of the character`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('creator'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'characterVersion',
-            description: t`The version of the character`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('characterVersion'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'tags',
-            description: t`Comma-separated list of character card tags`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('tags'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'favorite',
-            description: t`Whether this character is a favorite`,
-            typeList: [ARGUMENT_TYPE.BOOLEAN],
-            enumProvider: commonEnumProviders.boolean('trueFalse'),
-            isRequired: requiredFields.includes('favorite'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'avatar',
-            description: t`Avatar image. Use "prompt" to open a file picker, a base64 image data URL, or a local ST file path.`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('avatar'),
-            enumList: [
-                new SlashCommandEnumValue('prompt', t`Open file picker to select an image`, enumTypes.enum, '📁'),
-                new SlashCommandEnumValue('characters/...', t`Character avatars path`, enumTypes.enum, '📄', (input) => commonEnumMatchProviders.folderEnum(input, 'characters/'), () => 'characters/'),
-                new SlashCommandEnumValue('backgrounds/...', t`Background image path`, enumTypes.enum, '📄', (input) => commonEnumMatchProviders.folderEnum(input, 'backgrounds/'), () => 'backgrounds/'),
-                new SlashCommandEnumValue('User Avatars/...', t`User avatar path`, enumTypes.enum, '📄', (input) => commonEnumMatchProviders.folderEnum(input, 'User Avatars/'), () => 'User Avatars/'),
-                new SlashCommandEnumValue('assets/...', t`Asset file path`, enumTypes.enum, '📄', (input) => commonEnumMatchProviders.folderEnum(input, 'assets/'), () => 'assets/'),
-                new SlashCommandEnumValue('user/images/...', t`User image path`, enumTypes.enum, '📄', (input) => commonEnumMatchProviders.folderEnum(input, 'user/images/'), () => 'user/images/'),
-            ],
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'avatarPromptResize',
-            description: t`Whether to show the avatar resize/crop dialog when uploading`,
-            typeList: [ARGUMENT_TYPE.BOOLEAN],
-            defaultValue: 'true',
-            enumProvider: commonEnumProviders.boolean('trueFalse'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'talkativeness',
-            description: t`How often the character speaks in group chats (0.0 to 1.0)`,
-            typeList: [ARGUMENT_TYPE.NUMBER],
-            isRequired: requiredFields.includes('talkativeness'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'world',
-            description: t`The name of the lorebook to attach`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            enumProvider: commonEnumProviders.worlds,
-            isRequired: requiredFields.includes('world'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'depthPrompt',
-            description: t`Character-specific depth prompt content`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            isRequired: requiredFields.includes('depthPrompt'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'depthPromptDepth',
-            description: t`Depth for the character-specific depth prompt`,
-            typeList: [ARGUMENT_TYPE.NUMBER],
-            isRequired: requiredFields.includes('depthPromptDepth'),
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'depthPromptRole',
-            description: t`Role for the depth prompt`,
-            typeList: [ARGUMENT_TYPE.STRING],
-            enumList: commonEnumProviders.messageRoles(),
-            isRequired: requiredFields.includes('depthPromptRole'),
-        }),
-    ];
+            isRequired: requiredFields.includes(name),
+            ...extra,
+        });
+        return [
+            makeFieldArg('name', t`The name of the character`),
+            makeFieldArg('description', t`The character's description/personality definition`),
+            makeFieldArg('firstMessage', t`The character's first message/greeting`),
+            makeFieldArg('personality', t`A brief description of the personality`),
+            makeFieldArg('scenario', t`The scenario or circumstances for the conversation`),
+            makeFieldArg('messageExamples', t`Example messages for the character`),
+            makeFieldArg('creatorNotes', t`Notes from the character creator`),
+            makeFieldArg('systemPrompt', t`The character's system prompt`),
+            makeFieldArg('postHistoryInstructions', t`Post-history instructions (jailbreak)`),
+            makeFieldArg('creator', t`The creator of the character`),
+            makeFieldArg('characterVersion', t`The version of the character`),
+            makeFieldArg('tags', t`Comma-separated list of character card tags`),
+            makeFieldArg('favorite', t`Whether this character is a favorite`, { typeList: [ARGUMENT_TYPE.BOOLEAN], enumProvider: commonEnumProviders.boolean('trueFalse') }),
+            makeFieldArg('avatar', t`Avatar image. Use "prompt" to open a file picker, a base64 image data URL, or a local ST file path.`, {
+                enumList: [
+                    new SlashCommandEnumValue('prompt', t`Open file picker to select an image`, enumTypes.enum, '📁'),
+                    new SlashCommandEnumValue('characters/...', t`Character avatars path`, enumTypes.enum, '📄', (input) => commonEnumMatchProviders.folderEnum(input, 'characters/'), () => 'characters/'),
+                    new SlashCommandEnumValue('backgrounds/...', t`Background image path`, enumTypes.enum, '📄', (input) => commonEnumMatchProviders.folderEnum(input, 'backgrounds/'), () => 'backgrounds/'),
+                    new SlashCommandEnumValue('User Avatars/...', t`User avatar path`, enumTypes.enum, '📄', (input) => commonEnumMatchProviders.folderEnum(input, 'User Avatars/'), () => 'User Avatars/'),
+                    new SlashCommandEnumValue('assets/...', t`Asset file path`, enumTypes.enum, '📄', (input) => commonEnumMatchProviders.folderEnum(input, 'assets/'), () => 'assets/'),
+                    new SlashCommandEnumValue('user/images/...', t`User image path`, enumTypes.enum, '📄', (input) => commonEnumMatchProviders.folderEnum(input, 'user/images/'), () => 'user/images/'),
+                ],
+            }),
+            makeFieldArg('avatarPromptResize', t`Whether to show the avatar resize/crop dialog when uploading`, { typeList: [ARGUMENT_TYPE.BOOLEAN], defaultValue: 'true', enumProvider: commonEnumProviders.boolean('trueFalse'), isRequired: false }),
+            makeFieldArg('talkativeness', t`How often the character speaks in group chats (0.0 to 1.0)`, { typeList: [ARGUMENT_TYPE.NUMBER] }),
+            makeFieldArg('world', t`The name of the lorebook to attach`, { enumProvider: commonEnumProviders.worlds }),
+            makeFieldArg('depthPrompt', t`Character-specific depth prompt content`),
+            makeFieldArg('depthPromptDepth', t`Depth for the character-specific depth prompt`, { typeList: [ARGUMENT_TYPE.NUMBER] }),
+            makeFieldArg('depthPromptRole', t`Role for the depth prompt`, { enumList: commonEnumProviders.messageRoles() }),
+        ];
+    };
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'char-create',
@@ -1115,12 +1090,7 @@ export function initDefaultSlashCommands() {
         callback: updateCharacterCallback,
         returns: t`the avatar key of the updated character`,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'char',
-                description: t`Character name or avatar key. If omitted, uses the current character.`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                enumProvider: commonEnumProviders.characters('character'),
-            }),
+            makeCharArg(),
             ...getCharacterFieldArgs(),
         ],
         helpString: t`Updates an existing character. Avatar updates use the same edit-avatar route as the character editor.`,
@@ -1153,12 +1123,7 @@ export function initDefaultSlashCommands() {
         callback: getCharacterDataCallback,
         returns: t`character data as JSON or a specific field value`,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'char',
-                description: t`Character name or avatar key. If omitted, uses the current character.`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                enumProvider: commonEnumProviders.characters('character'),
-            }),
+            makeCharArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'field',
                 description: t`Specific field to retrieve. If omitted, returns the character data object.`,
@@ -1196,12 +1161,7 @@ export function initDefaultSlashCommands() {
         callback: deleteCharacterCallback,
         returns: t`true if the character was deleted, false otherwise`,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'char',
-                description: t`Character name or avatar key. If omitted, uses the current character.`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                enumProvider: commonEnumProviders.characters('character'),
-            }),
+            makeCharArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'deleteChats',
                 description: t`Whether to also delete all chats with this character`,
@@ -1225,13 +1185,7 @@ export function initDefaultSlashCommands() {
         callback: messageRoleCallback,
         returns: 'The role of the message sender',
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'at',
-                description: 'the ID of the message to modify (index-based, corresponding to message id). If omitted, the last message is chosen.\nNegative values are accepted and will work similarly to how \'depth\' usually works. For example, -1 will modify the message right before the last message in chat. At must be nonzero.',
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                defaultValue: '',
-                enumProvider: commonEnumProviders.messages({ allowIdAfter: true }),
-            }),
+            makeModifyMessageAtArg(),
         ],
         unnamedArgumentList: [
             SlashCommandArgument.fromProps({
@@ -1267,13 +1221,7 @@ export function initDefaultSlashCommands() {
         callback: messageNameCallback,
         returns: 'The name of the message sender',
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'at',
-                description: 'the ID of the message to modify (index-based, corresponding to message id). If omitted, the last message is chosen.\nNegative values are accepted and will work similarly to how \'depth\' usually works. For example, -1 will modify the message right before the last message in chat. At must be nonzero.',
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                defaultValue: '',
-                enumProvider: commonEnumProviders.messages({ allowIdAfter: true }),
-            }),
+            makeModifyMessageAtArg(),
         ],
         unnamedArgumentList: [
             SlashCommandArgument.fromProps({
@@ -1318,13 +1266,7 @@ export function initDefaultSlashCommands() {
         callback: sendMessageAs,
         returns: t`Optionally the text of the sent message, if specified in the "return" argument`,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'name',
-                description: t`Character name - or unique character identifier (avatar key)`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.characters('character'),
-            }),
+            makeRequiredCharNameArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'avatar',
                 description: t`Character avatar override (Can be either avatar key or just the character name to pull the avatar from)`,
@@ -1337,28 +1279,9 @@ export function initDefaultSlashCommands() {
                 typeList: [ARGUMENT_TYPE.BOOLEAN],
                 defaultValue: 'false',
             }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'at',
-                description: t`position to insert the message (index-based, corresponding to message id). If not set, the message will be inserted at the end of the chat.\nNegative values (including -0) are accepted and will work similarly to how 'depth' usually works. For example, -1 will insert the message right before the last message in chat.`,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                enumProvider: commonEnumProviders.messages({ allowIdAfter: true }),
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'return',
-                description: t`The way how you want the return value to be provided`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                defaultValue: 'none',
-                enumList: slashCommandReturnHelper.enumList({ allowObject: true }),
-                forceEnum: true,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'raw',
-                description: t`If true, does not alter quoted literal unnamed arguments`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                defaultValue: 'true',
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-                isRequired: false,
-            }),
+            makeInsertAtArg(),
+            makeReturnArg(),
+            makeRawArg(),
         ],
         unnamedArgumentList: [
             new SlashCommandArgument(
@@ -1402,33 +1325,10 @@ export function initDefaultSlashCommands() {
                 false,
                 'false',
             ),
-            SlashCommandNamedArgument.fromProps({
-                name: 'at',
-                description: t`position to insert the message (index-based, corresponding to message id). If not set, the message will be inserted at the end of the chat.\nNegative values (including -0) are accepted and will work similarly to how 'depth' usually works. For example, -1 will insert the message right before the last message in chat.`,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                enumProvider: commonEnumProviders.messages({ allowIdAfter: true }),
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'name',
-                description: t`Optional custom display name to use for this system narrator message.`,
-                typeList: [ARGUMENT_TYPE.STRING],
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'return',
-                description: t`The way how you want the return value to be provided`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                defaultValue: 'none',
-                enumList: slashCommandReturnHelper.enumList({ allowObject: true }),
-                forceEnum: true,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'raw',
-                description: t`If true, does not alter quoted literal unnamed arguments`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                defaultValue: 'true',
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-                isRequired: false,
-            }),
+            makeInsertAtArg(),
+            makeNarratorNameArg(),
+            makeReturnArg(),
+            makeRawArg(),
         ],
         unnamedArgumentList: [
             new SlashCommandArgument(
@@ -1479,28 +1379,9 @@ export function initDefaultSlashCommands() {
                 false,
                 'false',
             ),
-            SlashCommandNamedArgument.fromProps({
-                name: 'at',
-                description: t`position to insert the message (index-based, corresponding to message id). If not set, the message will be inserted at the end of the chat.\nNegative values (including -0) are accepted and will work similarly to how 'depth' usually works. For example, -1 will insert the message right before the last message in chat.`,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                enumProvider: commonEnumProviders.messages({ allowIdAfter: true }),
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'return',
-                description: t`The way how you want the return value to be provided`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                defaultValue: 'none',
-                enumList: slashCommandReturnHelper.enumList({ allowObject: true }),
-                forceEnum: true,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'raw',
-                description: t`If true, does not alter quoted literal unnamed arguments`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                defaultValue: 'true',
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-                isRequired: false,
-            }),
+            makeInsertAtArg(),
+            makeReturnArg(),
+            makeRawArg(),
         ],
         unnamedArgumentList: [
             new SlashCommandArgument(
@@ -1703,14 +1584,7 @@ export function initDefaultSlashCommands() {
         name: 'sysgen',
         callback: generateSystemMessage,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'trim',
-                description: t`Trim the output by the last sentence boundary`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                defaultValue: 'false',
-                isRequired: false,
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-            }),
+            makeTrimOutputArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'compact',
                 description: t`Use a compact layout for the message`,
@@ -1726,19 +1600,8 @@ export function initDefaultSlashCommands() {
                 typeList: [ARGUMENT_TYPE.NUMBER],
                 enumProvider: commonEnumProviders.messages({ allowIdAfter: true }),
             }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'name',
-                description: t`Optional custom display name to use for this system narrator message.`,
-                typeList: [ARGUMENT_TYPE.STRING],
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'return',
-                description: t`The way how you want the return value to be provided`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                defaultValue: 'none',
-                enumList: slashCommandReturnHelper.enumList({ allowObject: true }),
-                forceEnum: true,
-            }),
+            makeNarratorNameArg(),
+            makeReturnArg(),
         ],
         unnamedArgumentList: [
             new SlashCommandArgument(
@@ -1752,13 +1615,7 @@ export function initDefaultSlashCommands() {
         callback: askCharacter,
         returns: t`Optionally the text of the sent message, if specified in the "return" argument`,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'name',
-                description: t`Character name - or unique character identifier (avatar key)`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.characters('character'),
-            }),
+            makeRequiredCharNameArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'return',
                 description: t`The way how you want the return value to be provided`,
@@ -1816,12 +1673,7 @@ export function initDefaultSlashCommands() {
                 false,
                 'false',
             ),
-            SlashCommandNamedArgument.fromProps({
-                name: 'at',
-                description: t`position to insert the message (index-based, corresponding to message id). If not set, the message will be inserted at the end of the chat.\nNegative values (including -0) are accepted and will work similarly to how 'depth' usually works. For example, -1 will insert the message right before the last message in chat.`,
-                typeList: [ARGUMENT_TYPE.NUMBER],
-                enumProvider: commonEnumProviders.messages({ allowIdAfter: true }),
-            }),
+            makeInsertAtArg(),
             SlashCommandNamedArgument.fromProps({
                 name: 'name',
                 description: t`display name`,
@@ -1829,22 +1681,8 @@ export function initDefaultSlashCommands() {
                 defaultValue: '{{user}}',
                 enumProvider: commonEnumProviders.personas({ allowPersonaKey: true }),
             }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'return',
-                description: t`The way how you want the return value to be provided`,
-                typeList: [ARGUMENT_TYPE.STRING],
-                defaultValue: 'none',
-                enumList: slashCommandReturnHelper.enumList({ allowObject: true }),
-                forceEnum: true,
-            }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'raw',
-                description: t`If true, does not alter quoted literal unnamed arguments`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                defaultValue: 'true',
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-                isRequired: false,
-            }),
+            makeReturnArg(),
+            makeRawArg(),
         ],
         unnamedArgumentList: [
             new SlashCommandArgument(
@@ -1920,12 +1758,7 @@ export function initDefaultSlashCommands() {
             }),
         ],
         unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`message index (starts with 0) or range, defaults to the last message index if not provided`,
-                typeList: [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.RANGE],
-                isRequired: false,
-                enumProvider: commonEnumProviders.messages(),
-            }),
+            makeMessageRangeArg(),
         ],
         helpString: t`Hides a chat message from the prompt.`,
     }));
@@ -1943,12 +1776,7 @@ export function initDefaultSlashCommands() {
             }),
         ],
         unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`message index (starts with 0) or range, defaults to the last message index if not provided`,
-                typeList: [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.RANGE],
-                isRequired: false,
-                enumProvider: commonEnumProviders.messages(),
-            }),
+            makeMessageRangeArg(),
         ],
         helpString: t`Unhides a message from the prompt.`,
     }));
@@ -2008,12 +1836,7 @@ export function initDefaultSlashCommands() {
         callback: disableGroupMemberCallback,
         aliases: ['disable', 'disablemember', 'memberdisable'],
         unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`member index (starts with 0) or name`,
-                typeList: [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.groupMembers(),
-            }),
+            makeGroupMemberArg(),
         ],
         helpString: t`Disables a group member from being drafted for replies.`,
     }));
@@ -2022,12 +1845,7 @@ export function initDefaultSlashCommands() {
         aliases: ['enable', 'enablemember', 'memberenable'],
         callback: enableGroupMemberCallback,
         unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`member index (starts with 0) or name`,
-                typeList: [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.groupMembers(),
-            }),
+            makeGroupMemberArg(),
         ],
         helpString: t`Enables a group member to be drafted for replies.`,
     }));
@@ -2062,12 +1880,7 @@ export function initDefaultSlashCommands() {
         callback: removeGroupMemberCallback,
         aliases: ['removemember', 'memberremove'],
         unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`member index (starts with 0) or name`,
-                typeList: [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.groupMembers(),
-            }),
+            makeGroupMemberArg(),
         ],
         helpString: `
         <div>
@@ -2089,12 +1902,7 @@ export function initDefaultSlashCommands() {
         callback: moveGroupMemberUpCallback,
         aliases: ['upmember', 'memberup'],
         unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`member index (starts with 0) or name`,
-                typeList: [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.groupMembers(),
-            }),
+            makeGroupMemberArg(),
         ],
         helpString: t`Moves a group member up in the group chat list.`,
     }));
@@ -2103,12 +1911,7 @@ export function initDefaultSlashCommands() {
         callback: moveGroupMemberDownCallback,
         aliases: ['downmember', 'memberdown'],
         unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`member index (starts with 0) or name`,
-                typeList: [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.groupMembers(),
-            }),
+            makeGroupMemberArg(),
         ],
         helpString: t`Moves a group member down in the group chat list.`,
     }));
@@ -2117,12 +1920,7 @@ export function initDefaultSlashCommands() {
         aliases: ['peek', 'memberpeek', 'peekmember'],
         callback: peekCallback,
         unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`member index (starts with 0) or name`,
-                typeList: [ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.STRING],
-                isRequired: true,
-                enumProvider: commonEnumProviders.groupMembers(),
-            }),
+            makeGroupMemberArg(),
         ],
         helpString: `
         <div>
@@ -2247,14 +2045,7 @@ export function initDefaultSlashCommands() {
                 description: t`a closure to call when the toast is clicked. This executed closure receives scope as provided in the script. Careful about possible side effects when manipulating variables and more.`,
                 typeList: [ARGUMENT_TYPE.CLOSURE],
             }),
-            SlashCommandNamedArgument.fromProps({
-                name: 'raw',
-                description: t`If true, does not alter quoted literal unnamed arguments`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                defaultValue: 'true',
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-                isRequired: false,
-            }),
+            makeRawArg(),
         ],
         unnamedArgumentList: [
             new SlashCommandArgument(
@@ -2286,14 +2077,7 @@ export function initDefaultSlashCommands() {
         callback: generateCallback,
         returns: t`generated text`,
         namedArgumentList: [
-            SlashCommandNamedArgument.fromProps({
-                name: 'trim',
-                description: t`Trim the output by the last sentence boundary`,
-                typeList: [ARGUMENT_TYPE.BOOLEAN],
-                defaultValue: 'false',
-                isRequired: false,
-                enumProvider: commonEnumProviders.boolean('trueFalse'),
-            }),
+            makeTrimOutputArg(),
             new SlashCommandNamedArgument(
                 'lock', t`lock user input during generation`, [ARGUMENT_TYPE.BOOLEAN], false, false, null, commonEnumProviders.boolean('onOff')(),
             ),
@@ -3806,12 +3590,7 @@ export function initDefaultSlashCommands() {
             }),
         ],
         unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`value`,
-                acceptsMultiple: false,
-                isRequired: true,
-                typeList: [ARGUMENT_TYPE.STRING, ARGUMENT_TYPE.DICTIONARY, ARGUMENT_TYPE.BOOLEAN, ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.LIST],
-            }),
+            makeAnyValueArg(),
         ],
         callback: (args, value) => {
             if (value instanceof SlashCommandClosure) {
@@ -3854,12 +3633,7 @@ export function initDefaultSlashCommands() {
         returns: t`unnamed argument value unwrapped from an array`,
         helpString: t`Unwraps the first element of an array provided as an unnamed argument. If the value is not an array, returns the value as-is. If the array is empty, returns an empty string.`,
         unnamedArgumentList: [
-            SlashCommandArgument.fromProps({
-                description: t`value`,
-                acceptsMultiple: false,
-                isRequired: true,
-                typeList: [ARGUMENT_TYPE.STRING, ARGUMENT_TYPE.DICTIONARY, ARGUMENT_TYPE.BOOLEAN, ARGUMENT_TYPE.NUMBER, ARGUMENT_TYPE.LIST],
-            }),
+            makeAnyValueArg(),
         ],
         callback: (_args, value) => {
             if (value instanceof SlashCommandClosure) {
@@ -4944,95 +4718,44 @@ function performGroupMemberAction(chid, action) {
     }
 }
 
-async function disableGroupMemberCallback(_, arg) {
-    if (!selected_group) {
-        toastr.warning(t`Cannot run /member-disable command outside of a group chat.`);
+/**
+ * Creates a callback that runs a group-member row action after validating group state.
+ * @param {string} action The `data-action` attribute to trigger.
+ * @param {() => string} outsideMsg Lazily returns the warning when outside a group chat.
+ * @param {{ generatingMsg?: () => string }} [options]
+ * @returns {(_: any, arg: string) => Promise<string>}
+ */
+function createGroupMemberActionCallback(action, outsideMsg, { generatingMsg } = {}) {
+    return async function (_, arg) {
+        if (!selected_group) {
+            toastr.warning(outsideMsg());
+            return '';
+        }
+
+        if (generatingMsg && is_group_generating) {
+            toastr.warning(generatingMsg());
+            return '';
+        }
+
+        const chid = findGroupMemberId(arg);
+
+        if (chid === undefined) {
+            console.warn(`WARN: No group member found for argument ${arg}`);
+            return '';
+        }
+
+        performGroupMemberAction(chid, action);
         return '';
-    }
-
-    const chid = findGroupMemberId(arg);
-
-    if (chid === undefined) {
-        console.warn(`WARN: No group member found for argument ${arg}`);
-        return '';
-    }
-
-    performGroupMemberAction(chid, 'disable');
-    return '';
+    };
 }
 
-async function enableGroupMemberCallback(_, arg) {
-    if (!selected_group) {
-        toastr.warning(t`Cannot run /member-enable command outside of a group chat.`);
-        return '';
-    }
-
-    const chid = findGroupMemberId(arg);
-
-    if (chid === undefined) {
-        console.warn(`WARN: No group member found for argument ${arg}`);
-        return '';
-    }
-
-    performGroupMemberAction(chid, 'enable');
-    return '';
-}
-
-async function moveGroupMemberUpCallback(_, arg) {
-    if (!selected_group) {
-        toastr.warning(t`Cannot run /member-up command outside of a group chat.`);
-        return '';
-    }
-
-    const chid = findGroupMemberId(arg);
-
-    if (chid === undefined) {
-        console.warn(`WARN: No group member found for argument ${arg}`);
-        return '';
-    }
-
-    performGroupMemberAction(chid, 'up');
-    return '';
-}
-
-async function moveGroupMemberDownCallback(_, arg) {
-    if (!selected_group) {
-        toastr.warning(t`Cannot run /member-down command outside of a group chat.`);
-        return '';
-    }
-
-    const chid = findGroupMemberId(arg);
-
-    if (chid === undefined) {
-        console.warn(`WARN: No group member found for argument ${arg}`);
-        return '';
-    }
-
-    performGroupMemberAction(chid, 'down');
-    return '';
-}
-
-async function peekCallback(_, arg) {
-    if (!selected_group) {
-        toastr.warning(t`Cannot run /member-peek command outside of a group chat.`);
-        return '';
-    }
-
-    if (is_group_generating) {
-        toastr.warning(t`Cannot run /member-peek command while the group reply is generating.`);
-        return '';
-    }
-
-    const chid = findGroupMemberId(arg);
-
-    if (chid === undefined) {
-        console.warn(`WARN: No group member found for argument ${arg}`);
-        return '';
-    }
-
-    performGroupMemberAction(chid, 'view');
-    return '';
-}
+const disableGroupMemberCallback = createGroupMemberActionCallback('disable', () => t`Cannot run /member-disable command outside of a group chat.`);
+const enableGroupMemberCallback = createGroupMemberActionCallback('enable', () => t`Cannot run /member-enable command outside of a group chat.`);
+const moveGroupMemberUpCallback = createGroupMemberActionCallback('up', () => t`Cannot run /member-up command outside of a group chat.`);
+const moveGroupMemberDownCallback = createGroupMemberActionCallback('down', () => t`Cannot run /member-down command outside of a group chat.`);
+const peekCallback = createGroupMemberActionCallback('view', () => t`Cannot run /member-peek command outside of a group chat.`, {
+    generatingMsg: () => t`Cannot run /member-peek command while the group reply is generating.`,
+});
 
 async function countGroupMemberCallback() {
     if (!selected_group) {
@@ -5043,22 +4766,7 @@ async function countGroupMemberCallback() {
     return String(getGroupMembers(selected_group).length);
 }
 
-async function removeGroupMemberCallback(_, arg) {
-    if (!selected_group) {
-        toastr.warning(t`Cannot run /member-remove command outside of a group chat.`);
-        return '';
-    }
-
-    const chid = findGroupMemberId(arg);
-
-    if (chid === undefined) {
-        console.warn(`WARN: No group member found for argument ${arg}`);
-        return '';
-    }
-
-    performGroupMemberAction(chid, 'remove');
-    return '';
-}
+const removeGroupMemberCallback = createGroupMemberActionCallback('remove', () => t`Cannot run /member-remove command outside of a group chat.`);
 
 async function addGroupMemberCallback(_, name) {
     if (!selected_group) {
@@ -6025,6 +5733,42 @@ async function messageNameCallback(args, name) {
     return newName;
 }
 
+/**
+ * Inserts a slash-command message at a resolved index (supporting negative depth including -0) or appends it.
+ * @param {object} message
+ * @param {{ at?: any, addEvent: string, renderEvent: string, eventArgs?: any[] }} opts
+ */
+async function insertOrAppendSlashMessage(message, { at, addEvent, renderEvent, eventArgs = [] }) {
+    let insertAt = Number(at);
+
+    // Convert possible depth parameter to index
+    if (!isNaN(insertAt) && (insertAt < 0 || Object.is(insertAt, -0))) {
+        // Negative value means going back from current chat length. (E.g.: 8 messages, Depth 1 means insert at index 7)
+        insertAt = chat.length + insertAt;
+    }
+
+    chat_metadata.tainted = true;
+
+    if (!isNaN(insertAt) && insertAt >= 0 && insertAt <= chat.length) {
+        await withChatSurfaceStructureMutation(async () => {
+            chat.splice(insertAt, 0, message);
+            await saveChatConditional();
+            await eventSource.emit(addEvent, insertAt, ...eventArgs);
+            await reloadCurrentChat();
+        });
+        await eventSource.emit(renderEvent, insertAt, ...eventArgs);
+    } else {
+        const messageId = chat.length;
+        await withChatSurfaceStructureMutation(async () => {
+            chat.push(message);
+            await eventSource.emit(addEvent, messageId, ...eventArgs);
+            addOneMessage(message);
+        });
+        await eventSource.emit(renderEvent, messageId, ...eventArgs);
+        await saveChatConditional();
+    }
+}
+
 export async function sendMessageAs(args, text) {
     let name = args.name?.trim();
 
@@ -6089,34 +5833,12 @@ export async function sendMessageAs(args, text) {
         },
     }];
 
-    let insertAt = Number(args.at);
-
-    // Convert possible depth parameter to index
-    if (!isNaN(insertAt) && (insertAt < 0 || Object.is(insertAt, -0))) {
-        // Negative value means going back from current chat length. (E.g.: 8 messages, Depth 1 means insert at index 7)
-        insertAt = chat.length + insertAt;
-    }
-
-    chat_metadata.tainted = true;
-
-    if (!isNaN(insertAt) && insertAt >= 0 && insertAt <= chat.length) {
-        await withChatSurfaceStructureMutation(async () => {
-            chat.splice(insertAt, 0, message);
-            await saveChatConditional();
-            await eventSource.emit(event_types.MESSAGE_RECEIVED, insertAt, 'command');
-            await reloadCurrentChat();
-        });
-        await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, insertAt, 'command');
-    } else {
-        const messageId = chat.length;
-        await withChatSurfaceStructureMutation(async () => {
-            chat.push(message);
-            await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'command');
-            addOneMessage(message);
-        });
-        await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, messageId, 'command');
-        await saveChatConditional();
-    }
+    await insertOrAppendSlashMessage(message, {
+        at: args.at,
+        addEvent: event_types.MESSAGE_RECEIVED,
+        renderEvent: event_types.CHARACTER_MESSAGE_RENDERED,
+        eventArgs: ['command'],
+    });
 
     return await slashCommandReturnHelper.doReturn(args.return ?? 'none', message, { objectToStringFunc: x => x.mes });
 }
@@ -6146,34 +5868,11 @@ export async function sendNarratorMessage(args, text) {
         },
     };
 
-    let insertAt = Number(args.at);
-
-    // Convert possible depth parameter to index
-    if (!isNaN(insertAt) && (insertAt < 0 || Object.is(insertAt, -0))) {
-        // Negative value means going back from current chat length. (E.g.: 8 messages, Depth 1 means insert at index 7)
-        insertAt = chat.length + insertAt;
-    }
-
-    chat_metadata.tainted = true;
-
-    if (!isNaN(insertAt) && insertAt >= 0 && insertAt <= chat.length) {
-        await withChatSurfaceStructureMutation(async () => {
-            chat.splice(insertAt, 0, message);
-            await saveChatConditional();
-            await eventSource.emit(event_types.MESSAGE_SENT, insertAt);
-            await reloadCurrentChat();
-        });
-        await eventSource.emit(event_types.USER_MESSAGE_RENDERED, insertAt);
-    } else {
-        const messageId = chat.length;
-        await withChatSurfaceStructureMutation(async () => {
-            chat.push(message);
-            await eventSource.emit(event_types.MESSAGE_SENT, messageId);
-            addOneMessage(message);
-        });
-        await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId);
-        await saveChatConditional();
-    }
+    await insertOrAppendSlashMessage(message, {
+        at: args.at,
+        addEvent: event_types.MESSAGE_SENT,
+        renderEvent: event_types.USER_MESSAGE_RENDERED,
+    });
 
     return await slashCommandReturnHelper.doReturn(args.return ?? 'none', message, { objectToStringFunc: x => x.mes });
 }
@@ -6211,16 +5910,10 @@ export async function promptQuietForLoudResponse(who, text) {
         },
     };
 
-    chat_metadata.tainted = true;
-
-    const messageId = chat.length;
-    await withChatSurfaceStructureMutation(async () => {
-        chat.push(message);
-        await eventSource.emit(event_types.MESSAGE_SENT, messageId);
-        addOneMessage(message);
+    await insertOrAppendSlashMessage(message, {
+        addEvent: event_types.MESSAGE_SENT,
+        renderEvent: event_types.USER_MESSAGE_RENDERED,
     });
-    await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId);
-    await saveChatConditional();
 
 }
 
@@ -6242,34 +5935,11 @@ async function sendCommentMessage(args, text) {
         },
     };
 
-    let insertAt = Number(args.at);
-
-    // Convert possible depth parameter to index
-    if (!isNaN(insertAt) && (insertAt < 0 || Object.is(insertAt, -0))) {
-        // Negative value means going back from current chat length. (E.g.: 8 messages, Depth 1 means insert at index 7)
-        insertAt = chat.length + insertAt;
-    }
-
-    chat_metadata.tainted = true;
-
-    if (!isNaN(insertAt) && insertAt >= 0 && insertAt <= chat.length) {
-        await withChatSurfaceStructureMutation(async () => {
-            chat.splice(insertAt, 0, message);
-            await saveChatConditional();
-            await eventSource.emit(event_types.MESSAGE_SENT, insertAt);
-            await reloadCurrentChat();
-        });
-        await eventSource.emit(event_types.USER_MESSAGE_RENDERED, insertAt);
-    } else {
-        const messageId = chat.length;
-        await withChatSurfaceStructureMutation(async () => {
-            chat.push(message);
-            await eventSource.emit(event_types.MESSAGE_SENT, messageId);
-            addOneMessage(message);
-        });
-        await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId);
-        await saveChatConditional();
-    }
+    await insertOrAppendSlashMessage(message, {
+        at: args.at,
+        addEvent: event_types.MESSAGE_SENT,
+        renderEvent: event_types.USER_MESSAGE_RENDERED,
+    });
 
     return await slashCommandReturnHelper.doReturn(args.return ?? 'none', message, { objectToStringFunc: x => x.mes });
 }
@@ -6654,6 +6324,123 @@ function setPromptEntryCallback(args, targetState) {
 }
 
 /**
+ * Builds chat-completion API URL specs lazily to avoid touching circular `openai.js`
+ * const exports during module evaluation (matching `setupConnectAPIMap`).
+ */
+function getChatApiUrlSpecs() {
+    return [
+        {
+            source: chat_completion_sources.OPENCODE,
+            selector: '#opencode_endpoint',
+            settingKey: 'opencode_endpoint',
+            defaultValue: OPENCODE_ENDPOINT.ZEN,
+            getPermittedValues: () => Object.values(OPENCODE_ENDPOINT),
+            getInvalidTitle: (url) => t`OpenCode service '${url}' is not a valid option.`,
+            getNotSelectedMessage: () => t`OpenCode is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`,
+        },
+        {
+            // Special handling for Chat Completion Custom OpenAI compatible, that one can also support API url handling
+            source: chat_completion_sources.CUSTOM,
+            selector: '#custom_api_url_text',
+            settingKey: 'custom_url',
+            defaultValue: '',
+            returnInputUrl: true,
+            getNotSelectedMessage: () => t`Custom OpenAI API is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`,
+        },
+        {
+            source: chat_completion_sources.ZAI,
+            selector: '#zai_endpoint',
+            settingKey: 'zai_endpoint',
+            defaultValue: ZAI_ENDPOINT.COMMON,
+            getPermittedValues: () => Object.values(ZAI_ENDPOINT),
+            getInvalidTitle: (url) => t`ZAI endpoint '${url}' is not a valid option.`,
+            getNotSelectedMessage: () => t`Z.AI is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`,
+        },
+        {
+            source: chat_completion_sources.SILICONFLOW,
+            selector: '#siliconflow_endpoint',
+            settingKey: 'siliconflow_endpoint',
+            defaultValue: SILICONFLOW_ENDPOINT.GLOBAL,
+            getPermittedValues: () => Object.values(SILICONFLOW_ENDPOINT),
+            getInvalidTitle: (url) => t`SiliconFlow endpoint '${url}' is not a valid option.`,
+            getNotSelectedMessage: () => t`SiliconFlow is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`,
+        },
+        {
+            source: chat_completion_sources.MINIMAX,
+            selector: '#minimax_endpoint',
+            settingKey: 'minimax_endpoint',
+            defaultValue: MINIMAX_ENDPOINT.GLOBAL,
+            getPermittedValues: () => Object.values(MINIMAX_ENDPOINT),
+            getInvalidTitle: (url) => t`MiniMax endpoint '${url}' is not a valid option.`,
+            getNotSelectedMessage: () => t`MiniMax is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`,
+        },
+        {
+            source: chat_completion_sources.MOONSHOT,
+            selector: '#moonshot_endpoint',
+            settingKey: 'moonshot_endpoint',
+            defaultValue: MOONSHOT_ENDPOINT.GLOBAL,
+            getPermittedValues: () => Object.values(MOONSHOT_ENDPOINT),
+            getInvalidTitle: (url) => t`Moonshot endpoint '${url}' is not a valid option.`,
+            getNotSelectedMessage: () => t`Moonshot AI is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`,
+        },
+        {
+            source: chat_completion_sources.VERTEXAI,
+            selector: '#vertexai_region',
+            settingKey: 'vertexai_region',
+            defaultValue: 'us-central1',
+            getPermittedValues: () => Array
+                .from(document.querySelectorAll('#vertexai_region_suggestions option'))
+                .map(e => e instanceof HTMLOptionElement ? e.value : '')
+                .filter(x => x),
+            warnOnlyOnInvalid: (url) => toastr.info(t`Generation requests may fail.`, t`Unknown VertexAI region '${url}'`),
+            getNotSelectedMessage: () => t`VertexAI is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`,
+        },
+        {
+            source: chat_completion_sources.POLLINATIONS,
+            selector: '#pollinations_endpoint',
+            settingKey: 'pollinations_endpoint',
+            defaultValue: POLLINATIONS_ENDPOINT.AUTHENTICATED,
+            getPermittedValues: () => Object.values(POLLINATIONS_ENDPOINT),
+            getInvalidTitle: (url) => t`Pollinations endpoint '${url}' is not a valid option.`,
+            getNotSelectedMessage: () => t`Pollinations API is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`,
+        },
+    ];
+}
+
+function handleChatApiUrl(spec, url, { isQuiet, autoConnect, isClear, isCurrentlySelected }) {
+    if (isClear) {
+        $(spec.selector).val(spec.defaultValue).trigger('input');
+        if (autoConnect) triggerApiConnectionButton('#api_button_openai');
+        return '';
+    }
+
+    if (!url) {
+        return spec.returnInputUrl ? (oai_settings[spec.settingKey] ?? '') : (oai_settings[spec.settingKey] || spec.defaultValue);
+    }
+
+    if (spec.getPermittedValues) {
+        const permittedValues = spec.getPermittedValues();
+        if (!permittedValues.includes(url)) {
+            if (spec.warnOnlyOnInvalid) {
+                !isQuiet && spec.warnOnlyOnInvalid(url);
+            } else {
+                !isQuiet && toastr.warning(t`Valid options are: ${permittedValues.join(', ')}`, spec.getInvalidTitle(url));
+                return '';
+            }
+        }
+    }
+
+    if (!isCurrentlySelected && autoConnect) {
+        toastr.warning(spec.getNotSelectedMessage());
+        return '';
+    }
+
+    $(spec.selector).val(url).trigger('input');
+    if (autoConnect) triggerApiConnectionButton('#api_button_openai');
+    return spec.returnInputUrl ? url : (oai_settings[spec.settingKey] || spec.defaultValue);
+}
+
+/**
  * Sets the API URL and triggers the text generation web UI button click.
  *
  * @param {object} args - named args
@@ -6669,278 +6456,10 @@ async function setApiUrlCallback({ api = null, connect = 'true', quiet = 'false'
     const autoConnect = isTrueBoolean(connect);
     const isClear = isTrueBoolean(clear);
 
-    const isCurrentlyOpenCode = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.OPENCODE;
-    if (api === chat_completion_sources.OPENCODE || (!api && isCurrentlyOpenCode)) {
-        if (isClear) {
-            $('#opencode_endpoint').val(OPENCODE_ENDPOINT.ZEN).trigger('input');
-            if (autoConnect) triggerApiConnectionButton('#api_button_openai');
-            return '';
-        }
-        if (!url) {
-            return oai_settings.opencode_endpoint || OPENCODE_ENDPOINT.ZEN;
-        }
-        if (!Object.values(OPENCODE_ENDPOINT).includes(url)) {
-            !isQuiet && toastr.warning(t`Valid options are: ${Object.values(OPENCODE_ENDPOINT).join(', ')}`, t`OpenCode service '${url}' is not a valid option.`);
-            return '';
-        }
-        if (!isCurrentlyOpenCode && autoConnect) {
-            toastr.warning(t`OpenCode is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-        $('#opencode_endpoint').val(url).trigger('input');
-        if (autoConnect) triggerApiConnectionButton('#api_button_openai');
-        return oai_settings.opencode_endpoint || OPENCODE_ENDPOINT.ZEN;
-    }
-
-    // Special handling for Chat Completion Custom OpenAI compatible, that one can also support API url handling
-    const isCurrentlyCustomOpenai = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.CUSTOM;
-    if (api === chat_completion_sources.CUSTOM || (!api && isCurrentlyCustomOpenai)) {
-        if (isClear) {
-            $('#custom_api_url_text').val('').trigger('input');
-
-            if (autoConnect) {
-                triggerApiConnectionButton('#api_button_openai');
-            }
-
-            return '';
-        }
-
-        if (!url) {
-            return oai_settings.custom_url ?? '';
-        }
-
-        if (!isCurrentlyCustomOpenai && autoConnect) {
-            toastr.warning(t`Custom OpenAI API is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#custom_api_url_text').val(url).trigger('input');
-
-        if (autoConnect) {
-            triggerApiConnectionButton('#api_button_openai');
-        }
-
-        return url;
-    }
-
-    const isCurrentlyZAI = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.ZAI;
-    if (api === chat_completion_sources.ZAI || (!api && isCurrentlyZAI)) {
-        if (isClear) {
-            $('#zai_endpoint').val(ZAI_ENDPOINT.COMMON).trigger('input');
-
-            if (autoConnect) {
-                triggerApiConnectionButton('#api_button_openai');
-            }
-
-            return '';
-        }
-
-        if (!url) {
-            return oai_settings.zai_endpoint || ZAI_ENDPOINT.COMMON;
-        }
-
-        const permittedValues = Object.values(ZAI_ENDPOINT);
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.warning(t`Valid options are: ${permittedValues.join(', ')}`, t`ZAI endpoint '${url}' is not a valid option.`);
-            return '';
-        }
-
-        if (!isCurrentlyZAI && autoConnect) {
-            toastr.warning(t`Z.AI is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#zai_endpoint').val(url).trigger('input');
-
-        if (autoConnect) {
-            triggerApiConnectionButton('#api_button_openai');
-        }
-
-        return oai_settings.zai_endpoint || ZAI_ENDPOINT.COMMON;
-    }
-
-    const isCurrentlySiliconFlow = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.SILICONFLOW;
-    if (api === chat_completion_sources.SILICONFLOW || (!api && isCurrentlySiliconFlow)) {
-        if (isClear) {
-            $('#siliconflow_endpoint').val(SILICONFLOW_ENDPOINT.GLOBAL).trigger('input');
-
-            if (autoConnect) {
-                triggerApiConnectionButton('#api_button_openai');
-            }
-
-            return '';
-        }
-
-        if (!url) {
-            return oai_settings.siliconflow_endpoint || SILICONFLOW_ENDPOINT.GLOBAL;
-        }
-
-        const permittedValues = Object.values(SILICONFLOW_ENDPOINT);
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.warning(t`Valid options are: ${permittedValues.join(', ')}`, t`SiliconFlow endpoint '${url}' is not a valid option.`);
-            return '';
-        }
-
-        if (!isCurrentlySiliconFlow && autoConnect) {
-            toastr.warning(t`SiliconFlow is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#siliconflow_endpoint').val(url).trigger('input');
-
-        if (autoConnect) {
-            triggerApiConnectionButton('#api_button_openai');
-        }
-
-        return oai_settings.siliconflow_endpoint || SILICONFLOW_ENDPOINT.GLOBAL;
-    }
-
-    const isCurrentlyMinimax = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.MINIMAX;
-    if (api === chat_completion_sources.MINIMAX || (!api && isCurrentlyMinimax)) {
-        if (isClear) {
-            $('#minimax_endpoint').val(MINIMAX_ENDPOINT.GLOBAL).trigger('input');
-
-            if (autoConnect) {
-                triggerApiConnectionButton('#api_button_openai');
-            }
-
-            return '';
-        }
-
-        if (!url) {
-            return oai_settings.minimax_endpoint || MINIMAX_ENDPOINT.GLOBAL;
-        }
-
-        const permittedValues = Object.values(MINIMAX_ENDPOINT);
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.warning(t`Valid options are: ${permittedValues.join(', ')}`, t`MiniMax endpoint '${url}' is not a valid option.`);
-            return '';
-        }
-
-        if (!isCurrentlyMinimax && autoConnect) {
-            toastr.warning(t`MiniMax is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#minimax_endpoint').val(url).trigger('input');
-
-        if (autoConnect) {
-            triggerApiConnectionButton('#api_button_openai');
-        }
-
-        return oai_settings.minimax_endpoint || MINIMAX_ENDPOINT.GLOBAL;
-    }
-
-    const isCurrentlyMoonshot = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.MOONSHOT;
-    if (api === chat_completion_sources.MOONSHOT || (!api && isCurrentlyMoonshot)) {
-        if (isClear) {
-            $('#moonshot_endpoint').val(MOONSHOT_ENDPOINT.GLOBAL).trigger('input');
-
-            if (autoConnect) {
-                triggerApiConnectionButton('#api_button_openai');
-            }
-
-            return '';
-        }
-
-        if (!url) {
-            return oai_settings.moonshot_endpoint || MOONSHOT_ENDPOINT.GLOBAL;
-        }
-
-        const permittedValues = Object.values(MOONSHOT_ENDPOINT);
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.warning(t`Valid options are: ${permittedValues.join(', ')}`, t`Moonshot endpoint '${url}' is not a valid option.`);
-            return '';
-        }
-
-        if (!isCurrentlyMoonshot && autoConnect) {
-            toastr.warning(t`Moonshot AI is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#moonshot_endpoint').val(url).trigger('input');
-
-        if (autoConnect) {
-            triggerApiConnectionButton('#api_button_openai');
-        }
-
-        return oai_settings.moonshot_endpoint || MOONSHOT_ENDPOINT.GLOBAL;
-    }
-
-    const isCurrentlyVertexAI = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI;
-    if (api === chat_completion_sources.VERTEXAI || (!api && isCurrentlyVertexAI)) {
-        const defaultRegion = 'us-central1';
-        const permittedValues = Array
-            .from(document.querySelectorAll('#vertexai_region_suggestions option'))
-            .map(e => e instanceof HTMLOptionElement ? e.value : '')
-            .filter(x => x);
-
-        if (isClear) {
-            $('#vertexai_region').val(defaultRegion).trigger('input');
-
-            if (autoConnect) {
-                triggerApiConnectionButton('#api_button_openai');
-            }
-
-            return '';
-        }
-
-        if (!url) {
-            return oai_settings.vertexai_region || defaultRegion;
-        }
-
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.info(t`Generation requests may fail.`, t`Unknown VertexAI region '${url}'`);
-        }
-
-        if (!isCurrentlyVertexAI && autoConnect) {
-            toastr.warning(t`VertexAI is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#vertexai_region').val(url).trigger('input');
-
-        if (autoConnect) {
-            triggerApiConnectionButton('#api_button_openai');
-        }
-
-        return oai_settings.vertexai_region || defaultRegion;
-    }
-
-    const isCurrentlyPollinations = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS;
-    if (api === chat_completion_sources.POLLINATIONS || (!api && isCurrentlyPollinations)) {
-        if (isClear) {
-            $('#pollinations_endpoint').val(POLLINATIONS_ENDPOINT.AUTHENTICATED).trigger('input');
-
-            if (autoConnect) {
-                triggerApiConnectionButton('#api_button_openai');
-            }
-
-            return '';
-        }
-
-        if (!url) {
-            return oai_settings.pollinations_endpoint || POLLINATIONS_ENDPOINT.AUTHENTICATED;
-        }
-
-        const permittedValues = Object.values(POLLINATIONS_ENDPOINT);
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.warning(t`Valid options are: ${permittedValues.join(', ')}`, t`Pollinations endpoint '${url}' is not a valid option.`);
-            return '';
-        }
-
-        if (!isCurrentlyPollinations && autoConnect) {
-            toastr.warning(t`Pollinations API is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#pollinations_endpoint').val(url).trigger('input');
-
-        if (autoConnect) {
-            triggerApiConnectionButton('#api_button_openai');
-        }
-
-        return oai_settings.pollinations_endpoint || POLLINATIONS_ENDPOINT.AUTHENTICATED;
+    const chatApiSpec = getChatApiUrlSpecs().find(spec => api === spec.source || (!api && main_api === 'openai' && oai_settings.chat_completion_source === spec.source));
+    if (chatApiSpec) {
+        const isCurrentlySelected = main_api === 'openai' && oai_settings.chat_completion_source === chatApiSpec.source;
+        return handleChatApiUrl(chatApiSpec, url, { isQuiet, autoConnect, isClear, isCurrentlySelected });
     }
 
     // Do some checks and get the api type we are targeting with this command

@@ -50,10 +50,9 @@ class GrokTtsProvider extends BaseTtsProvider {
     }
 
     async loadSettings(settings) {
-        this.mergeSettings(settings);
-        this.bindSchemaFields();
-        this.bindSecretKeys([{ key: SECRET_KEYS.XAI, selector: '#grok_tts_key' }]);
-        await this.checkReady();
+        await super.loadSettings(settings, {
+            secrets: [{ key: SECRET_KEYS.XAI, selector: '#grok_tts_key' }],
+        });
     }
 
     async getVoice(voiceName) {

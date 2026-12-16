@@ -90,10 +90,7 @@ class TtsWebuiProvider extends BaseTtsProvider {
     }
 
     async loadSettings(settings) {
-        this.mergeSettings(settings);
-        this.bindSchemaFields();
-        await this.checkReady();
-        console.debug('OpenAI Compatible TTS: Settings loaded');
+        await super.loadSettings(settings, { logLabel: 'OpenAI Compatible TTS' });
     }
 
     onSettingsChange() {
@@ -294,14 +291,7 @@ class TtsWebuiProvider extends BaseTtsProvider {
             body: JSON.stringify(requestBody),
         });
 
-        if (!response.ok) {
-            toastr.error(response.statusText, 'TTS Generation Failed');
-            throw new Error(
-                `HTTP ${response.status}: ${await response.text()}`,
-            );
-        }
-
-        return response;
+        return await this.assertTtsResponse(response);
     }
 
     setVolume(volume) {

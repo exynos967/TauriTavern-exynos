@@ -48,20 +48,12 @@ class SBVits2TtsProvider extends BaseTtsProvider {
         ];
     }
 
-    onSettingsChange() {
-        super.onSettingsChange();
-        this.changeTTSSettings();
-    }
-
     async loadSettings(settings) {
-        this.mergeSettings(settings, { strict: false });
-        this.bindSchemaFields();
-        await this.checkReady();
-        console.info('SBVits2: Settings loaded');
+        await super.loadSettings(settings, { strict: false, logLabel: 'SBVits2', logLevel: 'info' });
     }
 
     async checkReady() {
-        await Promise.allSettled([this.fetchTtsVoiceObjects(), this.changeTTSSettings()]);
+        await Promise.allSettled([this.fetchTtsVoiceObjects()]);
     }
 
     async onRefreshClick() { return; }
@@ -85,8 +77,6 @@ class SBVits2TtsProvider extends BaseTtsProvider {
         this.voices = voices;
         return voices;
     }
-
-    async changeTTSSettings() {}
 
     async fetchTtsGeneration(inputText, voiceId) {
         console.info(`Generating new TTS for voice_id ${voiceId}`);
@@ -114,19 +104,11 @@ class SBVits2TtsProvider extends BaseTtsProvider {
             params.append('reference_audio_path', this.settings.reference_audio_path);
         }
         const response = await fetch(`${this.settings.provider_endpoint}/voice?${params.toString()}`, { method: 'POST', headers: {} });
-        if (!response.ok) {
-            toastr.error(response.statusText, 'TTS Generation Failed');
-            throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-        }
-        return response;
+        return await this.assertTtsResponse(response);
     }
 
     async previewTtsVoice(id) {
         const lang = this.langKey2LangCode[this.settings.lang] ?? 'ja-JP';
         await super.previewTtsVoice(id, { lang, useVoiceLang: false, readBodyOnError: true });
-    }
-
-    async fetchTtsFromHistory(history_item_id) {
-        return history_item_id;
     }
 }

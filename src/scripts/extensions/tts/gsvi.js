@@ -52,19 +52,14 @@ class GSVITtsProvider extends BaseTtsProvider {
 
     async fetchCharacterList() {
         const response = await fetch(`${this.settings.provider_endpoint}/character_list`);
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-        }
+        await this.assertTtsResponse(response, { toastOnError: false });
         const characterList = await response.json();
         this.characterList = characterList;
         this.voices = Object.keys(characterList);
     }
 
     async loadSettings(settings) {
-        this.mergeSettings(settings, { strict: false });
-        this.bindSchemaFields();
-        await this.checkReady();
-        console.debug('GSVI: Settings loaded');
+        await super.loadSettings(settings, { strict: false, logLabel: 'GSVI' });
     }
 
     async checkReady() {
@@ -104,9 +99,5 @@ class GSVITtsProvider extends BaseTtsProvider {
             stream: String(this.settings.stream),
         });
         return `${this.settings.provider_endpoint}/tts?${params.toString()}`;
-    }
-
-    async fetchTtsFromHistory(history_item_id) {
-        return history_item_id;
     }
 }

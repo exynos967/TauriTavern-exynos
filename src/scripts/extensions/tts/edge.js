@@ -50,9 +50,7 @@ class EdgeTtsProvider extends BaseTtsProvider {
     async fetchTtsVoiceObjects() {
         await this.throwIfModuleMissing();
         const response = await this.doFetch(this.getEndpointUrl('list'));
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-        }
+        await this.assertTtsResponse(response, { toastOnError: false });
         const responseJson = await response.json();
         return responseJson
             .sort((a, b) => a.Locale.localeCompare(b.Locale) || a.ShortName.localeCompare(b.ShortName))
@@ -75,11 +73,7 @@ class EdgeTtsProvider extends BaseTtsProvider {
                 rate: Number(this.settings.rate),
             }),
         });
-        if (!response.ok) {
-            toastr.error(response.statusText, 'TTS Generation Failed');
-            throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-        }
-        return response;
+        return await this.assertTtsResponse(response);
     }
 
     doFetch(url, options) {

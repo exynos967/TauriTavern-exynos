@@ -103,8 +103,4 @@ class SpeechT5TtsProvider extends BaseTtsProvider {
             model: 'Xenova/speecht5_tts',
         });
     }
-
-    async fetchTtsFromHistory(history_item_id) {
-        return history_item_id;
-    }
 }

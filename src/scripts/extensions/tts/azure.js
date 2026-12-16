@@ -42,16 +42,11 @@ class AzureTtsProvider extends BaseTtsProvider {
     }
 
     async loadSettings(settings) {
-        this.mergeSettings(settings);
-        this.bindSchemaFields();
-        this.bindSecretKeys([{ key: SECRET_KEYS.AZURE_TTS, selector: '#azure_tts_key' }]);
-
-        try {
-            await this.checkReady();
-            console.debug('Azure: Settings loaded');
-        } catch {
-            console.debug('Azure: Settings loaded, but not ready');
-        }
+        await super.loadSettings(settings, {
+            secrets: [{ key: SECRET_KEYS.AZURE_TTS, selector: '#azure_tts_key' }],
+            swallowReadyError: true,
+            logLabel: 'Azure',
+        });
     }
 
     async checkReady() {

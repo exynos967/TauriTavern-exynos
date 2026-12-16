@@ -64,11 +64,7 @@ class SileroTtsProvider extends BaseTtsProvider {
             headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' },
             body: JSON.stringify({ text: inputText, speaker: voiceId, session: 'sillytavern' }),
         });
-        if (!response.ok) {
-            toastr.error(response.statusText, 'TTS Generation Failed');
-            throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-        }
-        return response;
+        return await this.assertTtsResponse(response);
     }
 
     async initSession() {
@@ -85,9 +81,5 @@ class SileroTtsProvider extends BaseTtsProvider {
         } catch (error) {
             console.info('Silero TTS: endpoint not available', error);
         }
-    }
-
-    async fetchTtsFromHistory(history_item_id) {
-        return history_item_id;
     }
 }

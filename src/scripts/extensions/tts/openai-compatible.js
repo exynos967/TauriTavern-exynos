@@ -38,11 +38,10 @@ class OpenAICompatibleTtsProvider extends BaseTtsProvider {
     }
 
     async loadSettings(settings) {
-        this.mergeSettings(settings);
-        this.bindSchemaFields();
-        this.bindSecretKeys([{ key: SECRET_KEYS.CUSTOM_OPENAI_TTS, selector: '#openai_compatible_tts_key' }]);
-        await this.checkReady();
-        console.debug('OpenAI Compatible TTS: Settings loaded');
+        await super.loadSettings(settings, {
+            secrets: [{ key: SECRET_KEYS.CUSTOM_OPENAI_TTS, selector: '#openai_compatible_tts_key' }],
+            logLabel: 'OpenAI Compatible TTS',
+        });
     }
 
     async onRefreshClick() { return; }

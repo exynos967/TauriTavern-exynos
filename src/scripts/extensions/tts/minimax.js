@@ -18,6 +18,46 @@ const MINIMAX_VOICE_LANGS = [
     ['Czech', 'Czech (Čeština)'], ['Finnish', 'Finnish (Suomi)'], ['Hindi', 'Hindi (हिन्दी)'],
 ];
 
+const CUSTOM_ITEM_SPECS = {
+    model: {
+        singular: 'model',
+        plural: 'models',
+        label: 'Model',
+        settingsKey: 'customModels',
+        defaultsKey: 'defaultModels',
+        idKey: 'id',
+        idSelector: '#minimax_custom_model_id',
+        nameSelector: '#minimax_custom_model_name',
+        listSelector: '#minimax_custom_models_list',
+        emptyError: 'Please enter model ID and name',
+        buildItem: (_provider, id, name) => ({ id, name }),
+        clearExtra: () => {},
+        formatDetails: item => `(${item.id})`,
+        onSync: provider => provider.updateModelSelect(provider.getAllModels()),
+    },
+    voice: {
+        singular: 'voice',
+        plural: 'voices',
+        label: 'Voice',
+        settingsKey: 'customVoices',
+        defaultsKey: 'defaultVoices',
+        idKey: 'voice_id',
+        idSelector: '#minimax_custom_voice_id',
+        nameSelector: '#minimax_custom_voice_name',
+        listSelector: '#minimax_custom_voices_list',
+        emptyError: 'Please enter voice name and ID',
+        buildItem: (provider, id, name) => ({
+            name,
+            voice_id: id,
+            lang: provider.convertDisplayNameToLanguageCode($('#minimax_custom_voice_lang').val().toString().trim()),
+            preview_url: null,
+        }),
+        clearExtra: () => $('#minimax_custom_voice_lang').val('auto'),
+        formatDetails: item => `(${item.voice_id}) - ${item.lang}`,
+        onSync: () => initVoiceMap(),
+    },
+};
+
 class MiniMaxTtsProvider extends BaseTtsProvider {
 
     defaultSettings = {
@@ -101,108 +141,88 @@ class MiniMaxTtsProvider extends BaseTtsProvider {
         }];
     }
 
-    addCustomModel() {
-        const modelId = $('#minimax_custom_model_id').val().toString().trim();
-        const modelName = $('#minimax_custom_model_name').val().toString().trim();
+    addCustomItem(spec) {
+        const id = $(spec.idSelector).val().toString().trim();
+        const name = $(spec.nameSelector).val().toString().trim();
 
-        if (!modelId || !modelName) {
-            toastr.error('Please enter model ID and name');
+        if (!id || !name) {
+            toastr.error(spec.emptyError);
             return;
         }
 
-        // Check if already exists in custom models
-        if (this.settings.customModels.find(m => m.id === modelId)) {
-            toastr.error('Model ID already exists in custom models');
+        const customItems = this.settings[spec.settingsKey];
+        const defaultItems = MiniMaxTtsProvider[spec.defaultsKey];
+
+        if (customItems.find(item => item[spec.idKey] === id)) {
+            toastr.error(`${spec.label} ID already exists in custom ${spec.plural}`);
+            return;
+        }
+        if (defaultItems.find(item => item[spec.idKey] === id)) {
+            toastr.error(`${spec.label} ID conflicts with default ${spec.singular}. Please use a different ${spec.singular} ID.`);
+            return;
+        }
+        if (defaultItems.find(item => item.name === name)) {
+            toastr.error(`${spec.label} name conflicts with default ${spec.singular}. Please use a different ${spec.singular} name.`);
             return;
         }
 
-        // Check if conflicts with default models
-        if (MiniMaxTtsProvider.defaultModels.find(m => m.id === modelId)) {
-            toastr.error('Model ID conflicts with default model. Please use a different model ID.');
-            return;
-        }
+        customItems.push(spec.buildItem(this, id, name));
+        $(spec.idSelector).val('');
+        $(spec.nameSelector).val('');
+        spec.clearExtra();
 
-        // Check if conflicts with default model names
-        if (MiniMaxTtsProvider.defaultModels.find(m => m.name === modelName)) {
-            toastr.error('Model name conflicts with default model. Please use a different model name.');
-            return;
-        }
-
-        this.settings.customModels.push({ id: modelId, name: modelName });
-        $('#minimax_custom_model_id').val('');
-        $('#minimax_custom_model_name').val('');
-
-        this.updateCustomModelsDisplay();
-        this.updateModelSelect(this.getAllModels());
+        this.updateCustomItemsDisplay(spec);
+        spec.onSync(this);
         saveTtsProviderSettings();
-        toastr.success('Model added successfully');
+        toastr.success(`${spec.label} added successfully`);
     }
 
-    removeCustomModel(modelId) {
-        this.settings.customModels = this.settings.customModels.filter(m => m.id !== modelId);
-        this.updateCustomModelsDisplay();
-        this.updateModelSelect(this.getAllModels());
+    removeCustomItem(spec, itemId) {
+        this.settings[spec.settingsKey] = this.settings[spec.settingsKey].filter(item => item[spec.idKey] !== itemId);
+        this.updateCustomItemsDisplay(spec);
+        spec.onSync(this);
         saveTtsProviderSettings();
-
-        toastr.success('Model removed successfully');
+        toastr.success(`${spec.label} removed successfully`);
     }
 
-    addCustomVoice() {
-        const voiceName = $('#minimax_custom_voice_name').val().toString().trim();
-        const voiceId = $('#minimax_custom_voice_id').val().toString().trim();
-        const voiceLang = $('#minimax_custom_voice_lang').val().toString().trim();
+    updateCustomItemsDisplay(spec) {
+        const container = $(spec.listSelector);
+        container.empty();
 
-        if (!voiceName || !voiceId) {
-            toastr.error('Please enter voice name and ID');
+        const items = this.settings[spec.settingsKey];
+        if (items.length === 0) {
+            container.append(`<div class="minimax-empty-list">No custom ${spec.plural} added</div>`);
             return;
         }
 
-        // Check if already exists in custom voices
-        if (this.settings.customVoices.find(v => v.voice_id === voiceId)) {
-            toastr.error('Voice ID already exists in custom voices');
-            return;
-        }
+        items.forEach(item => {
+            const itemDiv = $('<div></div>').addClass('minimax-custom-item');
+            const itemInfo = $('<div></div>').addClass('minimax-custom-item-info');
+            const itemName = $('<div></div>').addClass('minimax-custom-item-name').text(item.name);
+            const itemDetails = $('<div></div>').addClass('minimax-custom-item-details').text(spec.formatDetails(item));
+            itemInfo.append(itemName).append(itemDetails);
 
-        // Check if conflicts with default voices
-        if (MiniMaxTtsProvider.defaultVoices.find(v => v.voice_id === voiceId)) {
-            toastr.error('Voice ID conflicts with default voice. Please use a different voice ID.');
-            return;
-        }
+            const removeBtn = $('<button></button>')
+                .addClass('menu_button minimax-custom-item-remove')
+                .text('Remove')
+                .on('click', () => {
+                    try {
+                        this.removeCustomItem(spec, item[spec.idKey]);
+                    } catch (error) {
+                        console.error(`MiniMax TTS: Error removing custom ${spec.singular}:`, error);
+                        toastr.error(`Failed to remove custom ${spec.singular}: ${error.message}`);
+                    }
+                });
 
-        // Check if conflicts with default voice names
-        if (MiniMaxTtsProvider.defaultVoices.find(v => v.name === voiceName)) {
-            toastr.error('Voice name conflicts with default voice. Please use a different voice name.');
-            return;
-        }
-
-        // Convert display name to standard language code before saving
-        const standardLangCode = this.convertDisplayNameToLanguageCode(voiceLang);
-
-        this.settings.customVoices.push({
-            name: voiceName,
-            voice_id: voiceId,
-            lang: standardLangCode,
-            preview_url: null,
+            itemDiv.append(itemInfo).append(removeBtn);
+            container.append(itemDiv);
         });
-
-        $('#minimax_custom_voice_name').val('');
-        $('#minimax_custom_voice_id').val('');
-        $('#minimax_custom_voice_lang').val('auto');
-
-        this.updateCustomVoicesDisplay();
-        initVoiceMap(); // Update TTS extension voiceMap
-        saveTtsProviderSettings();
-        toastr.success('Voice added successfully');
     }
 
-    // Remove custom voice
-    removeCustomVoice(voiceId) {
-        this.settings.customVoices = this.settings.customVoices.filter(v => v.voice_id !== voiceId);
-        this.updateCustomVoicesDisplay();
-        initVoiceMap(); // Update TTS extension voiceMap
-        saveTtsProviderSettings();
-        toastr.success('Voice removed successfully');
-    }
+    addCustomModel() { this.addCustomItem(CUSTOM_ITEM_SPECS.model); }
+    removeCustomModel(modelId) { this.removeCustomItem(CUSTOM_ITEM_SPECS.model, modelId); }
+    addCustomVoice() { this.addCustomItem(CUSTOM_ITEM_SPECS.voice); }
+    removeCustomVoice(voiceId) { this.removeCustomItem(CUSTOM_ITEM_SPECS.voice, voiceId); }
 
     // Helper function to escape HTML
     escapeHtml(text) {
@@ -211,75 +231,8 @@ class MiniMaxTtsProvider extends BaseTtsProvider {
         return div.innerHTML;
     }
 
-    // Update custom models display
-    updateCustomModelsDisplay() {
-        const container = $('#minimax_custom_models_list');
-        container.empty();
-
-        if (this.settings.customModels.length === 0) {
-            container.append('<div class="minimax-empty-list">No custom models added</div>');
-            return;
-        }
-
-        this.settings.customModels.forEach(model => {
-            const modelDiv = $('<div></div>').addClass('minimax-custom-item');
-
-            const modelInfo = $('<div></div>').addClass('minimax-custom-item-info');
-            const modelName = $('<div></div>').addClass('minimax-custom-item-name').text(model.name);
-            const modelId = $('<div></div>').addClass('minimax-custom-item-details').text(`(${model.id})`);
-            modelInfo.append(modelName).append(modelId);
-
-            const removeBtn = $('<button></button>')
-                .addClass('menu_button minimax-custom-item-remove')
-                .text('Remove')
-                .on('click', () => {
-                    try {
-                        this.removeCustomModel(model.id);
-                    } catch (error) {
-                        console.error('MiniMax TTS: Error removing custom model:', error);
-                        toastr.error(`Failed to remove custom model: ${error.message}`);
-                    }
-                });
-
-            modelDiv.append(modelInfo).append(removeBtn);
-            container.append(modelDiv);
-        });
-    }
-
-    // Update custom voices display
-    updateCustomVoicesDisplay() {
-        const container = $('#minimax_custom_voices_list');
-        container.empty();
-
-        if (this.settings.customVoices.length === 0) {
-            container.append('<div class="minimax-empty-list">No custom voices added</div>');
-            return;
-        }
-
-        this.settings.customVoices.forEach(voice => {
-            const voiceDiv = $('<div></div>').addClass('minimax-custom-item');
-
-            const voiceInfo = $('<div></div>').addClass('minimax-custom-item-info');
-            const voiceName = $('<div></div>').addClass('minimax-custom-item-name').text(voice.name);
-            const voiceDetails = $('<div></div>').addClass('minimax-custom-item-details').text(`(${voice.voice_id}) - ${voice.lang}`);
-            voiceInfo.append(voiceName).append(voiceDetails);
-
-            const removeBtn = $('<button></button>')
-                .addClass('menu_button minimax-custom-item-remove')
-                .text('Remove')
-                .on('click', () => {
-                    try {
-                        this.removeCustomVoice(voice.voice_id);
-                    } catch (error) {
-                        console.error('MiniMax TTS: Error removing custom voice:', error);
-                        toastr.error(`Failed to remove custom voice: ${error.message}`);
-                    }
-                });
-
-            voiceDiv.append(voiceInfo).append(removeBtn);
-            container.append(voiceDiv);
-        });
-    }
+    updateCustomModelsDisplay() { this.updateCustomItemsDisplay(CUSTOM_ITEM_SPECS.model); }
+    updateCustomVoicesDisplay() { this.updateCustomItemsDisplay(CUSTOM_ITEM_SPECS.voice); }
 
     // Get all models (default + custom)
     getAllModels() {

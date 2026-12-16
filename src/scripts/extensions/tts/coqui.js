@@ -7,6 +7,7 @@ TODO:
 import { doExtrasFetch, extension_settings, getApiUrl, modules } from '../../extensions.js';
 import { initVoiceMap } from './index.js';
 import { POPUP_TYPE, callGenericPopup } from '../../popup.js';
+import { BaseTtsProvider } from './tts-provider-base.js';
 
 export { CoquiTtsProvider };
 
@@ -43,9 +44,29 @@ const languageLabels = {
 function throwIfModuleMissing() {
     if (!modules.includes('coqui-tts')) {
         const message = 'Coqui TTS module not loaded. Add coqui-tts to enable-modules and restart the Extras API.';
-        // toastr.error(message, { timeOut: 10000, extendedTimeOut: 20000, preventDuplicates: true });
         throw new Error(DEBUG_PREFIX, message);
     }
+}
+
+async function postCoquiApi(pathname, body, errorTitle) {
+    const url = new URL(getApiUrl());
+    url.pathname = pathname;
+
+    const apiResult = await doExtrasFetch(url, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-cache',
+        },
+        body: JSON.stringify(body),
+    });
+
+    if (!apiResult.ok) {
+        toastr.error(apiResult.statusText, errorTitle);
+        throw new Error(`HTTP ${apiResult.status}: ${await apiResult.text()}`);
+    }
+
+    return apiResult;
 }
 
 function resetModelSettings() {
@@ -53,12 +74,12 @@ function resetModelSettings() {
     $('#coqui_api_model_settings_speaker').val('none');
 }
 
-class CoquiTtsProvider {
+class CoquiTtsProvider extends BaseTtsProvider {
+    separator = ' ... ';
+
     //#############################//
     //  Extension UI and Settings  //
     //#############################//
-
-    settings;
 
     defaultSettings = {
         voiceMap: {},
@@ -124,16 +145,7 @@ class CoquiTtsProvider {
     }
 
     async loadSettings(settings) {
-        // Only accept keys defined in defaultSettings
-        this.settings = this.defaultSettings;
-
-        for (const key in settings) {
-            if (key in this.settings) {
-                this.settings[key] = settings[key];
-            } else {
-                throw DEBUG_PREFIX + `Invalid setting passed to extension: ${key}`;
-            }
-        }
+        this.mergeSettings(settings, { clone: false });
 
         await initLocalModels();
         this.updateCustomVoices(); // Overide any manual modification
@@ -161,18 +173,6 @@ class CoquiTtsProvider {
             .then(json => {
                 coquiApiModels = json;
                 console.debug(DEBUG_PREFIX, 'initialized coqui-api model list to', coquiApiModels);
-            /*
-            $('#coqui_api_language')
-                .find('option')
-                .remove()
-                .end()
-                .append('<option value="none">Select model language</option>')
-                .val('none');
-
-            for(let language in coquiApiModels) {
-                $("#coqui_api_language").append(new Option(languageLabels[language],language));
-                console.log(DEBUG_PREFIX,"added language",language);
-            }*/
             });
 
         // Load coqui-api FULL settings from json file
@@ -181,18 +181,6 @@ class CoquiTtsProvider {
             .then(json => {
                 coquiApiModelsFull = json;
                 console.debug(DEBUG_PREFIX, 'initialized coqui-api full model list to', coquiApiModelsFull);
-            /*
-            $('#coqui_api_full_language')
-                .find('option')
-                .remove()
-                .end()
-                .append('<option value="none">Select model language</option>')
-                .val('none');
-
-            for(let language in coquiApiModelsFull) {
-                $("#coqui_api_full_language").append(new Option(languageLabels[language],language));
-                console.log(DEBUG_PREFIX,"added language",language);
-            }*/
             });
     }
 
@@ -234,10 +222,6 @@ class CoquiTtsProvider {
     onSettingsChange() {
         console.debug(DEBUG_PREFIX, 'Settings changes', this.settings);
         extension_settings.tts.Coqui = this.settings;
-    }
-
-    async onRefreshClick() {
-        this.checkReady();
     }
 
     async onAddClick() {
@@ -538,7 +522,6 @@ class CoquiTtsProvider {
             let action = 'download';
             if (model_state == 'corrupted') {
                 action = 'repare';
-                //toastr.error("Click install button to reinstall the model "+$("#coqui_api_model_name").find(":selected").text(), DEBUG_PREFIX+" corrupted model install", { timeOut: 10000, extendedTimeOut: 20000, preventDuplicates: true });
                 $('#coqui_api_model_install_status').text('Model found but incomplete try install again (maybe still downloading)'); // (remove and download again)
             } else {
                 toastr.info('Click download button to install the model ' + $('#coqui_api_model_name').find(':selected').text(), DEBUG_PREFIX + ' model not installed', { timeOut: 10000, extendedTimeOut: 20000, preventDuplicates: true });
@@ -551,7 +534,6 @@ class CoquiTtsProvider {
                 try {
                     $('#coqui_api_model_install_status').text('Downloading model...');
                     $('#coqui_api_model_install_button').hide();
-                    //toastr.info("For model "+model_id, DEBUG_PREFIX+" Started "+action, { timeOut: 10000, extendedTimeOut: 20000, preventDuplicates: true });
                     const apiResult = await CoquiTtsProvider.installModel(model_id, action);
                     const apiResultJSON = await apiResult.json();
 
@@ -591,51 +573,20 @@ class CoquiTtsProvider {
     */
     static async checkmodel_state(model_id) {
         throwIfModuleMissing();
-        const url = new URL(getApiUrl());
-        url.pathname = '/api/text-to-speech/coqui/coqui-api/check-model-state';
-
-        const apiResult = await doExtrasFetch(url, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Cache-Control': 'no-cache',
-            },
-            body: JSON.stringify({
-                'model_id': model_id,
-            }),
-        });
-
-        if (!apiResult.ok) {
-            toastr.error(apiResult.statusText, DEBUG_PREFIX + ' Check model state request failed');
-            throw new Error(`HTTP ${apiResult.status}: ${await apiResult.text()}`);
-        }
-
-        return apiResult;
+        return await postCoquiApi(
+            '/api/text-to-speech/coqui/coqui-api/check-model-state',
+            { model_id },
+            DEBUG_PREFIX + ' Check model state request failed',
+        );
     }
 
     static async installModel(model_id, action) {
         throwIfModuleMissing();
-        const url = new URL(getApiUrl());
-        url.pathname = '/api/text-to-speech/coqui/coqui-api/install-model';
-
-        const apiResult = await doExtrasFetch(url, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Cache-Control': 'no-cache',
-            },
-            body: JSON.stringify({
-                'model_id': model_id,
-                'action': action,
-            }),
-        });
-
-        if (!apiResult.ok) {
-            toastr.error(apiResult.statusText, DEBUG_PREFIX + ' Install model ' + model_id + ' request failed');
-            throw new Error(`HTTP ${apiResult.status}: ${await apiResult.text()}`);
-        }
-
-        return apiResult;
+        return await postCoquiApi(
+            '/api/text-to-speech/coqui/coqui-api/install-model',
+            { model_id, action },
+            DEBUG_PREFIX + ' Install model ' + model_id + ' request failed',
+        );
     }
 
     /*
@@ -643,27 +594,11 @@ class CoquiTtsProvider {
     */
     static async getLocalModelList() {
         throwIfModuleMissing();
-        const url = new URL(getApiUrl());
-        url.pathname = '/api/text-to-speech/coqui/local/get-models';
-
-        const apiResult = await doExtrasFetch(url, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Cache-Control': 'no-cache',
-            },
-            body: JSON.stringify({
-                'model_id': 'model_id',
-                'action': 'action',
-            }),
-        });
-
-        if (!apiResult.ok) {
-            toastr.error(apiResult.statusText, DEBUG_PREFIX + ' Get local model list request failed');
-            throw new Error(`HTTP ${apiResult.status}: ${await apiResult.text()}`);
-        }
-
-        return apiResult;
+        return await postCoquiApi(
+            '/api/text-to-speech/coqui/local/get-models',
+            { model_id: 'model_id', action: 'action' },
+            DEBUG_PREFIX + ' Get local model list request failed',
+        );
     }
 
 
@@ -674,9 +609,6 @@ class CoquiTtsProvider {
     async generateTts(text, voiceId) {
         throwIfModuleMissing();
         voiceId = this.settings.customVoices[voiceId];
-
-        const url = new URL(getApiUrl());
-        url.pathname = '/api/text-to-speech/coqui/generate-tts';
 
         let language = 'none';
         let speaker = 'none';
@@ -699,26 +631,16 @@ class CoquiTtsProvider {
         if (tokens.length > 2)
             speaker = tokens[2];
 
-        const apiResult = await doExtrasFetch(url, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Cache-Control': 'no-cache',
+        return await postCoquiApi(
+            '/api/text-to-speech/coqui/generate-tts',
+            {
+                text,
+                model_id,
+                language_id: parseInt(language),
+                speaker_id: parseInt(speaker),
             },
-            body: JSON.stringify({
-                'text': text,
-                'model_id': model_id,
-                'language_id': parseInt(language),
-                'speaker_id': parseInt(speaker),
-            }),
-        });
-
-        if (!apiResult.ok) {
-            toastr.error(apiResult.statusText, 'TTS Generation Failed');
-            throw new Error(`HTTP ${apiResult.status}: ${await apiResult.text()}`);
-        }
-
-        return apiResult;
+            'TTS Generation Failed',
+        );
     }
 
     // Dirty hack to say not implemented
@@ -732,10 +654,6 @@ class CoquiTtsProvider {
     // Do nothing
     previewTtsVoice(id) {
         return;
-    }
-
-    async fetchTtsFromHistory(history_item_id) {
-        return Promise.resolve(history_item_id);
     }
 }
 

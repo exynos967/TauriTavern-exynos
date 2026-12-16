@@ -923,23 +923,7 @@ function getAdditionalParametersStore(settings = oai_settings) {
 }
 
 function getAdditionalParametersSourceKey(settings = oai_settings) {
-    if (settings.chat_completion_source !== chat_completion_sources.CUSTOM) {
-        return settings.chat_completion_source || chat_completion_sources.OPENAI;
-    }
-
-    switch (settings.custom_api_format) {
-        case custom_api_formats.OPENAI_RESPONSES:
-            return custom_source_variants.OPENAI_RESPONSES;
-        case custom_api_formats.CLAUDE_MESSAGES:
-            return custom_source_variants.CLAUDE_MESSAGES;
-        case custom_api_formats.GEMINI_INTERACTIONS:
-            return custom_source_variants.GEMINI_INTERACTIONS;
-        case custom_api_formats.GEMINI_GENERATE_CONTENT:
-            return custom_source_variants.GEMINI_GENERATE_CONTENT;
-        case custom_api_formats.OPENAI_COMPAT:
-        default:
-            return chat_completion_sources.CUSTOM;
-    }
+    return resolveChatCompletionSourceSelectValue(settings) || chat_completion_sources.OPENAI;
 }
 
 export function getAdditionalParametersForSource(
@@ -1683,6 +1667,29 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
         return chatMessage;
     };
 
+    /**
+     * Inline a media attachment into the chat message.
+     * @param {Message} chatMessage - The target chat message.
+     * @param {MediaAttachment} media - The media attachment to inline.
+     */
+    async function inlineMediaAttachment(chatMessage, media) {
+        if (!media || !media.url) {
+            return;
+        }
+        if (!media.type) {
+            media.type = MEDIA_TYPE.IMAGE;
+        }
+        if (imageInlining && media.type === MEDIA_TYPE.IMAGE) {
+            await chatMessage.addImage(media.url, settings);
+        }
+        if (videoInlining && media.type === MEDIA_TYPE.VIDEO) {
+            await chatMessage.addVideo(media.url, settings);
+        }
+        if (audioInlining && media.type === MEDIA_TYPE.AUDIO) {
+            await chatMessage.addAudio(media.url);
+        }
+    }
+
     // Insert chat messages as long as there is budget available. They are counted a chunk at a time, each chunk twice
     // the last: a long history takes a few requests, and at most the last chunk is counted past the budget.
     const chatPool = [...messages].reverse();
@@ -1720,28 +1727,6 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
 
         if (Array.isArray(chatPrompt.invocations)) {
             const chatMessage = buildHistoryMessage(chatPrompt, index);
-
-            /**
-             * Inline a media attachment into the chat message.
-             * @param {MediaAttachment} media - The media attachment to inline.
-             */
-            async function inlineMediaAttachment(media) {
-                if (!media || !media.url) {
-                    return;
-                }
-                if (!media.type) {
-                    media.type = MEDIA_TYPE.IMAGE;
-                }
-                if (imageInlining && media.type === MEDIA_TYPE.IMAGE) {
-                    await chatMessage.addImage(media.url, settings);
-                }
-                if (videoInlining && media.type === MEDIA_TYPE.VIDEO) {
-                    await chatMessage.addVideo(media.url, settings);
-                }
-                if (audioInlining && media.type === MEDIA_TYPE.AUDIO) {
-                    await chatMessage.addAudio(media.url);
-                }
-            }
 
             const promptIdx = messages.indexOf(chatPrompt);
             const reasoningIsEligible = toolReasoningMode !== tool_reasoning_modes.DISABLED
@@ -1813,12 +1798,12 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             if (Array.isArray(chatPrompt.media) && chatPrompt.media.length) {
                 if (chatPrompt.mediaDisplay === MEDIA_DISPLAY.LIST) {
                     for (const media of chatPrompt.media) {
-                        await inlineMediaAttachment(media);
+                        await inlineMediaAttachment(chatMessage, media);
                     }
                 }
                 if (chatPrompt.mediaDisplay === MEDIA_DISPLAY.GALLERY) {
                     const media = chatPrompt.media[chatPrompt.mediaIndex];
-                    await inlineMediaAttachment(media);
+                    await inlineMediaAttachment(chatMessage, media);
                 }
             }
             if (chatCompletion.canAffordAll([chatMessage, ...toolResultMessages])) {
@@ -1849,37 +1834,15 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
 
         let outOfBudget = false;
         for (const { chatPrompt: promptSource, chatMessage } of batch) {
-            /**
-             * Inline a media attachment into the chat message.
-             * @param {MediaAttachment} media - The media attachment to inline.
-             */
-            async function inlineMediaAttachment(media) {
-                if (!media || !media.url) {
-                    return;
-                }
-                if (!media.type) {
-                    media.type = MEDIA_TYPE.IMAGE;
-                }
-                if (imageInlining && media.type === MEDIA_TYPE.IMAGE) {
-                    await chatMessage.addImage(media.url, settings);
-                }
-                if (videoInlining && media.type === MEDIA_TYPE.VIDEO) {
-                    await chatMessage.addVideo(media.url, settings);
-                }
-                if (audioInlining && media.type === MEDIA_TYPE.AUDIO) {
-                    await chatMessage.addAudio(media.url);
-                }
-            }
-
             if (Array.isArray(promptSource.media) && promptSource.media.length) {
                 if (promptSource.mediaDisplay === MEDIA_DISPLAY.LIST) {
                     for (const media of promptSource.media) {
-                        await inlineMediaAttachment(media);
+                        await inlineMediaAttachment(chatMessage, media);
                     }
                 }
                 if (promptSource.mediaDisplay === MEDIA_DISPLAY.GALLERY) {
                     const media = promptSource.media[promptSource.mediaIndex];
-                    await inlineMediaAttachment(media);
+                    await inlineMediaAttachment(chatMessage, media);
                 }
             }
 
@@ -3016,56 +2979,86 @@ function getOpenRouterModelTemplate(option) {
     `));
 }
 
-function calculateOpenRouterCost() {
-    if (oai_settings.chat_completion_source !== chat_completion_sources.OPENROUTER) {
+function calculateProviderPromptCost({
+    source, modelKey, inputKey, outputKey, selector,
+    divisor = 1, decimals = 4, requireDefined = false, includeWebSearch = false,
+}) {
+    if (oai_settings.chat_completion_source !== source) {
         return;
     }
 
     let cost = 'Unknown';
-    const model = model_list.find(x => x.id === oai_settings.openrouter_model);
+    const model = model_list.find(x => x.id === oai_settings[modelKey]);
 
     if (model?.pricing) {
-        const completionCost = Number(model.pricing.completion);
-        const promptCost = Number(model.pricing.prompt);
-        const completionTokens = oai_settings.openai_max_tokens;
-        const promptTokens = (oai_settings.openai_max_context - completionTokens);
-        const totalCost = (completionCost * completionTokens) + (promptCost * promptTokens);
-        if (!isNaN(totalCost)) {
-            cost = '$' + totalCost.toFixed(3);
+        const outputPrice = model.pricing[outputKey];
+        const inputPrice = model.pricing[inputKey];
+        if (!requireDefined || (outputPrice !== undefined && inputPrice !== undefined)) {
+            const outputCost = Number(divisor === 1 ? outputPrice : outputPrice / divisor);
+            const inputCost = Number(divisor === 1 ? inputPrice : inputPrice / divisor);
+            const outputTokens = oai_settings.openai_max_tokens;
+            const inputTokens = oai_settings.openai_max_context - outputTokens;
+            const totalCost = (outputCost * outputTokens) + (inputCost * inputTokens);
+            if (!isNaN(totalCost)) {
+                cost = '$' + totalCost.toFixed(decimals);
+            }
         }
     }
 
-    if (oai_settings.enable_web_search) {
+    if (includeWebSearch && oai_settings.enable_web_search) {
         const webSearchCost = (0.02).toFixed(2);
         cost = t`${cost} + $${webSearchCost}`;
     }
 
-    $('#openrouter_max_prompt_cost').text(cost);
+    $(selector).text(cost);
+}
+
+function formatMtokenPrice(inputPrice, outputPrice, { requireTruthy = false, round = false } = {}) {
+    if (requireTruthy) {
+        return inputPrice && outputPrice ? `$${inputPrice}/$${outputPrice} in/out Mtoken` : 'Unknown';
+    }
+    if (inputPrice === undefined || outputPrice === undefined) {
+        return 'Unknown';
+    }
+    if (inputPrice === 0 && outputPrice === 0) {
+        return 'Free';
+    }
+    const input = round ? Math.round(inputPrice * 100) / 100 : inputPrice;
+    const output = round ? Math.round(outputPrice * 100) / 100 : outputPrice;
+    return `$${input}/$${output} in/out Mtoken`;
+}
+
+function renderCapabilityIcons({ vision = false, reasoning = false, toolCalls = false, premium = false }) {
+    const icons = [
+        vision && '<i class="fa-solid fa-eye fa-sm" title="This model supports vision"></i>',
+        reasoning && '<i class="fa-solid fa-brain fa-sm" title="This model supports reasoning"></i>',
+        toolCalls && '<i class="fa-solid fa-wrench fa-sm" title="This model supports function tools"></i>',
+        premium && '<i class="fa-solid fa-crown fa-sm" title="This model requires a subscription"></i>',
+    ].filter(Boolean);
+    return icons.length ? ` | ${icons.join('')}` : '';
+}
+
+function calculateOpenRouterCost() {
+    calculateProviderPromptCost({
+        source: chat_completion_sources.OPENROUTER, modelKey: 'openrouter_model',
+        inputKey: 'prompt', outputKey: 'completion', selector: '#openrouter_max_prompt_cost',
+        decimals: 3, includeWebSearch: true,
+    });
 }
 
 function getElectronHubModelTemplate(option) {
     const model = model_list.find(x => x.id === option?.element?.value);
-
     if (!option.id || !model) {
         return option.text;
     }
 
-    const inputPrice = model.pricing?.input;
-    const outputPrice = model.pricing?.output;
-    const price = inputPrice && outputPrice ? `$${inputPrice}/$${outputPrice} in/out Mtoken` : 'Unknown';
-
-    const visionIcon = modelAcceptsImages(chat_completion_sources.ELECTRONHUB, model) ? '<i class="fa-solid fa-eye fa-sm" title="This model supports vision"></i>' : '';
-    const reasoningIcon = model.metadata?.reasoning ? '<i class="fa-solid fa-brain fa-sm" title="This model supports reasoning"></i>' : '';
-    const toolCallsIcon = model.metadata?.function_call ? '<i class="fa-solid fa-wrench fa-sm" title="This model supports function tools"></i>' : '';
-    const premiumIcon = model?.premium_model ? '<i class="fa-solid fa-crown fa-sm" title="This model requires a subscription"></i>' : '';
-
-    const iconsContainer = document.createElement('span');
-    iconsContainer.insertAdjacentHTML('beforeend', visionIcon);
-    iconsContainer.insertAdjacentHTML('beforeend', reasoningIcon);
-    iconsContainer.insertAdjacentHTML('beforeend', toolCallsIcon);
-    iconsContainer.insertAdjacentHTML('beforeend', premiumIcon);
-
-    const capabilities = (iconsContainer.children.length) ? ` | ${iconsContainer.innerHTML}` : '';
+    const price = formatMtokenPrice(model.pricing?.input, model.pricing?.output, { requireTruthy: true });
+    const capabilities = renderCapabilityIcons({
+        vision: modelAcceptsImages(chat_completion_sources.ELECTRONHUB, model),
+        reasoning: model.metadata?.reasoning,
+        toolCalls: model.metadata?.function_call,
+        premium: model?.premium_model,
+    });
 
     return $((`
         <div class="flex-container alignItemsBaseline" title="${DOMPurify.sanitize(model.id)}">
@@ -3075,58 +3068,26 @@ function getElectronHubModelTemplate(option) {
 }
 
 function calculateElectronHubCost() {
-    if (oai_settings.chat_completion_source !== chat_completion_sources.ELECTRONHUB) {
-        return;
-    }
-
-    let cost = 'Unknown';
-    const model = model_list.find(x => x.id === oai_settings.electronhub_model);
-
-    if (model?.pricing) {
-        const outputCost = Number(model.pricing.output / 1000000);
-        const inputCost = Number(model.pricing.input / 1000000);
-        const outputTokens = oai_settings.openai_max_tokens;
-        const inputTokens = (oai_settings.openai_max_context - outputTokens);
-        const totalCost = (outputCost * outputTokens) + (inputCost * inputTokens);
-        if (!isNaN(totalCost)) {
-            cost = '$' + totalCost.toFixed(4);
-        }
-    }
-
-    $('#electronhub_max_prompt_cost').text(cost);
+    calculateProviderPromptCost({
+        source: chat_completion_sources.ELECTRONHUB, modelKey: 'electronhub_model',
+        inputKey: 'input', outputKey: 'output', selector: '#electronhub_max_prompt_cost',
+        divisor: 1000000,
+    });
 }
 
 function getChutesModelTemplate(option) {
     const model = model_list.find(x => x.id === option?.element?.value);
-
     if (!option.id || !model) {
         return option.text;
     }
 
-    const inputPrice = model.pricing?.input;
-    const outputPrice = model.pricing?.output;
-
-    let price = 'Unknown';
-    if (inputPrice !== undefined && outputPrice !== undefined) {
-        // Check if both prices are 0 (free model)
-        if (inputPrice === 0 && outputPrice === 0) {
-            price = 'Free';
-        } else {
-            price = `$${inputPrice}/$${outputPrice} in/out Mtoken`;
-        }
-    }
-
+    const price = formatMtokenPrice(model.pricing?.input, model.pricing?.output);
     const contextLength = model.context_length || model.max_model_len || 'Unknown';
-    const visionIcon = modelAcceptsImages(chat_completion_sources.CHUTES, model) ? '<i class="fa-solid fa-eye fa-sm" title="This model supports vision"></i>' : '';
-    const reasoningIcon = model.supported_features?.includes('reasoning') ? '<i class="fa-solid fa-brain fa-sm" title="This model supports reasoning"></i>' : '';
-    const toolCallsIcon = model.supported_features?.includes('structured_outputs') ? '<i class="fa-solid fa-wrench fa-sm" title="This model supports function tools"></i>' : '';
-
-    const iconsContainer = document.createElement('span');
-    iconsContainer.insertAdjacentHTML('beforeend', visionIcon);
-    iconsContainer.insertAdjacentHTML('beforeend', reasoningIcon);
-    iconsContainer.insertAdjacentHTML('beforeend', toolCallsIcon);
-
-    const capabilities = (iconsContainer.children.length) ? ` | ${iconsContainer.innerHTML}` : '';
+    const capabilities = renderCapabilityIcons({
+        vision: modelAcceptsImages(chat_completion_sources.CHUTES, model),
+        reasoning: model.supported_features?.includes('reasoning'),
+        toolCalls: model.supported_features?.includes('structured_outputs'),
+    });
 
     return $((`
         <div class="flex-container alignItemsBaseline" title="${DOMPurify.sanitize(model.id)}">
@@ -3137,24 +3098,11 @@ function getChutesModelTemplate(option) {
 
 function getNanoGptModelTemplate(option) {
     const model = model_list.find(x => x.id === option?.element?.value);
-
     if (!option.id || !model) {
         return option.text;
     }
 
-    const inputPrice = model.pricing?.prompt;
-    const outputPrice = model.pricing?.completion;
-
-    let price = 'Unknown';
-    if (inputPrice !== undefined && outputPrice !== undefined) {
-        // Check if both prices are 0 (free model)
-        if (inputPrice === 0 && outputPrice === 0) {
-            price = 'Free';
-        } else {
-            price = `$${Math.round(inputPrice * 100) / 100}/$${Math.round(outputPrice * 100) / 100} in/out Mtoken`;
-        }
-    }
-
+    const price = formatMtokenPrice(model.pricing?.prompt, model.pricing?.completion, { round: true });
     const contextLength = model.context_length || 'Unknown';
 
     return $((`
@@ -3165,30 +3113,11 @@ function getNanoGptModelTemplate(option) {
 }
 
 function calculateChutesCost() {
-    if (oai_settings.chat_completion_source !== chat_completion_sources.CHUTES) {
-        return;
-    }
-
-    let cost = 'Unknown';
-    const model = model_list.find(x => x.id === oai_settings.chutes_model);
-
-    if (model?.pricing) {
-        const outputPrice = model.pricing?.output;
-        const inputPrice = model.pricing?.input;
-
-        if (outputPrice !== undefined && inputPrice !== undefined) {
-            const outputCost = Number(outputPrice / 1000000);
-            const inputCost = Number(inputPrice / 1000000);
-            const outputTokens = oai_settings.openai_max_tokens;
-            const inputTokens = (oai_settings.openai_max_context - outputTokens);
-            const totalCost = (outputCost * outputTokens) + (inputCost * inputTokens);
-            if (!isNaN(totalCost)) {
-                cost = '$' + totalCost.toFixed(4);
-            }
-        }
-    }
-
-    $('#chutes_max_prompt_cost').text(cost);
+    calculateProviderPromptCost({
+        source: chat_completion_sources.CHUTES, modelKey: 'chutes_model',
+        inputKey: 'input', outputKey: 'output', selector: '#chutes_max_prompt_cost',
+        divisor: 1000000, requireDefined: true,
+    });
 }
 
 function getSourceModelSelect(source, { required = false } = {}) {
@@ -3605,12 +3534,11 @@ function saveModelList(data) {
 
     if (source == chat_completion_sources.OPENROUTER) {
         model_list = openRouterSortBy(model_list, oai_settings.openrouter_sort_models);
-        $('#model_openrouter_select').empty();
-        if (true === oai_settings.openrouter_group_models) {
-            appendOpenRouterOptions(openRouterGroupByVendor(model_list), oai_settings.openrouter_group_models);
-        } else {
-            appendOpenRouterOptions(model_list);
-        }
+        const select = $('#model_openrouter_select').empty();
+        const groupModels = true === oai_settings.openrouter_group_models;
+        const groupedList = groupModels ? groupByKey(model_list, model => model.id.split('/')[0]) : model_list;
+        select.append($('<option>', { value: openrouter_website_model, text: t`Use OpenRouter website setting` }));
+        appendGroupedModelOptions('#model_openrouter_select', groupedList, groupModels);
         setModelSelectValue(chat_completion_sources.OPENROUTER, oai_settings.openrouter_model);
     } else if (source == chat_completion_sources.OPENAI) {
         $('#openai_external_category').empty();
@@ -3642,7 +3570,7 @@ function saveModelList(data) {
     } else if (source == chat_completion_sources.AIMLAPI) {
         $('#model_aimlapi_select').empty();
         const chatModels = model_list.filter(m => m.type === 'chat-completion');
-        appendAimlapiOptions(aimlapiGroupByVendor(chatModels));
+        appendAimlapiOptions(groupByKey(chatModels, model => model.info.developer));
         if (!oai_settings.aimlapi_model && chatModels.length > 0) {
             oai_settings.aimlapi_model = chatModels[0].id;
         }
@@ -3653,8 +3581,10 @@ function saveModelList(data) {
             oai_settings.electronhub_sort_models,
         );
         $('#model_electronhub_select').empty();
-        const groupedList = oai_settings.electronhub_group_models ? electronHubGroupByVendor(model_list) : model_list;
-        appendElectronHubOptions(groupedList, oai_settings.electronhub_group_models);
+        const groupedList = oai_settings.electronhub_group_models
+            ? groupByKey(model_list, model => String(model?.name || model?.id || 'Other').split(':')[0].trim() || 'Other')
+            : model_list;
+        appendGroupedModelOptions('#model_electronhub_select', groupedList, oai_settings.electronhub_group_models);
         oai_settings.electronhub_model = chooseModelOrCurrentCustom(
             chat_completion_sources.ELECTRONHUB,
             model_list.map(model => model.id),
@@ -3684,15 +3614,6 @@ function saveModelList(data) {
             }
             parent.append(option);
         };
-        const groupBy = (entries, fn) => {
-            const groups = new Map();
-            entries.forEach(entry => {
-                const key = fn(entry);
-                if (!groups.has(key)) groups.set(key, []);
-                groups.get(key).push(entry);
-            });
-            return groups;
-        };
         const PROVIDER_LABELS = {
             anthropic: 'Anthropic (Claude)',
             amazon: 'Amazon (Nova / Titan)',
@@ -3705,7 +3626,7 @@ function saveModelList(data) {
         const wiredOrder = ['anthropic', 'amazon', 'meta', 'mistral', 'cohere', 'ai21', 'deepseek'];
         const renderSection = (heading, entries) => {
             if (entries.length === 0) return;
-            const byProvider = groupBy(entries, e => String(e.provider || 'unknown').toLowerCase());
+            const byProvider = groupByKey(entries, e => String(e.provider || 'unknown').toLowerCase());
             const rankOf = (provider) => {
                 const wired = wiredOrder.indexOf(provider);
                 return wired >= 0 ? wired : wiredOrder.length;
@@ -3764,31 +3685,35 @@ function saveModelList(data) {
     }
 }
 
-function appendOpenRouterOptions(model_list, groupModels = false, sort = false) {
-    $('#model_openrouter_select').append($('<option>', { value: openrouter_website_model, text: t`Use OpenRouter website setting` }));
+function groupByKey(items, getKey) {
+    const groups = new Map();
+    items.forEach((item) => {
+        const key = getKey(item);
+        if (!groups.has(key)) {
+            groups.set(key, []);
+        }
+        groups.get(key).push(item);
+    });
+    return groups;
+}
 
-    const appendOption = (model, parent = null) => {
-        (parent || $('#model_openrouter_select')).append(
-            $('<option>', {
-                value: model.id,
-                text: model.name,
-            }));
+function appendGroupedModelOptions(selector, modelsOrGroups, groupModels = false) {
+    const select = $(selector);
+    const appendOption = (model, parent = select) => {
+        parent.append($('<option>', {
+            value: model.id,
+            text: model.name,
+        }));
     };
 
     if (groupModels) {
-        model_list.forEach((models, vendor) => {
-            const optgroup = $(`<optgroup label="${vendor}">`);
-
-            models.forEach((model) => {
-                appendOption(model, optgroup);
-            });
-
-            $('#model_openrouter_select').append(optgroup);
+        modelsOrGroups.forEach((models, vendor) => {
+            const optgroup = $('<optgroup>').attr('label', vendor);
+            models.forEach((model) => appendOption(model, optgroup));
+            select.append(optgroup);
         });
     } else {
-        model_list.forEach((model) => {
-            appendOption(model);
-        });
+        modelsOrGroups.forEach((model) => appendOption(model));
     }
 }
 
@@ -3804,20 +3729,6 @@ const openRouterSortBy = (data, property = 'alphabetically') => {
         }
     });
 };
-
-function openRouterGroupByVendor(array) {
-    return array.reduce((acc, curr) => {
-        const vendor = curr.id.split('/')[0];
-
-        if (!acc.has(vendor)) {
-            acc.set(vendor, []);
-        }
-
-        acc.get(vendor).push(curr);
-
-        return acc;
-    }, new Map());
-}
 
 function chutesSortBy(data, property = 'alphabetically') {
     return data.sort((a, b) => {
@@ -3837,33 +3748,6 @@ function chutesSortBy(data, property = 'alphabetically') {
     });
 }
 
-function appendElectronHubOptions(model_list, groupModels = false) {
-    const appendOption = (model, parent = null) => {
-        (parent || $('#model_electronhub_select')).append(
-            $('<option>', {
-                value: model.id,
-                text: model.name,
-            }));
-    };
-
-    if (groupModels) {
-        model_list.forEach((models, vendor) => {
-            const optgroup = $('<optgroup>').attr('label', vendor);
-
-            models.forEach((model) => {
-                appendOption(model, optgroup);
-            });
-
-            $('#model_electronhub_select').append(optgroup);
-        });
-    } else {
-        model_list.forEach((model) => {
-            appendOption(model);
-        });
-    }
-
-}
-
 function electronHubSortBy(data, property = 'alphabetically') {
     return data.sort((a, b) => {
         if (property === 'context_length') {
@@ -3876,34 +3760,6 @@ function electronHubSortBy(data, property = 'alphabetically') {
             return a?.name && b?.name && a.name.localeCompare(b.name);
         }
     });
-}
-
-function electronHubGroupByVendor(array) {
-    return array.reduce((acc, curr) => {
-        const vendor = String(curr?.name || curr?.id || 'Other').split(':')[0].trim() || 'Other';
-
-        if (!acc.has(vendor)) {
-            acc.set(vendor, []);
-        }
-
-        acc.get(vendor).push(curr);
-
-        return acc;
-    }, new Map());
-}
-
-function aimlapiGroupByVendor(array) {
-    return array.reduce((acc, curr) => {
-        const vendor = curr.info.developer;
-
-        if (!acc.has(vendor)) {
-            acc.set(vendor, []);
-        }
-
-        acc.get(vendor).push(curr);
-
-        return acc;
-    }, new Map());
 }
 
 function appendAimlapiOptions(model_list) {
@@ -6466,16 +6322,7 @@ export function getChatCompletionPreset(settings = oai_settings) {
     return structuredClone(presetBody);
 }
 
-/**
- * Persist a settings preset with the given name
- *
- * @param {string} name - Name of the preset
- * @param {ChatCompletionSettings} settings The settings object
- * @param {boolean} triggerUi Whether the change event of preset UI element should be emitted
- * @returns {Promise<void>}
- */
-async function saveOpenAIPreset(name, settings, triggerUi = true) {
-    const presetBody = getChatCompletionPreset(settings);
+async function persistOpenAIPreset(name, presetBody, triggerUi = true) {
     const savePresetSettings = await fetch('/api/presets/save', {
         method: 'POST',
         headers: getRequestHeaders(),
@@ -6486,26 +6333,42 @@ async function saveOpenAIPreset(name, settings, triggerUi = true) {
         }),
     });
 
-    if (savePresetSettings.ok) {
-        const data = await savePresetSettings.json();
+    if (!savePresetSettings.ok) {
+        return null;
+    }
 
-        if (Object.keys(openai_setting_names).includes(data.name)) {
-            oai_settings.preset_settings_openai = data.name;
-            const value = openai_setting_names[data.name];
-            Object.assign(openai_settings[value], presetBody);
-            $(`#settings_preset_openai option[value="${value}"]`).prop('selected', true);
-            if (triggerUi) $('#settings_preset_openai').trigger('change');
-        }
-        else {
-            openai_settings.push(presetBody);
-            openai_setting_names[data.name] = openai_settings.length - 1;
-            const option = document.createElement('option');
-            option.selected = true;
-            option.value = String(openai_settings.length - 1);
-            option.innerText = data.name;
-            if (triggerUi) $('#settings_preset_openai').append(option).trigger('change');
-        }
+    const data = await savePresetSettings.json();
+
+    if (Object.keys(openai_setting_names).includes(data.name)) {
+        oai_settings.preset_settings_openai = data.name;
+        const value = openai_setting_names[data.name];
+        Object.assign(openai_settings[value], presetBody);
+        $(`#settings_preset_openai option[value="${value}"]`).prop('selected', true);
+        if (triggerUi) $('#settings_preset_openai').trigger('change');
     } else {
+        openai_settings.push(presetBody);
+        openai_setting_names[data.name] = openai_settings.length - 1;
+        const option = document.createElement('option');
+        option.selected = true;
+        option.value = String(openai_settings.length - 1);
+        option.innerText = data.name;
+        if (triggerUi) $('#settings_preset_openai').append(option).trigger('change');
+    }
+
+    return data;
+}
+
+/**
+ * Persist a settings preset with the given name
+ *
+ * @param {string} name - Name of the preset
+ * @param {ChatCompletionSettings} settings The settings object
+ * @param {boolean} triggerUi Whether the change event of preset UI element should be emitted
+ * @returns {Promise<void>}
+ */
+async function saveOpenAIPreset(name, settings, triggerUi = true) {
+    const data = await persistOpenAIPreset(name, getChatCompletionPreset(settings), triggerUi);
+    if (data === null) {
         throw new Error(t`Failed to save preset`);
     }
 }
@@ -6696,37 +6559,10 @@ async function onPresetImportFileChange(e) {
 
     await eventSource.emit(event_types.OAI_PRESET_IMPORT_READY, { data: presetBody, presetName: name });
 
-    const savePresetSettings = await fetch('/api/presets/save', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({
-            apiId: 'openai',
-            name: name,
-            preset: presetBody,
-        }),
-    });
-
-    if (!savePresetSettings.ok) {
+    const data = await persistOpenAIPreset(name, presetBody, true);
+    if (data === null) {
         toastr.error(t`Failed to save preset`);
         return;
-    }
-
-    const data = await savePresetSettings.json();
-
-    if (Object.keys(openai_setting_names).includes(data.name)) {
-        oai_settings.preset_settings_openai = data.name;
-        const value = openai_setting_names[data.name];
-        Object.assign(openai_settings[value], presetBody);
-        $(`#settings_preset_openai option[value="${value}"]`).prop('selected', true);
-        $('#settings_preset_openai').trigger('change');
-    } else {
-        openai_settings.push(presetBody);
-        openai_setting_names[data.name] = openai_settings.length - 1;
-        const option = document.createElement('option');
-        option.selected = true;
-        option.value = String(openai_settings.length - 1);
-        option.innerText = data.name;
-        $('#settings_preset_openai').append(option).trigger('change');
     }
 
     try {

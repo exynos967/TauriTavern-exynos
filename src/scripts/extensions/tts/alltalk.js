@@ -1,47 +1,85 @@
 import { doExtrasFetch } from '../../extensions.js';
 import { debounce } from '../../utils.js';
 import { saveTtsProviderSettings } from './index.js';
+import { BaseTtsProvider } from './tts-provider-base.js';
 
 export { AllTalkTtsProvider };
 
-class AllTalkTtsProvider {
+/** @type {Array<[string, string, string?]>} */
+const SETTING_FIELD_BINDINGS = [
+    ['language_options', 'language'],
+    ['at_generation_method', 'at_generation_method'],
+    ['at_narrator_enabled', 'narrator_enabled'],
+    ['at_narrator_text_not_inside', 'at_narrator_text_not_inside', 'text_not_inside'],
+    ['rvc_character_voice', 'rvc_character_voice', 'rvccharacter_voice_gen'],
+    ['rvc_narrator_voice', 'rvc_narrator_voice', 'rvcnarrator_voice_gen'],
+    ['rvc_character_pitch', 'rvc_character_pitch', 'rvc_character_pitch'],
+    ['rvc_narrator_pitch', 'rvc_narrator_pitch', 'rvc_narrator_pitch'],
+    ['narrator_voice', 'narrator_voice_gen', 'narrator_voice_gen'],
+];
+
+const PITCH_OPTIONS_HTML = Array.from({ length: 49 }, (_, idx) => {
+    const i = idx - 24;
+    const selected = i === 0 ? 'selected="selected"' : '';
+    return `<option value='${i}' ${selected}>${i}</option>`;
+}).join('');
+
+function renderVoiceOptions(voices) {
+    return (voices || []).map(voice => `<option value='${voice.voice_id}'>${voice.name}</option>`).join('');
+}
+
+function populateSelect(id, options, selectedValue, disabled) {
+    const select = /** @type {HTMLSelectElement | null} */ (document.getElementById(id));
+    if (!select) return;
+    if (disabled !== undefined) {
+        select.disabled = disabled;
+    }
+    if (!options) return;
+    select.innerHTML = '';
+    for (const { value, label } of options) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        if (selectedValue !== undefined && value === selectedValue) {
+            option.selected = true;
+        }
+        select.appendChild(option);
+    }
+}
+
+class AllTalkTtsProvider extends BaseTtsProvider {
     //########//
     // Config //
     //########//
 
-    settings = {};
-    constructor() {
-        // Initialize with default settings if they are not already set
-        this.settings = {
-            provider_endpoint: this.settings.provider_endpoint || 'http://localhost:7851',
-            server_version: this.settings.server_version || 'v2',
-            language: this.settings.language || 'en',
-            voiceMap: this.settings.voiceMap || {},
-            at_generation_method: this.settings.at_generation_method || 'standard_generation',
-            narrator_enabled: this.settings.narrator_enabled || 'false',
-            at_narrator_text_not_inside: this.settings.at_narrator_text_not_inside || 'narrator',
-            narrator_voice_gen: this.settings.narrator_voice_gen || 'Please set a voice',
-            rvc_character_voice: this.settings.rvc_character_voice || 'Disabled',
-            rvc_character_pitch: this.settings.rvc_character_pitch || '0',
-            rvc_narrator_voice: this.settings.rvc_narrator_voice || 'Disabled',
-            rvc_narrator_pitch: this.settings.rvc_narrator_pitch || '0',
-            finetuned_model: this.settings.finetuned_model || 'false',
-        };
-        // Separate property for dynamically updated settings from the server
-        this.dynamicSettings = {
-            modelsAvailable: [],
-            currentModel: '',
-            deepspeed_available: false,
-            deepspeed_enabled: false,
-            lowvram_capable: false,
-            lowvram_enabled: false,
-        };
-        this.rvcVoices = []; // Initialize rvcVoices as an empty array
-    }
+    defaultSettings = {
+        provider_endpoint: 'http://localhost:7851',
+        server_version: 'v2',
+        language: 'en',
+        voiceMap: {},
+        at_generation_method: 'standard_generation',
+        narrator_enabled: 'false',
+        at_narrator_text_not_inside: 'narrator',
+        narrator_voice_gen: 'Please set a voice',
+        rvc_character_voice: 'Disabled',
+        rvc_character_pitch: '0',
+        rvc_narrator_voice: 'Disabled',
+        rvc_narrator_pitch: '0',
+        finetuned_model: 'false',
+    };
+    settings = this.defaultSettings;
+    // Separate property for dynamically updated settings from the server
+    dynamicSettings = {
+        modelsAvailable: [],
+        currentModel: '',
+        deepspeed_available: false,
+        deepspeed_enabled: false,
+        lowvram_capable: false,
+        lowvram_enabled: false,
+    };
+    rvcVoices = [];
     ready = false;
-    voices = [];
     separator = '. ';
-    audioElement = document.createElement('audio');
 
     languageLabels = {
         'Arabic': 'ar',
@@ -102,13 +140,7 @@ class AllTalkTtsProvider {
         html += `<div class='at-settings-row'>
         <div class='at-settings-option'>
             <label for='narrator_voice'>Narrator Voice</label>
-            <select id='narrator_voice'>`;
-        if (this.voices) {
-            for (let voice of this.voices) {
-                html += `<option value='${voice.voice_id}'>${voice.name}</option>`;
-            }
-        }
-        html += `</select>
+            <select id='narrator_voice'>${renderVoiceOptions(this.voices)}</select>
         </div>
         <div class='at-settings-option'>
             <label for='language_options'>Language</label>
@@ -120,47 +152,26 @@ class AllTalkTtsProvider {
         </div>
     </div>`;
 
+        const rvcVoiceOptionsHtml = renderVoiceOptions(this.rvcVoices);
         html += `<div class='at-settings-row'>
     <div class='at-settings-option'>
         <label for='rvc_character_voice'>RVC Character</label>
-        <select id='rvc_character_voice'>`;
-        if (this.rvcVoices) {
-            for (let rvccharvoice of this.rvcVoices) {
-                html += `<option value='${rvccharvoice.voice_id}'>${rvccharvoice.name}</option>`;
-            }
-        }
-        html += `</select>
+        <select id='rvc_character_voice'>${rvcVoiceOptionsHtml}</select>
     </div>
     <div class='at-settings-option'>
         <label for='rvc_narrator_voice'>RVC Narrator</label>
-        <select id='rvc_narrator_voice'>`;
-        if (this.rvcVoices) {
-            for (let rvcnarrvoice of this.rvcVoices) {
-                html += `<option value='${rvcnarrvoice.voice_id}'>${rvcnarrvoice.name}</option>`;
-            }
-        }
-        html += `</select>
+        <select id='rvc_narrator_voice'>${rvcVoiceOptionsHtml}</select>
     </div>
 </div>`;
 
         html += `<div class='at-settings-row'>
         <div class='at-settings-option'>
             <label for='rvc_character_pitch'>RVC Character Pitch</label>
-            <select id='rvc_character_pitch'>`;
-        for (let i = -24; i <= 24; i++) {
-            const selected = i === 0 ? 'selected="selected"' : '';
-            html += `<option value='${i}' ${selected}>${i}</option>`;
-        }
-        html += `</select>
+            <select id='rvc_character_pitch'>${PITCH_OPTIONS_HTML}</select>
         </div>
         <div class='at-settings-option'>
             <label for='rvc_narrator_pitch'>RVC Narrator Pitch</label>
-            <select id='rvc_narrator_pitch'>`;
-        for (let i = -24; i <= 24; i++) {
-            const selected = i === 0 ? 'selected="selected"' : '';
-            html += `<option value='${i}' ${selected}>${i}</option>`;
-        }
-        html += `</select>
+            <select id='rvc_narrator_pitch'>${PITCH_OPTIONS_HTML}</select>
         </div>
     </div>`;
 
@@ -234,30 +245,13 @@ class AllTalkTtsProvider {
     async loadSettings(settings) {
         updateStatus('Offline');
 
-        if (Object.keys(settings).length === 0) {
-            console.info('Using default AllTalk TTS Provider settings');
-        } else {
-            // Populate settings with provided values, ignoring server-provided settings
-            for (const key in settings) {
-                if (key in this.settings) {
-                    this.settings[key] = settings[key];
-                } else {
-                    console.debug(`Ignoring non-user-configurable setting: ${key}`);
-                }
-            }
-        }
+        this.mergeSettings(settings, { strict: false, clone: false });
 
         // Update UI elements to reflect the loaded settings
         $('#at_server').val(this.settings.provider_endpoint);
-        $('#language_options').val(this.settings.language);
-        $('#at_generation_method').val(this.settings.at_generation_method);
-        $('#at_narrator_enabled').val(this.settings.narrator_enabled);
-        $('#at_narrator_text_not_inside').val(this.settings.at_narrator_text_not_inside);
-        $('#narrator_voice').val(this.settings.narrator_voice_gen);
-        $('#rvc_character_voice').val(this.settings.rvc_character_voice);
-        $('#rvc_narrator_voice').val(this.settings.rvc_narrator_voice);
-        $('#rvc_character_pitch').val(this.settings.rvc_character_pitch);
-        $('#rvc_narrator_pitch').val(this.settings.rvc_narrator_pitch);
+        for (const [id, key] of SETTING_FIELD_BINDINGS) {
+            $(`#${id}`).val(this.settings[key]);
+        }
         $('#server_version').val(this.settings.server_version);
 
         console.debug('AllTalkTTS: Settings loaded');
@@ -371,10 +365,7 @@ class AllTalkTtsProvider {
 
     async fetchTtsVoiceObjects() {
         const response = await fetch(`${this.settings.provider_endpoint}/api/voices`);
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
+        await this.assertTtsResponse(response, { toastOnError: false });
         const data = await response.json();
         const voices = data.voices.map(filename => {
             return {
@@ -464,60 +455,16 @@ class AllTalkTtsProvider {
     }
 
     updateRvcVoiceDropdowns() {
-        // Handle all RVC-related elements
-        const rvcElements = document.querySelectorAll('.rvc-setting');
         const isV2 = this.settings.server_version === 'v2';
-
-        rvcElements.forEach(element => {
+        document.querySelectorAll('.rvc-setting').forEach(element => {
             element.style.display = isV2 ? 'block' : 'none';
         });
 
-        // Update and disable/enable character voice dropdown
-        const rvcCharacterVoiceSelect = document.getElementById('rvc_character_voice');
-        if (rvcCharacterVoiceSelect) {
-            rvcCharacterVoiceSelect.disabled = !isV2;
-            if (this.rvcVoices) {
-                rvcCharacterVoiceSelect.innerHTML = '';
-                for (let voice of this.rvcVoices) {
-                    const option = document.createElement('option');
-                    option.value = voice.voice_id;
-                    option.textContent = voice.name;
-                    if (voice.voice_id === this.settings.rvc_character_voice) {
-                        option.selected = true;
-                    }
-                    rvcCharacterVoiceSelect.appendChild(option);
-                }
-            }
-        }
-
-        // Update and disable/enable narrator voice dropdown
-        const rvcNarratorVoiceSelect = document.getElementById('rvc_narrator_voice');
-        if (rvcNarratorVoiceSelect) {
-            rvcNarratorVoiceSelect.disabled = !isV2;
-            if (this.rvcVoices) {
-                rvcNarratorVoiceSelect.innerHTML = '';
-                for (let voice of this.rvcVoices) {
-                    const option = document.createElement('option');
-                    option.value = voice.voice_id;
-                    option.textContent = voice.name;
-                    if (voice.voice_id === this.settings.rvc_narrator_voice) {
-                        option.selected = true;
-                    }
-                    rvcNarratorVoiceSelect.appendChild(option);
-                }
-            }
-        }
-
-        // Update pitch inputs
-        const characterPitch = document.getElementById('rvc_character_pitch');
-        if (characterPitch) {
-            characterPitch.disabled = !isV2;
-        }
-
-        const narratorPitch = document.getElementById('rvc_narrator_pitch');
-        if (narratorPitch) {
-            narratorPitch.disabled = !isV2;
-        }
+        const rvcOptions = this.rvcVoices?.map(voice => ({ value: voice.voice_id, label: voice.name }));
+        populateSelect('rvc_character_voice', rvcOptions, this.settings.rvc_character_voice, !isV2);
+        populateSelect('rvc_narrator_voice', rvcOptions, this.settings.rvc_narrator_voice, !isV2);
+        populateSelect('rvc_character_pitch', null, undefined, !isV2);
+        populateSelect('rvc_narrator_pitch', null, undefined, !isV2);
     }
 
     //###################################################//
@@ -525,17 +472,9 @@ class AllTalkTtsProvider {
     //###################################################//
 
     updateModelDropdown() {
-        const modelSelect = document.getElementById('switch_model');
-        if (modelSelect) {
-            modelSelect.innerHTML = ''; // Clear existing options
-            this.settings.modelsAvailable.forEach(model => {
-                const option = document.createElement('option');
-                option.value = model.name;
-                option.textContent = model.name; // Use model name directly
-                option.selected = model.name === this.settings.currentModel;
-                modelSelect.appendChild(option);
-            });
-        }
+        if (!document.getElementById('switch_model')) return;
+        const options = this.settings.modelsAvailable.map(model => ({ value: model.name, label: model.name }));
+        populateSelect('switch_model', options, this.settings.currentModel);
     }
 
     //#######################################################//
@@ -580,18 +519,7 @@ class AllTalkTtsProvider {
     //###############################################################//
 
     updateNarratorVoicesDropdown() {
-        const narratorVoiceSelect = document.getElementById('narrator_voice');
-        if (narratorVoiceSelect && this.voices) {
-            // Clear existing options
-            narratorVoiceSelect.innerHTML = '';
-            // Add new options
-            for (let voice of this.voices) {
-                const option = document.createElement('option');
-                option.value = voice.voice_id;
-                option.textContent = voice.name;
-                narratorVoiceSelect.appendChild(option);
-            }
-        }
+        populateSelect('narrator_voice', this.voices?.map(voice => ({ value: voice.voice_id, label: voice.name })));
     }
 
     //######################################################//
@@ -599,21 +527,27 @@ class AllTalkTtsProvider {
     //######################################################//
 
     updateLanguageDropdown() {
-        const languageSelect = document.getElementById('language_options');
-        if (languageSelect) {
-            // Ensure default language is set
-            this.settings.language = this.settings.language || 'en';
+        if (!document.getElementById('language_options')) return;
+        this.settings.language = this.settings.language || 'en';
+        const options = Object.entries(this.languageLabels).map(([label, value]) => ({ value, label }));
+        populateSelect('language_options', options, this.settings.language);
+    }
 
-            languageSelect.innerHTML = '';
-            for (let language in this.languageLabels) {
-                const option = document.createElement('option');
-                option.value = this.languageLabels[language];
-                option.textContent = language;
-                if (this.languageLabels[language] === this.settings.language) {
-                    option.selected = true;
-                }
-                languageSelect.appendChild(option);
+    async postServerCommand(path) {
+        updateStatus('Processing');
+        try {
+            const response = await fetch(`${this.settings.provider_endpoint}${path}`, {
+                method: 'POST',
+            });
+            if (!response.ok) {
+                throw new Error(`HTTP Error: ${response.status}`);
             }
+            const data = await response.json();
+            console.log('POST response data:', data);
+            updateStatus('Ready');
+        } catch (error) {
+            console.error('POST request error:', error);
+            updateStatus('Error');
         }
     }
 
@@ -627,21 +561,7 @@ class AllTalkTtsProvider {
             console.log('Model select change event triggered');
             const selectedModel = event.target.value;
             console.log(`Selected model: ${selectedModel}`);
-            updateStatus('Processing');
-            try {
-                const response = await fetch(`${this.settings.provider_endpoint}/api/reload?tts_method=${encodeURIComponent(selectedModel)}`, {
-                    method: 'POST',
-                });
-                if (!response.ok) {
-                    throw new Error(`HTTP Error: ${response.status}`);
-                }
-                const data = await response.json();
-                console.log('POST response data:', data);
-                updateStatus('Ready');
-            } catch (error) {
-                console.error('POST request error:', error);
-                updateStatus('Error');
-            }
+            await this.postServerCommand(`/api/reload?tts_method=${encodeURIComponent(selectedModel)}`);
         };
 
         // Switch Model Listener with debounce
@@ -664,35 +584,10 @@ class AllTalkTtsProvider {
             });
         }
 
-        // RVC Voice and Pitch listeners
-        const rvcCharacterVoiceSelect = document.getElementById('rvc_character_voice');
-        if (rvcCharacterVoiceSelect) {
-            rvcCharacterVoiceSelect.addEventListener('change', (event) => {
-                this.settings.rvccharacter_voice_gen = event.target.value;
-                this.onSettingsChange();
-            });
-        }
-
-        const rvcNarratorVoiceSelect = document.getElementById('rvc_narrator_voice');
-        if (rvcNarratorVoiceSelect) {
-            rvcNarratorVoiceSelect.addEventListener('change', (event) => {
-                this.settings.rvcnarrator_voice_gen = event.target.value;
-                this.onSettingsChange();
-            });
-        }
-
-        const rvcCharacterPitchSelect = document.getElementById('rvc_character_pitch');
-        if (rvcCharacterPitchSelect) {
-            rvcCharacterPitchSelect.addEventListener('change', (event) => {
-                this.settings.rvc_character_pitch = event.target.value;
-                this.onSettingsChange();
-            });
-        }
-
-        const rvcNarratorPitchSelect = document.getElementById('rvc_narrator_pitch');
-        if (rvcNarratorPitchSelect) {
-            rvcNarratorPitchSelect.addEventListener('change', (event) => {
-                this.settings.rvc_narrator_pitch = event.target.value;
+        for (const [id, , writeKey] of SETTING_FIELD_BINDINGS) {
+            if (!writeKey) continue;
+            document.getElementById(id)?.addEventListener('change', (event) => {
+                this.settings[writeKey] = event.target.value;
                 this.onSettingsChange();
             });
         }
@@ -702,21 +597,7 @@ class AllTalkTtsProvider {
         if (deepspeedCheckbox) {
             const handleDeepSpeedChange = async (event) => {
                 const deepSpeedValue = event.target.checked ? 'True' : 'False';
-                updateStatus('Processing');
-                try {
-                    const response = await fetch(`${this.settings.provider_endpoint}/api/deepspeed?new_deepspeed_value=${deepSpeedValue}`, {
-                        method: 'POST',
-                    });
-                    if (!response.ok) {
-                        throw new Error(`HTTP Error: ${response.status}`);
-                    }
-                    const data = await response.json();
-                    console.log('POST response data:', data);
-                    updateStatus('Ready');
-                } catch (error) {
-                    console.error('POST request error:', error);
-                    updateStatus('Error');
-                }
+                await this.postServerCommand(`/api/deepspeed?new_deepspeed_value=${deepSpeedValue}`);
             };
 
             const debouncedHandleDeepSpeedChange = debounce(handleDeepSpeedChange, 300);
@@ -728,45 +609,16 @@ class AllTalkTtsProvider {
         if (lowVramCheckbox) {
             const handleLowVramChange = async (event) => {
                 const lowVramValue = event.target.checked ? 'True' : 'False';
-                updateStatus('Processing');
-                try {
-                    const response = await fetch(`${this.settings.provider_endpoint}/api/lowvramsetting?new_low_vram_value=${lowVramValue}`, {
-                        method: 'POST',
-                    });
-                    if (!response.ok) {
-                        throw new Error(`HTTP Error: ${response.status}`);
-                    }
-                    const data = await response.json();
-                    console.log('POST response data:', data);
-                    updateStatus('Ready');
-                } catch (error) {
-                    console.error('POST request error:', error);
-                    updateStatus('Error');
-                }
+                await this.postServerCommand(`/api/lowvramsetting?new_low_vram_value=${lowVramValue}`);
             };
 
             const debouncedHandleLowVramChange = debounce(handleLowVramChange, 300);
             lowVramCheckbox.addEventListener('change', debouncedHandleLowVramChange);
         }
 
-        // Other listeners without debounce since they don't need it
-        const narratorVoiceSelect = document.getElementById('narrator_voice');
-        if (narratorVoiceSelect) {
-            narratorVoiceSelect.addEventListener('change', (event) => {
-                this.settings.narrator_voice_gen = `${event.target.value}`;
-                this.onSettingsChange();
-            });
-        }
-
-        const textNotInsideSelect = document.getElementById('at_narrator_text_not_inside');
-        if (textNotInsideSelect) {
-            textNotInsideSelect.addEventListener('change', (event) => {
-                this.settings.text_not_inside = event.target.value;
-                this.onSettingsChange();
-            });
-        }
-
         // AT Narrator Dropdown Listener
+        const narratorVoiceSelect = document.getElementById('narrator_voice');
+        const textNotInsideSelect = document.getElementById('at_narrator_text_not_inside');
         const atNarratorSelect = document.getElementById('at_narrator_enabled');
         const ttsPassAsterisksCheckbox = document.getElementById('tts_pass_asterisks');
         const ttsNarrateQuotedCheckbox = document.getElementById('tts_narrate_quoted');
@@ -850,19 +702,9 @@ class AllTalkTtsProvider {
     //#############################//
 
     onSettingsChange() {
-        // Update settings based on the UI elements
-        //this.settings.provider_endpoint = $('#at_server').val();
-        this.settings.language = $('#language_options').val();
-        //this.settings.voiceMap = $('#voicemap').val();
-        this.settings.at_generation_method = $('#at_generation_method').val();
-        this.settings.narrator_enabled = $('#at_narrator_enabled').val();
-        this.settings.at_narrator_text_not_inside = $('#at_narrator_text_not_inside').val();
-        this.settings.rvc_character_voice = $('#rvc_character_voice').val();
-        this.settings.rvc_narrator_voice = $('#rvc_narrator_voice').val();
-        this.settings.rvc_character_pitch = $('#rvc_character_pitch').val();
-        this.settings.rvc_narrator_pitch = $('#rvc_narrator_pitch').val();
-        this.settings.narrator_voice_gen = $('#narrator_voice').val();
-        // Save the updated settings
+        for (const [id, key] of SETTING_FIELD_BINDINGS) {
+            this.settings[key] = $(`#${id}`).val();
+        }
         saveTtsProviderSettings();
     }
 
