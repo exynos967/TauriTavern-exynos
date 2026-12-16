@@ -233,22 +233,23 @@ impl SqliteAgentRepository {
         dir: &Path,
         state_id: &str,
     ) -> Result<PersistentStateManifest, DomainError> {
-        let metadata = fs::symlink_metadata(dir).await.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                DomainError::NotFound(format!(
-                    "agent.persistent_state_not_found: {}",
+        let dir_exists = match fs::symlink_metadata(dir).await {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
+            Ok(_) => {
+                return Err(DomainError::InvalidData(format!(
+                    "agent.persistent_state_invalid: {}",
                     dir.display()
-                ))
-            } else {
-                DomainError::file_io("read persistent state", state_id, error)
+                )));
             }
-        })?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(DomainError::InvalidData(format!(
-                "agent.persistent_state_invalid: {}",
-                dir.display()
-            )));
-        }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(DomainError::file_io(
+                    "read persistent state",
+                    state_id,
+                    error,
+                ));
+            }
+        };
 
         let ws_key = workspace_id.to_owned();
         let st_id = state_id.to_owned();
@@ -268,6 +269,12 @@ impl SqliteAgentRepository {
 
         let raw = match raw_opt {
             Some(raw) => raw,
+            None if !dir_exists => {
+                return Err(DomainError::NotFound(format!(
+                    "agent.persistent_state_not_found: {}",
+                    dir.display()
+                )));
+            }
             None => {
                 // Fallback to legacy on-disk manifest.json if a state directory was placed externally.
                 let fallback_path = dir.join("manifest.json");
@@ -304,6 +311,13 @@ impl SqliteAgentRepository {
         if manifest.version == 2 && manifest.directories.is_none() {
             return Err(DomainError::InvalidData(format!(
                 "Persistent state {state_id} is missing directories"
+            )));
+        }
+        // Empty persistent states synced through SQLite have no payload files to create `dir`.
+        if !dir_exists && !manifest.files.is_empty() {
+            return Err(DomainError::NotFound(format!(
+                "agent.persistent_state_not_found: {}",
+                dir.display()
             )));
         }
         Ok(manifest)
@@ -354,21 +368,27 @@ async fn state_root_exists(
         Ok(_) => Err(DomainError::InvalidData(format!(
             "agent.persistent_state_root_invalid: {root}"
         ))),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && state.version == 1
-                && !state
-                    .files
-                    .iter()
-                    .any(|file| file.path.starts_with(&format!("{root}/"))) =>
-        {
-            Ok(false)
-        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(DomainError::InvalidData(format!(
-                "agent.persistent_state_root_missing: state `{}` is missing root `{root}`",
-                state.state_id
-            )))
+            let root_prefix = format!("{root}/");
+            let has_files = state
+                .files
+                .iter()
+                .any(|file| file.path.starts_with(&root_prefix));
+            let has_dirs = state.version == 2
+                && state
+                    .directories
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|entry| entry.starts_with(&root_prefix));
+            if !has_files && !has_dirs {
+                Ok(false)
+            } else {
+                Err(DomainError::InvalidData(format!(
+                    "agent.persistent_state_root_missing: state `{}` is missing root `{root}`",
+                    state.state_id
+                )))
+            }
         }
         Err(error) => Err(DomainError::file_io("read persistent root", root, error)),
     }
@@ -480,4 +500,60 @@ pub(super) fn persistent_roots(manifest: &WorkspaceManifest) -> Result<Vec<Strin
         roots.push(validate_workspace_root_path(&root.path)?);
     }
     Ok(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::{PersistentSnapshotFile, PersistentStateManifest, state_root_exists};
+
+    #[tokio::test]
+    async fn state_root_exists_allows_missing_empty_v2_root_and_rejects_missing_entries() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing_state_dir = temp.path().join("state-1");
+        let empty = PersistentStateManifest {
+            version: 2,
+            state_id: "state-1".to_string(),
+            run_id: "run-1".to_string(),
+            base_state_id: None,
+            created_at: Utc::now(),
+            files: Vec::new(),
+            directories: Some(Vec::new()),
+            changes: Vec::new(),
+        };
+        assert!(
+            !state_root_exists(&missing_state_dir, "persist", &empty)
+                .await
+                .unwrap()
+        );
+
+        let with_dir = PersistentStateManifest {
+            directories: Some(vec!["persist/sub".to_string()]),
+            ..empty.clone()
+        };
+        assert!(
+            state_root_exists(&missing_state_dir, "persist", &with_dir)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("agent.persistent_state_root_missing")
+        );
+
+        let with_file = PersistentStateManifest {
+            files: vec![PersistentSnapshotFile {
+                path: "persist/a.txt".to_string(),
+                sha256: "abc".to_string(),
+                bytes: 3,
+            }],
+            ..empty
+        };
+        assert!(
+            state_root_exists(&missing_state_dir, "persist", &with_file)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("agent.persistent_state_root_missing")
+        );
+    }
 }

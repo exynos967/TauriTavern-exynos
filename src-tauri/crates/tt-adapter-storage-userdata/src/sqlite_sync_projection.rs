@@ -130,13 +130,15 @@ enum SyncTarget<'a> {
         table_name: &'a str,
         entry_key: &'a str,
     },
-    AgentRunSummary {
-        run_id: &'a str,
-    },
+    AgentRunIndex,
     AgentRunFile {
         workspace_key: &'a str,
         run_id: &'a str,
         kind: AgentRunFileKind<'a>,
+    },
+    AgentPersistentStateManifest {
+        workspace_key: &'a str,
+        state_id: &'a str,
     },
 }
 
@@ -303,14 +305,28 @@ fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
         return None;
     }
 
-    if let Some(run_id) =
-        json_stem_under(relative_path, "_tauritavern/agent-workspaces/index/runs/")
-    {
-        return Some(SyncTarget::AgentRunSummary { run_id });
+    if json_stem_under(relative_path, "_tauritavern/agent-workspaces/index/runs/").is_some() {
+        return Some(SyncTarget::AgentRunIndex);
     }
 
     if let Some(rest) = relative_path.strip_prefix("_tauritavern/agent-workspaces/chats/") {
         let parts: Vec<&str> = rest.split('/').collect();
+        if let [
+            workspace_key,
+            "persistent-states",
+            state_id,
+            "manifest.json",
+        ] = parts.as_slice()
+            && !workspace_key.is_empty()
+            && !workspace_key.starts_with('.')
+            && !state_id.is_empty()
+            && !state_id.starts_with('.')
+        {
+            return Some(SyncTarget::AgentPersistentStateManifest {
+                workspace_key,
+                state_id,
+            });
+        }
         if parts.len() >= 4 && parts[1] == "runs" {
             let workspace_key = parts[0];
             let run_id = parts[2];
@@ -767,6 +783,13 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                 project_chat_agent_runs(conn, include_path, &mut files)?;
             }
 
+            // 9. Chat-scoped Agent persistent state manifests (payload files remain on disk)
+            if include_path(
+                "_tauritavern/agent-workspaces/chats/_w/persistent-states/_s/manifest.json",
+            ) {
+                project_agent_persistent_state_manifests(conn, include_path, &mut files)?;
+            }
+
             Ok(files)
         })
     }
@@ -898,7 +921,7 @@ fn project_chat_agent_runs(
 ) -> Result<(), DomainError> {
     let mut stmt = conn
         .prepare(
-            "SELECT run_id, scope_id, updated_at_ms, raw_json, summary_json,
+            "SELECT run_id, scope_id, updated_at_ms, raw_json,
                     checkpoint_json, manifest_json, input_prompt_json,
                     input_profile_json, input_persist_json
              FROM agent_runs
@@ -932,7 +955,6 @@ fn project_chat_agent_runs(
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
             ))
         })
         .map_err(|e| map_sqlite_error("Query project agent_runs", e))?;
@@ -943,7 +965,6 @@ fn project_chat_agent_runs(
             ws,
             updated_at_ms,
             raw_json,
-            summary_json,
             checkpoint_json,
             manifest_json,
             input_prompt_json,
@@ -952,13 +973,24 @@ fn project_chat_agent_runs(
         ) = row.map_err(|e| map_sqlite_error("Read project agent_run", e))?;
         let mtime = non_negative_ms(updated_at_ms);
         let run_prefix = format!("_tauritavern/agent-workspaces/chats/{ws}/runs/{run_id}");
+        let run_path = format!("{run_prefix}/run.json");
+        let index_path = format!("_tauritavern/agent-workspaces/index/runs/{run_id}.json");
+        // Skip synthetic child-only placeholder rows (`{}`); otherwise project the canonical
+        // `AgentRun` JSON to both `run.json` and `index/runs/{run_id}.json` (not `summary_json`).
+        let (run_opt, index_opt) = if raw_json == "{}" {
+            (None, None)
+        } else {
+            match (include_path(&run_path), include_path(&index_path)) {
+                (true, true) => (Some(raw_json.clone()), Some(raw_json)),
+                (true, false) => (Some(raw_json), None),
+                (false, true) => (None, Some(raw_json)),
+                (false, false) => (None, None),
+            }
+        };
 
         for (rel_path, opt_raw) in [
-            (format!("{run_prefix}/run.json"), Some(raw_json)),
-            (
-                format!("_tauritavern/agent-workspaces/index/runs/{run_id}.json"),
-                summary_json,
-            ),
+            (run_path, run_opt),
+            (index_path, index_opt),
             (
                 format!("{run_prefix}/checkpoints/latest.json"),
                 checkpoint_json,
@@ -1032,6 +1064,44 @@ fn project_chat_agent_runs(
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn project_agent_persistent_state_manifests(
+    conn: &Connection,
+    include_path: &(dyn Fn(&str) -> bool + Sync),
+    files: &mut Vec<SyncProjectedFile>,
+) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT workspace_key, state_id, raw_json, updated_at_ms
+             FROM agent_persistent_state_manifests
+             ORDER BY workspace_key ASC, state_id ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare project agent_persistent_state_manifests", e))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|e| map_sqlite_error("Query project agent_persistent_state_manifests", e))?;
+    for row in rows {
+        let (workspace_key, state_id, raw_json, updated_at_ms) =
+            row.map_err(|e| map_sqlite_error("Read project agent_persistent_state_manifest", e))?;
+        push_if_included(
+            files,
+            include_path,
+            format!(
+                "_tauritavern/agent-workspaces/chats/{workspace_key}/persistent-states/{state_id}/manifest.json"
+            ),
+            raw_json.into_bytes(),
+            updated_at_ms,
+        );
     }
     Ok(())
 }
@@ -1162,13 +1232,11 @@ fn apply_upsert_in_tx(
             )
             .map_err(|e| map_sqlite_error("Apply sync extension_kv", e))?;
         }
-        SyncTarget::AgentRunSummary { run_id } => {
-            let raw = validate_utf8_json(relative_path, bytes)?;
-            tx.execute(
-                "UPDATE agent_runs SET summary_json = ?1, updated_at_ms = MAX(updated_at_ms, ?2) WHERE run_id = ?3",
-                params![raw, mtime_ms, run_id],
-            )
-            .map_err(|e| map_sqlite_error("Apply sync agent_run summary", e))?;
+        SyncTarget::AgentRunIndex => {
+            // `index/runs/{run_id}.json` is a projected copy of `run.json` (not `summary_json`).
+            // Keep `run.json` as the single authoritative record in SQLite so incoming index
+            // files never overwrite the derived `summary_json` cache.
+            let _ = validate_utf8_json(relative_path, bytes)?;
         }
         SyncTarget::AgentRunFile {
             workspace_key,
@@ -1183,6 +1251,20 @@ fn apply_upsert_in_tx(
             bytes,
             mtime_ms,
         )?,
+        SyncTarget::AgentPersistentStateManifest {
+            workspace_key,
+            state_id,
+        } => {
+            let raw = validate_utf8_json(relative_path, bytes)?;
+            exec(
+                tx,
+                "INSERT OR REPLACE INTO agent_persistent_state_manifests
+                    (workspace_key, state_id, raw_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![workspace_key, state_id, raw, mtime_ms],
+                "Apply sync agent_persistent_state_manifest",
+            )?;
+        }
     }
     Ok(())
 }
@@ -1228,8 +1310,13 @@ fn apply_agent_run_upsert_in_tx(
                     scope_kind = 'chat',
                     scope_id = excluded.scope_id,
                     status = excluded.status,
+                    created_at_ms = CASE
+                        WHEN agent_runs.raw_json = '{}' THEN excluded.created_at_ms
+                        ELSE agent_runs.created_at_ms
+                    END,
                     updated_at_ms = excluded.updated_at_ms,
-                    raw_json = excluded.raw_json",
+                    raw_json = excluded.raw_json,
+                    summary_json = NULL",
                 params![
                     run_id,
                     workspace_key,
@@ -1253,6 +1340,12 @@ fn apply_agent_run_upsert_in_tx(
                 "Clear agent_run_events",
             )?;
             let _ = insert_agent_run_events_jsonl_in_tx(tx, run_id, text, relative_path)?;
+            exec(
+                tx,
+                "UPDATE agent_runs SET summary_json = NULL WHERE run_id = ?1",
+                [run_id],
+                "Clear stale agent_run summary_json",
+            )?;
         }
         other @ (AgentRunFileKind::ManifestJson
         | AgentRunFileKind::CheckpointLatest
@@ -1390,13 +1483,7 @@ fn apply_delete_in_tx(tx: &Transaction<'_>, relative_path: &str) -> Result<(), D
             )
             .map_err(|e| map_sqlite_error("Delete sync extension_kv", e))?;
         }
-        SyncTarget::AgentRunSummary { run_id } => {
-            tx.execute(
-                "UPDATE agent_runs SET summary_json = NULL WHERE run_id = ?1",
-                [run_id],
-            )
-            .map_err(|e| map_sqlite_error("Delete sync agent_run summary", e))?;
-        }
+        SyncTarget::AgentRunIndex => {}
         SyncTarget::AgentRunFile { run_id, kind, .. } => match kind {
             AgentRunFileKind::RunJson => {
                 tx.execute("DELETE FROM agent_runs WHERE run_id = ?1", [run_id])
@@ -1405,6 +1492,12 @@ fn apply_delete_in_tx(tx: &Transaction<'_>, relative_path: &str) -> Result<(), D
             AgentRunFileKind::EventsJsonl => {
                 tx.execute("DELETE FROM agent_run_events WHERE run_id = ?1", [run_id])
                     .map_err(|e| map_sqlite_error("Delete sync agent_run_events", e))?;
+                exec(
+                    tx,
+                    "UPDATE agent_runs SET summary_json = NULL WHERE run_id = ?1",
+                    [run_id],
+                    "Clear stale agent_run summary_json",
+                )?;
             }
             other @ (AgentRunFileKind::ManifestJson
             | AgentRunFileKind::CheckpointLatest
@@ -1430,6 +1523,18 @@ fn apply_delete_in_tx(tx: &Transaction<'_>, relative_path: &str) -> Result<(), D
                 }
             }
         },
+        SyncTarget::AgentPersistentStateManifest {
+            workspace_key,
+            state_id,
+        } => {
+            exec(
+                tx,
+                "DELETE FROM agent_persistent_state_manifests
+                 WHERE workspace_key = ?1 AND state_id = ?2",
+                params![workspace_key, state_id],
+                "Delete sync agent_persistent_state_manifest",
+            )?;
+        }
     }
     Ok(())
 }
@@ -1722,5 +1827,310 @@ mod tests {
             )
             .unwrap();
         assert_eq!(read_backup_meta("chat_Alice_2026.jsonl"), None);
+    }
+
+    #[test]
+    fn agent_run_index_projects_canonical_run_and_preserves_summary_cache() {
+        use std::collections::BTreeMap;
+
+        use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+        let run_1 = r#"{"id":"run-1","workspaceId":"ws-1","status":"completed"}"#;
+        let run_2 = r#"{"id":"run-2","workspaceId":"ws-1","status":"completed"}"#;
+        let summary_2 = r#"{"schemaVersion":1,"runId":"run-2","sourceRunUpdatedAt":"2026-01-01T00:00:00Z","commitCount":1}"#;
+        let index_path_1 = "_tauritavern/agent-workspaces/index/runs/run-1.json";
+        let index_path_2 = "_tauritavern/agent-workspaces/index/runs/run-2.json";
+        let run_path_1 = "_tauritavern/agent-workspaces/chats/ws-1/runs/run-1/run.json";
+        let run_path_2 = "_tauritavern/agent-workspaces/chats/ws-1/runs/run-2/run.json";
+        let events_path_2 = "_tauritavern/agent-workspaces/chats/ws-1/runs/run-2/events.jsonl";
+        assert!(projection.owns_sync_path(index_path_1));
+
+        lib.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO agent_runs
+                    (run_id, scope_kind, scope_id, status, created_at_ms, updated_at_ms, raw_json, summary_json)
+                 VALUES (?1, 'chat', 'ws-1', 'completed', 100, 1000, ?2, NULL),
+                        (?3, 'chat', 'ws-1', 'completed', 200, 2000, ?4, ?5)",
+                params!["run-1", run_1, "run-2", run_2, summary_2],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed runs", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Child-only sync creates a `{}` placeholder row that must not be projected as a run.
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path:
+                        "_tauritavern/agent-workspaces/chats/ws-1/runs/run-ghost/manifest.json"
+                            .to_string(),
+                    bytes: br#"{"roots":[]}"#.to_vec(),
+                    modified_ms: 500,
+                }],
+                true,
+            )
+            .unwrap();
+
+        let is_journal = |rel: &str| {
+            rel.starts_with("_tauritavern/agent-workspaces/index/runs/")
+                || rel.ends_with("/run.json")
+                || rel.ends_with("/events.jsonl")
+        };
+        let projected: BTreeMap<String, Vec<u8>> = projection
+            .project_selected(&is_journal, true)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.relative_path, f.bytes))
+            .collect();
+        assert_eq!(
+            projected.get(run_path_1).map(Vec::as_slice),
+            Some(run_1.as_bytes())
+        );
+        assert_eq!(
+            projected.get(index_path_1).map(Vec::as_slice),
+            Some(run_1.as_bytes())
+        );
+        assert_eq!(
+            projected.get(run_path_2).map(Vec::as_slice),
+            Some(run_2.as_bytes())
+        );
+        assert_eq!(
+            projected.get(index_path_2).map(Vec::as_slice),
+            Some(run_2.as_bytes()),
+            "index/runs must project canonical AgentRun JSON instead of summary_json"
+        );
+        assert!(
+            !projected
+                .contains_key("_tauritavern/agent-workspaces/chats/ws-1/runs/run-ghost/run.json")
+        );
+        assert!(!projected.contains_key("_tauritavern/agent-workspaces/index/runs/run-ghost.json"));
+
+        let read_run = |id: &str| -> Option<(String, Option<String>, i64)> {
+            lib.with_read(|conn| {
+                conn.query_row(
+                    "SELECT raw_json, summary_json, created_at_ms FROM agent_runs WHERE run_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read run", e))
+            })
+            .unwrap()
+        };
+
+        // Incoming index upsert (canonical AgentRun) and index-only delete leave summary_json & row intact.
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: index_path_2.to_string(),
+                    bytes: run_2.as_bytes().to_vec(),
+                    modified_ms: 2_500,
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            read_run("run-2").and_then(|r| r.1),
+            Some(summary_2.to_string())
+        );
+
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Delete {
+                    relative_path: index_path_2.to_string(),
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            read_run("run-2").and_then(|r| r.1),
+            Some(summary_2.to_string())
+        );
+
+        // Invalid JSON in index/runs still fails fast.
+        assert!(matches!(
+            projection.apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: index_path_2.to_string(),
+                    bytes: b"{bad".to_vec(),
+                    modified_ms: 2_600,
+                }],
+                true,
+            ),
+            Err(DomainError::InvalidData(_))
+        ));
+
+        // Upserting events.jsonl invalidates the derived summary_json cache.
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: events_path_2.to_string(),
+                    bytes: b"{\"seq\":1,\"eventType\":\"done\"}\n".to_vec(),
+                    modified_ms: 2_700,
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(read_run("run-2").and_then(|r| r.1), None);
+
+        // Re-seed stale summary_json, then upsert run.json: clears summary_json and keeps original
+        // created_at_ms on real rows while replacing created_at_ms on `{}` placeholder rows.
+        lib.with_tx(|tx| {
+            tx.execute(
+                "UPDATE agent_runs SET summary_json = ?1 WHERE run_id = 'run-2'",
+                [summary_2],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("reseed summary", e))?;
+            Ok(())
+        })
+        .unwrap();
+        let run_2_updated = r#"{"id":"run-2","workspaceId":"ws-1","status":"failed"}"#;
+        let run_ghost_real = r#"{"id":"run-ghost","workspaceId":"ws-1","status":"completed"}"#;
+        projection
+            .apply_mutations(
+                &[
+                    SyncProjectedMutation::Upsert {
+                        relative_path: run_path_2.to_string(),
+                        bytes: run_2_updated.as_bytes().to_vec(),
+                        modified_ms: 3_000,
+                    },
+                    SyncProjectedMutation::Upsert {
+                        relative_path:
+                            "_tauritavern/agent-workspaces/chats/ws-1/runs/run-ghost/run.json"
+                                .to_string(),
+                        bytes: run_ghost_real.as_bytes().to_vec(),
+                        modified_ms: 3_500,
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            read_run("run-2"),
+            Some((run_2_updated.to_string(), None, 200))
+        );
+        assert_eq!(
+            read_run("run-ghost"),
+            Some((run_ghost_real.to_string(), None, 3_500))
+        );
+
+        // Deleting run.json deletes the canonical agent_runs row.
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Delete {
+                    relative_path: run_path_1.to_string(),
+                }],
+                true,
+            )
+            .unwrap();
+        assert_eq!(read_run("run-1"), None);
+    }
+
+    #[tokio::test]
+    async fn agent_persistent_state_manifest_round_trips_and_validates_empty_vs_missing_files() {
+        use tt_ports::repositories::workspace_repository::WorkspaceRepository;
+
+        use crate::repositories::SqliteAgentRepository;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+        let repo = SqliteAgentRepository::new(
+            Arc::clone(&lib),
+            temp.path().join("_tauritavern/agent-workspaces"),
+        );
+
+        let empty_path =
+            "_tauritavern/agent-workspaces/chats/ws-1/persistent-states/state-empty/manifest.json";
+        let files_path =
+            "_tauritavern/agent-workspaces/chats/ws-1/persistent-states/state-files/manifest.json";
+        assert!(projection.owns_sync_path(empty_path));
+        assert!(!projection.owns_sync_path(
+            "_tauritavern/agent-workspaces/chats/ws-1/persistent-states/state-empty/persist/note.md"
+        ));
+        assert!(!projection.owns_sync_path(
+            "_tauritavern/agent-workspaces/chats/ws-1/persistent-states/state-empty/persist/manifest.json"
+        ));
+        assert!(!projection.owns_sync_path(
+            "_tauritavern/agent-workspaces/chats/ws-1/persistent-states/.state-empty.tmp-1/manifest.json"
+        ));
+
+        let empty_manifest = r#"{"version":2,"stateId":"state-empty","runId":"run-1","createdAt":"2026-01-01T00:00:00Z","files":[],"directories":[],"changes":[]}"#;
+        let files_manifest = r#"{"version":2,"stateId":"state-files","runId":"run-2","createdAt":"2026-01-01T00:00:00Z","files":[{"path":"persist/a.txt","sha256":"abc","bytes":3}],"directories":[],"changes":[]}"#;
+        projection
+            .apply_mutations(
+                &[
+                    SyncProjectedMutation::Upsert {
+                        relative_path: empty_path.to_string(),
+                        bytes: empty_manifest.as_bytes().to_vec(),
+                        modified_ms: 4_000,
+                    },
+                    SyncProjectedMutation::Upsert {
+                        relative_path: files_path.to_string(),
+                        bytes: files_manifest.as_bytes().to_vec(),
+                        modified_ms: 4_500,
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+
+        let is_persist = |rel: &str| rel.contains("/persistent-states/");
+        let projected = projection.project_selected(&is_persist, true).unwrap();
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected[0].relative_path, empty_path);
+        assert_eq!(projected[0].bytes, empty_manifest.as_bytes());
+        assert_eq!(projected[0].modified_ms, 4_000);
+        assert!(
+            projection
+                .project_selected(&|_| false, true)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Empty persistent state has no payload files, so it stays valid without an on-disk dir.
+        repo.validate_persistent_state("ws-1", "state-empty")
+            .await
+            .unwrap();
+
+        // Non-empty persistent state still fails fast when its payload directory is absent.
+        let missing_err = repo
+            .validate_persistent_state("ws-1", "state-files")
+            .await
+            .unwrap_err();
+        assert!(
+            missing_err
+                .to_string()
+                .contains("agent.persistent_state_not_found")
+        );
+
+        // Deleting the manifest removes it from SQLite and projection.
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Delete {
+                    relative_path: empty_path.to_string(),
+                }],
+                true,
+            )
+            .unwrap();
+        assert!(
+            repo.validate_persistent_state("ws-1", "state-empty")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("agent.persistent_state_not_found")
+        );
+        assert_eq!(
+            projection
+                .project_selected(&is_persist, true)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

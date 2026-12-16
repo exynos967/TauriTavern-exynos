@@ -184,6 +184,46 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 })?;
                 std::mem::take(&mut *guard)
             };
+            let mut shadow_changed = false;
+            let commit_error = |error: SyncError, changed: bool| {
+                if trivium_changed || changed {
+                    WorkspaceWriteError::changed(error)
+                } else {
+                    WorkspaceWriteError::unchanged(error)
+                }
+            };
+            // Remove any legacy on-disk shadow file (e.g. migrated persistent-state manifest.json)
+            // before committing SQLite deletes. Because SQLite is authoritative, a failed shadow
+            // cleanup leaves the SQLite row intact so the next sync retries it instead of leaving
+            // an orphaned shadow file that a disk fallback could resurrect.
+            for relative_path in final_deleted_paths(&mutations) {
+                let sync_path = SyncPath::new(relative_path).map_err(|error| {
+                    commit_error(SyncError::InvalidData(error.to_string()), shadow_changed)
+                })?;
+                let full_path = self.resolve(&sync_path);
+                match tokio::fs::symlink_metadata(&full_path).await {
+                    Ok(_) => {
+                        if let Err(error) =
+                            sync_fs::delete_sync_file(&self.sync_root, &sync_path).await
+                        {
+                            let target_changed = error.target_changed();
+                            return Err(commit_error(
+                                error.into_error(),
+                                shadow_changed || target_changed,
+                            ));
+                        }
+                        shadow_changed = true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(commit_error(
+                            SyncError::Io(format!("inspect shadow sync file {sync_path}: {error}")),
+                            shadow_changed,
+                        ));
+                    }
+                }
+            }
+
             if !mutations.is_empty() {
                 let blocking_guard = self._guard.clone();
                 let holds_exclusive_lease = blocking_guard.is_some();
@@ -197,11 +237,7 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 .map_err(|error| SyncError::Internal(error.to_string()))
                 .and_then(|res| res.map_err(domain_error_to_sync));
                 if let Err(error) = apply_result {
-                    return Err(if trivium_changed {
-                        WorkspaceWriteError::changed(error)
-                    } else {
-                        WorkspaceWriteError::unchanged(error)
-                    });
+                    return Err(commit_error(error, shadow_changed));
                 }
             }
             prepared.committed.store(true, Ordering::Release);
@@ -407,6 +443,25 @@ pub(crate) fn empty_database_access() -> Arc<dyn DatabaseFileAccess> {
     Arc::new(NoOpenDatabases)
 }
 
+fn final_deleted_paths(mutations: &[SyncProjectedMutation]) -> Vec<String> {
+    let mut deleted = BTreeMap::<&str, bool>::new();
+    for mutation in mutations {
+        match mutation {
+            SyncProjectedMutation::Upsert { relative_path, .. } => {
+                deleted.insert(relative_path.as_str(), false);
+            }
+            SyncProjectedMutation::Delete { relative_path } => {
+                deleted.insert(relative_path.as_str(), true);
+            }
+        }
+    }
+    deleted
+        .into_iter()
+        .filter(|&(_, is_deleted)| is_deleted)
+        .map(|(path, _)| path.to_owned())
+        .collect()
+}
+
 fn workspace_write_error(error: sync_fs::FileMutationError) -> WorkspaceWriteError {
     let target_changed = error.target_changed();
     let error = error.into_error();
@@ -577,5 +632,120 @@ mod tests {
         );
         commit_release.wait();
         let _acquired_after_commit = lock.write().await;
+    }
+
+    #[tokio::test]
+    async fn commit_removes_shadow_file_for_deleted_sqlite_owned_path_and_prunes_empty_parent() {
+        use std::sync::{Arc, Mutex};
+        use tt_domain::errors::DomainError;
+        use tt_ports::sync::{
+            SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation,
+        };
+        use ttsync_contract::dataset::{DATASET_POLICY_VERSION, DatasetSelection};
+        use ttsync_core::dataset::ResolvedDatasetPolicy;
+
+        struct ManifestProjection(Mutex<Vec<String>>);
+        impl SyncPrimaryStorageProjection for ManifestProjection {
+            fn owns_sync_path(&self, relative_path: &str) -> bool {
+                relative_path.ends_with("/manifest.json")
+                    && relative_path.contains("/persistent-states/")
+            }
+            fn project_selected(
+                &self,
+                _include_path: &(dyn Fn(&str) -> bool + Sync),
+                _holds_exclusive_lease: bool,
+            ) -> Result<Vec<SyncProjectedFile>, DomainError> {
+                Ok(Vec::new())
+            }
+            fn apply_mutations(
+                &self,
+                mutations: &[SyncProjectedMutation],
+                _holds_exclusive_lease: bool,
+            ) -> Result<(), DomainError> {
+                let mut seen = self.0.lock().unwrap();
+                for mutation in mutations {
+                    if let SyncProjectedMutation::Delete { relative_path } = mutation {
+                        seen.push(relative_path.clone());
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let rel_del =
+            "_tauritavern/agent-workspaces/chats/ws/persistent-states/s-del/manifest.json";
+        let rel_keep =
+            "_tauritavern/agent-workspaces/chats/ws/persistent-states/s-keep/manifest.json";
+        for rel in [rel_del, rel_keep] {
+            let full = temp.path().join(rel);
+            tokio::fs::create_dir_all(full.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(&full, b"{}").await.unwrap();
+        }
+
+        let projection = Arc::new(ManifestProjection(Mutex::new(Vec::new())));
+        let policy = ResolvedDatasetPolicy::from_selection(&DatasetSelection::new(
+            DATASET_POLICY_VERSION,
+            vec!["agent.persistent_state".to_string()],
+        ))
+        .unwrap();
+        let ws = Arc::new(
+            TauriTavernSyncWorkspace::new(
+                temp.path().to_path_buf(),
+                super::empty_database_access(),
+            )
+            .with_projection(Some(projection.clone())),
+        );
+        let prepared = ws.clone().prepare(policy.clone(), true).await.unwrap();
+
+        // Shadow files must not be emitted when SQLite projection owns the path.
+        assert!(
+            prepared
+                .scan(policy.clone())
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+
+        let path_del = SyncPath::new(rel_del.to_string()).unwrap();
+        let path_keep = SyncPath::new(rel_keep.to_string()).unwrap();
+        prepared.delete_file(&path_del).await.unwrap();
+        prepared.delete_file(&path_keep).await.unwrap();
+        let mut replacement = Cursor::new(b"{}".to_vec());
+        prepared
+            .write_file(&path_keep, &mut replacement, 2_000)
+            .await
+            .unwrap();
+
+        // Before commit, neither shadow file is touched.
+        assert!(temp.path().join(rel_del).exists());
+        assert!(temp.path().join(rel_keep).exists());
+
+        prepared.commit().await.unwrap();
+        assert!(!temp.path().join(rel_del).exists());
+        assert!(
+            !temp
+                .path()
+                .join("_tauritavern/agent-workspaces/chats/ws/persistent-states/s-del")
+                .exists()
+        );
+        assert!(temp.path().join(rel_keep).exists());
+
+        // A shadow cleanup failure aborts before `apply_mutations` so SQLite stays retryable.
+        projection.0.lock().unwrap().clear();
+        let rel_blocked =
+            "_tauritavern/agent-workspaces/chats/ws/persistent-states/s-blocked/manifest.json";
+        tokio::fs::create_dir_all(temp.path().join(rel_blocked))
+            .await
+            .unwrap();
+        let prepared_blocked = ws.prepare(policy, true).await.unwrap();
+        let path_blocked = SyncPath::new(rel_blocked.to_string()).unwrap();
+        prepared_blocked.delete_file(&path_blocked).await.unwrap();
+        assert!(prepared_blocked.clone().commit().await.is_err());
+        assert!(!prepared_blocked.is_applied(rel_blocked));
+        assert!(projection.0.lock().unwrap().is_empty());
     }
 }
