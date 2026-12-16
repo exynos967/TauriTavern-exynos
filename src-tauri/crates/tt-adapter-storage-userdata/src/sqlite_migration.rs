@@ -14,7 +14,7 @@ use tt_adapter_storage_core::sqlite::migration::{
     cleanup_migrated_files_strict, create_legacy_flat_backup, existing_dir, existing_file,
     file_mtime_ms, has_legacy_flat_data, migrate_core_flat_data_in_tx,
     migrate_core_flat_data_in_tx_with_options, probe_path_metadata, read_dir_entries_sorted,
-    read_utf8_json_file, record_migrated_file, sha256_hex, sorted_json_files,
+    read_utf8_json_file, record_migrated_file_bytes, sha256_hex, sorted_json_files,
 };
 use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, Transaction, params};
 use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
@@ -166,6 +166,7 @@ where
     let live_user_root = data_root.join("default-user");
     let live_settings_path = live_user_root.join("settings.json");
     let mut staged_settings_override: Option<PathBuf> = None;
+    let mut staged_settings_source_bytes: Option<Vec<u8>> = None;
     let mut staged_avatars_dir: Option<PathBuf> = None;
     if existing_file(&live_settings_path)? {
         let staged_user_root = staging_root.join("default-user");
@@ -177,7 +178,13 @@ where
             ))
         })?;
         let staged_settings = staged_user_root.join("settings.json");
-        fs::copy(&live_settings_path, &staged_settings).map_err(|error| {
+        let live_settings_bytes = fs::read(&live_settings_path).map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to read live settings.json for persona conversion: {}",
+                error
+            ))
+        })?;
+        fs::write(&staged_settings, &live_settings_bytes).map_err(|error| {
             DomainError::InternalError(format!(
                 "Failed to stage settings.json for persona conversion: {}",
                 error
@@ -185,6 +192,7 @@ where
         })?;
         stage_personas(&staged_user_root, &live_user_root)?;
         staged_settings_override = Some(staged_settings);
+        staged_settings_source_bytes = Some(live_settings_bytes);
 
         let candidate_avatars = staged_user_root.join("User Avatars");
         if existing_dir(&candidate_avatars)? {
@@ -202,6 +210,7 @@ where
     let tx_result = library.with_tx(|tx| {
         let core_options = CoreMigrationOptions {
             settings_json_override: staged_settings_override.as_deref(),
+            settings_json_source_bytes: staged_settings_source_bytes.as_deref(),
         };
         let (core, mut migrated_files) = migrate_core_flat_data_in_tx_with_options(
             tx,
@@ -683,7 +692,7 @@ pub fn migrate_userdata_flat_data_in_tx(
                     e
                 ))
             })?;
-            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+            record_migrated_file_bytes(&mut migrated_files, source_root, &file_path, &bytes)?;
             expected_world_hashes.insert(name.to_string(), sha256_hex(&bytes));
             counts.world_infos += 1;
             counts.world_info_entries += entry_count;
@@ -804,7 +813,12 @@ pub fn migrate_userdata_flat_data_in_tx(
                 params![id, raw, mtime_ms],
             )
             .map_err(|e| map_sqlite_error("Insert agent_profile", e))?;
-            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+            record_migrated_file_bytes(
+                &mut migrated_files,
+                source_root,
+                &file_path,
+                raw.as_bytes(),
+            )?;
             counts.agent_profiles += 1;
         }
     }
@@ -855,7 +869,7 @@ fn migrate_agent_workspaces_in_tx(
                 params![raw, mtime_ms],
             )
             .map_err(|e| map_sqlite_error("Insert agent_session_meta", e))?;
-            record_migrated_file(migrated_files, source_root, &profile_path)?;
+            record_migrated_file_bytes(migrated_files, source_root, &profile_path, raw.as_bytes())?;
         }
 
         for session_dir in read_dir_entries_sorted(&sessions_root)? {
@@ -878,14 +892,25 @@ fn migrate_agent_workspaces_in_tx(
                     params![session_id, raw, mtime_ms],
                 )
                 .map_err(|e| map_sqlite_error("Insert agent_session", e))?;
-                record_migrated_file(migrated_files, source_root, &session_file)?;
+                record_migrated_file_bytes(
+                    migrated_files,
+                    source_root,
+                    &session_file,
+                    raw.as_bytes(),
+                )?;
                 counts.agent_sessions += 1;
 
                 let history_file = session_dir.join("history.jsonl");
                 if existing_file(&history_file)? {
-                    counts.agent_session_messages +=
+                    let (msg_count, history_text) =
                         import_agent_session_history_in_tx(tx, session_id, &history_file)?;
-                    record_migrated_file(migrated_files, source_root, &history_file)?;
+                    counts.agent_session_messages += msg_count;
+                    record_migrated_file_bytes(
+                        migrated_files,
+                        source_root,
+                        &history_file,
+                        history_text.as_bytes(),
+                    )?;
                 }
             }
 
@@ -972,7 +997,7 @@ fn import_agent_session_history_in_tx(
     tx: &Transaction<'_>,
     session_id: &str,
     history_file: &Path,
-) -> Result<usize, DomainError> {
+) -> Result<(usize, String), DomainError> {
     let text = fs::read_to_string(history_file).map_err(|e| {
         DomainError::InternalError(format!(
             "Failed to read agent session history {}: {e}",
@@ -1012,7 +1037,7 @@ fn import_agent_session_history_in_tx(
             .map_err(|e| map_sqlite_error("Insert agent_session_message", e))?;
         count += 1;
     }
-    Ok(count)
+    Ok((count, text))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1112,7 +1137,7 @@ fn import_agent_runs_dir_in_tx(
             ],
         )
         .map_err(|e| map_sqlite_error("Insert agent_run", e))?;
-        record_migrated_file(migrated_files, source_root, &run_file)?;
+        record_migrated_file_bytes(migrated_files, source_root, &run_file, raw_json.as_bytes())?;
         counts.agent_runs += 1;
 
         let events_file = run_dir.join("events.jsonl");
@@ -1153,7 +1178,7 @@ fn import_agent_runs_dir_in_tx(
                     .map_err(|e| map_sqlite_error("Insert agent_run_event", e))?;
                 counts.agent_run_events += 1;
             }
-            record_migrated_file(migrated_files, source_root, &events_file)?;
+            record_migrated_file_bytes(migrated_files, source_root, &events_file, text.as_bytes())?;
         }
 
         let inv_dir = run_dir.join("invocations");
@@ -1169,7 +1194,7 @@ fn import_agent_runs_dir_in_tx(
                     params![run_id, inv_id, raw],
                 )
                 .map_err(|e| map_sqlite_error("Insert agent_run_invocation", e))?;
-                record_migrated_file(migrated_files, source_root, &inv_path)?;
+                record_migrated_file_bytes(migrated_files, source_root, &inv_path, raw.as_bytes())?;
                 counts.agent_run_invocations += 1;
             }
         }
@@ -1187,7 +1212,12 @@ fn import_agent_runs_dir_in_tx(
                     params![run_id, task_id, raw],
                 )
                 .map_err(|e| map_sqlite_error("Insert agent_run_task", e))?;
-                record_migrated_file(migrated_files, source_root, &task_path)?;
+                record_migrated_file_bytes(
+                    migrated_files,
+                    source_root,
+                    &task_path,
+                    raw.as_bytes(),
+                )?;
                 counts.agent_run_tasks += 1;
             }
         }
@@ -1203,7 +1233,7 @@ fn optional_json_file(
 ) -> Result<Option<String>, DomainError> {
     if existing_file(path)? {
         let raw = read_utf8_json_file(path)?;
-        record_migrated_file(migrated_files, source_root, path)?;
+        record_migrated_file_bytes(migrated_files, source_root, path, raw.as_bytes())?;
         Ok(Some(raw))
     } else {
         Ok(None)
@@ -1499,6 +1529,42 @@ mod tests {
                 .iter()
                 .any(|n| n.starts_with("legacy-flat-backup-")),
             "backup directory must remain intact: {private_entries:?}"
+        );
+    }
+
+    #[test]
+    fn persona_migration_retains_same_length_settings_replaced_during_staging() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let user_dir = root.join("default-user");
+        fs::create_dir_all(&user_dir).unwrap();
+        let live_settings = user_dir.join("settings.json");
+        let original = br#"{"username":"Alice-AAA"}"#;
+        let replacement = br#"{"username":"Alice-BBB"}"#;
+        assert_eq!(original.len(), replacement.len());
+        fs::write(&live_settings, original).unwrap();
+
+        let lib = SqliteLibrary::open(root).expect("open sqlite");
+        let err = run_full_flat_migration_if_needed_with_personas(
+            &lib,
+            |staged_user_root, live_user_root| {
+                // Convert staged settings to converted form.
+                fs::write(
+                    staged_user_root.join("settings.json"),
+                    br#"{"username":"Alice-CONVERTED"}"#,
+                )
+                .unwrap();
+                // Concurrently replace live settings.json with a same-length file B BEFORE SQL import.
+                fs::write(live_user_root.join("settings.json"), replacement).unwrap();
+                Ok(())
+            },
+        )
+        .expect_err("cleanup must detect live settings.json replaced during persona staging");
+        assert!(err.to_string().contains("default-user/settings.json"));
+        assert_eq!(
+            fs::read(&live_settings).unwrap(),
+            replacement,
+            "replaced same-length live settings.json must be preserved on disk"
         );
     }
 }

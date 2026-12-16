@@ -45,7 +45,7 @@ pub fn sanitize_chat_dir_key(value: &str, fallback: &str) -> String {
 /// Returns `(dir_name -> canonical_owner_key, aliases_file_consumed)`.
 pub fn resolve_legacy_chat_dir_owner_map(
     source_root: &Path,
-) -> Result<(BTreeMap<String, String>, bool), DomainError> {
+) -> Result<(BTreeMap<String, String>, Option<Vec<u8>>), DomainError> {
     let default_user = source_root.join("default-user");
     let chats_dir = default_user.join("chats");
     let characters_dir = default_user.join("characters");
@@ -56,7 +56,7 @@ pub fn resolve_legacy_chat_dir_owner_map(
 
     let mut dir_to_owner = BTreeMap::<String, String>::new();
     let mut aliased_owners = BTreeSet::<String>::new();
-    let mut aliases_consumed = false;
+    let mut aliases_raw_bytes: Option<Vec<u8>> = None;
 
     if existing_file(&aliases_path)? {
         let bytes = fs::read(&aliases_path).map_err(|error| {
@@ -80,7 +80,7 @@ pub fn resolve_legacy_chat_dir_owner_map(
                 aliases_path.display()
             )));
         }
-        aliases_consumed = true;
+        aliases_raw_bytes = Some(bytes);
 
         for (raw_owner_key, entry) in file.aliases {
             let canonical_owner = sanitize_chat_dir_key(&raw_owner_key, "");
@@ -191,7 +191,7 @@ pub fn resolve_legacy_chat_dir_owner_map(
         }
     }
 
-    Ok((dir_to_owner, aliases_consumed))
+    Ok((dir_to_owner, aliases_raw_bytes))
 }
 
 fn is_valid_single_dir_name(name: &str) -> bool {

@@ -33,6 +33,10 @@ pub struct CoreMigrationOptions<'a> {
     /// Optional staged replacement for `default-user/settings.json` (for example,
     /// after staged legacy Persona extraction into `User Avatars/`).
     pub settings_json_override: Option<&'a Path>,
+    /// Exact pre-conversion source bytes read from live `default-user/settings.json`
+    /// when `settings_json_override` is supplied, so post-migration cleanup verifies
+    /// the original source bytes rather than re-reading the live file (preventing TOCTOU).
+    pub settings_json_source_bytes: Option<&'a [u8]>,
 }
 
 const SETTINGS_SECTION_FILES: [(&str, &str); 5] = [
@@ -341,11 +345,13 @@ pub struct MigratedFileRecord {
 }
 
 /// Records a migrated file path together with the exact byte length and SHA-256
-/// digest of the source bytes migrated into SQLite.
-pub fn record_migrated_file(
+/// digest computed directly from the already-read `bytes` that were parsed and
+/// imported into SQLite (never re-reading the file from disk, eliminating TOCTOU).
+pub fn record_migrated_file_bytes(
     migrated_files: &mut Vec<MigratedFileRecord>,
     source_root: &Path,
     file_path: &Path,
+    bytes: &[u8],
 ) -> Result<(), DomainError> {
     let rel = file_path.strip_prefix(source_root).map_err(|error| {
         DomainError::InternalError(format!(
@@ -369,17 +375,10 @@ pub fn record_migrated_file(
         }
     }
     if !parts.is_empty() {
-        let bytes = fs::read(file_path).map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to fingerprint migrated file {}: {}",
-                file_path.display(),
-                error
-            ))
-        })?;
         migrated_files.push(MigratedFileRecord {
             relative_path: parts.join("/"),
             byte_len: bytes.len() as u64,
-            sha256: sha256_hex(&bytes),
+            sha256: sha256_hex(bytes),
         });
     }
     Ok(())
@@ -867,7 +866,7 @@ pub fn migrate_core_flat_data_in_tx_with_options(
     let mut settings_snapshot_keys = BTreeSet::<String>::new();
 
     // 1. Character chats + per-chat extension store (consuming legacy chat_aliases_v1.json)
-    let (legacy_dir_owner_map, aliases_consumed) = resolve_legacy_chat_dir_owner_map(source_root)?;
+    let (legacy_dir_owner_map, aliases_raw_bytes) = resolve_legacy_chat_dir_owner_map(source_root)?;
     let mut seen_character_chats = BTreeSet::<(String, String)>::new();
     let chats_dir = default_user.join("chats");
     if existing_dir(&chats_dir)? {
@@ -913,6 +912,8 @@ pub fn migrate_core_flat_data_in_tx_with_options(
                         file_path.display()
                     ))
                 })?;
+                #[cfg(test)]
+                tests::invoke_after_chat_read_hook(&file_path);
                 let parsed = parse_chat_jsonl_records(&bytes).map_err(|error| {
                     DomainError::InvalidData(format!(
                         "Migration failed parsing character chat {}: {}",
@@ -922,7 +923,7 @@ pub fn migrate_core_flat_data_in_tx_with_options(
                 })?;
                 let mtime_ms = file_mtime_ms(&file_path);
                 upsert_parsed_chat_in_tx(tx, "character", owner_key, stem, &parsed, mtime_ms)?;
-                record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+                record_migrated_file_bytes(&mut migrated_files, source_root, &file_path, &bytes)?;
                 counts.character_chats += 1;
                 counts.chat_messages += parsed.messages.len();
                 expected_chat_digests.push(format!(
@@ -980,7 +981,7 @@ pub fn migrate_core_flat_data_in_tx_with_options(
             })?;
             let mtime_ms = file_mtime_ms(&file_path);
             upsert_parsed_chat_in_tx(tx, "group", "", stem, &parsed, mtime_ms)?;
-            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+            record_migrated_file_bytes(&mut migrated_files, source_root, &file_path, &bytes)?;
             counts.group_chats += 1;
             counts.chat_messages += parsed.messages.len();
             expected_chat_digests.push(format!(
@@ -1030,11 +1031,22 @@ pub fn migrate_core_flat_data_in_tx_with_options(
                     params![name, mtime_ms, raw],
                 )
                 .map_err(|e| map_sqlite_error("Failed to insert settings_snapshot", e))?;
-                record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+                record_migrated_file_bytes(
+                    &mut migrated_files,
+                    source_root,
+                    &file_path,
+                    raw.as_bytes(),
+                )?;
                 settings_snapshot_keys.insert(name.to_string());
             } else if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
-                let logical_name = import_chat_backup_file_in_tx(tx, &file_path, name)?;
-                record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+                let (logical_name, backup_bytes) =
+                    import_chat_backup_file_in_tx(tx, &file_path, name)?;
+                record_migrated_file_bytes(
+                    &mut migrated_files,
+                    source_root,
+                    &file_path,
+                    &backup_bytes,
+                )?;
                 chat_backup_keys.insert(logical_name);
             }
         }
@@ -1053,7 +1065,12 @@ pub fn migrate_core_flat_data_in_tx_with_options(
                 params![name, mtime_ms, raw],
             )
             .map_err(|e| map_sqlite_error("Failed to insert legacy settings_snapshot", e))?;
-            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+            record_migrated_file_bytes(
+                &mut migrated_files,
+                source_root,
+                &file_path,
+                raw.as_bytes(),
+            )?;
             settings_snapshot_keys.insert(name.to_string());
         }
     }
@@ -1103,7 +1120,22 @@ pub fn migrate_core_flat_data_in_tx_with_options(
             )
             .map_err(|e| map_sqlite_error("Failed to insert settings_section", e))?;
             if live_exists {
-                record_migrated_file(&mut migrated_files, source_root, &live_file_path)?;
+                let fingerprint_bytes = if source_file_path != live_file_path {
+                    options.settings_json_source_bytes.ok_or_else(|| {
+                        DomainError::InvalidData(
+                            "settings_json_override requires settings_json_source_bytes for source fingerprinting"
+                                .to_string(),
+                        )
+                    })?
+                } else {
+                    text.as_bytes()
+                };
+                record_migrated_file_bytes(
+                    &mut migrated_files,
+                    source_root,
+                    &live_file_path,
+                    fingerprint_bytes,
+                )?;
             }
             counts.settings_sections += 1;
             any_section = true;
@@ -1141,7 +1173,12 @@ pub fn migrate_core_flat_data_in_tx_with_options(
                 params![key, raw, mtime_ms],
             )
             .map_err(|e| map_sqlite_error("Failed to insert native_settings", e))?;
-            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+            record_migrated_file_bytes(
+                &mut migrated_files,
+                source_root,
+                &file_path,
+                raw.as_bytes(),
+            )?;
             counts.native_settings += 1;
         }
     }
@@ -1178,7 +1215,12 @@ pub fn migrate_core_flat_data_in_tx_with_options(
             params![raw, mtime_ms],
         )
         .map_err(|e| map_sqlite_error("Failed to insert secrets", e))?;
-        record_migrated_file(&mut migrated_files, source_root, &secrets_path)?;
+        record_migrated_file_bytes(
+            &mut migrated_files,
+            source_root,
+            &secrets_path,
+            raw.as_bytes(),
+        )?;
         counts.secrets = 1;
     }
 
@@ -1210,7 +1252,12 @@ pub fn migrate_core_flat_data_in_tx_with_options(
             let catalog_path = mcp_cats.join(format!("{stem}.json"));
             let catalog_json = if existing_file(&catalog_path)? {
                 let catalog_raw = read_utf8_json_file(&catalog_path)?;
-                record_migrated_file(&mut migrated_files, source_root, &catalog_path)?;
+                record_migrated_file_bytes(
+                    &mut migrated_files,
+                    source_root,
+                    &catalog_path,
+                    catalog_raw.as_bytes(),
+                )?;
                 Some(catalog_raw)
             } else {
                 None
@@ -1222,7 +1269,12 @@ pub fn migrate_core_flat_data_in_tx_with_options(
                 params![stem, raw, catalog_json, mtime_ms],
             )
             .map_err(|e| map_sqlite_error("Failed to insert mcp_server", e))?;
-            record_migrated_file(&mut migrated_files, source_root, &file_path)?;
+            record_migrated_file_bytes(
+                &mut migrated_files,
+                source_root,
+                &file_path,
+                raw.as_bytes(),
+            )?;
             counts.mcp_servers += 1;
         }
     }
@@ -1242,14 +1294,26 @@ pub fn migrate_core_flat_data_in_tx_with_options(
         ] {
             let cache_path = cache_dir.join(cache_name);
             if existing_file(&cache_path)? {
-                record_migrated_file(&mut migrated_files, source_root, &cache_path)?;
+                let cache_bytes = fs::read(&cache_path).map_err(|e| {
+                    DomainError::InternalError(format!(
+                        "Failed to read legacy cache file {}: {e}",
+                        cache_path.display()
+                    ))
+                })?;
+                record_migrated_file_bytes(
+                    &mut migrated_files,
+                    source_root,
+                    &cache_path,
+                    &cache_bytes,
+                )?;
             }
         }
-        if aliases_consumed {
-            record_migrated_file(
+        if let Some(alias_bytes) = aliases_raw_bytes.as_deref() {
+            record_migrated_file_bytes(
                 &mut migrated_files,
                 source_root,
                 &cache_dir.join("chat_aliases_v1.json"),
+                alias_bytes,
             )?;
         }
     }
@@ -1524,7 +1588,12 @@ fn import_chat_store_tree_in_tx(
                     }
                     other => map_sqlite_error("Failed to insert chat_store_kv", other),
                 })?;
-                record_migrated_file(migrated_files, source_root, &file_path)?;
+                record_migrated_file_bytes(
+                    migrated_files,
+                    source_root,
+                    &file_path,
+                    raw.as_bytes(),
+                )?;
                 inserted += 1;
             }
         }
@@ -1536,7 +1605,7 @@ fn import_chat_backup_file_in_tx(
     tx: &Transaction<'_>,
     file_path: &Path,
     file_name: &str,
-) -> Result<String, DomainError> {
+) -> Result<(String, Vec<u8>), DomainError> {
     let raw_bytes = fs::read(file_path).map_err(|e| {
         DomainError::InternalError(format!(
             "Failed to read chat backup {}: {e}",
@@ -1544,7 +1613,8 @@ fn import_chat_backup_file_in_tx(
         ))
     })?;
     let mtime_ms = file_mtime_ms(file_path);
-    import_chat_backup_bytes_in_tx(tx, file_name, &raw_bytes, mtime_ms)
+    let logical_name = import_chat_backup_bytes_in_tx(tx, file_name, &raw_bytes, mtime_ms)?;
+    Ok((logical_name, raw_bytes))
 }
 
 /// Parses and inserts a single chat backup payload (`.jsonl` or `.jsonl.zst`) into
@@ -1666,7 +1736,12 @@ fn import_extension_kv_tree_in_tx(
                     params![namespace, table_name, entry_key, raw, mtime_ms],
                 )
                 .map_err(|e| map_sqlite_error("Failed to insert extension_kv", e))?;
-                record_migrated_file(migrated_files, source_root, &file_path)?;
+                record_migrated_file_bytes(
+                    migrated_files,
+                    source_root,
+                    &file_path,
+                    raw.as_bytes(),
+                )?;
                 inserted += 1;
             }
         }
@@ -1693,7 +1768,7 @@ fn import_named_json_dir_in_tx(
         let mtime_ms = file_mtime_ms(&file_path);
         tx.execute(sql, params![stem, raw, mtime_ms])
             .map_err(|e| map_sqlite_error("Failed to insert named JSON row", e))?;
-        record_migrated_file(migrated_files, source_root, &file_path)?;
+        record_migrated_file_bytes(migrated_files, source_root, &file_path, raw.as_bytes())?;
         count += 1;
     }
     Ok(count)
@@ -1922,6 +1997,19 @@ pub fn cleanup_migrated_files_strict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        static AFTER_CHAT_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+            std::cell::RefCell::new(None);
+    }
+
+    pub(super) fn invoke_after_chat_read_hook(path: &Path) {
+        AFTER_CHAT_READ_HOOK.with(|cell| {
+            if let Some(hook) = cell.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
 
     #[test]
     fn migrates_core_flat_data_with_backup_verification_and_idempotency() {
@@ -2477,5 +2565,61 @@ mod tests {
         let conflict_lib = SqliteLibrary::open(conflict_root).expect("open conflict lib");
         let err = migrate_core_only_if_needed(&conflict_lib).unwrap_err();
         assert!(matches!(err, DomainError::InvalidData(_)));
+    }
+
+    #[test]
+    fn chat_migration_fingerprint_binds_parsed_bytes_and_retains_same_length_replacement() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let chat_dir = root.join("default-user/chats/Alice");
+        fs::create_dir_all(&chat_dir).unwrap();
+        let chat_path = chat_dir.join("c1.jsonl");
+        let original =
+            b"{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"payload-from-AAA\"}\n";
+        let replacement =
+            b"{\"chat_metadata\":{}}\n{\"name\":\"Alice\",\"mes\":\"payload-from-BBB\"}\n";
+        assert_eq!(original.len(), replacement.len());
+        fs::write(&chat_path, original).unwrap();
+
+        let target_clone = chat_path.clone();
+        let replaced_bytes = replacement.to_vec();
+        AFTER_CHAT_READ_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |p: &Path| {
+                if p == target_clone {
+                    fs::write(p, &replaced_bytes).unwrap();
+                }
+            }));
+        });
+
+        let lib = SqliteLibrary::open(root).expect("open sqlite");
+        let migrated_files = lib.with_tx(|tx| {
+            let (_summary, files) =
+                migrate_core_flat_data_in_tx(tx, root, MigrationMode::StartupAutoMigrate)?;
+            Ok(files)
+        });
+        AFTER_CHAT_READ_HOOK.with(|cell| *cell.borrow_mut() = None);
+        let migrated_files = migrated_files.expect("migration of original bytes succeeds");
+
+        // SQLite contains the originally read bytes (AAA), not the concurrent replacement (BBB).
+        let stored_mes: String = lib
+            .with_read(|conn| {
+                conn.query_row("SELECT mes FROM chat_messages LIMIT 1", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read stored mes", e))
+            })
+            .unwrap();
+        assert_eq!(stored_mes, "payload-from-AAA");
+
+        // Cleanup MUST compare against AAA's fingerprint, refuse to delete BBB, and report conflict.
+        let err = cleanup_migrated_files_strict(root, &migrated_files)
+            .expect_err("cleanup must reject file replaced between read and manifest recording");
+        assert!(
+            err.to_string()
+                .contains("default-user/chats/Alice/c1.jsonl")
+        );
+        assert_eq!(
+            fs::read(&chat_path).unwrap(),
+            replacement,
+            "unmigrated same-length replacement B must stay intact on disk"
+        );
     }
 }
