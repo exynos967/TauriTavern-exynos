@@ -144,6 +144,15 @@ function syncConstraints(input, range) {
     input.step = range.step || '1';
 }
 
+/** Sync paired number inputs' constraints and clear stale validation without writing business settings. */
+export function syncRangeCounters(range) {
+    if (!(range instanceof HTMLInputElement) || range.type !== 'range' || !range.id) return;
+    for (const input of countersFor(range)) {
+        syncConstraints(input, range);
+        clearValidation(input);
+    }
+}
+
 function clearValidation(input) {
     const message = validationMessages.get(input);
     if (!message) return;
@@ -212,11 +221,8 @@ export function initDomHandlers() {
         commitCounter(this);
     });
     onDocumentInput('input[type="range"]', function () {
-        for (const input of countersFor(this)) {
-            syncConstraints(input, this);
-            // API handlers may update the counter after this delegated handler.
-            clearValidation(input);
-        }
+        // API handlers may update the counter after this delegated handler.
+        syncRangeCounters(this);
     });
     handleInputWheel();
 }

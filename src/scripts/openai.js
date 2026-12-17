@@ -4,6 +4,7 @@
 * https://github.com/CncAnon1/TavernAITurbo
 */
 import { Fuse, DOMPurify } from '../lib.js';
+import { syncRangeCounters } from './dom-handlers.js';
 import { onDocumentInput } from './tauri/document-input-dispatch.js';
 
 import {
@@ -5990,6 +5991,9 @@ function syncOpenAIDomInScope(scopeEl) {
 
     const $presetSelect = $s('#settings_preset_openai');
     if ($presetSelect.length) {
+        // Apply current source/model bounds before populating range values so
+        // the hardcoded HTML `max="4095"` never clamps saved settings on mount.
+        syncCurrentChatCompletionLimits({ clamp: false, triggerInput: false, scope: scopeEl });
         $presetSelect.empty();
         for (const [item, i] of Object.entries(openai_setting_names)) {
             const option = document.createElement('option');
@@ -6042,6 +6046,8 @@ function syncOpenAIDomInScope(scopeEl) {
         setNamesBehaviorControls();
         setContinuePostfixControls();
         setToolReasoningControls();
+        updateDataSourceVisibility(scopeEl);
+        updateFeatureSupportFlags();
     }
 
     if (scopeEl.id === 'rm_api_block') {
@@ -6804,8 +6810,16 @@ function onSettingsPresetChange() {
             applySavedModelProviders('#nanogpt_provider', [oai_settings.nanogpt_provider]);
             syncChatCompletionSourceSelector();
             applyCustomModelOptionsToAllSources();
-            $('#chat_completion_source').trigger('change');
+            if (isDrawerHydrated('rm_api_block')) {
+                $('#chat_completion_source').trigger('change');
+            } else {
+                syncCurrentChatCompletionLimits();
+                updateDataSourceVisibility();
+                updateFeatureSupportFlags();
+            }
             $('#openrouter_quantizations_chat').trigger('change');
+        } else if (preset.openai_max_context !== undefined || preset.max_context_unlocked !== undefined) {
+            syncCurrentChatCompletionLimits({ clamp: false, triggerInput: false });
         }
 
         $('#openai_logit_bias_preset').trigger('change');
@@ -6912,22 +6926,33 @@ function getGeminiMaxTemp(model) {
     return 2.0;
 }
 
+/**
+ * Resolve a source's context limit and whether it is authoritative (unlocked,
+ * backed by a valid positive catalog field, or matched in `substringMap`).
+ * @returns {{ maxContext: number, isKnownContext: boolean }}
+ */
 function lookupModelListContext(model, isUnlocked, fields, fallback, substringMap = null) {
     if (isUnlocked) {
-        return unlocked_max;
+        return { maxContext: unlocked_max, isKnownContext: true };
     }
     if (Array.isArray(model_list) && model_list.length > 0 && fields.length > 0) {
         const record = model_list.find(m => m.id === model);
         for (const field of fields) {
-            if (record?.[field]) {
-                return record[field];
+            const parsed = toPositiveLimit(record?.[field]);
+            if (parsed !== undefined) {
+                return { maxContext: parsed, isKnownContext: true };
             }
         }
     }
     if (substringMap) {
-        return Object.entries(substringMap).find(([key]) => model.includes(key))?.[1] || fallback;
+        const modelId = String(model ?? '');
+        const matched = Object.entries(substringMap).find(([key]) => modelId.includes(key))?.[1];
+        const parsed = toPositiveLimit(matched);
+        if (parsed !== undefined) {
+            return { maxContext: parsed, isKnownContext: true };
+        }
     }
-    return fallback;
+    return { maxContext: fallback, isKnownContext: false };
 }
 
 const GROQ_CONTEXT_MAP = {
@@ -6981,11 +7006,14 @@ const MOONSHOT_CONTEXT_MAP = {
 
 function getWorkersAiMaxContext(model, isUnlocked) {
     if (isUnlocked) {
-        return unlocked_max;
+        return { maxContext: unlocked_max, isKnownContext: true };
     }
     const modelInfo = Array.isArray(model_list) && model_list.find(m => m.id === model);
     const contextProperty = Array.isArray(modelInfo?.properties) && modelInfo.properties.find(p => p.property_id === 'context_window');
-    return (contextProperty ? Number(contextProperty.value) : max_8k) || max_8k;
+    const parsed = toPositiveLimit(contextProperty?.value);
+    return parsed !== undefined
+        ? { maxContext: parsed, isKnownContext: true }
+        : { maxContext: max_8k, isKnownContext: false };
 }
 
 const MODEL_SELECT_CHANGE_SPECS = {
@@ -7054,22 +7082,116 @@ const MODEL_SELECT_CHANGE_SPECS = {
     model_workers_ai_select: { settingKey: 'workers_ai_model', source: chat_completion_sources.WORKERS_AI, requireLoadedModels: true },
 };
 
-function applyChatCompletionLimits({ maxContext, maxTemp, clampTemp = true, reverseProxyPlaceholder, onAfter }) {
-    if (maxContext !== undefined) {
-        $('#openai_max_context').attr('max', maxContext);
+function toFiniteNumber(value) {
+    if (value === null || value === undefined || value === '') {
+        return undefined;
     }
-    oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
-    $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function toPositiveLimit(value) {
+    const parsed = toFiniteNumber(value);
+    return parsed !== undefined && parsed > 0 ? parsed : undefined;
+}
+
+function syncNumericRange($s, selector, counterSelector, value, { triggerInput, decimals = null } = {}) {
+    const $range = $s(selector);
+    if ($range.length === 0) {
+        return;
+    }
+    syncRangeCounters($range[0]);
+    if (value === undefined) {
+        return;
+    }
+    if (triggerInput) {
+        $range.val(value).trigger('input');
+    } else {
+        $range.val(value);
+        $s(counterSelector).val(decimals === null ? value : value.toFixed(decimals));
+    }
+}
+
+/**
+ * Apply context, temperature, and penalty bounds without reading DOM attributes
+ * as a source of truth. Only authoritative (`isKnownContext`) limits may clamp
+ * `oai_settings.openai_max_context` or trigger `input` writeback; fallback/silent
+ * syncs expand `max` to accommodate the preserved finite setting so slider and
+ * counter stay aligned and valid.
+ * @param {{ maxContext: number, isKnownContext?: boolean, maxTemp: number, clampTemp?: boolean, reverseProxyPlaceholder?: string, onAfter?: () => void }} spec
+ * @param {{ source?: string, clamp?: boolean, triggerInput?: boolean, scope?: Document | HTMLElement }} [options]
+ */
+function applyChatCompletionLimits(
+    { maxContext, isKnownContext = true, maxTemp, clampTemp = true, reverseProxyPlaceholder, onAfter },
+    { source = oai_settings.chat_completion_source, clamp = true, triggerInput = true, scope = document } = {},
+) {
+    const $s = (selector) => $(scope).find(selector);
+    const knownMaxContext = toPositiveLimit(maxContext);
+    const canClampContext = clamp && isKnownContext && knownMaxContext !== undefined;
+    const currentContext = toFiniteNumber(oai_settings.openai_max_context);
+    if (canClampContext && currentContext !== undefined) {
+        oai_settings.openai_max_context = Math.min(knownMaxContext, currentContext);
+    }
+    const syncedContext = toFiniteNumber(oai_settings.openai_max_context);
+    const displayMaxContext = !canClampContext && syncedContext !== undefined
+        ? toPositiveLimit(Math.max(knownMaxContext ?? 0, syncedContext))
+        : knownMaxContext;
+    if (displayMaxContext !== undefined) {
+        $s('#openai_max_context').attr('max', displayMaxContext);
+    }
+    syncNumericRange($s, '#openai_max_context', '#openai_max_context_counter', syncedContext, {
+        triggerInput: triggerInput && canClampContext,
+    });
+    if (currentContext !== undefined && syncedContext !== undefined && syncedContext !== currentContext && promptManager?.activeCharacter) {
+        promptManager.renderDebounced();
+    }
 
     if (reverseProxyPlaceholder) {
-        $('#openai_reverse_proxy').attr('placeholder', reverseProxyPlaceholder);
+        $s('#openai_reverse_proxy').attr('placeholder', reverseProxyPlaceholder);
     }
 
-    if (clampTemp) {
-        oai_settings.temp_openai = Math.min(maxTemp, oai_settings.temp_openai);
+    const resolvedMaxTemp = toPositiveLimit(maxTemp);
+    const currentTemp = toFiniteNumber(oai_settings.temp_openai);
+    if (clamp && clampTemp && resolvedMaxTemp !== undefined && currentTemp !== undefined) {
+        oai_settings.temp_openai = Math.min(resolvedMaxTemp, currentTemp);
     }
-    $('#temp_openai').attr('max', maxTemp).val(oai_settings.temp_openai).trigger('input');
+    const syncedTemp = toFiniteNumber(oai_settings.temp_openai);
+    if (resolvedMaxTemp !== undefined) {
+        $s('#temp_openai').attr('max', resolvedMaxTemp);
+    }
+    syncNumericRange($s, '#temp_openai', '#temp_counter_openai', syncedTemp, {
+        triggerInput,
+        decimals: 2,
+    });
+
+    const isCohere = source === chat_completion_sources.COHERE;
+    const penMin = isCohere ? 0 : -2;
+    const penMax = isCohere ? 1 : 2;
+    for (const [selector, counterSelector, key] of [
+        ['#pres_pen_openai', '#pres_pen_counter_openai', 'pres_pen_openai'],
+        ['#freq_pen_openai', '#freq_pen_counter_openai', 'freq_pen_openai'],
+    ]) {
+        const currentPen = toFiniteNumber(oai_settings[key]);
+        if (clamp && isCohere && currentPen !== undefined) {
+            oai_settings[key] = Math.min(Math.max(penMin, currentPen), penMax);
+        }
+        $s(selector).attr({ min: penMin, max: penMax });
+        syncNumericRange($s, selector, counterSelector, toFiniteNumber(oai_settings[key]), {
+            triggerInput,
+            decimals: 2,
+        });
+    }
+
     onAfter?.();
+}
+
+function syncCurrentChatCompletionLimits({ model, clamp = true, triggerInput = true, scope = document } = {}) {
+    const source = oai_settings.chat_completion_source;
+    const resolvedModel = String(model ?? getChatCompletionModel(oai_settings) ?? '');
+    const limitSpec = getSourceLimitSpec(source, resolvedModel);
+    if (limitSpec) {
+        applyChatCompletionLimits(limitSpec, { source, clamp, triggerInput, scope });
+    }
 }
 
 function getSourceLimitSpec(source, value) {
@@ -7086,7 +7208,7 @@ function getSourceLimitSpec(source, value) {
         }
         case S.OPENROUTER:
             return {
-                maxContext: lookupModelListContext(oai_settings.openrouter_model, unlocked, ['context_length'], max_128k),
+                ...lookupModelListContext(oai_settings.openrouter_model, unlocked, ['context_length'], max_128k),
                 maxTemp: value && (value.includes('claude') || value.includes('palm-2')) ? claude_max_temp : oai_max_temp,
                 onAfter: calculateOpenRouterCost,
             };
@@ -7100,7 +7222,7 @@ function getSourceLimitSpec(source, value) {
         case S.OPENAI:
             return { maxContext: getMaxContextOpenAI(value), maxTemp: oai_max_temp, reverseProxyPlaceholder: 'https://api.openai.com/v1' };
         case S.MISTRALAI:
-            return { maxContext: lookupModelListContext(oai_settings.mistralai_model, unlocked, ['max_context_length'], max_32k), maxTemp: mistral_max_temp };
+            return { ...lookupModelListContext(oai_settings.mistralai_model, unlocked, ['max_context_length'], max_32k), maxTemp: mistral_max_temp };
         case S.COHERE: {
             const m = oai_settings.cohere_model;
             let maxContext = max_4k;
@@ -7122,10 +7244,11 @@ function getSourceLimitSpec(source, value) {
             return { maxContext, maxTemp: oai_max_temp };
         }
         case S.GROQ:
-            return { maxContext: lookupModelListContext(oai_settings.groq_model, unlocked, ['context_window'], max_128k, GROQ_CONTEXT_MAP), maxTemp: oai_max_temp };
+            return { ...lookupModelListContext(oai_settings.groq_model, unlocked, ['context_window'], max_128k, GROQ_CONTEXT_MAP), maxTemp: oai_max_temp };
         case S.AI21:
             return {
-                maxContext: unlocked ? unlocked_max : (oai_settings.ai21_model.startsWith('jamba-') ? max_256k : undefined),
+                maxContext: unlocked ? unlocked_max : max_256k,
+                isKnownContext: unlocked || String(oai_settings.ai21_model ?? '').startsWith('jamba-'),
                 maxTemp: oai_max_temp,
                 clampTemp: false,
             };
@@ -7133,18 +7256,18 @@ function getSourceLimitSpec(source, value) {
         case S.OPENCODE:
             return { maxContext: unlocked_max, maxTemp: oai_max_temp, clampTemp: false };
         case S.CHUTES:
-            return { maxContext: lookupModelListContext(oai_settings.chutes_model, unlocked, ['context_length'], max_8k), maxTemp: oai_max_temp, onAfter: calculateChutesCost };
+            return { ...lookupModelListContext(oai_settings.chutes_model, unlocked, ['context_length'], max_8k), maxTemp: oai_max_temp, onAfter: calculateChutesCost };
         case S.ELECTRONHUB:
-            return { maxContext: lookupModelListContext(oai_settings.electronhub_model, unlocked, ['tokens'], max_128k), maxTemp: oai_max_temp, onAfter: calculateElectronHubCost };
+            return { ...lookupModelListContext(oai_settings.electronhub_model, unlocked, ['tokens'], max_128k), maxTemp: oai_max_temp, onAfter: calculateElectronHubCost };
         case S.NANOGPT:
-            return { maxContext: lookupModelListContext(oai_settings.nanogpt_model, unlocked, ['context_length'], max_128k), maxTemp: oai_max_temp };
+            return { ...lookupModelListContext(oai_settings.nanogpt_model, unlocked, ['context_length'], max_128k), maxTemp: oai_max_temp };
         case S.POLLINATIONS:
         case S.COMETAPI:
             return { maxContext: unlocked ? unlocked_max : max_128k, maxTemp: oai_max_temp, clampTemp: false };
         case S.DEEPSEEK:
             return { maxContext: unlocked ? unlocked_max : max_1mil, maxTemp: oai_max_temp, clampTemp: false };
         case S.WORKERS_AI:
-            return { maxContext: getWorkersAiMaxContext(oai_settings.workers_ai_model, unlocked), maxTemp: workers_ai_max_temp };
+            return { ...getWorkersAiMaxContext(oai_settings.workers_ai_model, unlocked), maxTemp: workers_ai_max_temp };
         case S.XAI: {
             const m = oai_settings.xai_model;
             const maxContext = unlocked ? unlocked_max
@@ -7153,17 +7276,29 @@ function getSourceLimitSpec(source, value) {
             return { maxContext, maxTemp: oai_max_temp, clampTemp: false };
         }
         case S.MOONSHOT:
-            return { maxContext: lookupModelListContext(oai_settings.moonshot_model, unlocked, ['context_length'], max_32k, MOONSHOT_CONTEXT_MAP), maxTemp: claude_max_temp };
+            return { ...lookupModelListContext(oai_settings.moonshot_model, unlocked, ['context_length'], max_32k, MOONSHOT_CONTEXT_MAP), maxTemp: claude_max_temp };
         case S.FIREWORKS:
-            return { maxContext: lookupModelListContext(oai_settings.fireworks_model, unlocked, ['context_length', 'context_window'], max_32k), maxTemp: oai_max_temp };
+            return { ...lookupModelListContext(oai_settings.fireworks_model, unlocked, ['context_length', 'context_window'], max_32k), maxTemp: oai_max_temp };
         case S.SILICONFLOW:
-            return { maxContext: lookupModelListContext(oai_settings.siliconflow_model, unlocked, [], max_32k, SILICONFLOW_CONTEXT_MAP), maxTemp: oai_max_temp };
+            return { ...lookupModelListContext(oai_settings.siliconflow_model, unlocked, [], max_32k, SILICONFLOW_CONTEXT_MAP), maxTemp: oai_max_temp };
         case S.MINIMAX:
             return { maxContext: unlocked ? unlocked_max : max_1mil, maxTemp: claude_max_temp };
         case S.AWS_BEDROCK:
             return { maxContext: unlocked ? unlocked_max : (isClaudeOneMillionContextModel(oai_settings.aws_bedrock_model) ? max_1mil : max_200k), maxTemp: claude_max_temp };
+        case S.AIMLAPI: {
+            if (unlocked) {
+                return { maxContext: unlocked_max, isKnownContext: true, maxTemp: oai_max_temp };
+            }
+            const model = Array.isArray(model_list) ? model_list.find(m => m.id === oai_settings.aimlapi_model) : null;
+            const parsed = toPositiveLimit(model?.info?.contextLength ?? model?.context_length);
+            return {
+                maxContext: parsed ?? max_32k,
+                isKnownContext: parsed !== undefined,
+                maxTemp: oai_max_temp,
+            };
+        }
         case S.ZAI:
-            return { maxContext: lookupModelListContext(oai_settings.zai_model, unlocked, [], max_128k, ZAI_CONTEXT_MAP), maxTemp: claude_max_temp };
+            return { ...lookupModelListContext(oai_settings.zai_model, unlocked, [], max_128k, ZAI_CONTEXT_MAP), maxTemp: claude_max_temp };
         default:
             return null;
     }
@@ -7182,10 +7317,12 @@ async function onModelChange() {
         if (selectSpec.requireLoadedModels) {
             if (!value || (!hasModelsLoaded && !isCustomModelValueForSource(selectSpec.source, value))) {
                 console.debug(`Null ${selectSpec.settingKey} selected. Ignoring.`);
+                syncCurrentChatCompletionLimits({ clamp: false, triggerInput: false });
                 return;
             }
         } else if (selectSpec.ignoreEmpty && !value) {
             console.debug(`Null ${selectSpec.settingKey} selected. Ignoring.`);
+            syncCurrentChatCompletionLimits({ clamp: false, triggerInput: false });
             return;
         }
 
@@ -7201,30 +7338,7 @@ async function onModelChange() {
         }
     }
 
-    const source = oai_settings.chat_completion_source;
-    if (source === chat_completion_sources.AIMLAPI) {
-        const model = model_list.find(m => m.id === oai_settings.aimlapi_model);
-        const maxContext = oai_settings.max_context_unlocked ? unlocked_max : ((model?.info?.contextLength ?? model?.context_length) || max_32k);
-        $('#openai_max_context').prop('max', maxContext).val(Math.min(Number(oai_settings.openai_max_context), maxContext)).trigger('input');
-        $('#temp_openai').prop('max', oai_max_temp).val(Number(oai_settings.temp_openai)).trigger('input');
-        oai_settings.openai_max_context = Number($('#openai_max_context').val());
-        oai_settings.temp_openai = Number($('#temp_openai').val());
-    } else {
-        const limitSpec = getSourceLimitSpec(source, value);
-        if (limitSpec) {
-            applyChatCompletionLimits(limitSpec);
-        }
-    }
-
-    if (source === chat_completion_sources.COHERE) {
-        oai_settings.pres_pen_openai = Math.min(Math.max(0, oai_settings.pres_pen_openai), 1);
-        $('#pres_pen_openai').attr('max', 1).attr('min', 0).val(oai_settings.pres_pen_openai).trigger('input');
-        oai_settings.freq_pen_openai = Math.min(Math.max(0, oai_settings.freq_pen_openai), 1);
-        $('#freq_pen_openai').attr('max', 1).attr('min', 0).val(oai_settings.freq_pen_openai).trigger('input');
-    } else {
-        $('#pres_pen_openai').attr('max', 2).attr('min', -2).val(oai_settings.pres_pen_openai).trigger('input');
-        $('#freq_pen_openai').attr('max', 2).attr('min', -2).val(oai_settings.freq_pen_openai).trigger('input');
-    }
+    syncCurrentChatCompletionLimits({ model: value });
 
     saveSettingsDebounced();
     updateFeatureSupportFlags();
@@ -7403,11 +7517,20 @@ function toggleChatCompletionForms() {
         if (source === chat_completion_sources.VERTEXAI) {
             onVertexAIAuthModeChange.call($('#vertexai_auth_mode')[0]);
         }
+    } else {
+        syncCurrentChatCompletionLimits({ clamp: false, triggerInput: false });
     }
 
-    $('[data-source]').each(function () {
+    updateDataSourceVisibility(document);
+
+    setToolReasoningControls();
+}
+
+function updateDataSourceVisibility(scope = document) {
+    const source = oai_settings.chat_completion_source;
+    $(scope).find('[data-source]').each(function () {
         const mode = $(this).data('source-mode');
-        const validSources = $(this).data('source').split(',');
+        const validSources = String($(this).data('source')).split(',');
         const validCustomFormats = String($(this).data('custom-api-format') ?? '').split(',').filter(Boolean);
         const matchesCustomFormat = source !== chat_completion_sources.CUSTOM
             || validCustomFormats.length === 0
@@ -7415,8 +7538,6 @@ function toggleChatCompletionForms() {
         const matches = validSources.includes(source) && matchesCustomFormat;
         $(this).toggle(mode !== 'except' ? matches : !matches);
     });
-
-    setToolReasoningControls();
 }
 
 async function testApiConnection() {
@@ -8280,8 +8401,10 @@ export function initOpenAI() {
         });
         $q('#oai_max_context_unlocked').on('input', function (_e, data) {
             oai_settings.max_context_unlocked = !!$(this).prop('checked');
-            if (data?.source !== 'preset') {
-                $('#chat_completion_source').trigger('change');
+            if (data?.source === 'preset') {
+                syncCurrentChatCompletionLimits({ clamp: false, triggerInput: false });
+            } else {
+                syncCurrentChatCompletionLimits();
             }
             saveSettingsDebounced();
         });
