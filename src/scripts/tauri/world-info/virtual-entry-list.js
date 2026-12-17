@@ -17,9 +17,11 @@ const MIN_LIST_WINDOW_PX = 400;
  * @property {HTMLElement | DocumentFragment | null} [keywordHeaders]
  * @property {boolean} [virtualize]
  * @property {number | null} [jumpIndex]
+ * @property {(nodes: Node | Node[]) => void} [appendNodes]
  * @property {(item: any, index: number) => HTMLElement | null} createRow
  * @property {(element: HTMLElement, index: number) => void} [onUnmountRow]
  * @property {(element: HTMLElement, index: number) => void} [onRowMounted]
+ * @property {(element: HTMLElement) => void} [onJumpTargetMounted]
  */
 
 /**
@@ -88,6 +90,8 @@ export function createWorldInfoVirtualList({
     let unsubscribeVirtualizer = null;
     /** @type {ResizeObserver | null} */
     let marginResizeObserver = null;
+    /** @type {MutationObserver | null} */
+    let pendingMountObserver = null;
     let isReconciling = false;
     let pendingReconcile = false;
     /** @type {number | null} */
@@ -322,6 +326,8 @@ export function createWorldInfoVirtualList({
 
         marginResizeObserver?.disconnect();
         marginResizeObserver = null;
+        pendingMountObserver?.disconnect();
+        pendingMountObserver = null;
 
         for (const [index, el] of mountedByIndex.entries()) {
             onUnmountRowFn?.(el, index);
@@ -348,6 +354,57 @@ export function createWorldInfoVirtualList({
     }
 
     /**
+     * Scrolls `effectiveScrollEl` so `target` aligns inside the scroll viewport and notifies the caller.
+     * @param {HTMLElement} target
+     * @param {((element: HTMLElement) => void) | undefined} onJumpTargetMounted
+     */
+    function revealJumpTarget(target, onJumpTargetMounted) {
+        if (!target.isConnected) return;
+        if (effectiveScrollEl) {
+            const scrollRect = effectiveScrollEl.getBoundingClientRect();
+            const targetRect = target.getBoundingClientRect();
+            effectiveScrollEl.scrollTop = Math.max(0, effectiveScrollEl.scrollTop + (targetRect.top - scrollRect.top));
+        }
+        onJumpTargetMounted?.(target);
+    }
+
+    /**
+     * Flushes `onRowMounted` callbacks and jump target reveal once deferred-append rows connect.
+     * @param {{ rowEl: HTMLElement, idx: number }[]} mounted
+     * @param {HTMLElement | null} jumpTarget
+     * @param {((element: HTMLElement) => void) | undefined} onJumpTargetMounted
+     */
+    function observeDeferredMount(mounted, jumpTarget, onJumpTargetMounted) {
+        const pendingRows = new Set(mounted);
+        let jumpPending = Boolean(jumpTarget);
+
+        const flushConnected = () => {
+            for (const entry of Array.from(pendingRows)) {
+                if (!entry.rowEl.isConnected) continue;
+                pendingRows.delete(entry);
+                onRowMountedFn?.(entry.rowEl, entry.idx);
+            }
+            if (jumpPending && jumpTarget?.isConnected) {
+                jumpPending = false;
+                revealJumpTarget(jumpTarget, onJumpTargetMounted);
+            }
+            if (pendingRows.size === 0 && !jumpPending) {
+                pendingMountObserver?.disconnect();
+                pendingMountObserver = null;
+            }
+        };
+
+        flushConnected();
+        if ((pendingRows.size === 0 && !jumpPending) || typeof MutationObserver !== 'function') {
+            return;
+        }
+
+        pendingMountObserver?.disconnect();
+        pendingMountObserver = new MutationObserver(flushConnected);
+        pendingMountObserver.observe(listElement, { childList: true, subtree: true });
+    }
+
+    /**
      * Mounts a page of items into `#world_popup_entries_list`.
      * @param {WorldInfoVirtualMountOptions} options
      * @returns {HTMLElement | null} Mounted row element for `jumpIndex`, if requested.
@@ -357,9 +414,11 @@ export function createWorldInfoVirtualList({
         keywordHeaders = null,
         virtualize: shouldVirtualize = true,
         jumpIndex = null,
+        appendNodes,
         createRow,
         onUnmountRow,
         onRowMounted,
+        onJumpTargetMounted,
     }) {
         teardown();
 
@@ -369,13 +428,22 @@ export function createWorldInfoVirtualList({
         onUnmountRowFn = onUnmountRow ?? null;
         onRowMountedFn = onRowMounted ?? null;
 
+        let appendDeferred = false;
         if (keywordHeaders) {
             if (keywordHeaders instanceof HTMLElement) {
                 headerAnchor = keywordHeaders;
-                listElement.appendChild(keywordHeaders);
             } else {
                 const firstEl = keywordHeaders.firstElementChild;
                 headerAnchor = firstEl instanceof HTMLElement ? firstEl : null;
+            }
+            if (appendNodes) {
+                appendNodes(keywordHeaders);
+                if (headerAnchor && !listElement.contains(headerAnchor)) {
+                    // An external append interceptor captured the nodes instead of attaching them synchronously.
+                    appendDeferred = true;
+                    virtualize = false;
+                }
+            } else {
                 listElement.appendChild(keywordHeaders);
             }
         }
@@ -385,7 +453,7 @@ export function createWorldInfoVirtualList({
         }
 
         if (!virtualize) {
-            const fragment = document.createDocumentFragment();
+            const rowEls = [];
             const mounted = [];
             for (let idx = 0; idx < items.length; idx += 1) {
                 const rowEl = createRowFn(items[idx], idx);
@@ -393,23 +461,32 @@ export function createWorldInfoVirtualList({
                 rowEl.dataset.index = String(idx);
                 mountedByIndex.set(idx, rowEl);
                 indexByElement.set(rowEl, idx);
-                fragment.appendChild(rowEl);
+                rowEls.push(rowEl);
                 mounted.push({ rowEl, idx });
             }
-            listElement.appendChild(fragment);
-            for (const { rowEl, idx } of mounted) {
-                onRowMountedFn?.(rowEl, idx);
-            }
-            if (typeof jumpIndex === 'number' && jumpIndex >= 0 && jumpIndex < items.length) {
-                const target = mountedByIndex.get(jumpIndex) ?? null;
-                if (target && target.isConnected && effectiveScrollEl) {
-                    const listRect = listElement.getBoundingClientRect();
-                    const targetRect = target.getBoundingClientRect();
-                    effectiveScrollEl.scrollTop = Math.max(0, targetRect.top - listRect.top);
+            if (rowEls.length > 0) {
+                if (appendDeferred && appendNodes) {
+                    appendNodes(rowEls);
+                } else {
+                    const fragment = document.createDocumentFragment();
+                    for (const rowEl of rowEls) fragment.appendChild(rowEl);
+                    listElement.appendChild(fragment);
                 }
-                return target;
             }
-            return null;
+            const target = (typeof jumpIndex === 'number' && jumpIndex >= 0 && jumpIndex < items.length)
+                ? (mountedByIndex.get(jumpIndex) ?? null)
+                : null;
+            if (appendDeferred) {
+                observeDeferredMount(mounted, target, onJumpTargetMounted);
+            } else {
+                for (const { rowEl, idx } of mounted) {
+                    onRowMountedFn?.(rowEl, idx);
+                }
+                if (target) {
+                    revealJumpTarget(target, onJumpTargetMounted);
+                }
+            }
+            return target;
         }
 
         topSpacer = createSpacer('top');
@@ -521,7 +598,11 @@ export function createWorldInfoVirtualList({
                 virtualizer._willUpdate();
                 reconcileVirtualRows();
             }
-            return mountedByIndex.get(jumpIndex) ?? null;
+            const target = mountedByIndex.get(jumpIndex) ?? null;
+            if (target?.isConnected) {
+                onJumpTargetMounted?.(target);
+            }
+            return target;
         }
 
         return null;

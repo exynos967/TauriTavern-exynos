@@ -1385,7 +1385,13 @@ async function firstLoadInit() {
 
             if (extensionsEnabled && deferThirdPartyExtensions) {
                 await nextPaint();
-                await activateDeferredThirdPartyExtensions({ parallelism: 1 });
+                try {
+                    await activateDeferredThirdPartyExtensions({ parallelism: 1 });
+                } catch (error) {
+                    console.error('Failed to activate deferred third-party extensions:', error);
+                    toastr.error(t`Failed to initialize third-party extensions. Check the console for details.`);
+                    return;
+                }
                 await eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED);
                 doDailyExtensionUpdatesCheck();
                 await initialChatLoad;
@@ -13223,13 +13229,19 @@ export async function doNavbarIconClick() {
         const openDrawers = document.querySelectorAll('.drawer-content.openDrawer:not(.pinnedOpen)');
         for (const openPanel of openDrawers) setTopLevelDrawerOpen(openPanel, false);
         const skipAssistantBackedHydrate = panel.id === 'AdvancedFormatting' && panel.dataset.ttAssistant === 'assistant';
-        const hydratePromise = panel.hasAttribute('data-tt-lazy-drawer') && !skipAssistantBackedHydrate
+        const hydratePromise = Boolean(panel.id) && !skipAssistantBackedHydrate && !isDrawerHydrated(panel.id)
             ? ensureDrawerHydrated(panel.id)
             : Promise.resolve(panel);
-        if (openDrawers.length && animation_duration) {
-            await Promise.all([delay(animation_duration), hydratePromise]);
-        } else {
-            await hydratePromise;
+        try {
+            if (openDrawers.length && animation_duration) {
+                await Promise.all([delay(animation_duration), hydratePromise]);
+            } else {
+                await hydratePromise;
+            }
+        } catch (error) {
+            console.error(`Failed to hydrate drawer #${panel.id}:`, error);
+            toastr.error(t`Failed to open drawer. Check the console for details.`);
+            return;
         }
         setTopLevelDrawerOpen(panel, true);
 

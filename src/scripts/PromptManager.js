@@ -2112,8 +2112,6 @@ class PromptManager {
 
         const headerHtml = await renderTemplateAsync('promptManagerHeader', { error: this.error, errorDiv, prefix, totalActiveTokens });
         if (generation !== this.#renderGeneration) return;
-        const listHeaderHtml = this.listElement ? '' : await renderTemplateAsync('promptManagerListHeader', { prefix });
-        if (generation !== this.#renderGeneration) return;
 
         let prompts = [];
         let footerHtml = '';
@@ -2127,14 +2125,22 @@ class PromptManager {
         }
 
         const partSelector = part => `:scope > .${prefix}prompt_manager_${part}`;
-        let rangeBlockDiv = this.listElement?.parentElement;
-        if (!rangeBlockDiv) {
-            rangeBlockDiv = parseHtml(headerHtml).querySelector('.range-block');
+        let rangeBlockDiv = this.containerElement.querySelector(':scope > .range-block');
+        if (!rangeBlockDiv || !rangeBlockDiv.querySelector(partSelector('header'))) {
+            const listHeaderHtml = await renderTemplateAsync('promptManagerListHeader', { prefix });
+            if (generation !== this.#renderGeneration) return;
+            rangeBlockDiv = this.containerElement.querySelector(':scope > .range-block');
+            if (!rangeBlockDiv || !rangeBlockDiv.querySelector(partSelector('header'))) {
+                rangeBlockDiv = parseHtml(headerHtml).querySelector('.range-block');
+                this.listElement = rangeBlockDiv.querySelector(`#${prefix}prompt_manager_list`);
+                this.listElement.innerHTML = listHeaderHtml;
+                this.containerElement.replaceChildren(rangeBlockDiv);
+                this.#renderedMarkup.set(rangeBlockDiv.querySelector(partSelector('header')), headerHtml);
+                this.makeDraggable();
+            }
+        }
+        if (!this.listElement?.isConnected || !rangeBlockDiv.contains(this.listElement)) {
             this.listElement = rangeBlockDiv.querySelector(`#${prefix}prompt_manager_list`);
-            this.listElement.innerHTML = listHeaderHtml;
-            this.containerElement.replaceChildren(rangeBlockDiv);
-            this.#renderedMarkup.set(rangeBlockDiv.querySelector(partSelector('header')), headerHtml);
-            this.makeDraggable();
         }
 
         // The list's siblings keep their elements; only their content is rebuilt.
@@ -2163,7 +2169,7 @@ class PromptManager {
             footerDiv.replaceChildren(...templateFooterDiv.childNodes);
         } else {
             footerDiv = templateFooterDiv;
-            this.listElement.before(footerDiv);
+            headerDiv.after(footerDiv);
         }
         this.#renderedMarkup.set(footerDiv, footerHtml);
 
@@ -2186,11 +2192,44 @@ class PromptManager {
         footerDiv.querySelector('#prompt-manager-export').addEventListener('click', this.handleFullExport);
     }
 
+    #resolveListElement() {
+        const { prefix } = this.configuration;
+        if (this.listElement?.isConnected && (!this.containerElement || this.containerElement.contains(this.listElement))) {
+            return this.listElement;
+        }
+        const resolved = this.containerElement?.querySelector(`#${prefix}prompt_manager_list`) ?? null;
+        this.listElement = resolved;
+        return resolved;
+    }
+
+    #ensureDraggable(listElement) {
+        if (!listElement) return;
+        const $list = $(listElement);
+        if (typeof $list.sortable === 'function' && $list.sortable('instance') !== undefined) {
+            return;
+        }
+        this.makeDraggable();
+    }
+
     /**
      * Brings the prompt list in line with the current state.
      */
     async renderPromptManagerListItems() {
         if (!this.serviceSettings.prompts) return;
+        const { prefix } = this.configuration;
+        const promptManagerList = this.#resolveListElement();
+        if (!promptManagerList) return;
+        if (!promptManagerList.querySelector(`:scope > .${prefix}prompt_manager_list_separator`)) {
+            const listHeaderHtml = await renderTemplateAsync('promptManagerListHeader', { prefix });
+            const currentList = this.#resolveListElement();
+            if (!currentList) return;
+            if (!currentList.querySelector(`:scope > .${prefix}prompt_manager_list_separator`)) {
+                currentList.prepend(parseHtml(listHeaderHtml));
+            }
+            this.#ensureDraggable(currentList);
+        } else {
+            this.#ensureDraggable(promptManagerList);
+        }
         this.#renderListRows();
     }
 
@@ -2199,8 +2238,11 @@ class PromptManager {
      * token count changes; the token count is rebuilt on its own.
      */
     #renderListRows() {
-        const promptManagerList = this.listElement;
+        const promptManagerList = this.#resolveListElement();
+        if (!promptManagerList) return;
         const { prefix } = this.configuration;
+        const separator = promptManagerList.querySelector(`:scope > .${prefix}prompt_manager_list_separator`);
+        if (!separator) return;
         const previewPending = this.#previewPending;
         const dragHandleClass = isMobile() ? ' ui-sortable-handle' : '';
 
@@ -2351,7 +2393,7 @@ class PromptManager {
 
         // Rows already in place are not moved.
         const kept = new Set(rows);
-        let cursor = promptManagerList.querySelector(`:scope > .${prefix}prompt_manager_list_separator`).nextElementSibling;
+        let cursor = separator.nextElementSibling;
         const skipRemoved = () => {
             while (cursor && !kept.has(cursor)) {
                 const next = cursor.nextElementSibling;

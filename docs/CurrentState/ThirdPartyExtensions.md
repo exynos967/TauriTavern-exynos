@@ -43,6 +43,7 @@
 当前启动时序约束：
 
 - third-party 扩展 discovery 可以提前，但 local/global third-party 模块求值不再阻塞 `APP_READY`
+- 必需 ChatSurface 扩展按 [ChatSurface.md](../API/ChatSurface.md) 在 `APP_READY` 前激活，不触发全量抽屉水合以保护首屏关键路径；延后激活的第三方扩展（`activateDeferredThirdPartyExtensions()`）及含启用态第三方扩展的离线重载（`activateOfflineExtensions()`）在激活前统一补齐 `jQuery UI`、`Select2` 与剩余懒加载抽屉 DOM（`ensureAllDrawersHydrated()`）；无待激活的启用态第三方扩展时抽屉继续按需懒加载
 - `APP_READY` 发出后，晚加载的 third-party 扩展仍可依赖 `eventSource` 对 `APP_READY` 的 auto-fire 语义完成 ready 钩子
 - `EXTENSION_SETTINGS_LOADED` 在存在待激活 third-party 扩展时会延后到 deferred activation 完成后再发出
 

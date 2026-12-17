@@ -1,5 +1,5 @@
 import { expect, onTestFinished, test } from '@rstest/core';
-import { captureBrowserErrors, createFrontend } from '../helpers/frontend.mjs';
+import { captureBrowserErrors, createFrontend, createPaginationWaiter } from '../helpers/frontend.mjs';
 
 function jqueryAjax(window, options) {
     return new Promise(resolve => {
@@ -76,6 +76,13 @@ test('real startup initializes third-party globals, ABI v2, real event order, de
     expect(lifecycleOrder.indexOf('APP_READY')).toBeGreaterThan(lifecycleOrder.indexOf('APP_INITIALIZED'));
     expect(lifecycleOrder.indexOf('EXTENSION_SETTINGS_LOADED')).toBeGreaterThanOrEqual(0);
     expect(window.webHostFixtureActivated).toBe(true);
+    // Snapshot captured synchronously inside the deferred third-party module proves drawers were hydrated BEFORE it evaluated.
+    expect(window.webHostFixtureDomSnapshot).toEqual({
+        remainingLazyDrawers: 0,
+        hasOpenAiSettings: true,
+        hasWorldEditorSelect: true,
+        hasCustomCss: true,
+    });
 
     // 2. Host ABI v2 + real startup global library shims (without manual initLibraryShims)
     expect(window.__TAURITAVERN__?.abiVersion).toBe(2);
@@ -379,4 +386,195 @@ test('NovelAI compatibility shim links for third-party imports and fails fast on
     expect(scriptMod.novelai_setting_names).toBe(naiMod.novelai_setting_names);
     expect(() => naiMod.getNovelGenerationData()).toThrow(/NovelAI/i);
     await expect(naiMod.generateNovelWithStreaming()).rejects.toThrow(/NovelAI/i);
+});
+
+test('PromptManager re-renders header, footer, and rows cleanly when an extension replaces #completion_prompt_manager_list inside a wrapper', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    const script = await load('script.js');
+    const { ensureDrawerHydrated } = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
+    const openai = await load('scripts/openai.js');
+    openai.initOpenAI();
+    script.changeMainAPI('openai');
+    openai.loadOpenAISettings(
+        { openai_setting_names: ['Default'], openai_settings: [JSON.stringify({})] },
+        { ...openai.oai_settings, preset_settings_openai: 'Default' },
+    );
+    await ensureDrawerHydrated('left-nav-panel');
+
+    const pm = openai.promptManager;
+    pm.activeCharacter = { id: 100001, name: 'Alice' };
+    await pm.renderPromptManager();
+    await pm.renderPromptManagerListItems();
+    const originalList = window.document.getElementById('completion_prompt_manager_list');
+    expect(originalList).not.toBeNull();
+
+    // Simulate a third-party extension replacing the prompt list with a fresh empty <ul> inside a host wrapper
+    // without touching internal pm.listElement references.
+    const wrapper = window.document.createElement('div');
+    wrapper.className = 'third-party-list-host';
+    originalList.replaceWith(wrapper);
+    const wrappedList = window.document.createElement('ul');
+    wrappedList.id = 'completion_prompt_manager_list';
+    wrapper.append(wrappedList);
+
+    // Remove the existing footer to verify re-insertion anchors after headerDiv, not inside the wrapper.
+    const rangeBlock = pm.containerElement.querySelector(':scope > .range-block');
+    rangeBlock.querySelector(':scope > .completion_prompt_manager_footer')?.remove();
+    pm.error = 'Wrapped render warning';
+    await pm.renderPromptManager();
+    await pm.renderPromptManagerListItems();
+
+    expect(rangeBlock.querySelector(':scope > .completion_prompt_manager_error')?.textContent).toContain('Wrapped render warning');
+    const footer = rangeBlock.querySelector(':scope > .completion_prompt_manager_footer');
+    expect(footer).not.toBeNull();
+    expect(footer.parentElement).toBe(rangeBlock);
+    expect(wrapper.contains(footer)).toBe(false);
+    expect(wrapper.contains(wrappedList)).toBe(true);
+    expect(wrappedList.querySelector(':scope > .completion_prompt_manager_list_separator')).not.toBeNull();
+    expect(wrappedList.querySelectorAll(':scope > .completion_prompt_manager_prompt').length).toBeGreaterThan(0);
+    expect(window.jQuery(wrappedList).sortable('instance')).toBeDefined();
+});
+
+test('WorldInfo honors deferred $.fn.append capture with jump reveal, ignores pass-through append wrappers, and restores header Select2 lifecycle', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+    const { ensureDrawerHydrated } = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
+    const { accountStorage } = await load('scripts/util/AccountStorage.js');
+    await ensureDrawerHydrated('WorldInfo');
+    const drawer = window.document.getElementById('WorldInfo');
+    drawer.classList.replace('closedDrawer', 'openDrawer');
+    drawer.style.height = '80px';
+    drawer.style.overflow = 'auto';
+    wi.initWorldInfo();
+
+    const $ = window.jQuery;
+    const editorSelect = window.document.getElementById('world_editor_select');
+    const worldInfoSelect = window.document.getElementById('world_info');
+
+    // Extension customizes #world_editor_select Select2 and hides #world_info for a custom display.
+    $(editorSelect).select2({
+        allowClear: false,
+        dropdownCssClass: 'ext-custom-wi-dropdown',
+        minimumResultsForSearch: 0,
+    });
+    worldInfoSelect.style.display = 'none';
+
+    // Desktop first interaction must not overwrite extension Select2 options or mount a duplicate Select2 on hidden #world_info.
+    $(editorSelect).trigger('focus');
+    expect($(editorSelect).data('select2')?.options?.get('allowClear')).toBe(false);
+    expect($(editorSelect).data('select2')?.options?.get('dropdownCssClass')).toBe('ext-custom-wi-dropdown');
+    expect($(worldInfoSelect).data('select2')).toBeUndefined();
+    expect(window.document.querySelectorAll('#WIMultiSelector .select2-container')).toHaveLength(0);
+
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (url, options) => {
+        if (String(url) === '/api/settings/get') {
+            return window.Response.json({ world_names: ['CapturedBook', 'VirtualBook'] });
+        }
+        return origFetch(url, options);
+    };
+    onTestFinished(() => { window.fetch = origFetch; });
+    await wi.updateWorldInfoList();
+
+    // When the extension later un-hides #world_info, focusing it initializes stock Select2 and quick-select click binding,
+    // and destroying/re-focusing re-attaches quick selection to the rebuilt Select2 container.
+    worldInfoSelect.style.display = '';
+    $(worldInfoSelect).trigger('focus');
+    expect($(worldInfoSelect).data('select2')).toBeDefined();
+    $(worldInfoSelect).select2('destroy');
+    $(worldInfoSelect).trigger('focus');
+    expect($(worldInfoSelect).data('select2')).toBeDefined();
+
+    // Select 'VirtualBook' in #world_info and click its Select2 choice chip to verify quick-selection switches #world_editor_select.
+    wi.worldInfoCache.set('VirtualBook', { entries: {} });
+    $(worldInfoSelect).val(['1']).trigger('change');
+    const choiceChip = $(worldInfoSelect).next('span.select2-container').find('.select2-selection__choice__display')[0];
+    expect(choiceChip).toBeDefined();
+    choiceChip.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect($(editorSelect).val()).toBe('1');
+    $(editorSelect).val('');
+
+    // 1. Deferred $.fn.append capture during pagination delivers entries and scrolls/highlights jump targets into the drawer viewport.
+    const originalPagination = $.fn.pagination;
+    let lastPageCalls = [];
+    let renderDone = Promise.withResolvers();
+    $.fn.pagination = function (options, ...args) {
+        if (options && typeof options === 'object' && this[0]?.id === 'world_info_pagination' && typeof options.callback === 'function') {
+            const nativeCallback = options.callback;
+            options = {
+                ...options,
+                callback: async function (...cbArgs) {
+                    const origAppend = $.fn.append;
+                    const list = window.document.getElementById('world_popup_entries_list');
+                    const pageCalls = [];
+                    $.fn.append = function (...appendArgs) {
+                        if (this.length === 1 && this[0] === list) {
+                            pageCalls.push(appendArgs);
+                            return this;
+                        }
+                        return origAppend.apply(this, appendArgs);
+                    };
+                    try {
+                        await nativeCallback.apply(this, cbArgs);
+                    } finally {
+                        $.fn.append = origAppend;
+                    }
+                    lastPageCalls = pageCalls;
+                    // Simulate asynchronous framework mount after nativeCallback resolves.
+                    await Promise.resolve();
+                    for (const appendArgs of pageCalls) {
+                        origAppend.apply($(list), appendArgs);
+                    }
+                    renderDone.resolve();
+                },
+            };
+        }
+        return originalPagination.call(this, options, ...args);
+    };
+    Object.assign($.fn.pagination, originalPagination);
+    onTestFinished(() => { $.fn.pagination = originalPagination; });
+
+    const entries = {};
+    for (let i = 0; i < 6; i += 1) {
+        entries[i] = { ...structuredClone(wi.newWorldInfoEntryTemplate), uid: i, comment: `Entry ${i}` };
+    }
+    wi.worldInfoCache.set('CapturedBook', { entries });
+    const opened = await wi.openWorldInfoEntry('CapturedBook', 4, { flash: true });
+    expect(opened).toBe(true);
+    await renderDone.promise;
+    await Promise.resolve();
+
+    expect(lastPageCalls.length).toBe(2);
+    const jumpedRow = window.document.querySelector('#world_popup_entries_list .world_entry[uid="4"]');
+    expect(jumpedRow).not.toBeNull();
+    expect(jumpedRow.querySelector('textarea[name="comment"]')?.value).toBe('Entry 4');
+    expect(jumpedRow.classList.contains('flash')).toBe(true);
+    const drawerRect = drawer.getBoundingClientRect();
+    const rowRect = jumpedRow.getBoundingClientRect();
+    expect(rowRect.top).toBeGreaterThanOrEqual(drawerRect.top - 1);
+    expect(rowRect.top).toBeLessThan(drawerRect.bottom);
+
+    // 2. Removing the deferred capture wrapper restores virtualized mounting (bounded subset of rows),
+    // even with a pass-through global $.fn.append wrapper active.
+    $.fn.pagination = originalPagination;
+    const origGlobalAppend = $.fn.append;
+    $.fn.append = function (...args) { return origGlobalAppend.apply(this, args); };
+    onTestFinished(() => { $.fn.append = origGlobalAppend; });
+
+    const waitForVirtualRender = createPaginationWaiter(window);
+    const bigEntries = {};
+    for (let i = 0; i < 60; i += 1) {
+        bigEntries[i] = { ...structuredClone(wi.newWorldInfoEntryTemplate), uid: i, comment: `Virtual ${i}` };
+    }
+    wi.worldInfoCache.set('VirtualBook', { entries: bigEntries });
+    accountStorage.setItem('WI_PerPage', '100');
+    await waitForVirtualRender(() => wi.showWorldEditor('VirtualBook'));
+    const mountedCount = window.document.querySelectorAll('#world_popup_entries_list .world_entry').length;
+    expect(mountedCount).toBeGreaterThan(0);
+    expect(mountedCount).toBeLessThan(60);
 });

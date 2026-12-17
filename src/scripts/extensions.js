@@ -18,6 +18,7 @@ import { createThirdPartyStylesheetResolver } from './extensions/runtime/third-p
 import { createExtensionAssetLoader } from './extensions/runtime/asset-loader.js';
 import { getExtensionResourceUrl, isThirdPartyExtension } from './extensions/runtime/resource-paths.js';
 import { ensureJQueryUiLoaded, ensureSelect2Loaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
+import { ensureAllDrawersHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 export {
     getContext,
@@ -64,8 +65,22 @@ const addExtensionStyle = extensionAssetLoader.addExtensionStyle;
 let thirdPartyHljsPromise = null;
 
 const getApiUrl = () => extension_settings.apiUrl;
-const sortManifestsByOrder = (a, b) => parseInt(a.loading_order) - parseInt(b.loading_order) || String(a.display_name).localeCompare(String(b.display_name));
-const sortManifestsByName = (a, b) => String(a.display_name).localeCompare(String(b.display_name)) || parseInt(a.loading_order) - parseInt(b.loading_order);
+function getManifestLoadingOrder(manifest) {
+    const raw = manifest?.loading_order;
+    if (typeof raw === 'number') {
+        return Number.isSafeInteger(raw) ? raw : 0;
+    }
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (/^[+-]?\d+$/.test(trimmed)) {
+            const parsed = Number(trimmed);
+            return Number.isSafeInteger(parsed) ? parsed : 0;
+        }
+    }
+    return 0;
+}
+const sortManifestsByOrder = (a, b) => getManifestLoadingOrder(a) - getManifestLoadingOrder(b) || String(a.display_name).localeCompare(String(b.display_name));
+const sortManifestsByName = (a, b) => String(a.display_name).localeCompare(String(b.display_name)) || getManifestLoadingOrder(a) - getManifestLoadingOrder(b);
 let connectedToApi = false;
 
 /**
@@ -892,7 +907,7 @@ async function activateExtensions({ parallelism = 1, includeExtension = () => tr
     };
 
     for (const [name, manifest] of extensions) {
-        const order = Number.parseInt(String(manifest.loading_order ?? '0'), 10) || 0;
+        const order = getManifestLoadingOrder(manifest);
         if (currentOrder === null) {
             currentOrder = order;
         }
@@ -2025,6 +2040,15 @@ export async function activateStartupSystemExtensions({
     return hasPendingDeferredThirdPartyActivation();
 }
 
+async function ensureThirdPartyRuntimeReady() {
+    // Third-party SillyTavern extensions expect jQuery UI, Select2, and standard drawer DOM synchronously at init time.
+    await Promise.all([
+        ensureJQueryUiLoaded(),
+        ensureSelect2Loaded(),
+        ensureAllDrawersHydrated(),
+    ]);
+}
+
 export async function activateDeferredThirdPartyExtensions({ parallelism = 1 } = {}) {
     await prepareOfflineExtensionsActivation();
 
@@ -2032,8 +2056,7 @@ export async function activateDeferredThirdPartyExtensions({ parallelism = 1 } =
         return;
     }
 
-    // Third-party SillyTavern extensions expect jQuery UI & Select2 synchronously at init time.
-    await Promise.all([ensureJQueryUiLoaded(), ensureSelect2Loaded()]);
+    await ensureThirdPartyRuntimeReady();
 
     if (!connectedToApi && extension_settings.autoConnect && extension_settings.apiUrl) {
         await connectToApi(extension_settings.apiUrl, {
@@ -2065,8 +2088,8 @@ export async function activateOfflineExtensions({ versionChanged, enableAutoUpda
         forceRefresh,
     });
 
-    if (extensionNames.some((name) => !isSystemExtension(name))) {
-        await Promise.all([ensureJQueryUiLoaded(), ensureSelect2Loaded()]);
+    if (extensionNames.some((name) => !isSystemExtension(name) && !extension_settings.disabledExtensions.includes(name))) {
+        await ensureThirdPartyRuntimeReady();
     }
 
     await activateExtensions({ parallelism, resetErrors: true });

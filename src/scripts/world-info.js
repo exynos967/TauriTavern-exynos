@@ -2811,11 +2811,14 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
                     : -1;
 
                 const virtualList = getWorldInfoVirtualList(listEl);
-                const target = virtualList?.mountItems({
+                virtualList?.mountItems({
                     items: page,
                     keywordHeaders,
                     virtualize: !isCustomOrder,
                     jumpIndex: jumpIndex >= 0 ? jumpIndex : null,
+                    appendNodes: (nodes) => {
+                        worldEntriesList.append(nodes);
+                    },
                     createRow: (entry) => {
                         try {
                             return createWorldEntryElement(name, data, entry, { isCustomOrder });
@@ -2833,11 +2836,12 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
                             }
                         }
                     },
-                }) ?? null;
-
-                if (target?.isConnected && flashOnNav) {
-                    flashHighlight($(target));
-                }
+                    onJumpTargetMounted: (target) => {
+                        if (flashOnNav) {
+                            flashHighlight($(target));
+                        }
+                    },
+                });
             } catch (error) {
                 console.error('Error while rendering WI entries:', error);
             }
@@ -6702,49 +6706,59 @@ export function initWorldInfo() {
         // World Info and typing into entry filters stay free of synchronous Select2 layout work;
         // native <select> handles programmatic .val().trigger('change') immediately.
         if (!isMobile()) {
-            let headerSelect2Initialized = false;
             const initHeaderSelect2 = (event) => {
-                if (headerSelect2Initialized || typeof $.fn.select2 !== 'function') return;
+                if (typeof $.fn.select2 !== 'function') return;
                 const $editorSelect = $('#world_editor_select');
                 const $worldInfoSelect = $('#world_info');
                 if (!$editorSelect.length || !$worldInfoSelect.length) return;
-                headerSelect2Initialized = true;
 
-                $editorSelect.select2({
-                    placeholder: t`--- Pick to Edit ---`,
-                    searchInputPlaceholder: t`Search...`,
-                    allowClear: true,
-                    closeOnSelect: true,
-                    multiple: false,
-                });
-
-                $worldInfoSelect.select2({
-                    width: '100%',
-                    placeholder: t`No Worlds active. Click here to select.`,
-                    allowClear: true,
-                    closeOnSelect: false,
-                });
-
-                // Subscribe world loading to the select2 multiselect items (We need to target the specific select2 control)
-                select2ChoiceClickSubscribe($worldInfoSelect, target => {
-                    const name = $(target).text();
-                    const selectedIndex = world_names.indexOf(name);
-                    const alreadySelectedInEditor = $('#world_editor_select option:selected').text() === name;
-                    if (selectedIndex !== -1 && !alreadySelectedInEditor) {
-                        $('#world_editor_select').val(selectedIndex).trigger('change');
-                        console.log('Quick selection of world', name);
-                    } else {
-                        console.warn('lets not reload an already loaded list yes?');
+                let initializedTarget = false;
+                if (!$editorSelect.data('select2') && $editorSelect[0].style.display !== 'none') {
+                    $editorSelect.select2({
+                        placeholder: t`--- Pick to Edit ---`,
+                        searchInputPlaceholder: t`Search...`,
+                        allowClear: true,
+                        closeOnSelect: true,
+                        multiple: false,
+                    });
+                    if (event?.currentTarget === $editorSelect[0]) {
+                        initializedTarget = true;
                     }
-                }, { buttonStyle: true, closeDrawer: true });
+                }
 
-                if (event && (event.type === 'pointerdown' || event.type === 'mousedown') && event.currentTarget instanceof HTMLElement) {
+                if (!$worldInfoSelect.data('select2') && $worldInfoSelect[0].style.display !== 'none') {
+                    $worldInfoSelect.select2({
+                        width: '100%',
+                        placeholder: t`No Worlds active. Click here to select.`,
+                        allowClear: true,
+                        closeOnSelect: false,
+                    });
+
+                    // Subscribe world loading to the newly created select2 multiselect container.
+                    select2ChoiceClickSubscribe($worldInfoSelect, target => {
+                        const name = $(target).text();
+                        const selectedIndex = world_names.indexOf(name);
+                        const alreadySelectedInEditor = $('#world_editor_select option:selected').text() === name;
+                        if (selectedIndex !== -1 && !alreadySelectedInEditor) {
+                            $('#world_editor_select').val(selectedIndex).trigger('change');
+                            console.log('Quick selection of world', name);
+                        } else {
+                            console.warn('lets not reload an already loaded list yes?');
+                        }
+                    }, { buttonStyle: true, closeDrawer: true });
+
+                    if (event?.currentTarget === $worldInfoSelect[0]) {
+                        initializedTarget = true;
+                    }
+                }
+
+                if (initializedTarget && event && (event.type === 'pointerdown' || event.type === 'mousedown') && event.currentTarget instanceof HTMLElement) {
                     event.preventDefault();
                     $(event.currentTarget).select2('open');
                 }
             };
 
-            $('#world_editor_select, #world_info').one('pointerdown mousedown focus', initHeaderSelect2);
+            $('#world_editor_select, #world_info').on('pointerdown mousedown focus', initHeaderSelect2);
         }
 
         // Suggestion menus stay where they opened, so scrolling the list closes them.

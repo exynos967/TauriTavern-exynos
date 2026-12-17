@@ -53,6 +53,9 @@ const inflightHydrations = new Map();
 /** @type {Set<string>} */
 const hydratedPanels = new Set();
 
+/** @type {Map<string, unknown>} */
+const failedHydrations = new Map();
+
 /** @type {Map<string, string>} */
 const fetchedHtmlCache = new Map();
 
@@ -70,6 +73,9 @@ document.addEventListener('tt-drawer-need-hydrate', (event) => {
  * @returns {boolean}
  */
 export function isDrawerHydrated(panelId) {
+    if (failedHydrations.has(panelId)) {
+        return false;
+    }
     if (hydratedPanels.has(panelId)) {
         return true;
     }
@@ -135,6 +141,10 @@ async function fetchDrawerPartialHtml(partialName) {
  * @returns {Promise<HTMLElement>}
  */
 export function ensureDrawerHydrated(panelId) {
+    if (failedHydrations.has(panelId)) {
+        return Promise.reject(failedHydrations.get(panelId));
+    }
+
     const existingPanel = document.getElementById(panelId);
     if (!(existingPanel instanceof HTMLElement)) {
         return Promise.reject(new Error(`DrawerHydrator: container #${panelId} not found`));
@@ -205,10 +215,16 @@ export function ensureDrawerHydrated(panelId) {
         hydratedPanels.add(panelId);
 
         const listeners = hydrateListeners.get(panelId);
+        /** @type {unknown[]} */
+        const listenerErrors = [];
         if (listeners) {
             hydrateListeners.delete(panelId);
             for (const listener of listeners) {
-                listener(panel);
+                try {
+                    listener(panel);
+                } catch (error) {
+                    listenerErrors.push(error);
+                }
             }
         }
 
@@ -217,6 +233,15 @@ export function ensureDrawerHydrated(panelId) {
             detail: { panelId },
         }));
 
+        if (listenerErrors.length > 0) {
+            const failure = listenerErrors.length === 1
+                ? listenerErrors[0]
+                : new AggregateError(listenerErrors, `DrawerHydrator: ${listenerErrors.length} hydration listeners failed for #${panelId}`);
+            hydratedPanels.delete(panelId);
+            failedHydrations.set(panelId, failure);
+            throw failure;
+        }
+
         return panel;
     })().finally(() => {
         inflightHydrations.delete(panelId);
@@ -224,4 +249,20 @@ export function ensureDrawerHydrated(panelId) {
 
     inflightHydrations.set(panelId, promise);
     return promise;
+}
+
+/**
+ * Hydrates every remaining lazy drawer container in the document.
+ * @returns {Promise<void>}
+ */
+export async function ensureAllDrawersHydrated() {
+    const panelIds = new Set(
+        Array.from(document.querySelectorAll('[data-tt-lazy-drawer]'))
+            .filter((el) => el instanceof HTMLElement && Boolean(el.id))
+            .map((el) => el.id),
+    );
+    for (const failedId of failedHydrations.keys()) {
+        panelIds.add(failedId);
+    }
+    await Promise.all(Array.from(panelIds, (panelId) => ensureDrawerHydrated(panelId)));
 }
