@@ -578,3 +578,65 @@ test('WorldInfo honors deferred $.fn.append capture with jump reveal, ignores pa
     expect(mountedCount).toBeGreaterThan(0);
     expect(mountedCount).toBeLessThan(60);
 });
+
+test('lazy vendor stylesheets insert before app styles so WorldInfo Select2 dropdown layers above the open drawer', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    window.frameElement.style.width = '1280px';
+    window.frameElement.style.height = '800px';
+    await startHost();
+    await load('script.js');
+    const hydrator = await load('tauri/main/services/drawer-runtime/drawer-hydrator.js');
+    const wi = await load('scripts/world-info.js');
+    const lib = await load('lib.js');
+
+    await hydrator.ensureDrawerHydrated('WorldInfo');
+    await lib.getHljs();
+
+    const stylesheetPaths = Array.from(window.document.head.querySelectorAll('link[rel="stylesheet"]'))
+        .map((link) => new URL(link.href, window.document.baseURI).pathname);
+    const appStylesIndex = stylesheetPaths.findIndex((path) => path.endsWith('/dist/app-styles.bundle.css'));
+    const select2Index = stylesheetPaths.findIndex((path) => path.endsWith('/css/select2.min.css'));
+    const hljsIndex = stylesheetPaths.findIndex((path) => path.endsWith('/css/bright.min.css'));
+    const lateWorldInfoIndex = stylesheetPaths.findIndex((path) => path.endsWith('/css/world-info.css'));
+
+    expect(appStylesIndex).toBeGreaterThan(-1);
+    expect(select2Index).toBeGreaterThan(-1);
+    expect(hljsIndex).toBeGreaterThan(-1);
+    expect(select2Index).toBeLessThan(appStylesIndex);
+    expect(hljsIndex).toBeLessThan(appStylesIndex);
+    expect(lateWorldInfoIndex).toBe(-1);
+
+    const drawer = window.document.getElementById('WorldInfo');
+    window.document.getElementById('preloader')?.style.setProperty('display', 'none');
+    drawer.classList.replace('closedDrawer', 'openDrawer');
+    wi.initWorldInfo();
+
+    const $ = window.jQuery;
+    const editorSelect = window.document.getElementById('world_editor_select');
+    for (let i = 0; i < 6; i += 1) {
+        const option = window.document.createElement('option');
+        option.value = String(i);
+        option.textContent = `Lorebook ${i}`;
+        editorSelect.appendChild(option);
+    }
+
+    $(editorSelect).select2({ width: '100%' });
+    $(editorSelect).select2('open');
+
+    const holder = window.document.getElementById('top-settings-holder');
+    const dropdown = window.document.querySelector('.select2-container--open .select2-dropdown');
+    expect(dropdown).not.toBeNull();
+    const holderZ = Number.parseInt(window.getComputedStyle(holder).zIndex, 10);
+    const dropdownZ = Number.parseInt(window.getComputedStyle(dropdown).zIndex, 10);
+    expect(dropdownZ).toBeGreaterThan(holderZ);
+    expect(dropdownZ).toBeGreaterThanOrEqual(40000);
+
+    const rect = dropdown.getBoundingClientRect();
+    expect(rect.width).toBeGreaterThan(0);
+    expect(rect.height).toBeGreaterThan(0);
+    const hit = window.document.elementFromPoint(rect.left + rect.width / 2, rect.top + Math.min(20, rect.height / 2));
+    expect(hit).not.toBeNull();
+    expect(dropdown.contains(hit)).toBe(true);
+    $(editorSelect).select2('close');
+});

@@ -30,27 +30,10 @@ import libCoreBundle, {
     observeElementOffset,
     observeElementRect,
 } from './dist/lib.core.bundle.js';
+import { ensureStylesheetLoaded } from './tauri/main/services/asset-loader/lazy-assets.js';
 
 let optionalBundlePromise = null;
 let stscriptLanguageRegistered = false;
-let hljsThemeLoaded = false;
-
-function ensureHljsStylesheetLoaded() {
-    if (hljsThemeLoaded || typeof document === 'undefined') {
-        return;
-    }
-    hljsThemeLoaded = true;
-    const href = new URL('/css/bright.min.css', globalThis.location?.href || document.baseURI).href;
-    for (const link of Array.from(document.querySelectorAll('link[rel="stylesheet"]'))) {
-        if (link instanceof HTMLLinkElement && link.href === href) {
-            return;
-        }
-    }
-    const link = document.createElement('link');
-    link.rel = 'stylesheet';
-    link.href = href;
-    (document.head || document.documentElement).appendChild(link);
-}
 
 async function loadOptionalBundle() {
     if (optionalBundlePromise) {
@@ -62,7 +45,11 @@ async function loadOptionalBundle() {
 }
 
 export async function getHljs() {
-    ensureHljsStylesheetLoaded();
+    if (typeof document !== 'undefined') {
+        void ensureStylesheetLoaded('css/bright.min.css').catch((error) => {
+            console.warn('Failed to load highlight.js stylesheet:', error);
+        });
+    }
     const { hljs } = await loadOptionalBundle();
 
     if (!stscriptLanguageRegistered) {

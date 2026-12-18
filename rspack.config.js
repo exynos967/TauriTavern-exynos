@@ -344,6 +344,7 @@ function createAppCoreConfig(mode) {
           'css/rm-groups.css',
           'css/group-avatars.css',
           'css/toggle-dependent.css',
+          'css/world-info.css',
           'css/extensions-panel.css',
           'css/select2-overrides.css',
           'css/mobile-styles.css',

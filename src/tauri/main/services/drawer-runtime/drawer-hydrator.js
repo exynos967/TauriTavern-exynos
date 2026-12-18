@@ -5,7 +5,6 @@ import {
     ensureColorPickerLoaded,
     ensureJQueryUiLoaded,
     ensureSelect2Loaded,
-    ensureStylesheetLoaded,
 } from '../asset-loader/lazy-assets.js';
 
 const PARTIAL_BASE_PATH = '/partials/drawers';
@@ -20,10 +19,7 @@ const assetFetch = globalThis.fetch.bind(globalThis);
 async function preloadDrawerAssets(panelId) {
     switch (panelId) {
         case 'WorldInfo':
-            await Promise.all([
-                ensureSelect2Loaded(),
-                ensureStylesheetLoaded('css/world-info.css'),
-            ]);
+            await ensureSelect2Loaded();
             return;
         case 'rm_api_block':
             await Promise.all([ensureSelect2Loaded(), ensureJQueryUiLoaded()]);

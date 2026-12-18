@@ -170,6 +170,8 @@ test('reversing a close keeps the live lore editor and a completed close release
 test('closing and reopening the WorldInfo drawer restores the selected page and clamps when entries shrink', async () => {
     const { window, load, startHost, close } = await createFrontend();
     onTestFinished(close);
+    window.frameElement.style.width = '1280px';
+    window.frameElement.style.height = '800px';
     await startHost();
     await load('script.js');
     const worldInfo = await load('scripts/world-info.js');
@@ -294,7 +296,10 @@ test('closing and reopening the WorldInfo drawer restores the selected page and 
     });
     expect($('#world_info_search').val()).toBe('');
     expect($('#world_info_pagination').pagination('getSelectedPageNum')).toBe(1);
-    expect(window.document.querySelectorAll('#world_popup_entries_list .world_entry').length).toBe(10);
+    const renderedAfterShrink = Array.from(
+        window.document.querySelectorAll('#world_popup_entries_list .world_entry textarea[name="comment"]'),
+    ).map(el => el.value);
+    expect(renderedAfterShrink).toEqual(Array.from({ length: 10 }, (_, i) => `Entry ${i}`));
 });
 
 test('closing drawer or switching books mid-render cancels stale commits and preserves pending page on reopen', async () => {

@@ -66,6 +66,33 @@ export function ensureScriptLoaded(src) {
 }
 
 /**
+ * Finds the core application stylesheet so lazy vendor base sheets insert before it,
+ * preserving the cascade order: vendor base CSS < app styles & overrides < user/extension CSS.
+ * @returns {HTMLLinkElement | null}
+ */
+function findAppStylesAnchor() {
+    const head = document.head;
+    if (!head) {
+        return null;
+    }
+
+    for (const link of Array.from(head.querySelectorAll('link[rel="stylesheet"]'))) {
+        if (!(link instanceof HTMLLinkElement)) {
+            continue;
+        }
+        try {
+            const pathname = new URL(link.href, document.baseURI).pathname;
+            if (pathname.endsWith('/dist/app-styles.bundle.css')) {
+                return link;
+            }
+        } catch {
+            // Ignore malformed stylesheet URLs while scanning for the app-styles anchor.
+        }
+    }
+    return null;
+}
+
+/**
  * Loads a `<link rel="stylesheet">` once and deduplicates concurrent callers.
  * @param {string} href
  * @returns {Promise<void>}
@@ -85,6 +112,12 @@ export function ensureStylesheetLoaded(href) {
         }
     }
 
+    const anchor = findAppStylesAnchor();
+    const parent = anchor?.parentNode ?? null;
+    if (!anchor || !parent) {
+        return Promise.reject(new Error(`LazyAssetLoader: missing /dist/app-styles.bundle.css stylesheet anchor before loading ${href}`));
+    }
+
     /** @type {Promise<void>} */
     const promise = new Promise((resolve, reject) => {
         const link = document.createElement('link');
@@ -96,7 +129,7 @@ export function ensureStylesheetLoaded(href) {
             link.remove();
             reject(new Error(`LazyAssetLoader: failed to load stylesheet ${href}`));
         }, { once: true });
-        (document.head || document.documentElement).appendChild(link);
+        parent.insertBefore(link, anchor);
     });
 
     inflightStylesheets.set(absoluteHref, promise);
