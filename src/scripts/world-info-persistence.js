@@ -3,6 +3,7 @@ import { eventSource, event_types } from './events.js';
 import { debounce_timeout } from './constants.js';
 import { debounce, cancelDebounce } from './utils.js';
 import { StructuredCloneMap } from './util/StructuredCloneMap.js';
+import { yieldIfNeeded } from './util/main-thread-yield.js';
 import { commandErrorStatus, extractErrorText } from './util/command-error-utils.js';
 import { registerLifecycleFlushHandler } from '../tauri/main/services/lifecycle/lifecycle-flush-service.js';
 import {
@@ -35,7 +36,12 @@ function worldInfoOperationError(error, name, operation) {
 export async function loadWorldInfo(name) {
     name = String(name ?? '');
     if (name === '') return;
-    if (worldInfoCache.has(name)) return worldInfoCache.get(name);
+    if (worldInfoCache.has(name)) {
+        await yieldIfNeeded();
+        if (worldInfoCache.has(name)) {
+            return worldInfoCache.get(name);
+        }
+    }
     if (reads.has(name)) return reads.get(name);
 
     const pending = (async () => {
@@ -56,11 +62,17 @@ export async function loadWorldInfo(name) {
     }
 }
 
-/** Preload one book at a time. */
+/** Preload uncached books concurrently without duplicating in-flight reads. */
 export async function prefetchWorldInfos(names) {
-    for (const name of names) {
-        if (name !== '' && !worldInfoCache.has(name)) await loadWorldInfo(name);
+    const uniqueNames = new Set();
+    for (const rawName of names) {
+        const name = String(rawName ?? '');
+        if (name !== '' && !worldInfoCache.has(name)) {
+            uniqueNames.add(name);
+        }
     }
+    if (uniqueNames.size === 0) return;
+    await Promise.all([...uniqueNames].map((name) => loadWorldInfo(name)));
 }
 
 async function persist(name, entry) {

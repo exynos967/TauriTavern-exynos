@@ -32,3 +32,63 @@ test('lore matches respect depth, source, case and word boundaries across adjace
     });
     expect([...scan.allActivatedEntries].map(entry => entry.uid).sort((a, b) => a - b)).toEqual([0, 2, 4, 5, 7, 9, 10]);
 });
+
+test('large cached world info scan yields cooperatively so queued UI work runs before completion', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+
+    const buildBook = (bookPrefix, hitUid) => {
+        const entries = {};
+        for (let i = 0; i < 160; i += 1) {
+            entries[i] = {
+                ...structuredClone(wi.newWorldInfoEntryTemplate),
+                uid: i,
+                key: [i === hitUid ? `trigger_${bookPrefix}` : `miss_${bookPrefix}_${i}`],
+                content: `content_${bookPrefix}_${i}`,
+                scanDepth: 1,
+                ignoreBudget: true,
+            };
+        }
+        return { entries };
+    };
+
+    wi.setWorldInfoSettings(
+        { world_info: { globalSelect: ['BookOne', 'BookTwo'] }, world_info_recursive: false },
+        { world_names: ['BookOne', 'BookTwo'] },
+    );
+    wi.worldInfoCache.set('BookOne', buildBook('one', 150));
+    wi.worldInfoCache.set('BookTwo', buildBook('two', 155));
+
+    const origNow = window.performance.now.bind(window.performance);
+    let syntheticClock = 1000;
+    window.performance.now = () => {
+        syntheticClock += 5;
+        return syntheticClock;
+    };
+    onTestFinished(() => { window.performance.now = origNow; });
+
+    let scanDone = false;
+    let uiTaskRanBeforeScanDone = false;
+    const uiTaskPromise = new Promise((resolve) => {
+        const runUiTask = () => {
+            uiTaskRanBeforeScanDone = !scanDone;
+            resolve();
+        };
+        if (typeof window.scheduler?.postTask === 'function') {
+            window.scheduler.postTask(runUiTask, { priority: 'user-blocking' });
+        } else {
+            window.setTimeout(runUiTask, 0);
+        }
+    });
+
+    const scan = await wi.checkWorldInfo(['hello trigger_one and trigger_two'], 8192, true, { trigger: 'normal' });
+    scanDone = true;
+    await uiTaskPromise;
+
+    expect(uiTaskRanBeforeScanDone).toBe(true);
+    expect([...scan.allActivatedEntries].map((entry) => `${entry.world}:${entry.uid}`).sort())
+        .toEqual(['BookOne:150', 'BookTwo:155']);
+});

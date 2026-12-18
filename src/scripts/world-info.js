@@ -38,6 +38,7 @@ import { normalizeWorldInfoActivationBatch } from './tauritavern/agent/world-inf
 import { canPrefetchWorldInfoTokenCount, getWorldInfoTokenPrefetchBatch } from './world-info-token-prefetch.js';
 import { LorebookAdoptionConflictError } from '../tauri/main/api/character-cards.js';
 import { prepareWorldInfoEntries } from './world-info-entry-prepare.js';
+import { yieldIfNeeded } from './util/main-thread-yield.js';
 import { getMountedCodeMirrorEditor, mountCodeMirrorEditor } from './tauri/codemirror-editor.js';
 import { createWorldInfoVirtualList } from './tauri/world-info/virtual-entry-list.js';
 import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
@@ -4865,12 +4866,26 @@ function collectCharacterWorldsToSearch() {
 
 /**
  * Copies a loaded book's entries for scanning, each labeled with the book's name.
+ * Yields cooperatively when cloning large multi-book libraries exceeds the frame budget.
  * @param {string} worldName
- * @returns {object[]}
+ * @returns {Promise<object[]>}
  */
-function getLoreEntries(worldName) {
+async function getLoreEntries(worldName) {
     if (!worldInfoCache.has(worldName)) return [];
-    return Object.values(worldInfoCache.getPart(worldName, data => data.entries)).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest }));
+    await yieldIfNeeded();
+    if (!worldInfoCache.has(worldName)) return [];
+    const rawEntries = worldInfoCache.getPart(worldName, data => data.entries);
+    if (!rawEntries || typeof rawEntries !== 'object') return [];
+    const values = Object.values(rawEntries);
+    const entries = new Array(values.length);
+    for (let i = 0; i < values.length; i += 1) {
+        if ((i & 63) === 0) {
+            await yieldIfNeeded();
+        }
+        const { uid, ...rest } = values[i];
+        entries[i] = { uid, world: worldName, ...rest };
+    }
+    return entries;
 }
 
 async function getCharacterLore() {
@@ -4880,7 +4895,7 @@ async function getCharacterLore() {
         return [];
     }
 
-    let entries = [];
+    const entries = [];
     for (const worldName of worldsToSearch) {
         if (selected_world_info.includes(worldName)) {
             console.debug(`[WI] Character ${name}'s world ${worldName} is already activated in global world info! Skipping...`);
@@ -4897,8 +4912,10 @@ async function getCharacterLore() {
             continue;
         }
 
-        const newEntries = getLoreEntries(worldName);
-        entries = entries.concat(newEntries);
+        const newEntries = await getLoreEntries(worldName);
+        for (const entry of newEntries) {
+            entries.push(entry);
+        }
 
         if (!newEntries.length) {
             console.debug(`[WI] Character ${name}'s world ${worldName} could not be found or is empty`);
@@ -4914,10 +4931,12 @@ async function getGlobalLore() {
         return [];
     }
 
-    let entries = [];
+    const entries = [];
     for (const worldName of selected_world_info) {
-        const newEntries = getLoreEntries(worldName);
-        entries = entries.concat(newEntries);
+        const newEntries = await getLoreEntries(worldName);
+        for (const entry of newEntries) {
+            entries.push(entry);
+        }
     }
 
     console.debug(`[WI] Global world info has ${entries.length} entries`, selected_world_info);
@@ -4937,7 +4956,7 @@ async function getChatLore() {
         return [];
     }
 
-    const entries = getLoreEntries(chatWorld);
+    const entries = await getLoreEntries(chatWorld);
 
     console.debug(`[WI] Chat lore has ${entries.length} entries`, [chatWorld]);
 
@@ -4962,7 +4981,7 @@ async function getPersonaLore() {
         return [];
     }
 
-    const entries = getLoreEntries(personaWorld);
+    const entries = await getLoreEntries(personaWorld);
 
     console.debug(`[WI] Persona lore has ${entries.length} entries`, [personaWorld]);
 
@@ -5042,7 +5061,7 @@ export async function getSortedEntries() {
 
         // Chat lore always goes first, then persona lore, then the rest
         let entries = [...chatLore.sort(sortFn), ...personaLore.sort(sortFn), ...sorted];
-        entries = prepareWorldInfoEntries(entries, parseDecorators, getStringHash);
+        entries = await prepareWorldInfoEntries(entries, parseDecorators, getStringHash);
 
         console.debug(`[WI] Found ${entries.length} world lore entries. Sorted by strategy`, Object.entries(world_info_insertion_strategy).find((x) => x[1] === world_info_character_strategy));
 
@@ -5199,7 +5218,11 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
 
         // Loop and find all entries that can activate here
         let activatedNow = new Set();
+        let scannedCount = 0;
         for (const entry of sortedEntries) {
+            if ((scannedCount++ & 63) === 0) {
+                await yieldIfNeeded();
+            }
             // Logging preparation
             let headerLogged = false;
             function log(...args) {

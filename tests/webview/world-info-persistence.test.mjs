@@ -221,3 +221,61 @@ test('performance HUD keeps world info byte commits intact', async () => {
     expect(response.status).toBe(200);
     expect(saved).toBe(body);
 });
+
+test('prefetchWorldInfos reads distinct uncached books concurrently and preserves cache clone isolation', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    const persistence = await load('scripts/world-info-persistence.js');
+
+    const requested = [];
+    const started = new Map();
+    const releases = new Map();
+    for (const name of ['BookA', 'BookB']) {
+        started.set(name, Promise.withResolvers());
+        releases.set(name, Promise.withResolvers());
+    }
+
+    stubWindowInvoke(window, {
+        get_world_info: async ({ dto }) => {
+            requested.push(dto.name);
+            started.get(dto.name)?.resolve();
+            await releases.get(dto.name)?.promise;
+            if (dto.name === 'BookA') {
+                const rawJson = '{"entries":{"0":{"uid":0,"key":["alpha"],"content":"book-a","__proto__":{"marker":"own"}}}}';
+                return new TextEncoder().encode(rawJson);
+            }
+            return encodeJson({ entries: { 0: { uid: 0, key: ['beta'], content: 'book-b' } } });
+        },
+    });
+
+    const prefetchPromise = persistence.prefetchWorldInfos(['BookA', 'BookA', 'BookB', '']);
+    await Promise.all([started.get('BookA').promise, started.get('BookB').promise]);
+    expect(requested).toEqual(['BookA', 'BookB']);
+
+    releases.get('BookB').resolve();
+    releases.get('BookA').resolve();
+    await prefetchPromise;
+
+    const firstA = await persistence.loadWorldInfo('BookA');
+    expect(firstA.entries[0].content).toBe('book-a');
+    expect(Object.getPrototypeOf(firstA.entries[0])).toBe(window.Object.prototype);
+    expect(Object.hasOwn(firstA.entries[0], '__proto__')).toBe(true);
+    expect(firstA.entries[0]['__proto__'].marker).toBe('own');
+
+    firstA.entries[0].content = 'mutated';
+    firstA.entries[0].key.push('polluted');
+
+    const secondA = await persistence.loadWorldInfo('BookA');
+    expect(secondA.entries[0].content).toBe('book-a');
+    expect(secondA.entries[0].key).toEqual(['alpha']);
+
+    // Null-prototype objects must match structuredClone semantics (plain Object.prototype).
+    const nullProtoEntries = window.Object.assign(window.Object.create(null), {
+        0: { uid: 0, key: ['gamma'], content: 'null-proto' },
+    });
+    persistence.worldInfoCache.set('NullProtoBook', { entries: nullProtoEntries });
+    const clonedNullProto = await persistence.loadWorldInfo('NullProtoBook');
+    expect(Object.getPrototypeOf(clonedNullProto.entries)).toBe(window.Object.prototype);
+    expect(clonedNullProto.entries[0].content).toBe('null-proto');
+});

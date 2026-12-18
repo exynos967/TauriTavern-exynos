@@ -392,6 +392,7 @@ import { initSortableList } from './scripts/sortable-list.js';
 import { initDomHandlers, restoreNumericInput, showNumericAdjustments, setAriaRelation, keepFocus, ensureElementId } from './scripts/dom-handlers.js';
 import { makeKeyboardInteractable } from './scripts/legacy-controls.js';
 import { SimpleMutex } from './scripts/util/SimpleMutex.js';
+import { yieldIfNeeded } from './scripts/util/main-thread-yield.js';
 import { initPopupMenu } from './scripts/popup-menu.js';
 import { createGenerationIdleGate } from './scripts/util/generation-idle-gate.js';
 import { shouldEmitCharacterMessageEvents, shouldUnblockGenerationAfterUnhandledError } from './scripts/util/generation-lifecycle.js';
@@ -5780,6 +5781,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
     if (!dryRun) {
         deactivateSendButtons();
+        await yieldIfNeeded();
     }
 
     let { messageBias, promptBias, isUserPromptBias } = getBiasStrings(textareaText, type);

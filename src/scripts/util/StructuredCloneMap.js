@@ -1,3 +1,78 @@
+const MAX_FAST_CLONE_DEPTH = 24;
+const FALLBACK_TO_STRUCTURED_CLONE = Symbol('FALLBACK_TO_STRUCTURED_CLONE');
+
+/**
+ * Recursive fast-path cloner for plain JSON-like trees (such as World Info documents).
+ * Returns {@link FALLBACK_TO_STRUCTURED_CLONE} if any node has a non-plain prototype
+ * or exceeds {@link MAX_FAST_CLONE_DEPTH}, letting the top-level caller fall back cleanly
+ * to `structuredClone` on the whole root value.
+ * @param {unknown} value
+ * @param {number} depth
+ * @returns {unknown}
+ */
+function clonePlainTree(value, depth) {
+    if (typeof value === 'function' || typeof value === 'symbol') {
+        return FALLBACK_TO_STRUCTURED_CLONE;
+    }
+    if (value === null || typeof value !== 'object') {
+        return value;
+    }
+    if (depth >= MAX_FAST_CLONE_DEPTH) {
+        return FALLBACK_TO_STRUCTURED_CLONE;
+    }
+    if (Array.isArray(value)) {
+        const copy = new Array(value.length);
+        for (let i = 0; i < value.length; i += 1) {
+            if (!(i in value)) {
+                continue;
+            }
+            const clonedItem = clonePlainTree(value[i], depth + 1);
+            if (clonedItem === FALLBACK_TO_STRUCTURED_CLONE) {
+                return FALLBACK_TO_STRUCTURED_CLONE;
+            }
+            copy[i] = clonedItem;
+        }
+        return copy;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype) {
+        return FALLBACK_TO_STRUCTURED_CLONE;
+    }
+    const copy = {};
+    for (const key in value) {
+        if (!Object.hasOwn(value, key)) {
+            continue;
+        }
+        const clonedField = clonePlainTree(/** @type {Record<string, unknown>} */ (value)[key], depth + 1);
+        if (clonedField === FALLBACK_TO_STRUCTURED_CLONE) {
+            return FALLBACK_TO_STRUCTURED_CLONE;
+        }
+        if (key === '__proto__') {
+            Object.defineProperty(copy, key, {
+                value: clonedField,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+            });
+        } else {
+            copy[key] = clonedField;
+        }
+    }
+    return copy;
+}
+
+/**
+ * Fast deep clone for plain JSON-like trees (e.g. World Info documents),
+ * falling back to native `structuredClone` for non-plain prototypes or deep/cyclic graphs.
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+function cloneValue(value) {
+    const cloned = clonePlainTree(value, 0);
+    return cloned === FALLBACK_TO_STRUCTURED_CLONE ? structuredClone(value) : /** @type {T} */ (cloned);
+}
+
 /**
  * A specialized Map class that provides consistent data storage by performing deep cloning of values.
  *
@@ -31,7 +106,7 @@ export class StructuredCloneMap extends Map {
             return super.set(key, value);
         }
 
-        const clonedValue = structuredClone(value);
+        const clonedValue = cloneValue(value);
         super.set(key, clonedValue);
         return this;
     }
@@ -51,7 +126,7 @@ export class StructuredCloneMap extends Map {
         }
 
         const value = super.get(key);
-        return structuredClone(value);
+        return cloneValue(value);
     }
 
     /**
@@ -68,6 +143,6 @@ export class StructuredCloneMap extends Map {
         }
 
         const part = select(super.get(key));
-        return this.cloneOnGet ? structuredClone(part) : part;
+        return this.cloneOnGet ? cloneValue(part) : part;
     }
 }
