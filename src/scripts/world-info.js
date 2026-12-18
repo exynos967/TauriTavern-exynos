@@ -5131,6 +5131,24 @@ function parseDecorators(content) {
 }
 
 /**
+ * Per-entry World Info debug tracing is opt-in because large multi-book scans
+ * (thousands of entries across multiple recursion passes) otherwise emit tens of
+ * thousands of `console.debug` calls with full entry objects on every generation.
+ * Enable via `localStorage.setItem('worldInfoDebug', 'true')` or `globalThis.__WI_DEBUG__ = true`.
+ * @returns {boolean}
+ */
+function isWorldInfoDebugEnabled() {
+    if (/** @type {any} */ (globalThis).__WI_DEBUG__ === true) {
+        return true;
+    }
+    try {
+        return globalThis.localStorage?.getItem('worldInfoDebug') === 'true';
+    } catch {
+        return false;
+    }
+}
+
+/**
  * Performs a scan on the chat and returns the world info activated.
  * @param {string[]} chat The chat messages to scan, in reverse order.
  * @param {number} maxContext The maximum context size of the generation.
@@ -5198,6 +5216,8 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
         console.debug('[WI] Preparing first delayed recursion level', currentRecursionDelayLevel, '. Still delayed:', availableRecursionDelayLevels);
     }
 
+    const debugEntries = isWorldInfoDebugEnabled();
+
     console.debug(`[WI] --- SEARCHING ENTRIES (on ${sortedEntries.length} entries) ---`);
 
     while (scanState) {
@@ -5223,15 +5243,17 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
             if ((scannedCount++ & 63) === 0) {
                 await yieldIfNeeded();
             }
-            // Logging preparation
+            // Logging preparation (allocated only when verbose per-entry tracing is enabled)
             let headerLogged = false;
-            function log(...args) {
-                if (!headerLogged) {
-                    console.debug(`[WI] Entry ${entry.uid}`, `from '${entry.world}' processing`, entry);
-                    headerLogged = true;
+            const log = debugEntries
+                ? (...args) => {
+                    if (!headerLogged) {
+                        console.debug(`[WI] Entry ${entry.uid}`, `from '${entry.world}' processing`, entry);
+                        headerLogged = true;
+                    }
+                    console.debug(`[WI] Entry ${entry.uid}`, ...args);
                 }
-                console.debug(`[WI] Entry ${entry.uid}`, ...args);
-            }
+                : null;
 
             // Already processed, considered and then skipped entries should still be skipped
             if (failedProbabilityChecks.has(entry) || allActivatedEntries.has(`${entry.world}.${entry.uid}`)) {
@@ -5239,7 +5261,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
             }
 
             if (entry.disable == true) {
-                log('disabled');
+                log?.('disabled');
                 continue;
             }
 
@@ -5247,7 +5269,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
             if (Array.isArray(entry.triggers) && entry.triggers.length > 0) {
                 const isTriggered = entry.triggers.includes(globalScanData.trigger);
                 if (!isTriggered) {
-                    log(`skipped by generation type trigger filter (${globalScanData.trigger} ∉ ${entry.triggers})`);
+                    if (log) log(`skipped by generation type trigger filter (${globalScanData.trigger} ∉ ${entry.triggers})`);
                     continue;
                 }
             }
@@ -5258,7 +5280,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
                 const filtered = entry.characterFilter.isExclude ? nameIncluded : !nameIncluded;
 
                 if (filtered) {
-                    log('filtered out by character');
+                    log?.('filtered out by character');
                     continue;
                 }
             }
@@ -5275,7 +5297,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
                         const filtered = entry.characterFilter.isExclude ? includesTag : !includesTag;
 
                         if (filtered) {
-                            log('filtered out by tag');
+                            log?.('filtered out by tag');
                             continue;
                         }
                     }
@@ -5287,63 +5309,63 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
             const isDelay = timedEffects.isEffectActive('delay', entry);
 
             if (isDelay) {
-                log('suppressed by delay');
+                log?.('suppressed by delay');
                 continue;
             }
 
             if (isCooldown && !isSticky) {
-                log('suppressed by cooldown');
+                log?.('suppressed by cooldown');
                 continue;
             }
 
             // Only use checks for recursion flags if the scan step was activated by recursion
             if (scanState !== scan_state.RECURSION && entry.delayUntilRecursion && !isSticky) {
-                log('suppressed by delay until recursion');
+                log?.('suppressed by delay until recursion');
                 continue;
             }
 
             if (scanState === scan_state.RECURSION && entry.delayUntilRecursion && entry.delayUntilRecursion > currentRecursionDelayLevel && !isSticky) {
-                log('suppressed by delay until recursion level', entry.delayUntilRecursion, '. Currently', currentRecursionDelayLevel);
+                log?.('suppressed by delay until recursion level', entry.delayUntilRecursion, '. Currently', currentRecursionDelayLevel);
                 continue;
             }
 
             if (scanState === scan_state.RECURSION && world_info_recursive && entry.excludeRecursion && !isSticky) {
-                log('suppressed by exclude recursion');
+                log?.('suppressed by exclude recursion');
                 continue;
             }
 
             if (entry.decorators.includes('@@activate')) {
-                log('activated by @@activate decorator');
+                log?.('activated by @@activate decorator');
                 activatedNow.add(entry);
                 continue;
             }
 
             if (entry.decorators.includes('@@dont_activate')) {
-                log('suppressed by @@dont_activate decorator');
+                log?.('suppressed by @@dont_activate decorator');
                 continue;
             }
 
             if (buffer.getExternallyActivated(entry)) {
-                log('externally activated');
+                log?.('externally activated');
                 activatedNow.add(buffer.getExternallyActivated(entry));
                 continue;
             }
 
             // Now do checks for immediate activations
             if (entry.constant) {
-                log('activated because of constant');
+                log?.('activated because of constant');
                 activatedNow.add(entry);
                 continue;
             }
 
             if (isSticky) {
-                log('activated because active sticky');
+                log?.('activated because active sticky');
                 activatedNow.add(entry);
                 continue;
             }
 
             if (!Array.isArray(entry.key) || !entry.key.length) {
-                log('has no keys defined, skipped');
+                log?.('has no keys defined, skipped');
                 continue;
             }
 
@@ -5369,7 +5391,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
 
             if (!hasSecondaryKeywords) {
                 // Handle cases where secondary is empty
-                log('activated by primary key match', primaryKeyMatch);
+                log?.('activated by primary key match', primaryKeyMatch);
                 activatedNow.add(entry);
                 continue;
             }
@@ -5377,7 +5399,9 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
 
             // SECONDARY KEYWORDS
             const selectiveLogic = entry.selectiveLogic ?? 0; // If selectiveLogic isn't found, assume it's AND, only do this once per entry
-            log('Entry with primary key match', primaryKeyMatch, 'has secondary keywords. Checking with logic logic', Object.entries(world_info_logic).find(x => x[1] === entry.selectiveLogic));
+            if (log) {
+                log('Entry with primary key match', primaryKeyMatch, 'has secondary keywords. Checking with logic logic', Object.entries(world_info_logic).find(x => x[1] === entry.selectiveLogic));
+            }
 
             /** @type {() => boolean} */
             function matchSecondaryKeys() {
@@ -5393,24 +5417,24 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
                     // Simplified AND ANY / NOT ALL if statement. (Proper fix for PR#1356 by Bronya)
                     // If AND ANY logic and the main checks pass OR if NOT ALL logic and the main checks do not pass
                     if (selectiveLogic === world_info_logic.AND_ANY && hasSecondaryMatch) {
-                        log('activated. (AND ANY) Found match secondary keyword', secondarySubstituted);
+                        log?.('activated. (AND ANY) Found match secondary keyword', secondarySubstituted);
                         return true;
                     }
                     if (selectiveLogic === world_info_logic.NOT_ALL && !hasSecondaryMatch) {
-                        log('activated. (NOT ALL) Found not matching secondary keyword', secondarySubstituted);
+                        log?.('activated. (NOT ALL) Found not matching secondary keyword', secondarySubstituted);
                         return true;
                     }
                 }
 
                 // Handle NOT ANY logic
                 if (selectiveLogic === world_info_logic.NOT_ANY && !hasAnyMatch) {
-                    log('activated. (NOT ANY) No secondary keywords found', entry.keysecondary);
+                    log?.('activated. (NOT ANY) No secondary keywords found', entry.keysecondary);
                     return true;
                 }
 
                 // Handle AND ALL logic
                 if (selectiveLogic === world_info_logic.AND_ALL && hasAllMatch) {
-                    log('activated. (AND ALL) All secondary keywords found', entry.keysecondary);
+                    log?.('activated. (AND ALL) All secondary keywords found', entry.keysecondary);
                     return true;
                 }
 
@@ -5419,7 +5443,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
 
             const matched = matchSecondaryKeys();
             if (!matched) {
-                log('skipped. Secondary keywords not satisfied', entry.keysecondary);
+                log?.('skipped. Secondary keywords not satisfied', entry.keysecondary);
                 continue;
             }
 
@@ -5429,10 +5453,14 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
         }
         console.debug(`[WI] Search done. Found ${activatedNow.size} possible entries.`);
 
-        // Sort the entries for the probability and the budget limit checks
+        // Sort the entries for the probability and the budget limit checks.
+        // Rebuild the index per loop because WORLDINFO_SCAN_DONE listeners may reorder or insert entries in sortedEntries.
         const newEntries = [...activatedNow];
         if (activatedNow.size > 1) {
-            const sortedEntriesIndex = new Map(sortedEntries.map((entry, index) => [entry, index]));
+            const sortedEntriesIndex = new Map();
+            for (let i = 0; i < sortedEntries.length; i += 1) {
+                sortedEntriesIndex.set(sortedEntries[i], i);
+            }
             newEntries.sort((a, b) => {
                 const isASticky = timedEffects.isEffectActive('sticky', a) ? 1 : 0;
                 const isBSticky = timedEffects.isEffectActive('sticky', b) ? 1 : 0;
@@ -5444,7 +5472,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
         let newContent = '';
         const textToScanTokens = await getTokenCountAsync(allActivatedText);
 
-        filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timedEffects);
+        filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timedEffects, debugEntries);
 
         console.debug('[WI] --- PROBABILITY CHECKS ---');
         !newEntries.length && console.debug('[WI] No probability checks to do');
@@ -5454,6 +5482,9 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
         const prefetchedTokenCounts = new Map();
 
         for (let entryIndex = 0; entryIndex < newEntries.length; entryIndex++) {
+            if ((entryIndex & 31) === 0) {
+                await yieldIfNeeded();
+            }
             const entry = newEntries[entryIndex];
             ignoresBudget -= (entry.ignoreBudget ? 1 : 0);
             if (token_budget_overflowed && !entry.ignoreBudget) {
@@ -5466,19 +5497,19 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
             function verifyProbability() {
                 // If we don't need to roll, it's always true
                 if (!entry.useProbability || entry.probability === 100) {
-                    console.debug(`WI entry ${entry.uid} does not use probability`);
+                    if (debugEntries) console.debug(`WI entry ${entry.uid} does not use probability`);
                     return true;
                 }
 
                 const isSticky = timedEffects.isEffectActive('sticky', entry);
                 if (isSticky) {
-                    console.debug(`WI entry ${entry.uid} is sticky, does not need to re-roll probability`);
+                    if (debugEntries) console.debug(`WI entry ${entry.uid} is sticky, does not need to re-roll probability`);
                     return true;
                 }
 
                 const rollValue = Math.random() * 100;
                 if (rollValue <= entry.probability) {
-                    console.debug(`WI entry ${entry.uid} passed probability check of ${entry.probability}%`);
+                    if (debugEntries) console.debug(`WI entry ${entry.uid} passed probability check of ${entry.probability}%`);
                     return true;
                 }
 
@@ -5488,7 +5519,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
 
             const success = verifyProbability();
             if (!success) {
-                console.debug(`WI entry ${entry.uid} failed probability check, removing from activated entries`, entry);
+                if (debugEntries) console.debug(`WI entry ${entry.uid} failed probability check, removing from activated entries`, entry);
                 continue;
             }
 
@@ -5525,7 +5556,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
             }
 
             allActivatedEntries.set(`${entry.world}.${entry.uid}`, entry);
-            console.debug(`[WI] Entry ${entry.uid} activation successful, adding to prompt`, entry);
+            if (debugEntries) console.debug(`[WI] Entry ${entry.uid} activation successful, adding to prompt`, entry);
         }
 
         const successfulNewEntries = newEntries.filter(x => !failedProbabilityChecks.has(x));
@@ -5660,7 +5691,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
         const content = getRegexedString(entry.content, regex_placement.WORLD_INFO, { depth: regexDepth, isMarkdown: false, isPrompt: true });
 
         if (!content) {
-            console.debug(`[WI] Entry ${entry.uid}`, 'skipped adding to prompt due to empty content', entry);
+            if (debugEntries) console.debug(`[WI] Entry ${entry.uid}`, 'skipped adding to prompt due to empty content', entry);
             return;
         }
 
@@ -5737,25 +5768,26 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
  * @param {(entry: WIScanEntry) => void} removeEntry The function to remove an entry
  * @param {number} scanState The current scan state
  * @param {Map<string, boolean>} hasStickyMap The sticky entries map
+ * @param {boolean} [debugEntries=false] Whether per-entry debug logging is enabled
  */
-function filterGroupsByScoring(groups, buffer, removeEntry, scanState, hasStickyMap) {
+function filterGroupsByScoring(groups, buffer, removeEntry, scanState, hasStickyMap, debugEntries = false) {
     for (const [key, group] of Object.entries(groups)) {
         // Group scoring is disabled both globally and for the group entries
         if (!world_info_use_group_scoring && !group.some(x => x.useGroupScoring)) {
-            console.debug(`[WI] Skipping group scoring for group '${key}'`);
+            if (debugEntries) console.debug(`[WI] Skipping group scoring for group '${key}'`);
             continue;
         }
 
         // If the group has any sticky entries, the rest are already removed by the timed effects filter
         const hasAnySticky = hasStickyMap.get(key);
         if (hasAnySticky) {
-            console.debug(`[WI] Skipping group scoring check, group '${key}' has sticky entries`);
+            if (debugEntries) console.debug(`[WI] Skipping group scoring check, group '${key}' has sticky entries`);
             continue;
         }
 
         const scores = group.map(entry => buffer.getScore(entry, scanState));
         const maxScore = Math.max(...scores);
-        console.debug(`[WI] Group '${key}' max score:`, maxScore);
+        if (debugEntries) console.debug(`[WI] Group '${key}' max score:`, maxScore);
         //console.table(group.map((entry, i) => ({ uid: entry.uid, key: JSON.stringify(entry.key), score: scores[i] })));
 
         for (let i = 0; i < group.length; i++) {
@@ -5766,7 +5798,7 @@ function filterGroupsByScoring(groups, buffer, removeEntry, scanState, hasSticky
             }
 
             if (scores[i] < maxScore) {
-                console.debug(`[WI] Entry ${group[i].uid}`, `removed as score loser from inclusion group '${key}'`, group[i]);
+                if (debugEntries) console.debug(`[WI] Entry ${group[i].uid}`, `removed as score loser from inclusion group '${key}'`, group[i]);
                 removeEntry(group[i]);
                 group.splice(i, 1);
                 scores.splice(i, 1);
@@ -5781,9 +5813,10 @@ function filterGroupsByScoring(groups, buffer, removeEntry, scanState, hasSticky
  * @param {Record<string, WIScanEntry[]>} groups The groups to filter
  * @param {WorldInfoTimedEffects} timedEffects The timed effects to use
  * @param {(entry: WIScanEntry) => void} removeEntry The function to remove an entry
+ * @param {boolean} [debugEntries=false] Whether per-entry debug logging is enabled
  * @returns {Map<string, boolean>} If any sticky entries were found
  */
-function filterGroupsByTimedEffects(groups, timedEffects, removeEntry) {
+function filterGroupsByTimedEffects(groups, timedEffects, removeEntry, debugEntries = false) {
     /** @type {Map<string, boolean>} */
     const hasStickyMap = new Map();
 
@@ -5798,7 +5831,7 @@ function filterGroupsByTimedEffects(groups, timedEffects, removeEntry) {
                     continue;
                 }
 
-                console.debug(`[WI] Entry ${entry.uid}`, `removed as a non-sticky loser from inclusion group '${key}'`, entry);
+                if (debugEntries) console.debug(`[WI] Entry ${entry.uid}`, `removed as a non-sticky loser from inclusion group '${key}'`, entry);
                 removeEntry(entry);
             }
 
@@ -5808,7 +5841,7 @@ function filterGroupsByTimedEffects(groups, timedEffects, removeEntry) {
         // It should not be possible for an entry on cooldown/delay to event get into the grouping phase but @Wolfsblvt told me to leave it here.
         const cooldownEntries = group.filter(x => timedEffects.isEffectActive('cooldown', x));
         if (cooldownEntries.length) {
-            console.debug(`[WI] Inclusion group '${key}' has entries on cooldown. They will be removed.`, cooldownEntries);
+            if (debugEntries) console.debug(`[WI] Inclusion group '${key}' has entries on cooldown. They will be removed.`, cooldownEntries);
             for (const entry of cooldownEntries) {
                 removeEntry(entry);
             }
@@ -5816,7 +5849,7 @@ function filterGroupsByTimedEffects(groups, timedEffects, removeEntry) {
 
         const delayEntries = group.filter(x => timedEffects.isEffectActive('delay', x));
         if (delayEntries.length) {
-            console.debug(`[WI] Inclusion group '${key}' has entries with delay. They will be removed.`, delayEntries);
+            if (debugEntries) console.debug(`[WI] Inclusion group '${key}' has entries with delay. They will be removed.`, delayEntries);
             for (const entry of delayEntries) {
                 removeEntry(entry);
             }
@@ -5833,8 +5866,9 @@ function filterGroupsByTimedEffects(groups, timedEffects, removeEntry) {
  * @param {WorldInfoBuffer} buffer The buffer to use for scanning
  * @param {number} scanState The current scan state
  * @param {WorldInfoTimedEffects} timedEffects The timed effects currently active
+ * @param {boolean} [debugEntries=false] Whether per-entry debug logging is enabled
  */
-function filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timedEffects) {
+function filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timedEffects, debugEntries = false) {
     console.debug('[WI] --- INCLUSION GROUP CHECKS ---');
 
     const grouped = newEntries.filter(x => x.group).reduce((acc, item) => {
@@ -5853,7 +5887,7 @@ function filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanSt
     }
 
     const removeEntry = (entry) => newEntries.splice(newEntries.indexOf(entry), 1);
-    function removeAllBut(group, chosen, logging = true) {
+    function removeAllBut(group, chosen, logging = debugEntries) {
         for (const entry of group) {
             if (entry === chosen) {
                 continue;
@@ -5864,35 +5898,35 @@ function filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanSt
         }
     }
 
-    const hasStickyMap = filterGroupsByTimedEffects(grouped, timedEffects, removeEntry);
-    filterGroupsByScoring(grouped, buffer, removeEntry, scanState, hasStickyMap);
+    const hasStickyMap = filterGroupsByTimedEffects(grouped, timedEffects, removeEntry, debugEntries);
+    filterGroupsByScoring(grouped, buffer, removeEntry, scanState, hasStickyMap, debugEntries);
 
     for (const [key, group] of Object.entries(grouped)) {
-        console.debug(`[WI] Checking inclusion group '${key}' with ${group.length} entries`, group);
+        if (debugEntries) console.debug(`[WI] Checking inclusion group '${key}' with ${group.length} entries`, group);
 
         // If the group has any sticky entries, the rest are already removed by the timed effects filter
         const hasAnySticky = hasStickyMap.get(key);
         if (hasAnySticky) {
-            console.debug(`[WI] Skipping inclusion group check, group '${key}' has sticky entries`);
+            if (debugEntries) console.debug(`[WI] Skipping inclusion group check, group '${key}' has sticky entries`);
             continue;
         }
 
         if (Array.from(allActivatedEntries.values()).some(x => x.group === key)) {
-            console.debug(`[WI] Skipping inclusion group check, group '${key}' was already activated`);
+            if (debugEntries) console.debug(`[WI] Skipping inclusion group check, group '${key}' was already activated`);
             // We need to forcefully deactivate all other entries in the group
             removeAllBut(group, null, false);
             continue;
         }
 
         if (!Array.isArray(group) || group.length <= 1) {
-            console.debug('[WI] Skipping inclusion group check, only one entry');
+            if (debugEntries) console.debug('[WI] Skipping inclusion group check, only one entry');
             continue;
         }
 
         // Check for group prio
         const prios = group.filter(x => x.groupOverride).sort(sortFn);
         if (prios.length) {
-            console.debug(`[WI] Entry ${prios[0].uid}`, `activated as prio winner from inclusion group '${key}'`, prios[0]);
+            if (debugEntries) console.debug(`[WI] Entry ${prios[0].uid}`, `activated as prio winner from inclusion group '${key}'`, prios[0]);
             removeAllBut(group, prios[0]);
             continue;
         }
@@ -5907,14 +5941,14 @@ function filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanSt
             currentWeight += (entry.groupWeight ?? DEFAULT_WEIGHT);
 
             if (rollValue <= currentWeight) {
-                console.debug(`[WI] Entry ${entry.uid}`, `activated as roll winner from inclusion group '${key}'`, entry);
+                if (debugEntries) console.debug(`[WI] Entry ${entry.uid}`, `activated as roll winner from inclusion group '${key}'`, entry);
                 winner = entry;
                 break;
             }
         }
 
         if (!winner) {
-            console.debug(`[WI] Failed to activate inclusion group '${key}', no winner found`);
+            if (debugEntries) console.debug(`[WI] Failed to activate inclusion group '${key}', no winner found`);
             continue;
         }
 

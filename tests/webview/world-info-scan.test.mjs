@@ -73,15 +73,10 @@ test('large cached world info scan yields cooperatively so queued UI work runs b
     let scanDone = false;
     let uiTaskRanBeforeScanDone = false;
     const uiTaskPromise = new Promise((resolve) => {
-        const runUiTask = () => {
+        window.setTimeout(() => {
             uiTaskRanBeforeScanDone = !scanDone;
             resolve();
-        };
-        if (typeof window.scheduler?.postTask === 'function') {
-            window.scheduler.postTask(runUiTask, { priority: 'user-blocking' });
-        } else {
-            window.setTimeout(runUiTask, 0);
-        }
+        }, 0);
     });
 
     const scan = await wi.checkWorldInfo(['hello trigger_one and trigger_two'], 8192, true, { trigger: 'normal' });
@@ -91,4 +86,68 @@ test('large cached world info scan yields cooperatively so queued UI work runs b
     expect(uiTaskRanBeforeScanDone).toBe(true);
     expect([...scan.allActivatedEntries].map((entry) => `${entry.world}:${entry.uid}`).sort())
         .toEqual(['BookOne:150', 'BookTwo:155']);
+});
+
+test('checkWorldInfo suppresses per-entry console.debug flood by default and honors opt-in worldInfoDebug', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+
+    const entries = {
+        0: { ...structuredClone(wi.newWorldInfoEntryTemplate), uid: 0, disable: true, key: ['disabled'], content: 'off' },
+        1: { ...structuredClone(wi.newWorldInfoEntryTemplate), uid: 1, constant: true, key: [], content: 'always', ignoreBudget: true },
+        2: { ...structuredClone(wi.newWorldInfoEntryTemplate), uid: 2, key: [], content: 'nokey' },
+        3: { ...structuredClone(wi.newWorldInfoEntryTemplate), uid: 3, key: ['lantern'], content: 'matched', scanDepth: 1, ignoreBudget: true },
+        4: { ...structuredClone(wi.newWorldInfoEntryTemplate), uid: 4, key: ['lantern'], content: 'winner', group: 'arena', groupOverride: true, order: 200, scanDepth: 1, ignoreBudget: true },
+        5: { ...structuredClone(wi.newWorldInfoEntryTemplate), uid: 5, key: ['lantern'], content: 'loser', group: 'arena', groupOverride: false, order: 100, scanDepth: 1, ignoreBudget: true },
+    };
+    wi.setWorldInfoSettings({ world_info: { globalSelect: ['DebugBook'] }, world_info_recursive: false }, { world_names: ['DebugBook'] });
+    wi.worldInfoCache.set('DebugBook', { entries });
+
+    const standaloneEntryUids = new Set();
+    const anyLoggedEntryUids = new Set();
+    let debugCallCount = 0;
+    const collectEntryUids = (value, target) => {
+        if (Array.isArray(value)) {
+            value.forEach((item) => collectEntryUids(item, target));
+        } else if (value && typeof value === 'object' && value.world === 'DebugBook' && typeof value.uid === 'number') {
+            target.add(value.uid);
+        }
+    };
+    const origDebug = window.console.debug.bind(window.console);
+    window.console.debug = (...args) => {
+        debugCallCount += 1;
+        for (const arg of args) {
+            if (arg && typeof arg === 'object' && !Array.isArray(arg) && arg.world === 'DebugBook' && typeof arg.uid === 'number') {
+                standaloneEntryUids.add(arg.uid);
+            }
+            collectEntryUids(arg, anyLoggedEntryUids);
+        }
+    };
+    onTestFinished(() => {
+        if (window.console) window.console.debug = origDebug;
+        globalThis.localStorage?.removeItem('worldInfoDebug');
+    });
+
+    window.localStorage.removeItem('worldInfoDebug');
+    const defaultScan = await wi.checkWorldInfo(['bright lantern'], 8192, true, { trigger: 'normal' });
+    const defaultActivatedUids = [...defaultScan.allActivatedEntries].map((entry) => entry.uid).sort((a, b) => a - b);
+    expect(defaultActivatedUids).toEqual([1, 3, 4]);
+    expect([...standaloneEntryUids]).toEqual([]);
+    expect([...anyLoggedEntryUids].filter((uid) => !defaultActivatedUids.includes(uid))).toEqual([]);
+    const defaultDebugCallCount = debugCallCount;
+
+    standaloneEntryUids.clear();
+    anyLoggedEntryUids.clear();
+    debugCallCount = 0;
+    window.localStorage.setItem('worldInfoDebug', 'true');
+    const debugScan = await wi.checkWorldInfo(['bright lantern'], 8192, true, { trigger: 'normal' });
+    expect([...debugScan.allActivatedEntries].map((entry) => entry.uid).sort((a, b) => a - b)).toEqual([1, 3, 4]);
+    expect(debugCallCount).toBeGreaterThan(defaultDebugCallCount);
+    expect(standaloneEntryUids.has(0)).toBe(true);
+    expect(standaloneEntryUids.has(3)).toBe(true);
+    expect(standaloneEntryUids.has(4)).toBe(true);
+    expect(standaloneEntryUids.has(5)).toBe(true);
 });

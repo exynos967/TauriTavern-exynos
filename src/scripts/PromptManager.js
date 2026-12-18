@@ -2,12 +2,12 @@
 
 import { DOMPurify } from '../lib.js';
 
-import { event_types, eventSource, is_send_press, main_api, substituteParams } from '../script.js';
+import { event_types, eventSource, is_send_press, main_api, substituteParams, swipeState } from '../script.js';
 import { is_group_generating } from './group-chats.js';
 import { Message, MessageCollection, TokenHandler } from './openai.js';
 import { power_user } from './power-user.js';
 import { debounce, waitUntilCondition, escapeHtml, uuidv4 } from './utils.js';
-import { debounce_timeout } from './constants.js';
+import { debounce_timeout, SWIPE_STATE } from './constants.js';
 import { renderTemplateAsync } from './templates.js';
 import { Popup } from './popup.js';
 import { t, translate } from './i18n.js';
@@ -1041,7 +1041,11 @@ class PromptManager {
 
     async #waitUntilGenerationIsIdle() {
         try {
-            await waitUntilCondition(() => !is_send_press && !is_group_generating, 1024 * 1024, 100);
+            await waitUntilCondition(
+                () => !is_send_press && !is_group_generating && swipeState !== SWIPE_STATE.SWIPING,
+                1024 * 1024,
+                100,
+            );
             return true;
         } catch {
             console.log('Timeout while waiting for send press to be false');

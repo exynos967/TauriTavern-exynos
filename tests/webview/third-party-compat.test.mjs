@@ -640,3 +640,164 @@ test('lazy vendor stylesheets insert before app styles so WorldInfo Select2 drop
     expect(dropdown.contains(hit)).toBe(true);
     $(editorSelect).select2('close');
 });
+
+test('eventSource.emit yields after slow bursts, preserves once/autoFire semantics, and ignores async I/O waits', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    const { EventEmitter } = await load('lib/eventemitter.js');
+
+    const origNow = window.performance.now.bind(window.performance);
+    let clock = 100;
+    window.performance.now = () => clock;
+    onTestFinished(() => { window.performance.now = origNow; });
+
+    const emitter = new EventEmitter(['lifecycle_ready', 'lifecycle_sync']);
+
+    // 1. Slow synchronous listener yields a macrotask turn before the next listener;
+    //    re-entrant emit during that yield must not execute a `once` listener twice.
+    const slowOrder = [];
+    let onceCalls = 0;
+    let reentrantScheduled = false;
+    let reentrantPromise = null;
+    emitter.on('slow_reentrant', () => {
+        slowOrder.push('slow_1');
+        if (!reentrantScheduled) {
+            reentrantScheduled = true;
+            window.setTimeout(() => {
+                slowOrder.push('ui_reentrant');
+                reentrantPromise = emitter.emit('slow_reentrant');
+            }, 0);
+        }
+        clock += 20;
+    });
+    emitter.once('slow_reentrant', () => {
+        onceCalls += 1;
+        slowOrder.push('once_listener');
+    });
+    await emitter.emit('slow_reentrant');
+    await reentrantPromise;
+    expect(onceCalls).toBe(1);
+    expect(slowOrder.indexOf('ui_reentrant')).toBeGreaterThan(slowOrder.indexOf('slow_1'));
+    expect(slowOrder.indexOf('ui_reentrant')).toBeLessThan(slowOrder.indexOf('once_listener'));
+
+    // 2. Fast listeners do not yield a macrotask turn.
+    const fastOrder = [];
+    let fastUiDone;
+    const fastUiPromise = new Promise((resolve) => { fastUiDone = resolve; });
+    emitter.on('fast_event', () => {
+        fastOrder.push('fast_1');
+        window.setTimeout(() => {
+            fastOrder.push('fast_ui_task');
+            fastUiDone();
+        }, 0);
+        clock += 1;
+    });
+    emitter.on('fast_event', () => {
+        fastOrder.push('fast_2');
+    });
+    await emitter.emit('fast_event');
+    await fastUiPromise;
+    expect(fastOrder).toEqual(['fast_1', 'fast_2', 'fast_ui_task']);
+
+    // 3. Cumulative synchronous work across multiple listeners yields once the shared budget is reached.
+    const cumulativeOrder = [];
+    let cumulativeUiDone;
+    const cumulativeUiPromise = new Promise((resolve) => { cumulativeUiDone = resolve; });
+    emitter.on('cumulative_event', () => {
+        cumulativeOrder.push('c1');
+        window.setTimeout(() => {
+            cumulativeOrder.push('c_ui');
+            cumulativeUiDone();
+        }, 0);
+        clock += 7;
+    });
+    emitter.on('cumulative_event', () => {
+        cumulativeOrder.push('c2');
+        clock += 7;
+    });
+    emitter.on('cumulative_event', () => {
+        cumulativeOrder.push('c3');
+    });
+    await emitter.emit('cumulative_event');
+    await cumulativeUiPromise;
+    expect(cumulativeOrder).toEqual(['c1', 'c2', 'c_ui', 'c3']);
+
+    // 4. Async I/O wait (wall time advancing while parked on the event loop) must not trigger an extra yield.
+    const ioOrder = [];
+    let ioUiDone;
+    const ioUiPromise = new Promise((resolve) => { ioUiDone = resolve; });
+    emitter.on('async_io_event', async () => {
+        ioOrder.push('io_start');
+        await new Promise((resolve) => window.setTimeout(() => {
+            clock += 50;
+            resolve();
+        }, 0));
+        window.setTimeout(() => {
+            ioOrder.push('after_io_ui');
+            ioUiDone();
+        }, 0);
+        ioOrder.push('io_end');
+    });
+    emitter.on('async_io_event', () => {
+        ioOrder.push('after_io_listener');
+    });
+    await emitter.emit('async_io_event');
+    await ioUiPromise;
+    expect(ioOrder).toEqual(['io_start', 'io_end', 'after_io_listener', 'after_io_ui']);
+
+    // 5. autoFireAfterEmit: late subscriptions arriving during an in-flight emit fire once after
+    //    initial listeners finish, reordering an already-registered listener does not duplicate it,
+    //    and duplicate registration/single removal follows array semantics.
+    const lifecycleOrder = [];
+    const initTwo = () => {
+        lifecycleOrder.push('init_2');
+    };
+    const duplicateLate = (payload) => {
+        lifecycleOrder.push(`dup:${payload}`);
+    };
+    emitter.on('lifecycle_ready', () => {
+        lifecycleOrder.push('init_1');
+        emitter.makeLast('lifecycle_ready', initTwo);
+        emitter.makeFirst('lifecycle_ready', initTwo);
+        window.setTimeout(() => {
+            emitter.once('lifecycle_ready', (payload) => {
+                lifecycleOrder.push(`late_once:${payload}`);
+            });
+            emitter.makeFirst('lifecycle_ready', (payload) => {
+                lifecycleOrder.push(`late_first:${payload}`);
+            });
+            emitter.on('lifecycle_ready', duplicateLate);
+            emitter.on('lifecycle_ready', duplicateLate);
+            emitter.removeListener('lifecycle_ready', duplicateLate);
+        }, 0);
+        clock += 20;
+    });
+    emitter.on('lifecycle_ready', initTwo);
+    await emitter.emit('lifecycle_ready', 'ok');
+    expect(lifecycleOrder).toEqual(['init_1', 'init_2', 'late_first:ok', 'late_once:ok', 'dup:ok']);
+
+    // 6. Synchronous emitAndWait preserves reorder and shared-callback duplicate registration/removal semantics:
+    //    when an initial callback is also re-registered during emit, removing the first registration
+    //    must keep the surviving late registration pending rather than dropping it.
+    const syncLifecycleOrder = [];
+    const syncInitTwo = () => {
+        syncLifecycleOrder.push('sync_init_2');
+    };
+    const sharedCallback = (payload) => {
+        syncLifecycleOrder.push(`shared:${payload}`);
+    };
+    emitter.on('lifecycle_sync', () => {
+        syncLifecycleOrder.push('sync_init_1');
+        emitter.makeLast('lifecycle_sync', syncInitTwo);
+        emitter.on('lifecycle_sync', sharedCallback);
+        emitter.removeListener('lifecycle_sync', sharedCallback);
+        emitter.on('lifecycle_sync', (payload) => {
+            syncLifecycleOrder.push(`sync_late:${payload}`);
+        });
+    });
+    emitter.on('lifecycle_sync', syncInitTwo);
+    emitter.on('lifecycle_sync', sharedCallback);
+    emitter.emitAndWait('lifecycle_sync', 'ok');
+    expect(syncLifecycleOrder).toEqual(['sync_init_1', 'sync_init_2', 'shared:ok', 'shared:ok', 'sync_late:ok']);
+});
