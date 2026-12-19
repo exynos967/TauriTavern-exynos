@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use tt_adapter_storage_core::sqlite::migration::{
     import_chat_backup_bytes_in_tx, parse_chat_jsonl_records, sha256_hex, upsert_parsed_chat_in_tx,
 };
@@ -12,8 +14,9 @@ use tt_contracts::settings::{
     APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
 };
 use tt_domain::errors::DomainError;
-use tt_domain::models::chat_state::compute_chat_state_digest;
+use tt_domain::models::chat_state::{SceneWorkingSet, compute_chat_state_digest};
 use tt_domain::models::world_info::codec::serialize_world_book_json;
+use tt_domain::models::world_info::distill::build_l1_card;
 use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation};
 
 use crate::sqlite_migration::{
@@ -58,6 +61,56 @@ struct NamedJsonTable {
 }
 
 const WORLD_INFO_SYNC_DIR: &str = "default-user/worlds";
+const WORLD_INFO_L1_OVERLAY_DIR: &str = "default-user/worlds/.tauritavern";
+const PENDING_WORLD_L1_KEY_PREFIX: &str = "sync_pending_world_l1:";
+
+fn pending_world_l1_key(book_name: &str) -> String {
+    format!("{PENDING_WORLD_L1_KEY_PREFIX}{book_name}")
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncChatStateVersionDoc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_state_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+    #[serde(default)]
+    variables: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    scene_working_set: SceneWorkingSet,
+    #[serde(default)]
+    created_at_ms: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorldInfoL1OverlayDoc {
+    #[serde(default)]
+    entries: BTreeMap<String, WorldInfoL1OverlayEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorldInfoL1OverlayEntry {
+    l1_card: String,
+    l1_source: String,
+    #[serde(default)]
+    l1_content_sha256: String,
+}
+
+fn has_non_empty_chat_state_payload(vars_json: &str, scene_json: &str) -> bool {
+    let vars_non_empty =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(vars_json)
+            .map(|m| !m.is_empty())
+            .unwrap_or_else(|_| vars_json.trim() != "{}");
+    if vars_non_empty {
+        return true;
+    }
+    serde_json::from_str::<SceneWorkingSet>(scene_json)
+        .map(|s| s != SceneWorkingSet::default())
+        .unwrap_or_else(|_| scene_json.trim() != "{}")
+}
 
 const NAMED_JSON_TABLES: [NamedJsonTable; 5] = [
     NamedJsonTable {
@@ -112,6 +165,9 @@ enum SyncTarget<'a> {
     WorldInfo {
         name: &'a str,
     },
+    WorldInfoL1Overlay {
+        name: &'a str,
+    },
     NamedJson(&'static NamedJsonTable, &'a str),
     ChatBackup {
         file_name: &'a str,
@@ -137,6 +193,10 @@ enum SyncTarget<'a> {
         kind: AgentRunFileKind<'a>,
     },
     AgentPersistentStateManifest {
+        workspace_key: &'a str,
+        state_id: &'a str,
+    },
+    AgentChatStateVersion {
         workspace_key: &'a str,
         state_id: &'a str,
     },
@@ -249,6 +309,13 @@ fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
         return parse_chat_or_store("group", "", &parts);
     }
 
+    if let Some(rest) = relative_path.strip_prefix("default-user/worlds/.tauritavern/")
+        && !rest.contains('/')
+        && let Some(name) = rest.strip_suffix(".l1.json").filter(|s| !s.is_empty())
+    {
+        return Some(SyncTarget::WorldInfoL1Overlay { name });
+    }
+
     if let Some(name) = json_stem_under(relative_path, "default-user/worlds/") {
         return Some(SyncTarget::WorldInfo { name });
     }
@@ -311,21 +378,27 @@ fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
 
     if let Some(rest) = relative_path.strip_prefix("_tauritavern/agent-workspaces/chats/") {
         let parts: Vec<&str> = rest.split('/').collect();
-        if let [
-            workspace_key,
-            "persistent-states",
-            state_id,
-            "manifest.json",
-        ] = parts.as_slice()
+        if let [workspace_key, "persistent-states", state_id, file_name] = parts.as_slice()
             && !workspace_key.is_empty()
             && !workspace_key.starts_with('.')
             && !state_id.is_empty()
             && !state_id.starts_with('.')
         {
-            return Some(SyncTarget::AgentPersistentStateManifest {
-                workspace_key,
-                state_id,
-            });
+            match *file_name {
+                "manifest.json" => {
+                    return Some(SyncTarget::AgentPersistentStateManifest {
+                        workspace_key,
+                        state_id,
+                    });
+                }
+                "state.json" => {
+                    return Some(SyncTarget::AgentChatStateVersion {
+                        workspace_key,
+                        state_id,
+                    });
+                }
+                _ => {}
+            }
         }
         if parts.len() >= 4 && parts[1] == "runs" {
             let workspace_key = parts[0];
@@ -439,15 +512,18 @@ fn coalesce_sync_mutations(mutations: &[SyncProjectedMutation]) -> Vec<usize> {
         }
     }
 
-    // Apply `agent_runs/run.json` upserts before child rows (`events`, `invocations`, `tasks`), then deletes.
+    // Apply parent rows (`agent_runs/run.json`, `world_books`) before child/overlay rows, then deletes.
     selected.sort_by_key(|&idx| {
         let priority = match &mutations[idx] {
             SyncProjectedMutation::Upsert { relative_path, .. } => {
                 match parse_sync_target(relative_path) {
-                    Some(SyncTarget::AgentRunFile {
-                        kind: AgentRunFileKind::RunJson,
-                        ..
-                    }) => 0u8,
+                    Some(
+                        SyncTarget::AgentRunFile {
+                            kind: AgentRunFileKind::RunJson,
+                            ..
+                        }
+                        | SyncTarget::WorldInfo { .. },
+                    ) => 0u8,
                     _ => 1u8,
                 }
             }
@@ -617,9 +693,11 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                 }
             }
 
-            // 5. Worlds (losslessly reconstructed from `world_books` + `world_entries`),
+            // 5. Worlds (losslessly reconstructed from `world_books` + `world_entries` plus
+            // optional `.tauritavern/<book>.l1.json` sidecars for manual/LLM L1 cards),
             // Groups, Themes, QuickReplies, Agent Profiles, LLM Connections
             project_world_books(conn, include_path, &mut files)?;
+            project_world_info_l1_overlays(conn, include_path, &mut files)?;
             for table in &NAMED_JSON_TABLES {
                 project_named_json_table(conn, table, include_path, &mut files)?;
             }
@@ -785,11 +863,16 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                 project_chat_agent_runs(conn, include_path, &mut files)?;
             }
 
-            // 9. Chat-scoped Agent persistent state manifests (payload files remain on disk)
+            // 9. Chat-scoped Agent persistent state manifests & branch state versions
             if include_path(
                 "_tauritavern/agent-workspaces/chats/_w/persistent-states/_s/manifest.json",
             ) {
                 project_agent_persistent_state_manifests(conn, include_path, &mut files)?;
+            }
+            if include_path(
+                "_tauritavern/agent-workspaces/chats/_w/persistent-states/_s/state.json",
+            ) {
+                project_chat_state_versions(conn, include_path, &mut files)?;
             }
 
             Ok(files)
@@ -1095,6 +1178,75 @@ fn project_world_books(
     Ok(())
 }
 
+fn project_world_info_l1_overlays(
+    conn: &Connection,
+    include_path: &(dyn Fn(&str) -> bool + Sync),
+    files: &mut Vec<SyncProjectedFile>,
+) -> Result<(), DomainError> {
+    if !include_path(&format!("{WORLD_INFO_L1_OVERLAY_DIR}/_probe.l1.json")) {
+        return Ok(());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT book_name, entry_key, l1_card, l1_source, l1_content_sha256, updated_at_ms
+             FROM world_entries
+             WHERE l1_source IN ('manual', 'llm')
+             ORDER BY book_name ASC, entry_key ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare project world_entries L1 overlays", e))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|e| map_sqlite_error("Query project world_entries L1 overlays", e))?;
+
+    let mut by_book = BTreeMap::<String, (WorldInfoL1OverlayDoc, i64)>::new();
+    for row in rows {
+        let (book_name, entry_key, l1_card, l1_source, l1_content_sha256, updated_at_ms) =
+            row.map_err(|e| map_sqlite_error("Read project world_entries L1 overlay row", e))?;
+        let entry = by_book.entry(book_name).or_insert_with(|| {
+            (
+                WorldInfoL1OverlayDoc {
+                    entries: BTreeMap::new(),
+                },
+                0,
+            )
+        });
+        entry.0.entries.insert(
+            entry_key,
+            WorldInfoL1OverlayEntry {
+                l1_card,
+                l1_source,
+                l1_content_sha256,
+            },
+        );
+        entry.1 = entry.1.max(updated_at_ms);
+    }
+
+    for (book_name, (doc, modified_ms)) in by_book {
+        let rel_path = format!("{WORLD_INFO_L1_OVERLAY_DIR}/{book_name}.l1.json");
+        if !include_path(&rel_path) {
+            continue;
+        }
+        let bytes = serde_json::to_vec(&doc).map_err(|e| {
+            DomainError::InternalError(format!("Serialize world info L1 overlay {book_name}: {e}"))
+        })?;
+        files.push(SyncProjectedFile {
+            relative_path: rel_path,
+            bytes,
+            modified_ms: non_negative_ms(modified_ms),
+        });
+    }
+    Ok(())
+}
+
 fn project_agent_persistent_state_manifests(
     conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
@@ -1130,6 +1282,90 @@ fn project_agent_persistent_state_manifests(
             raw_json.into_bytes(),
             created_at_ms,
         );
+    }
+    Ok(())
+}
+
+fn project_chat_state_versions(
+    conn: &Connection,
+    include_path: &(dyn Fn(&str) -> bool + Sync),
+    files: &mut Vec<SyncProjectedFile>,
+) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT workspace_key, state_id, parent_state_id, run_id,
+                    variables_json, scene_working_set_json, persist_manifest_json, created_at_ms
+             FROM chat_state_versions
+             ORDER BY workspace_key ASC, state_id ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare project chat_state_versions state", e))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })
+        .map_err(|e| map_sqlite_error("Query project chat_state_versions state", e))?;
+    for row in rows {
+        let (
+            workspace_key,
+            state_id,
+            parent_state_id,
+            run_id,
+            variables_json,
+            scene_working_set_json,
+            persist_manifest_json,
+            created_at_ms,
+        ) = row.map_err(|e| map_sqlite_error("Read project chat_state_version state", e))?;
+        if persist_manifest_json.is_some()
+            && !has_non_empty_chat_state_payload(&variables_json, &scene_working_set_json)
+        {
+            continue;
+        }
+        let rel_path = format!(
+            "_tauritavern/agent-workspaces/chats/{workspace_key}/persistent-states/{state_id}/state.json"
+        );
+        if !include_path(&rel_path) {
+            continue;
+        }
+        let variables: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+            &variables_json,
+        )
+        .map_err(|e| {
+            DomainError::InvalidData(format!(
+                "Invalid variables_json in chat_state_versions ({workspace_key}/{state_id}): {e}"
+            ))
+        })?;
+        let scene_working_set: SceneWorkingSet =
+            serde_json::from_str(&scene_working_set_json).map_err(|e| {
+                DomainError::InvalidData(format!(
+                    "Invalid scene_working_set_json in chat_state_versions ({workspace_key}/{state_id}): {e}"
+                ))
+            })?;
+        let doc = SyncChatStateVersionDoc {
+            parent_state_id,
+            run_id,
+            variables,
+            scene_working_set,
+            created_at_ms,
+        };
+        let bytes = serde_json::to_vec(&doc).map_err(|e| {
+            DomainError::InternalError(format!(
+                "Serialize chat_state_version {workspace_key}/{state_id}: {e}"
+            ))
+        })?;
+        files.push(SyncProjectedFile {
+            relative_path: rel_path,
+            bytes,
+            modified_ms: non_negative_ms(created_at_ms),
+        });
     }
     Ok(())
 }
@@ -1201,6 +1437,34 @@ fn apply_upsert_in_tx(
         }
         SyncTarget::WorldInfo { name } => {
             let _ = upsert_world_info_in_tx(tx, name, bytes, mtime_ms)?;
+            let pending_key = pending_world_l1_key(name);
+            if let Some((pending_raw, pending_mtime)) = query_optional(
+                tx,
+                "SELECT raw_json, updated_at_ms FROM native_settings WHERE key = ?1",
+                [&pending_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                "Read pending world L1 overlay during world book sync",
+            )? {
+                let overlay_path = format!("{WORLD_INFO_L1_OVERLAY_DIR}/{name}.l1.json");
+                apply_world_info_l1_overlay_upsert_in_tx(
+                    tx,
+                    &overlay_path,
+                    name,
+                    pending_raw.as_bytes(),
+                    pending_mtime,
+                    false,
+                )?;
+            }
+        }
+        SyncTarget::WorldInfoL1Overlay { name } => {
+            apply_world_info_l1_overlay_upsert_in_tx(
+                tx,
+                relative_path,
+                name,
+                bytes,
+                mtime_ms,
+                true,
+            )?;
         }
         SyncTarget::NamedJson(table, key) => {
             let raw = validate_utf8_json(relative_path, bytes)?;
@@ -1287,28 +1551,55 @@ fn apply_upsert_in_tx(
             let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
                 DomainError::InvalidData(format!("Invalid sync persistent manifest: {e}"))
             })?;
-            let parent_state_id = parsed
+            let manifest_parent = parsed
                 .get("baseStateId")
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let run_id = parsed
+            let manifest_run_id = parsed
                 .get("runId")
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let existing: Option<(String, String)> = query_optional(
+            struct ExistingChatStateRow {
+                parent_state_id: Option<String>,
+                run_id: Option<String>,
+                variables_json: String,
+                scene_working_set_json: String,
+                created_at_ms: i64,
+            }
+            let existing = query_optional(
                 tx,
-                "SELECT variables_json, scene_working_set_json FROM chat_state_versions
+                "SELECT parent_state_id, run_id, variables_json, scene_working_set_json, created_at_ms
+                 FROM chat_state_versions
                  WHERE workspace_key = ?1 AND state_id = ?2",
                 params![workspace_key, state_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(ExistingChatStateRow {
+                        parent_state_id: r.get(0)?,
+                        run_id: r.get(1)?,
+                        variables_json: r.get(2)?,
+                        scene_working_set_json: r.get(3)?,
+                        created_at_ms: r.get(4)?,
+                    })
+                },
                 "Read existing chat_state_version during sync",
             )?;
-            let (vars_json, scene_json) =
-                existing.unwrap_or_else(|| ("{}".to_string(), "{}".to_string()));
+            let (existing_parent, existing_run, vars_json, scene_json, created_at_ms) =
+                match existing {
+                    Some(row) => (
+                        row.parent_state_id,
+                        row.run_id,
+                        row.variables_json,
+                        row.scene_working_set_json,
+                        row.created_at_ms,
+                    ),
+                    None => (None, None, "{}".to_string(), "{}".to_string(), mtime_ms),
+                };
+            let parent_state_id = manifest_parent.or(existing_parent);
+            let run_id = manifest_run_id.or(existing_run);
             let digest = compute_chat_state_digest(&vars_json, &scene_json, Some(&raw));
             exec(
                 tx,
@@ -1326,11 +1617,272 @@ fn apply_upsert_in_tx(
                     scene_json,
                     raw,
                     digest,
-                    mtime_ms
+                    created_at_ms
                 ],
                 "Apply sync chat_state_version manifest",
             )?;
         }
+        SyncTarget::AgentChatStateVersion {
+            workspace_key,
+            state_id,
+        } => {
+            let raw = validate_utf8_json(relative_path, bytes)?;
+            let doc: SyncChatStateVersionDoc = serde_json::from_str(&raw).map_err(|e| {
+                DomainError::InvalidData(format!("Invalid sync chat state version: {e}"))
+            })?;
+            let vars_json = serde_json::to_string(&doc.variables).map_err(|e| {
+                DomainError::InternalError(format!("Serialize sync chat state variables: {e}"))
+            })?;
+            let scene_json = serde_json::to_string(&doc.scene_working_set).map_err(|e| {
+                DomainError::InternalError(format!("Serialize sync scene working set: {e}"))
+            })?;
+            let existing: Option<(Option<String>, Option<String>, Option<String>)> =
+                query_optional(
+                    tx,
+                    "SELECT parent_state_id, run_id, persist_manifest_json
+                     FROM chat_state_versions
+                     WHERE workspace_key = ?1 AND state_id = ?2",
+                    params![workspace_key, state_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    "Read existing chat_state_version manifest during state sync",
+                )?;
+            let (existing_parent, existing_run, existing_manifest) =
+                existing.unwrap_or((None, None, None));
+            let parent_state_id = doc
+                .parent_state_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or(existing_parent);
+            let run_id = doc
+                .run_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or(existing_run);
+            let created_at_ms = if doc.created_at_ms > 0 {
+                doc.created_at_ms
+            } else {
+                mtime_ms
+            };
+            let digest =
+                compute_chat_state_digest(&vars_json, &scene_json, existing_manifest.as_deref());
+            exec(
+                tx,
+                "INSERT OR REPLACE INTO chat_state_versions
+                    (workspace_key, state_id, parent_state_id, run_id,
+                     variables_json, scene_working_set_json, persist_manifest_json,
+                     content_digest, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    workspace_key,
+                    state_id,
+                    parent_state_id,
+                    run_id,
+                    vars_json,
+                    scene_json,
+                    existing_manifest,
+                    digest,
+                    created_at_ms
+                ],
+                "Apply sync chat_state_version state",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_world_info_l1_overlay_upsert_in_tx(
+    tx: &Transaction<'_>,
+    relative_path: &str,
+    book_name: &str,
+    bytes: &[u8],
+    mtime_ms: i64,
+    stage_unmatched: bool,
+) -> Result<(), DomainError> {
+    let raw = validate_utf8_json(relative_path, bytes)?;
+    let doc: WorldInfoL1OverlayDoc = serde_json::from_str(&raw).map_err(|e| {
+        DomainError::InvalidData(format!("Invalid sync world info L1 overlay: {e}"))
+    })?;
+    for (entry_key, entry) in &doc.entries {
+        if !matches!(entry.l1_source.as_str(), "manual" | "llm") {
+            return Err(DomainError::InvalidData(format!(
+                "Unsupported sync L1 source '{}' for {book_name}/{entry_key}",
+                entry.l1_source
+            )));
+        }
+        if entry.l1_card.trim().is_empty() {
+            return Err(DomainError::InvalidData(format!(
+                "Empty sync L1 card for {book_name}/{entry_key}"
+            )));
+        }
+    }
+
+    let book_exists: Option<i64> = query_optional(
+        tx,
+        "SELECT 1 FROM world_books WHERE name = ?1",
+        [book_name],
+        |r| r.get(0),
+        "Check world_book existence for L1 overlay",
+    )?;
+    let pending_key = pending_world_l1_key(book_name);
+    if book_exists.is_none() {
+        if stage_unmatched {
+            // Sidecar arrived in an earlier sync batch before `<book>.json`; stage it until the book lands.
+            exec(
+                tx,
+                "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![pending_key, raw, mtime_ms],
+                "Stage pending world L1 overlay",
+            )?;
+        }
+        return Ok(());
+    }
+    exec(
+        tx,
+        "DELETE FROM native_settings WHERE key = ?1",
+        [&pending_key],
+        "Clear applied pending world L1 overlay",
+    )?;
+
+    let rows: Vec<(String, String, String, String, i64, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT entry_key, comment, keys_json, content, token_count, content_sha256, l1_source
+                 FROM world_entries
+                 WHERE book_name = ?1",
+            )
+            .map_err(|e| map_sqlite_error("Prepare read world_entries for L1 overlay", e))?;
+        let mapped = stmt
+            .query_map([book_name], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(|e| map_sqlite_error("Query world_entries for L1 overlay", e))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sqlite_error("Read world_entry row for L1 overlay", e))?
+    };
+
+    let mut matched_keys = std::collections::HashSet::<String>::with_capacity(rows.len());
+    for (entry_key, comment, keys_json, content, token_count, content_sha256, current_source) in
+        rows
+    {
+        if let Some(overlay) = doc.entries.get(&entry_key)
+            && (overlay.l1_content_sha256.is_empty() || overlay.l1_content_sha256 == content_sha256)
+        {
+            matched_keys.insert(entry_key.clone());
+            exec(
+                tx,
+                "UPDATE world_entries
+                 SET l1_card = ?1, l1_source = ?2, l1_content_sha256 = ?3, updated_at_ms = ?4
+                 WHERE book_name = ?5 AND entry_key = ?6",
+                params![
+                    overlay.l1_card,
+                    overlay.l1_source,
+                    content_sha256,
+                    mtime_ms,
+                    book_name,
+                    entry_key
+                ],
+                "Apply sync world_entry L1 overlay",
+            )?;
+        } else if current_source != "auto" {
+            let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+            let auto_l1 = build_l1_card(&comment, &keys, &content, token_count.max(0) as usize);
+            exec(
+                tx,
+                "UPDATE world_entries
+                 SET l1_card = ?1, l1_source = 'auto', l1_content_sha256 = ?2, updated_at_ms = ?3
+                 WHERE book_name = ?4 AND entry_key = ?5",
+                params![auto_l1, content_sha256, mtime_ms, book_name, entry_key],
+                "Revert removed sync world_entry L1 overlay to auto",
+            )?;
+        }
+    }
+    if stage_unmatched {
+        let unmatched: BTreeMap<String, WorldInfoL1OverlayEntry> = doc
+            .entries
+            .into_iter()
+            .filter(|(k, _)| !matched_keys.contains(k))
+            .collect();
+        if !unmatched.is_empty() {
+            let pending_doc = WorldInfoL1OverlayDoc { entries: unmatched };
+            let pending_raw = serde_json::to_string(&pending_doc).map_err(|e| {
+                DomainError::InternalError(format!("Serialize pending world L1 overlay: {e}"))
+            })?;
+            exec(
+                tx,
+                "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![pending_key, pending_raw, mtime_ms],
+                "Stage unmatched world L1 overlay entries",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn revert_world_info_l1_to_auto_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    mtime_ms: Option<i64>,
+) -> Result<(), DomainError> {
+    let rows: Vec<(String, String, String, String, i64, String, i64)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT entry_key, comment, keys_json, content, token_count, content_sha256, updated_at_ms
+                 FROM world_entries
+                 WHERE book_name = ?1 AND l1_source != 'auto'",
+            )
+            .map_err(|e| map_sqlite_error("Prepare read manual world_entries for L1 delete", e))?;
+        let mapped = stmt
+            .query_map([book_name], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(|e| map_sqlite_error("Query manual world_entries for L1 delete", e))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sqlite_error("Read manual world_entry row for L1 delete", e))?
+    };
+
+    for (entry_key, comment, keys_json, content, token_count, content_sha256, existing_mtime) in
+        rows
+    {
+        let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+        let auto_l1 = build_l1_card(&comment, &keys, &content, token_count.max(0) as usize);
+        exec(
+            tx,
+            "UPDATE world_entries
+             SET l1_card = ?1, l1_source = 'auto', l1_content_sha256 = ?2, updated_at_ms = ?3
+             WHERE book_name = ?4 AND entry_key = ?5",
+            params![
+                auto_l1,
+                content_sha256,
+                mtime_ms.unwrap_or(existing_mtime),
+                book_name,
+                entry_key
+            ],
+            "Revert deleted sync world_entry L1 overlay to auto",
+        )?;
     }
     Ok(())
 }
@@ -1501,6 +2053,21 @@ fn apply_delete_in_tx(tx: &Transaction<'_>, relative_path: &str) -> Result<(), D
                 [name],
                 "Delete sync world_book",
             )?;
+            exec(
+                tx,
+                "DELETE FROM native_settings WHERE key = ?1",
+                [pending_world_l1_key(name)],
+                "Delete pending world L1 overlay for deleted book",
+            )?;
+        }
+        SyncTarget::WorldInfoL1Overlay { name } => {
+            exec(
+                tx,
+                "DELETE FROM native_settings WHERE key = ?1",
+                [pending_world_l1_key(name)],
+                "Delete pending world L1 overlay",
+            )?;
+            revert_world_info_l1_to_auto_in_tx(tx, name, None)?;
         }
         SyncTarget::NamedJson(table, key) => {
             exec(
@@ -1593,13 +2160,69 @@ fn apply_delete_in_tx(tx: &Transaction<'_>, relative_path: &str) -> Result<(), D
             workspace_key,
             state_id,
         } => {
-            exec(
+            let existing: Option<(String, String)> = query_optional(
                 tx,
-                "DELETE FROM chat_state_versions
+                "SELECT variables_json, scene_working_set_json
+                 FROM chat_state_versions
                  WHERE workspace_key = ?1 AND state_id = ?2",
                 params![workspace_key, state_id],
-                "Delete sync chat_state_version",
+                |r| Ok((r.get(0)?, r.get(1)?)),
+                "Read chat_state_version before deleting manifest",
             )?;
+            if let Some((vars_json, scene_json)) = existing {
+                if has_non_empty_chat_state_payload(&vars_json, &scene_json) {
+                    let digest = compute_chat_state_digest(&vars_json, &scene_json, None);
+                    exec(
+                        tx,
+                        "UPDATE chat_state_versions
+                         SET persist_manifest_json = NULL, content_digest = ?3
+                         WHERE workspace_key = ?1 AND state_id = ?2",
+                        params![workspace_key, state_id, digest],
+                        "Clear sync chat_state_version manifest",
+                    )?;
+                } else {
+                    exec(
+                        tx,
+                        "DELETE FROM chat_state_versions
+                         WHERE workspace_key = ?1 AND state_id = ?2",
+                        params![workspace_key, state_id],
+                        "Delete sync chat_state_version",
+                    )?;
+                }
+            }
+        }
+        SyncTarget::AgentChatStateVersion {
+            workspace_key,
+            state_id,
+        } => {
+            let existing_manifest: Option<Option<String>> = query_optional(
+                tx,
+                "SELECT persist_manifest_json
+                 FROM chat_state_versions
+                 WHERE workspace_key = ?1 AND state_id = ?2",
+                params![workspace_key, state_id],
+                |r| r.get(0),
+                "Read chat_state_version before deleting state",
+            )?;
+            if let Some(Some(manifest)) = existing_manifest {
+                let digest = compute_chat_state_digest("{}", "{}", Some(&manifest));
+                exec(
+                    tx,
+                    "UPDATE chat_state_versions
+                     SET variables_json = '{}', scene_working_set_json = '{}', content_digest = ?3
+                     WHERE workspace_key = ?1 AND state_id = ?2",
+                    params![workspace_key, state_id, digest],
+                    "Clear sync chat_state_version state payload",
+                )?;
+            } else {
+                exec(
+                    tx,
+                    "DELETE FROM chat_state_versions
+                     WHERE workspace_key = ?1 AND state_id = ?2",
+                    params![workspace_key, state_id],
+                    "Delete sync chat_state_version",
+                )?;
+            }
         }
     }
     Ok(())
@@ -2198,5 +2821,245 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn chat_state_versions_and_manifest_sync_round_trip_in_either_order() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+        let state_path =
+            "_tauritavern/agent-workspaces/chats/ws-chat/persistent-states/state-v2/state.json";
+        let manifest_path =
+            "_tauritavern/agent-workspaces/chats/ws-chat/persistent-states/state-v2/manifest.json";
+        assert!(projection.owns_sync_path(state_path));
+        assert!(projection.owns_sync_path(manifest_path));
+
+        let state_json = br#"{"parentStateId":"state-v1","runId":"run-9","variables":{"gold":42,"mood":"happy"},"sceneWorkingSet":{"timedWorldInfo":{"sticky":{"lore#1":3},"cooldown":{}},"activeAnchors":["tavern"],"persistentInjects":[]},"createdAtMs":7000}"#;
+        let manifest_json = br#"{"version":2,"stateId":"state-v2","baseStateId":"state-v1","runId":"run-9","createdAt":"2026-01-01T00:00:00Z","files":[],"directories":[],"changes":[]}"#;
+
+        // Apply state.json first, then manifest.json (must preserve variables & scene_working_set).
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: state_path.to_string(),
+                    bytes: state_json.to_vec(),
+                    modified_ms: 7_000,
+                }],
+                true,
+            )
+            .unwrap();
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: manifest_path.to_string(),
+                    bytes: manifest_json.to_vec(),
+                    modified_ms: 7_100,
+                }],
+                true,
+            )
+            .unwrap();
+
+        let is_persist = |rel: &str| rel.contains("/persistent-states/");
+        let projected = projection.project_selected(&is_persist, true).unwrap();
+        assert_eq!(projected.len(), 2);
+        let projected_state = projected
+            .iter()
+            .find(|f| f.relative_path == state_path)
+            .expect("projected state.json");
+        let parsed_state: serde_json::Value =
+            serde_json::from_slice(&projected_state.bytes).unwrap();
+        assert_eq!(parsed_state["parentStateId"], "state-v1");
+        assert_eq!(parsed_state["variables"]["gold"], 42);
+        assert_eq!(
+            parsed_state["sceneWorkingSet"]["timedWorldInfo"]["sticky"]["lore#1"],
+            3
+        );
+        assert_eq!(
+            parsed_state["sceneWorkingSet"]["activeAnchors"][0],
+            "tavern"
+        );
+
+        // Deleting manifest.json must keep the state payload intact; deleting state.json then removes the row.
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Delete {
+                    relative_path: manifest_path.to_string(),
+                }],
+                true,
+            )
+            .unwrap();
+        let after_manifest_del = projection.project_selected(&is_persist, true).unwrap();
+        assert_eq!(after_manifest_del.len(), 1);
+        assert_eq!(after_manifest_del[0].relative_path, state_path);
+
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Delete {
+                    relative_path: state_path.to_string(),
+                }],
+                true,
+            )
+            .unwrap();
+        assert!(
+            projection
+                .project_selected(&is_persist, true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn world_info_l1_overlay_round_trips_applies_after_book_and_reverts_on_delete() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+        let book_path = "default-user/worlds/lore.json";
+        let overlay_path = "default-user/worlds/.tauritavern/lore.l1.json";
+        assert!(projection.owns_sync_path(book_path));
+        assert!(projection.owns_sync_path(overlay_path));
+
+        let long_content = "Ancient kingdom chronicle. ".repeat(60);
+        let book_json = serde_json::json!({
+            "entries": {
+                "0": {
+                    "uid": 0,
+                    "key": ["kingdom"],
+                    "comment": "Kingdom",
+                    "content": long_content,
+                    "constant": false,
+                    "selective": true,
+                    "disable": false,
+                    "order": 100
+                }
+            }
+        });
+        let book_bytes = serde_json::to_vec(&book_json).unwrap();
+        let overlay_bytes = serde_json::to_vec(&serde_json::json!({
+            "entries": {
+                "0": {
+                    "l1Card": "Custom concise summary of the ancient kingdom",
+                    "l1Source": "manual"
+                }
+            }
+        }))
+        .unwrap();
+
+        // Feed overlay BEFORE book in the mutation batch; coalesce must apply book first.
+        projection
+            .apply_mutations(
+                &[
+                    SyncProjectedMutation::Upsert {
+                        relative_path: overlay_path.to_string(),
+                        bytes: overlay_bytes,
+                        modified_ms: 8_500,
+                    },
+                    SyncProjectedMutation::Upsert {
+                        relative_path: book_path.to_string(),
+                        bytes: book_bytes,
+                        modified_ms: 8_000,
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+
+        let is_world = |rel: &str| rel.starts_with("default-user/worlds/");
+        let projected = projection.project_selected(&is_world, true).unwrap();
+        assert_eq!(projected.len(), 2);
+        let overlay_file = projected
+            .iter()
+            .find(|f| f.relative_path == overlay_path)
+            .expect("projected L1 overlay");
+        let parsed_overlay: serde_json::Value =
+            serde_json::from_slice(&overlay_file.bytes).unwrap();
+        assert_eq!(
+            parsed_overlay["entries"]["0"]["l1Card"],
+            "Custom concise summary of the ancient kingdom"
+        );
+        assert_eq!(parsed_overlay["entries"]["0"]["l1Source"], "manual");
+
+        // Deleting the overlay reverts the entry back to `auto` and stops emitting the sidecar.
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Delete {
+                    relative_path: overlay_path.to_string(),
+                }],
+                true,
+            )
+            .unwrap();
+        let after_del = projection.project_selected(&is_world, true).unwrap();
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].relative_path, book_path);
+
+        let l1_source: String = lib
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT l1_source FROM world_entries WHERE book_name = 'lore' AND entry_key = '0'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| DomainError::InternalError(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(l1_source, "auto");
+
+        // Cross-batch out-of-order: overlay arrives in batch 1 before book arrives in batch 2.
+        let cross_book_path = "default-user/worlds/chronicle.json";
+        let cross_overlay_path = "default-user/worlds/.tauritavern/chronicle.l1.json";
+        let cross_overlay_bytes = serde_json::to_vec(&serde_json::json!({
+            "entries": {
+                "0": {
+                    "l1Card": "Staged L1 applied once book lands",
+                    "l1Source": "llm"
+                }
+            }
+        }))
+        .unwrap();
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: cross_overlay_path.to_string(),
+                    bytes: cross_overlay_bytes,
+                    modified_ms: 9_000,
+                }],
+                true,
+            )
+            .unwrap();
+        projection
+            .apply_mutations(
+                &[SyncProjectedMutation::Upsert {
+                    relative_path: cross_book_path.to_string(),
+                    bytes: serde_json::to_vec(&book_json).unwrap(),
+                    modified_ms: 9_100,
+                }],
+                true,
+            )
+            .unwrap();
+
+        let (cross_src, cross_l1, pending_left): (String, String, i64) = lib
+            .with_read(|conn| {
+                let (src, card): (String, String) = conn
+                    .query_row(
+                        "SELECT l1_source, l1_card FROM world_entries WHERE book_name = 'chronicle' AND entry_key = '0'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| DomainError::InternalError(e.to_string()))?;
+                let pending: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM native_settings WHERE key = 'sync_pending_world_l1:chronicle'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| DomainError::InternalError(e.to_string()))?;
+                Ok((src, card, pending))
+            })
+            .unwrap();
+        assert_eq!(cross_src, "llm");
+        assert_eq!(cross_l1, "Staged L1 applied once book lands");
+        assert_eq!(pending_left, 0);
     }
 }

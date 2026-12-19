@@ -488,5 +488,15 @@ mod tests {
         assert!(
             paths.contains(&"_tauritavern/agent-workspaces/index/runs/run-done.json".to_string())
         );
+        assert!(
+            policy.contains_path(
+                "_tauritavern/agent-workspaces/chats/workspace/persistent-states/state-1/state.json"
+            ),
+            "chat state versions must be covered by default agent.persistent_state policy"
+        );
+        assert!(
+            policy.contains_path("default-user/worlds/.tauritavern/lore.l1.json"),
+            "world info L1 overlay sidecar must be covered by default world.info policy"
+        );
     }
 }
