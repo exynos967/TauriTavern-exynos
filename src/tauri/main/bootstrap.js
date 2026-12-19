@@ -270,7 +270,7 @@ export function bootstrapTauriMain() {
     const context = createTauriMainContext({ invoke });
     const { api } = installHostAbi(context);
     installLayoutApi(api, context); installChatApi(api, context); installChatSurfaceApi(api); installCharacterCardsApi(api, context);
-    const restoreAgentAssemblyBridges = installAgentApi(api, context);
+    installAgentApi(api, context);
     installLlmConnectionsApi(api, context); installMcpApi(api, context); installSkillApi(api, context); installDevApi(api, context); installExtensionStoreApi(api, context); installDbApi(api, context); installWorldInfoApi(api); installTavernHelperApi(api, context);
     installMainApiOptionParking();
     if (perfEnabled) {
@@ -399,7 +399,6 @@ export function bootstrapTauriMain() {
     runAfterTauriReady(() => import('../../scripts/tauri/setting/setting-panel.js')
         .then(({ installTauriTavernSettingsPanel }) => installTauriTavernSettingsPanel())
         .catch((error) => { console.warn('TauriTavern: Failed to load settings panels:', error); }));
-    eventSource.once(event_types.APP_READY, restoreAgentAssemblyBridges);
     eventSource.once(event_types.APP_READY, () => {
         void import('../../scripts/tauri/setting/web-storage.js')
             .then(({ installWebStorage }) => installWebStorage(webStorageCleanup))

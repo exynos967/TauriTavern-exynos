@@ -9,7 +9,9 @@ use tt_domain::models::chat_state::{
     ChatStateVersion, SceneWorkingSet, collect_reachable_state_ids, compute_chat_state_digest,
     project_state_to_chat_metadata, resolve_effective_state_id, seed_state_from_chat_metadata,
 };
-use tt_ports::repositories::chat_state_repository::ChatStateRepository;
+use tt_ports::repositories::chat_state_repository::{
+    AtomicOutputSideEffectCommit, AtomicOutputSideEffectOutcome, ChatStateRepository,
+};
 use tt_ports::repositories::settings_repository::SettingsRepository;
 
 /// Key in `native_settings` storing global template/TavernHelper variables.
@@ -137,6 +139,91 @@ impl ChatStateService {
         };
 
         Ok(self.state_repository.commit_state(version).await?)
+    }
+
+    pub async fn get_output_side_effect_state(
+        &self,
+        workspace_key: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<ChatStateVersion>, ApplicationError> {
+        Ok(self
+            .state_repository
+            .get_output_side_effect_state(workspace_key, idempotency_key)
+            .await?)
+    }
+
+    /// Atomically commits AI output side effects inside a single SQLite write transaction:
+    /// checks/registers the unique `(workspace_key, idempotency_key)`, optionally updates
+    /// global variables in `native_settings`, and commits the next `ChatStateVersion`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_output_side_effect_atomic(
+        &self,
+        workspace_key: &str,
+        idempotency_key: &str,
+        parent_state_id: Option<&str>,
+        run_id: Option<&str>,
+        variables: Map<String, Value>,
+        scene_working_set: SceneWorkingSet,
+        persist_manifest_json: Option<String>,
+        global_variables_update: Option<Map<String, Value>>,
+    ) -> Result<AtomicOutputSideEffectOutcome, ApplicationError> {
+        let inherited_manifest = match (persist_manifest_json, parent_state_id) {
+            (Some(explicit), _) => Some(explicit),
+            (None, Some(pid)) if !pid.is_empty() => self
+                .state_repository
+                .get_state(workspace_key, pid)
+                .await?
+                .and_then(|parent| parent.persist_manifest_json),
+            (None, _) => None,
+        };
+
+        let normalized_parent = parent_state_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let vars_json = serde_json::to_string(&variables).map_err(|e| {
+            ApplicationError::ValidationError(format!("Failed to serialize chat variables: {e}"))
+        })?;
+        let scene_json = serde_json::to_string(&scene_working_set).map_err(|e| {
+            ApplicationError::ValidationError(format!("Failed to serialize scene working set: {e}"))
+        })?;
+        let digest =
+            compute_chat_state_digest(&vars_json, &scene_json, inherited_manifest.as_deref());
+
+        let global_update = match global_variables_update {
+            Some(vars) => {
+                let raw = serde_json::to_string(&Value::Object(vars)).map_err(|e| {
+                    ApplicationError::ValidationError(format!(
+                        "Serialize template_global_vars: {e}"
+                    ))
+                })?;
+                Some((TEMPLATE_GLOBAL_VARS_NATIVE_KEY.to_string(), raw))
+            }
+            None => None,
+        };
+
+        let version = ChatStateVersion {
+            workspace_key: workspace_key.to_owned(),
+            state_id: Uuid::new_v4().to_string(),
+            parent_state_id: normalized_parent,
+            run_id: run_id.map(ToOwned::to_owned),
+            variables,
+            scene_working_set,
+            persist_manifest_json: inherited_manifest,
+            content_digest: digest,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+
+        Ok(self
+            .state_repository
+            .commit_output_side_effect_atomic(AtomicOutputSideEffectCommit {
+                workspace_key: workspace_key.to_owned(),
+                idempotency_key: idempotency_key.to_owned(),
+                version,
+                global_variables_update: global_update,
+            })
+            .await?)
     }
 
     /// Forks a chat's reachable state versions (and any referenced `persist/` disk trees)

@@ -1,87 +1,43 @@
-# Prompt assembly
+# Prompt assembly（Rust 原生 ContextCompiler）
 
-Agent 继续使用 SillyTavern 的 PromptManager 组装提示词。Rust 解析 Profile、预设和模型连接，前端用这些设置生成消息，随后由 Rust 运行模型与工具循环。
+TauriTavern 已将普通聊天生成、RequestInspector 预览、Chat Agent（根 Agent / 子 Agent / 交接）以及持续 Session（启动与上下文压缩重建）的提示词编译**全部收敛至 Rust 进程内唯一的 `ContextCompilerService`**，不再经过前端 `PromptManager` 或跨 WebView 的 `prompt_assembly_requested` 往返。
 
-## 冻结一次输入
+## 三段式 KV Cache 友好编译
 
-Chat 的 `Generate()` 在组装前采集材料，在 `GENERATE_AFTER_DATA` 的异步处理完成后、dry-run 返回前封存 `FrozenRunInputSnapshot`，供 Chat 与 SDK 使用。它记录生成那一刻的聊天事实，不按任何 Profile 裁剪：
+`ContextCompilerService` 直接从 SQLite 与领域仓储读取单一事实源（Preset、Character、Persona、Chat History、`ChatStateVersion`、世界书单条目索引、ToolCatalog 与 SkillCatalog），产出严格三段式结构：
 
-| 内容 | 来源和用途 |
-| --- | --- |
-| `promptInputs` | 聊天、角色、示例、扩展提示词等 PromptManager 输入；世界书按来源保存 |
-| `worldInfoActivation` | 本次生成激活的世界书 |
-| `macroContext` | 名称、角色模板、聊天事实、设置与模块数据，以及供原生端使用的只读文本 |
-| `variables` | local/global 变量原值 |
-| `currentPreset` | 当前聊天预设的名称与内容（预设文件格式，含未保存的改动）；未选中预设时名称为 null |
-| `currentModelConnection` | 本次生成使用的模型连接 |
+1. **冻结静态前缀（`StaticPrefix`）**：Preset 静态系统段 + 角色核心设定 + Persona 静态设定 + 世界书 L0 轻量目录（硬顶 2,000 tokens）+ 预算内的蓝灯常量条目（`constant = true`）+ Agent 指令、Skill 与可调用 Agent 目录。只要绑定与书目版本未变，前缀字节保持恒定，最大化 KV Cache 前缀命中。
+2. **Append-only 历史消息区（`AppendOnlyHistory`）**：按顺序排列的对话历史与完整工具调用/结果组。绝不向历史楼层之间插入动态世界书或实时变量块，确保每新增一轮对话时前序历史字节不变。
+3. **尾部易变参考区（`EphemeralTail`，不落盘）**：紧贴本轮输出边界，汇入本轮四路混合召回的动态世界书条目（按优先级排序，`atDepth` 高优条目靠近尾端）、EJS 模板 `@INJECT` 动态注入、分支实时变量摘要与 `post_history_instructions` / 本轮任务包。
 
-根 Agent、子 Agent 和接手的 Agent 共用这份输入，各自按 Profile 决定预设、模型和上下文范围。每次组装使用工作副本，提示词和请求参数通过同一[宏求值入口](../API/Macros.md)共享本次变量，保存的输入保持不变。
+编译产物 `CompiledContext` 显式标注 `static_prefix_end_index` 与 `history_end_index` 两个稳定缓存锚点，供 `ChatCompletionService` 按会话/Invocation 作用域隔离的 `PromptCacheKey` 放置缓存断点，并直接产出原生 `PromptProvenanceDto`（含世界书召回轨迹与 EJS 模板执行轨迹）供 RequestInspector 与 LLM API 日志消费。
 
-Session 从自身历史与本次用户消息准备输入，使用指定预设，不取当前角色聊天的数据；变量来源见 [Session API](../API/Agent.md#持续-session)。发送时 Rust 从历史末尾读到当前上下文的起点，宏环境仍按完整会话求出并冻结。Run 保留最终消息和组装请求。
+## 一种编译路径，零跨 WebView 往返
 
-捕获保存原始角色模板，不执行其中的宏；原生只读文本复用首次生成的结果。旧 Run 可查看和尝试 resume/fix；需要重新组装时，schemaVersion 1 的输入返回 `agent.frozen_run_input_outdated`，缺少宏重建材料时返回 `agent.macro_context_rebuild_unavailable`。
+- **Chat Agent 启动**：`startRunFromLegacyGenerate()` 与不传 `promptSnapshot` 的 `startRunWithPromptSnapshot()` 直接调用 Rust `agent_run_handle:start_run`，在进程内调用 `ContextCompilerService::compile_agent_invocation(...)`；仅当调用方显式传入完整 `promptSnapshot` 时才沿既有入口接纳手工快照。
+- **委派（SubAgent）与交接（Handoff）**：目标 Profile 的提示词、模型连接、工具与 Skill 目录全部在 Rust 进程内由 `ContextCompilerService::compile_agent_invocation(...)` 独立编译，不发出 `prompt_assembly_requested`，也不挂起等待前端回传。
+- **持续 Session 与上下文压缩**：`sessions.send()` 与 `sessions.compact()` 直接调用 `agent_session_handle:start_run`，由 Rust 选取历史并按工具协议成组，经 `ContextCompilerService::compile_session_context(...)` 进程内完成初始编译与压缩后重组。
 
-## 上下文策略
+## 一种组装一个 live 例外
 
-Profile 的 `includeActivatedWorldInfo` 与 Chat 的历史窗口只在 [agent-context-policy.js](../../src/scripts/tauritavern/agent/agent-context-policy.js) 的投影中应用：它从冻结输入生成每次组装的工作输入。世界书只激活一次，前后文、示例、深度注入、outlet 与 Author's Note 附加内容按来源保存，由投影取舍。`includeActivatedWorldInfo` 只约束初始提示词，工具读取完整的激活结果。
-
-live 根生成同样先投影。live `{{outlet}}` 读取全局扩展提示词，因此投影后的世界书注入会写回全局。
-
-## 一种组装，一个 live 例外
-
-每个 Invocation 按自己的 Profile 选择预设与连接：`currentPromptSnapshot` 取冻结的 `currentPreset` 与 `currentModelConnection`，`ref` 与 `connectionRef` 解析具名资源。“当前”是 Run 捕获时的聊天，不随根 Agent 的绑定或运行中的 UI 切换改变。
-
-聊天根 Invocation 绑定当前预设时，直接复用 `Generate()` 的 live 生成，保留扩展钩子对消息、工具数据和参数的修改。其余情况都独立组装。根绑定指定预设时：
-
-```text
-冻结聊天输入
-  → promptAssembly.prepare：Rust 解析 Profile、读取预设、应用连接
-  → promptAssembly.buildSnapshot：前端 PromptManager 组装消息
-  → startRunWithPromptSnapshot：Rust 创建 Run 并开始循环
-```
-
-运行中的组装通过同一宿主往返：runtime 写入 `prompt_assembly_requested` 事件，host bridge 按请求 ID 读取组装输入，调用同一个前端组装器，再把结果交回等待中的 Invocation。委派与交接先按接收方 Profile 生成请求；Session 复用发送时的组装请求。宿主在 `APP_READY` 后为全部活动 Run 挂桥，从各 Run 本次启动或续接之后的事件开始监听。缺少当前预设时返回 `prompt_assembly.current_preset_unavailable`；需要预设身份而当前预设未命名时返回 `agent.current_preset_unnamed`。
-
-`agentSystemPrompt` 是 Profile 指令在 PromptManager 中的位置，`agentTask` 是委派或交接任务的位置。Preset 控制组件的位置和 role，runtime 消费最终组装好的消息。
-
-`openai.js` 的 `createAgentPromptSnapshot` 把 payload 拆为 `messages` 与 `generationParameters`。`messages` 与 `generationParameters.tools` 保持组装结果的形状，由 Rust 转为规范消息与工具，见 [LLM gateway](LlmGateway.md#请求形状的消息与工具定义)；Legacy Chat payload 走同一转换。live 当前预设与 SDK 的快照共用这一入口，各自保留事件和调用来源语义。
-
-快照还记录 `acceptsImages: isImageInliningSupported(settings) === true`，并从有效设置提供 `contextLimits: { context, response, tokenizerModel }`。`acceptsImages` 省略时为 false，非布尔值在入口报错；它在本次 Invocation 中固定，计数、图片注入和 Session 压缩重建共用它。能力判定依赖界面全局 `main_api`，部分来源还依赖当前来源的 `model_list`。Session runtime 据此计数并决定压缩点。
-
-普通 Chat 在 `CHAT_COMPLETION_SETTINGS_READY` 完成后转换最终请求；其中的 live 变量修改不写回冻结输入。SDK 独立组装不触发此事件。
-
-Session 历史由 Rust 选取、校验并组成完整的工具调用与结果组，以 `promptInputs.sessionHistory` 交给 PromptManager。PromptManager 负责布局、历史位置、深度注入和附加提示词，保留原始内容及 metadata，不重新展开历史宏。Session 组装不分词，也不提供 `assembly.tokenCounts`，计数见[运行循环](Runtime.md#session-上下文压缩)。未闭合工具组由 Rust 转为中断说明，原历史不改写，工具不重放。
-
-普通 Session 轮次沿用已组装请求并追加消息；压缩时才以摘要和保留组替换组装输入，复用本 Run 的组装请求与宏环境。深度注入和附加提示词继续作用于模型当前看到的上下文；附加提示词的正索引从该上下文开头计数，摘要可能成为第一条 user 消息。压缩规则见[运行循环](Runtime.md#session-上下文压缩)。
+`acceptsImages` 决定 Invocation 是否向模型发送工具附带图片与声明 `returnsImages: true` 的扩展工具；省略时公开默认值为 `false`，一经绑定在本次 Invocation 生命周期内固定，供计数、图片注入和 Session 压缩重建共用。
 
 ## Skill 与 Agent 目录
 
-Runtime 准备 Invocation 时，将 Skill 与可调用 Agent 目录追加到 `agentSystemPrompt` 正文末尾。Skill 的使用说明随可用 Skill 目录提供。默认和自定义指令使用同一流程，保留预设的位置与 role；后续轮次和恢复沿用已准备请求。
-
-Skill 目录与文件视图使用同一份有效绑定；Agent 目录由实际工具与目标调用资格决定。规则分别见 [Skill](Skill.md) 和 [多 Agent 协作](SubAgent.md)，手工 snapshot 的组件标记见 [API](../API/Agent.md)。
+Runtime 准备 Invocation 时，将有效 Skill 目录与可调用 Agent 目录统一并入 `StaticPrefix` 中的 Agent 指令段。Skill 目录与工作区 `skills/` 视图共享同一有效绑定；Agent 目录由实际工具权限与目标调用资格决定，规则分别见 [Skill](Skill.md) 和 [多 Agent 协作](SubAgent.md)。
 
 ## 预设与连接各管什么
 
-Preset 提供提示词布局和生成设置。Profile 的 model binding 提供最终 source、model、endpoint、secret 和路由；这些连接字段会覆盖预设中的旧值。预设字段按 live 加载预设的同一映射转为 settings，映射外的字段原样保留。
-
-Additional Parameters 在前端准备请求时展开，后续轮次复用结果；适用范围见[宏与请求模板](../API/Macros.md#agent-与请求模板)。
-
-显式的 `preset.reasoningEffort` 优先于预设的参数省略设置；实际值由 PromptManager 按 source 和模型归一化，再由 provider adapter 映射协议。组装不修改保存的预设。
-
-`currentPromptSnapshot` 使用输入中冻结的连接。`connectionRef` 则通过 LLM Connection 解析：组装时应用一次，让 PromptManager 使用正确的模型设置；Invocation 进入循环前再应用到最终请求。Model Target 与反向代理预设的管理见 [LLM Connection API](../API/LlmConnections.md)。
-
-独立组装使用 headless PromptManager，不切换 UI 的预设或模型。动态扩展提示词在 live 组装前采集；依赖普通 `CHAT_COMPLETION_PROMPT_READY` 事件改写提示词的扩展不会参与这条独立组装路径。
+- **Preset**：提供提示词分段布局与生成参数；通过 `PresetDocument` 与宏/EJS 引擎在 Rust 进程内求值。
+- **Model Binding**：Profile 的 `connectionRef` 通过 `LlmConnectionService` 解析最终 source、model、endpoint、secret 与路由，并覆盖预设中的旧连接字段；编译过程不修改已保存的预设。
+- **EJS 与变量事务**：编译期在 QuickJS 沙箱内求值提示词模板与五级变量作用域（`global` / `local` / `message` / `cache` / `initial`）。预览/干跑强制走 `ReadOnlyPreview` 只读内存 overlay，零 SQLite 脏写；AI 输出副作用仅在入库时经 SQLite 唯一幂等约束原子执行一次。
 
 ## 源码
 
 | 位置 | 职责 |
 | --- | --- |
-| [frozen-run-input-snapshot.js](../../src/scripts/tauritavern/agent/frozen-run-input-snapshot.js) | 前端冻结输入 |
-| [agent-context-policy.js](../../src/scripts/tauritavern/agent/agent-context-policy.js) | 上下文策略投影 |
-| [prompt_assembly_service.rs](../../src-tauri/crates/tt-application/src/services/prompt_assembly_service.rs) | 解析预设、模型和组装请求 |
-| [agent-prompt-assembly-run.js](../../src/tauri/main/api/agent-prompt-assembly-run.js) | 根 Run 的 prepare/build 编排 |
-| [agent-prompt-assembly.js](../../src/tauri/main/api/agent-prompt-assembly.js) | 前端组装器 |
-| [openai.js](../../src/scripts/openai.js) | PromptManager 与生成参数 |
-| [agent-prompt-assembly-bridge.js](../../src/tauri/main/api/agent-prompt-assembly-bridge.js) | 运行中 Invocation 的组装桥接 |
-| [agent_runtime_service/prompt_assembly.rs](../../src-tauri/crates/tt-application/src/services/agent_runtime_service/prompt_assembly.rs) | 等待组装结果与保存快照 |
+| [context_compiler_service.rs](../../src-tauri/crates/tt-application/src/services/context_compiler_service.rs) | 唯一 Rust 原生上下文编译器（Chat / Agent / Session / Preview） |
+| [world_info_engine_service.rs](../../src-tauri/crates/tt-application/src/services/world_info_engine_service.rs) | L0/L1/L2 分级与四路混合世界书召回、硬 Token 预算封顶 |
+| [prompt_template_service.rs](../../src-tauri/crates/tt-application/src/services/prompt_template_service.rs) | QuickJS EJS 模板求值、五级变量作用域与只读预览/原子输出提交 |
+| [chat_state_service.rs](../../src-tauri/crates/tt-application/src/services/chat_state_service.rs) | 分支/Swipe 感知统一状态树（变量、场景工作集、`persist/`） |
 | [agent_runtime_service/session_context.rs](../../src-tauri/crates/tt-application/src/services/agent_runtime_service/session_context.rs) | Session 历史选取、分组、计数与压缩重组 |

@@ -704,47 +704,6 @@ type TauriTavernAgentToolsApi = {
     }>;
 };
 
-type TauriTavernAgentPromptAssemblyApi = {
-    prepare: (input: {
-        profileId?: string | null;
-        generationType?: string;
-        frozenRunInputSnapshot: Record<string, any>;
-        jsonSchema?: any;
-    }) => Promise<{
-        mode: 'currentPromptSnapshot' | 'frontendPromptAssembly';
-        request?: any;
-        assembly?: any;
-    }>;
-    buildSnapshot: (input: {
-        generationType?: string;
-        frozenRunInputSnapshot: Record<string, any>;
-        settings?: Record<string, any>;
-        presetSettings?: Record<string, any>;
-        modelId?: string | null;
-        profileId?: string | null;
-        agentContextPolicy?: Record<string, any>;
-        contextPolicy?: Record<string, any>;
-        agentSystemPrompt?: string | null;
-        agentTaskPrompt?: string | null;
-        requiredAgentPromptComponents?: string[];
-        jsonSchema?: any;
-    }) => Promise<{
-        promptSnapshot: TauriTavernAgentPromptSnapshot;
-        frozenRunInputSnapshot: any;
-        generationIntent: any;
-        assembly: any;
-    }>;
-    buildCurrentModelConnectionSnapshot: (input: {
-        settings: Record<string, any>;
-        model: string;
-        secretId?: string | null;
-    }) => Promise<Record<string, any>>;
-    applyCurrentModelConnectionSnapshot: (input: {
-        settings: Record<string, any>;
-        currentModelConnection: Record<string, any>;
-    }) => Promise<Record<string, any>>;
-};
-
 type TauriTavernAgentRetentionApi = {
     readSettings: () => Promise<TauriTavernAgentRunRetentionSettings>;
     updateSettings: (input: Partial<TauriTavernAgentRunRetentionSettings>) => Promise<TauriTavernAgentRunRetentionSettings>;
@@ -762,11 +721,11 @@ type TauriTavernAgentApi = {
     readCheckpoint: (runId: string) => Promise<TauriTavernAgentRunCheckpoint>;
     resume: (input: { runId: string; checkpoint?: TauriTavernAgentRunCheckpoint; revisionGuidance?: string }) => Promise<TauriTavernAgentRunHandle>;
     startRunWithPromptSnapshot: (input: {
-        chatRef: TauriTavernChatRef;
+        chatRef?: TauriTavernChatRef;
         stableChatId?: string;
         generationType?: string;
         profileId?: string | null;
-        promptSnapshot: any;
+        promptSnapshot?: any;
         frozenRunInputSnapshot?: any;
         generationIntent?: any;
         presentation?: TauriTavernAgentRunPresentation;
@@ -829,7 +788,6 @@ type TauriTavernAgentApi = {
     profiles: TauriTavernAgentProfilesApi;
     sessions: TauriTavernAgentSessionsApi;
     tools: TauriTavernAgentToolsApi;
-    promptAssembly: TauriTavernAgentPromptAssemblyApi;
     retention: TauriTavernAgentRetentionApi;
     listRuns: (input?: {
         chatRef?: TauriTavernChatRef;
@@ -1838,6 +1796,8 @@ type TauriTavernHelperApi = {
     stopGenerationById: (generationId: string) => Promise<{ stoppedIds: string[] }>;
     stopAllGeneration: () => Promise<{ stoppedIds: string[] }>;
     getContextSnapshot: (context: TauriTavernHelperChatContext) => Promise<Record<string, unknown>>;
+    saveChat?: (context: TauriTavernHelperChatContext) => Promise<void>;
+    saveMetadata?: (context: TauriTavernHelperChatContext) => Promise<void>;
     substituteParams: (context: TauriTavernHelperChatContext, text: string) => Promise<string>;
     triggerSlash: (
         context: TauriTavernHelperChatContext,

@@ -72,10 +72,52 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
   const outboundQueue = [];
   const listeners = new Map();
   const streamHandlers = new Map();
-  const ctxState = Object.assign({
-    chat: [], characters: [], characterId: null, groupId: null,
-    name1: 'User', name2: 'Assistant', chatId: null, chatMetadata: {}, variables: {},
-  }, CFG.initialContext || {});
+  function freezeReadonlySnapshot(value, pathLabel, seen) {
+    if (value === null || typeof value !== 'object') return value;
+    const visited = seen || new WeakMap();
+    if (visited.has(value)) return visited.get(value);
+    const rejectMutation = (op, prop) => {
+      const targetPath = prop === undefined ? pathLabel : pathLabel + '.' + String(prop);
+      const err = new TavernHelperSandboxViolationError(
+        'Cannot mutate read-only SillyTavern.getContext() snapshot at "' + targetPath + '" (' + op + '). Use TavernHelper RPCs instead.',
+        targetPath,
+      );
+      reportViolation(err.code, err.message, targetPath);
+      throw err;
+    };
+    const copy = Array.isArray(value) ? [] : {};
+    const proxy = new Proxy(copy, {
+      set(_t, prop) { rejectMutation('set', prop); return false; },
+      deleteProperty(_t, prop) { rejectMutation('delete', prop); return false; },
+      defineProperty(_t, prop) { rejectMutation('defineProperty', prop); return false; },
+      setPrototypeOf() { rejectMutation('setPrototypeOf'); return false; },
+    });
+    visited.set(value, proxy);
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) copy[i] = freezeReadonlySnapshot(value[i], pathLabel + '[' + i + ']', visited);
+    } else {
+      for (const key of Object.keys(value)) copy[key] = freezeReadonlySnapshot(value[key], pathLabel + '.' + key, visited);
+    }
+    Object.freeze(copy);
+    return proxy;
+  }
+  const SNAPSHOT_KEYS = ['chat', 'characters', 'characterId', 'groupId', 'name1', 'name2', 'chatId', 'chatMetadata', 'variables'];
+  const ctxState = {
+    chat: freezeReadonlySnapshot([], 'SillyTavern.getContext().chat'),
+    characters: freezeReadonlySnapshot([], 'SillyTavern.getContext().characters'),
+    characterId: null, groupId: null, name1: 'User', name2: 'Assistant', chatId: null,
+    chatMetadata: freezeReadonlySnapshot({}, 'SillyTavern.getContext().chatMetadata'),
+    variables: freezeReadonlySnapshot({}, 'SillyTavern.getContext().variables'),
+  };
+  function applyFrozenSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    for (const key of SNAPSHOT_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(snapshot, key) && snapshot[key] !== undefined) {
+        ctxState[key] = freezeReadonlySnapshot(snapshot[key], 'SillyTavern.getContext().' + key);
+      }
+    }
+  }
+  applyFrozenSnapshot(CFG.initialContext || {});
   const postOnPort = (message) => { if (port) port.postMessage(message); else outboundQueue.push(message); };
   const reportViolation = (code, message, operation) => postOnPort({
     type: 'violation', code: code || 'TAVERN_HELPER_SANDBOX_VIOLATION',
@@ -123,7 +165,7 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
       }
       if (msg.type === 'event') {
         if (msg.eventType === CFG.events.VARIABLES_UPDATED && msg.args && msg.args[0] && typeof msg.args[0] === 'object') {
-          ctxState.variables = Object.assign({}, msg.args[0]);
+          ctxState.variables = freezeReadonlySnapshot(msg.args[0], 'SillyTavern.getContext().variables');
         }
         dispatchLocalEvent(msg.eventType, Array.isArray(msg.args) ? msg.args : []);
         return;
@@ -145,7 +187,7 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
         return;
       }
       if (msg.type === 'context_sync' && msg.snapshot && typeof msg.snapshot === 'object') {
-        Object.assign(ctxState, msg.snapshot);
+        applyFrozenSnapshot(msg.snapshot);
       }
     };
     port.start();
@@ -300,8 +342,8 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
   });
 
   const supportedContext = {
-    get chat() { return Object.freeze(ctxState.chat.slice()); },
-    get characters() { return Object.freeze(ctxState.characters.slice()); },
+    get chat() { return ctxState.chat; },
+    get characters() { return ctxState.characters; },
     get characterId() { return ctxState.characterId; },
     get groupId() { return ctxState.groupId; },
     get name1() { return ctxState.name1; },
@@ -371,32 +413,21 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
   let resizeFrame = 0;
   let lastHeight = 0;
   function measureHeight() {
-    const body = document.body;
-    const doc = document.documentElement;
-    return Math.ceil(Math.max(
-      body ? body.scrollHeight : 0,
-      body ? body.offsetHeight : 0,
-      doc ? doc.scrollHeight : 0,
-    ));
+    const b = document.body;
+    const d = document.documentElement;
+    return Math.ceil(Math.max(b ? b.scrollHeight : 0, b ? b.offsetHeight : 0, d ? d.scrollHeight : 0));
   }
   function scheduleResize() {
     if (resizeFrame) return;
     resizeFrame = requestAnimationFrame(() => {
       resizeFrame = 0;
       const next = measureHeight();
-      if (next > 0 && next !== lastHeight) {
-        lastHeight = next;
-        postOnPort({ type: 'resize', height: next });
-      }
+      if (next > 0 && next !== lastHeight) { lastHeight = next; postOnPort({ type: 'resize', height: next }); }
     });
   }
   window.addEventListener('DOMContentLoaded', () => {
-    if (typeof ResizeObserver === 'function' && document.body) {
-      new ResizeObserver(scheduleResize).observe(document.body);
-    }
-    if (typeof MutationObserver === 'function' && document.body) {
-      new MutationObserver(scheduleResize).observe(document.body, { childList: true, subtree: true, attributes: true });
-    }
+    if (typeof ResizeObserver === 'function' && document.body) new ResizeObserver(scheduleResize).observe(document.body);
+    if (typeof MutationObserver === 'function' && document.body) new MutationObserver(scheduleResize).observe(document.body, { childList: true, subtree: true, attributes: true });
     scheduleResize();
   });
   window.addEventListener('load', scheduleResize);
@@ -408,43 +439,15 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
  * Builds the complete `srcdoc` HTML for a controlled floor iframe, injecting theme vars
  * and the `TavernHelper` + thin `SillyTavern.getContext()` prelude before any card scripts run.
  *
- * @param {{
- *   html: string;
- *   sessionNonce: string;
- *   themeVars?: Record<string, string>;
- *   initialContext?: Record<string, unknown>;
- * }} params
+ * @param {{ html: string; sessionNonce: string; themeVars?: Record<string, string>; initialContext?: Record<string, unknown> }} params
  */
-export function buildTavernHelperSrcdoc({
-    html,
-    sessionNonce,
-    themeVars = {},
-    initialContext = {},
-}) {
+export function buildTavernHelperSrcdoc({ html, sessionNonce, themeVars = {}, initialContext = {} }) {
     const trimmed = String(html ?? '').trim();
     const headInjection = `${buildThemeStyleTag(themeVars)}\n${buildPreludeScript({ sessionNonce, initialContext })}`;
-
     if (DOCTYPE_RE.test(trimmed) || HTML_ROOT_RE.test(trimmed)) {
-        if (HEAD_OPEN_RE.test(trimmed)) {
-            return trimmed.replace(HEAD_OPEN_RE, (match) => `${match}\n${headInjection}`);
-        }
-        if (BODY_OPEN_RE.test(trimmed)) {
-            return trimmed.replace(BODY_OPEN_RE, (match) => `<head>${headInjection}</head>\n${match}`);
-        }
+        if (HEAD_OPEN_RE.test(trimmed)) return trimmed.replace(HEAD_OPEN_RE, (m) => `${m}\n${headInjection}`);
+        if (BODY_OPEN_RE.test(trimmed)) return trimmed.replace(BODY_OPEN_RE, (m) => `<head>${headInjection}</head>\n${m}`);
         return `${headInjection}\n${trimmed}`;
     }
-
-    return [
-        '<!DOCTYPE html>',
-        '<html>',
-        '<head>',
-        '<meta charset="utf-8">',
-        '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
-        headInjection,
-        '</head>',
-        '<body>',
-        trimmed,
-        '</body>',
-        '</html>',
-    ].join('\n');
+    return `<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1.0">\n${headInjection}\n</head>\n<body>\n${trimmed}\n</body>\n</html>`;
 }

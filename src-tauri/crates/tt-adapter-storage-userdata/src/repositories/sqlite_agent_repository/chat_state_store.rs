@@ -10,7 +10,9 @@ use tt_adapter_storage_core::sqlite::{
 };
 use tt_domain::errors::DomainError;
 use tt_domain::models::chat_state::{ChatStateVersion, SceneWorkingSet, compute_chat_state_digest};
-use tt_ports::repositories::chat_state_repository::ChatStateRepository;
+use tt_ports::repositories::chat_state_repository::{
+    AtomicOutputSideEffectCommit, AtomicOutputSideEffectOutcome, ChatStateRepository,
+};
 
 use super::SqliteAgentRepository;
 use super::fs_tree::{copy_directory_contents, inspect_optional_dir, remove_optional_dir};
@@ -170,6 +172,196 @@ impl ChatStateRepository for SqliteAgentRepository {
             .await
     }
 
+    async fn get_output_side_effect_state(
+        &self,
+        workspace_key: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<ChatStateVersion>, DomainError> {
+        validate_segment(workspace_key, "workspace_key")?;
+        let ws = workspace_key.to_owned();
+        let key = idempotency_key.to_owned();
+        self.library
+            .read_async(move |conn| {
+                let state_id: Option<String> = conn
+                    .query_row(
+                        "SELECT state_id FROM chat_output_side_effects
+                         WHERE workspace_key = ?1 AND idempotency_key = ?2",
+                        params![&ws, &key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Lookup chat_output_side_effects", e))?;
+                let Some(state_id) = state_id else {
+                    return Ok(None);
+                };
+                let sql = format!(
+                    "SELECT {SELECT_CHAT_STATE_COLUMNS} FROM chat_state_versions
+                     WHERE workspace_key = ?1 AND state_id = ?2"
+                );
+                query_optional(
+                    conn,
+                    &sql,
+                    params![&ws, &state_id],
+                    decode_chat_state_row,
+                    "Load state for chat_output_side_effect",
+                )
+            })
+            .await
+    }
+
+    async fn commit_output_side_effect_atomic(
+        &self,
+        commit: AtomicOutputSideEffectCommit,
+    ) -> Result<AtomicOutputSideEffectOutcome, DomainError> {
+        validate_segment(&commit.workspace_key, "workspace_key")?;
+        if commit.idempotency_key.trim().is_empty() {
+            return Err(DomainError::InvalidData(
+                "idempotency_key cannot be empty".to_string(),
+            ));
+        }
+        let mut version = commit.version;
+        if version.workspace_key != commit.workspace_key {
+            return Err(DomainError::InvalidData(
+                "commit workspace_key does not match version.workspace_key".to_string(),
+            ));
+        }
+        validate_segment(&version.state_id, "state_id")?;
+        if let Some(parent) = &version.parent_state_id {
+            validate_segment(parent, "parent_state_id")?;
+        }
+
+        let variables_json = serde_json::to_string(&version.variables).map_err(|e| {
+            DomainError::InvalidData(format!("Serialize chat_state variables_json: {e}"))
+        })?;
+        let scene_working_set_json =
+            serde_json::to_string(&version.scene_working_set).map_err(|e| {
+                DomainError::InvalidData(format!(
+                    "Serialize chat_state scene_working_set_json: {e}"
+                ))
+            })?;
+        let digest = compute_chat_state_digest(
+            &variables_json,
+            &scene_working_set_json,
+            version.persist_manifest_json.as_deref(),
+        );
+        version.content_digest = digest.clone();
+        if version.created_at_ms <= 0 {
+            version.created_at_ms = now_epoch_ms();
+        }
+        let workspace_key = commit.workspace_key;
+        let idempotency_key = commit.idempotency_key;
+        let global_variables_update = commit.global_variables_update;
+
+        self.library
+            .tx_async(move |tx| {
+                // 1. Authoritative idempotency check inside the exclusive write transaction.
+                let existing_state_id: Option<String> = tx
+                    .query_row(
+                        "SELECT state_id FROM chat_output_side_effects
+                         WHERE workspace_key = ?1 AND idempotency_key = ?2",
+                        params![&workspace_key, &idempotency_key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Check chat_output_side_effects", e))?;
+                if let Some(existing_id) = existing_state_id {
+                    let sql = format!(
+                        "SELECT {SELECT_CHAT_STATE_COLUMNS} FROM chat_state_versions
+                         WHERE workspace_key = ?1 AND state_id = ?2"
+                    );
+                    let existing_state = tx
+                        .query_row(
+                            &sql,
+                            params![&workspace_key, &existing_id],
+                            decode_chat_state_row,
+                        )
+                        .optional()
+                        .map_err(|e| {
+                            map_sqlite_error("Load existing output side effect state", e)
+                        })?;
+                    return Ok(AtomicOutputSideEffectOutcome::AlreadyApplied { existing_state });
+                }
+
+                // 2. Write global variables inside the SAME transaction so any subsequent failure
+                //    rolls back both `native_settings` and branch state together.
+                if let Some((native_key, raw_json)) = global_variables_update {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                         VALUES (?1, ?2, ?3)",
+                        params![&native_key, &raw_json, version.created_at_ms],
+                    )
+                    .map_err(|e| map_sqlite_error("Update native_settings global vars in tx", e))?;
+                }
+
+                // 3. Commit (or idempotently reuse unchanged parent) `ChatStateVersion`.
+                //    Use strict `INSERT INTO` so an unexpected state_id collision fails and rolls back.
+                let mut committed = version;
+                let mut reused_parent = None;
+                if let Some(parent_id) = committed.parent_state_id.as_deref() {
+                    let parent_sql = format!(
+                        "SELECT {SELECT_CHAT_STATE_COLUMNS} FROM chat_state_versions
+                         WHERE workspace_key = ?1 AND state_id = ?2"
+                    );
+                    let parent: Option<ChatStateVersion> = tx
+                        .query_row(
+                            &parent_sql,
+                            params![&workspace_key, parent_id],
+                            decode_chat_state_row,
+                        )
+                        .optional()
+                        .map_err(|e| map_sqlite_error("Check parent chat_state_version", e))?;
+                    if let Some(parent_row) = parent
+                        && parent_row.content_digest == digest
+                    {
+                        reused_parent = Some(parent_row);
+                    }
+                }
+
+                if let Some(parent_row) = reused_parent {
+                    committed = parent_row;
+                } else {
+                    tx.execute(
+                        "INSERT INTO chat_state_versions (
+                            workspace_key, state_id, parent_state_id, run_id,
+                            variables_json, scene_working_set_json, persist_manifest_json,
+                            content_digest, created_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            &committed.workspace_key,
+                            &committed.state_id,
+                            &committed.parent_state_id,
+                            &committed.run_id,
+                            &variables_json,
+                            &scene_working_set_json,
+                            &committed.persist_manifest_json,
+                            &committed.content_digest,
+                            committed.created_at_ms,
+                        ],
+                    )
+                    .map_err(|e| {
+                        map_sqlite_error("Insert chat_state_version in atomic commit", e)
+                    })?;
+                }
+
+                // 4. Register the unique `(workspace_key, idempotency_key)` guard in the same tx.
+                tx.execute(
+                    "INSERT INTO chat_output_side_effects (
+                        workspace_key, idempotency_key, state_id, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        &workspace_key,
+                        &idempotency_key,
+                        &committed.state_id,
+                        committed.created_at_ms,
+                    ],
+                )
+                .map_err(|e| map_sqlite_error("Register chat_output_side_effects key", e))?;
+
+                Ok(AtomicOutputSideEffectOutcome::Applied(committed))
+            })
+            .await
+    }
+
     async fn copy_states(
         &self,
         source_workspace_key: &str,
@@ -231,9 +423,12 @@ impl ChatStateRepository for SqliteAgentRepository {
             }
         }
 
+        let src_key = source_workspace_key.to_owned();
         let dst_key = target_workspace_key.to_owned();
         let now = now_epoch_ms();
         let copied_count = states_to_copy.len();
+        let copied_state_ids: BTreeSet<String> =
+            states_to_copy.iter().map(|s| s.state_id.clone()).collect();
         self.library
             .tx_async(move |tx| {
                 for state in states_to_copy {
@@ -260,6 +455,18 @@ impl ChatStateRepository for SqliteAgentRepository {
                         ],
                     )
                     .map_err(|e| map_sqlite_error("Copy chat_state_version", e))?;
+                }
+                for sid in &copied_state_ids {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO chat_output_side_effects (
+                            workspace_key, idempotency_key, state_id, created_at_ms
+                         )
+                         SELECT ?1, idempotency_key, state_id, ?2
+                         FROM chat_output_side_effects
+                         WHERE workspace_key = ?3 AND state_id = ?4",
+                        params![&dst_key, now, &src_key, sid],
+                    )
+                    .map_err(|e| map_sqlite_error("Copy chat_output_side_effects", e))?;
                 }
                 Ok(())
             })
@@ -323,6 +530,12 @@ impl ChatStateRepository for SqliteAgentRepository {
                             params![&ws, sid],
                             "Prune unreachable chat_state_version",
                         )?;
+                        exec(
+                            tx,
+                            "DELETE FROM chat_output_side_effects WHERE workspace_key = ?1 AND state_id = ?2",
+                            params![&ws, sid],
+                            "Prune unreachable chat_output_side_effects",
+                        )?;
                     }
                     Ok(())
                 })
@@ -365,11 +578,17 @@ impl ChatStateRepository for SqliteAgentRepository {
         let ws = workspace_key.to_owned();
         let deleted = self
             .library
-            .write_async(move |conn| {
+            .tx_async(move |tx| {
                 exec(
-                    conn,
+                    tx,
+                    "DELETE FROM chat_output_side_effects WHERE workspace_key = ?1",
+                    [&ws],
+                    "Delete workspace chat_output_side_effects",
+                )?;
+                exec(
+                    tx,
                     "DELETE FROM chat_state_versions WHERE workspace_key = ?1",
-                    [ws],
+                    [&ws],
                     "Delete workspace chat_state_versions",
                 )
             })

@@ -208,10 +208,62 @@ async fn large_worldinfo_hybrid_4path_recall_budget_cap_and_closeall_recovery() 
         key_entry.sources
     );
 
-    // 6. Lossless PNG (`naidata`) export roundtrip.
+    // 6. End-to-end lossless PNG (`naidata`) export roundtrip with extreme ST fixture:
+    //    unknown outer & entry fields, `character_book` extensions, lone surrogate escape `\ud800`,
+    //    non-ASCII CJK text, integer > 2^53, original key order, and outer whitespace formatting.
+    let lossless_book = "LosslessPngRoundtrip";
+    let raw_worldbook_json = concat!(
+        "{\n",
+        "  \"zeta_outer_unknown\": \"preserve-order-before-entries\",\n",
+        "  \"character_book\": {\n",
+        "    \"name\": \"EmbeddedBook\",\n",
+        "    \"extensions\": { \"tt_custom_flag\": true, \"nested_id\": 9007199254740993 }\n",
+        "  },\n",
+        "  \"big_int\": 9007199254740993,\n",
+        "  \"lone_surrogate_raw\": \"prefix-\\ud800-星穹\",\n",
+        "  \"entries\": {\n",
+        "    \"7\": {\n",
+        "      \"uid\": 7,\n",
+        "      \"key\": [\"星辰钥匙\"],\n",
+        "      \"keysecondary\": [],\n",
+        "      \"comment\": \"星穹条目\",\n",
+        "      \"content\": \"原始正文内容\",\n",
+        "      \"constant\": false,\n",
+        "      \"selective\": true,\n",
+        "      \"order\": 100,\n",
+        "      \"position\": 0,\n",
+        "      \"disable\": false,\n",
+        "      \"extensions\": { \"author_meta\": \"keep-me\", \"precision_id\": 9007199254740993 },\n",
+        "      \"custom_unknown_entry_field\": \"still-here\"\n",
+        "    }\n",
+        "  },\n",
+        "  \"alpha_outer_tail\": [\"尾随未知字段\", 42]\n",
+        "}\n"
+    );
+    fixture
+        .world_info_repository
+        .write_world_info_json(lossless_book, raw_worldbook_json.as_bytes().to_vec())
+        .await
+        .expect("import raw lossless worldbook JSON");
+
+    // Perform an incremental single-entry edit and verify PNG `naidata` still preserves
+    // outer unknown fields, whitespace, key order, >2^53 ints, `\ud800`, and entry extensions.
+    let mut edited = fixture
+        .world_info_engine
+        .get_entry(lossless_book, 7)
+        .await
+        .expect("load entry 7")
+        .expect("entry 7 exists");
+    edited.content = "增量更新后的正文内容".to_string();
+    fixture
+        .world_info_engine
+        .upsert_entry(lossless_book, edited)
+        .await
+        .expect("incremental update entry 7");
+
     let png_bytes = fixture
         .world_info_engine
-        .export_world_info_png(book, None)
+        .export_world_info_png(lossless_book, None)
         .await
         .expect("export worldinfo png");
     let chunks = read_text_chunks_from_png(&png_bytes).expect("read png chunks");
@@ -219,11 +271,195 @@ async fn large_worldinfo_hybrid_4path_recall_budget_cap_and_closeall_recovery() 
         .into_iter()
         .find(|chunk| chunk.keyword == "naidata")
         .expect("naidata chunk present");
-    let decoded_json = BASE64
+    let decoded_bytes = BASE64
         .decode(naidata.text.as_bytes())
         .expect("base64 decode naidata");
-    let decoded_val: Value = serde_json::from_slice(&decoded_json).expect("valid worldbook json");
-    assert_eq!(decoded_val["entries"].as_object().unwrap().len(), 520);
+    let decoded_str = String::from_utf8(decoded_bytes).expect("valid utf-8 JSON text");
+
+    // Preserve outer indentation/whitespace, key order, lone surrogate escape, and >2^53 integer.
+    assert!(
+        decoded_str.starts_with("{\n  \"zeta_outer_unknown\": \"preserve-order-before-entries\",")
+    );
+    let pos_zeta = decoded_str
+        .find("\"zeta_outer_unknown\"")
+        .expect("zeta key");
+    let pos_char_book = decoded_str
+        .find("\"character_book\"")
+        .expect("character_book key");
+    let pos_entries = decoded_str.find("\"entries\"").expect("entries key");
+    let pos_alpha = decoded_str
+        .find("\"alpha_outer_tail\"")
+        .expect("alpha tail key");
+    assert!(pos_zeta < pos_char_book && pos_char_book < pos_entries && pos_entries < pos_alpha);
+    assert!(decoded_str.contains("\"lone_surrogate_raw\": \"prefix-\\ud800-星穹\""));
+    assert!(decoded_str.contains("9007199254740993"));
+    assert!(decoded_str.contains("\"alpha_outer_tail\": [\"尾随未知字段\", 42]"));
+
+    // Parse structural JSON after neutralizing the lone surrogate escape for serde_json inspection.
+    let parsed_val: Value = serde_json::from_str(&decoded_str.replace("\\ud800", "SURROGATE"))
+        .expect("valid worldbook JSON structure");
+    assert_eq!(parsed_val["character_book"]["name"], "EmbeddedBook");
+    assert_eq!(
+        parsed_val["character_book"]["extensions"]["tt_custom_flag"],
+        true
+    );
+    assert_eq!(
+        parsed_val["entries"]["7"]["content"],
+        "增量更新后的正文内容"
+    );
+    assert_eq!(
+        parsed_val["entries"]["7"]["custom_unknown_entry_field"],
+        "still-here"
+    );
+    assert_eq!(
+        parsed_val["entries"]["7"]["extensions"]["author_meta"],
+        "keep-me"
+    );
+    assert_eq!(
+        parsed_val["entries"]["7"]["extensions"]["precision_id"],
+        9007199254740993i64
+    );
+}
+
+#[tokio::test]
+async fn constant_worldinfo_entries_obey_hard_token_cap_and_ignore_budget_safety_ceiling() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let book = "ConstantBudgetBook";
+
+    // 25 ordinary short constant entries (~20 tokens each -> ~500 tokens total).
+    // Even though `is_short()` is true and `context_limit = 16_384` (safety ceiling 8_192),
+    // `hard_token_cap = 120` MUST strictly cap ordinary constant entries.
+    let mut entries = Vec::new();
+    for uid in 0..25 {
+        let mut entry = make_entry(
+            book,
+            uid,
+            &format!("Short Constant {uid}"),
+            &[],
+            &format!(
+                "Immutable lore rule #{uid}: Every lantern along the harbor wall burns cobalt blue at midnight."
+            ),
+            true,
+            "",
+        );
+        entry.ignore_budget = false;
+        entries.push(entry);
+    }
+    // An `ignore_budget = true` constant entry that fits within `safety_ceiling` (50% of 16_384)
+    // is explicitly allowed beyond `hard_token_cap`, while an oversized one exceeding `safety_ceiling`
+    // must still be dropped with `safety_ceiling_exceeded`.
+    let mut exempt_ok = make_entry(
+        book,
+        100,
+        "Exempt Constant OK",
+        &[],
+        "Critical system invariant permitted beyond normal budget cap.",
+        true,
+        "",
+    );
+    exempt_ok.ignore_budget = true;
+    entries.push(exempt_ok);
+
+    let huge_body = "overflow ".repeat(9_000);
+    let mut exempt_too_large = make_entry(
+        book,
+        101,
+        "Exempt Constant Oversized",
+        &[],
+        &huge_body,
+        true,
+        "",
+    );
+    exempt_too_large.ignore_budget = true;
+    entries.push(exempt_too_large);
+
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(book, entries)
+        .await
+        .expect("upsert constant entries");
+
+    let hard_cap = 120;
+    let activation = fixture
+        .world_info_engine
+        .activate_for_context(
+            &WorldInfoActivationRequest {
+                scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+                scan: GreenLightScanContext::default(),
+                green_light_config: GreenLightConfig::default(),
+                compilation_mode: CompilationMode::Standard,
+                context_limit: 16_384,
+                budget_pct: 0.25,
+                hard_token_cap: hard_cap,
+                tokenizer_model: "gpt-4o".to_string(),
+                enable_fts: false,
+                enable_vector: false,
+                enable_graph: false,
+                ..Default::default()
+            },
+            &MacroEngine::default(),
+        )
+        .await
+        .expect("activate constant entries under hard cap");
+
+    let ordinary_used: usize = activation
+        .static_constant_entries
+        .iter()
+        .filter(|e| !e.entry.ignore_budget)
+        .map(|e| e.tokens)
+        .sum();
+    assert!(
+        ordinary_used <= hard_cap,
+        "ordinary constant entries ({ordinary_used} tok) bypassed hard_token_cap ({hard_cap})"
+    );
+    assert!(
+        activation
+            .static_constant_entries
+            .iter()
+            .filter(|e| !e.entry.ignore_budget)
+            .count()
+            < 25,
+        "short ordinary constant entries must be truncated once hard_token_cap is reached"
+    );
+
+    let dropped_ordinary = activation
+        .trace
+        .entries
+        .iter()
+        .filter(|t| t.uid < 25 && t.injected_level == WorldInfoInjectedLevel::Dropped)
+        .collect::<Vec<_>>();
+    assert!(!dropped_ordinary.is_empty());
+    assert!(
+        dropped_ordinary
+            .iter()
+            .all(|t| t.dropped_reason.as_deref() == Some("budget_exceeded")),
+        "ordinary budget drops must record budget_exceeded, got: {:?}",
+        dropped_ordinary
+    );
+
+    // Explicit `ignore_budget` entry within safety_ceiling is admitted; oversized one is dropped.
+    assert!(
+        activation
+            .static_constant_entries
+            .iter()
+            .any(|e| e.entry.uid == 100),
+        "ignore_budget entry within safety ceiling should be admitted"
+    );
+    let dropped_exempt = activation
+        .trace
+        .entries
+        .iter()
+        .find(|t| t.uid == 101)
+        .expect("trace for oversized ignore_budget entry");
+    assert_eq!(
+        dropped_exempt.injected_level,
+        WorldInfoInjectedLevel::Dropped
+    );
+    assert_eq!(
+        dropped_exempt.dropped_reason.as_deref(),
+        Some("safety_ceiling_exceeded")
+    );
 }
 
 #[tokio::test]

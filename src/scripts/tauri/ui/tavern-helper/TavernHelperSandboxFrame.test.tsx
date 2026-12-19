@@ -283,3 +283,146 @@ test('preserves placeholder height when revoked by RuntimeAdmission and rebuilds
     }, { timeout: 5000 });
     expect(rendered.container.querySelector('iframe')).not.toBeNull();
 });
+
+test('freezes thin SillyTavern.getContext() snapshot against nested mutation and wires saveChat/saveMetadata without fake success', async () => {
+    const { bridge, emittedEvents } = createMockTavernHelperBridge();
+    const saveCalls: string[] = [];
+    const violations: TavernHelperViolation[] = [];
+
+    bridge.getContextSnapshot = () => Promise.resolve({
+        chat: [{ mes: 'original floor text', extra: { note: 'keep' } }],
+        characters: [{ name: 'Alice' }],
+        characterId: 'Alice',
+        groupId: null,
+        name1: 'Traveler',
+        name2: 'Alice',
+        chatId: 'chat-1',
+        chatMetadata: { nested: { flag: 'clean' } },
+        variables: { hp: 100, stats: { level: 3 } },
+    });
+
+    const html = `
+        <script>
+        // Intentionally sloppy mode to verify mutations throw even outside strict mode.
+        (async function () {
+            const ctx = SillyTavern.getContext();
+            const blocked = [];
+            // Wait for context_sync to hydrate nested fields from Rust snapshot.
+            const deadline = Date.now() + 3000;
+            while (ctx.chat.length === 0 && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 10));
+            }
+            const tryMutate = (label, fn) => {
+                try { fn(); } catch (err) { blocked.push(label + ':' + err.name); }
+            };
+            tryMutate('varTop', () => { ctx.variables.hp = 999; });
+            tryMutate('varNested', () => { ctx.variables.stats.level = 99; });
+            tryMutate('metaNested', () => { ctx.chatMetadata.nested.flag = 'dirty'; });
+            tryMutate('chatItem', () => { ctx.chat[0].mes = 'tampered'; });
+
+            // Wired saveChat succeeds; wired saveMetadata failure propagates.
+            const saveChatOk = await ctx.saveChat();
+            let saveMetaErr = '';
+            try {
+                await ctx.saveMetadata();
+            } catch (err) {
+                saveMetaErr = String(err.message || err);
+            }
+
+            await TavernHelper.eventEmit('MESSAGE_UPDATED', JSON.stringify({
+                blocked,
+                hpAfter: SillyTavern.getContext().variables.hp,
+                levelAfter: SillyTavern.getContext().variables.stats.level,
+                metaAfter: SillyTavern.getContext().chatMetadata.nested.flag,
+                mesAfter: SillyTavern.getContext().chat[0].mes,
+                saveChatOk,
+                saveMetaErr,
+            }));
+        })();
+        </script>
+    `;
+
+    const rendered = render(
+        <TavernHelperSandboxFrame
+            html={html}
+            bridge={bridge}
+            context={{
+                chatRef: { kind: 'character', characterId: 'Alice', fileName: 'chat-1.jsonl' },
+                characterName: 'Alice',
+            }}
+            onSaveChat={() => {
+                saveCalls.push('saveChat');
+                return Promise.resolve();
+            }}
+            onSaveMetadata={() => {
+                saveCalls.push('saveMetadata');
+                return Promise.reject(new Error('header persistence failed'));
+            }}
+            onViolation={(v) => violations.push(v)}
+        />,
+    );
+    cleanups.push(() => rendered.unmount());
+
+    let rawResult = '';
+    await waitFor(() => {
+        const msg = emittedEvents.find((e) => e.type === 'MESSAGE_UPDATED');
+        expect(msg).toBeDefined();
+        const firstArg = msg?.args[0];
+        rawResult = typeof firstArg === 'string' ? firstArg : '';
+    }, { timeout: 5000 });
+
+    const parsed = JSON.parse(rawResult) as {
+        blocked: string[];
+        hpAfter: number;
+        levelAfter: number;
+        metaAfter: string;
+        mesAfter: string;
+        saveChatOk: boolean;
+        saveMetaErr: string;
+    };
+    expect(parsed.blocked).toEqual([
+        'varTop:TavernHelperSandboxViolationError',
+        'varNested:TavernHelperSandboxViolationError',
+        'metaNested:TavernHelperSandboxViolationError',
+        'chatItem:TavernHelperSandboxViolationError',
+    ]);
+    expect(parsed.hpAfter).toBe(100);
+    expect(parsed.levelAfter).toBe(3);
+    expect(parsed.metaAfter).toBe('clean');
+    expect(parsed.mesAfter).toBe('original floor text');
+    expect(parsed.saveChatOk).toBe(true);
+    expect(parsed.saveMetaErr).toContain('header persistence failed');
+    expect(saveCalls).toEqual(['saveChat', 'saveMetadata']);
+    expect(violations.length).toBeGreaterThanOrEqual(4);
+
+    // Unwired saveChat must fail fast with TavernHelperSandboxViolationError rather than returning true.
+    const unwiredViolations: TavernHelperViolation[] = [];
+    const unwiredEvents = createMockTavernHelperBridge();
+    const unwiredHtml = `
+        <script>
+        (async function () {
+            let errName = '';
+            try {
+                await SillyTavern.getContext().saveChat();
+            } catch (err) {
+                errName = String(err.name || '');
+            }
+            await TavernHelper.eventEmit('MESSAGE_UPDATED', errName);
+        })();
+        </script>
+    `;
+    const unwiredRendered = render(
+        <TavernHelperSandboxFrame
+            html={unwiredHtml}
+            bridge={unwiredEvents.bridge}
+            onViolation={(v) => unwiredViolations.push(v)}
+        />,
+    );
+    cleanups.push(() => unwiredRendered.unmount());
+
+    await waitFor(() => {
+        const msg = unwiredEvents.emittedEvents.find((e) => e.type === 'MESSAGE_UPDATED');
+        expect(msg?.args[0]).toBe('TavernHelperSandboxViolationError');
+    }, { timeout: 5000 });
+    expect(unwiredViolations.some((v) => v.operation === 'saveChat')).toBe(true);
+});

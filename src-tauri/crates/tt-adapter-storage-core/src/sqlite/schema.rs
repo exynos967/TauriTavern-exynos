@@ -12,7 +12,7 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use super::world_info_sql::upsert_world_book_from_json_in_tx;
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub const WORLD_ENTRIES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_world_entries_ai AFTER INSERT ON world_entries BEGIN
@@ -130,6 +130,19 @@ CREATE TABLE IF NOT EXISTS chat_state_versions (
 
 CREATE INDEX IF NOT EXISTS idx_chat_state_versions_parent
     ON chat_state_versions(workspace_key, parent_state_id);
+"#;
+
+const CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS chat_output_side_effects (
+    workspace_key    TEXT NOT NULL,
+    idempotency_key  TEXT NOT NULL,
+    state_id         TEXT NOT NULL,
+    created_at_ms    INTEGER NOT NULL,
+    PRIMARY KEY (workspace_key, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_output_side_effects_state
+    ON chat_output_side_effects(workspace_key, state_id);
 "#;
 
 pub const CHAT_MESSAGES_FTS_TRIGGERS_SQL: &str = r#"
@@ -476,6 +489,10 @@ pub(super) fn apply_migrations(
             .map_err(|error| {
                 map_sqlite_error("Failed to apply v5 world_books/chat_state schema", error)
             })?;
+        tx.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+            .map_err(|error| {
+                map_sqlite_error("Failed to apply v6 chat_output_side_effects schema", error)
+            })?;
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|error| {
                 map_sqlite_error("Failed to create chat_messages FTS triggers", error)
@@ -537,6 +554,16 @@ pub(super) fn apply_migrations(
     if (1..5).contains(&current_version) {
         let dropped_v4 = migrate_v4_to_v5_in_tx(&tx)?;
         dropped_legacy_tables |= dropped_v4;
+    }
+
+    if (1..6).contains(&current_version) {
+        tx.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+            .map_err(|error| {
+                map_sqlite_error(
+                    "Failed to apply v6 chat_output_side_effects migration",
+                    error,
+                )
+            })?;
     }
 
     tx.execute(

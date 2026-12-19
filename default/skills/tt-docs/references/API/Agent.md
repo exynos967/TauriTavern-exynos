@@ -20,8 +20,8 @@ const unsubscribe = agent.subscribe(run.runId, event => {
 
 | 启动方法 | 输入 |
 | --- | --- |
-| `startRunFromLegacyGenerate(input?)` | 当前聊天与 Legacy Generate 选项 |
-| `startRunWithPromptSnapshot(input)` | 调用方已经组装好的 `promptSnapshot` 与 `chatRef` |
+| `startRunFromLegacyGenerate(input?)` | 当前聊天身份与 Profile 选项，由 Rust `ContextCompilerService` 原生编译上下文 |
+| `startRunWithPromptSnapshot(input)` | `chatRef` 与可选 `promptSnapshot`（省略时走 Rust 原生编译） |
 
 共同选项有 `profileId`、`generationType`、`stableChatId`、`presentation` 和 `options.stream`。稳定聊天 ID 省略时由 Host API 解析。`options.stream` 省略时使用各 Invocation 的 Profile 设置，显式值覆盖整次 Run。
 
@@ -46,7 +46,7 @@ Session 独立于角色聊天和写作 Agent Mode。使用前通过 `sessions.pr
 | `sessions.rename({ sessionId, title })` | `{ session }`；标题 trim 后为 1–120 字符 |
 | `sessions.delete({ sessionId })` | 删除会话数据；活动会话拒绝删除，目标已不存在时成功 |
 | `sessions.read({ sessionId, beforeSeq?, limit? })` | `{ session, messages, lastSeq, nextBeforeSeq, activeRun }` |
-| `sessions.send({ sessionId, text, variables? })` | `{ sessionId, runId, status, createdAt }`；执行在原生端继续 |
+| `sessions.send({ sessionId, text })` | `{ sessionId, runId, status, createdAt }`；由 Rust 原生编译并在原生端继续执行 |
 | `sessions.compact({ sessionId })` | 同上；这次 Run 只压缩上下文，不回复 |
 
 ```js
@@ -156,10 +156,6 @@ const { events, timelineProjection } = await agent.readEvents({
 | `profiles.resolveSystemPrompt({ profileId? })` | 返回 `{ agentSystemPrompt }` |
 | `profiles.repairFile({ profileId, action })` | 删除损坏配置或规范化身份；action 为 `delete`、`normalizeIdentity` |
 | `profiles.retargetPresetRefs({ from, to })` | 预设重命名后更新普通 Profile 和共享 Session Profile 的匹配引用；两端都是 `{ apiId, name }` |
-| `promptAssembly.prepare(input)` | 解析 Profile 与冻结输入，返回组装模式及请求 |
-| `promptAssembly.buildSnapshot(request)` | 在前端运行 PromptManager，生成 snapshot |
-| `promptAssembly.buildCurrentModelConnectionSnapshot(input)` | 根据当前设置生成连接快照 |
-| `promptAssembly.applyCurrentModelConnectionSnapshot(input)` | 把连接快照应用到组装设置 |
 | `tools.list({ context? }?)` | 返回 `{ tools, diagnostics }`，包含内置、可用 MCP 及已注册扩展工具；context 可为 `chat` 或 `session` |
 | `tools.register(definition, execute)` | 注册普通 JS 工具函数，返回 `Promise<void>` |
 | `tools.setEnabled(toolId, enabled)` | 启用或关闭已注册的扩展工具，不删除函数或改写 Profile |

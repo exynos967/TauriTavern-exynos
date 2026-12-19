@@ -1,8 +1,7 @@
 import { ensureModelTargetLlmConnectionForProfile } from '../../../scripts/tauritavern/agent/model-target-llm-connection.js';
-import { updateFrozenMacroContext } from '../../../scripts/tauritavern/agent/frozen-run-input-snapshot.js';
 import { createActionHandle, isPlainObject } from './api-helpers.js';
 
-export function createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssemblyBridge }) {
+export function createAgentSessionsApi({ safeInvoke }) {
     const preparing = new Set();
     const sessionHandle = createActionHandle(safeInvoke, 'agent_session_handle');
 
@@ -18,49 +17,28 @@ export function createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssem
         return sessionHandle('save_profile', { profile });
     }
 
-    async function send({ sessionId, text, variables } = {}) {
-        return startRun(requireSessionId(sessionId), { kind: 'message', text }, variables);
+    async function send({ sessionId, text } = {}) {
+        return startRun(requireSessionId(sessionId), { kind: 'message', text });
     }
 
     async function compact({ sessionId } = {}) {
         return startRun(requireSessionId(sessionId), { kind: 'compaction' });
     }
 
-    async function startRun(sessionId, input, variables) {
+    async function startRun(sessionId, input) {
         if (preparing.has(sessionId)) throw new Error('agent.session_busy: this Session is already preparing a run');
         preparing.add(sessionId);
         try {
-            const [{ extension_settings }, { MacroEnvBuilder }] = await Promise.all([
-                import('../../../scripts/extensions.js'),
-                import('../../../scripts/macros/engine/MacroEnvBuilder.js'),
-            ]);
-            const sessionVariables = structuredClone({
-                local: variables?.local ?? {},
-                global: extension_settings.variables.global,
-            });
             const { profile } = await load();
             if (!profile) throw new Error('agent.session_profile_missing: configure the Session Profile before sending');
             await ensureModelTargetLlmConnectionForProfile(profile);
-            const prepared = await sessionHandle('prepare_run', { sessionId, input, profile });
-            const frozenInput = prepared.request.frozenRunInputSnapshot;
-            const macroContext = MacroEnvBuilder.createSessionContext(prepared.macroMessages, {
-                sessionId,
-                variables: sessionVariables,
-            });
-            prepared.request.frozenRunInputSnapshot = updateFrozenMacroContext(frozenInput, macroContext);
-            const assembled = await promptAssembly.buildSnapshot(prepared.request);
-            prepared.request.frozenRunInputSnapshot = assembled.frozenRunInputSnapshot;
-            const run = await sessionHandle('start_run', {
+            // Rust `ContextCompilerService` compiles Session context & compaction rebuilds in-process.
+            return await sessionHandle('start_run', {
                 sessionId,
                 input,
                 profile,
-                expectedHistorySeq: prepared.expectedHistorySeq,
-                promptAssemblyRequest: prepared.request,
-                promptSnapshot: assembled.promptSnapshot,
-                generationIntent: { ...assembled.generationIntent, source: 'session' },
+                generationIntent: { source: 'session' },
             });
-            attachAssemblyBridge(run);
-            return run;
         } finally {
             preparing.delete(sessionId);
         }

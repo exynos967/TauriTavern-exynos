@@ -84,18 +84,7 @@ import {
     subscribeAgentRunState,
 } from './scripts/tauritavern/agent/agent-run-controller.js';
 import { agentErrorMessage } from './scripts/tauritavern/agent/agent-error-presenter.js';
-import { normalizeAgentContextPolicy, projectAgentPromptInputs } from './scripts/tauritavern/agent/agent-context-policy.js';
-import { createCurrentPromptSnapshotSeed, prepareCurrentPromptPayload } from './tauri/main/api/agent-prompt-snapshot.js';
-import { buildPromptAssemblyPayload } from './tauri/main/api/agent-prompt-assembly.js';
-import { normalizeAgentSystemPrompt } from './scripts/tauritavern/agent/agent-system-prompt.js';
 import { readLegacyToolInvocations, stripOldToolTurns } from './scripts/tauritavern/tool-turn-projection.js';
-import {
-    buildFrozenRunInputSnapshot,
-    updateFrozenMacroContext,
-    buildCurrentModelConnectionSnapshot,
-    normalizeFrozenRunInputSnapshot,
-    snapshotExtensionPromptsForFrozenRun,
-} from './scripts/tauritavern/agent/frozen-run-input-snapshot.js';
 import {
     enqueueImportedCharacterAgentAssetScan,
     pauseImportedCharacterAgentAssetQueue,
@@ -216,9 +205,7 @@ import {
     openai_messages_count,
     chat_completion_sources,
     getChatCompletionModel,
-    getChatCompletionPreset,
     isVertexAiClaudeModelId,
-    createAgentPromptSnapshot,
     proxies,
     loadProxyPresets,
     selected_proxy,
@@ -310,7 +297,7 @@ import {
     tag_import_setting,
     applyCharacterTagsToMessageDivs,
 } from './scripts/tags.js';
-import { initSecrets, primeSecretStateSnapshot, readSecretState, resolveSecretKey, secret_state } from './scripts/secrets.js';
+import { initSecrets, primeSecretStateSnapshot, readSecretState, secret_state } from './scripts/secrets.js';
 import { markdownExclusionExt } from './scripts/showdown-exclusion.js';
 import { markdownUnderscoreExt } from './scripts/showdown-underscore.js';
 import { NOTE_MODULE_NAME, initAuthorsNote, setFloatingPrompt, shouldWIAddPrompt } from './scripts/authors-note.js';
@@ -397,7 +384,7 @@ import { initPopupMenu } from './scripts/popup-menu.js';
 import { createGenerationIdleGate } from './scripts/util/generation-idle-gate.js';
 import { shouldEmitCharacterMessageEvents, shouldUnblockGenerationAfterUnhandledError } from './scripts/util/generation-lifecycle.js';
 import { AudioPlayer } from './scripts/audio-player.js';
-import { evaluateMacroEnv, captureContext as captureMacroContext, hasPotentialMacroSyntax } from './scripts/macros/macro-system.js';
+import { evaluateMacroEnv, hasPotentialMacroSyntax } from './scripts/macros/macro-system.js';
 import {
     extractTopLevelFencedCodeBlocks,
     restoreFencedCodePlaceholders,
@@ -4641,47 +4628,6 @@ export function getCharacterCardFields({ chid = undefined } = {}) {
     };
 }
 
-/** Project already evaluated character fields and captured facts for native read-only substitution. */
-function buildAgentReadOnlyMacros(context, fields, examples) {
-    const now = moment(context.now);
-    return {
-        characterValues: {
-            charPrompt: fields.system,
-            charInstruction: fields.jailbreak,
-            description: fields.description,
-            personality: fields.personality,
-            scenario: fields.scenario,
-            persona: fields.persona,
-            personaPosition: context.character.personaPosition,
-            mesExamplesRaw: fields.mesExamples,
-            mesExamples: examples,
-            charDepthPrompt: fields.charDepthPrompt,
-            creatorNotes: fields.creatorNotes,
-            version: fields.version,
-            firstMessage: fields.firstMessage,
-            alternateGreetings: fields.alternateGreetings,
-        },
-        builtins: {
-            ...getInstructMacroValues({ charPrompt: fields.system }, context.settings),
-            time: now.format('LT'),
-            date: now.format('LL'),
-            weekday: now.format('dddd'),
-            isotime: now.format('HH:mm'),
-            isodate: now.format('YYYY-MM-DD'),
-            ...Object.fromEntries(['idleDuration', 'lastMessage', 'lastUserMessage', 'lastCharMessage',
-                'firstIncludedMessageId', 'firstDisplayedMessageId', 'allChatRange']
-                .map(key => [key, String(context.chat[key] ?? '')])),
-            ...Object.fromEntries(['input', 'isMobile', 'lastGenerationType']
-                .map(key => [key, String(context.state[key])])),
-            ...Object.fromEntries(['maxPrompt', 'maxContext', 'maxResponse']
-                .map(key => [key, String(context.system[key])])),
-            reasoningPrefix: context.settings.reasoning.prefix ?? '',
-            reasoningSuffix: context.settings.reasoning.suffix ?? '',
-            reasoningSeparator: context.settings.reasoning.separator ?? '',
-        },
-    };
-}
-
 /**
  * Parses an examples string.
  * @param {string} examplesStr
@@ -5648,12 +5594,10 @@ async function prepareLegacyMcpGenerationContext(dryRun) {
     }
 }
 
-async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0, agentMode = false, agentProfileId = null, agentContextPolicy = null, agentSystemPrompt = null, quietToolRequest = null, [LEGACY_MCP_GENERATION_CONTEXT]: inheritedLegacyMcpContext = null } = {}, dryRun = false) {
+async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0, agentMode = false, agentProfileId = null, quietToolRequest = null, [LEGACY_MCP_GENERATION_CONTEXT]: inheritedLegacyMcpContext = null } = {}, dryRun = false) {
     console.log('Generate entered');
     setGenerationProgress(0);
     generation_started = new Date();
-    const resolvedAgentContextPolicy = agentMode ? normalizeAgentContextPolicy(agentContextPolicy) : null;
-    const resolvedAgentSystemPrompt = agentMode ? normalizeAgentSystemPrompt(agentSystemPrompt) : null;
 
     // Prevent generation from shallow characters
     await unshallowCharacter(this_chid);
@@ -5702,6 +5646,27 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         hideSwipeButtons();
         // If generated any message, set the flag to indicate it can't be recreated again.
         chat_metadata.tainted = true;
+
+        if (agentMode) {
+            if (main_api !== 'openai') {
+                unblockGeneration(type);
+                throw new Error('agent.chat_completion_required: Agent Mode currently requires the OpenAI/chat-completion path');
+            }
+            // Route Agent Mode directly to Rust `ContextCompilerService` without frontend PromptManager roundtrips.
+            try {
+                return await startAndWaitForAgentRun({
+                    generationType: type,
+                    profileId: agentProfileId,
+                    generationIntent: {
+                        source: 'chat-native-compile',
+                        generationType: type,
+                    },
+                    options: { presentation: 'foreground' },
+                });
+            } finally {
+                unblockGeneration(type);
+            }
+        }
     }
 
     if (selected_group && !is_group_generating) {
@@ -6668,7 +6633,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
     let generate_data;
     let promptAssembly = null;
-    let agentPromptInputs;
     switch (main_api) {
         case 'koboldhorde':
             if (horde_settings.auto_adjust_response_length) {
@@ -6696,9 +6660,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             break;
         }
         case 'openai': {
-            const extensionPromptSnapshot = agentMode
-                ? await snapshotExtensionPromptsForFrozenRun(extension_prompts)
-                : extension_prompts;
             const promptInputs = {
                 name2: name2,
                 charDescription: description,
@@ -6706,7 +6667,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 scenario: scenario,
                 worldInfoBefore,
                 worldInfoAfter,
-                extensionPrompts: extensionPromptSnapshot,
+                extensionPrompts: extension_prompts,
                 bias: promptBias,
                 type: type,
                 quietPrompt: quiet_prompt,
@@ -6717,29 +6678,9 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 messages: oaiMessages,
                 messageExamples: oaiMessageExamples,
             };
-            let workingInputs = promptInputs;
-            if (agentMode) {
-                // Sealed after GENERATE_AFTER_DATA; must stay unprojected.
-                agentPromptInputs = {
-                    ...promptInputs,
-                    messageExamples: oaiExampleBlocks.character,
-                    worldInfoExamples: { before: oaiExampleBlocks.before, after: oaiExampleBlocks.after },
-                    authorsNoteAdditions,
-                };
-                workingInputs = projectAgentPromptInputs(agentPromptInputs, resolvedAgentContextPolicy);
-                // Live {{outlet}} reads globals, which must hold the root's projected WI injections.
-                flushWIInjections();
-                for (const [key, prompt] of Object.entries(workingInputs.extensionPrompts)) {
-                    if (isWorldInfoInjection(key)) {
-                        setExtensionPrompt(key, prompt.value, prompt.position, prompt.depth, prompt.scan, prompt.role);
-                    }
-                }
-            }
             const [prompt, counts, toolData, assembly] = await prepareOpenAIMessages({
-                ...workingInputs,
+                ...promptInputs,
                 allowToolCalls: canAdvertiseToolCalls,
-                agentMode,
-                agentSystemPrompt: resolvedAgentSystemPrompt,
                 legacyMcpToolRound,
                 quietToolRequest,
             }, dryRun);
@@ -6761,47 +6702,8 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
     await eventSource.emit(event_types.GENERATE_AFTER_DATA, generate_data, dryRun);
 
-    // Extensions finish their prompt work before the Run takes ownership of its inputs.
-    if (agentMode) {
-        const context = captureMacroContext();
-        context.state.lastGenerationType = type || 'normal';
-        const settings = structuredClone(oai_settings);
-        const currentPreset = {
-            apiId: 'openai',
-            name: settings.preset_settings_openai,
-            settings: getChatCompletionPreset(settings),
-        };
-        const currentModelConnection = await buildCurrentModelConnectionSnapshot({
-            settings,
-            model: getChatCompletionModel(settings),
-            secretKey: resolveSecretKey(),
-            secretState: secret_state,
-        });
-        generate_data.frozenRunInputSnapshot = buildFrozenRunInputSnapshot(updateFrozenMacroContext({
-            generationType: type,
-            promptInputs: agentPromptInputs,
-            worldInfoActivation,
-            currentPreset,
-            currentModelConnection,
-        }, context, buildAgentReadOnlyMacros(context, characterFields, characterExamples)));
-    }
-
     if (dryRun) {
         return { generateData: generate_data, promptAssembly };
-    }
-
-    if (agentMode) {
-        try {
-            return await startAgentRunFromGeneratedPrompt({
-                type,
-                generateData: generate_data,
-                jsonSchema,
-                profileId: agentProfileId,
-                agentContextPolicy: resolvedAgentContextPolicy,
-            });
-        } finally {
-            unblockGeneration(type);
-        }
     }
 
     /**
@@ -7132,74 +7034,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 }
 //MARK: Generate() ends
 
-async function startAgentRunFromGeneratedPrompt({ type, generateData, jsonSchema, profileId, agentContextPolicy }) {
-    if (main_api !== 'openai') {
-        throw new Error('agent.chat_completion_required: Agent Mode currently requires the OpenAI/chat-completion path');
-    }
-
-    if (!agentContextPolicy) {
-        throw new Error('agent.context_policy_required: Agent Mode did not resolve an Agent context policy');
-    }
-
-    const frozenRunInputSnapshot = normalizeFrozenRunInputSnapshot(generateData.frozenRunInputSnapshot);
-    const currentPromptSnapshotSeed = createCurrentPromptSnapshotSeed(generateData, {
-        generationType: type,
-        contextPolicy: agentContextPolicy,
-        jsonSchema,
-        frozenRunInputSnapshot,
-    });
-    const promptAssembly = await prepareAgentPromptAssemblyForRun({
-        generationType: type,
-        profileId,
-        frozenRunInputSnapshot,
-        jsonSchema,
-    });
-    let payload;
-    let snapshotInputs;
-    let generationIntent;
-    let runFrozenRunInputSnapshot = frozenRunInputSnapshot;
-
-    if (promptAssembly.mode === 'currentPromptSnapshot') {
-        const prepared = await prepareCurrentPromptPayload({
-            currentPromptSnapshotSeed,
-            frozenRunInputSnapshot,
-        });
-        payload = prepared.payload;
-        snapshotInputs = prepared.snapshotInputs;
-        generationIntent = {
-            ...prepared.generationIntent,
-            source: 'legacy-generate-live-handoff',
-            contextPolicy: agentContextPolicy,
-        };
-    } else if (promptAssembly.mode === 'frontendPromptAssembly') {
-        const assembled = await buildPromptAssemblyPayload(promptAssembly.request);
-        payload = assembled.payload;
-        snapshotInputs = assembled.snapshotInputs;
-        runFrozenRunInputSnapshot = assembled.frozenRunInputSnapshot;
-        generationIntent = {
-            ...assembled.generationIntent,
-            parentSource: 'legacy-generate-live-handoff',
-            contextPolicy: snapshotInputs.contextPolicy,
-            promptAssembly: promptAssembly.assembly,
-        };
-    } else {
-        throw new Error('agent.prompt_assembly_mode_invalid: prepare_agent_prompt_assembly returned an unsupported mode');
-    }
-
-    // Extensions finish editing the provider payload before it becomes canonical Agent input.
-    await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, payload);
-    const promptSnapshot = createAgentPromptSnapshot(payload, snapshotInputs);
-
-    return startAndWaitForAgentRun({
-        generationType: type,
-        profileId,
-        promptSnapshot,
-        frozenRunInputSnapshot: runFrozenRunInputSnapshot,
-        generationIntent,
-        options: { presentation: 'foreground' },
-    });
-}
-
 export async function resumeAgentRunInChat({ runId, generationType, checkpoint, revisionGuidance, abortController: commandAbortController }) {
     if (is_send_press || is_group_generating || hasActiveAgentRun()) {
         throw new Error('agent.resume_generation_active: wait for the current generation to finish');
@@ -7267,19 +7101,6 @@ export async function reviseLegacyOutputInChat(guidance, commandAbortController)
         commandAbortController?.removeEventListener('abort', cancel);
         unblockGeneration('quiet');
     }
-}
-
-async function prepareAgentPromptAssemblyForRun(input) {
-    const agentApi = requireAgentPromptAssemblyApi();
-    return agentApi.prepare(input);
-}
-
-function requireAgentPromptAssemblyApi() {
-    const promptAssemblyApi = window.__TAURITAVERN__?.api?.agent?.promptAssembly;
-    if (!promptAssemblyApi || typeof promptAssemblyApi.prepare !== 'function') {
-        throw new Error('agent.prompt_assembly_api_unavailable: TauriTavern Agent prompt assembly API is unavailable');
-    }
-    return promptAssemblyApi;
 }
 
 /** Internal first-party boundary: navigation during the read cancels only the old action. */

@@ -1,9 +1,6 @@
 // @ts-check
 
-import { buildAgentPromptSnapshotSeed } from './agent-prompt-snapshot.js';
-import { assemblePromptSnapshotForProfile, createPromptAssemblyApi } from './agent-prompt-assembly-run.js';
 import { attachHostCommitBridge, settleHostCommitBridge } from './agent-chat-commit-bridge.js';
-import { attachHostPromptAssemblyBridge } from './agent-prompt-assembly-bridge.js';
 import { resolveRequiredChatIdentity, resolveStableChatId } from './agent-chat-identity.js';
 import {
     createActionHandle,
@@ -34,7 +31,6 @@ import { restoreHostPresentation } from './agent-chat-presentation-checkpoint.js
  */
 export function createAgentApi({ safeInvoke, loadScript = () => import('../../../script.js') }) {
     const runHandle = createActionHandle(safeInvoke, 'agent_run_handle');
-    const promptAssembly = createPromptAssemblyApi({ safeInvoke });
     const profiles = createAgentProfilesApi({ safeInvoke });
     const runtime = createAgentRunRuntimeApi({ safeInvoke });
     const subscribeLiveProjection = createAgentRunLiveSubscribe({ safeInvoke });
@@ -42,15 +38,6 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
 
     function subscribeRunEvents(run) {
         return createSharedRunEventSubscribe(run.runId, runtime.subscribe, run.afterSeq);
-    }
-
-    function attachAssemblyBridge(run) {
-        attachHostPromptAssemblyBridge({ runId: run.runId, safeInvoke, promptAssembly, subscribe: subscribeRunEvents(run) });
-    }
-
-    async function restoreAssemblyBridges() {
-        const runs = await runHandle('list_active_runs');
-        for (const run of runs) attachAssemblyBridge(run);
     }
 
     async function startRunWithPromptSnapshot(input) {
@@ -107,7 +94,6 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
                 : null,
         });
         commitBridges.set(handle.runId, commitBridge);
-        attachHostPromptAssemblyBridge({ runId: handle.runId, safeInvoke, promptAssembly, subscribe: hostSubscribe });
     }
 
     async function readCheckpoint(runId) {
@@ -155,18 +141,6 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         const generationType = normalizeGenerationType(input.generationType);
         const agentOptions = normalizeAgentRunOptions(input.options, input.presentation);
         const runProfile = await ensureRunProfileModelTargetConnection(input.profileId, safeInvoke);
-        const legacySnapshot = await buildAgentPromptSnapshotSeed({
-            generationType,
-            generateOptions: input.generateOptions,
-            profileId: input.profileId,
-        });
-        const snapshot = await assemblePromptSnapshotForProfile({
-            generationType,
-            profileId: input.profileId,
-            jsonSchema: input.generateOptions?.jsonSchema ?? null,
-            promptSnapshotResult: legacySnapshot,
-            promptAssembly,
-        });
 
         return startRunWithPromptSnapshotInternal({
             chatRef: input.chatRef,
@@ -174,9 +148,10 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
             generationType,
             profileId: input.profileId,
             persistBaseStateId: input.persistBaseStateId,
-            promptSnapshot: snapshot.promptSnapshot,
-            frozenRunInputSnapshot: snapshot.frozenRunInputSnapshot,
-            generationIntent: mergePlainObject(snapshot.generationIntent, input.generationIntent),
+            generationIntent: mergePlainObject(
+                { source: 'chat-native-compile', generationType },
+                input.generationIntent,
+            ),
             options: agentOptions,
         }, {
             ensureModelTargetConnection: false,
@@ -193,7 +168,7 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         if (bridge) await settleHostCommitBridge(bridge);
     }
 
-    const api = {
+    return {
         startRunWithPromptSnapshot,
         startRunFromLegacyGenerate,
         readCheckpoint,
@@ -212,12 +187,10 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         subscribeLiveProjection,
         settleChatPresentation,
         profiles,
-        sessions: createAgentSessionsApi({ safeInvoke, promptAssembly, attachAssemblyBridge }),
+        sessions: createAgentSessionsApi({ safeInvoke }),
         tools: createAgentToolsApi({ safeInvoke }),
-        promptAssembly,
         listRuns: runtime.listRuns,
     };
-    return { api, restoreAssemblyBridges };
 }
 
 async function normalizePromptSnapshotRunInput(input, { safeInvoke, ensureModelTargetConnection = true, runProfile = null }) {
@@ -285,7 +258,6 @@ function mergePlainObject(base, patch) {
  * @param {import('../context/types.js').TauriMainContext} context
  */
 export function installAgentApi(api, context) {
-    const agent = createAgentApi(context);
-    api.agent = agent.api;
-    return agent.restoreAssemblyBridges;
+    api.agent = createAgentApi(context);
+    return api.agent;
 }

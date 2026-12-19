@@ -21,6 +21,7 @@ use tt_ports::prompt_template::{
 };
 use tt_ports::repositories::character_repository::CharacterRepository;
 use tt_ports::repositories::chat_repository::ChatRepository;
+use tt_ports::repositories::chat_state_repository::AtomicOutputSideEffectOutcome;
 use tt_ports::repositories::group_chat_repository::GroupChatRepository;
 use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
@@ -32,8 +33,6 @@ use crate::services::chat_state_service::ChatStateService;
 pub const DEFAULT_SEGMENT_TIMEOUT: Duration = Duration::from_millis(500);
 /// Default cumulative hard timeout budget across an entire context compilation (spec §4.1.2).
 pub const DEFAULT_COMPILE_TIMEOUT_BUDGET: Duration = Duration::from_millis(3_000);
-/// Maximum persisted output idempotency keys retained on a branch state version.
-const MAX_RETAINED_IDEMPOTENCY_KEYS: usize = 512;
 
 /// Native ST-Prompt-Template (QuickJS EJS) service with 5-level variable scopes,
 /// read-only preview transactions, and single-commit output side-effect idempotency.
@@ -44,6 +43,7 @@ pub struct PromptTemplateService {
     character_repository: Arc<dyn CharacterRepository>,
     chat_repository: Arc<dyn ChatRepository>,
     group_chat_repository: Arc<dyn GroupChatRepository>,
+    output_commit_lock: tokio::sync::Mutex<()>,
 }
 
 impl PromptTemplateService {
@@ -62,6 +62,7 @@ impl PromptTemplateService {
             character_repository,
             chat_repository,
             group_chat_repository,
+            output_commit_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -282,29 +283,30 @@ impl PromptTemplateService {
         })?;
         let workspace_key = workspace_id_for_stable_chat_id(&chat_ref, &request.stable_chat_id)?;
 
+        // Serialize in-process output side-effect evaluation + commit so concurrent requests
+        // read a consistent global/branch baseline; the SQLite `PRIMARY KEY (workspace_key,
+        // idempotency_key)` constraint in `commit_output_side_effect_atomic` remains the
+        // authoritative durability guard across connections and restarts.
+        let _commit_guard = self.output_commit_lock.lock().await;
+
         let (header_meta, raw_messages) =
             self.load_chat_history(&chat_ref).await.unwrap_or_default();
 
-        // Check whether the current state at or after this message already applied this key.
-        let current_state = self
+        // Fast-path idempotency lookup against the single authoritative SQLite guard table.
+        if let Some(existing_state) = self
             .chat_state_service
-            .resolve_effective_state(&workspace_key, &raw_messages, None, header_meta.as_ref())
-            .await?;
-        if current_state
-            .scene_working_set
-            .applied_output_idempotency_keys
-            .iter()
-            .any(|k| k == &idempotency_key)
+            .get_output_side_effect_state(&workspace_key, &idempotency_key)
+            .await?
         {
             return Ok(OutputSideEffectResultDto {
                 applied: false,
                 idempotency_key,
                 rendered_text: request.content,
-                state_id: (!current_state.state_id.is_empty()).then_some(current_state.state_id),
+                state_id: (!existing_state.state_id.is_empty()).then_some(existing_state.state_id),
                 duration_ms: 0,
                 mutations: Vec::new(),
                 injects: Vec::new(),
-                next_variables: current_state.variables,
+                next_variables: existing_state.variables,
                 next_message_vars: raw_messages
                     .get(request.message_index)
                     .map(extract_message_vars)
@@ -312,40 +314,20 @@ impl PromptTemplateService {
             });
         }
 
-        // Also check the explicit parent state if provided.
+        let current_state = self
+            .chat_state_service
+            .resolve_effective_state(&workspace_key, &raw_messages, None, header_meta.as_ref())
+            .await?;
+
         let base_state = if let Some(parent_id) = request
             .parent_state_id
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            match self
-                .chat_state_service
+            self.chat_state_service
                 .get_state(&workspace_key, parent_id)
                 .await?
-            {
-                Some(state) => {
-                    if state
-                        .scene_working_set
-                        .applied_output_idempotency_keys
-                        .iter()
-                        .any(|k| k == &idempotency_key)
-                    {
-                        return Ok(OutputSideEffectResultDto {
-                            applied: false,
-                            idempotency_key,
-                            rendered_text: request.content,
-                            state_id: Some(state.state_id),
-                            duration_ms: 0,
-                            mutations: Vec::new(),
-                            injects: Vec::new(),
-                            next_variables: state.variables,
-                            next_message_vars: Map::new(),
-                        });
-                    }
-                    state
-                }
-                None => current_state,
-            }
+                .unwrap_or(current_state)
         } else {
             current_state
         };
@@ -399,7 +381,7 @@ impl PromptTemplateService {
             .begin_session(TemplateSessionInit {
                 mode: TemplateEvalMode::Commit,
                 character,
-                chat_messages: raw_messages,
+                chat_messages: raw_messages.clone(),
                 active_world_books: active_books,
                 global_variables,
                 local_variables: base_state.variables.clone(),
@@ -418,49 +400,63 @@ impl PromptTemplateService {
             .await?;
         let finalized = session.finalize();
 
-        if finalized.global_dirty {
-            self.chat_state_service
-                .set_global_variables(finalized.global_variables.clone())
-                .await?;
-        }
-
         let mut next_working_set = base_state.scene_working_set.clone();
         merge_persistent_injects(&mut next_working_set.persistent_injects, &finalized.injects);
-        next_working_set
-            .applied_output_idempotency_keys
-            .push(idempotency_key.clone());
-        if next_working_set.applied_output_idempotency_keys.len() > MAX_RETAINED_IDEMPOTENCY_KEYS {
-            let overflow = next_working_set.applied_output_idempotency_keys.len()
-                - MAX_RETAINED_IDEMPOTENCY_KEYS;
-            next_working_set
-                .applied_output_idempotency_keys
-                .drain(0..overflow);
-        }
 
         let parent_state_id = (!base_state.state_id.is_empty()).then_some(base_state.state_id);
-        let committed = self
+        let global_update = finalized
+            .global_dirty
+            .then(|| finalized.global_variables.clone());
+
+        match self
             .chat_state_service
-            .commit_next_state(
+            .commit_output_side_effect_atomic(
                 &workspace_key,
+                &idempotency_key,
                 parent_state_id.as_deref(),
                 request.run_id.as_deref(),
                 finalized.local_variables.clone(),
                 next_working_set,
                 None,
+                global_update,
             )
-            .await?;
-
-        Ok(OutputSideEffectResultDto {
-            applied: true,
-            idempotency_key,
-            rendered_text,
-            state_id: Some(committed.state_id),
-            duration_ms: finalized.duration_ms,
-            mutations: finalized.mutations,
-            injects: finalized.injects,
-            next_variables: committed.variables,
-            next_message_vars: finalized.message_variables,
-        })
+            .await?
+        {
+            AtomicOutputSideEffectOutcome::Applied(committed) => Ok(OutputSideEffectResultDto {
+                applied: true,
+                idempotency_key,
+                rendered_text,
+                state_id: Some(committed.state_id),
+                duration_ms: finalized.duration_ms,
+                mutations: finalized.mutations,
+                injects: finalized.injects,
+                next_variables: committed.variables,
+                next_message_vars: finalized.message_variables,
+            }),
+            AtomicOutputSideEffectOutcome::AlreadyApplied { existing_state } => {
+                let (state_id, next_variables) = match existing_state {
+                    Some(st) => (
+                        (!st.state_id.is_empty()).then_some(st.state_id),
+                        st.variables,
+                    ),
+                    None => (None, Map::new()),
+                };
+                Ok(OutputSideEffectResultDto {
+                    applied: false,
+                    idempotency_key,
+                    rendered_text: request.content,
+                    state_id,
+                    duration_ms: 0,
+                    mutations: Vec::new(),
+                    injects: Vec::new(),
+                    next_variables,
+                    next_message_vars: raw_messages
+                        .get(request.message_index)
+                        .map(extract_message_vars)
+                        .unwrap_or_default(),
+                })
+            }
+        }
     }
 
     async fn load_chat_history(

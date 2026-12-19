@@ -404,7 +404,7 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
         effective.state_id
     );
 
-    // AI output side-effect single-commit idempotency.
+    // AI output side-effect atomic single-commit idempotency under concurrency (local + global).
     let output_req = OutputSideEffectRequestDto {
         character_name: Some(char_name.to_string()),
         chat_file: Some(chat_file.to_string()),
@@ -412,22 +412,39 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
         stable_chat_id: stable_chat_id.to_string(),
         message_index: 0,
         swipe_id: 0,
-        content: "<% setvar('hp', 77); addvar('score', 5); %>Done".to_string(),
+        content: "<% setvar('hp', 77); addvar('score', 5); addvar('world_day', 1, { scope: 'global' }); %>Done".to_string(),
         parent_state_id: None,
         run_id: None,
         user_name: Some("Traveler".to_string()),
         active_world_books: vec![book.to_string()],
     };
-    let first = fixture
-        .prompt_template_service
-        .apply_output_side_effects(output_req.clone())
-        .await
-        .expect("first side effect commit");
-    assert!(first.applied, "first execution must apply");
+    let (res_a, res_b) = tokio::join!(
+        fixture
+            .prompt_template_service
+            .apply_output_side_effects(output_req.clone()),
+        fixture
+            .prompt_template_service
+            .apply_output_side_effects(output_req.clone()),
+    );
+    let res_a = res_a.expect("concurrent side effect A");
+    let res_b = res_b.expect("concurrent side effect B");
+    assert_ne!(
+        res_a.applied, res_b.applied,
+        "exactly one concurrent caller must commit the side effect"
+    );
+    let first = if res_a.applied { res_a } else { res_b };
     assert!(first.state_id.is_some());
     assert_eq!(first.next_variables.get("hp"), Some(&json!(77)));
     assert_eq!(first.next_variables.get("score"), Some(&json!(5)));
     assert_eq!(first.rendered_text, "Done");
+
+    // Global variable updated atomically inside the same SQLite transaction (7 -> 8 once).
+    let global_after_first = fixture
+        .chat_state_service
+        .get_global_variables()
+        .await
+        .expect("read global vars after atomic commit");
+    assert_eq!(global_after_first.get("world_day"), Some(&json!(8)));
 
     // Re-running with same (chat_id, msg_idx, swipe_id, content_sha256) must be a strict no-op.
     let mut second_req = output_req.clone();
@@ -443,6 +460,71 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
     );
     assert_eq!(second.idempotency_key, first.idempotency_key);
     assert_eq!(second.next_variables.get("score"), Some(&json!(5)));
+    let global_after_dup = fixture
+        .chat_state_service
+        .get_global_variables()
+        .await
+        .expect("read global vars after duplicate");
+    assert_eq!(global_after_dup.get("world_day"), Some(&json!(8)));
+
+    // Transaction rollback check: when the state insert fails inside the atomic commit
+    // (colliding state_id), global variables MUST roll back untouched in native_settings.
+    let rollback_ws = "ws_atomic_rollback_test";
+    let mut seed_version = tt_domain::models::chat_state::ChatStateVersion::empty_root(
+        rollback_ws,
+        chrono::Utc::now().timestamp_millis(),
+    );
+    seed_version.state_id = "existing-state-id".to_string();
+    fixture
+        .agent_repository
+        .commit_state(seed_version)
+        .await
+        .expect("seed existing state for collision rollback test");
+
+    let mut poisoned_version = tt_domain::models::chat_state::ChatStateVersion::empty_root(
+        rollback_ws,
+        chrono::Utc::now().timestamp_millis(),
+    );
+    poisoned_version.state_id = "existing-state-id".to_string();
+    poisoned_version
+        .variables
+        .insert("poison".to_string(), json!(true));
+    let rollback_err = fixture
+        .agent_repository
+        .commit_output_side_effect_atomic(
+            tt_ports::repositories::chat_state_repository::AtomicOutputSideEffectCommit {
+                workspace_key: rollback_ws.to_string(),
+                idempotency_key: "forced-rollback-key".to_string(),
+                version: poisoned_version,
+                global_variables_update: Some((
+                    tt_application::services::chat_state_service::TEMPLATE_GLOBAL_VARS_NATIVE_KEY
+                        .to_string(),
+                    r#"{"world_day":999}"#.to_string(),
+                )),
+            },
+        )
+        .await
+        .expect_err("colliding state_id must fail atomic commit");
+    assert!(!rollback_err.to_string().is_empty());
+    let global_after_rollback = fixture
+        .chat_state_service
+        .get_global_variables()
+        .await
+        .expect("read global vars after rollback");
+    assert_eq!(
+        global_after_rollback.get("world_day"),
+        Some(&json!(8)),
+        "global variable write must roll back when branch state commit fails"
+    );
+    assert!(
+        fixture
+            .chat_state_service
+            .get_output_side_effect_state(rollback_ws, "forced-rollback-key")
+            .await
+            .expect("check rolled-back idempotency key")
+            .is_none(),
+        "idempotency key must not be persisted when transaction rolls back"
+    );
 
     // Different swipe_id on the same message creates a distinct idempotency key and applies once.
     let mut swipe1_req = output_req;
@@ -456,6 +538,12 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
     assert!(swipe1.applied, "new swipe_id must apply side effects");
     assert_ne!(swipe1.idempotency_key, first.idempotency_key);
     assert_eq!(swipe1.next_variables.get("score"), Some(&json!(10)));
+    let global_after_swipe1 = fixture
+        .chat_state_service
+        .get_global_variables()
+        .await
+        .expect("read global vars after swipe 1");
+    assert_eq!(global_after_swipe1.get("world_day"), Some(&json!(9)));
 }
 
 #[tokio::test]

@@ -30,6 +30,10 @@ export type TavernHelperSandboxFrameProps = {
     onPopup?: (request: TavernHelperPopupRequest) => Promise<unknown>;
     /** Callback invoked whenever a card script triggers a fail-fast sandbox violation. */
     onViolation?: (violation: TavernHelperViolation) => void;
+    /** Host handler for `SillyTavern.getContext().saveChat()` (full chat persistence). */
+    onSaveChat?: (context: TauriTavernHelperChatContext) => Promise<void>;
+    /** Host handler for `SillyTavern.getContext().saveMetadata()` (header-only persistence). */
+    onSaveMetadata?: (context: TauriTavernHelperChatContext) => Promise<void>;
 };
 
 const DEFAULT_HEIGHT_PX = 160;
@@ -51,18 +55,26 @@ export function TavernHelperSandboxFrame({
     className = '',
     onPopup,
     onViolation,
+    onSaveChat,
+    onSaveMetadata,
 }: TavernHelperSandboxFrameProps) {
     const hostRef = useRef<HTMLDivElement | null>(null);
     const [lastHeight, setLastHeight] = useState<number>(minHeight);
     const [violation, setViolation] = useState<TavernHelperViolation | null>(null);
     const onPopupRef = useRef(onPopup);
     const onViolationRef = useRef(onViolation);
+    const onSaveChatRef = useRef(onSaveChat);
+    const onSaveMetadataRef = useRef(onSaveMetadata);
     const hasCustomPopup = typeof onPopup === 'function';
+    const hasCustomSaveChat = typeof onSaveChat === 'function';
+    const hasCustomSaveMetadata = typeof onSaveMetadata === 'function';
 
     useEffect(() => {
         onPopupRef.current = onPopup;
         onViolationRef.current = onViolation;
-    }, [onPopup, onViolation]);
+        onSaveChatRef.current = onSaveChat;
+        onSaveMetadataRef.current = onSaveMetadata;
+    }, [onPopup, onViolation, onSaveChat, onSaveMetadata]);
 
     useEffect(() => {
         if (!active) {
@@ -89,12 +101,18 @@ export function TavernHelperSandboxFrame({
             ...(hasCustomPopup
                 ? { onPopup: (req) => onPopupRef.current?.(req) ?? Promise.resolve(null) }
                 : {}),
+            ...(hasCustomSaveChat
+                ? { onSaveChat: (ctx) => onSaveChatRef.current?.(ctx) ?? Promise.resolve() }
+                : {}),
+            ...(hasCustomSaveMetadata
+                ? { onSaveMetadata: (ctx) => onSaveMetadataRef.current?.(ctx) ?? Promise.resolve() }
+                : {}),
         });
         return () => {
             setViolation(null);
             handle.dispose();
         };
-    }, [active, html, context, bridge, initialContext, minHeight, hasCustomPopup]);
+    }, [active, html, context, bridge, initialContext, minHeight, hasCustomPopup, hasCustomSaveChat, hasCustomSaveMetadata]);
 
     if (!active) {
         return (

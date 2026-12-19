@@ -33,6 +33,8 @@ const DEFAULT_MIN_HEIGHT_PX = 120;
  * @property {(heightPx: number) => void} [onHeightChange]
  * @property {(violation: { code: string; message: string; operation: string }) => void} [onViolation]
  * @property {(req: TavernHelperPopupRequest) => Promise<unknown>} [onPopup]
+ * @property {(context: TauriTavernHelperChatContext) => Promise<void>} [onSaveChat]
+ * @property {(context: TauriTavernHelperChatContext) => Promise<void>} [onSaveMetadata]
  */
 
 /**
@@ -53,6 +55,8 @@ export function mountTavernHelperSandbox(options) {
         onHeightChange,
         onViolation,
         onPopup,
+        onSaveChat,
+        onSaveMetadata,
     } = options;
 
     const sessionNonce = createSessionNonce();
@@ -196,10 +200,34 @@ export function mountTavernHelperSandbox(options) {
                 return bridge.stopAllGeneration();
             case 'substituteParams':
                 return bridge.substituteParams(context, params.text);
-            case 'saveChat':
-            case 'saveMetadata':
-                // SQLite writes are already committed atomically on every Rust service mutation.
-                return true;
+            case 'saveChat': {
+                if (typeof onSaveChat === 'function') {
+                    await onSaveChat(context);
+                    return true;
+                }
+                if (typeof bridge.saveChat === 'function') {
+                    await bridge.saveChat(context);
+                    return true;
+                }
+                throw new TavernHelperSandboxViolationError(
+                    'SillyTavern.getContext().saveChat() requires a real host chat persistence handler.',
+                    { operation: 'saveChat' },
+                );
+            }
+            case 'saveMetadata': {
+                if (typeof onSaveMetadata === 'function') {
+                    await onSaveMetadata(context);
+                    return true;
+                }
+                if (typeof bridge.saveMetadata === 'function') {
+                    await bridge.saveMetadata(context);
+                    return true;
+                }
+                throw new TavernHelperSandboxViolationError(
+                    'SillyTavern.getContext().saveMetadata() requires a real host metadata persistence handler.',
+                    { operation: 'saveMetadata' },
+                );
+            }
             case 'triggerSlash':
                 return bridge.triggerSlash(context, params.command);
             default:
@@ -241,6 +269,13 @@ export function mountTavernHelperSandbox(options) {
                 },
                 (error) => {
                     const errObj = error instanceof Error ? error : new Error(String(error));
+                    if (errObj instanceof TavernHelperSandboxViolationError) {
+                        surfaceViolation({
+                            code: errObj.code,
+                            message: errObj.message,
+                            operation: errObj.operation || msg.method,
+                        });
+                    }
                     if (!disposed && hostPort) {
                         hostPort.postMessage({
                             type: 'rpc_res',

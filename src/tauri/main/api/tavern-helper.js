@@ -30,7 +30,7 @@ function extractDeltaTextFromSseLine(sseChunk) {
  * @param {TauriTavernHostApi} api
  * @param {import('../context/types.js').TauriMainContext} context
  */
-export function installTavernHelperApi(api, { safeInvoke }) {
+export function installTavernHelperApi(api, { safeInvoke, loadScript = () => import('../../../script.js') }) {
     /** @type {Map<string, Set<(evt: { type: TauriTavernHelperEventType; args: unknown[] }) => void>>} */
     const subscribers = new Map();
 
@@ -133,6 +133,32 @@ export function installTavernHelperApi(api, { safeInvoke }) {
             emitEvent(TAVERN_HELPER_EVENTS.GENERATION_ENDED, fullText, generationId);
         }
         return { generationId, text: fullText };
+    }
+
+    /**
+     * Verifies the currently open chat matches `chatContext.chatRef` (when supplied) before
+     * dispatching to the unified host chat/metadata save queue so saves never silently no-op
+     * or write to a different chat.
+     *
+     * @param {TauriTavernHelperChatContext | undefined} chatContext
+     * @param {'saveChat' | 'saveMetadata'} operation
+     */
+    async function loadActiveChatScriptForSave(chatContext, operation) {
+        const currentRef = api.chat?.current?.ref?.() ?? null;
+        if (!currentRef) {
+            throw new Error(`tavern_helper.${operation}_no_active_chat: no active chat is open to persist`);
+        }
+        const expected = chatContext?.chatRef;
+        if (expected) {
+            const matches = expected.kind === currentRef.kind
+                && (expected.kind === 'group'
+                    ? expected.chatId === currentRef.chatId
+                    : expected.characterId === currentRef.characterId && expected.fileName === currentRef.fileName);
+            if (!matches) {
+                throw new Error(`tavern_helper.${operation}_chat_mismatch: sandbox chatRef does not match the active chat`);
+            }
+        }
+        return loadScript();
     }
 
     api.promptTemplate = Object.freeze({
@@ -294,6 +320,14 @@ export function installTavernHelperApi(api, { safeInvoke }) {
                 request: { action: 'substitute_params', context: chatContext ?? {}, text },
             });
             return String(res?.text ?? '');
+        },
+        async saveChat(chatContext) {
+            const script = await loadActiveChatScriptForSave(chatContext, 'saveChat');
+            await script.saveChatConditional();
+        },
+        async saveMetadata(chatContext) {
+            const script = await loadActiveChatScriptForSave(chatContext, 'saveMetadata');
+            await script.saveMetadata();
         },
         async triggerSlash(chatContext, command) {
             const locale = globalThis.navigator?.language || 'en-US';

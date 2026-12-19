@@ -352,7 +352,20 @@ pub fn verify_sqlite_file_integrity(db_path: &Path) -> Result<(), DomainError> {
             status
         )));
     }
-    let required_tables: &[&str] = if user_version >= 5 {
+    let required_tables: &[&str] = if user_version >= 6 {
+        &[
+            "schema_meta",
+            "chats",
+            "chat_messages",
+            "chat_store_kv",
+            "settings_sections",
+            "world_books",
+            "world_entries",
+            "chat_state_versions",
+            "chat_output_side_effects",
+            "characters",
+        ]
+    } else if user_version >= 5 {
         &[
             "schema_meta",
             "chats",

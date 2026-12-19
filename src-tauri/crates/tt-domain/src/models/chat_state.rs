@@ -39,8 +39,6 @@ pub struct SceneWorkingSet {
     pub active_anchors: Vec<String>,
     #[serde(default)]
     pub persistent_injects: Vec<PersistentInject>,
-    #[serde(default)]
-    pub applied_output_idempotency_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
 }

@@ -851,6 +851,9 @@ impl WorldInfoEngineService {
         let mut used_tokens = 0usize;
 
         // 1. Constant (Blue-Light) entries -> StaticPrefix (deterministic order by book, uid).
+        // Ordinary constant entries share `effective_budget` with dynamic entries so static
+        // prefix entries (including short ones) can never bypass `hard_token_cap`. Only entries
+        // explicitly flagged `ignore_budget` may use the auditable `safety_ceiling` relaxation.
         constant_indices.sort_by(|&a, &b| {
             candidates[a]
                 .entry
@@ -867,16 +870,13 @@ impl WorldInfoEngineService {
             let tokens = self
                 .count_tokens_cached(&request.tokenizer_model, &rendered, entry)
                 .await;
-            if entry.position == 7 && !entry.outlet_name.trim().is_empty() {
-                outlets.insert(entry.outlet_name.clone(), rendered.clone());
-            }
-            let budget_cap = if entry.ignore_budget {
-                safety_ceiling
-            } else {
-                effective_budget.max(safety_ceiling)
-            };
-            if used_tokens + tokens <= budget_cap || entry.is_short() {
+            let (budget_cap, drop_reason) =
+                entry_budget_cap(entry.ignore_budget, effective_budget, safety_ceiling);
+            if used_tokens + tokens <= budget_cap {
                 used_tokens += tokens;
+                if entry.position == 7 && !entry.outlet_name.trim().is_empty() {
+                    outlets.insert(entry.outlet_name.clone(), rendered.clone());
+                }
                 activated_refs.insert(entry.canonical_ref());
                 static_constant_entries.push(InjectedWorldEntry {
                     entry: entry.clone(),
@@ -909,7 +909,7 @@ impl WorldInfoEngineService {
                     fused_score: 100.0,
                     injected_level: WorldInfoInjectedLevel::Dropped,
                     tokens,
-                    dropped_reason: Some("safety_ceiling_exceeded".to_string()),
+                    dropped_reason: Some(drop_reason.to_string()),
                 });
             }
         }
@@ -983,18 +983,11 @@ impl WorldInfoEngineService {
                 .count_tokens_cached(&request.tokenizer_model, &l2_rendered, entry)
                 .await;
 
-            if entry.position == 7 && !entry.outlet_name.trim().is_empty() {
-                outlets.insert(entry.outlet_name.clone(), l2_rendered.clone());
-            }
-
-            let max_budget = if entry.ignore_budget {
-                safety_ceiling.max(effective_budget)
-            } else {
-                effective_budget
-            };
+            let (max_budget, drop_reason) =
+                entry_budget_cap(entry.ignore_budget, effective_budget, safety_ceiling);
 
             // Dual anti-laziness policy:
-            // - Short entries (<= 250 tokens) ALWAYS inject L2 directly.
+            // - Short entries (<= 250 tokens) prefer L2 directly when within budget.
             // - Standard mode prefers L2, gracefully downgrading to L1 when L2 exceeds budget.
             // - Agent mode pushes top exact hits (Tier A/B) as L2 within quota, and remaining
             //   long entries as L1 cards with `[ref: worldinfo:{book}#{uid}, N lines]`.
@@ -1016,6 +1009,9 @@ impl WorldInfoEngineService {
                 if l2_tokens > SHORT_ENTRY_TOKEN_THRESHOLD {
                     agent_long_l2_used += l2_tokens;
                     agent_long_l2_count += 1;
+                }
+                if entry.position == 7 && !entry.outlet_name.trim().is_empty() {
+                    outlets.insert(entry.outlet_name.clone(), l2_rendered.clone());
                 }
                 activated_refs.insert(entry.canonical_ref());
                 ephemeral_dynamic_entries.push(InjectedWorldEntry {
@@ -1061,6 +1057,9 @@ impl WorldInfoEngineService {
 
             if used_tokens + l1_tokens <= max_budget {
                 used_tokens += l1_tokens;
+                if entry.position == 7 && !entry.outlet_name.trim().is_empty() {
+                    outlets.insert(entry.outlet_name.clone(), l1_rendered.clone());
+                }
                 activated_refs.insert(entry.canonical_ref());
                 ephemeral_dynamic_entries.push(InjectedWorldEntry {
                     entry: entry.clone(),
@@ -1093,7 +1092,7 @@ impl WorldInfoEngineService {
                     fused_score: item.fused_score,
                     injected_level: WorldInfoInjectedLevel::Dropped,
                     tokens: l1_tokens.min(l2_tokens),
-                    dropped_reason: Some("budget_exceeded".to_string()),
+                    dropped_reason: Some(drop_reason.to_string()),
                 });
             }
         }
@@ -1766,6 +1765,25 @@ fn entry_embedding_text(entry: &WorldEntry) -> String {
     }
     parts.push(entry.content.as_str());
     parts.join("\n")
+}
+
+/// Single source of truth for per-entry token budget ceilings and drop diagnostics.
+/// Ordinary entries (including short and constant entries) are strictly bounded by
+/// `effective_budget`; only entries explicitly flagged `ignore_budget` may relax up to
+/// `safety_ceiling.max(effective_budget)`.
+fn entry_budget_cap(
+    ignore_budget: bool,
+    effective_budget: usize,
+    safety_ceiling: usize,
+) -> (usize, &'static str) {
+    if ignore_budget {
+        (
+            safety_ceiling.max(effective_budget),
+            "safety_ceiling_exceeded",
+        )
+    } else {
+        (effective_budget, "budget_exceeded")
+    }
 }
 
 fn push_unique_source(

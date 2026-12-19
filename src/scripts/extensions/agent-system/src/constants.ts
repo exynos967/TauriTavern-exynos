@@ -23,7 +23,9 @@ export const RUNTIME_ONLY_TOOLS = Object.freeze([
 export const KNOWN_TOOLS = Object.freeze([
     'builtin:chat.search',
     'builtin:chat.read_messages',
-    'builtin:worldinfo.read_activated',
+    'builtin:worldinfo.list_catalog',
+    'builtin:worldinfo.search',
+    'builtin:worldinfo.read_entry',
     'builtin:workspace.list_files',
     'builtin:workspace.search_files',
     'builtin:workspace.read_file',

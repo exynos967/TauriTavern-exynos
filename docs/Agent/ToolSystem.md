@@ -25,7 +25,7 @@
 | 工作 | 工具 |
 | --- | --- |
 | 读取聊天 | `chat.search`、`chat.read_messages` |
-| 读取激活世界书 | `worldinfo.read_activated` |
+| 检索与精读世界书 | `worldinfo.list_catalog`、`worldinfo.search`、`worldinfo.read_entry` |
 | 读取工作文件与 Skill | `workspace.list_files`、`workspace.search_files`、`workspace.read_file` |
 | 修改文件 | `workspace.write_file`、`workspace.apply_patch` |
 | Shell 与数据处理 | `workspace.shell`，内含 jq、Python 与 JavaScript |

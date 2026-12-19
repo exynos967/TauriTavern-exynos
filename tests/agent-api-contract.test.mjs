@@ -199,7 +199,7 @@ async function installHarness(options = {}) {
     globalThis.window.__TAURITAVERN__.api.agent = createAgentApi({
         safeInvoke,
         loadScript: async () => options.script || createFakeStreamingCommitScript().script,
-    }).api;
+    });
 
     return {
         calls,
@@ -1200,9 +1200,9 @@ test('shared agent run event subscription fans out over one backend poller', asy
 
     stopFirst();
     assert.equal(pollStops, 0);
-    dispatch({ type: 'prompt_assembly_requested' });
+    dispatch({ type: 'model_request_created' });
     assert.deepEqual(firstEvents, ['context_assembled']);
-    assert.deepEqual(secondEvents, ['context_assembled', 'prompt_assembly_requested']);
+    assert.deepEqual(secondEvents, ['context_assembled', 'model_request_created']);
 
     stopSecond();
     assert.equal(pollStops, 1);

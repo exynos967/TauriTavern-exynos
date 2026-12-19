@@ -4,13 +4,13 @@
 
 ## 启动
 
-前端生成入口读取当前聊天、世界书激活结果、宏和连接设置，形成 `FrozenRunInputSnapshot`。PromptManager 根据 Profile 与预设生成初始消息，Host API 把结果交给 `AgentRuntimeService`。
+Chat Agent 与 Session 均直接在 Rust 进程内经 `ContextCompilerService` 从 SQLite 统一事实源编译提示词、世界书与分支状态，随后交由 `AgentRuntimeService` 运行模型与工具循环。
 
 Runtime 创建 Run，初始化工作区，保存输入和解析后的 Profile，再准备根 Invocation。此时会确定该 Invocation 的模型请求、工具集合、可用 Skill、可调用 Agent 目录与工作区范围。后续修改 UI 设置不会改写已经准备好的 Invocation。
 
-`startRunFromLegacyGenerate()` 负责从当前聊天取得输入；`startRunWithPromptSnapshot()` 接受已经组装好的输入。两者进入相同的 Rust runtime。具体参数见 [API](../API/Agent.md)，提示词的生成过程见 [Prompt assembly](PromptAssembly.md)。
+`startRunFromLegacyGenerate()` 直接基于当前聊天身份启动原生编译 Run；`startRunWithPromptSnapshot()` 支持直走原生编译或接受显式传入的 `promptSnapshot`。两者进入相同的 Rust runtime。具体参数见 [API](../API/Agent.md)，提示词的编译过程见 [Prompt assembly](PromptAssembly.md)。
 
-`sessions.send()` 每次创建一个 Run，共用该 Session 的历史与工作区。Rust 选取历史并按工具协议成组，PromptManager 负责布局，见 [Prompt assembly](PromptAssembly.md)。同一 Session 只允许一个活跃 Run；准备期间历史发生变化时拒绝启动。
+`sessions.send()` 每次创建一个 Run，共用该 Session 的历史与工作区。Rust 选取历史、按工具协议成组，并在进程内由 `ContextCompilerService` 完成编译，见 [Prompt assembly](PromptAssembly.md)。同一 Session 只允许一个活跃 Run；准备期间历史发生变化时拒绝启动。
 
 ## 每一轮
 
@@ -33,7 +33,7 @@ Session 的预算取自预设的上下文长度与最大回复长度，压缩点
 
 摘要请求沿用当前请求并追加摘要指令。摘要不作为普通模型回复发布；出现工具调用时禁用工具重问一次，调用始终不执行。摘要请求超窗时，逐组移除最早的工具往来再试，保留用户消息和已有摘要；无法得到完整摘要时返回 `agent.compaction_failed`。
 
-新的模型上下文由摘要与最近的完整消息组组成，经发送时保留的组装请求和冻结宏环境交给 PromptManager 重组。普通轮次继续向请求末尾追加消息；只有压缩才重新组装。重组复用 Invocation 已解析的连接与生成参数，不读取运行中修改的配置。摘要加保留内容仍达到压缩点，或自动压缩时没有可缩小的历史，返回 `agent.context_full`。
+新的模型上下文由摘要与最近的完整消息组组成，直接在 Rust 进程内经 `ContextCompilerService` 重组。普通轮次继续向请求末尾追加消息；只有压缩才重新编译。重组复用 Invocation 已解析的连接与生成参数，不读取运行中修改的配置。摘要加保留内容仍达到压缩点，或自动压缩时没有可缩小的历史，返回 `agent.context_full`。
 
 压缩成功后在 `history.jsonl` 追加带 `compaction` 的记录，原始历史不删除；下一次发送从最近的摘要和保留记录接续。摘要标明自己是模型笔记，状态需要重新观察；工作区文件的读取记录在压缩后清空，修改前须重读。取消或压缩失败不追加压缩记录。
 
