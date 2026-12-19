@@ -13,6 +13,7 @@ use crate::services::generation_runtime::{
     GenerationRuntime, RegisteredRequest, is_quiet, until_cancelled,
 };
 use crate::services::hashing::hex_lower;
+use tt_contracts::observability::PromptProvenanceDto;
 use tt_domain::ios_policy::{IosPolicyActivationReport, IosPolicyScope};
 use tt_domain::models::claude_model::supports_one_hour_prompt_cache;
 use tt_domain::models::settings::{PromptCacheTtl, TauriTavernSettings};
@@ -50,6 +51,24 @@ pub(crate) const CACHE_SCOPE_FIELD: &str = "_tauritavern_cache_scope";
 pub(crate) const CACHE_STATIC_PREFIX_END_FIELD: &str = "_tauritavern_cache_static_prefix_end";
 pub(crate) const CACHE_HISTORY_END_FIELD: &str = "_tauritavern_cache_history_end";
 pub(crate) const PROVENANCE_FIELD: &str = "_tauritavern_provenance";
+
+/// Parses an optional provenance payload once across chat completion and Agent snapshot paths.
+/// Explicit absence (`None` or `Value::Null`) is allowed; malformed payloads fail fast.
+pub(crate) fn parse_optional_provenance_value(
+    raw: Option<&Value>,
+    error_code: &str,
+) -> Result<Option<PromptProvenanceDto>, ApplicationError> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|err| {
+                ApplicationError::ValidationError(format!(
+                    "{error_code}: malformed `{PROVENANCE_FIELD}` payload: {err}"
+                ))
+            }),
+    }
+}
 const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 const FIREWORKS_SESSION_HEADER: &str = "x-session-affinity";
 const VERTEXAI_PROMPT_CACHE_SESSION_HEADER: &str = "X-Vertex-Ai-Session-Id";
@@ -501,11 +520,10 @@ impl ChatCompletionService {
         let settings = self.load_tauritavern_settings().await?;
         let prompt_caching_hints =
             prompt_caching_plan::PromptCachingRequestHints::from_payload(&dto.payload)?;
-        let provenance = dto
-            .payload
-            .get(PROVENANCE_FIELD)
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok());
+        let provenance = parse_optional_provenance_value(
+            dto.payload.get(PROVENANCE_FIELD),
+            "chat_completion.invalid_provenance",
+        )?;
         let mut config = config::resolve_generate_api_config(
             source,
             &dto,

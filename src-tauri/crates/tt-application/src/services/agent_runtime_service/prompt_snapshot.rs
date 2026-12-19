@@ -4,7 +4,7 @@ use crate::errors::ApplicationError;
 use crate::services::agent_model_gateway::{canonical_request_messages, canonical_request_tools};
 use crate::services::chat_completion_service::{
     CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, PROVENANCE_FIELD,
-    STABLE_CHAT_ID_FIELD,
+    STABLE_CHAT_ID_FIELD, parse_optional_provenance_value,
 };
 use crate::services::context_compiler_service::CompiledContext;
 use tt_domain::models::agent::profile::{AgentContextPolicy, ResolvedAgentProfile};
@@ -168,6 +168,14 @@ pub(super) fn request_from_prompt_snapshot(
         })?,
         None => false,
     };
+    if let Some(raw_provenance) = payload
+        .get(PROVENANCE_FIELD)
+        .filter(|v| !v.is_null())
+        .or_else(|| prompt_snapshot.get("provenance").filter(|v| !v.is_null()))
+    {
+        parse_optional_provenance_value(Some(raw_provenance), "agent.invalid_prompt_provenance")?;
+        payload.insert(PROVENANCE_FIELD.to_string(), raw_provenance.clone());
+    }
     Ok(AgentPromptRequest {
         payload,
         messages,
@@ -387,7 +395,9 @@ fn reject_agent_prompt_marker(value: &Value) -> Result<(), ApplicationError> {
     ))
 }
 
-pub(super) fn request_from_compiled(compiled: &CompiledContext) -> AgentPromptRequest {
+pub(super) fn request_from_compiled(
+    compiled: &CompiledContext,
+) -> Result<AgentPromptRequest, ApplicationError> {
     let mut payload = compiled.generation_parameters.clone();
     payload.remove("messages");
     payload.remove("prompt");
@@ -409,15 +419,16 @@ pub(super) fn request_from_compiled(compiled: &CompiledContext) -> AgentPromptRe
         CACHE_HISTORY_END_FIELD.to_string(),
         Value::from(compiled.history_end_index as u64),
     );
-    if let Ok(provenance_value) = serde_json::to_value(&compiled.provenance) {
-        payload.insert(PROVENANCE_FIELD.to_string(), provenance_value);
-    }
-    AgentPromptRequest {
+    payload.insert(
+        PROVENANCE_FIELD.to_string(),
+        compiled.serialized_provenance_value()?,
+    );
+    Ok(AgentPromptRequest {
         payload,
         messages: compiled.messages.clone(),
         tools: Vec::new(),
         accepts_images: compiled.accepts_images,
-    }
+    })
 }
 
 pub(super) fn attach_frozen_run_input_snapshot(

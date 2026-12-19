@@ -273,7 +273,7 @@ impl AgentRuntimeService {
             .or_else(|| prompt_snapshot.get("frozen_run_input_snapshot"))
             .cloned();
         let child_snapshot = attach_frozen_run_input_snapshot(
-            compiled.to_agent_prompt_snapshot(&profile.context),
+            compiled.to_agent_prompt_snapshot(&profile.context)?,
             inherited_frozen,
         )?;
         let child_snapshot_text =
@@ -293,7 +293,7 @@ impl AgentRuntimeService {
             )
             .await?;
 
-        let mut request = request_from_compiled(&compiled);
+        let mut request = request_from_compiled(&compiled)?;
         let prepared_tools = prepared_tools.with_prompt_tools(&request.tools)?;
         let tool_snapshot = prepared_tools.snapshot;
         let tool_turn = prepared_tools.turn;

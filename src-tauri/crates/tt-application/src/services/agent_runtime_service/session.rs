@@ -264,8 +264,8 @@ impl AgentRuntimeService {
                         accepts_images: dto.accepts_images.unwrap_or(false),
                     })
                     .await?;
-                let prompt_snapshot = compiled.to_agent_prompt_snapshot(&profile.context);
-                let request = request_from_compiled(&compiled);
+                let prompt_snapshot = compiled.to_agent_prompt_snapshot(&profile.context)?;
+                let request = request_from_compiled(&compiled)?;
                 let session_invocation = SessionInvocation::from_context_limits(
                     dto.session_id.clone(),
                     compiled.preset_name,

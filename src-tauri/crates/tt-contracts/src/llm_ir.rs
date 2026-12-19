@@ -226,6 +226,27 @@ pub fn extract_openai_tool_calls(value: Option<&Value>) -> Vec<CanonicalToolCall
         .collect()
 }
 
+/// Structured error & audit metadata carried on a canonical `role == "tool"` message.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CanonicalToolResultMeta {
+    pub is_error: bool,
+    pub error_code: Option<String>,
+    pub structured: Option<Value>,
+    pub resource_refs: Vec<String>,
+}
+
+impl CanonicalToolResultMeta {
+    pub fn is_empty(&self) -> bool {
+        !self.is_error
+            && self
+                .error_code
+                .as_deref()
+                .is_none_or(|code| code.trim().is_empty())
+            && self.structured.as_ref().is_none_or(Value::is_null)
+            && self.resource_refs.is_empty()
+    }
+}
+
 /// Canonical request message convertible losslessly to OpenAI wire shape.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanonicalMessage {
@@ -237,6 +258,7 @@ pub struct CanonicalMessage {
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<CanonicalToolCall>,
     pub tool_call_id: Option<String>,
+    pub tool_result: Option<CanonicalToolResultMeta>,
     pub native: Map<String, Value>,
     pub extra: Map<String, Value>,
 }
@@ -251,6 +273,7 @@ impl CanonicalMessage {
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            tool_result: None,
             native: Map::new(),
             extra: Map::new(),
         }
@@ -272,6 +295,28 @@ impl CanonicalMessage {
             .explicit_content
             .unwrap_or_else(|| CanonicalContentPart::encode_openai_content(self.parts));
         object.insert("content".to_string(), content);
+
+        if let Some(meta) = self.tool_result {
+            if meta.is_error {
+                object.insert("is_error".to_string(), Value::Bool(true));
+            }
+            if let Some(code) = meta
+                .error_code
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+            {
+                object.insert("error_code".to_string(), Value::String(code));
+            }
+            if let Some(structured) = meta.structured.filter(|value| !value.is_null()) {
+                object.insert("structured".to_string(), structured);
+            }
+            if !meta.resource_refs.is_empty() {
+                object.insert(
+                    "resource_refs".to_string(),
+                    Value::Array(meta.resource_refs.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
 
         if !self.tool_calls.is_empty() {
             object.insert(

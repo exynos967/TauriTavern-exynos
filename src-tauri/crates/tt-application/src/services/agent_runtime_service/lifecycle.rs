@@ -128,10 +128,10 @@ impl AgentRuntimeService {
                     })
                     .await?;
                 let snapshot = attach_frozen_run_input_snapshot(
-                    compiled.to_agent_prompt_snapshot(&resolved_profile.context),
+                    compiled.to_agent_prompt_snapshot(&resolved_profile.context)?,
                     dto.frozen_run_input_snapshot.take(),
                 )?;
-                let request = request_from_compiled(&compiled);
+                let request = request_from_compiled(&compiled)?;
                 (snapshot, request)
             }
         };

@@ -27,7 +27,9 @@ use crate::services::world_info_engine_service::{
     WorldInfoActivationRequest, WorldInfoActivationResult, WorldInfoEngineService,
 };
 use tt_contracts::context_compiler::CompilationMode;
-use tt_contracts::llm_ir::{CanonicalMessage, CanonicalRole, CanonicalToolCall};
+use tt_contracts::llm_ir::{
+    CanonicalMessage, CanonicalRole, CanonicalToolCall, CanonicalToolResultMeta,
+};
 use tt_contracts::observability::{
     PromptProvenanceDto, ProvenancePieceDto, ProvenanceSegmentKind, ProvenanceSourceKind,
 };
@@ -156,6 +158,17 @@ impl CompiledContext {
     /// Converts the compiled 3-segment context into a `ChatCompletionGenerateRequestDto`
     /// carrying session-scoped cache hints (`_tauritavern_cache_*`) and native provenance
     /// (`_tauritavern_provenance`) for `ChatCompletionService`.
+    /// Serializes `self.provenance` once for downstream chat completion, preview,
+    /// and Agent prompt snapshot payloads; fails fast instead of silently dropping provenance.
+    pub fn serialized_provenance_value(&self) -> Result<Value, ApplicationError> {
+        serde_json::to_value(&self.provenance).map_err(|err| {
+            ApplicationError::InternalError(format!(
+                "context_compiler.provenance_serialize_failed: failed to serialize prompt provenance for scope `{}`: {err}",
+                self.cache_scope
+            ))
+        })
+    }
+
     pub fn to_chat_completion_request_dto(
         &self,
         stream: bool,
@@ -178,13 +191,10 @@ impl CompiledContext {
             CACHE_HISTORY_END_FIELD.to_string(),
             Value::from(self.history_end_index as u64),
         );
-        let provenance_value = serde_json::to_value(&self.provenance).map_err(|err| {
-            ApplicationError::InternalError(format!(
-                "context_compiler.provenance_serialize_failed: failed to serialize prompt provenance for scope `{}`: {err}",
-                self.cache_scope
-            ))
-        })?;
-        payload.insert(PROVENANCE_FIELD.to_string(), provenance_value);
+        payload.insert(
+            PROVENANCE_FIELD.to_string(),
+            self.serialized_provenance_value()?,
+        );
         Ok(ChatCompletionGenerateRequestDto { payload })
     }
 
@@ -196,7 +206,11 @@ impl CompiledContext {
     }
 
     /// Serializes a self-contained prompt snapshot JSON for run workspace audit & resume.
-    pub fn to_agent_prompt_snapshot(&self, context_policy: &AgentContextPolicy) -> Value {
+    pub fn to_agent_prompt_snapshot(
+        &self,
+        context_policy: &AgentContextPolicy,
+    ) -> Result<Value, ApplicationError> {
+        let provenance = self.serialized_provenance_value()?;
         let activated_entries: Vec<Value> = self
             .world_info
             .static_constant_entries
@@ -212,7 +226,7 @@ impl CompiledContext {
                 })
             })
             .collect();
-        json!({
+        Ok(json!({
             "contextPolicy": context_policy,
             "messages": &self.messages,
             "generationParameters": &self.generation_parameters,
@@ -239,8 +253,8 @@ impl CompiledContext {
             },
             "activeWorldBooks": &self.active_world_books,
             "activatedWorldInfoRefs": self.world_info.activated_refs.iter().collect::<Vec<_>>(),
-            "provenance": &self.provenance,
-        })
+            "provenance": provenance,
+        }))
     }
 }
 
@@ -1848,6 +1862,7 @@ fn convert_chat_record_to_model_message(
 
     // First-class Tool result messages (`role == "tool"`).
     if explicit_role == Some("tool") {
+        let locator = format!("tool result at `{chat_locator}` index {message_index}");
         let call_id = obj
             .get("tool_call_id")
             .and_then(Value::as_str)
@@ -1855,22 +1870,80 @@ fn convert_chat_record_to_model_message(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 ApplicationError::ValidationError(format!(
-                    "context_compiler.invalid_tool_result: tool message at `{chat_locator}` index {message_index} is missing a non-empty `tool_call_id`"
+                    "context_compiler.invalid_tool_result: {locator} is missing a non-empty `tool_call_id`"
                 ))
             })?
             .to_owned();
-        let tool_id = match obj.get("name") {
-            None | Some(Value::Null) => ToolId::prompt("tool").expect("static valid tool id"),
-            Some(Value::String(raw)) if raw.trim().is_empty() => {
-                ToolId::prompt("tool").expect("static valid tool id")
+        let (tool_id, provider_metadata) = match obj.get("name") {
+            None | Some(Value::Null) => (
+                ToolId::prompt("tool").expect("static valid tool id"),
+                json!({ "omitToolName": true }),
+            ),
+            Some(Value::String(raw)) if raw.trim().is_empty() => (
+                ToolId::prompt("tool").expect("static valid tool id"),
+                json!({ "omitToolName": true }),
+            ),
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                (
+                    parse_required_tool_id(trimmed, &locator)?,
+                    json!({ "toolName": trimmed }),
+                )
             }
-            Some(Value::String(raw)) => parse_required_tool_id(
-                raw,
-                &format!("tool result at `{chat_locator}` index {message_index}"),
-            )?,
             Some(other) => {
                 return Err(ApplicationError::ValidationError(format!(
-                    "context_compiler.invalid_tool_name: tool result at `{chat_locator}` index {message_index} has non-string `name`: {other}"
+                    "context_compiler.invalid_tool_name: {locator} has non-string `name`: {other}"
+                )));
+            }
+        };
+        let is_error = match obj.get("is_error").or_else(|| obj.get("isError")) {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(ApplicationError::ValidationError(format!(
+                    "context_compiler.invalid_tool_result: {locator} has non-boolean `is_error`: {other}"
+                )));
+            }
+        };
+        let error_code = match obj.get("error_code").or_else(|| obj.get("errorCode")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Some(other) => {
+                return Err(ApplicationError::ValidationError(format!(
+                    "context_compiler.invalid_tool_result: {locator} has non-string `error_code`: {other}"
+                )));
+            }
+        };
+        let structured = obj
+            .get("structured")
+            .or_else(|| obj.get("structured_content"))
+            .or_else(|| obj.get("structuredContent"))
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let resource_refs = match obj.get("resource_refs").or_else(|| obj.get("resourceRefs")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(ref_idx, item)| {
+                    item.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .ok_or_else(|| {
+                            ApplicationError::ValidationError(format!(
+                                "context_compiler.invalid_tool_result: {locator} has invalid `resource_refs[{ref_idx}]`: expected non-empty string"
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(other) => {
+                return Err(ApplicationError::ValidationError(format!(
+                    "context_compiler.invalid_tool_result: {locator} has non-array `resource_refs`: {other}"
                 )));
             }
         };
@@ -1881,17 +1954,14 @@ fn convert_chat_record_to_model_message(
                     call_id,
                     tool_id,
                     content: rendered_mes,
-                    structured: Value::Null,
-                    is_error: obj
-                        .get("is_error")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    error_code: None,
-                    resource_refs: Vec::new(),
+                    structured,
+                    is_error,
+                    error_code,
+                    resource_refs,
                     images: Vec::new(),
                 },
             }],
-            provider_metadata: Value::Null,
+            provider_metadata,
         }));
     }
 
@@ -1988,6 +2058,42 @@ fn convert_chat_record_to_model_message(
     }))
 }
 
+fn tool_id_wire_name(tool_id: &ToolId) -> &str {
+    if tool_id.is_prompt() {
+        tool_id.native_name()
+    } else {
+        tool_id.as_str()
+    }
+}
+
+fn tool_result_wire_content(result: &AgentToolResult) -> String {
+    let base = if result.content.trim().is_empty() && !result.structured.is_null() {
+        serde_json::to_string(&result.structured).unwrap_or_else(|_| result.content.clone())
+    } else {
+        result.content.clone()
+    };
+    if !result.is_error {
+        return base;
+    }
+    let trimmed = base.trim();
+    if trimmed.starts_with("## Tool error") {
+        return base;
+    }
+    match (
+        result
+            .error_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        trimmed.is_empty(),
+    ) {
+        (Some(code), true) => format!("## Tool error ({code})"),
+        (Some(code), false) => format!("## Tool error ({code})\n\n{trimmed}"),
+        (None, true) => "## Tool error".to_string(),
+        (None, false) => format!("## Tool error\n\n{trimmed}"),
+    }
+}
+
 fn agent_message_to_openai_value(message: &AgentModelMessage) -> Value {
     let role = CanonicalRole::from(message.role);
     let mut canonical = CanonicalMessage::new(role);
@@ -2011,7 +2117,31 @@ fn agent_message_to_openai_value(message: &AgentModelMessage) -> Value {
             }
             AgentModelContentPart::ToolResult { result } => {
                 canonical.tool_call_id = Some(result.call_id.clone());
-                texts.push(result.content.clone());
+                let explicit_name = message
+                    .provider_metadata
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let omit_name = message
+                    .provider_metadata
+                    .get("omitToolName")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                canonical.name = explicit_name.or_else(|| {
+                    (!omit_name).then(|| tool_id_wire_name(&result.tool_id).to_owned())
+                });
+                let meta = CanonicalToolResultMeta {
+                    is_error: result.is_error,
+                    error_code: result.error_code.clone(),
+                    structured: (!result.structured.is_null()).then(|| result.structured.clone()),
+                    resource_refs: result.resource_refs.clone(),
+                };
+                if !meta.is_empty() {
+                    canonical.tool_result = Some(meta);
+                }
+                texts.push(tool_result_wire_content(result));
             }
             _ => {}
         }
@@ -2036,7 +2166,7 @@ fn message_plain_text(message: &AgentModelMessage) -> String {
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(&result.content);
+                out.push_str(&tool_result_wire_content(result));
             }
             AgentModelContentPart::ToolCall { call } => {
                 if !out.is_empty() {

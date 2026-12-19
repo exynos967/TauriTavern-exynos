@@ -143,7 +143,11 @@ pub(in crate::services::agent_tools) async fn list_catalog(
         .iter()
         .map(|item| item.entry_ref.clone())
         .collect::<Vec<_>>();
-    let structured = serde_json::to_value(&page).unwrap_or_else(|_| json!({}));
+    let structured = serde_json::to_value(&page).map_err(|err| {
+        ToolStepError::Fatal(ApplicationError::InternalError(format!(
+            "worldinfo.list_catalog failed to serialize catalog page: {err}"
+        )))
+    })?;
     let mut result = AgentToolResult::ok(call, content, structured);
     result.resource_refs = resource_refs;
     Ok((result, AgentToolEffect::None))
@@ -245,7 +249,7 @@ pub(in crate::services::agent_tools) async fn search(
             other => ToolStepError::Fatal(other),
         })?;
 
-    let content = if found.hits.is_empty() {
+    let mut content = if found.hits.is_empty() {
         format!("No World Info entries matched `{}`.", found.query)
     } else {
         let mut out = format!(
@@ -271,13 +275,23 @@ pub(in crate::services::agent_tools) async fn search(
         }
         out
     };
+    if !found.diagnostics.is_empty() {
+        content.push_str("\n\nRecall diagnostics:");
+        for diag in &found.diagnostics {
+            content.push_str(&format!("\n- {diag}"));
+        }
+    }
 
     let resource_refs = found
         .hits
         .iter()
         .map(|h| h.entry_ref.clone())
         .collect::<Vec<_>>();
-    let structured = serde_json::to_value(&found).unwrap_or_else(|_| json!({}));
+    let structured = serde_json::to_value(&found).map_err(|err| {
+        ToolStepError::Fatal(ApplicationError::InternalError(format!(
+            "worldinfo.search failed to serialize search result: {err}"
+        )))
+    })?;
     let mut result = AgentToolResult::ok(call, content, structured);
     result.resource_refs = resource_refs;
     Ok((result, AgentToolEffect::None))

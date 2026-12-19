@@ -149,17 +149,27 @@ pub(super) fn convert_messages(
             }
             "tool" => {
                 if let Some(tool_use_id) = message_tool_call_id(message) {
+                    let mut tool_result = serde_json::Map::new();
+                    tool_result
+                        .insert("type".to_string(), Value::String("tool_result".to_string()));
+                    tool_result.insert("tool_use_id".to_string(), Value::String(tool_use_id));
+                    tool_result.insert(
+                        "content".to_string(),
+                        if message.get("content").is_some_and(Value::is_array) {
+                            Value::Array(convert_message_content_to_claude_blocks(
+                                message.get("content"),
+                                None,
+                            )?)
+                        } else {
+                            Value::String(message_tool_result_text(message))
+                        },
+                    );
+                    if message.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        tool_result.insert("is_error".to_string(), Value::Bool(true));
+                    }
                     converted.push(json!({
                         "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": tool_use_id,
-                            "content": if message.get("content").is_some_and(Value::is_array) {
-                                Value::Array(convert_message_content_to_claude_blocks(message.get("content"), None)?)
-                            } else {
-                                Value::String(message_tool_result_text(message))
-                            },
-                        }],
+                        "content": [Value::Object(tool_result)],
                     }));
                 } else {
                     let blocks =

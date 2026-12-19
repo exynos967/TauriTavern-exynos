@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -184,6 +184,9 @@ pub struct WorldInfoEngineService {
     embedding_service: Arc<EmbeddingService>,
     database_service: Arc<DatabaseService>,
     tokenization_service: Arc<TokenizationService>,
+    /// Books whose SQLite mutations succeeded while `tt_worldinfo_graph` sync failed.
+    /// Graph recall fails fast for stale books until `sync_book_graph` succeeds.
+    stale_graph_books: Mutex<HashSet<String>>,
 }
 
 impl WorldInfoEngineService {
@@ -200,7 +203,66 @@ impl WorldInfoEngineService {
             embedding_service,
             database_service,
             tokenization_service,
+            stale_graph_books: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn mark_graph_book_stale(&self, book_name: &str) {
+        let mut stale = self
+            .stale_graph_books
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stale.insert(book_name.to_owned());
+    }
+
+    fn clear_graph_book_stale(&self, book_name: &str) {
+        let mut stale = self
+            .stale_graph_books
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stale.remove(book_name);
+    }
+
+    fn stale_graph_books_in(&self, books: &[String]) -> Vec<String> {
+        let stale = self
+            .stale_graph_books
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut matched: Vec<String> = books
+            .iter()
+            .filter(|book| stale.contains(book.as_str()))
+            .cloned()
+            .collect();
+        matched.sort();
+        matched.dedup();
+        matched
+    }
+
+    fn ensure_graph_books_not_stale(&self, books: &[String]) -> Result<(), ApplicationError> {
+        let stale = self.stale_graph_books_in(books);
+        if stale.is_empty() {
+            return Ok(());
+        }
+        Err(ApplicationError::InternalError(format!(
+            "WorldInfo graph index `{WORLDINFO_GRAPH_NAMESPACE}` is stale for book(s) [{}] after a failed sync; re-run sync_book_graph before using Graph recall",
+            stale.join(", ")
+        )))
+    }
+
+    async fn sync_book_graph_after_mutation(
+        &self,
+        book_name: &str,
+        operation: &str,
+    ) -> Result<(), ApplicationError> {
+        self.sync_book_graph(book_name)
+            .await
+            .map(|_| ())
+            .map_err(|err| {
+                self.mark_graph_book_stale(book_name);
+                ApplicationError::InternalError(format!(
+                    "WorldInfo `{operation}` persisted to SQLite for book `{book_name}`, but graph index sync for `{WORLDINFO_GRAPH_NAMESPACE}` failed (book marked stale; re-run sync_book_graph): {err}"
+                ))
+            })
     }
 
     // =========================================================================
@@ -234,7 +296,8 @@ impl WorldInfoEngineService {
             .world_info_repository
             .upsert_entry(book_name, entry)
             .await?;
-        let _ = self.sync_book_graph(book_name).await;
+        self.sync_book_graph_after_mutation(book_name, "upsert_entry")
+            .await?;
         Ok(saved)
     }
 
@@ -247,7 +310,8 @@ impl WorldInfoEngineService {
             .world_info_repository
             .upsert_entries_batch(book_name, entries)
             .await?;
-        let _ = self.sync_book_graph(book_name).await;
+        self.sync_book_graph_after_mutation(book_name, "upsert_entries_batch")
+            .await?;
         Ok(saved)
     }
 
@@ -261,7 +325,29 @@ impl WorldInfoEngineService {
             .delete_entries(book_name, uids)
             .await?;
         if removed > 0 {
-            let _ = self.sync_book_graph(book_name).await;
+            if let Err(err) = self.ensure_worldinfo_graph_open().await {
+                self.mark_graph_book_stale(book_name);
+                return Err(ApplicationError::InternalError(format!(
+                    "WorldInfo `delete_entries` persisted to SQLite for book `{book_name}`, but opening `{WORLDINFO_GRAPH_NAMESPACE}` failed (book marked stale; re-run sync_book_graph): {err}"
+                )));
+            }
+            for &uid in uids {
+                let node_id = entry_graph_node_id(book_name, uid);
+                match self
+                    .execute_graph_op(DatabaseOperation::Delete { id: node_id })
+                    .await
+                {
+                    Ok(_) | Err(ApplicationError::NotFound(_)) => {}
+                    Err(err) => {
+                        self.mark_graph_book_stale(book_name);
+                        return Err(ApplicationError::InternalError(format!(
+                            "WorldInfo `delete_entries` persisted to SQLite for book `{book_name}`, but deleting node {node_id} ({book_name}#{uid}) in `{WORLDINFO_GRAPH_NAMESPACE}` failed (book marked stale; re-run sync_book_graph): {err}"
+                        )));
+                    }
+                }
+            }
+            self.sync_book_graph_after_mutation(book_name, "delete_entries")
+                .await?;
         }
         Ok(removed)
     }
@@ -381,6 +467,19 @@ impl WorldInfoEngineService {
     /// Rebuilds the deterministic entity-relation edges for `book_name` inside the reserved
     /// TriviumDB namespace `tt_worldinfo_graph`.
     pub async fn sync_book_graph(&self, book_name: &str) -> Result<usize, ApplicationError> {
+        match self.sync_book_graph_inner(book_name).await {
+            Ok(edge_count) => {
+                self.clear_graph_book_stale(book_name);
+                Ok(edge_count)
+            }
+            Err(err) => {
+                self.mark_graph_book_stale(book_name);
+                Err(err)
+            }
+        }
+    }
+
+    async fn sync_book_graph_inner(&self, book_name: &str) -> Result<usize, ApplicationError> {
         self.ensure_worldinfo_graph_open().await?;
         let entries = self.world_info_repository.list_entries(book_name).await?;
         let active: Vec<&WorldEntry> = entries.iter().filter(|e| !e.disabled).collect();
@@ -527,9 +626,11 @@ impl WorldInfoEngineService {
         query_text: &str,
         top_k: usize,
         min_score: f32,
+        diagnostics: &mut Vec<String>,
     ) -> Result<Vec<(String, i64, f32)>, ApplicationError> {
         let ctx = EmbeddingSourceContext::local_default(local_model);
         let mut indexed_books = Vec::new();
+        let mut unindexed_books = Vec::new();
         for book in books {
             let collection = vector_collection_id(book);
             let scope = ctx.scope(&collection);
@@ -537,7 +638,9 @@ impl WorldInfoEngineService {
                 Ok(hashes) if !hashes.is_empty() => {
                     indexed_books.push((book.clone(), collection, scope));
                 }
-                Ok(_) | Err(DomainError::NotFound(_)) => {}
+                Ok(_) | Err(DomainError::NotFound(_)) => {
+                    unindexed_books.push(book.clone());
+                }
                 Err(err) => {
                     return Err(ApplicationError::InternalError(format!(
                         "WorldInfo vector index hash lookup failed for book `{book}` (collection `{collection}`): {err}"
@@ -546,7 +649,17 @@ impl WorldInfoEngineService {
             }
         }
         if indexed_books.is_empty() {
+            diagnostics.push(format!(
+                "vector: skipped (no indexed vectors in worldinfo-v1.redb for books [{}])",
+                unindexed_books.join(", ")
+            ));
             return Ok(Vec::new());
+        }
+        if !unindexed_books.is_empty() {
+            diagnostics.push(format!(
+                "vector: unindexed books [{}] skipped in worldinfo-v1.redb",
+                unindexed_books.join(", ")
+            ));
         }
 
         let mut vecs = self
@@ -574,7 +687,12 @@ impl WorldInfoEngineService {
                 .await
             {
                 Ok(matches) => matches,
-                Err(DomainError::NotFound(_)) => continue,
+                Err(DomainError::NotFound(_)) => {
+                    diagnostics.push(format!(
+                        "vector: collection `{collection}` for book `{book}` not found during query"
+                    ));
+                    continue;
+                }
                 Err(err) => {
                     return Err(ApplicationError::InternalError(format!(
                         "WorldInfo vector query failed for book `{book}` (collection `{collection}`): {err}"
@@ -594,15 +712,23 @@ impl WorldInfoEngineService {
     async fn expand_graph_neighbors(
         &self,
         seeds: &[(String, i64, u64)],
+        target_books: &[String],
         max_depth: usize,
         min_edge_weight: f32,
+        diagnostics: &mut Vec<String>,
     ) -> Result<Vec<(u64, f32)>, ApplicationError> {
+        self.ensure_graph_books_not_stale(target_books)?;
+        if seeds.is_empty() {
+            diagnostics.push("graph: skipped (no seed hits from prior recall stages)".to_string());
+            return Ok(Vec::new());
+        }
         self.ensure_worldinfo_graph_open().await.map_err(|err| {
             ApplicationError::InternalError(format!(
                 "WorldInfo graph open failed for namespace `{WORLDINFO_GRAPH_NAMESPACE}`: {err}"
             ))
         })?;
         let mut weights = HashMap::<u64, f32>::new();
+        let mut missing_nodes = Vec::<String>::new();
         for (book, uid, seed_node) in seeds {
             let op = DatabaseOperation::Subgraph {
                 id: *seed_node,
@@ -628,7 +754,9 @@ impl WorldInfoEngineService {
                     }
                 }
                 Err(ApplicationError::NotFound(_)) => {
-                    // Unindexed graph node for this seed is a valid empty neighborhood.
+                    // Unindexed graph node for this seed is a valid empty neighborhood; record
+                    // it in diagnostics so callers and RequestInspector can see why graph recall skipped it.
+                    missing_nodes.push(format!("{book}#{uid}"));
                 }
                 Ok(other) => {
                     return Err(ApplicationError::InternalError(format!(
@@ -641,6 +769,13 @@ impl WorldInfoEngineService {
                     )));
                 }
             }
+        }
+        if !missing_nodes.is_empty() {
+            diagnostics.push(format!(
+                "graph: {} seed node(s) not indexed in `{WORLDINFO_GRAPH_NAMESPACE}` ([{}])",
+                missing_nodes.len(),
+                missing_nodes.join(", ")
+            ));
         }
         Ok(weights.into_iter().collect())
     }
@@ -784,7 +919,11 @@ impl WorldInfoEngineService {
         // Path 2: SQLite FTS5 Trigram (+ short-query INSTR fallback)
         // ---------------------------------------------------------------------
         let mut rrf_scores = HashMap::<usize, f32>::new();
-        if request.enable_fts && !query_text.is_empty() {
+        if !request.enable_fts {
+            diagnostics.push("fts: disabled".to_string());
+        } else if query_text.is_empty() {
+            diagnostics.push("fts: skipped (empty query text)".to_string());
+        } else {
             let fts_hits = self
                 .world_info_repository
                 .search_entries_fts(&query_text, Some(&unique_book_names), false, 30)
@@ -814,7 +953,13 @@ impl WorldInfoEngineService {
         // ---------------------------------------------------------------------
         // Path 3: Isolated Vector Semantic Search (`worldinfo-v1.redb`)
         // ---------------------------------------------------------------------
-        if request.enable_vector && !query_text.is_empty() && request.vector_top_k > 0 {
+        if !request.enable_vector {
+            diagnostics.push("vector: disabled".to_string());
+        } else if query_text.is_empty() {
+            diagnostics.push("vector: skipped (empty query text)".to_string());
+        } else if request.vector_top_k == 0 {
+            diagnostics.push("vector: skipped (vector_top_k=0)".to_string());
+        } else {
             let vector_hits = self
                 .query_vector_books(
                     &unique_book_names,
@@ -822,6 +967,7 @@ impl WorldInfoEngineService {
                     &query_text,
                     request.vector_top_k,
                     request.vector_threshold,
+                    &mut diagnostics,
                 )
                 .await?;
             let mut all_matches = Vec::<(usize, f32)>::new();
@@ -846,7 +992,19 @@ impl WorldInfoEngineService {
         // ---------------------------------------------------------------------
         // Path 4: TriviumDB Entity-Relation Multi-Hop Expansion (`tt_worldinfo_graph`)
         // ---------------------------------------------------------------------
-        if request.enable_graph && !seed_indices.is_empty() && request.graph_max_depth > 0 {
+        if !request.enable_graph {
+            let stale_books = self.stale_graph_books_in(&unique_book_names);
+            if stale_books.is_empty() {
+                diagnostics.push("graph: disabled".to_string());
+            } else {
+                diagnostics.push(format!(
+                    "graph: disabled (stale books pending sync: [{}])",
+                    stale_books.join(", ")
+                ));
+            }
+        } else if request.graph_max_depth == 0 {
+            diagnostics.push("graph: skipped (graph_max_depth=0)".to_string());
+        } else {
             let graph_seeds: Vec<(String, i64, u64)> = seed_indices
                 .iter()
                 .take(8)
@@ -862,8 +1020,10 @@ impl WorldInfoEngineService {
             let neighbor_weights = self
                 .expand_graph_neighbors(
                     &graph_seeds,
+                    &unique_book_names,
                     request.graph_max_depth.clamp(1, 2),
                     request.graph_min_edge_weight,
+                    &mut diagnostics,
                 )
                 .await?;
             let mut graph_scores = HashMap::<usize, f32>::new();
@@ -1307,7 +1467,7 @@ impl WorldInfoEngineService {
             return Ok(WorldSearchResult {
                 query: query.to_owned(),
                 hits: Vec::new(),
-                diagnostics: Vec::new(),
+                diagnostics: vec!["worldinfo: no target books available".to_string()],
             });
         }
 
@@ -1315,6 +1475,16 @@ impl WorldInfoEngineService {
             .world_info_repository
             .list_entries_for_books(&target_books)
             .await?;
+        if entries.is_empty() {
+            return Ok(WorldSearchResult {
+                query: query.to_owned(),
+                hits: Vec::new(),
+                diagnostics: vec![format!(
+                    "worldinfo: no entries found in books [{}]",
+                    target_books.join(", ")
+                )],
+            });
+        }
         let by_key: HashMap<(String, i64), usize> = entries
             .iter()
             .enumerate()
@@ -1328,7 +1498,7 @@ impl WorldInfoEngineService {
 
         let mut scores = HashMap::<usize, f32>::new();
         let mut sources = HashMap::<usize, Vec<WorldInfoRecallSource>>::new();
-        let diagnostics = Vec::<String>::new();
+        let mut diagnostics = Vec::<String>::new();
         let mut seeds = Vec::<usize>::new();
 
         // 1. Keyword mode (exact key / comment / content match).
@@ -1364,6 +1534,8 @@ impl WorldInfoEngineService {
                     seeds.push(idx);
                 }
             }
+        } else {
+            diagnostics.push("keyword: disabled".to_string());
         }
 
         // 2. FTS5 mode.
@@ -1387,12 +1559,21 @@ impl WorldInfoEngineService {
                     }
                 }
             }
+        } else {
+            diagnostics.push("fts: disabled".to_string());
         }
 
         // 3. Vector mode (`worldinfo-v1.redb`).
         if active_modes.contains(&WorldInfoSearchMode::Vector) {
             let vector_hits = self
-                .query_vector_books(&target_books, local_model, query, top_k, f32::NEG_INFINITY)
+                .query_vector_books(
+                    &target_books,
+                    local_model,
+                    query,
+                    top_k,
+                    f32::NEG_INFINITY,
+                    &mut diagnostics,
+                )
                 .await?;
             let mut matches = Vec::<(usize, f32)>::new();
             for (book, uid, score) in vector_hits {
@@ -1407,10 +1588,12 @@ impl WorldInfoEngineService {
                     seeds.push(idx);
                 }
             }
+        } else {
+            diagnostics.push("vector: disabled".to_string());
         }
 
         // 4. Graph expansion mode (`tt_worldinfo_graph`).
-        if active_modes.contains(&WorldInfoSearchMode::Graph) && !seeds.is_empty() {
+        if active_modes.contains(&WorldInfoSearchMode::Graph) {
             let graph_seeds: Vec<(String, i64, u64)> = seeds
                 .iter()
                 .map(|&seed_idx| {
@@ -1423,7 +1606,13 @@ impl WorldInfoEngineService {
                 })
                 .collect();
             let neighbor_weights = self
-                .expand_graph_neighbors(&graph_seeds, 1, f32::NEG_INFINITY)
+                .expand_graph_neighbors(
+                    &graph_seeds,
+                    &target_books,
+                    1,
+                    f32::NEG_INFINITY,
+                    &mut diagnostics,
+                )
                 .await?;
             let mut graph_scores = HashMap::<usize, f32>::new();
             for (nid, weight) in neighbor_weights {
@@ -1438,6 +1627,16 @@ impl WorldInfoEngineService {
             for (rank, (idx, _)) in ranked.into_iter().take(top_k).enumerate() {
                 *scores.entry(idx).or_insert(0.0) += 0.9 / (RRF_K + (rank + 1) as f32);
                 push_unique_source(&mut sources, idx, WorldInfoRecallSource::Graph);
+            }
+        } else {
+            let stale_books = self.stale_graph_books_in(&target_books);
+            if stale_books.is_empty() {
+                diagnostics.push("graph: disabled".to_string());
+            } else {
+                diagnostics.push(format!(
+                    "graph: disabled (stale books pending sync: [{}])",
+                    stale_books.join(", ")
+                ));
             }
         }
 
@@ -1850,6 +2049,7 @@ fn clone_graph_op(op: &DatabaseOperation) -> DatabaseOperation {
             labels: labels.clone(),
             direction: *direction,
         },
+        DatabaseOperation::Delete { id } => DatabaseOperation::Delete { id: *id },
         DatabaseOperation::Flush => DatabaseOperation::Flush,
         _ => DatabaseOperation::Stats,
     }

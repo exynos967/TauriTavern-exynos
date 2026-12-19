@@ -2564,8 +2564,624 @@ async fn context_compiler_and_worldinfo_fail_fast_on_preset_tool_id_and_recall_e
 
     let graph_not_found_engine =
         make_engine(VectorFaultMode::OkEmpty, GraphFaultMode::NotFoundNode);
-    graph_not_found_engine
+    let act_diag = graph_not_found_engine
         .activate_for_context(&make_wi_req(true, true), &macros)
         .await
         .expect("empty vector index and absent graph node succeed cleanly");
+    assert!(
+        act_diag
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("vector: skipped") && d.contains(book)),
+        "expected vector skip diagnostic in activate_for_context: {:?}",
+        act_diag.trace.diagnostics
+    );
+    assert!(
+        act_diag
+            .trace
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("not indexed in `tt_worldinfo_graph`")),
+        "expected missing graph node diagnostic in activate_for_context: {:?}",
+        act_diag.trace.diagnostics
+    );
+}
+
+#[tokio::test]
+async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_sync_diagnostics() {
+    use std::sync::atomic::AtomicBool;
+    use tt_application::services::world_info_engine_service::WorldInfoActivationRequest;
+    use tt_contracts::database::{DatabaseOperation, DatabaseRequest, DatabaseResponse};
+    use tt_contracts::world_info::WorldInfoSearchMode;
+    use tt_domain::macro_engine::MacroEngine;
+    use tt_domain::models::world_info::matcher::GreenLightScanContext;
+    use tt_ports::database::DatabaseBackend;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingModel, VectorMatch, VectorRecord, VectorRepository, VectorScope,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let char_name = "Alice";
+    let chat_file = "tool_wire_fidelity.jsonl";
+    save_test_character(&fixture.character_repository, char_name, "", json!({})).await;
+
+    // -------------------------------------------------------------------------
+    // 1. Lossless ToolResult OpenAI + Claude wire mapping & malformed metadata rejection
+    // -------------------------------------------------------------------------
+    let mut asst_calls = ChatMessage::character(char_name, "Checking lore and stats.");
+    asst_calls.additional.insert(
+        "tool_calls".to_string(),
+        json!([
+            {
+                "id": "call_err",
+                "type": "function",
+                "function": { "name": "worldinfo.search", "arguments": "{\"query\":\"citadel\"}" }
+            },
+            {
+                "id": "call_ok",
+                "type": "function",
+                "function": { "name": "lookup", "arguments": "{\"key\":\"stats\"}" }
+            }
+        ]),
+    );
+    let mut err_tool_msg = ChatMessage::character(char_name, "Book is locked");
+    err_tool_msg
+        .additional
+        .insert("role".to_string(), json!("tool"));
+    err_tool_msg.is_system = true;
+    err_tool_msg
+        .additional
+        .insert("tool_call_id".to_string(), json!("call_err"));
+    err_tool_msg
+        .additional
+        .insert("name".to_string(), json!("worldinfo.search"));
+    err_tool_msg
+        .additional
+        .insert("is_error".to_string(), json!(true));
+    err_tool_msg
+        .additional
+        .insert("error_code".to_string(), json!("worldinfo.book_locked"));
+    err_tool_msg.additional.insert(
+        "structured".to_string(),
+        json!({ "book": "Lore", "retryable": false }),
+    );
+    err_tool_msg
+        .additional
+        .insert("resource_refs".to_string(), json!(["worldinfo:Lore#7"]));
+
+    let mut ok_structured_msg = ChatMessage::character(char_name, "");
+    ok_structured_msg
+        .additional
+        .insert("role".to_string(), json!("tool"));
+    ok_structured_msg.is_system = true;
+    ok_structured_msg
+        .additional
+        .insert("tool_call_id".to_string(), json!("call_ok"));
+    ok_structured_msg
+        .additional
+        .insert("name".to_string(), json!("lookup"));
+    ok_structured_msg.additional.insert(
+        "structured".to_string(),
+        json!({ "hp": 88, "zone": "citadel" }),
+    );
+    ok_structured_msg
+        .additional
+        .insert("resource_refs".to_string(), json!(["state:sheet"]));
+
+    save_test_chat(
+        &fixture.chat_repository,
+        char_name,
+        chat_file,
+        vec![
+            ChatMessage::user("Traveler", "Check citadel lore"),
+            asst_calls,
+            err_tool_msg,
+            ok_structured_msg,
+        ],
+    )
+    .await;
+
+    let compile_req = |file: &str| CompileChatContextRequest {
+        chat_ref: AgentChatRef::Character {
+            character_id: char_name.to_string(),
+            file_name: file.to_string(),
+        },
+        stable_chat_id: "stable-tool-wire".to_string(),
+        generation_type: "normal".to_string(),
+        compilation_mode: CompilationMode::Standard,
+        read_only_preview: true,
+        preset_name: None,
+        inline_preset: None,
+        connection_ref: None,
+        model_id: None,
+        user_name: Some("Traveler".to_string()),
+        persona_description: None,
+        extra_world_books: Vec::new(),
+        agent_system_prompt: None,
+        agent_task_prompt: None,
+        cache_scope_suffix: None,
+        up_to_message_count: None,
+        world_info_budget_pct: None,
+        world_info_hard_token_cap: Some(512),
+        include_world_info: false,
+    };
+
+    let compiled = fixture
+        .context_compiler
+        .compile_chat_context(compile_req(chat_file))
+        .await
+        .expect("compile chat with rich tool results");
+    let wire_dto = compiled
+        .to_chat_completion_request_dto(false)
+        .expect("build wire dto");
+    let wire_msgs = wire_dto.payload["messages"]
+        .as_array()
+        .expect("wire messages array");
+    let err_wire = wire_msgs
+        .iter()
+        .find(|m| m.get("tool_call_id").and_then(Value::as_str) == Some("call_err"))
+        .expect("error tool message present on OpenAI wire");
+    assert_eq!(err_wire["role"], json!("tool"));
+    assert_eq!(err_wire["name"], json!("worldinfo.search"));
+    assert_eq!(err_wire["is_error"], json!(true));
+    assert_eq!(err_wire["error_code"], json!("worldinfo.book_locked"));
+    assert_eq!(
+        err_wire["structured"],
+        json!({ "book": "Lore", "retryable": false })
+    );
+    assert_eq!(err_wire["resource_refs"], json!(["worldinfo:Lore#7"]));
+    let err_content = err_wire["content"].as_str().expect("error content string");
+    assert!(
+        err_content.contains("## Tool error (worldinfo.book_locked)")
+            && err_content.contains("Book is locked"),
+        "expected structured error banner in content, got: {err_content}"
+    );
+
+    let ok_wire = wire_msgs
+        .iter()
+        .find(|m| m.get("tool_call_id").and_then(Value::as_str) == Some("call_ok"))
+        .expect("structured tool message present on OpenAI wire");
+    assert_eq!(ok_wire["name"], json!("lookup"));
+    assert!(ok_wire.get("is_error").is_none());
+    assert_eq!(
+        ok_wire["structured"],
+        json!({ "hp": 88, "zone": "citadel" })
+    );
+    assert_eq!(ok_wire["resource_refs"], json!(["state:sheet"]));
+    let ok_content = ok_wire["content"]
+        .as_str()
+        .expect("structured fallback content string");
+    assert!(
+        ok_content.contains("\"hp\":88") && ok_content.contains("\"zone\":\"citadel\""),
+        "empty-text structured tool result must expose JSON text on wire: {ok_content}"
+    );
+
+    // Invalid tool result metadata type fails fast instead of silently defaulting.
+    let bad_meta_file = "bad_tool_meta.jsonl";
+    let mut bad_meta_msg = ChatMessage::character(char_name, "boom");
+    bad_meta_msg
+        .additional
+        .insert("role".to_string(), json!("tool"));
+    bad_meta_msg.is_system = true;
+    bad_meta_msg
+        .additional
+        .insert("tool_call_id".to_string(), json!("call_bad_meta"));
+    bad_meta_msg
+        .additional
+        .insert("is_error".to_string(), json!("not-a-bool"));
+    save_test_chat(
+        &fixture.chat_repository,
+        char_name,
+        bad_meta_file,
+        vec![bad_meta_msg],
+    )
+    .await;
+    let bad_meta_err = fixture
+        .context_compiler
+        .compile_chat_context(compile_req(bad_meta_file))
+        .await
+        .expect_err("non-boolean is_error must fail fast");
+    assert!(
+        bad_meta_err.to_string().contains("is_error")
+            && bad_meta_err.to_string().contains(bad_meta_file),
+        "expected is_error locator, got: {bad_meta_err}"
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Downstream provenance fail-fast + Claude is_error forwarding
+    // -------------------------------------------------------------------------
+    let secret_repo = Arc::new(SqliteSecretRepository::new(Arc::clone(
+        &fixture.sqlite_library,
+    )));
+    let mut secrets = Secrets::new();
+    secrets.write_secret(
+        "api_key_openai".to_string(),
+        "sk-prov-test".to_string(),
+        "openai-test".to_string(),
+    );
+    secrets.write_secret(
+        "api_key_claude".to_string(),
+        "sk-ant-test".to_string(),
+        "claude-test".to_string(),
+    );
+    secret_repo.save(&secrets).await.expect("save test secrets");
+
+    let recording_repo = Arc::new(RecordingChatCompletionRepo::new());
+    let generation_runtime = Arc::new(GenerationRuntime::new(None, false));
+    let ios_policy = tt_domain::ios_policy::resolve_ios_policy_activation_report(
+        tt_domain::ios_policy::IosPolicyScope::Ignored,
+        None,
+        None,
+    )
+    .expect("ios policy");
+    let chat_completion_service = ChatCompletionService::new(
+        recording_repo,
+        secret_repo,
+        fixture.settings_repository.clone(),
+        Arc::new(SqlitePromptCacheRepository::new(Arc::clone(
+            &fixture.sqlite_library,
+        ))),
+        generation_runtime,
+        ios_policy,
+    );
+
+    // 2a. Valid compiled DTO previews cleanly for Claude and forwards `is_error: true` on tool_result.
+    let mut claude_dto = wire_dto.clone();
+    claude_dto
+        .payload
+        .insert("chat_completion_source".to_string(), json!("claude"));
+    claude_dto
+        .payload
+        .insert("model".to_string(), json!("claude-3-5-sonnet-20241022"));
+    let claude_preview = chat_completion_service
+        .preview_request(claude_dto)
+        .await
+        .expect("claude preview with valid provenance succeeds");
+    let claude_msgs = claude_preview.payload["messages"]
+        .as_array()
+        .expect("claude messages array");
+    let has_claude_error_block = claude_msgs.iter().any(|msg| {
+        msg.get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks.iter().any(|b| {
+                    b.get("type").and_then(Value::as_str) == Some("tool_result")
+                        && b.get("tool_use_id").and_then(Value::as_str) == Some("call_err")
+                        && b.get("is_error").and_then(Value::as_bool) == Some(true)
+                })
+            })
+    });
+    assert!(
+        has_claude_error_block,
+        "Claude tool_result block must preserve is_error=true: {:?}",
+        claude_msgs
+    );
+
+    // 2b. Malformed `_tauritavern_provenance` fails fast instead of silently becoming None.
+    let mut malformed_prov_dto = wire_dto.clone();
+    malformed_prov_dto
+        .payload
+        .insert("model".to_string(), json!("gpt-4o"));
+    malformed_prov_dto.payload.insert(
+        "_tauritavern_provenance".to_string(),
+        json!({ "broken": 123 }),
+    );
+    let malformed_err = chat_completion_service
+        .preview_request(malformed_prov_dto)
+        .await
+        .expect_err("malformed _tauritavern_provenance must fail fast");
+    assert!(
+        matches!(&malformed_err, ApplicationError::ValidationError(msg) if msg.contains("chat_completion.invalid_provenance")),
+        "expected chat_completion.invalid_provenance ValidationError, got: {malformed_err:?}"
+    );
+
+    // 2c. Explicit missing or null `_tauritavern_provenance` remains valid.
+    let mut null_prov_dto = wire_dto;
+    null_prov_dto
+        .payload
+        .insert("model".to_string(), json!("gpt-4o"));
+    null_prov_dto
+        .payload
+        .insert("_tauritavern_provenance".to_string(), Value::Null);
+    chat_completion_service
+        .preview_request(null_prov_dto)
+        .await
+        .expect("explicit null provenance remains allowed");
+
+    // -------------------------------------------------------------------------
+    // 3. WorldInfo CRUD graph sync fail-fast + stale tracking + unified search diagnostics
+    // -------------------------------------------------------------------------
+    struct SwitchableGraphBackend {
+        fail_writes: Arc<AtomicBool>,
+        not_found_subgraph: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl DatabaseBackend for SwitchableGraphBackend {
+        async fn execute(&self, request: DatabaseRequest) -> Result<DatabaseResponse, DomainError> {
+            match request {
+                DatabaseRequest::Open { .. } => Ok(DatabaseResponse::Unit),
+                DatabaseRequest::Execute { operation, .. } => match *operation {
+                    DatabaseOperation::Upsert { .. }
+                    | DatabaseOperation::Link { .. }
+                    | DatabaseOperation::Delete { .. } => {
+                        if self.fail_writes.load(Ordering::SeqCst) {
+                            Err(DomainError::InternalError(
+                                "triviumdb write unavailable".to_string(),
+                            ))
+                        } else {
+                            Ok(DatabaseResponse::Unit)
+                        }
+                    }
+                    DatabaseOperation::Subgraph { .. } => {
+                        if self.not_found_subgraph.load(Ordering::SeqCst) {
+                            Err(DomainError::NotFound("graph node missing".to_string()))
+                        } else {
+                            Ok(DatabaseResponse::Subgraph(
+                                tt_contracts::database::Subgraph {
+                                    nodes: Vec::new(),
+                                    edges: Vec::new(),
+                                },
+                            ))
+                        }
+                    }
+                    _ => Ok(DatabaseResponse::Unit),
+                },
+                _ => Ok(DatabaseResponse::Unit),
+            }
+        }
+    }
+
+    struct EmptyVectorRepo;
+
+    #[async_trait]
+    impl VectorRepository for EmptyVectorRepo {
+        async fn list_hashes(&self, _: &VectorScope) -> Result<Vec<i64>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn upsert(&self, _: &VectorScope, _: Vec<VectorRecord>) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn delete_hashes(&self, _: &VectorScope, _: &[i64]) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn query(
+            &self,
+            _: &VectorScope,
+            _: Vec<f32>,
+            _: usize,
+        ) -> Result<Vec<VectorMatch>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn purge_collection(&self, _: &str) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn purge_all(&self) -> Result<(), DomainError> {
+            unreachable!()
+        }
+    }
+
+    let fail_writes = Arc::new(AtomicBool::new(true));
+    let not_found_subgraph = Arc::new(AtomicBool::new(true));
+    let embed_repo = Arc::new(DeterministicTestEmbeddingRepository);
+    let embed_svc = Arc::new(EmbeddingService::new(
+        embed_repo.clone(),
+        embed_repo,
+        Arc::new(SqliteSecretRepository::new(Arc::clone(
+            &fixture.sqlite_library,
+        ))),
+        tt_domain::ios_policy::resolve_ios_policy_activation_report(
+            tt_domain::ios_policy::IosPolicyScope::Ignored,
+            None,
+            None,
+        )
+        .expect("ios policy"),
+    ));
+    let tok_svc = Arc::new(TokenizationService::new(Arc::new(
+        MiktikTokenizerRepository::new(
+            temp.path().join("tokenizers_graph_sync"),
+            Arc::new(HttpClientPool::new("test")),
+        ),
+    )));
+    let db_svc = Arc::new(DatabaseService::new(Arc::new(SwitchableGraphBackend {
+        fail_writes: Arc::clone(&fail_writes),
+        not_found_subgraph: Arc::clone(&not_found_subgraph),
+    })));
+    let engine = WorldInfoEngineService::new(
+        fixture.world_info_repository.clone(),
+        Arc::new(EmptyVectorRepo),
+        embed_svc,
+        db_svc,
+        tok_svc,
+    );
+
+    let graph_book = "GraphSyncBook";
+    let mut e1 = WorldEntry::new_default(graph_book, 10, 0);
+    e1.keys = vec!["citadel".to_string()];
+    e1.comment = "Citadel Gates".to_string();
+    e1.content = "The obsidian citadel gates.".to_string();
+
+    // 3a. CRUD upsert fails visibly when graph sync fails and marks the book stale.
+    let upsert_err = engine
+        .upsert_entry(graph_book, e1.clone())
+        .await
+        .expect_err("upsert_entry must surface graph sync failure");
+    let upsert_err_str = upsert_err.to_string();
+    assert!(
+        upsert_err_str.contains("tt_worldinfo_graph")
+            && upsert_err_str.contains("stale")
+            && upsert_err_str.contains("triviumdb write unavailable"),
+        "expected visible graph sync failure with stale notice, got: {upsert_err_str}"
+    );
+    // SQLite row was persisted before graph sync failed.
+    assert!(
+        fixture
+            .world_info_repository
+            .get_entry(graph_book, 10)
+            .await
+            .expect("read persisted entry")
+            .is_some()
+    );
+
+    // 3b. Stale book blocks Graph recall in both `search()` and `activate_for_context()`.
+    let stale_search_err = engine
+        .search(
+            "citadel",
+            Some(&[graph_book.to_string()]),
+            Some(&[WorldInfoSearchMode::Keyword, WorldInfoSearchMode::Graph]),
+            5,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect_err("search with Graph mode must fail fast while book graph is stale");
+    assert!(
+        stale_search_err.to_string().contains("stale")
+            && stale_search_err.to_string().contains(graph_book),
+        "expected stale graph error from search, got: {stale_search_err}"
+    );
+
+    let stale_act_err = engine
+        .activate_for_context(
+            &WorldInfoActivationRequest {
+                scoped_books: vec![(WorldBookScope::Global, graph_book.to_string())],
+                scan: GreenLightScanContext {
+                    messages: vec!["Approach the citadel".to_string()],
+                    total_chat_messages: 1,
+                    ..Default::default()
+                },
+                enable_graph: true,
+                enable_vector: false,
+                ..Default::default()
+            },
+            &MacroEngine::default(),
+        )
+        .await
+        .expect_err(
+            "activate_for_context with Graph mode must fail fast while book graph is stale",
+        );
+    assert!(
+        stale_act_err.to_string().contains("stale")
+            && stale_act_err.to_string().contains(graph_book),
+        "expected stale graph error from activate_for_context, got: {stale_act_err}"
+    );
+
+    // 3c. With Graph disabled while stale, search succeeds and reports both disabled modes & stale graph!
+    let disabled_search = engine
+        .search(
+            "citadel",
+            Some(&[graph_book.to_string()]),
+            Some(&[WorldInfoSearchMode::Keyword]),
+            5,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect("keyword-only search succeeds while graph is stale");
+    assert_eq!(disabled_search.hits.len(), 1);
+    assert!(
+        disabled_search
+            .diagnostics
+            .iter()
+            .any(|d| d == "fts: disabled"),
+        "expected fts: disabled in diagnostics: {:?}",
+        disabled_search.diagnostics
+    );
+    assert!(
+        disabled_search
+            .diagnostics
+            .iter()
+            .any(|d| d == "vector: disabled"),
+        "expected vector: disabled in diagnostics: {:?}",
+        disabled_search.diagnostics
+    );
+    assert!(
+        disabled_search
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("graph: disabled")
+                && d.contains("stale")
+                && d.contains(graph_book)),
+        "expected stale graph notice when graph disabled: {:?}",
+        disabled_search.diagnostics
+    );
+
+    // 3d. upsert_entries_batch and delete_entries also surface graph failure visibly.
+    let mut e2 = WorldEntry::new_default(graph_book, 11, 0);
+    e2.keys = vec!["spire".to_string()];
+    e2.content = "The tall spire.".to_string();
+    let batch_err = engine
+        .upsert_entries_batch(graph_book, vec![e2])
+        .await
+        .expect_err("upsert_entries_batch must surface graph sync failure");
+    assert!(
+        batch_err.to_string().contains("tt_worldinfo_graph")
+            && batch_err.to_string().contains("stale"),
+        "expected visible graph failure on upsert_entries_batch, got: {batch_err}"
+    );
+    let del_err = engine
+        .delete_entries(graph_book, &[11])
+        .await
+        .expect_err("delete_entries must surface graph delete/sync failure");
+    assert!(
+        del_err.to_string().contains("tt_worldinfo_graph") && del_err.to_string().contains("stale"),
+        "expected visible graph failure on delete_entries, got: {del_err}"
+    );
+
+    // 3e. Recover graph backend -> sync_book_graph clears stale flag, and search() emits unified diagnostics
+    // for unindexed vectors, absent graph seed nodes, and no-seed graph skips.
+    fail_writes.store(false, Ordering::SeqCst);
+    engine
+        .sync_book_graph(graph_book)
+        .await
+        .expect("sync_book_graph clears stale flag once backend recovers");
+
+    let full_search = engine
+        .search(
+            "citadel",
+            Some(&[graph_book.to_string()]),
+            None,
+            5,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect("full search succeeds after graph sync recovery");
+    assert_eq!(full_search.hits.len(), 1);
+    assert!(
+        full_search
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("vector: skipped") && d.contains(graph_book)),
+        "expected unindexed vector diagnostic in search(): {:?}",
+        full_search.diagnostics
+    );
+    assert!(
+        full_search
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("not indexed in `tt_worldinfo_graph`")
+                && d.contains("GraphSyncBook#10")),
+        "expected missing graph seed diagnostic in search(): {:?}",
+        full_search.diagnostics
+    );
+
+    let no_seed_search = engine
+        .search(
+            "nonexistent_token_xyz",
+            Some(&[graph_book.to_string()]),
+            None,
+            5,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect("zero-hit search succeeds with diagnostics");
+    assert!(no_seed_search.hits.is_empty());
+    assert!(
+        no_seed_search
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("graph: skipped (no seed hits")),
+        "expected graph no-seed skip diagnostic in search(): {:?}",
+        no_seed_search.diagnostics
+    );
 }

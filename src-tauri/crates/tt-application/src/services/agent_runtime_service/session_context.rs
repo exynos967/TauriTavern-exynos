@@ -406,7 +406,7 @@ impl AgentRuntimeService {
                 accepts_images: prepared.accepts_images,
             })
             .await?;
-        let mut request = request_from_compiled(&compiled);
+        let mut request = request_from_compiled(&compiled)?;
         request.payload = prepared.request.payload.clone();
         self.prepare_invocation_model_request(
             request,
