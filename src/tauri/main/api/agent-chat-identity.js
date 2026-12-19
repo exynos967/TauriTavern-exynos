@@ -1,5 +1,6 @@
 // @ts-check
 
+/** @param {any} chatRef */
 export async function resolveStableChatId(chatRef) {
     const chatApi = window.__TAURITAVERN__?.api?.chat;
     if (!chatApi || typeof chatApi.open !== 'function') {
@@ -14,6 +15,7 @@ export async function resolveStableChatId(chatRef) {
     return handle.stableId();
 }
 
+/** @param {{chatRef?: any, stableChatId?: string}} [input] */
 export async function resolveRequiredChatIdentity(input = {}) {
     const chatRef = input.chatRef || window.__TAURITAVERN__?.api?.chat?.current?.ref?.();
     if (!chatRef || typeof chatRef !== 'object') {
@@ -28,6 +30,7 @@ export async function resolveRequiredChatIdentity(input = {}) {
     return { chatRef, stableChatId };
 }
 
+/** @param {any} expectedRef @param {string|null} [expectedStableChatId] */
 export async function assertCurrentChat(expectedRef, expectedStableChatId = null) {
     const currentRef = window.__TAURITAVERN__?.api?.chat?.current?.ref?.();
     if (sameChatRef(currentRef, expectedRef)) return;
@@ -37,6 +40,7 @@ export async function assertCurrentChat(expectedRef, expectedStableChatId = null
     throw new Error('agent.commit_chat_mismatch: active chat changed before commit');
 }
 
+/** @param {any|null|undefined} a @param {any|null|undefined} b */
 function sameChatRef(a, b) {
     if (!a || !b || a.kind !== b.kind) return false;
     if (a.kind === 'character') {

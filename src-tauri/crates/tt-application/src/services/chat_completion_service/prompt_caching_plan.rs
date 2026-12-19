@@ -49,6 +49,15 @@ impl PromptCachingRequestHints {
             .and_then(Value::as_u64)
             .map(|n| n as usize);
 
+        // Extensions may replace or truncate messages after compilation.
+        let len = payload
+            .get("messages")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let history_end_index = history_end_index.map(|end| end.min(len));
+        let static_prefix_end_index =
+            static_prefix_end_index.map(|end| end.min(history_end_index.unwrap_or(len)));
+
         Ok(Self {
             custom_claude_prompt_caching,
             session_scope,
@@ -95,6 +104,24 @@ fn resolve_session_scope(payload: &Map<String, Value>) -> String {
         "default".to_string()
     } else {
         hash_scope(&parts.join("|"))
+    }
+}
+
+#[cfg(test)]
+mod index_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_cache_indices_are_clamped_after_plugin_message_removal() {
+        let payload = serde_json::from_value::<Map<String, Value>>(serde_json::json!({
+            "messages": [{"role":"user","content":"remaining"}],
+            "_tauritavern_cache_static_prefix_end": 9,
+            "_tauritavern_cache_history_end": 12
+        }))
+        .unwrap();
+        let hints = PromptCachingRequestHints::from_payload(&payload).unwrap();
+        assert_eq!(hints.static_prefix_end_index, Some(1));
+        assert_eq!(hints.history_end_index, Some(1));
     }
 }
 

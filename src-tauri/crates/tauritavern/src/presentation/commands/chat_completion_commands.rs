@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tauri::{State, WebviewWindow};
 
 use crate::app::AppState;
@@ -16,7 +16,9 @@ use tt_application::dto::chat_completion_dto::{
 };
 use tt_application::dto::dev_observability_dto::ChatCompletionRequestPreviewDto;
 use tt_application::services::context_compiler_service::CompileChatContextRequest;
-use tt_contracts::context_compiler::CompilationMode;
+use tt_contracts::context_compiler::{
+    CompilationMode, CompileChatContextResultDto, ExtensionPromptDto,
+};
 use tt_domain::models::agent::AgentChatRef;
 use tt_domain::models::world_info::WorldBookScope;
 
@@ -162,6 +164,12 @@ pub struct CompileChatContextDto {
     pub world_info_hard_token_cap: Option<usize>,
     #[serde(default = "default_true")]
     pub include_world_info: bool,
+    #[serde(default = "default_true")]
+    pub evaluate_ejs: bool,
+    #[serde(default)]
+    pub read_only_preview: bool,
+    #[serde(default)]
+    pub extension_prompts: Vec<ExtensionPromptDto>,
 }
 
 fn default_generation_type() -> String {
@@ -200,6 +208,8 @@ fn into_compile_request(
         world_info_budget_pct: dto.world_info_budget_pct,
         world_info_hard_token_cap: dto.world_info_hard_token_cap,
         include_world_info: dto.include_world_info,
+        extension_prompts: dto.extension_prompts,
+        evaluate_ejs: dto.evaluate_ejs,
     }
 }
 
@@ -233,119 +243,61 @@ pub async fn compile_chat_context_preview(
 }
 
 #[tauri::command]
-pub async fn compile_and_generate_chat_completion(
+pub async fn compile_chat_context(
     dto: CompileChatContextDto,
-    request_id: String,
-    locale: String,
-    window: WebviewWindow,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<Value, CommandError> {
-    let request_id = normalize_request_id(&request_id)?;
-    log_command(format!("compile_and_generate_chat_completion {request_id}"));
-
+) -> Result<CompileChatContextResultDto, CommandError> {
+    log_command("compile_chat_context");
+    let preview = dto.read_only_preview;
     let compiled = app_state
         .services
         .context_compiler_service
-        .compile_chat_context(into_compile_request(dto, false))
-        .await
-        .map_err(map_command_error("Failed to compile chat context"))?;
-    let generate_dto = compiled
-        .to_chat_completion_request_dto(false)
-        .map_err(map_command_error("Failed to build chat completion request"))?;
-
-    let request = app_state
-        .services
-        .generation_runtime
-        .register_request(&request_id)?;
-    let endpoint = app_state
-        .services
-        .chat_completion_service
-        .resolve_generate_user_endpoint(&generate_dto)?;
-    ensure_user_endpoint_access(
-        endpoint.as_ref(),
-        &locale,
-        &window,
-        &app_state.services.user_endpoint_access_service,
-    )
-    .await?;
-
-    app_state
-        .services
-        .chat_state_service
-        .commit_compiled_context_state(
-            &compiled.effective_state,
-            compiled.next_variables,
-            compiled.next_scene_working_set,
-            compiled.next_global_variables,
-        )
-        .await
-        .map_err(map_command_error(
-            "Failed to commit chat state version for generation",
-        ))?;
-
-    app_state
-        .services
-        .chat_completion_service
-        .generate_request(request, generate_dto)
-        .await
-        .map_err(map_command_error("Failed to generate chat completion"))
-}
-
-#[tauri::command]
-pub async fn compile_and_start_chat_completion_stream(
-    stream_id: String,
-    dto: CompileChatContextDto,
-    locale: String,
-    window: WebviewWindow,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    let stream_id = normalize_request_id(&stream_id)?;
-    log_command(format!(
-        "compile_and_start_chat_completion_stream {stream_id}"
-    ));
-
-    let compiled = app_state
-        .services
-        .context_compiler_service
-        .compile_chat_context(into_compile_request(dto, false))
-        .await
-        .map_err(map_command_error("Failed to compile chat context"))?;
-    let generate_dto = compiled
-        .to_chat_completion_request_dto(true)
-        .map_err(map_command_error(
-            "Failed to build chat completion stream request",
-        ))?;
-
-    let endpoint = app_state
-        .services
-        .chat_completion_service
-        .resolve_generate_user_endpoint(&generate_dto)?;
-    ensure_user_endpoint_access(
-        endpoint.as_ref(),
-        &locale,
-        &window,
-        &app_state.services.user_endpoint_access_service,
-    )
-    .await?;
-
-    app_state
-        .services
-        .chat_state_service
-        .commit_compiled_context_state(
-            &compiled.effective_state,
-            compiled.next_variables,
-            compiled.next_scene_working_set,
-            compiled.next_global_variables,
-        )
-        .await
-        .map_err(map_command_error(
-            "Failed to commit chat state version for stream",
-        ))?;
-
-    app_state
-        .services
-        .chat_completion_service
-        .start_stream(stream_id, generate_dto)
-        .await
-        .map_err(map_command_error("Failed to start chat completion stream"))
+        .compile_chat_context(into_compile_request(dto, preview))
+        .await?;
+    let messages = compiled.to_openai_messages()?;
+    let entries: Vec<_> = compiled
+        .world_info
+        .static_constant_entries
+        .iter()
+        .chain(&compiled.world_info.ephemeral_dynamic_entries)
+        .map(|item| {
+            let entry = &item.entry;
+            json!({
+                "world": entry.book_name, "uid": entry.uid, "comment": entry.comment,
+                "key": entry.keys, "constant": entry.constant, "position": entry.position,
+                "content": entry.content,
+            })
+        })
+        .collect();
+    let committed = if preview {
+        None
+    } else {
+        app_state
+            .services
+            .chat_state_service
+            .commit_compiled_context_state(
+                compiled.state_binding.clone(),
+                &compiled.effective_state,
+                compiled.next_variables.clone(),
+                compiled.next_scene_working_set.clone(),
+                compiled.next_global_variables.clone(),
+            )
+            .await?
+    };
+    let state = committed.as_ref().unwrap_or(&compiled.effective_state);
+    Ok(CompileChatContextResultDto {
+        messages,
+        cache_scope: compiled.cache_scope,
+        static_prefix_end_index: compiled.static_prefix_end_index,
+        history_end_index: compiled.history_end_index,
+        provenance: compiled.provenance,
+        world_info_activation: entries,
+        effective_state_id: (!state.state_id.is_empty()).then_some(state.state_id.clone()),
+        state_changed: committed.is_some()
+            || (!preview && compiled.next_global_variables.is_some()),
+        next_variables: compiled.next_variables,
+        next_global_variables: compiled.next_global_variables,
+        next_scene_working_set: serde_json::to_value(compiled.next_scene_working_set)
+            .map_err(|e| tt_application::errors::ApplicationError::InternalError(e.to_string()))?,
+    })
 }

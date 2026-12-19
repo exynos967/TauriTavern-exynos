@@ -408,7 +408,13 @@ impl ChatCommitRepository for SqliteChatRepository {
         &self,
         session_id: &str,
         expected_size: u64,
-    ) -> Result<ChatCommitTarget, DomainError> {
+    ) -> Result<
+        (
+            ChatCommitTarget,
+            Option<tt_contracts::chat::ChatVariableProjection>,
+        ),
+        DomainError,
+    > {
         let library = Arc::clone(&self.library);
         self.commits
             .finish(session_id, expected_size, |session| async move {
@@ -422,7 +428,7 @@ impl ChatCommitRepository for SqliteChatRepository {
                     .take_bytes_async(|e| DomainError::InternalError(e.to_string()))
                     .await?;
 
-                match op {
+                let (bytes, op) = match op {
                     ChatCommitOperation::Payload {
                         force,
                         cold_source: Some(cold),
@@ -443,40 +449,30 @@ impl ChatCommitRepository for SqliteChatRepository {
                             DomainError::InternalError(format!("Read cold restored bytes: {e}"))
                         })?;
                         let _ = tokio::fs::remove_file(&temp_out).await;
-                        library
-                            .tx_async(move |tx| {
-                                Self::upsert_chat_bytes_in_tx(
-                                    tx, kind, &owner_key, &stem, &restored, force,
-                                )?;
-                                Ok(())
-                            })
-                            .await?;
+                        (
+                            restored,
+                            ChatCommitOperation::Payload {
+                                force,
+                                cold_source: None,
+                            },
+                        )
                     }
-                    ChatCommitOperation::Payload {
-                        force,
-                        cold_source: None,
-                    } => {
-                        library
-                            .tx_async(move |tx| {
+                    op => (bytes, op),
+                };
+                let projection = library
+                    .tx_async(move |tx| {
+                        match op {
+                            ChatCommitOperation::Payload { force, .. } => {
                                 Self::upsert_chat_bytes_in_tx(
                                     tx, kind, &owner_key, &stem, &bytes, force,
                                 )?;
-                                Ok(())
-                            })
-                            .await?;
-                    }
-                    ChatCommitOperation::Metadata => {
-                        library
-                            .tx_async(move |tx| {
+                            }
+                            ChatCommitOperation::Metadata => {
                                 Self::update_chat_metadata_in_tx(
                                     tx, kind, &owner_key, &stem, &bytes, None,
-                                )
-                            })
-                            .await?;
-                    }
-                    ChatCommitOperation::MetadataExtension { namespace } => {
-                        library
-                            .tx_async(move |tx| {
+                                )?;
+                            }
+                            ChatCommitOperation::MetadataExtension { namespace } => {
                                 Self::update_chat_metadata_in_tx(
                                     tx,
                                     kind,
@@ -484,12 +480,14 @@ impl ChatCommitRepository for SqliteChatRepository {
                                     &stem,
                                     &bytes,
                                     Some(&namespace),
-                                )
-                            })
-                            .await?;
-                    }
-                }
-                Ok(target)
+                                )?;
+                                return Ok(None);
+                            }
+                        }
+                        Self::reconcile_chat_variables(tx, kind, &owner_key, &stem)
+                    })
+                    .await?;
+                Ok((target, projection))
             })
             .await
     }

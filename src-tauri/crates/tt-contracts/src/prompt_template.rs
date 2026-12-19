@@ -117,4 +117,6 @@ pub struct OutputSideEffectResultDto {
     pub next_variables: Map<String, Value>,
     #[serde(default)]
     pub next_message_vars: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_global_variables: Option<Map<String, Value>>,
 }

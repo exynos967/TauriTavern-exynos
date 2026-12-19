@@ -143,6 +143,7 @@ impl PromptTemplateService {
         });
 
         Ok(TemplateSession {
+            evaluate_ejs: params.evaluate_ejs,
             evaluator: Arc::clone(&self.evaluator),
             state: shared,
             compile_deadline: Instant::now() + DEFAULT_COMPILE_TIMEOUT_BUDGET,
@@ -246,6 +247,7 @@ impl PromptTemplateService {
                 global_variables,
                 local_variables,
                 message_variables,
+                evaluate_ejs: true,
                 materialize_initial_into_local: is_empty_root,
                 macro_engine,
             })
@@ -325,6 +327,7 @@ impl PromptTemplateService {
                 injects: Vec::new(),
                 next_variables: existing_state.variables,
                 next_message_vars: message_variables,
+                next_global_variables: None,
             });
         }
 
@@ -397,6 +400,7 @@ impl PromptTemplateService {
                 global_variables,
                 local_variables: base_state.variables.clone(),
                 message_variables: message_variables.clone(),
+                evaluate_ejs: true,
                 materialize_initial_into_local: is_empty_root,
                 macro_engine,
             })
@@ -429,7 +433,13 @@ impl PromptTemplateService {
                 finalized.local_variables.clone(),
                 next_working_set,
                 None,
-                global_update,
+                global_update.clone(),
+                tt_ports::repositories::chat_state_repository::ChatStateBinding {
+                    chat_ref,
+                    message_index: request.message_index,
+                    swipe_id: request.swipe_id,
+                    message_variables: Some(finalized.message_variables.clone()),
+                },
             )
             .await?
         {
@@ -443,6 +453,7 @@ impl PromptTemplateService {
                 injects: finalized.injects,
                 next_variables: committed.variables,
                 next_message_vars: finalized.message_variables,
+                next_global_variables: global_update,
             }),
             AtomicOutputSideEffectOutcome::AlreadyApplied { existing_state } => {
                 let (state_id, next_variables) = match existing_state {
@@ -462,6 +473,7 @@ impl PromptTemplateService {
                     injects: Vec::new(),
                     next_variables,
                     next_message_vars: message_variables,
+                    next_global_variables: None,
                 })
             }
         }
@@ -483,6 +495,7 @@ impl PromptTemplateService {
 }
 
 pub struct TemplateSessionInit {
+    pub evaluate_ejs: bool,
     pub mode: TemplateEvalMode,
     pub character: Option<Arc<Character>>,
     pub chat_messages: Vec<Value>,
@@ -530,6 +543,7 @@ impl FinalizedTemplateSession {
 
 /// Active transaction-bound EJS + Macro evaluation session shared across all segments of one compile.
 pub struct TemplateSession {
+    evaluate_ejs: bool,
     evaluator: Arc<dyn PromptTemplateEvaluator>,
     state: Arc<TemplateTransactionState>,
     compile_deadline: Instant,
@@ -570,7 +584,7 @@ impl TemplateSession {
             return Ok(String::new());
         }
 
-        let after_ejs = if self.evaluator.has_template_syntax(text) {
+        let after_ejs = if self.evaluate_ejs && self.evaluator.has_template_syntax(text) {
             let remaining = self
                 .compile_deadline
                 .saturating_duration_since(Instant::now());

@@ -4,6 +4,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatVariableProjection {
+    pub state_id: String,
+    pub variables: serde_json::Map<String, Value>,
+    pub message_index: usize,
+    pub swipe_id: usize,
+}
+
 /// Unified locator for character and group chat payloads across ports, application, and IPC.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]

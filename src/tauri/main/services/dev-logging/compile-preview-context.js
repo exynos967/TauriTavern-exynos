@@ -1,37 +1,19 @@
 // @ts-check
 
+import { resolveRequiredChatIdentity } from '../../api/agent-chat-identity.js';
+import { isPromptTemplateDelegatedToThirdParty } from '../../../../scripts/extensions.js';
+
 /**
  * Builds a `CompileChatContextDto` for Rust `compile_chat_context_preview` using the active
  * canonical chat identity (never running legacy frontend `Generate(..., true)` dry-runs).
  *
- * @param {Record<string, unknown>} [overrides]
+ * @param {Record<string, any>} [overrides]
  */
 export async function buildCompilePreviewDto(overrides = {}) {
-    const chatApi = globalThis.window?.__TAURITAVERN__?.api?.chat;
-    /** @type {any} */
-    const chatRef = overrides.chatRef ?? chatApi?.current?.ref?.() ?? null;
-    if (!chatRef || typeof chatRef !== 'object') {
-        throw new Error('request_preview.chat_required: A request preview needs an open chat');
-    }
-
-    let stableChatId = typeof overrides.stableChatId === 'string' && overrides.stableChatId.trim()
-        ? overrides.stableChatId.trim()
-        : '';
-    if (!stableChatId && chatApi && typeof chatApi.open === 'function') {
-        try {
-            const handle = chatApi.open(chatRef);
-            if (handle && typeof handle.stableId === 'function') {
-                stableChatId = await handle.stableId();
-            }
-        } catch {
-            // Fall through to deterministic canonical fallback below.
-        }
-    }
-    if (!stableChatId) {
-        stableChatId = chatRef.kind === 'character'
-            ? `character:${String(chatRef.characterId ?? '')}:${String(chatRef.fileName ?? '')}`
-            : `group:${String(chatRef.chatId ?? '')}`;
-    }
+    const { chatRef, stableChatId } = await resolveRequiredChatIdentity({
+        chatRef: overrides.chatRef,
+        stableChatId: overrides.stableChatId,
+    });
 
     /** @type {Record<string, unknown>} */
     const dto = {
@@ -40,6 +22,7 @@ export async function buildCompilePreviewDto(overrides = {}) {
         generationType: typeof overrides.generationType === 'string' ? overrides.generationType : 'normal',
         compilationMode: typeof overrides.compilationMode === 'string' ? overrides.compilationMode : 'standard',
         includeWorldInfo: overrides.includeWorldInfo !== false,
+        evaluateEjs: !isPromptTemplateDelegatedToThirdParty(),
     };
 
     for (const key of [
@@ -49,6 +32,7 @@ export async function buildCompilePreviewDto(overrides = {}) {
         'modelId',
         'userName',
         'personaDescription',
+        'extensionPrompts',
         'extraWorldBooks',
         'upToMessageCount',
         'worldInfoBudgetPct',

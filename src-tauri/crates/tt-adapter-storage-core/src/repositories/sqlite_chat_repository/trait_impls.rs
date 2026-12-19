@@ -975,7 +975,9 @@ mod tests {
     ) -> Result<ChatTarget, DomainError> {
         let begin = repo.begin(target, op).await?;
         repo.append(&begin.session_id, 0, bytes).await?;
-        repo.finish(&begin.session_id, bytes.len() as u64).await
+        repo.finish(&begin.session_id, bytes.len() as u64)
+            .await
+            .map(|(target, _)| target)
     }
 
     #[tokio::test]

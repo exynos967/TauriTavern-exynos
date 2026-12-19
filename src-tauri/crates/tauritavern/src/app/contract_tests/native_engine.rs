@@ -542,6 +542,8 @@ async fn context_compiler_preserves_kv_cache_prefix_across_dynamic_turns_and_iso
         up_to_message_count: None,
         world_info_budget_pct: Some(0.25),
         world_info_hard_token_cap: Some(2048),
+        evaluate_ejs: true,
+        extension_prompts: Vec::new(),
         include_world_info: true,
     };
 

@@ -1,5 +1,6 @@
 mod backups;
 mod commit_and_swipes;
+mod state_projection;
 mod trait_impls;
 
 use std::cmp::Reverse;

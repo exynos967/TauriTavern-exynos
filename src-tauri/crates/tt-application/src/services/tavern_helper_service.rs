@@ -269,6 +269,21 @@ impl TavernHelperService {
                         })
                         .unwrap_or(0);
                     set_swipe_state_id(&mut messages[msg_idx], swipe_id, &committed.state_id);
+                    let mut header_record = header_record;
+                    if msg_idx + 1 == messages.len()
+                        && messages[msg_idx]["swipe_id"].as_u64().unwrap_or(0) as usize == swipe_id
+                    {
+                        tt_domain::models::chat_state::set_message_state_id(
+                            &mut messages[msg_idx],
+                            &committed.state_id,
+                        );
+                        if let Some(header) = header_record.as_mut() {
+                            tt_domain::models::chat_state::project_chat_variables(
+                                &committed,
+                                &mut header["chat_metadata"],
+                            );
+                        }
+                    }
                     self.commit_chat_records(&chat_ref, header_record, &messages)
                         .await?;
                 }
@@ -784,6 +799,8 @@ impl TavernHelperService {
                 up_to_message_count: config.max_chat_history,
                 world_info_budget_pct: None,
                 world_info_hard_token_cap: None,
+                evaluate_ejs: true,
+                extension_prompts: Vec::new(),
                 include_world_info: true,
             })
             .await?;

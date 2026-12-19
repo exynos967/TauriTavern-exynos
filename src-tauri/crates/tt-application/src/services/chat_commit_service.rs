@@ -95,12 +95,13 @@ impl ChatCommitService {
         session_id: &str,
         expected_size: u64,
         commit_reason: CurrentCommitReason,
-    ) -> Result<(), ApplicationError> {
-        let target = self.repository.finish(session_id, expected_size).await?;
+    ) -> Result<Option<tt_contracts::chat::ChatVariableProjection>, ApplicationError> {
+        // Publication reconciles the active swipe and metadata inside the same transaction.
+        let (target, projection) = self.repository.finish(session_id, expected_size).await?;
         self.chat_history_coordinator
             .note_current_committed(target, commit_reason)
             .await;
-        Ok(())
+        Ok(projection)
     }
 
     pub async fn abort(&self, session_id: &str) -> Result<(), ApplicationError> {

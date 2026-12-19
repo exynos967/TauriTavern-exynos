@@ -4,18 +4,27 @@ use async_trait::async_trait;
 use tt_domain::errors::DomainError;
 use tt_domain::models::chat_state::ChatStateVersion;
 
+#[derive(Debug, Clone)]
+pub struct ChatStateBinding {
+    pub chat_ref: tt_domain::models::agent::AgentChatRef,
+    pub message_index: usize,
+    pub swipe_id: usize,
+    pub message_variables: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
 /// Atomic commit request for AI output template/macro side effects.
 ///
 /// Registers the unique `(workspace_key, idempotency_key)` guard, commits the
-/// branch `ChatStateVersion`, and optionally updates `native_settings` global
+/// branch `ChatStateVersion`, and optionally updates user settings global
 /// variables inside a single SQLite write transaction. Any failure rolls back
 /// all three writes together.
 #[derive(Debug, Clone)]
 pub struct AtomicOutputSideEffectCommit {
     pub workspace_key: String,
     pub idempotency_key: String,
+    pub binding: Option<ChatStateBinding>,
     pub version: ChatStateVersion,
-    pub global_variables_update: Option<(String, String)>,
+    pub global_variables_update: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +53,7 @@ pub trait ChatStateRepository: Send + Sync {
         &self,
         version: ChatStateVersion,
     ) -> Result<ChatStateVersion, DomainError> {
-        self.commit_state_and_globals(Some(version), None)
+        self.commit_state_and_globals(Some(version), None, None)
             .await?
             .ok_or_else(|| {
                 DomainError::InternalError("commit_state expected committed version".to_string())
@@ -52,12 +61,13 @@ pub trait ChatStateRepository: Send + Sync {
     }
 
     /// Atomically commits an optional branch `ChatStateVersion` and/or an optional
-    /// `native_settings` global-variable update inside a single write transaction.
+    /// user settings global-variable update inside a single write transaction.
     /// Covers global-only, branch-only, and combined commits through one transactional path.
     async fn commit_state_and_globals(
         &self,
         version: Option<ChatStateVersion>,
-        global_variables_update: Option<(String, String)>,
+        binding: Option<ChatStateBinding>,
+        global_variables_update: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<Option<ChatStateVersion>, DomainError>;
 
     /// Looks up whether `idempotency_key` has already been committed in `workspace_key`,
@@ -69,7 +79,7 @@ pub trait ChatStateRepository: Send + Sync {
     ) -> Result<Option<ChatStateVersion>, DomainError>;
 
     /// Atomically checks and records `(workspace_key, idempotency_key)`, commits `version`,
-    /// and optionally writes global variables to `native_settings` within one transaction.
+    /// and optionally writes global variables to user settings within one transaction.
     async fn commit_output_side_effect_atomic(
         &self,
         commit: AtomicOutputSideEffectCommit,

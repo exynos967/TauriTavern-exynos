@@ -667,6 +667,11 @@ export function getEnabledChatSurfaceRendererCapabilities() {
  * Returns true when an enabled third-party renderer extension owns HTML/script code block rendering.
  * @returns {boolean}
  */
+export function isPromptTemplateDelegatedToThirdParty() {
+    const extension = findExtension('ST-Prompt-Template');
+    return extension?.enabled === true && extension_settings['ST-Prompt-Template']?.enabled !== false;
+}
+
 export function isCodeRenderDelegatedToThirdPartyRenderer() {
     return getEnabledChatSurfaceRendererCapabilities().some(capability => capability.rendersCodeBlocks());
 }

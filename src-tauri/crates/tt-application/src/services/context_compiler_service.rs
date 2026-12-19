@@ -26,7 +26,7 @@ use crate::services::tokenization_service::TokenizationService;
 use crate::services::world_info_engine_service::{
     WorldInfoActivationRequest, WorldInfoActivationResult, WorldInfoEngineService,
 };
-use tt_contracts::context_compiler::CompilationMode;
+use tt_contracts::context_compiler::{CompilationMode, ExtensionPromptDto};
 use tt_contracts::llm_ir::{
     CanonicalMessage, CanonicalRole, CanonicalToolCall, CanonicalToolResultMeta,
 };
@@ -103,6 +103,8 @@ pub struct CompileChatContextRequest {
     pub world_info_budget_pct: Option<f64>,
     pub world_info_hard_token_cap: Option<usize>,
     pub include_world_info: bool,
+    pub evaluate_ejs: bool,
+    pub extension_prompts: Vec<ExtensionPromptDto>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +150,7 @@ pub struct CompiledContext {
     pub world_info: WorldInfoActivationResult,
     pub macro_engine: Arc<MacroEngine>,
     pub effective_state: ChatStateVersion,
+    pub state_binding: Option<tt_ports::repositories::chat_state_repository::ChatStateBinding>,
     pub next_variables: Map<String, Value>,
     pub next_global_variables: Option<Map<String, Value>>,
     pub next_scene_working_set: SceneWorkingSet,
@@ -477,16 +480,24 @@ impl ContextCompilerService {
                 global_variables,
                 local_variables: effective_state.variables.clone(),
                 message_variables,
+                evaluate_ejs: request.evaluate_ejs,
                 materialize_initial_into_local: materialize_initial,
                 macro_engine,
             })
             .await?;
 
         let world_info = if request.include_world_info && !scoped_books.is_empty() {
-            let scan_messages: Vec<String> = raw_messages
+            let mut scan_messages: Vec<String> = raw_messages
                 .iter()
                 .filter_map(|m| m.get("mes").and_then(Value::as_str).map(ToOwned::to_owned))
                 .collect();
+            scan_messages.extend(
+                request
+                    .extension_prompts
+                    .iter()
+                    .filter(|p| p.scan)
+                    .map(|p| p.value.clone()),
+            );
             let scan = GreenLightScanContext {
                 messages: scan_messages,
                 total_chat_messages: raw_messages.len(),
@@ -847,6 +858,75 @@ impl ContextCompilerService {
             messages.push(model_msg);
         }
 
+        // Runtime prompts use ST positions (before prompt, after prompt, in-chat depth).
+        // Insert from the back so equal-depth entries keep their original order.
+        let history_len = messages.len() - static_prefix_end_index;
+        let mut extensions = Vec::new();
+        for prompt in &request.extension_prompts {
+            let index = match prompt.position {
+                2 => 0,
+                0 => static_prefix_end_index,
+                1 => static_prefix_end_index + history_len.saturating_sub(prompt.depth),
+                _ => continue,
+            };
+            let text = template_session
+                .evaluate_segment(
+                    &prompt.value,
+                    &format!("extension:{}", prompt.identifier),
+                    None,
+                )
+                .await?;
+            if text.trim().is_empty() {
+                continue;
+            }
+            let tokens = self
+                .count_tokens(&context_limits.tokenizer_model, &text)
+                .await;
+            let role = match prompt.role {
+                1 => AgentModelRole::User,
+                2 => AgentModelRole::Assistant,
+                _ => AgentModelRole::System,
+            };
+            extensions.push((
+                index,
+                prompt,
+                tokens,
+                AgentModelMessage {
+                    role,
+                    parts: vec![AgentModelContentPart::Text { text }],
+                    provider_metadata: Value::Null,
+                },
+            ));
+        }
+        extensions.sort_by_key(|(index, _, _, _)| *index);
+        let mut static_prefix_end_index = static_prefix_end_index;
+        for (index, prompt, tokens, message) in extensions.into_iter().rev() {
+            for piece in &mut pieces {
+                if let Some(i) = &mut piece.message_index
+                    && *i >= index
+                {
+                    *i += 1;
+                }
+            }
+            let segment = if prompt.position == 1 {
+                history_tokens += tokens;
+                ProvenanceSegmentKind::History
+            } else {
+                static_prefix_end_index += 1;
+                static_prefix_tokens += tokens;
+                ProvenanceSegmentKind::StaticPrefix
+            };
+            pieces.push(ProvenancePieceDto {
+                segment,
+                source_kind: ProvenanceSourceKind::TemplateInject,
+                identifier: format!("extension:{}", prompt.identifier),
+                label: prompt.identifier.clone(),
+                tokens,
+                cache_pinned: false,
+                message_index: Some(index),
+            });
+            messages.insert(index, message);
+        }
         let history_end_index = messages.len();
 
         // === SEGMENT 3: Ephemeral Tail (Dynamic Reference Zone, never persisted to history) ===
@@ -1120,6 +1200,17 @@ impl ContextCompilerService {
             active_world_books,
             world_info,
             macro_engine: Arc::new(finalized_tpl.macro_engine),
+            state_binding: raw_messages
+                .last()
+                .filter(|_| request.generation_type != "swipe")
+                .map(
+                    |last| tt_ports::repositories::chat_state_repository::ChatStateBinding {
+                        chat_ref: request.chat_ref.clone(),
+                        message_index: raw_messages.len() - 1,
+                        swipe_id: last["swipe_id"].as_u64().unwrap_or(0) as usize,
+                        message_variables: None,
+                    },
+                ),
             effective_state,
             next_variables,
             next_global_variables,
@@ -1173,6 +1264,8 @@ impl ContextCompilerService {
                 up_to_message_count: request.up_to_message_count,
                 world_info_budget_pct: None,
                 world_info_hard_token_cap: None,
+                evaluate_ejs: true,
+                extension_prompts: Vec::new(),
                 include_world_info: request.profile.context.include_activated_world_info,
             })
             .await?;
@@ -1281,6 +1374,7 @@ impl ContextCompilerService {
                 global_variables,
                 local_variables: Map::new(),
                 message_variables: Map::new(),
+                evaluate_ejs: true,
                 materialize_initial_into_local: false,
                 macro_engine,
             })
@@ -1432,6 +1526,7 @@ impl ContextCompilerService {
             active_world_books: Vec::new(),
             world_info: WorldInfoActivationResult::default(),
             macro_engine: Arc::new(finalized_tpl.macro_engine),
+            state_binding: None,
             effective_state: empty_state,
             next_variables: Map::new(),
             next_global_variables: None,

@@ -232,8 +232,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::chat_completion_commands::start_chat_completion_stream,
         super::chat_completion_commands::preview_chat_completion_request,
         super::chat_completion_commands::compile_chat_context_preview,
-        super::chat_completion_commands::compile_and_generate_chat_completion,
-        super::chat_completion_commands::compile_and_start_chat_completion_stream,
+        super::chat_completion_commands::compile_chat_context,
         // Native EJS prompt template & TavernHelper compatibility commands
         super::prompt_template_commands::prompt_template_handle,
         super::tavern_helper_commands::tavern_helper_handle,

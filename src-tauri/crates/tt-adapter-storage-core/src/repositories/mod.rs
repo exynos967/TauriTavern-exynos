@@ -1,3 +1,4 @@
+pub mod chat_state;
 use async_trait::async_trait;
 use tt_domain::errors::DomainError;
 use tt_ports::byte_reader::ByteReader;

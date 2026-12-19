@@ -76,7 +76,7 @@ pub async fn finish_chat_commit(
     expected_size: u64,
     commit_reason: CurrentCommitReason,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
+) -> Result<Option<tt_contracts::chat::ChatVariableProjection>, CommandError> {
     app_state
         .services
         .chat_commit_service

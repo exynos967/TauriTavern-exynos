@@ -271,7 +271,7 @@ import {
 } from './scripts/utils.js';
 import { debounce_timeout, GENERATION_TYPE_TRIGGERS, IGNORE_SYMBOL, inject_ids, MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, OVERSWIPE_BEHAVIOR, SCROLL_BEHAVIOR, SWIPE_DIRECTION, SWIPE_SOURCE, SWIPE_STATE } from './scripts/constants.js';
 
-import { activateDeferredThirdPartyExtensions, activateRequiredChatSurfaceExtensions, activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, ChatSurfaceRendererConflictError, doDailyExtensionUpdatesCheck, extension_settings, initExtensions, isCodeRenderDelegatedToThirdPartyRenderer, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
+import { activateDeferredThirdPartyExtensions, activateRequiredChatSurfaceExtensions, activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, ChatSurfaceRendererConflictError, doDailyExtensionUpdatesCheck, extension_settings, initExtensions, isCodeRenderDelegatedToThirdPartyRenderer, isPromptTemplateDelegatedToThirdParty, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
 import { CONNECT_API_MAP, executeSlashCommandsOnChatInput, initDefaultSlashCommands, initSlashCommandAutoComplete, isExecutingCommandsFromChatInput, pauseScriptExecution, stopScriptExecution, UNIQUE_APIS } from './scripts/slash-commands.js';
 import { initMacroAutoComplete } from './scripts/autocomplete/MacroAutoComplete.js';
 import {
@@ -340,7 +340,7 @@ import {
     registerHtmlCodePreviewParticipant,
 } from './scripts/html-code-preview.js';
 import { getPresetManager, initPresetManager } from './scripts/preset-manager.js';
-import { getLastMessageId, getFirstDisplayedMessageId } from './scripts/macros/chat-helpers.js';
+import { getLastMessageId } from './scripts/macros/chat-helpers.js';
 import { initRegisterMacros } from './scripts/macros/macro-system.js';
 import { currentUser, setUserControls } from './scripts/user.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup, fixToastrForDialogs } from './scripts/popup.js';
@@ -4976,6 +4976,7 @@ class StreamingProcessor {
         await this.finalizeIntermediaryMessage(messageId, text, { unlockUI: true });
 
         const isAborted = this.abortController.signal.aborted;
+        if (!isAborted && this.type !== 'impersonate') await applyNativeOutputSideEffects(messageId, this.type);
         if (!isAborted && power_user.auto_swipe && generatedTextFiltered(text)) {
             return await swipe(null, SWIPE_DIRECTION.RIGHT, { source: SWIPE_SOURCE.AUTO_SWIPE, repeated: true, forceMesId: chat.length - 1 });
         }
@@ -5930,6 +5931,12 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         console.debug('Skipping extension interceptors for dry run');
     }
 
+    const chatApi = window.__TAURITAVERN__?.api?.chat;
+    const useNativeChatCompiler = main_api === 'openai' && !agentMode && !selected_group && !quiet_prompt
+        && !quietToolRequest && !legacyMcpToolRound && !canAdvertiseToolCalls
+        && ['normal', 'regenerate', 'swipe', undefined].includes(type)
+        && (chat.length > 0 || dryRun) && Boolean(chatApi?.current?.ref && chatApi?.current?.handle);
+
     const fullContextCoreChat = coreChat;
 
     // Adjust token limit for Horde
@@ -5994,17 +6001,22 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         trigger: GENERATION_TYPE_TRIGGERS.includes(type) ? type : 'normal',
     };
     let worldInfo;
-    try {
-        worldInfo = await getWorldInfoPrompt(chatForWI, this_max_context, dryRun, globalScanData);
-    } finally {
-        setExtensionPrompt(inject_ids.QUIET_PROMPT, '', extension_prompt_types.IN_PROMPT, 0, true);
+    if (useNativeChatCompiler) {
+        flushWIInjections();
+        worldInfo = { worldInfoString: '', worldInfoBefore: '', worldInfoAfter: '', worldInfoExamples: [], worldInfoDepth: [], outletEntries: {}, worldInfoActivation: { entries: [] }, anBefore: [], anAfter: [] };
+    } else {
+        try {
+            worldInfo = await getWorldInfoPrompt(chatForWI, this_max_context, dryRun, globalScanData);
+        } finally {
+            setExtensionPrompt(inject_ids.QUIET_PROMPT, '', extension_prompt_types.IN_PROMPT, 0, true);
+        }
     }
     const {
         worldInfoString, worldInfoBefore, worldInfoAfter, worldInfoExamples,
         worldInfoDepth, outletEntries, worldInfoActivation,
     } = worldInfo;
     let exampleBlocks = { before: [], character: mesExamplesArray, after: [] };
-    for (const example of worldInfoExamples) {
+    for (const example of (useNativeChatCompiler ? [] : worldInfoExamples)) {
         if (example.content.length === 0) continue;
         const cleanedExample = parseMesExamples(baseChatReplace(example.content), isInstruct);
         if (example.position === wi_anchor_position.before) {
@@ -6054,7 +6066,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         worldInfo: worldInfoAuthorsNote,
         persona: personaAuthorsNote,
     } : null;
-    if (!agentMode && authorsNoteAdditions) {
+    if (!agentMode && authorsNoteAdditions && !useNativeChatCompiler) {
         const note = composeAuthorsNote(authorsNote, authorsNoteAdditions);
         setExtensionPrompt(NOTE_MODULE_NAME, note.value, note.position, note.depth, extension_settings.note.allowWIScan, note.role);
     }
@@ -6678,21 +6690,64 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 messages: oaiMessages,
                 messageExamples: oaiMessageExamples,
             };
-            const [prompt, counts, toolData, assembly] = await prepareOpenAIMessages({
-                ...promptInputs,
-                allowToolCalls: canAdvertiseToolCalls,
-                legacyMcpToolRound,
-                quietToolRequest,
-            }, dryRun);
-            generate_data = { prompt, toolData };
-            promptAssembly = assembly ? { ...assembly, mcpDiagnostics: legacyMcpToolRound ? legacyMcpContext.diagnostics : [] } : null;
+            if (useNativeChatCompiler) {
+                const chatRef = chatApi.current.ref();
+                const stableChatId = await chatApi.current.handle().stableId();
+                const extensionPrompts = [];
+                for (const [identifier, entry] of Object.entries(extension_prompts)) {
+                    if (!entry?.value || identifier === inject_ids.QUIET_PROMPT || identifier === inject_ids.STORY_STRING
+                        || identifier.startsWith('1_wi_') || identifier.startsWith('outlet_')
+                        || identifier.startsWith('custom_wi_')
+                        || (typeof entry.filter === 'function' && !await entry.filter())) continue;
+                    extensionPrompts.push({ identifier, value: substituteParams(entry.value), position: entry.position, depth: entry.depth ?? 0, role: entry.role ?? 0, scan: Boolean(entry.scan) });
+                }
+                const compiled = await invoke('compile_chat_context', { dto: {
+                    chatRef, stableChatId, generationType: type || 'normal', userName: name1,
+                    presetName: getPresetManager()?.getSelectedPresetName() || null,
+                    personaDescription: power_user.persona_description_position === persona_description_positions.IN_PROMPT ? power_user.persona_description || '' : '',
+                    extraWorldBooks: selected_world_info, extensionPrompts,
+                    upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
+                    readOnlyPreview: dryRun,
+                    evaluateEjs: !isPromptTemplateDelegatedToThirdParty(),
+                } });
+                const entries = compiled.worldInfoActivation || [];
+                await eventSource.emit(event_types.WORLDINFO_SCAN_DONE, {
+                    trigger: type || 'normal', isDryRun: dryRun, isFinal: true,
+                    activated: { entries, text: entries.map(entry => entry.content).join('\n') },
+                });
+                if (!dryRun && entries.length) await eventSource.emit(event_types.WORLD_INFO_ACTIVATED, entries);
+                if (!dryRun && compiled.stateChanged) {
+                    chat_metadata.variables = structuredClone(compiled.nextVariables);
+                    chat_metadata.tauritavern = { ...chat_metadata.tauritavern, projectedStateId: compiled.effectiveStateId };
+                    if (compiled.nextGlobalVariables != null) extension_settings.variables = { ...extension_settings.variables, global: structuredClone(compiled.nextGlobalVariables) };
+                }
+                const promptReady = { chat: compiled.messages, dryRun };
+                await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, promptReady);
+                generate_data = {
+                    prompt: promptReady.chat,
+                    toolData: null,
+                    _tauritavern_context: {
+                        _tauritavern_stable_chat_id: stableChatId,
+                        _tauritavern_cache_scope: compiled.cacheScope,
+                        _tauritavern_cache_static_prefix_end: compiled.staticPrefixEndIndex,
+                        _tauritavern_cache_history_end: compiled.historyEndIndex,
+                        _tauritavern_provenance: compiled.provenance,
+                    },
+                };
+            } else {
+                const [prompt, counts, toolData, assembly] = await prepareOpenAIMessages({
+                    ...promptInputs,
+                    allowToolCalls: canAdvertiseToolCalls,
+                    legacyMcpToolRound,
+                    quietToolRequest,
+                }, dryRun);
+                generate_data = { prompt, toolData };
+                promptAssembly = assembly ? { ...assembly, mcpDiagnostics: legacyMcpToolRound ? legacyMcpContext.diagnostics : [] } : null;
+                if (counts) parseTokenCounts(counts, thisPromptBits);
+            }
 
             // TODO: move these side-effects somewhere else, so this switch-case solely sets generate_data
             // counts will return false if the user has not enabled the token breakdown feature
-            if (counts) {
-                parseTokenCounts(counts, thisPromptBits);
-            }
-
             if (!dryRun) {
                 setInContextMessages(openai_messages_count, type);
             }
@@ -7712,7 +7767,7 @@ function syncLastInContextMessageMarker() {
  */
 export async function sendGenerationRequest(type, data, options = {}) {
     if (main_api === 'openai') {
-        return await sendOpenAIRequest(type, data.prompt, abortController.signal, { ...options, toolData: data.toolData });
+        return await sendOpenAIRequest(type, data.prompt, abortController.signal, { ...options, toolData: data.toolData, tauriContext: data._tauritavern_context });
     }
 
     if (main_api === 'koboldhorde') {
@@ -7748,7 +7803,7 @@ export async function sendStreamingRequest(type, data, options = {}) {
 
     switch (main_api) {
         case 'openai':
-            return await sendOpenAIRequest(type, data.prompt, streamingProcessor.abortController.signal, { ...options, toolData: data.toolData });
+            return await sendOpenAIRequest(type, data.prompt, streamingProcessor.abortController.signal, { ...options, toolData: data.toolData, tauriContext: data._tauritavern_context });
         case 'textgenerationwebui':
             return await generateTextGenWithStreaming(data, streamingProcessor.abortController.signal);
         default:
@@ -8446,7 +8501,46 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
     }
 
     statMesProcess(item, type, characters, this_chid, oldMessage);
+    if (!fromStreaming) await applyNativeOutputSideEffects(chat.length - 1, type);
+
     return { type, getMessage };
+}
+
+async function applyNativeOutputSideEffects(messageId, type) {
+    if (main_api !== 'openai' || selected_group || isPromptTemplateDelegatedToThirdParty()
+        || !['normal', 'regenerate', 'swipe', undefined].includes(type)) return;
+    const api = window.__TAURITAVERN__?.api;
+    if (!api?.chat?.current?.ref || !api?.chat?.current?.handle || !api.promptTemplate?.applyOutputSideEffects) return;
+    const chatRef = api.chat.current.ref();
+    const stableChatId = await api.chat.current.handle().stableId();
+    const message = chat[messageId];
+    if (!message) return;
+    const swipeId = Number(message.swipe_id ?? 0);
+    const swipeExtra = message.swipe_info?.[swipeId]?.extra;
+    const parentStateId = swipeExtra?.tauritavern?.stateId || chat_metadata?.tauritavern?.projectedStateId;
+    const result = await api.promptTemplate.applyOutputSideEffects({
+        characterName: chatRef.kind === 'character' ? chatRef.characterId : undefined,
+        chatFile: chatRef.kind === 'character' ? chatRef.fileName : undefined,
+        groupId: chatRef.kind === 'group' ? chatRef.chatId : undefined,
+        stableChatId, messageIndex: messageId, swipeId, content: message.mes, userName: name1,
+        activeWorldBooks: selected_world_info, ...(parentStateId ? { parentStateId } : {}),
+    });
+    if (result?.stateId) {
+        message.extra ??= {};
+        message.extra.tauritavern = { ...message.extra.tauritavern, stateId: result.stateId };
+        if (message.swipe_info?.[swipeId]) message.swipe_info[swipeId].extra = structuredClone(message.extra);
+        chat_metadata.tauritavern = { ...chat_metadata.tauritavern, projectedStateId: result.stateId };
+    }
+    if (result?.applied) {
+        chat_metadata.variables = structuredClone(result.nextVariables);
+        if (result.nextMessageVars && typeof result.nextMessageVars === 'object' && !Array.isArray(result.nextMessageVars)) {
+            message.variables ??= [];
+            message.variables[swipeId] = structuredClone(result.nextMessageVars);
+            message.extra.tauritavern.messageVars = structuredClone(result.nextMessageVars);
+            if (message.swipe_info?.[swipeId]) message.swipe_info[swipeId].extra = structuredClone(message.extra);
+        }
+        if (result.nextGlobalVariables != null) extension_settings.variables = { ...extension_settings.variables, global: structuredClone(result.nextGlobalVariables) };
+    }
 }
 
 /**

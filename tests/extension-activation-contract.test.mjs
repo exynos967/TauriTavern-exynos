@@ -197,6 +197,20 @@ test('JS-Slash-Runner renderer capability follows its code block setting', async
     assert.equal(extensions.isCodeRenderDelegatedToThirdPartyRenderer(), false);
 });
 
+test('ST-Prompt-Template delegation follows enablement and explicit internal disable', async () => {
+    const name = 'third-party/ST-Prompt-Template';
+    const extensions = await loadExtensionsHarness({
+        discoveredNames: [name],
+        manifestResponses: {
+            [resourceUrl(name, 'manifest.json')]: { ok: true, json: async () => ({ js: 'index.js' }) },
+        },
+    });
+    await extensions.startOfflineExtensionsDiscovery();
+    assert.equal(extensions.isPromptTemplateDelegatedToThirdParty(), true);
+    extensions.extension_settings['ST-Prompt-Template'] = { enabled: false };
+    assert.equal(extensions.isPromptTemplateDelegatedToThirdParty(), false);
+});
+
 test('renderer conflict is reported only when both code block renderers are enabled', async () => {
     const jsSlashRunner = 'third-party/JS-Slash-Runner';
     const littleWhiteBox = 'third-party/LittleWhiteBox';

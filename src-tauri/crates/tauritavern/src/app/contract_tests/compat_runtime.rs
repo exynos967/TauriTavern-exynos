@@ -469,7 +469,7 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
     assert_eq!(global_after_dup.get("world_day"), Some(&json!(8)));
 
     // Transaction rollback check: when the state insert fails inside the atomic commit
-    // (colliding state_id), global variables MUST roll back untouched in native_settings.
+    // (colliding state_id), global variables MUST roll back untouched in user settings.
     let rollback_ws = "ws_atomic_rollback_test";
     let mut seed_version = tt_domain::models::chat_state::ChatStateVersion::empty_root(
         rollback_ws,
@@ -497,11 +497,8 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
                 workspace_key: rollback_ws.to_string(),
                 idempotency_key: "forced-rollback-key".to_string(),
                 version: poisoned_version,
-                global_variables_update: Some((
-                    tt_application::services::chat_state_service::TEMPLATE_GLOBAL_VARS_NATIVE_KEY
-                        .to_string(),
-                    r#"{"world_day":999}"#.to_string(),
-                )),
+                binding: None,
+                global_variables_update: Some(Map::from_iter([("world_day".into(), json!(999))])),
             },
         )
         .await
@@ -554,6 +551,7 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
     let committed = fixture
         .chat_state_service
         .commit_compiled_context_state(
+            None,
             &tt_domain::models::chat_state::ChatStateVersion::empty_root(
                 rollback_ws,
                 chrono::Utc::now().timestamp_millis(),
@@ -658,6 +656,8 @@ async fn context_compiler_provenance_persists_in_llm_api_log_and_strips_wire_fie
             up_to_message_count: None,
             world_info_budget_pct: None,
             world_info_hard_token_cap: Some(1200),
+            evaluate_ejs: true,
+            extension_prompts: Vec::new(),
             include_world_info: true,
         })
         .await
@@ -1428,6 +1428,7 @@ async fn agent_output_side_effect_failure_halts_in_partial_success_with_exact_sw
     let branch_res = fixture
         .chat_state_service
         .commit_compiled_context_state(
+            None,
             &base,
             base.variables.clone(),
             base.scene_working_set.clone(),
@@ -1969,6 +1970,7 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
             global_variables: Map::new(),
             local_variables: Map::new(),
             message_variables: Map::new(),
+            evaluate_ejs: true,
             materialize_initial_into_local: false,
             macro_engine: MacroEngine::default(),
         })
@@ -2010,6 +2012,7 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
                 global_variables: Map::new(),
                 local_variables: Map::new(),
                 message_variables: Map::new(),
+                evaluate_ejs: true,
                 materialize_initial_into_local: false,
                 macro_engine: MacroEngine::default(),
             })
@@ -2225,6 +2228,8 @@ async fn context_compiler_and_worldinfo_fail_fast_on_preset_tool_id_and_recall_e
         up_to_message_count: None,
         world_info_budget_pct: None,
         world_info_hard_token_cap: Some(512),
+        evaluate_ejs: true,
+        extension_prompts: Vec::new(),
         include_world_info: false,
     };
 
@@ -2710,6 +2715,8 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
         up_to_message_count: None,
         world_info_budget_pct: None,
         world_info_hard_token_cap: Some(512),
+        evaluate_ejs: true,
+        extension_prompts: Vec::new(),
         include_world_info: false,
     };
 
@@ -4361,6 +4368,8 @@ async fn tavern_helper_partial_lorebook_and_integrity_workspace_key_unification(
             up_to_message_count: None,
             world_info_budget_pct: None,
             world_info_hard_token_cap: None,
+            evaluate_ejs: true,
+            extension_prompts: Vec::new(),
             include_world_info: false,
         })
         .await

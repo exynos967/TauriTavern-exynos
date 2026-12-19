@@ -79,7 +79,13 @@ pub trait ChatCommitRepository: Send + Sync {
         &self,
         session_id: &str,
         expected_size: u64,
-    ) -> Result<ChatCommitTarget, DomainError>;
+    ) -> Result<
+        (
+            ChatCommitTarget,
+            Option<tt_contracts::chat::ChatVariableProjection>,
+        ),
+        DomainError,
+    >;
 
     /// Aborting an absent or already-consumed session is a successful no-op.
     async fn abort(&self, session_id: &str) -> Result<(), DomainError>;

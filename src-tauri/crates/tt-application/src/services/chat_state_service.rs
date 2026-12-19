@@ -10,12 +10,10 @@ use tt_domain::models::chat_state::{
     project_state_to_chat_metadata, resolve_effective_state_id, seed_state_from_chat_metadata,
 };
 use tt_ports::repositories::chat_state_repository::{
-    AtomicOutputSideEffectCommit, AtomicOutputSideEffectOutcome, ChatStateRepository,
+    AtomicOutputSideEffectCommit, AtomicOutputSideEffectOutcome, ChatStateBinding,
+    ChatStateRepository,
 };
 use tt_ports::repositories::settings_repository::SettingsRepository;
-
-/// Key in `native_settings` storing global template/TavernHelper variables.
-pub const TEMPLATE_GLOBAL_VARS_NATIVE_KEY: &str = "template_global_vars";
 
 /// Single source of truth for branch/swipe-aware chat state versions:
 /// chat/local variables, timed WorldInfo / scene working set, and Agent `persist/` manifests.
@@ -140,22 +138,6 @@ impl ChatStateService {
         })
     }
 
-    fn serialize_global_variables_update(
-        global_variables_update: Option<Map<String, Value>>,
-    ) -> Result<Option<(String, String)>, ApplicationError> {
-        match global_variables_update {
-            Some(vars) => {
-                let raw = serde_json::to_string(&Value::Object(vars)).map_err(|e| {
-                    ApplicationError::ValidationError(format!(
-                        "Serialize template_global_vars: {e}"
-                    ))
-                })?;
-                Ok(Some((TEMPLATE_GLOBAL_VARS_NATIVE_KEY.to_string(), raw)))
-            }
-            None => Ok(None),
-        }
-    }
-
     /// Commits a new immutable `ChatStateVersion` derived from `parent_state_id`.
     ///
     /// When `persist_manifest_json` is `None`, automatically preserves the parent's
@@ -188,6 +170,7 @@ impl ChatStateService {
     /// context compilation (global-only, branch-only, or combined inside one SQLite write tx).
     pub async fn commit_compiled_context_state(
         &self,
+        binding: Option<ChatStateBinding>,
         effective_state: &ChatStateVersion,
         next_variables: Map<String, Value>,
         next_scene_working_set: SceneWorkingSet,
@@ -216,10 +199,10 @@ impl ChatStateService {
         } else {
             None
         };
-        let global_update = Self::serialize_global_variables_update(next_global_variables)?;
+
         Ok(self
             .state_repository
-            .commit_state_and_globals(version, global_update)
+            .commit_state_and_globals(version, binding, next_global_variables)
             .await?)
     }
 
@@ -236,7 +219,7 @@ impl ChatStateService {
 
     /// Atomically commits AI output side effects inside a single SQLite write transaction:
     /// checks/registers the unique `(workspace_key, idempotency_key)`, optionally updates
-    /// global variables in `native_settings`, and commits the next `ChatStateVersion`.
+    /// global variables in user settings, and commits the next `ChatStateVersion`.
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_output_side_effect_atomic(
         &self,
@@ -248,6 +231,7 @@ impl ChatStateService {
         scene_working_set: SceneWorkingSet,
         persist_manifest_json: Option<String>,
         global_variables_update: Option<Map<String, Value>>,
+        binding: ChatStateBinding,
     ) -> Result<AtomicOutputSideEffectOutcome, ApplicationError> {
         let version = self
             .build_next_state_version(
@@ -259,7 +243,6 @@ impl ChatStateService {
                 persist_manifest_json,
             )
             .await?;
-        let global_update = Self::serialize_global_variables_update(global_variables_update)?;
 
         Ok(self
             .state_repository
@@ -267,7 +250,8 @@ impl ChatStateService {
                 workspace_key: workspace_key.to_owned(),
                 idempotency_key: idempotency_key.to_owned(),
                 version,
-                global_variables_update: global_update,
+                global_variables_update,
+                binding: Some(binding),
             })
             .await?)
     }
@@ -315,26 +299,22 @@ impl ChatStateService {
     }
 
     pub async fn get_global_variables(&self) -> Result<Map<String, Value>, ApplicationError> {
-        let Some(raw) = self
-            .settings_repository
-            .load_native_json(TEMPLATE_GLOBAL_VARS_NATIVE_KEY)
-            .await?
-        else {
-            return Ok(Map::new());
-        };
-        let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
-            ApplicationError::InternalError(format!("Invalid template_global_vars JSON: {e}"))
-        })?;
-        Ok(parsed.as_object().cloned().unwrap_or_default())
+        let stored = self.settings_repository.load_user_settings().await?;
+        Ok(stored
+            .settings
+            .get(&["extension_settings", "variables", "global"])
+            .map_err(|e| {
+                ApplicationError::ValidationError(format!("Invalid global variables: {e}"))
+            })?
+            .unwrap_or_default())
     }
 
     pub async fn set_global_variables(
         &self,
         vars: Map<String, Value>,
     ) -> Result<(), ApplicationError> {
-        let global_update = Self::serialize_global_variables_update(Some(vars))?;
         self.state_repository
-            .commit_state_and_globals(None, global_update)
+            .commit_state_and_globals(None, None, Some(vars))
             .await?;
         Ok(())
     }

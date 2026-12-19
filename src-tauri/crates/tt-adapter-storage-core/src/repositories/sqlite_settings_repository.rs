@@ -219,6 +219,37 @@ impl SqliteSettingsRepository {
         Ok(())
     }
 
+    pub fn write_global_variables_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        vars: serde_json::Map<String, Value>,
+        now: i64,
+    ) -> Result<(), DomainError> {
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT raw_json FROM settings_sections WHERE section = 'core'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Load core settings", e))?;
+        let mut core = JsonDocument::parse(raw.as_deref().unwrap_or("{}").as_bytes())
+            .map_err(|e| DomainError::InvalidData(format!("Invalid core settings: {e}")))?;
+        core.object_entry(&["extension_settings", "variables"])
+            .map_err(|e| DomainError::InvalidData(format!("Invalid variable settings: {e}")))?
+            .set("global", &Value::Object(vars));
+        Self::persist_section_in_tx(tx, SECTION_KEYS[CORE_INDEX], &core.to_vec(), now)?;
+        Self::clear_legacy_globals(tx)
+    }
+
+    fn clear_legacy_globals(tx: &rusqlite::Transaction<'_>) -> Result<(), DomainError> {
+        tx.execute(
+            "DELETE FROM native_settings WHERE key = 'template_global_vars'",
+            [],
+        )
+        .map_err(|e| map_sqlite_error("Retire legacy global variables", e))?;
+        Ok(())
+    }
+
     fn load_or_init_section(
         tx: &rusqlite::Transaction<'_>,
         index: usize,
@@ -643,6 +674,37 @@ impl SettingsRepository for SqliteSettingsRepository {
                         texts[idx] = bytes;
                         migrated = true;
                     }
+                }
+                let legacy: Option<String> = tx
+                    .query_row(
+                        "SELECT raw_json FROM native_settings WHERE key = 'template_global_vars'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Load legacy global variables", e))?;
+                if let Some(raw) = legacy {
+                    let core = &mut split_sections[CORE_INDEX];
+                    let globals = core
+                        .get::<serde_json::Map<String, Value>>(&[
+                            "extension_settings",
+                            "variables",
+                            "global",
+                        ])
+                        .map_err(|e| DomainError::InvalidData(format!("Invalid globals: {e}")))?;
+                    if globals.is_none_or(|vars| vars.is_empty()) {
+                        let vars: serde_json::Map<String, Value> = serde_json::from_str(&raw)
+                            .map_err(|e| {
+                                DomainError::InvalidData(format!("Invalid legacy globals: {e}"))
+                            })?;
+                        core.object_entry(&["extension_settings", "variables"])
+                            .map_err(|e| {
+                                DomainError::InvalidData(format!("Invalid variable settings: {e}"))
+                            })?
+                            .set("global", &Value::Object(vars));
+                        migrated = true;
+                    }
+                    Self::clear_legacy_globals(tx)?;
                 }
                 if migrated {
                     let bytes = split_sections[CORE_INDEX].to_vec();

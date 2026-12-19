@@ -287,38 +287,17 @@ fn any_swipe_has_message_vars(message: &Value) -> bool {
         })
 }
 
-fn write_top_level_message_vars(target: &mut Value, vars: Map<String, Value>) {
-    let Some(obj) = target.as_object_mut() else {
-        return;
-    };
-    let extra = obj
-        .entry("extra")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !extra.is_object() {
-        *extra = Value::Object(Map::new());
-    }
-    let tt = extra
-        .as_object_mut()
-        .expect("object")
-        .entry("tauritavern")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !tt.is_object() {
-        *tt = Value::Object(Map::new());
-    }
-    tt.as_object_mut()
-        .expect("object")
-        .insert("messageVars".to_string(), Value::Object(vars));
-}
-
-/// Reads message-scoped variables (`extra.tauritavern.messageVars`) for a specific swipe
-/// (or the message's active swipe when `swipe_id` is `None`).
-///
-/// Falls back to legacy top-level `message.extra.tauritavern.messageVars` only when reading
-/// the active swipe of a message that has not yet stored swipe-scoped `messageVars` in
-/// `swipe_info[*]`, preventing cross-swipe variable leakage.
 pub fn extract_swipe_message_vars(message: &Value, swipe_id: Option<usize>) -> Map<String, Value> {
     let active_swipe = active_swipe_index(message);
     let target_swipe = swipe_id.unwrap_or(active_swipe);
+    if let Some(vars) = message
+        .get("variables")
+        .and_then(Value::as_array)
+        .and_then(|slots| slots.get(target_swipe))
+        .and_then(Value::as_object)
+    {
+        return vars.clone();
+    }
     if let Some(vars) = message
         .get("swipe_info")
         .and_then(Value::as_array)
@@ -338,57 +317,42 @@ pub fn extract_swipe_message_vars(message: &Value, swipe_id: Option<usize>) -> M
     Map::new()
 }
 
-/// Reads message-scoped variables (`extra.tauritavern.messageVars`) for the active swipe.
+/// Reads message-scoped variables for the active swipe.
 pub fn extract_message_vars(message: &Value) -> Map<String, Value> {
     extract_swipe_message_vars(message, None)
 }
 
-/// Writes message-scoped variables onto `swipe_info[swipe_id].extra.tauritavern.messageVars`
-/// so swipes of the same message remain strictly isolated.
-///
-/// If the message previously stored legacy top-level `messageVars` without per-swipe slots,
-/// those legacy variables are preserved under `swipe_info[active_swipe]` before mutating
-/// `swipe_id`. When `swipe_id` is the active swipe, top-level `message.extra.tauritavern.messageVars`
-/// is mirrored to match SillyTavern's active-swipe convention.
 pub fn set_swipe_message_vars(message: &mut Value, swipe_id: usize, vars: Map<String, Value>) {
     if !message.is_object() {
         return;
     }
-    let active_swipe = active_swipe_index(message);
-    let legacy_active_vars = if swipe_id != active_swipe && !any_swipe_has_message_vars(message) {
-        message
-            .pointer("/extra/tauritavern/messageVars")
-            .and_then(Value::as_object)
-            .cloned()
-    } else {
-        None
-    };
-
-    {
-        let obj = message.as_object_mut().expect("object");
-        let swipes = obj
-            .entry("swipe_info")
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if !swipes.is_array() {
-            *swipes = Value::Array(Vec::new());
-        }
-        let arr = swipes.as_array_mut().expect("array");
-        let needed_len = swipe_id.max(if legacy_active_vars.is_some() {
-            active_swipe
-        } else {
-            0
-        }) + 1;
-        while arr.len() < needed_len {
-            arr.push(Value::Object(Map::new()));
-        }
-        if let Some(legacy_vars) = legacy_active_vars {
-            write_top_level_message_vars(&mut arr[active_swipe], legacy_vars);
-        }
-        write_top_level_message_vars(&mut arr[swipe_id], vars.clone());
+    let active = active_swipe_index(message);
+    let legacy = message
+        .pointer_mut("/extra/tauritavern")
+        .and_then(Value::as_object_mut)
+        .and_then(|tt| tt.remove("messageVars"));
+    let migrate_active = legacy.is_some() && !any_swipe_has_message_vars(message);
+    if !message["variables"].is_array() {
+        message["variables"] = json!([]);
     }
-
-    if swipe_id == active_swipe {
-        write_top_level_message_vars(message, vars);
+    let slots = message["variables"].as_array_mut().expect("array");
+    let last = if migrate_active {
+        active.max(swipe_id)
+    } else {
+        swipe_id
+    };
+    if slots.len() <= last {
+        slots.resize(last + 1, Value::Null);
+    }
+    if migrate_active && slots[active].is_null() {
+        slots[active] = legacy.unwrap_or_default();
+    }
+    slots[swipe_id] = Value::Object(vars);
+    if let Some(tt) = message
+        .pointer_mut(&format!("/swipe_info/{swipe_id}/extra/tauritavern"))
+        .and_then(Value::as_object_mut)
+    {
+        tt.remove("messageVars");
     }
 }
 
@@ -398,18 +362,38 @@ pub fn set_message_vars(message: &mut Value, vars: Map<String, Value>) {
     set_swipe_message_vars(message, active_swipe, vars);
 }
 
+pub fn chat_workspace_key(kind: &str, stable_chat_id: &str) -> String {
+    let identity = json!({ "kind": kind, "stableChatId": stable_chat_id });
+    let digest = Sha256::digest(identity.to_string().as_bytes());
+    format!("chat_{}", hex_lower(&digest[..8]))
+}
+
+/// Compare an incoming ST snapshot against the branch it was actually projected from.
+/// A stale snapshot on a swipe change is not an edit on the newly selected branch.
+pub fn chat_variables_edited(
+    incoming: Option<&Map<String, Value>>,
+    projected: Option<&ChatStateVersion>,
+    effective: Option<&ChatStateVersion>,
+) -> bool {
+    let Some(vars) = incoming else { return false };
+    if let Some(base) = projected.or(effective) {
+        return vars != &base.variables && effective.is_none_or(|state| vars != &state.variables);
+    }
+    !vars.is_empty()
+}
+
+pub fn project_chat_variables(state: &ChatStateVersion, meta: &mut Value) {
+    meta["variables"] = Value::Object(state.variables.clone());
+    meta["extensions"]["tauritavern"]["projectedStateId"] = json!(state.state_id);
+}
+
 /// Projects effective `ChatStateVersion` into ST `.jsonl` header `chat_metadata` on export.
 pub fn project_state_to_chat_metadata(state: &ChatStateVersion, chat_metadata: &mut Value) {
     if !chat_metadata.is_object() {
         *chat_metadata = Value::Object(Map::new());
     }
+    project_chat_variables(state, chat_metadata);
     let meta = chat_metadata.as_object_mut().expect("object");
-    if !state.variables.is_empty() {
-        meta.insert(
-            "variables".to_string(),
-            Value::Object(state.variables.clone()),
-        );
-    }
     if !state.scene_working_set.timed_world_info.sticky.is_empty()
         || !state.scene_working_set.timed_world_info.cooldown.is_empty()
     {
@@ -459,4 +443,37 @@ pub fn seed_state_from_chat_metadata(
         ..Default::default()
     };
     (variables, scene)
+}
+
+#[cfg(test)]
+mod variable_projection_tests {
+    use super::*;
+
+    #[test]
+    fn message_variables_are_swipe_indexed_and_chat_projection_is_watermarked() {
+        let mut message = json!({"swipe_id": 1, "variables": [ {"mood":"calm"} ]});
+        let mut vars = Map::new();
+        vars.insert("mood".into(), json!("alert"));
+        set_swipe_message_vars(&mut message, 1, vars.clone());
+        assert_eq!(extract_swipe_message_vars(&message, Some(1)), vars);
+        assert_eq!(message["variables"][1]["mood"], "alert");
+
+        let state = ChatStateVersion {
+            variables: vars.clone(),
+            state_id: "state-1".into(),
+            ..ChatStateVersion::empty_root("chat", 1)
+        };
+        let mut metadata = json!({});
+        project_chat_variables(&state, &mut metadata);
+        assert_eq!(metadata["variables"]["mood"], "alert");
+        assert_eq!(
+            metadata["extensions"]["tauritavern"]["projectedStateId"],
+            "state-1"
+        );
+        assert!(!chat_variables_edited(
+            metadata["variables"].as_object(),
+            Some(&state),
+            Some(&state)
+        ));
+    }
 }

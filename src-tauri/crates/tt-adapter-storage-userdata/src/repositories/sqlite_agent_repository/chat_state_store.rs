@@ -4,12 +4,13 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tokio::fs;
 
-use tt_adapter_storage_core::sqlite::rusqlite::{self, OptionalExtension, Row, params};
+use tt_adapter_storage_core::SqliteSettingsRepository;
+use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
 use tt_adapter_storage_core::sqlite::{
     exec, map_sqlite_error, now_epoch_ms, query_optional, query_vec,
 };
 use tt_domain::errors::DomainError;
-use tt_domain::models::chat_state::{ChatStateVersion, SceneWorkingSet, compute_chat_state_digest};
+use tt_domain::models::chat_state::ChatStateVersion;
 use tt_ports::repositories::chat_state_repository::{
     AtomicOutputSideEffectCommit, AtomicOutputSideEffectOutcome, ChatStateRepository,
 };
@@ -18,29 +19,21 @@ use super::SqliteAgentRepository;
 use super::fs_tree::{copy_directory_contents, inspect_optional_dir, remove_optional_dir};
 use super::validate_segment;
 
-fn decode_chat_state_row(row: &Row<'_>) -> rusqlite::Result<ChatStateVersion> {
-    let vars_raw: String = row.get(4)?;
-    let scene_raw: String = row.get(5)?;
-    let variables: Map<String, Value> = serde_json::from_str(&vars_raw).unwrap_or_default();
-    let scene_working_set: SceneWorkingSet = serde_json::from_str(&scene_raw).unwrap_or_default();
-    Ok(ChatStateVersion {
-        workspace_key: row.get(0)?,
-        state_id: row.get(1)?,
-        parent_state_id: row.get(2)?,
-        run_id: row.get(3)?,
-        variables,
-        scene_working_set,
-        persist_manifest_json: row.get(6)?,
-        content_digest: row.get(7)?,
-        created_at_ms: row.get(8)?,
-    })
-}
+use tt_adapter_storage_core::repositories::chat_state::{
+    PreparedVersionCommit, SELECT_CHAT_STATE_COLUMNS, commit_version_in_tx, decode_chat_state_row,
+    prepare_version_for_commit,
+};
 
-const SELECT_CHAT_STATE_COLUMNS: &str = "
-    workspace_key, state_id, parent_state_id, run_id,
-    variables_json, scene_working_set_json, persist_manifest_json,
-    content_digest, created_at_ms
-";
+fn prepare_validated_version(
+    version: ChatStateVersion,
+) -> Result<PreparedVersionCommit, DomainError> {
+    validate_segment(&version.workspace_key, "workspace_key")?;
+    validate_segment(&version.state_id, "state_id")?;
+    if let Some(parent) = &version.parent_state_id {
+        validate_segment(parent, "parent_state_id")?;
+    }
+    prepare_version_for_commit(version)
+}
 
 #[async_trait]
 impl ChatStateRepository for SqliteAgentRepository {
@@ -98,10 +91,11 @@ impl ChatStateRepository for SqliteAgentRepository {
     async fn commit_state_and_globals(
         &self,
         version: Option<ChatStateVersion>,
-        global_variables_update: Option<(String, String)>,
+        binding: Option<tt_ports::repositories::chat_state_repository::ChatStateBinding>,
+        global_variables_update: Option<Map<String, Value>>,
     ) -> Result<Option<ChatStateVersion>, DomainError> {
         let prepared = match version {
-            Some(v) => Some(prepare_version_for_commit(v)?),
+            Some(v) => Some(prepare_validated_version(v)?),
             None => None,
         };
         if prepared.is_none() && global_variables_update.is_none() {
@@ -113,11 +107,19 @@ impl ChatStateRepository for SqliteAgentRepository {
                     .as_ref()
                     .map(|p| p.version.created_at_ms)
                     .unwrap_or_else(now_epoch_ms);
-                if let Some((native_key, raw_json)) = global_variables_update {
-                    write_global_variables_in_tx(tx, &native_key, &raw_json, ts)?;
+                if let Some(vars) = global_variables_update {
+                    SqliteSettingsRepository::write_global_variables_in_tx(tx, vars, ts)?;
                 }
                 match prepared {
-                    Some(prepared) => Ok(Some(commit_version_in_tx(tx, prepared, false)?)),
+                    Some(prepared) => {
+                        let state = commit_version_in_tx(tx, prepared, false)?;
+                        if let Some(binding) = binding {
+                            tt_adapter_storage_core::SqliteChatRepository::bind_chat_state(
+                                tx, binding, &state,
+                            )?;
+                        }
+                        Ok(Some(state))
+                    }
                     None => Ok(None),
                 }
             })
@@ -176,7 +178,7 @@ impl ChatStateRepository for SqliteAgentRepository {
                 "commit workspace_key does not match version.workspace_key".to_string(),
             ));
         }
-        let prepared = prepare_version_for_commit(commit.version)?;
+        let prepared = prepare_validated_version(commit.version)?;
         let workspace_key = commit.workspace_key;
         let idempotency_key = commit.idempotency_key;
         let global_variables_update = commit.global_variables_update;
@@ -212,15 +214,20 @@ impl ChatStateRepository for SqliteAgentRepository {
                 }
 
                 // 2-3. Write global vars (if any) and branch state version atomically with strict INSERT.
-                if let Some((native_key, raw_json)) = global_variables_update {
-                    write_global_variables_in_tx(
+                if let Some(vars) = global_variables_update {
+                    SqliteSettingsRepository::write_global_variables_in_tx(
                         tx,
-                        &native_key,
-                        &raw_json,
+                        vars,
                         prepared.version.created_at_ms,
                     )?;
                 }
                 let committed = commit_version_in_tx(tx, prepared, true)?;
+
+                if let Some(binding) = commit.binding {
+                    tt_adapter_storage_core::SqliteChatRepository::bind_chat_state(
+                        tx, binding, &committed,
+                    )?;
+                }
 
                 // 4. Register the unique `(workspace_key, idempotency_key)` guard in the same tx.
                 tx.execute(
@@ -476,124 +483,4 @@ impl ChatStateRepository for SqliteAgentRepository {
         let _ = remove_optional_dir(&states_dir, "Workspace persistent-states").await?;
         Ok(deleted)
     }
-}
-
-struct PreparedVersionCommit {
-    version: ChatStateVersion,
-    variables_json: String,
-    scene_working_set_json: String,
-    digest: String,
-}
-
-fn prepare_version_for_commit(
-    mut version: ChatStateVersion,
-) -> Result<PreparedVersionCommit, DomainError> {
-    validate_segment(&version.workspace_key, "workspace_key")?;
-    validate_segment(&version.state_id, "state_id")?;
-    if let Some(parent) = &version.parent_state_id {
-        validate_segment(parent, "parent_state_id")?;
-    }
-
-    let variables_json = serde_json::to_string(&version.variables).map_err(|e| {
-        DomainError::InvalidData(format!("Serialize chat_state variables_json: {e}"))
-    })?;
-    let scene_working_set_json =
-        serde_json::to_string(&version.scene_working_set).map_err(|e| {
-            DomainError::InvalidData(format!("Serialize chat_state scene_working_set_json: {e}"))
-        })?;
-    let digest = compute_chat_state_digest(
-        &variables_json,
-        &scene_working_set_json,
-        version.persist_manifest_json.as_deref(),
-    );
-    version.content_digest = digest.clone();
-    if version.created_at_ms <= 0 {
-        version.created_at_ms = now_epoch_ms();
-    }
-
-    Ok(PreparedVersionCommit {
-        version,
-        variables_json,
-        scene_working_set_json,
-        digest,
-    })
-}
-
-fn write_global_variables_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    native_key: &str,
-    raw_json: &str,
-    updated_at_ms: i64,
-) -> Result<(), DomainError> {
-    tx.execute(
-        "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
-         VALUES (?1, ?2, ?3)",
-        params![native_key, raw_json, updated_at_ms],
-    )
-    .map_err(|e| map_sqlite_error("Update native_settings global vars in tx", e))?;
-    Ok(())
-}
-
-fn commit_version_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    prepared: PreparedVersionCommit,
-    strict_insert: bool,
-) -> Result<ChatStateVersion, DomainError> {
-    let PreparedVersionCommit {
-        version,
-        variables_json,
-        scene_working_set_json,
-        digest,
-    } = prepared;
-
-    if let Some(parent_id) = version.parent_state_id.as_deref() {
-        let parent_sql = format!(
-            "SELECT {SELECT_CHAT_STATE_COLUMNS} FROM chat_state_versions
-             WHERE workspace_key = ?1 AND state_id = ?2"
-        );
-        let parent: Option<ChatStateVersion> = tx
-            .query_row(
-                &parent_sql,
-                params![&version.workspace_key, parent_id],
-                decode_chat_state_row,
-            )
-            .optional()
-            .map_err(|e| map_sqlite_error("Check parent chat_state_version", e))?;
-        if let Some(parent_row) = parent
-            && parent_row.content_digest == digest
-        {
-            return Ok(parent_row);
-        }
-    }
-
-    let insert_sql = if strict_insert {
-        "INSERT INTO chat_state_versions (
-            workspace_key, state_id, parent_state_id, run_id,
-            variables_json, scene_working_set_json, persist_manifest_json,
-            content_digest, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
-    } else {
-        "INSERT OR REPLACE INTO chat_state_versions (
-            workspace_key, state_id, parent_state_id, run_id,
-            variables_json, scene_working_set_json, persist_manifest_json,
-            content_digest, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
-    };
-    tx.execute(
-        insert_sql,
-        params![
-            &version.workspace_key,
-            &version.state_id,
-            &version.parent_state_id,
-            &version.run_id,
-            &variables_json,
-            &scene_working_set_json,
-            &version.persist_manifest_json,
-            &version.content_digest,
-            version.created_at_ms,
-        ],
-    )
-    .map_err(|e| map_sqlite_error("Insert chat_state_version", e))?;
-
-    Ok(version)
 }
