@@ -273,7 +273,10 @@ test('an entry form closed along with the other drawers stops rendering and rese
     // Opening another drawer closes every open one.
     const settings = window.document.querySelector('#ai-config-button .drawer-toggle');
     await script.doNavbarIconClick.call(settings);
-    await Promise.all(popup.getAnimations().map(animation => animation.finished));
+    // WebKit cancels running CSS animations with AbortError when closing transitions apply `display: none`.
+    await Promise.all(popup.getAnimations().map(animation => animation.finished.catch(error => {
+        if (error?.name !== 'AbortError') throw error;
+    })));
     expect(window.getComputedStyle(popup).display).toBe('none');
     expect(field.value).toBe('');
     expect(popup.querySelector('.tt-codemirror-editor')).toBe(null);

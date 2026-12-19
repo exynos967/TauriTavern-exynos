@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::dto::tokenization_dto::TextTokenCountRequestDto;
@@ -12,7 +12,8 @@ use crate::services::embedding_service::{EmbeddingService, EmbeddingSourceContex
 use crate::services::tokenization_service::TokenizationService;
 use tt_contracts::context_compiler::CompilationMode;
 use tt_contracts::database::{
-    DatabaseOpenOptions, DatabaseOperation, DatabaseRequest, DatabaseResponse, Direction, NodeId,
+    DatabaseNode, DatabaseOpenOptions, DatabaseOperation, DatabaseRequest, DatabaseResponse,
+    Direction, NodeId, QueryResult, QueryValue,
 };
 use tt_contracts::observability::{
     WorldInfoInjectedLevel, WorldInfoRecallSource, WorldInfoRetrievalEntryTraceDto,
@@ -325,27 +326,6 @@ impl WorldInfoEngineService {
             .delete_entries(book_name, uids)
             .await?;
         if removed > 0 {
-            if let Err(err) = self.ensure_worldinfo_graph_open().await {
-                self.mark_graph_book_stale(book_name);
-                return Err(ApplicationError::InternalError(format!(
-                    "WorldInfo `delete_entries` persisted to SQLite for book `{book_name}`, but opening `{WORLDINFO_GRAPH_NAMESPACE}` failed (book marked stale; re-run sync_book_graph): {err}"
-                )));
-            }
-            for &uid in uids {
-                let node_id = entry_graph_node_id(book_name, uid);
-                match self
-                    .execute_graph_op(DatabaseOperation::Delete { id: node_id })
-                    .await
-                {
-                    Ok(_) | Err(ApplicationError::NotFound(_)) => {}
-                    Err(err) => {
-                        self.mark_graph_book_stale(book_name);
-                        return Err(ApplicationError::InternalError(format!(
-                            "WorldInfo `delete_entries` persisted to SQLite for book `{book_name}`, but deleting node {node_id} ({book_name}#{uid}) in `{WORLDINFO_GRAPH_NAMESPACE}` failed (book marked stale; re-run sync_book_graph): {err}"
-                        )));
-                    }
-                }
-            }
             self.sync_book_graph_after_mutation(book_name, "delete_entries")
                 .await?;
         }
@@ -479,10 +459,77 @@ impl WorldInfoEngineService {
         }
     }
 
+    async fn list_book_graph_nodes(
+        &self,
+        book_name: &str,
+    ) -> Result<Vec<DatabaseNode>, ApplicationError> {
+        let mut params = BTreeMap::new();
+        params.insert("book".to_string(), Value::String(book_name.to_owned()));
+        let response = self
+            .execute_graph_op(DatabaseOperation::Query {
+                query: "MATCH (n) WHERE n.book == $book RETURN n".to_string(),
+                params,
+            })
+            .await?;
+        let DatabaseResponse::Query(QueryResult::Query { rows }) = response else {
+            return Err(ApplicationError::InternalError(format!(
+                "WorldInfo graph query for book `{book_name}` in `{WORLDINFO_GRAPH_NAMESPACE}` returned unexpected response: {response:?}"
+            )));
+        };
+        let mut nodes = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            match row.remove("n") {
+                Some(QueryValue::Node(node)) => nodes.push(node),
+                other => {
+                    return Err(ApplicationError::InternalError(format!(
+                        "WorldInfo graph query for book `{book_name}` in `{WORLDINFO_GRAPH_NAMESPACE}` returned unexpected row cell: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(nodes)
+    }
+
+    async fn purge_book_graph_nodes(&self, book_name: &str) -> Result<(), ApplicationError> {
+        let existing_nodes = self.list_book_graph_nodes(book_name).await?;
+        if existing_nodes.is_empty() {
+            return Ok(());
+        }
+        for node in &existing_nodes {
+            for edge in &node.edges {
+                match self
+                    .execute_graph_op(DatabaseOperation::Unlink {
+                        src: node.id,
+                        dst: edge.target_id,
+                        label: Some(edge.label.clone()),
+                    })
+                    .await
+                {
+                    Ok(_) | Err(ApplicationError::NotFound(_)) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        for node in &existing_nodes {
+            match self
+                .execute_graph_op(DatabaseOperation::Delete { id: node.id })
+                .await
+            {
+                Ok(_) | Err(ApplicationError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
     async fn sync_book_graph_inner(&self, book_name: &str) -> Result<usize, ApplicationError> {
         self.ensure_worldinfo_graph_open().await?;
         let entries = self.world_info_repository.list_entries(book_name).await?;
         let active: Vec<&WorldEntry> = entries.iter().filter(|e| !e.disabled).collect();
+
+        // Always reconcile existing nodes and edges for `book_name` first so deleted,
+        // disabled, empty, or edited entries never leave ghost nodes or stale edges.
+        self.purge_book_graph_nodes(book_name).await?;
         if active.is_empty() {
             return Ok(0);
         }
@@ -2050,6 +2097,10 @@ fn clone_graph_op(op: &DatabaseOperation) -> DatabaseOperation {
             direction: *direction,
         },
         DatabaseOperation::Delete { id } => DatabaseOperation::Delete { id: *id },
+        DatabaseOperation::Query { query, params } => DatabaseOperation::Query {
+            query: query.clone(),
+            params: params.clone(),
+        },
         DatabaseOperation::Flush => DatabaseOperation::Flush,
         _ => DatabaseOperation::Stats,
     }

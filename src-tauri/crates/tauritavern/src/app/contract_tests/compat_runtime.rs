@@ -2827,7 +2827,8 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
         ios_policy,
     );
 
-    // 2a. Valid compiled DTO previews cleanly for Claude and forwards `is_error: true` on tool_result.
+    // 2a. Valid compiled DTO previews cleanly for Claude and preserves full tool_result metadata
+    // strictly inside Anthropic's native `tool_result` schema (no illegal top-level keys).
     let mut claude_dto = wire_dto.clone();
     claude_dto
         .payload
@@ -2842,21 +2843,64 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
     let claude_msgs = claude_preview.payload["messages"]
         .as_array()
         .expect("claude messages array");
-    let has_claude_error_block = claude_msgs.iter().any(|msg| {
-        msg.get("content")
-            .and_then(Value::as_array)
-            .is_some_and(|blocks| {
-                blocks.iter().any(|b| {
-                    b.get("type").and_then(Value::as_str) == Some("tool_result")
-                        && b.get("tool_use_id").and_then(Value::as_str) == Some("call_err")
-                        && b.get("is_error").and_then(Value::as_bool) == Some(true)
-                })
-            })
-    });
-    assert!(
-        has_claude_error_block,
-        "Claude tool_result block must preserve is_error=true: {:?}",
+    let claude_tool_blocks: Vec<&serde_json::Map<String, Value>> = claude_msgs
+        .iter()
+        .filter_map(|msg| msg.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .collect();
+    assert_eq!(
+        claude_tool_blocks.len(),
+        2,
+        "expected both call_err and call_ok Claude tool_result blocks: {:?}",
         claude_msgs
+    );
+    for block in &claude_tool_blocks {
+        for key in block.keys() {
+            assert!(
+                matches!(
+                    key.as_str(),
+                    "type" | "tool_use_id" | "content" | "is_error"
+                ),
+                "illegal non-Anthropic key `{key}` on Claude tool_result block: {block:?}"
+            );
+        }
+    }
+    let claude_err_block = claude_tool_blocks
+        .iter()
+        .find(|b| b.get("tool_use_id").and_then(Value::as_str) == Some("call_err"))
+        .expect("Claude call_err tool_result block");
+    assert_eq!(claude_err_block.get("is_error"), Some(&json!(true)));
+    let claude_err_text = claude_err_block
+        .get("content")
+        .and_then(Value::as_str)
+        .expect("Claude call_err text");
+    assert!(
+        claude_err_text.contains("## Tool error (worldinfo.book_locked)")
+            && claude_err_text.matches("worldinfo.book_locked").count() == 1
+            && claude_err_text.contains("Book is locked")
+            && claude_err_text
+                .contains("Structured result: {\"book\":\"Lore\",\"retryable\":false}")
+            && claude_err_text.contains("Resource refs: worldinfo:Lore#7"),
+        "Claude call_err tool_result must preserve full metadata without duplicating banner: {claude_err_text}"
+    );
+    let claude_ok_block = claude_tool_blocks
+        .iter()
+        .find(|b| b.get("tool_use_id").and_then(Value::as_str) == Some("call_ok"))
+        .expect("Claude call_ok tool_result block");
+    assert!(claude_ok_block.get("is_error").is_none());
+    let claude_ok_text = claude_ok_block
+        .get("content")
+        .and_then(Value::as_str)
+        .expect("Claude call_ok text");
+    assert!(
+        claude_ok_text
+            .matches("{\"hp\":88,\"zone\":\"citadel\"}")
+            .count()
+            == 1
+            && claude_ok_text.contains("Resource refs: state:sheet"),
+        "Claude call_ok tool_result must preserve structured JSON (deduplicated) & resource_refs: {claude_ok_text}"
     );
 
     // 2b. Malformed `_tauritavern_provenance` fails fast instead of silently becoming None.
@@ -2896,6 +2940,7 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
     struct SwitchableGraphBackend {
         fail_writes: Arc<AtomicBool>,
         not_found_subgraph: Arc<AtomicBool>,
+        nodes: std::sync::Mutex<std::collections::HashMap<u64, (String, Value)>>,
     }
 
     #[async_trait]
@@ -2904,9 +2949,22 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
             match request {
                 DatabaseRequest::Open { .. } => Ok(DatabaseResponse::Unit),
                 DatabaseRequest::Execute { operation, .. } => match *operation {
-                    DatabaseOperation::Upsert { .. }
-                    | DatabaseOperation::Link { .. }
-                    | DatabaseOperation::Delete { .. } => {
+                    DatabaseOperation::Upsert { id, payload, .. } => {
+                        if self.fail_writes.load(Ordering::SeqCst) {
+                            Err(DomainError::InternalError(
+                                "triviumdb write unavailable".to_string(),
+                            ))
+                        } else {
+                            let book = payload
+                                .get("book")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            self.nodes.lock().unwrap().insert(id, (book, payload));
+                            Ok(DatabaseResponse::Unit)
+                        }
+                    }
+                    DatabaseOperation::Link { .. } | DatabaseOperation::Unlink { .. } => {
                         if self.fail_writes.load(Ordering::SeqCst) {
                             Err(DomainError::InternalError(
                                 "triviumdb write unavailable".to_string(),
@@ -2914,6 +2972,47 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
                         } else {
                             Ok(DatabaseResponse::Unit)
                         }
+                    }
+                    DatabaseOperation::Delete { id } => {
+                        if self.fail_writes.load(Ordering::SeqCst) {
+                            Err(DomainError::InternalError(
+                                "triviumdb write unavailable".to_string(),
+                            ))
+                        } else {
+                            self.nodes.lock().unwrap().remove(&id);
+                            Ok(DatabaseResponse::Unit)
+                        }
+                    }
+                    DatabaseOperation::Query { params, .. } => {
+                        let target_book = params
+                            .get("book")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let rows = self
+                            .nodes
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(_, (book, _))| book == target_book)
+                            .map(|(&id, (_, payload))| {
+                                let mut row = std::collections::BTreeMap::new();
+                                row.insert(
+                                    "n".to_string(),
+                                    tt_contracts::database::QueryValue::Node(
+                                        tt_contracts::database::DatabaseNode {
+                                            id,
+                                            vector: Vec::new(),
+                                            payload: payload.clone(),
+                                            edges: Vec::new(),
+                                        },
+                                    ),
+                                );
+                                row
+                            })
+                            .collect();
+                        Ok(DatabaseResponse::Query(
+                            tt_contracts::database::QueryResult::Query { rows },
+                        ))
                     }
                     DatabaseOperation::Subgraph { .. } => {
                         if self.not_found_subgraph.load(Ordering::SeqCst) {
@@ -2988,6 +3087,7 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
     let db_svc = Arc::new(DatabaseService::new(Arc::new(SwitchableGraphBackend {
         fail_writes: Arc::clone(&fail_writes),
         not_found_subgraph: Arc::clone(&not_found_subgraph),
+        nodes: std::sync::Mutex::new(std::collections::HashMap::new()),
     })));
     let engine = WorldInfoEngineService::new(
         fixture.world_info_repository.clone(),
@@ -3184,4 +3284,274 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
         "expected graph no-seed skip diagnostic in search(): {:?}",
         no_seed_search.diagnostics
     );
+
+    // 3f. When all entries in a synced book are disabled and purge delete fails,
+    // sync_book_graph MUST fail and keep the book marked stale (never clearing stale early).
+    let mut disabled_e1 = e1.clone();
+    disabled_e1.disabled = true;
+    fixture
+        .world_info_repository
+        .upsert_entry(graph_book, disabled_e1)
+        .await
+        .expect("disable sole entry directly in SQLite");
+    fail_writes.store(true, Ordering::SeqCst);
+    let empty_purge_err = engine
+        .sync_book_graph(graph_book)
+        .await
+        .expect_err("all-disabled book sync must fail when deleting old graph nodes fails");
+    assert!(
+        empty_purge_err
+            .to_string()
+            .contains("triviumdb write unavailable"),
+        "expected graph delete failure, got: {empty_purge_err}"
+    );
+    let still_stale_err = engine
+        .search(
+            "citadel",
+            Some(&[graph_book.to_string()]),
+            Some(&[WorldInfoSearchMode::Graph]),
+            5,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect_err("stale gate must remain active when empty/disabled purge fails");
+    assert!(
+        still_stale_err.to_string().contains("stale")
+            && still_stale_err.to_string().contains(graph_book),
+        "expected stale graph error after failed empty purge, got: {still_stale_err}"
+    );
+    fail_writes.store(false, Ordering::SeqCst);
+    assert_eq!(
+        engine
+            .sync_book_graph(graph_book)
+            .await
+            .expect("empty/disabled purge succeeds once writes recover"),
+        0
+    );
+    engine
+        .search(
+            "citadel",
+            Some(&[graph_book.to_string()]),
+            Some(&[WorldInfoSearchMode::Graph]),
+            5,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect("stale gate clears only after old graph nodes are purged");
+}
+
+#[tokio::test]
+async fn worldinfo_sync_book_graph_purges_disabled_and_emptied_book_nodes_and_edges() {
+    use tt_application::services::world_info_engine_service::{
+        WORLDINFO_GRAPH_NAMESPACE, WorldInfoActivationRequest,
+    };
+    use tt_contracts::database::{
+        DatabaseOperation, DatabaseRequest, DatabaseResponse, QueryResult,
+    };
+    use tt_contracts::observability::WorldInfoRecallSource;
+    use tt_contracts::world_info::WorldInfoSearchMode;
+    use tt_domain::macro_engine::MacroEngine;
+    use tt_domain::models::world_info::matcher::GreenLightScanContext;
+    use tt_ports::repositories::vector_repository::LocalEmbeddingModel;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let purge_book = "Purge'Book 中文";
+    let survivor_book = "SurvivorBook";
+
+    let count_book_graph_nodes = |book: String| {
+        let db = Arc::clone(&fixture.database_service);
+        async move {
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("book".to_string(), Value::String(book));
+            let resp = db
+                .execute(DatabaseRequest::Execute {
+                    namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+                    operation: Box::new(DatabaseOperation::Query {
+                        query: "MATCH (n) WHERE n.book == $book RETURN n".to_string(),
+                        params,
+                    }),
+                })
+                .await
+                .expect("query book graph nodes");
+            let DatabaseResponse::Query(QueryResult::Query { rows }) = resp else {
+                panic!("expected QueryResult::Query, got: {resp:?}");
+            };
+            rows.len()
+        }
+    };
+
+    let graph_edge_count = || {
+        let db = Arc::clone(&fixture.database_service);
+        async move {
+            let resp = db
+                .execute(DatabaseRequest::Execute {
+                    namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+                    operation: Box::new(DatabaseOperation::Stats),
+                })
+                .await
+                .expect("read graph stats");
+            let DatabaseResponse::Stats(stats) = resp else {
+                panic!("expected Stats, got: {resp:?}");
+            };
+            (stats.graph.node_count, stats.graph.edge_count)
+        }
+    };
+
+    // Seed an independent control book that must never be affected by purging `purge_book`.
+    let mut s1 = WorldEntry::new_default(survivor_book, 1, 0);
+    s1.keys = vec!["harbor".to_string()];
+    s1.comment = "Harbor Keep".to_string();
+    s1.content = "Safe harbor tower.".to_string();
+    fixture
+        .world_info_engine
+        .upsert_entry(survivor_book, s1)
+        .await
+        .expect("upsert survivor book");
+
+    // Seed 3 linked entries in `purge_book`: 1 mentions 2 ("moonwell"), 2 mentions 3 ("starforge").
+    let mut e1 = WorldEntry::new_default(purge_book, 1, 0);
+    e1.keys = vec!["astral".to_string()];
+    e1.comment = "Astral Gate".to_string();
+    e1.content = "The astral gate leads straight to the moonwell.".to_string();
+
+    let mut e2 = WorldEntry::new_default(purge_book, 2, 0);
+    e2.keys = vec!["moonwell".to_string()];
+    e2.comment = "Moonwell".to_string();
+    e2.content = "Waters of the moonwell cool the starforge.".to_string();
+
+    let mut e3 = WorldEntry::new_default(purge_book, 3, 0);
+    e3.keys = vec!["starforge".to_string()];
+    e3.comment = "Starforge".to_string();
+    e3.content = "Ancient forge of fallen stars.".to_string();
+
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(purge_book, vec![e1.clone(), e2.clone(), e3.clone()])
+        .await
+        .expect("seed 3 linked entries");
+
+    assert_eq!(count_book_graph_nodes(purge_book.to_string()).await, 3);
+    assert_eq!(count_book_graph_nodes(survivor_book.to_string()).await, 1);
+    let (_, initial_edges) = graph_edge_count().await;
+    assert!(
+        initial_edges >= 2,
+        "expected deterministic mention edges in real TriviumDB, got {initial_edges}"
+    );
+
+    // Confirm Graph recall traverses 1 -> 2 ("moonwell").
+    let linked_hits = fixture
+        .world_info_engine
+        .search(
+            "astral",
+            Some(&[purge_book.to_string()]),
+            Some(&[WorldInfoSearchMode::Keyword, WorldInfoSearchMode::Graph]),
+            10,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect("graph search finds linked moonwell");
+    assert!(
+        linked_hits
+            .hits
+            .iter()
+            .any(|h| h.uid == 2 && h.sources.contains(&WorldInfoRecallSource::Graph)),
+        "expected uid=2 via Graph recall, got: {:?}",
+        linked_hits.hits
+    );
+
+    // 1. Disabling 1 of 3 entries purges only that disabled entry's node and its edges.
+    let mut e3_disabled = e3.clone();
+    e3_disabled.disabled = true;
+    fixture
+        .world_info_engine
+        .upsert_entry(purge_book, e3_disabled)
+        .await
+        .expect("disable entry 3 and reconcile graph");
+    assert_eq!(count_book_graph_nodes(purge_book.to_string()).await, 2);
+    assert_eq!(count_book_graph_nodes(survivor_book.to_string()).await, 1);
+
+    // 2. Disabling ALL remaining entries and running sync_book_graph purges every node & edge of `purge_book`.
+    let mut e1_disabled = e1.clone();
+    e1_disabled.disabled = true;
+    let mut e2_disabled = e2.clone();
+    e2_disabled.disabled = true;
+    fixture
+        .world_info_repository
+        .upsert_entries_batch(purge_book, vec![e1_disabled, e2_disabled])
+        .await
+        .expect("disable remaining entries directly in SQLite");
+    assert_eq!(
+        fixture
+            .world_info_engine
+            .sync_book_graph(purge_book)
+            .await
+            .expect("sync all-disabled book purges graph"),
+        0
+    );
+    assert_eq!(
+        count_book_graph_nodes(purge_book.to_string()).await,
+        0,
+        "all-disabled book must leave zero nodes in tt_worldinfo_graph"
+    );
+    let (nodes_after_disable, edges_after_disable) = graph_edge_count().await;
+    assert_eq!(
+        edges_after_disable, 0,
+        "all-disabled book must leave zero edges in tt_worldinfo_graph"
+    );
+    assert_eq!(
+        nodes_after_disable, 1,
+        "only survivor book node should remain"
+    );
+    let post_disable_act = fixture
+        .world_info_engine
+        .activate_for_context(
+            &WorldInfoActivationRequest {
+                scoped_books: vec![(WorldBookScope::Global, purge_book.to_string())],
+                scan: GreenLightScanContext {
+                    messages: vec!["Enter the astral gate".to_string()],
+                    total_chat_messages: 1,
+                    ..Default::default()
+                },
+                enable_graph: true,
+                enable_vector: false,
+                ..Default::default()
+            },
+            &MacroEngine::default(),
+        )
+        .await
+        .expect("activation on all-disabled book succeeds cleanly");
+    assert!(post_disable_act.ephemeral_dynamic_entries.is_empty());
+
+    // 3. Re-populate graph then empty the SQLite book completely -> sync_book_graph purges every node & edge.
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(purge_book, vec![e1, e2])
+        .await
+        .expect("re-enable entries 1 and 2");
+    assert_eq!(count_book_graph_nodes(purge_book.to_string()).await, 2);
+    assert!(graph_edge_count().await.1 >= 1);
+
+    fixture
+        .world_info_repository
+        .delete_entries(purge_book, &[1, 2, 3])
+        .await
+        .expect("empty book in SQLite");
+    assert_eq!(
+        fixture
+            .world_info_engine
+            .sync_book_graph(purge_book)
+            .await
+            .expect("sync emptied book purges graph"),
+        0
+    );
+    assert_eq!(
+        count_book_graph_nodes(purge_book.to_string()).await,
+        0,
+        "emptied book must leave zero nodes in tt_worldinfo_graph"
+    );
+    let (nodes_after_empty, edges_after_empty) = graph_edge_count().await;
+    assert_eq!(edges_after_empty, 0);
+    assert_eq!(nodes_after_empty, 1);
+    assert_eq!(count_book_graph_nodes(survivor_book.to_string()).await, 1);
 }

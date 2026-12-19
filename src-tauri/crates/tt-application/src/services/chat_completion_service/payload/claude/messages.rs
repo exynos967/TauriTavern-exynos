@@ -153,17 +153,36 @@ pub(super) fn convert_messages(
                     tool_result
                         .insert("type".to_string(), Value::String("tool_result".to_string()));
                     tool_result.insert("tool_use_id".to_string(), Value::String(tool_use_id));
-                    tool_result.insert(
-                        "content".to_string(),
-                        if message.get("content").is_some_and(Value::is_array) {
-                            Value::Array(convert_message_content_to_claude_blocks(
-                                message.get("content"),
-                                None,
-                            )?)
-                        } else {
-                            Value::String(message_tool_result_text(message))
-                        },
-                    );
+                    let content = if message.get("content").is_some_and(Value::is_array) {
+                        let mut blocks =
+                            convert_message_content_to_claude_blocks(message.get("content"), None)?;
+                        let existing_text = blocks
+                            .iter()
+                            .filter(|block| {
+                                block.get("type").and_then(Value::as_str) == Some("text")
+                            })
+                            .filter_map(|block| block.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if let Some(metadata_block) =
+                            format_tool_result_metadata_suffix(message, &existing_text)?
+                        {
+                            blocks.push(normalize_claude_text_block(&metadata_block));
+                        }
+                        Value::Array(blocks)
+                    } else {
+                        let base_text = message_tool_result_text(message);
+                        let merged = match format_tool_result_metadata_suffix(message, &base_text)?
+                        {
+                            Some(metadata_block) if base_text.trim().is_empty() => metadata_block,
+                            Some(metadata_block) => {
+                                format!("{base_text}\n\n{metadata_block}")
+                            }
+                            None => base_text,
+                        };
+                        Value::String(merged)
+                    };
+                    tool_result.insert("content".to_string(), content);
                     if message.get("is_error").and_then(Value::as_bool) == Some(true) {
                         tool_result.insert("is_error".to_string(), Value::Bool(true));
                     }
@@ -540,4 +559,88 @@ pub(super) fn merge_consecutive_messages(messages: &mut Vec<Value>) {
     }
 
     *messages = merged;
+}
+
+/// Encodes canonical `role == "tool"` extended metadata (`error_code`, `structured`,
+/// `resource_refs`) into stable, readable text inside Claude's `tool_result.content`
+/// so the Anthropic `tool_result` block stays strictly schema-compliant while matching
+/// the observable semantics carried on the OpenAI canonical wire.
+fn format_tool_result_metadata_suffix(
+    message: &serde_json::Map<String, Value>,
+    existing_text: &str,
+) -> Result<Option<String>, ApplicationError> {
+    let mut lines = Vec::<String>::new();
+
+    match message.get("error_code") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(raw)) => {
+            let code = raw.trim();
+            if !code.is_empty()
+                && !existing_text.contains(&format!("## Tool error ({code})"))
+                && !existing_text.contains(&format!("Error code: {code}"))
+            {
+                lines.push(format!("Error code: {code}"));
+            }
+        }
+        Some(other) => {
+            return Err(ApplicationError::ValidationError(format!(
+                "claude.invalid_tool_result_metadata: `error_code` must be a string, got {other}"
+            )));
+        }
+    }
+
+    if let Some(structured) = message.get("structured").filter(|value| !value.is_null()) {
+        let serialized = serde_json::to_string(structured).map_err(|err| {
+            ApplicationError::InternalError(format!(
+                "claude.tool_result_structured_serialize_failed: {err}"
+            ))
+        })?;
+        let trimmed_existing = existing_text.trim();
+        let body_after_error_banner = trimmed_existing
+            .strip_prefix("## Tool error")
+            .and_then(|rest| rest.split_once("\n\n"))
+            .map(|(_, body)| body.trim());
+        let already_present = trimmed_existing == serialized
+            || body_after_error_banner == Some(serialized.as_str())
+            || existing_text.contains(&format!("Structured result: {serialized}"));
+        if !already_present {
+            lines.push(format!("Structured result: {serialized}"));
+        }
+    }
+
+    match message.get("resource_refs") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            let mut refs = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let text = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ApplicationError::ValidationError(format!(
+                            "claude.invalid_tool_result_metadata: `resource_refs[{idx}]` must be a non-empty string"
+                        ))
+                    })?;
+                refs.push(text);
+            }
+            if !refs.is_empty() {
+                let joined = refs.join(", ");
+                if !existing_text.contains(&format!("Resource refs: {joined}")) {
+                    lines.push(format!("Resource refs: {joined}"));
+                }
+            }
+        }
+        Some(other) => {
+            return Err(ApplicationError::ValidationError(format!(
+                "claude.invalid_tool_result_metadata: `resource_refs` must be an array of strings, got {other}"
+            )));
+        }
+    }
+
+    if lines.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(lines.join("\n")))
+    }
 }

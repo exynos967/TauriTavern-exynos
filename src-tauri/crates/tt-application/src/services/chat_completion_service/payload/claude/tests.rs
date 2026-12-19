@@ -748,3 +748,145 @@ fn tool_turns_do_not_depend_on_tool_definitions() {
         );
     }
 }
+
+#[test]
+fn tool_result_preserves_error_code_structured_and_resource_refs_within_claude_schema() {
+    let payload = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [
+            {"role": "user", "content": "run checks"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_raw_err", "type": "function", "function": {"name": "fetch", "arguments": "{}"}},
+                    {"id": "call_compiled_err", "type": "function", "function": {"name": "worldinfo.search", "arguments": "{}"}},
+                    {"id": "call_structured_only", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+                    {"id": "call_media_err", "type": "function", "function": {"name": "capture", "arguments": "{}"}}
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_raw_err",
+                "name": "fetch",
+                "is_error": true,
+                "error_code": "tool.timeout",
+                "structured": {"elapsed_ms": 5000, "retryable": true},
+                "resource_refs": ["log:run-1", "doc:spec"],
+                "content": "Timed out"
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_compiled_err",
+                "name": "worldinfo.search",
+                "is_error": true,
+                "error_code": "worldinfo.book_locked",
+                "structured": {"book": "Lore", "retryable": false},
+                "resource_refs": ["worldinfo:Lore#7"],
+                "content": "## Tool error (worldinfo.book_locked)\n\nBook is locked"
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_structured_only",
+                "name": "lookup",
+                "structured": {"hp": 88, "zone": "citadel"},
+                "resource_refs": ["state:sheet"],
+                "content": "{\"hp\":88,\"zone\":\"citadel\"}"
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_media_err",
+                "name": "capture",
+                "is_error": true,
+                "error_code": "capture.truncated",
+                "structured": {"clipped": true},
+                "resource_refs": ["media:frame-1"],
+                "content": [
+                    {"type": "text", "text": "partial screen"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]
+            }
+        ]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
+    let (_, upstream) = build(payload).expect("claude payload builds with full tool metadata");
+    let tool_blocks: Vec<&serde_json::Map<String, Value>> = upstream["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .collect();
+    assert_eq!(tool_blocks.len(), 4);
+
+    // Every Anthropic tool_result block must strictly stay within native schema keys.
+    for block in &tool_blocks {
+        for key in block.keys() {
+            assert!(
+                matches!(
+                    key.as_str(),
+                    "type" | "tool_use_id" | "content" | "is_error"
+                ),
+                "unexpected non-Anthropic key `{key}` on Claude tool_result block: {block:?}"
+            );
+        }
+    }
+
+    // 1. Raw string error encodes error_code, structured, and resource_refs.
+    let raw_err = tool_blocks[0];
+    assert_eq!(raw_err["tool_use_id"], "call_raw_err");
+    assert_eq!(raw_err["is_error"], true);
+    let raw_text = raw_err["content"].as_str().unwrap();
+    assert!(raw_text.contains("Timed out"));
+    assert!(raw_text.contains("Error code: tool.timeout"));
+    assert!(raw_text.contains("Structured result: {\"elapsed_ms\":5000,\"retryable\":true}"));
+    assert!(raw_text.contains("Resource refs: log:run-1, doc:spec"));
+
+    // 2. Pre-formatted error banner does not duplicate error_code, while still encoding structured & resource_refs.
+    let compiled_err = tool_blocks[1];
+    assert_eq!(compiled_err["tool_use_id"], "call_compiled_err");
+    assert_eq!(compiled_err["is_error"], true);
+    let compiled_text = compiled_err["content"].as_str().unwrap();
+    assert_eq!(
+        compiled_text.matches("worldinfo.book_locked").count(),
+        1,
+        "error_code already in banner must not be duplicated: {compiled_text}"
+    );
+    assert!(compiled_text.contains("Structured result: {\"book\":\"Lore\",\"retryable\":false}"));
+    assert!(compiled_text.contains("Resource refs: worldinfo:Lore#7"));
+
+    // 3. Structured-only string content does not duplicate the JSON payload, while still encoding resource_refs.
+    let structured_only = tool_blocks[2];
+    assert_eq!(structured_only["tool_use_id"], "call_structured_only");
+    assert!(structured_only.get("is_error").is_none());
+    let structured_text = structured_only["content"].as_str().unwrap();
+    assert_eq!(
+        structured_text
+            .matches("{\"hp\":88,\"zone\":\"citadel\"}")
+            .count(),
+        1,
+        "structured JSON already in content must not be duplicated: {structured_text}"
+    );
+    assert!(structured_text.contains("Resource refs: state:sheet"));
+
+    // 4. Array (text + image) content preserves existing blocks and appends one metadata text block.
+    let media_err = tool_blocks[3];
+    assert_eq!(media_err["tool_use_id"], "call_media_err");
+    assert_eq!(media_err["is_error"], true);
+    let media_blocks = media_err["content"].as_array().unwrap();
+    assert_eq!(media_blocks.len(), 3);
+    assert_eq!(
+        media_blocks[0],
+        json!({"type": "text", "text": "partial screen"})
+    );
+    assert_eq!(media_blocks[1]["type"], "image");
+    let appended = media_blocks[2]["text"].as_str().unwrap();
+    assert!(appended.contains("Error code: capture.truncated"));
+    assert!(appended.contains("Structured result: {\"clipped\":true}"));
+    assert!(appended.contains("Resource refs: media:frame-1"));
+}
