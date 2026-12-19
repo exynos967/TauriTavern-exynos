@@ -636,21 +636,39 @@ export function findExtension(name) {
     return { name: internalExtensionName, enabled: isEnabled };
 }
 
-/**
- * Built-in isolated TavernHelper floor sandbox owns interactive HTML/card rendering directly.
- */
-export const CHAT_SURFACE_RENDERER_CAPABILITIES = Object.freeze([]);
+// An absent switch counts as enabled: both renderers default to rendering, and a
+// missing schema must not silently admit two runtime claimants for one source.
+export const CHAT_SURFACE_RENDERER_CAPABILITIES = Object.freeze([
+    Object.freeze({
+        extensionName: 'JS-Slash-Runner',
+        participantId: 'js-slash-runner/message-runtime',
+        rendersCodeBlocks: () => extension_settings.tavern_helper?.render?.enabled !== false,
+    }),
+    Object.freeze({
+        extensionName: 'LittleWhiteBox',
+        participantId: 'littlewhitebox/message-runtime',
+        rendersCodeBlocks: () => extension_settings.LittleWhiteBox?.enabled !== false
+            && extension_settings.LittleWhiteBox?.renderEnabled !== false,
+    }),
+]);
 
 export function getEnabledChatSurfaceRendererCapabilities() {
-    return [];
+    return CHAT_SURFACE_RENDERER_CAPABILITIES
+        .map(capability => {
+            const extension = findExtension(capability.extensionName);
+            return extension?.enabled === true
+                ? Object.freeze({ ...capability, internalName: extension.name })
+                : null;
+        })
+        .filter(Boolean);
 }
 
 /**
- * Interactive floor HTML/card rendering is handled natively by the isolated TavernHelper sandbox.
+ * Returns true when an enabled third-party renderer extension owns HTML/script code block rendering.
  * @returns {boolean}
  */
 export function isCodeRenderDelegatedToThirdPartyRenderer() {
-    return false;
+    return getEnabledChatSurfaceRendererCapabilities().some(capability => capability.rendersCodeBlocks());
 }
 
 /** More than one enabled renderer extension renders code blocks. */

@@ -175,3 +175,45 @@ test('loading_order normalizes missing and invalid values strictly to 0 without 
         'third-party/late',
     ]);
 });
+
+test('JS-Slash-Runner renderer capability follows its code block setting', async () => {
+    const name = 'third-party/JS-Slash-Runner';
+    const extensions = await loadExtensionsHarness({
+        discoveredNames: [name],
+        manifestResponses: {
+            [resourceUrl(name, 'manifest.json')]: { ok: true, json: async () => ({ js: 'index.js' }) },
+        },
+    });
+    await extensions.startOfflineExtensionsDiscovery();
+
+    assert.deepEqual(
+        Array.from(extensions.getEnabledChatSurfaceRendererCapabilities(), ({ extensionName, participantId }) => ({ extensionName, participantId })),
+        [{ extensionName: 'JS-Slash-Runner', participantId: 'js-slash-runner/message-runtime' }],
+    );
+    assert.equal(extensions.isCodeRenderDelegatedToThirdPartyRenderer(), true);
+
+    extensions.extension_settings.tavern_helper = { render: { enabled: false } };
+    assert.equal(extensions.getEnabledChatSurfaceRendererCapabilities().length, 1);
+    assert.equal(extensions.isCodeRenderDelegatedToThirdPartyRenderer(), false);
+});
+
+test('renderer conflict is reported only when both code block renderers are enabled', async () => {
+    const jsSlashRunner = 'third-party/JS-Slash-Runner';
+    const littleWhiteBox = 'third-party/LittleWhiteBox';
+    const extensions = await loadExtensionsHarness({
+        discoveredNames: [jsSlashRunner, littleWhiteBox],
+        manifestResponses: {
+            [resourceUrl(jsSlashRunner, 'manifest.json')]: { ok: true, json: async () => ({ js: 'index.js' }) },
+            [resourceUrl(littleWhiteBox, 'manifest.json')]: { ok: true, json: async () => ({ js: 'index.js' }) },
+        },
+    });
+    await extensions.startOfflineExtensionsDiscovery();
+
+    await assert.rejects(
+        extensions.activateRequiredChatSurfaceExtensions(),
+        error => error instanceof extensions.ChatSurfaceRendererConflictError,
+    );
+
+    extensions.extension_settings.LittleWhiteBox = { renderEnabled: false };
+    await assert.doesNotReject(extensions.activateRequiredChatSurfaceExtensions());
+});
