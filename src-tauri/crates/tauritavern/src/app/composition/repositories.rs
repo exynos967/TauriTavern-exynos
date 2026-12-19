@@ -226,16 +226,18 @@ pub(in crate::app::composition) fn avatar_repository(
     ))
 }
 
-pub(in crate::app::composition) fn extension_repository(
+pub(in crate::app::composition) async fn extension_repository(
     environment: &HostEnvironment,
     data_directory: &DataDirectory,
 ) -> Arc<FileExtensionRepository> {
-    Arc::new(FileExtensionRepository::new(
+    let repository = Arc::new(FileExtensionRepository::new(
         data_directory.default_user().join("extensions"),
         data_directory.global_extensions().to_path_buf(),
         data_directory.extension_sources().to_path_buf(),
         environment.http_client_pool.clone(),
-    ))
+    ));
+    repository.cleanup_orphaned_staging().await;
+    repository
 }
 
 pub(super) async fn build(
@@ -316,7 +318,7 @@ pub(super) async fn build(
     ));
 
     let extension_repository: Arc<dyn ExtensionRepository> =
-        extension_repository(environment, data_directory);
+        extension_repository(environment, data_directory).await;
 
     let extension_store_repository = Arc::new(SqliteExtensionStoreRepository::new(
         Arc::clone(&sqlite_library),

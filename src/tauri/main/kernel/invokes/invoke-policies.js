@@ -14,7 +14,7 @@ const PROVIDER_METADATA_TIMEOUT_MS = 35_000;
  *
  * @typedef {{
  *   kind: 'dedupe';
- *   key?: ((args: any) => string) | undefined;
+ *   key?: ((args: any) => string | null | undefined) | undefined;
  *   cacheTtlMs?: number | undefined;
  *   cacheLimit?: number | undefined;
  *   maxConcurrent?: number | undefined;
@@ -57,6 +57,20 @@ export function createHostInvokePolicies() {
         get_sillytavern_settings: {
             kind: 'dedupe',
             key: () => 'singleton',
+            cacheTtlMs: 3_000,
+            cacheLimit: 1,
+        },
+        secret_handle: {
+            kind: 'dedupe',
+            key: (args) => args?.request?.action === 'read_state' ? 'read_state' : null,
+            cacheTtlMs: 5_000,
+            cacheLimit: 1,
+        },
+        get_extensions: {
+            kind: 'dedupe',
+            key: () => 'singleton',
+            cacheTtlMs: 5_000,
+            cacheLimit: 1,
         },
         get_client_version: {
             kind: 'dedupe',

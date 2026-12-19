@@ -2118,25 +2118,29 @@ export async function loadExtensionSettings(settings, versionChanged, enableAuto
 
 export function doDailyExtensionUpdatesCheck() {
     setTimeout(() => {
-        if (extension_settings.notifyUpdates) {
-            checkForExtensionUpdates(false);
+        const schedule = () => {
+            if (extension_settings.notifyUpdates) checkForExtensionUpdates(false);
+        };
+        if (typeof requestIdleCallback === 'function') {
+            requestIdleCallback(schedule, { timeout: 5_000 });
+        } else {
+            setTimeout(schedule, 0);
         }
-    }, 1);
+    }, 15_000);
 }
 
-const concurrencyLimit = 5;
 let activeRequestsCount = 0;
 const versionCheckQueue = [];
 
-function enqueueVersionCheck(fn) {
+function enqueueVersionCheck(fn, concurrencyLimit = 5) {
     return new Promise((resolve, reject) => {
-        versionCheckQueue.push({ fn, resolve, reject });
+        versionCheckQueue.push({ fn, resolve, reject, concurrencyLimit });
         processVersionCheckQueue();
     });
 }
 
 function processVersionCheckQueue() {
-    if (activeRequestsCount >= concurrencyLimit || versionCheckQueue.length === 0) {
+    if (versionCheckQueue.length === 0 || activeRequestsCount >= versionCheckQueue[0].concurrencyLimit) {
         return;
     }
 
@@ -2223,7 +2227,7 @@ async function checkForUpdatesManual(sortFn, abortController) {
                 }
                 console.error('Error checking for extension updates', error);
             }
-        });
+        }, 5);
         promises.push(promise);
     }
     return Promise.allSettled(promises);
@@ -2276,7 +2280,7 @@ async function checkForExtensionUpdates(force) {
                 } catch (error) {
                     console.error('Error checking for extension updates', error);
                 }
-            });
+            }, force ? 5 : 2);
             promises.push(promise);
         }
     }

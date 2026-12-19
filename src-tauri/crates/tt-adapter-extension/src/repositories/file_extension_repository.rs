@@ -109,6 +109,14 @@ fn sanitize_third_party_extension_folder_name(value: &str) -> Option<String> {
 }
 
 impl FileExtensionRepository {
+    pub async fn cleanup_orphaned_staging(&self) {
+        let removed = directory_ops::cleanup_orphaned_staging_directory(&self.user_extensions_dir)
+            + directory_ops::cleanup_orphaned_staging_directory(&self.global_extensions_dir);
+        if removed > 0 {
+            tracing::info!("Removed {removed} orphaned extension staging directories");
+        }
+    }
+
     pub fn new(
         user_extensions_dir: PathBuf,
         global_extensions_dir: PathBuf,

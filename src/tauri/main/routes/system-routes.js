@@ -13,6 +13,9 @@ export function registerSystemRoutes(router, context, { jsonResponse, ownedJsonR
 
     router.post('/api/bootstrap', async () => {
         const snapshot = await context.safeInvoke('get_bootstrap_metadata');
+        if (snapshot.secret_state !== undefined && snapshot.secret_state !== null) {
+            context.invokeBroker.prime('secret_handle', { request: { action: 'read_state' } }, snapshot.secret_state);
+        }
         return respondOwned({
             ...snapshot,
             characters: snapshot.characters.map(character => context.normalizeCharacter(character)),

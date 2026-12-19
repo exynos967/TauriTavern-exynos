@@ -146,7 +146,7 @@ function createDedupeState({ key, cacheTtlMs = 0, cacheLimit = 0, maxConcurrent 
  * @typedef {(command: string, args?: any) => Promise<any>} InvokeTransport
  * @typedef {{
  *   kind: 'dedupe';
- *   key?: ((args: any) => string) | undefined;
+ *   key?: ((args: any) => string | null | undefined) | undefined;
  *   cacheTtlMs?: number | undefined;
  *   cacheLimit?: number | undefined;
  *   maxConcurrent?: number | undefined;
@@ -225,6 +225,9 @@ export function createInvokeBroker({ transport, policies = {}, now = () => Date.
         if (policy.kind === 'dedupe') {
             const state = getState(normalizedCommand, policy);
             const key = state.keyFn(args);
+            if (key === null || key === undefined) {
+                return transportWithStats(normalizedCommand, args);
+            }
 
             const cached = state.readCache(key);
             if (cached !== null) {
@@ -286,6 +289,16 @@ export function createInvokeBroker({ transport, policies = {}, now = () => Date.
         state.invalidateAll();
     };
 
+    const prime = (command, args, value) => {
+        const normalizedCommand = normalizeCommand(command);
+        const policy = getPolicy(normalizedCommand);
+        if (!policy || policy.kind !== 'dedupe' || !(Number(policy.cacheTtlMs) > 0)) return;
+        const state = getState(normalizedCommand, policy);
+        const key = state.keyFn(args);
+        if (key === null || key === undefined || key === '') return;
+        state.writeCache(key, value, state.getEpoch(key));
+    };
+
     // Retained as no-op lifecycle hooks for the host Public Contract.
     /** @param {string} [_command] */
     const flush = async (_command) => {};
@@ -300,6 +313,7 @@ export function createInvokeBroker({ transport, policies = {}, now = () => Date.
         invoke,
         invalidate,
         invalidateAll,
+        prime,
         flush,
         flushAll,
         getStats,

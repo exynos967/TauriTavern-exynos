@@ -1381,7 +1381,6 @@ async function firstLoadInit() {
                     return;
                 }
                 await eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED);
-                doDailyExtensionUpdatesCheck();
                 await initialChatLoad;
                 try {
                     await refreshChatContent();
@@ -1389,6 +1388,7 @@ async function firstLoadInit() {
                     console.error('Failed to refresh messages after extension initialization:', error);
                     toastr.error(t`Could not refresh message contents. Reopen the chat to try again.`);
                 }
+                doDailyExtensionUpdatesCheck();
             }
         })();
 
