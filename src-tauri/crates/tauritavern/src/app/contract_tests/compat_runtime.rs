@@ -1955,13 +1955,14 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
         fixture.chat_repository.clone(),
     );
 
-    // 1. begin_session allows NotFound world book, but fails fast on real storage errors.
+    // 1. Existing empty world book succeeds; missing (NotFound) and corrupt world books BOTH fail fast
+    // in begin_session AND dynamic getwi (never cached as empty books).
     let ok_session = tpl_svc
         .begin_session(TemplateSessionInit {
             mode: TemplateEvalMode::ReadOnlyPreview,
             character: None,
             chat_messages: Vec::new(),
-            active_world_books: vec!["MissingBook".to_string()],
+            active_world_books: vec!["EmptyBook".to_string()],
             global_variables: Map::new(),
             local_variables: Map::new(),
             message_variables: Map::new(),
@@ -1969,57 +1970,59 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
             macro_engine: MacroEngine::default(),
         })
         .await
-        .expect("NotFound world book allowed in begin_session");
+        .expect("existing empty world book allowed in begin_session");
 
-    // 2. Dynamic getwi('MissingBook', ...) returns empty string; getwi('CorruptBook', ...) fails fast!
-    let missing_wi_rendered = ok_session
-        .evaluate_segment(
-            "<%= getwi('MissingBook', 'any') %>",
-            "test:missing_wi",
-            None,
-        )
+    let empty_wi_rendered = ok_session
+        .evaluate_segment("<%= getwi('EmptyBook', 'any') %>", "test:empty_wi", None)
         .await
-        .expect("getwi on NotFound book returns empty string");
-    assert_eq!(missing_wi_rendered, "");
+        .expect("getwi on existing empty book returns empty string");
+    assert_eq!(empty_wi_rendered, "");
 
-    let corrupt_wi_err = ok_session
-        .evaluate_segment(
-            "<%= getwi('CorruptBook', 'any') %>",
-            "test:corrupt_wi",
-            None,
-        )
-        .await
-        .expect_err("getwi on corrupt world book must fail fast");
-    assert!(
-        corrupt_wi_err.to_string().contains("CorruptBook")
-            && corrupt_wi_err.to_string().contains("sqlite page corrupt"),
-        "expected world book locator + root error, got: {corrupt_wi_err}"
-    );
+    for (book, needle) in [
+        ("MissingBook", "book not found"),
+        ("CorruptBook", "sqlite page corrupt"),
+    ] {
+        // Call twice to prove failed/missing books are NEVER cached as empty.
+        for attempt in 0..2 {
+            let err = ok_session
+                .evaluate_segment(
+                    &format!("<%= getwi('{book}', 'any') %>"),
+                    "test:getwi_fail",
+                    None,
+                )
+                .await
+                .expect_err("getwi on missing/corrupt world book must fail fast");
+            assert!(
+                err.to_string().contains(book) && err.to_string().contains(needle),
+                "attempt {attempt}: expected locator `{book}` + `{needle}`, got: {err}"
+            );
+        }
 
-    let begin_err = match tpl_svc
-        .begin_session(TemplateSessionInit {
-            mode: TemplateEvalMode::ReadOnlyPreview,
-            character: None,
-            chat_messages: Vec::new(),
-            active_world_books: vec!["CorruptBook".to_string()],
-            global_variables: Map::new(),
-            local_variables: Map::new(),
-            message_variables: Map::new(),
-            materialize_initial_into_local: false,
-            macro_engine: MacroEngine::default(),
-        })
-        .await
-    {
-        Ok(_) => panic!("begin_session must fail fast on world book storage error"),
-        Err(err) => err,
-    };
-    assert!(
-        begin_err.to_string().contains("CorruptBook")
-            && begin_err.to_string().contains("sqlite page corrupt"),
-        "expected CorruptBook locator + error, got: {begin_err}"
-    );
+        let begin_err = match tpl_svc
+            .begin_session(TemplateSessionInit {
+                mode: TemplateEvalMode::ReadOnlyPreview,
+                character: None,
+                chat_messages: Vec::new(),
+                active_world_books: vec![book.to_string()],
+                global_variables: Map::new(),
+                local_variables: Map::new(),
+                message_variables: Map::new(),
+                materialize_initial_into_local: false,
+                macro_engine: MacroEngine::default(),
+            })
+            .await
+        {
+            Ok(_) => panic!("begin_session must fail fast on `{book}`"),
+            Err(err) => err,
+        };
+        assert!(
+            begin_err.to_string().contains(book) && begin_err.to_string().contains(needle),
+            "expected `{book}` locator + `{needle}`, got: {begin_err}"
+        );
+    }
 
-    // 3. preview_template allows NotFound character, but fails fast on corrupt character card.
+    // 2. preview_template allows NotFound character & omitted message_index,
+    //    but fails fast on corrupt character card, missing world book, or out-of-bounds message_index.
     let preview_missing = tpl_svc
         .preview_template(PromptTemplatePreviewRequestDto {
             template: "<%= 2 + 2 %>".to_string(),
@@ -2029,11 +2032,11 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
             stable_chat_id: None,
             message_index: None,
             user_name: None,
-            active_world_books: vec!["MissingBook".to_string()],
+            active_world_books: vec!["EmptyBook".to_string()],
             source_label: None,
         })
         .await
-        .expect("NotFound character allowed in preview_template");
+        .expect("NotFound character + empty world book + omitted message_index allowed");
     assert_eq!(preview_missing.rendered, "4");
 
     let preview_corrupt = tpl_svc
@@ -2056,11 +2059,100 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
         "expected CorruptChar locator + error, got: {preview_corrupt}"
     );
 
-    // 4. apply_output_side_effects fails fast on corrupt character card instead of swallowing.
+    // Seed a real 1-message chat so message_index / parent_state_id / character checks isolate cleanly.
+    let seeded_file = "seeded_bounds.jsonl";
+    save_test_chat(
+        &fixture.chat_repository,
+        "CorruptChar",
+        seeded_file,
+        vec![ChatMessage::character("CorruptChar", "hello")],
+    )
+    .await;
+
+    let preview_oob = tpl_svc
+        .preview_template(PromptTemplatePreviewRequestDto {
+            template: "<%= getmessagevar('mood') %>".to_string(),
+            character_name: Some("MissingChar".to_string()),
+            chat_file: Some(seeded_file.to_string()),
+            group_id: None,
+            stable_chat_id: None,
+            message_index: Some(5),
+            user_name: None,
+            active_world_books: Vec::new(),
+            source_label: None,
+        })
+        .await
+        .expect_err("out-of-bounds message_index in preview_template must fail fast");
+    assert!(
+        preview_oob.to_string().contains("index 5")
+            && preview_oob
+                .to_string()
+                .contains("character:MissingChar/seeded_bounds.jsonl"),
+        "expected locator + index in preview_oob error, got: {preview_oob}"
+    );
+
+    // 3. apply_output_side_effects fails fast on:
+    //    (a) out-of-bounds message_index,
+    //    (b) missing explicit parent_state_id (never silently falls back to current_state),
+    //    (c) corrupt character card.
+    let side_effect_oob = tpl_svc
+        .apply_output_side_effects(OutputSideEffectRequestDto {
+            character_name: Some("CorruptChar".to_string()),
+            chat_file: Some(seeded_file.to_string()),
+            group_id: None,
+            stable_chat_id: "stable-oob-msg".to_string(),
+            message_index: 9,
+            swipe_id: 0,
+            content: "<% setvar('oob_leak', 1, { scope: 'global' }); %>hi".to_string(),
+            parent_state_id: None,
+            run_id: None,
+            user_name: None,
+            active_world_books: Vec::new(),
+        })
+        .await
+        .expect_err("out-of-bounds message_index must fail fast in apply_output_side_effects");
+    assert!(
+        side_effect_oob.to_string().contains("index 9")
+            && side_effect_oob
+                .to_string()
+                .contains("character:CorruptChar/seeded_bounds.jsonl"),
+        "expected locator + index in side_effect_oob error, got: {side_effect_oob}"
+    );
+
+    let side_effect_bad_parent = tpl_svc
+        .apply_output_side_effects(OutputSideEffectRequestDto {
+            character_name: Some("CorruptChar".to_string()),
+            chat_file: Some(seeded_file.to_string()),
+            group_id: None,
+            stable_chat_id: "stable-bad-parent".to_string(),
+            message_index: 0,
+            swipe_id: 0,
+            content: "<% setvar('parent_leak', 1, { scope: 'global' }); %>hi".to_string(),
+            parent_state_id: Some("nonexistent-parent-state-id".to_string()),
+            run_id: None,
+            user_name: None,
+            active_world_books: Vec::new(),
+        })
+        .await
+        .expect_err("missing explicit parent_state_id must fail fast instead of falling back");
+    let bad_parent_msg = side_effect_bad_parent.to_string();
+    assert!(
+        bad_parent_msg.contains("nonexistent-parent-state-id")
+            && bad_parent_msg.contains("message index 0"),
+        "expected parent id + workspace + message index in error, got: {bad_parent_msg}"
+    );
+    let globals_after_bad = fixture
+        .chat_state_service
+        .get_global_variables()
+        .await
+        .expect("read globals");
+    assert!(globals_after_bad.get("oob_leak").is_none());
+    assert!(globals_after_bad.get("parent_leak").is_none());
+
     let side_effect_corrupt = tpl_svc
         .apply_output_side_effects(OutputSideEffectRequestDto {
             character_name: Some("CorruptChar".to_string()),
-            chat_file: Some("missing_chat.jsonl".to_string()),
+            chat_file: Some(seeded_file.to_string()),
             group_id: None,
             stable_chat_id: "stable-corrupt-char".to_string(),
             message_index: 0,

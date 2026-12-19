@@ -27,7 +27,9 @@ use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
 use crate::errors::ApplicationError;
 use crate::services::agent_identity::workspace_id_for_stable_chat_id;
-use crate::services::chat_payload_loader::load_chat_header_and_messages;
+use crate::services::chat_payload_loader::{
+    load_chat_header_and_messages, require_message_at_index,
+};
 use crate::services::chat_state_service::ChatStateService;
 
 /// Default hard timeout for a single EJS template evaluation (spec §4.1.2).
@@ -83,13 +85,9 @@ impl PromptTemplateService {
             if world_entries_by_book.contains_key(book) {
                 continue;
             }
-            let entries = match self.world_info_repository.list_entries(book).await {
-                Ok(entries) => entries,
-                Err(DomainError::NotFound(_)) => Vec::new(),
-                Err(err) => {
-                    return Err(map_repo_error_with_locator("world info book", book, err));
-                }
-            };
+            let entries = load_world_book_entries(self.world_info_repository.as_ref(), book)
+                .await
+                .map_err(ApplicationError::from)?;
             world_entries_by_book.insert(book.clone(), entries);
         }
 
@@ -194,11 +192,18 @@ impl PromptTemplateService {
         };
         let global_variables = self.chat_state_service.get_global_variables().await?;
 
-        let message_variables = request
-            .message_index
-            .and_then(|idx| raw_messages.get(idx))
-            .map(extract_message_vars)
-            .unwrap_or_default();
+        let message_variables = match (request.message_index, &chat_ref) {
+            (Some(idx), Some(chat_ref)) => {
+                let target_message = require_message_at_index(&raw_messages, idx, chat_ref)?;
+                extract_message_vars(target_message)
+            }
+            (Some(idx), None) => {
+                return Err(ApplicationError::ValidationError(format!(
+                    "Template preview messageIndex {idx} requires characterName+chatFile or groupId"
+                )));
+            }
+            (None, _) => Map::new(),
+        };
 
         let mut active_books = request.active_world_books.clone();
         if let Some(ch) = character.as_deref() {
@@ -296,6 +301,9 @@ impl PromptTemplateService {
         let _commit_guard = self.output_commit_lock.lock().await;
 
         let (header_meta, raw_messages) = self.load_chat_history(&chat_ref).await?;
+        let target_message =
+            require_message_at_index(&raw_messages, request.message_index, &chat_ref)?;
+        let message_variables = extract_message_vars(target_message);
 
         // Fast-path idempotency lookup against the single authoritative SQLite guard table.
         if let Some(existing_state) = self
@@ -312,29 +320,29 @@ impl PromptTemplateService {
                 mutations: Vec::new(),
                 injects: Vec::new(),
                 next_variables: existing_state.variables,
-                next_message_vars: raw_messages
-                    .get(request.message_index)
-                    .map(extract_message_vars)
-                    .unwrap_or_default(),
+                next_message_vars: message_variables,
             });
         }
-
-        let current_state = self
-            .chat_state_service
-            .resolve_effective_state(&workspace_key, &raw_messages, None, header_meta.as_ref())
-            .await?;
 
         let base_state = if let Some(parent_id) = request
             .parent_state_id
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
             self.chat_state_service
                 .get_state(&workspace_key, parent_id)
                 .await?
-                .unwrap_or(current_state)
+                .ok_or_else(|| {
+                    ApplicationError::NotFound(format!(
+                        "Parent branch state `{parent_id}` not found in workspace `{workspace_key}` for message index {}",
+                        request.message_index
+                    ))
+                })?
         } else {
-            current_state
+            self.chat_state_service
+                .resolve_effective_state(&workspace_key, &raw_messages, None, header_meta.as_ref())
+                .await?
         };
 
         let character = match &chat_ref {
@@ -352,10 +360,6 @@ impl PromptTemplateService {
         }
 
         let global_variables = self.chat_state_service.get_global_variables().await?;
-        let message_variables = raw_messages
-            .get(request.message_index)
-            .map(extract_message_vars)
-            .unwrap_or_default();
         let is_empty_root = base_state.state_id.is_empty() && base_state.variables.is_empty();
 
         let user_name = request
@@ -388,7 +392,7 @@ impl PromptTemplateService {
                 active_world_books: active_books,
                 global_variables,
                 local_variables: base_state.variables.clone(),
-                message_variables,
+                message_variables: message_variables.clone(),
                 materialize_initial_into_local: is_empty_root,
                 macro_engine,
             })
@@ -453,10 +457,7 @@ impl PromptTemplateService {
                     mutations: Vec::new(),
                     injects: Vec::new(),
                     next_variables,
-                    next_message_vars: raw_messages
-                        .get(request.message_index)
-                        .map(extract_message_vars)
-                        .unwrap_or_default(),
+                    next_message_vars: message_variables,
                 })
             }
         }
@@ -791,18 +792,9 @@ impl TemplateTransactionState {
         }
         let repo = Arc::clone(&self.world_info_repository);
         let book_owned = book.to_string();
-        let loaded = match self
+        let loaded = self
             .tokio_handle
-            .block_on(async move { repo.list_entries(&book_owned).await })
-        {
-            Ok(entries) => entries,
-            Err(DomainError::NotFound(_)) => Vec::new(),
-            Err(err) => {
-                return Err(DomainError::InternalError(format!(
-                    "Failed to load world info book `{book}`: {err}"
-                )));
-            }
-        };
+            .block_on(async move { load_world_book_entries(repo.as_ref(), &book_owned).await })?;
         let mut guard = self
             .world_entries_by_book
             .lock()
@@ -1198,6 +1190,36 @@ pub fn compute_output_idempotency_key(
     )
 }
 
+async fn load_world_book_entries(
+    world_info_repository: &dyn WorldInfoRepository,
+    book: &str,
+) -> Result<Vec<WorldEntry>, DomainError> {
+    world_info_repository
+        .list_entries(book)
+        .await
+        .map_err(|err| map_domain_error_with_locator("world info book", book, err))
+}
+
+fn map_domain_error_with_locator(kind: &str, name: &str, err: DomainError) -> DomainError {
+    let prefix = format!("Failed to load {kind} `{name}`");
+    match err {
+        DomainError::NotFound(msg) => DomainError::NotFound(format!("{prefix}: {msg}")),
+        DomainError::InvalidData(msg) => DomainError::InvalidData(format!("{prefix}: {msg}")),
+        DomainError::Unsupported(msg) => DomainError::Unsupported(format!("{prefix}: {msg}")),
+        DomainError::Conflict(msg) => DomainError::Conflict(format!("{prefix}: {msg}")),
+        DomainError::AuthenticationError(msg) => {
+            DomainError::AuthenticationError(format!("{prefix}: {msg}"))
+        }
+        DomainError::Cancelled(msg) => DomainError::Cancelled(format!("{prefix}: {msg}")),
+        DomainError::InternalError(msg) => DomainError::InternalError(format!("{prefix}: {msg}")),
+        DomainError::Transient(msg) => DomainError::Transient(format!("{prefix}: {msg}")),
+        DomainError::RateLimited { message } => DomainError::RateLimited {
+            message: format!("{prefix}: {message}"),
+        },
+        other => DomainError::InternalError(format!("{prefix}: {other}")),
+    }
+}
+
 pub(crate) async fn load_optional_character(
     character_repository: &dyn CharacterRepository,
     name: &str,
@@ -1205,32 +1227,10 @@ pub(crate) async fn load_optional_character(
     match character_repository.find_shared_by_name(name).await {
         Ok(ch) => Ok(Some(ch)),
         Err(DomainError::NotFound(_)) => Ok(None),
-        Err(err) => Err(map_repo_error_with_locator("character", name, err)),
-    }
-}
-
-fn map_repo_error_with_locator(kind: &str, name: &str, err: DomainError) -> ApplicationError {
-    let prefix = format!("Failed to load {kind} `{name}`");
-    match ApplicationError::from(err) {
-        ApplicationError::InternalError(msg) => {
-            ApplicationError::InternalError(format!("{prefix}: {msg}"))
-        }
-        ApplicationError::ValidationError(msg) => {
-            ApplicationError::ValidationError(format!("{prefix}: {msg}"))
-        }
-        ApplicationError::PermissionDenied(msg) => {
-            ApplicationError::PermissionDenied(format!("{prefix}: {msg}"))
-        }
-        ApplicationError::Unauthorized(msg) => {
-            ApplicationError::Unauthorized(format!("{prefix}: {msg}"))
-        }
-        ApplicationError::Conflict(msg) => ApplicationError::Conflict(format!("{prefix}: {msg}")),
-        ApplicationError::Transient(msg) => ApplicationError::Transient(format!("{prefix}: {msg}")),
-        ApplicationError::RateLimited(msg) => {
-            ApplicationError::RateLimited(format!("{prefix}: {msg}"))
-        }
-        ApplicationError::Cancelled(msg) => ApplicationError::Cancelled(format!("{prefix}: {msg}")),
-        ApplicationError::NotFound(msg) => ApplicationError::NotFound(format!("{prefix}: {msg}")),
-        ApplicationError::UpstreamFailure(failure) => ApplicationError::UpstreamFailure(failure),
+        Err(err) => Err(ApplicationError::from(map_domain_error_with_locator(
+            "character",
+            name,
+            err,
+        ))),
     }
 }

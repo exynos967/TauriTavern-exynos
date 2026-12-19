@@ -112,6 +112,22 @@ pub(crate) async fn load_chat_header_and_messages(
     Ok((header, messages))
 }
 
+/// Returns the raw message JSON object at exact 0-based `index`, failing fast with exact
+/// chat locator, index, and message count when `index` is out of bounds.
+pub(crate) fn require_message_at_index<'a>(
+    messages: &'a [Value],
+    index: usize,
+    chat_ref: &AgentChatRef,
+) -> Result<&'a Value, ApplicationError> {
+    messages.get(index).ok_or_else(|| {
+        ApplicationError::ValidationError(format!(
+            "Message index {index} is out of bounds for `{}` (loaded {} messages)",
+            format_chat_locator(chat_ref),
+            messages.len()
+        ))
+    })
+}
+
 /// Reads a single raw JSON message by exact 0-based absolute index for either character or group chats.
 /// Returns `Ok(None)` when the chat exists but `index` is out of bounds; fails fast on storage or JSON errors.
 pub(crate) async fn read_raw_message_by_index(
@@ -1039,5 +1055,18 @@ mod tests {
             .await
             .expect_err("storage IO error must propagate");
         assert!(err.to_string().contains("disk io boom"));
+
+        // 11. Shared require_message_at_index returns exact message and fails fast when out of bounds.
+        let msg0 = super::require_message_at_index(&char_msgs, 0, &char_ref)
+            .expect("valid message index 0 succeeds");
+        assert_eq!(msg0["role"], json!("tool"));
+        let oob_err = super::require_message_at_index(&char_msgs, 2, &char_ref)
+            .expect_err("out-of-bounds message index must fail fast");
+        assert!(
+            oob_err.to_string().contains("index 2")
+                && oob_err.to_string().contains("character:Alice/modern.jsonl")
+                && oob_err.to_string().contains("2 messages"),
+            "expected locator and index in out-of-bounds error, got: {oob_err}"
+        );
     }
 }

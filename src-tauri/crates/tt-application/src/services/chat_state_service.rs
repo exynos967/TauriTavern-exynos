@@ -96,20 +96,27 @@ impl ChatStateService {
         scene_working_set: SceneWorkingSet,
         persist_manifest_json: Option<String>,
     ) -> Result<ChatStateVersion, ApplicationError> {
-        let inherited_manifest = match (persist_manifest_json, parent_state_id) {
-            (Some(explicit), _) => Some(explicit),
-            (None, Some(pid)) if !pid.is_empty() => self
-                .state_repository
-                .get_state(workspace_key, pid)
-                .await?
-                .and_then(|parent| parent.persist_manifest_json),
-            (None, _) => None,
-        };
-
         let normalized_parent = parent_state_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+
+        let inherited_manifest = match (persist_manifest_json, normalized_parent.as_deref()) {
+            (Some(explicit), _) => Some(explicit),
+            (None, Some(pid)) => {
+                let parent = self
+                    .state_repository
+                    .get_state(workspace_key, pid)
+                    .await?
+                    .ok_or_else(|| {
+                        ApplicationError::NotFound(format!(
+                            "Parent branch state `{pid}` not found in workspace `{workspace_key}`"
+                        ))
+                    })?;
+                parent.persist_manifest_json
+            }
+            (None, None) => None,
+        };
 
         let vars_json = serde_json::to_string(&variables).map_err(|e| {
             ApplicationError::ValidationError(format!("Failed to serialize chat variables: {e}"))
