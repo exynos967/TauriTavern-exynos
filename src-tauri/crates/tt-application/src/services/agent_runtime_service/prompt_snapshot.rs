@@ -3,7 +3,8 @@ use serde_json::{Map, Value, json};
 use crate::errors::ApplicationError;
 use crate::services::agent_model_gateway::{canonical_request_messages, canonical_request_tools};
 use crate::services::chat_completion_service::{
-    CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, STABLE_CHAT_ID_FIELD,
+    CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, PROVENANCE_FIELD,
+    STABLE_CHAT_ID_FIELD,
 };
 use crate::services::context_compiler_service::CompiledContext;
 use tt_domain::models::agent::profile::{AgentContextPolicy, ResolvedAgentProfile};
@@ -408,6 +409,9 @@ pub(super) fn request_from_compiled(compiled: &CompiledContext) -> AgentPromptRe
         CACHE_HISTORY_END_FIELD.to_string(),
         Value::from(compiled.history_end_index as u64),
     );
+    if let Ok(provenance_value) = serde_json::to_value(&compiled.provenance) {
+        payload.insert(PROVENANCE_FIELD.to_string(), provenance_value);
+    }
     AgentPromptRequest {
         payload,
         messages: compiled.messages.clone(),

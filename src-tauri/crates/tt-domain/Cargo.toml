@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 chrono = { workspace = true }
+fancy-regex = "0.19"
 indexmap = { version = "2", features = ["serde"] }
 rand = { workspace = true }
 regex = "1"

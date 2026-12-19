@@ -12,10 +12,15 @@ use crate::services::agent_profile_service::{
     ensure_profile_model_configured, materialize_agent_system_prompt,
 };
 use crate::services::chat_completion_service::{
-    CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, STABLE_CHAT_ID_FIELD,
+    CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, PROVENANCE_FIELD,
+    STABLE_CHAT_ID_FIELD,
 };
 use crate::services::chat_state_service::ChatStateService;
 use crate::services::llm_connection_service::LlmConnectionService;
+use crate::services::prompt_template_service::{
+    PromptTemplateService, TemplateSessionInit, merge_persistent_injects,
+};
+use crate::services::regex_service::RegexService;
 use crate::services::tokenization_service::TokenizationService;
 use crate::services::world_info_engine_service::{
     WorldInfoActivationRequest, WorldInfoActivationResult, WorldInfoEngineService,
@@ -24,8 +29,9 @@ use tt_contracts::context_compiler::CompilationMode;
 use tt_contracts::llm_ir::{CanonicalMessage, CanonicalRole, CanonicalToolCall};
 use tt_contracts::observability::{
     PromptProvenanceDto, ProvenancePieceDto, ProvenanceSegmentKind, ProvenanceSourceKind,
-    TemplateExecutionTraceDto, VariableMutationPreviewDto,
 };
+use tt_contracts::prompt_template::TemplateEvalMode;
+use tt_contracts::tavern_helper::TavernRegexQueryDto;
 use tt_domain::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroCompileInputs, MacroEngine};
 use tt_domain::models::agent::profile::{
     AgentContextPolicy, AgentModelBindingMode, AgentPresetBindingMode, AgentPresetRef,
@@ -36,8 +42,9 @@ use tt_domain::models::agent::{
     AgentModelRole, AgentModelTool, AgentToolResult,
 };
 use tt_domain::models::character::Character;
-use tt_domain::models::chat_state::{ChatStateVersion, SceneWorkingSet};
+use tt_domain::models::chat_state::{ChatStateVersion, SceneWorkingSet, extract_message_vars};
 use tt_domain::models::preset::{PresetDocument, PresetType};
+use tt_domain::models::regex_script::{RegexExecutionOptions, RegexPlacement, RegexScript};
 use tt_domain::models::tool::{ToolArguments, ToolId, ToolInvocation};
 use tt_domain::models::world_info::distill::estimate_tokens_fast;
 use tt_domain::models::world_info::matcher::{GreenLightConfig, GreenLightScanContext};
@@ -139,13 +146,15 @@ pub struct CompiledContext {
     pub macro_engine: Arc<MacroEngine>,
     pub effective_state: ChatStateVersion,
     pub next_variables: Map<String, Value>,
+    pub next_global_variables: Option<Map<String, Value>>,
     pub next_scene_working_set: SceneWorkingSet,
     pub provenance: PromptProvenanceDto,
 }
 
 impl CompiledContext {
     /// Converts the compiled 3-segment context into a `ChatCompletionGenerateRequestDto`
-    /// carrying session-scoped cache hints (`_tauritavern_cache_*`) for `ChatCompletionService`.
+    /// carrying session-scoped cache hints (`_tauritavern_cache_*`) and native provenance
+    /// (`_tauritavern_provenance`) for `ChatCompletionService`.
     pub fn to_chat_completion_request_dto(&self, stream: bool) -> ChatCompletionGenerateRequestDto {
         let mut payload = self.generation_parameters.clone();
         payload.insert("stream".to_string(), Value::Bool(stream));
@@ -165,6 +174,9 @@ impl CompiledContext {
             CACHE_HISTORY_END_FIELD.to_string(),
             Value::from(self.history_end_index as u64),
         );
+        if let Ok(provenance_value) = serde_json::to_value(&self.provenance) {
+            payload.insert(PROVENANCE_FIELD.to_string(), provenance_value);
+        }
         ChatCompletionGenerateRequestDto { payload }
     }
 
@@ -233,6 +245,8 @@ impl CompiledContext {
 pub struct ContextCompilerService {
     world_info_engine: Arc<WorldInfoEngineService>,
     chat_state_service: Arc<ChatStateService>,
+    prompt_template_service: Arc<PromptTemplateService>,
+    regex_service: Arc<RegexService>,
     character_repository: Arc<dyn CharacterRepository>,
     chat_repository: Arc<dyn ChatRepository>,
     group_chat_repository: Arc<dyn GroupChatRepository>,
@@ -247,6 +261,8 @@ impl ContextCompilerService {
     pub fn new(
         world_info_engine: Arc<WorldInfoEngineService>,
         chat_state_service: Arc<ChatStateService>,
+        prompt_template_service: Arc<PromptTemplateService>,
+        regex_service: Arc<RegexService>,
         character_repository: Arc<dyn CharacterRepository>,
         chat_repository: Arc<dyn ChatRepository>,
         group_chat_repository: Arc<dyn GroupChatRepository>,
@@ -258,6 +274,8 @@ impl ContextCompilerService {
         Self {
             world_info_engine,
             chat_state_service,
+            prompt_template_service,
+            regex_service,
             character_repository,
             chat_repository,
             group_chat_repository,
@@ -332,6 +350,12 @@ impl ContextCompilerService {
             .resolve_effective_state(&workspace_key, &raw_messages, None, header_meta.as_ref())
             .await?;
         let global_variables = self.chat_state_service.get_global_variables().await?;
+        let message_variables = raw_messages
+            .last()
+            .map(extract_message_vars)
+            .unwrap_or_default();
+        let materialize_initial =
+            effective_state.state_id.is_empty() && effective_state.variables.is_empty();
 
         let user_name = request
             .user_name
@@ -353,7 +377,7 @@ impl ContextCompilerService {
             &request.generation_type,
         );
 
-        let mut macro_engine = MacroEngine::from_compile_inputs(MacroCompileInputs {
+        let macro_engine = MacroEngine::from_compile_inputs(MacroCompileInputs {
             user_name: user_name.clone(),
             char_name: char_name.clone(),
             group_names: None,
@@ -387,13 +411,13 @@ impl ContextCompilerService {
                 .and_then(Value::as_i64),
             input: None,
             local_variables: effective_state.variables.clone(),
-            global_variables,
+            global_variables: global_variables.clone(),
             outlets: HashMap::new(),
             seed: deterministic_seed,
             now: None,
         });
 
-        // 4. Collect scoped WorldBooks and run 4-path hybrid recall.
+        // 4. Collect scoped WorldBooks, preload 3-layer Regex scripts, and start unified EJS + Macro session.
         let scoped_books = collect_scoped_world_books(
             character.as_deref(),
             header_meta.as_ref(),
@@ -401,6 +425,37 @@ impl ContextCompilerService {
         );
         let active_world_books: Vec<String> =
             scoped_books.iter().map(|(_, name)| name.clone()).collect();
+
+        let regex_scripts: Vec<RegexScript> = self
+            .regex_service
+            .list_effective_regexes(
+                character.as_ref().map(|c| c.name.as_str()),
+                Some(preset_name.as_str()),
+                &TavernRegexQueryDto::default(),
+            )
+            .await?
+            .into_iter()
+            .map(|scoped| scoped.script)
+            .collect();
+
+        let template_session = self
+            .prompt_template_service
+            .begin_session(TemplateSessionInit {
+                mode: if request.read_only_preview {
+                    TemplateEvalMode::ReadOnlyPreview
+                } else {
+                    TemplateEvalMode::Commit
+                },
+                character: character.clone(),
+                chat_messages: raw_messages.clone(),
+                active_world_books: active_world_books.clone(),
+                global_variables,
+                local_variables: effective_state.variables.clone(),
+                message_variables,
+                materialize_initial_into_local: materialize_initial,
+                macro_engine,
+            })
+            .await?;
 
         let world_info = if request.include_world_info && !scoped_books.is_empty() {
             let scan_messages: Vec<String> = raw_messages
@@ -449,8 +504,9 @@ impl ContextCompilerService {
                 local_embedding_model: LocalEmbeddingModel::default(),
                 ..Default::default()
             };
+            let wi_macros = template_session.macro_engine_snapshot();
             self.world_info_engine
-                .activate_for_context(&wi_req, &macro_engine)
+                .activate_for_context(&wi_req, &wi_macros)
                 .await?
         } else {
             WorldInfoActivationResult {
@@ -460,7 +516,7 @@ impl ContextCompilerService {
         };
 
         for (outlet_name, outlet_val) in &world_info.outlets {
-            macro_engine.set_outlet(outlet_name.clone(), outlet_val.clone());
+            template_session.set_outlet(outlet_name.clone(), outlet_val.clone());
         }
 
         // 5. Assemble the strict 3-segment KV-Cache-friendly prompt.
@@ -476,8 +532,9 @@ impl ContextCompilerService {
         let mut static_sections = Vec::<String>::new();
 
         for p in &preset_static_prompts {
-            let rendered =
-                render_with_mode(&mut macro_engine, &p.content, request.read_only_preview)?;
+            let rendered = template_session
+                .evaluate_segment(&p.content, &format!("preset:{}", p.identifier), None)
+                .await?;
             if rendered.trim().is_empty() {
                 continue;
             }
@@ -528,7 +585,9 @@ impl ContextCompilerService {
                 if raw.trim().is_empty() {
                     continue;
                 }
-                let rendered = render_with_mode(&mut macro_engine, raw, request.read_only_preview)?;
+                let rendered = template_session
+                    .evaluate_segment(raw, &format!("character:{id}"), None)
+                    .await?;
                 if rendered.trim().is_empty() {
                     continue;
                 }
@@ -554,7 +613,9 @@ impl ContextCompilerService {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            let rendered = render_with_mode(&mut macro_engine, persona, request.read_only_preview)?;
+            let rendered = template_session
+                .evaluate_segment(persona, "persona:description", None)
+                .await?;
             let tok = self
                 .count_tokens(&context_limits.tokenizer_model, &rendered)
                 .await;
@@ -590,9 +651,35 @@ impl ContextCompilerService {
             static_sections.push(block);
         }
 
-        // Core Constant (Blue-Light) WorldInfo entries.
+        // Core Constant (Blue-Light) WorldInfo entries (EJS + Macro + WorldInfo prompt regex).
         for item in &world_info.static_constant_entries {
-            static_prefix_tokens += item.tokens;
+            let source_label = format!("worldinfo:{}", item.entry.canonical_ref());
+            let evaluated = template_session
+                .evaluate_segment(&item.rendered_text, &source_label, None)
+                .await?;
+            let wi_macros = template_session.macro_engine_snapshot();
+            let rendered = RegexService::apply_preloaded_scripts(
+                &regex_scripts,
+                &evaluated,
+                RegexExecutionOptions {
+                    placement: Some(RegexPlacement::WorldInfo),
+                    is_markdown: false,
+                    is_prompt: true,
+                    is_edit: false,
+                    depth: None,
+                },
+                Some(&wi_macros),
+            )?;
+            if rendered.trim().is_empty() {
+                continue;
+            }
+            let tok = if rendered == item.rendered_text {
+                item.tokens
+            } else {
+                self.count_tokens(&context_limits.tokenizer_model, &rendered)
+                    .await
+            };
+            static_prefix_tokens += tok;
             pieces.push(ProvenancePieceDto {
                 segment: ProvenanceSegmentKind::StaticPrefix,
                 source_kind: ProvenanceSourceKind::WorldinfoL2,
@@ -602,11 +689,11 @@ impl ContextCompilerService {
                 } else {
                     item.entry.comment.clone()
                 },
-                tokens: item.tokens,
+                tokens: tok,
                 cache_pinned: true,
                 message_index: Some(0),
             });
-            static_sections.push(item.rendered_text.clone());
+            static_sections.push(rendered);
         }
 
         // Static persistent `@INJECT` blocks explicitly pinned to StaticPrefix.
@@ -614,11 +701,9 @@ impl ContextCompilerService {
             if !inject.static_prefix || inject.content.trim().is_empty() {
                 continue;
             }
-            let rendered = render_with_mode(
-                &mut macro_engine,
-                &inject.content,
-                request.read_only_preview,
-            )?;
+            let rendered = template_session
+                .evaluate_segment(&inject.content, &format!("inject:{}", inject.id), None)
+                .await?;
             let tok = self
                 .count_tokens(&context_limits.tokenizer_model, &rendered)
                 .await;
@@ -633,6 +718,30 @@ impl ContextCompilerService {
                 message_index: Some(0),
             });
             static_sections.push(rendered);
+        }
+
+        // Static `@INJECT` directives emitted dynamically during Segment 1 template evaluation.
+        let mut emitted_static_inject_ids = std::collections::HashSet::<String>::new();
+        for inject in template_session
+            .take_injects()
+            .into_iter()
+            .filter(|i| i.static_prefix && !i.content.trim().is_empty())
+        {
+            emitted_static_inject_ids.insert(inject.id.clone());
+            let tok = self
+                .count_tokens(&context_limits.tokenizer_model, &inject.content)
+                .await;
+            static_prefix_tokens += tok;
+            pieces.push(ProvenancePieceDto {
+                segment: ProvenanceSegmentKind::StaticPrefix,
+                source_kind: ProvenanceSourceKind::TemplateInject,
+                identifier: inject.id.clone(),
+                label: format!("Static Inject: {}", inject.id),
+                tokens: tok,
+                cache_pinned: true,
+                message_index: Some(0),
+            });
+            static_sections.push(inject.content);
         }
 
         // Consolidate all StaticPrefix sections (Preset + Character + Persona + L0 + Constant WI +
@@ -679,8 +788,16 @@ impl ContextCompilerService {
 
         // === SEGMENT 2: Append-Only Immutable Chat History ===
         // Strict invariant: NEVER insert dynamic worldinfo or mutable variable blocks here.
+        let history_macros = template_session.macro_engine_snapshot();
+        let total_history = raw_messages.len();
         for (chat_idx, raw_msg) in raw_messages.iter().enumerate() {
-            let Some(model_msg) = convert_chat_record_to_model_message(raw_msg, &macro_engine)
+            let depth = total_history.saturating_sub(1).saturating_sub(chat_idx) as i32;
+            let Some(model_msg) = convert_chat_record_to_model_message(
+                raw_msg,
+                &history_macros,
+                &regex_scripts,
+                depth,
+            )?
             else {
                 continue;
             };
@@ -710,7 +827,33 @@ impl ContextCompilerService {
         if !world_info.ephemeral_dynamic_entries.is_empty() {
             let mut wi_blocks = Vec::with_capacity(world_info.ephemeral_dynamic_entries.len());
             for item in &world_info.ephemeral_dynamic_entries {
-                ephemeral_tail_tokens += item.tokens;
+                let source_label = format!("worldinfo:{}", item.entry.canonical_ref());
+                let evaluated = template_session
+                    .evaluate_segment(&item.rendered_text, &source_label, None)
+                    .await?;
+                let wi_macros = template_session.macro_engine_snapshot();
+                let rendered = RegexService::apply_preloaded_scripts(
+                    &regex_scripts,
+                    &evaluated,
+                    RegexExecutionOptions {
+                        placement: Some(RegexPlacement::WorldInfo),
+                        is_markdown: false,
+                        is_prompt: true,
+                        is_edit: false,
+                        depth: None,
+                    },
+                    Some(&wi_macros),
+                )?;
+                if rendered.trim().is_empty() {
+                    continue;
+                }
+                let tok = if rendered == item.rendered_text {
+                    item.tokens
+                } else {
+                    self.count_tokens(&context_limits.tokenizer_model, &rendered)
+                        .await
+                };
+                ephemeral_tail_tokens += tok;
                 let source_kind = match item.level {
                     tt_contracts::observability::WorldInfoInjectedLevel::L1 => {
                         ProvenanceSourceKind::WorldinfoL1
@@ -726,19 +869,21 @@ impl ContextCompilerService {
                     } else {
                         item.entry.comment.clone()
                     },
-                    tokens: item.tokens,
+                    tokens: tok,
                     cache_pinned: false,
                     message_index: Some(history_end_index),
                 });
-                wi_blocks.push(item.rendered_text.clone());
+                wi_blocks.push(rendered);
             }
-            tail_sections.push(format!(
-                "<worldinfo_context>\n{}\n</worldinfo_context>",
-                wi_blocks.join("\n\n")
-            ));
+            if !wi_blocks.is_empty() {
+                tail_sections.push(format!(
+                    "<worldinfo_context>\n{}\n</worldinfo_context>",
+                    wi_blocks.join("\n\n")
+                ));
+            }
         }
 
-        // Dynamic `@INJECT` entries & current branch scene/variable working set summary.
+        // Dynamic persisted `@INJECT` entries from branch state.
         let mut dynamic_injects: Vec<_> = effective_state
             .scene_working_set
             .persistent_injects
@@ -747,11 +892,9 @@ impl ContextCompilerService {
             .collect();
         dynamic_injects.sort_by_key(|i| i.priority);
         for inject in dynamic_injects {
-            let rendered = render_with_mode(
-                &mut macro_engine,
-                &inject.content,
-                request.read_only_preview,
-            )?;
+            let rendered = template_session
+                .evaluate_segment(&inject.content, &format!("inject:{}", inject.id), None)
+                .await?;
             let tok = self
                 .count_tokens(&context_limits.tokenizer_model, &rendered)
                 .await;
@@ -790,8 +933,9 @@ impl ContextCompilerService {
         }
 
         for p in &preset_tail_prompts {
-            let rendered =
-                render_with_mode(&mut macro_engine, &p.content, request.read_only_preview)?;
+            let rendered = template_session
+                .evaluate_segment(&p.content, &format!("preset:{}", p.identifier), None)
+                .await?;
             if rendered.trim().is_empty() {
                 continue;
             }
@@ -820,8 +964,9 @@ impl ContextCompilerService {
             .map(|c| c.data.post_history_instructions.as_str())
             .filter(|s| !s.trim().is_empty())
         {
-            let rendered =
-                render_with_mode(&mut macro_engine, post_instr, request.read_only_preview)?;
+            let rendered = template_session
+                .evaluate_segment(post_instr, "character:post_history_instructions", None)
+                .await?;
             if !rendered.trim().is_empty() {
                 let tok = self
                     .count_tokens(&context_limits.tokenizer_model, &rendered)
@@ -838,6 +983,30 @@ impl ContextCompilerService {
                 });
                 tail_sections.push(rendered);
             }
+        }
+
+        // Dynamic `@INJECT` directives emitted during template evaluation across any segment.
+        let mut emitted_dynamic_injects: Vec<_> = template_session
+            .take_injects()
+            .into_iter()
+            .filter(|i| !emitted_static_inject_ids.contains(&i.id) && !i.content.trim().is_empty())
+            .collect();
+        emitted_dynamic_injects.sort_by_key(|i| i.priority);
+        for inject in emitted_dynamic_injects {
+            let tok = self
+                .count_tokens(&context_limits.tokenizer_model, &inject.content)
+                .await;
+            ephemeral_tail_tokens += tok;
+            pieces.push(ProvenancePieceDto {
+                segment: ProvenanceSegmentKind::EphemeralTail,
+                source_kind: ProvenanceSourceKind::TemplateInject,
+                identifier: inject.id.clone(),
+                label: format!("Template @INJECT: {}", inject.id),
+                tokens: tok,
+                cache_pinned: false,
+                message_index: Some(history_end_index),
+            });
+            tail_sections.push(inject.content);
         }
 
         if !tail_sections.is_empty() {
@@ -883,21 +1052,19 @@ impl ContextCompilerService {
             _ => workspace_key,
         };
 
+        let (finalized_tpl, template_trace) = template_session.finalize().into_trace();
+
         let mut next_scene_working_set = effective_state.scene_working_set.clone();
         next_scene_working_set.timed_world_info = world_info.next_timed_state.clone();
+        merge_persistent_injects(
+            &mut next_scene_working_set.persistent_injects,
+            &finalized_tpl.injects,
+        );
 
-        let next_variables = macro_engine.local_variables_as_map();
-        let template_mutations: Vec<VariableMutationPreviewDto> = macro_engine
-            .mutations()
-            .iter()
-            .map(|m| VariableMutationPreviewDto {
-                scope: m.scope.clone(),
-                key: m.key.clone(),
-                previous_value: m.previous_value.clone(),
-                next_value: m.next_value.clone(),
-                source: Some("macro_engine".to_string()),
-            })
-            .collect();
+        let next_variables = finalized_tpl.local_variables;
+        let next_global_variables = finalized_tpl
+            .global_dirty
+            .then_some(finalized_tpl.global_variables);
 
         let total_tokens = static_prefix_tokens + history_tokens + ephemeral_tail_tokens;
         let provenance = PromptProvenanceDto {
@@ -909,15 +1076,7 @@ impl ContextCompilerService {
             ephemeral_tail_tokens,
             pieces,
             world_info_trace: Some(world_info.trace.clone()),
-            template_trace: if template_mutations.is_empty() {
-                None
-            } else {
-                Some(TemplateExecutionTraceDto {
-                    duration_ms: 0,
-                    mutations: template_mutations,
-                    errors: Vec::new(),
-                })
-            },
+            template_trace,
         };
 
         Ok(CompiledContext {
@@ -932,9 +1091,10 @@ impl ContextCompilerService {
             accepts_images,
             active_world_books,
             world_info,
-            macro_engine: Arc::new(macro_engine),
+            macro_engine: Arc::new(finalized_tpl.macro_engine),
             effective_state,
             next_variables,
+            next_global_variables,
             next_scene_working_set,
             provenance,
         })
@@ -1072,17 +1232,31 @@ impl ContextCompilerService {
 
         let context_limits = resolve_context_limits(&preset_doc, &generation_parameters);
         let global_variables = self.chat_state_service.get_global_variables().await?;
-        let mut macro_engine = MacroEngine::from_compile_inputs(MacroCompileInputs {
+        let macro_engine = MacroEngine::from_compile_inputs(MacroCompileInputs {
             user_name: "User".to_string(),
             char_name: request.profile.display_name.clone(),
             model: generation_parameters
                 .get("model")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
-            global_variables,
+            global_variables: global_variables.clone(),
             seed: derive_seed(&request.session_id, request.session_groups.len(), "session"),
             ..Default::default()
         });
+        let template_session = self
+            .prompt_template_service
+            .begin_session(TemplateSessionInit {
+                mode: TemplateEvalMode::ReadOnlyPreview,
+                character: None,
+                chat_messages: Vec::new(),
+                active_world_books: Vec::new(),
+                global_variables,
+                local_variables: Map::new(),
+                message_variables: Map::new(),
+                materialize_initial_into_local: false,
+                macro_engine,
+            })
+            .await?;
 
         let (preset_static_prompts, preset_tail_prompts) = preset_doc.split_prompt_segments();
         let mut messages = Vec::<AgentModelMessage>::new();
@@ -1094,7 +1268,9 @@ impl ContextCompilerService {
         // === Segment 1: StaticPrefix ===
         let mut static_blocks = Vec::<String>::new();
         for p in &preset_static_prompts {
-            let rendered = render_with_mode(&mut macro_engine, &p.content, true)?;
+            let rendered = template_session
+                .evaluate_segment(&p.content, &format!("preset:{}", p.identifier), None)
+                .await?;
             if !rendered.trim().is_empty() {
                 let tok = self
                     .count_tokens(&context_limits.tokenizer_model, &rendered)
@@ -1165,7 +1341,9 @@ impl ContextCompilerService {
         // === Segment 3: EphemeralTail ===
         let mut tail_blocks = Vec::<String>::new();
         for p in &preset_tail_prompts {
-            let rendered = render_with_mode(&mut macro_engine, &p.content, true)?;
+            let rendered = template_session
+                .evaluate_segment(&p.content, &format!("preset:{}", p.identifier), None)
+                .await?;
             if !rendered.trim().is_empty() {
                 let tok = self
                     .count_tokens(&context_limits.tokenizer_model, &rendered)
@@ -1193,6 +1371,7 @@ impl ContextCompilerService {
             });
         }
 
+        let (finalized_tpl, template_trace) = template_session.finalize().into_trace();
         let cache_scope = format!("session:{}:{}", request.session_id, request.invocation_id);
         let total_tokens = static_prefix_tokens + history_tokens + ephemeral_tail_tokens;
         let provenance = PromptProvenanceDto {
@@ -1204,7 +1383,7 @@ impl ContextCompilerService {
             ephemeral_tail_tokens,
             pieces,
             world_info_trace: None,
-            template_trace: None,
+            template_trace,
         };
 
         let empty_state = ChatStateVersion::empty_root(
@@ -1224,9 +1403,10 @@ impl ContextCompilerService {
             accepts_images,
             active_world_books: Vec::new(),
             world_info: WorldInfoActivationResult::default(),
-            macro_engine: Arc::new(macro_engine),
+            macro_engine: Arc::new(finalized_tpl.macro_engine),
             effective_state: empty_state,
             next_variables: Map::new(),
+            next_global_variables: None,
             next_scene_working_set: SceneWorkingSet::default(),
             provenance,
         })
@@ -1468,23 +1648,6 @@ pub(crate) fn current_preset_ref(preset: &Value) -> Result<AgentPresetRef, Appli
     })
 }
 
-fn render_with_mode(
-    macros: &mut MacroEngine,
-    text: &str,
-    read_only_preview: bool,
-) -> Result<String, ApplicationError> {
-    if read_only_preview {
-        macros
-            .render(text, MAX_EXPANDED_TEXT_BYTES)
-            .map(std::borrow::Cow::into_owned)
-            .map_err(ApplicationError::from)
-    } else {
-        macros
-            .render_mut(text, MAX_EXPANDED_TEXT_BYTES)
-            .map_err(ApplicationError::from)
-    }
-}
-
 fn collect_scoped_world_books(
     character: Option<&Character>,
     chat_metadata: Option<&Value>,
@@ -1586,8 +1749,12 @@ fn extract_recent_role_texts(
 fn convert_chat_record_to_model_message(
     record: &Value,
     macros: &MacroEngine,
-) -> Option<AgentModelMessage> {
-    let obj = record.as_object()?;
+    regex_scripts: &[RegexScript],
+    depth: i32,
+) -> Result<Option<AgentModelMessage>, ApplicationError> {
+    let Some(obj) = record.as_object() else {
+        return Ok(None);
+    };
     let explicit_role = obj.get("role").and_then(Value::as_str);
     let is_user = obj.get("is_user").and_then(Value::as_bool).unwrap_or(false);
     let is_system = obj
@@ -1595,10 +1762,37 @@ fn convert_chat_record_to_model_message(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mes = obj.get("mes").and_then(Value::as_str).unwrap_or("");
-    let rendered_mes = macros
+    let macro_rendered = macros
         .render(mes, MAX_EXPANDED_TEXT_BYTES)
         .map(std::borrow::Cow::into_owned)
         .unwrap_or_else(|_| mes.to_owned());
+
+    let placement = if explicit_role == Some("user") || (explicit_role.is_none() && is_user) {
+        Some(RegexPlacement::UserInput)
+    } else if explicit_role == Some("assistant")
+        || (explicit_role.is_none() && !is_user && !is_system)
+    {
+        Some(RegexPlacement::AiOutput)
+    } else {
+        None
+    };
+
+    let rendered_mes = if let Some(placement) = placement {
+        RegexService::apply_preloaded_scripts(
+            regex_scripts,
+            &macro_rendered,
+            RegexExecutionOptions {
+                placement: Some(placement),
+                is_markdown: false,
+                is_prompt: true,
+                is_edit: false,
+                depth: Some(depth),
+            },
+            Some(macros),
+        )?
+    } else {
+        macro_rendered
+    };
 
     // First-class Tool result messages (`role == "tool"`).
     if explicit_role == Some("tool") {
@@ -1611,7 +1805,7 @@ fn convert_chat_record_to_model_message(
         let tool_id = ToolId::parse(tool_name)
             .or_else(|_| ToolId::prompt(tool_name))
             .unwrap_or_else(|_| ToolId::prompt("tool").expect("static valid tool id"));
-        return Some(AgentModelMessage {
+        return Ok(Some(AgentModelMessage {
             role: AgentModelRole::Tool,
             parts: vec![AgentModelContentPart::ToolResult {
                 result: AgentToolResult {
@@ -1629,13 +1823,13 @@ fn convert_chat_record_to_model_message(
                 },
             }],
             provider_metadata: Value::Null,
-        });
+        }));
     }
 
     // Hidden system narration messages in ST (`is_system: true` without explicit tool role) are skipped
     // unless `extra.type` is empty and text is non-empty system prompt.
     if is_system && explicit_role != Some("system") {
-        return None;
+        return Ok(None);
     }
 
     let role = match explicit_role {
@@ -1685,14 +1879,14 @@ fn convert_chat_record_to_model_message(
     }
 
     if parts.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    Some(AgentModelMessage {
+    Ok(Some(AgentModelMessage {
         role,
         parts,
         provider_metadata: Value::Null,
-    })
+    }))
 }
 
 fn agent_message_to_openai_value(message: &AgentModelMessage) -> Value {

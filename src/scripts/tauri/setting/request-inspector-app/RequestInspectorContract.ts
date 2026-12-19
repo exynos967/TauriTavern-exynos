@@ -1,7 +1,7 @@
 /**
- * Boundary contract of the request inspector. The view DTOs are the host's own
- * (`src/types.d.ts`); this module only names them and validates the JavaScript
- * boundary.
+ * Boundary contract of the request inspector. The view and native Rust provenance
+ * DTOs are the host's own (`src/types.d.ts`); this module only names them and
+ * validates the JavaScript boundary.
  */
 
 import { requireMethods, requireTranslator } from '../shared/contract-utils';
@@ -18,12 +18,16 @@ export type RequestView = TauriTavernRequestView;
 export type MessageView = TauriTavernMessageView;
 export type PartView = TauriTavernPartView;
 export type RequestDescription = TauriTavernRequestDescription;
-export type PromptSource = TauriTavernPromptSource;
-export type PromptPiece = TauriTavernPromptPiece;
+export type PromptProvenance = TauriTavernPromptProvenance;
+export type ProvenancePiece = TauriTavernProvenancePiece;
+export type ProvenanceSegmentKind = TauriTavernProvenanceSegmentKind;
+export type ProvenanceSourceKind = TauriTavernProvenanceSourceKind;
+export type WorldInfoRetrievalTrace = TauriTavernWorldInfoRetrievalTrace;
+export type TemplateExecutionTrace = TauriTavernTemplateExecutionTrace;
 
 /** The last preview assembled before the shown one that differed from it. */
 export type EarlierPreview =
-    Pick<RequestPreview, 'view' | 'promptSources' | 'toolSources' | 'promptNames' | 'chatHistory'>
+    Pick<RequestPreview, 'view' | 'provenance'>
     & { timestampMs: number };
 
 export type PreviewResult = {

@@ -77,6 +77,7 @@ tt-adapter-vector = { path = "../tt-adapter-vector" }
 tt-adapter-storage-core = { path = "../tt-adapter-storage-core" }
 tt-adapter-storage-userdata = { path = "../tt-adapter-storage-userdata" }
 tt-adapter-media = { path = "../tt-adapter-media" }
+tt-adapter-prompt-template = { path = "../tt-adapter-prompt-template" }
 tt-adapter-triviumdb = { path = "../tt-adapter-triviumdb" }
 tt-adapter-workspace-shell = { path = "../tt-adapter-workspace-shell" }
 

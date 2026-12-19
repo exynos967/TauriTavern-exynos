@@ -16,6 +16,7 @@ use crate::services::chat_state_service::ChatStateService;
 use crate::services::context_compiler_service::ContextCompilerService;
 use crate::services::llm_connection_service::LlmConnectionService;
 use crate::services::mcp_service::McpService;
+use crate::services::prompt_template_service::PromptTemplateService;
 use crate::services::skill_service::SkillService;
 use crate::services::world_info_engine_service::WorldInfoEngineService;
 use tt_domain::models::agent::profile::ResolvedAgentProfile;
@@ -237,8 +238,8 @@ pub struct AgentRuntimeService {
     profile_service: Arc<AgentProfileService>,
     llm_connection_service: Arc<LlmConnectionService>,
     context_compiler: Arc<ContextCompilerService>,
-    #[allow(dead_code)]
     chat_state_service: Arc<ChatStateService>,
+    prompt_template_service: Arc<PromptTemplateService>,
     skill_service: Arc<SkillService>,
     mcp_service: Arc<McpService>,
     extension_tools: Arc<dyn tt_ports::extension_tools::ExtensionTools>,
@@ -270,6 +271,7 @@ impl AgentRuntimeService {
         context_compiler: Arc<ContextCompilerService>,
         world_info_engine: Arc<WorldInfoEngineService>,
         chat_state_service: Arc<ChatStateService>,
+        prompt_template_service: Arc<PromptTemplateService>,
         mcp_service: Arc<McpService>,
         workspace_shell: Arc<dyn WorkspaceShell>,
         extension_tools: Arc<dyn tt_ports::extension_tools::ExtensionTools>,
@@ -296,6 +298,7 @@ impl AgentRuntimeService {
             llm_connection_service,
             context_compiler,
             chat_state_service,
+            prompt_template_service,
             skill_service,
             mcp_service,
             extension_tools,

@@ -2,7 +2,7 @@ import { type ReactNode, useMemo, useState } from 'react';
 
 import { OutlineView } from './OutlineView';
 import { MatchCount, PayloadView, type RawPayload, type Reveal } from './PayloadView';
-import type { LogView, RequestPreview, TextViewerOptions, Translate } from './RequestInspectorContract';
+import type { LogView, PromptProvenance, RequestPreview, TextViewerOptions, Translate } from './RequestInspectorContract';
 import { IconButton, type Mode } from './Toolbar';
 import { type Comparable, type Comparison, compareRequests } from './compare';
 import { fill, formatCount } from './format';
@@ -61,27 +61,17 @@ function Differences({ comparison, tr }: { comparison: Comparison; tr: Translate
     );
 }
 
-/** Lines that appear only when they apply to this preview. */
-function Notices({ preview, outline, tr }: { preview: RequestPreview; outline: Outline; tr: Translate }) {
-    const listed = (title: string, items: string[]) => items.length > 0 && (
-        <details className="tt-ri-notice">
-            <summary>{fill(tr(title), { count: items.length })}</summary>
-            <ul>{items.map((item, index) => <li key={index}>{item}</li>)}</ul>
-        </details>
-    );
+/** Lines that appear only when template execution produced errors. */
+function Notices({ provenance, tr }: { provenance: PromptProvenance | null; tr: Translate }) {
+    const templateErrors = provenance?.templateTrace?.errors ?? [];
+    if (templateErrors.length === 0) {
+        return null;
+    }
     return (
-        <>
-            {preview.assemblyError !== null && (
-                <p className="tt-ri-notice tt-ri-error">
-                    {fill(tr('The prompt was assembled with an error: {error}'), { error: preview.assemblyError })}
-                </p>
-            )}
-            {listed('{count} MCP tools cannot be used this time', preview.mcpDiagnostics.map(diagnostic => diagnostic.message))}
-            {listed(
-                '{count} sources could not be found in the request',
-                outline.unlocated.map(source => `${source.name} · ${formatCount(source.tokens)} tokens`),
-            )}
-        </>
+        <details className="tt-ri-notice tt-ri-error" open>
+            <summary>{fill(tr('{count} template errors'), { count: templateErrors.length })}</summary>
+            <ul>{templateErrors.map((item, index) => <li key={index}>{item}</li>)}</ul>
+        </details>
     );
 }
 
@@ -97,15 +87,15 @@ export function SubjectView({ subject, base, raw, mode, reveal, onReveal, needle
     onViewText: (options: TextViewerOptions) => void;
     tr: Translate;
 }) {
-    const preview = subject.kind === 'preview' ? subject.preview : null;
     const record = subject.kind === 'preview' ? subject.preview : subject.log;
+    const provenance = record.provenance ?? null;
     const { view } = record;
-    const outline = useMemo(() => buildOutline(view, preview, tr), [view, preview, tr]);
+    const outline = useMemo(() => buildOutline(view, provenance, tr), [view, provenance, tr]);
     const comparison = useMemo(
         () => mode === 'compare' && base?.status === 'ready'
-            ? compareRequests(base.value, { view, assembly: preview }, tr)
+            ? compareRequests(base.value, { view, provenance }, tr)
             : null,
-        [mode, base, view, preview, tr],
+        [mode, base, view, provenance, tr],
     );
     const listed = comparison?.outline ?? outline;
     const found = useMemo(() => needle ? filterOutline(listed, needle) : null, [listed, needle]);
@@ -181,7 +171,7 @@ export function SubjectView({ subject, base, raw, mode, reveal, onReveal, needle
                 )}
             </div>
             {error !== null && <p className="tt-ri-error">{error}</p>}
-            {preview && <Notices preview={preview} outline={outline} tr={tr} />}
+            <Notices provenance={provenance} tr={tr} />
             {content}
         </>
     );

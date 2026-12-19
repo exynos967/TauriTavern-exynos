@@ -166,6 +166,9 @@ export function mergePersistentStateExtraIntoMessage(chat, messageId, payload, s
         throw new Error('agent.persistent_state_message_mismatch: target message belongs to another run');
     }
 
+    message.extra ??= {};
+    message.extra.tauritavern ??= {};
+    message.extra.tauritavern.stateId = stateId;
     mergeAgentExtra(message, {
         persistStateId: stateId,
         persistBaseStateId: payload.baseStateId ?? null,

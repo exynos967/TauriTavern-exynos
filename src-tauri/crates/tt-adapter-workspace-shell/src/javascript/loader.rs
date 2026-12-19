@@ -1,5 +1,5 @@
-use rquickjs::loader::{ImportAttributes, Loader, Resolver};
-use rquickjs::{Ctx, Error, Module, Result};
+use tt_adapter_quickjs::rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use tt_adapter_quickjs::rquickjs::{Ctx, Error, Module, Result};
 
 use super::files::{Files, resolve_path};
 use super::runtime::RUNTIME_MODULE;

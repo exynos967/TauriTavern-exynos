@@ -26,11 +26,11 @@ async function assemblePreview(dev) {
     if (latest && latest.requestRaw !== preview.requestRaw) {
         previews.earlier = latest.kept;
     }
-    const { requestRaw, view, promptSources, toolSources, promptNames, chatHistory } = preview;
+    const { requestRaw, view, provenance } = preview;
     const timestampMs = Date.now();
     previews.latest = {
         requestRaw,
-        kept: { view, promptSources, toolSources, promptNames, chatHistory, timestampMs },
+        kept: { view, provenance: provenance ?? null, timestampMs },
     };
     return { preview, timestampMs, earlier: previews.earlier };
 }

@@ -86,12 +86,12 @@ async function loadExtensionsHarness({
     return extensions;
 }
 
-test('discovery excludes unavailable manifests and activation preserves required renderer errors', async () => {
+test('discovery excludes unavailable manifests and activation preserves chatSurface hook errors', async () => {
     const failure = new Error('Duplicate discriminator value "undefined"');
-    const name = 'third-party/JS-Slash-Runner';
+    const name = 'third-party/Custom-ChatSurface';
     const missing = 'third-party/Deleted-Extension';
-    const invalid = 'third-party/LittleWhiteBox';
-    const manifest = { js: 'index.js', hooks: { activate: 'activate' } };
+    const invalid = 'third-party/Invalid-Manifest';
+    const manifest = { js: 'index.js', hooks: { activate: 'activate', chatSurface: 'onChatSurface' } };
     let hookCalls = 0;
     let hydratedDrawersBeforeDeferred = 0;
 

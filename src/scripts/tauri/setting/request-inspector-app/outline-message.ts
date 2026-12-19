@@ -1,9 +1,10 @@
 import { formatBytes } from '../format-bytes.js';
-import type { MessageView, PartView, PromptPiece, Translate } from './RequestInspectorContract';
+import type { MessageView, PartView, PromptProvenance, ProvenancePiece, Translate } from './RequestInspectorContract';
 import { fill, firstLine, formatCount } from './format';
-import type { Assembly, OutlineMessage, OutlineRow, RowOrigin, TextLabel, Tone } from './outline';
-import { type PieceRef, type SourceMap, textPartKey } from './prompt-sources';
-import { pieceName, promptName } from './source-names';
+import type { OutlineMessage, OutlineRow, RowOrigin, TextLabel, Tone } from './outline';
+import { formatProvenancePieceName, parseChatMessageId, segmentLabel } from './source-names';
+
+export const SYSTEM_MESSAGE = -1;
 
 const TONES: Record<string, Tone> = {
     system: 'system',
@@ -15,22 +16,47 @@ const TONES: Record<string, Tone> = {
     function: 'tool',
 };
 
-/** What building one message reads. */
+/** What building one message reads from Rust-native provenance (zero substring lookup). */
 export type Context = {
     tr: Translate;
-    assembly: Assembly | null;
-    located: SourceMap | null;
+    provenance: PromptProvenance | null;
+    /** Maps request message index (`SYSTEM_MESSAGE` = -1, else 0..N) to Rust provenance pieces. */
+    piecesByMessage: Map<number, ProvenancePiece[]>;
     toolNames: Map<string, string>;
-    /** A text assembled from several pieces gets a row for each. */
-    split: boolean;
 };
 
-/** A row and the assembled piece its size comes from. */
-type Draft = { row: OutlineRow; unit: string | null; unitTokens: number };
+/**
+ * Indexes Rust-native `PromptProvenance.pieces` directly by compiled `messageIndex`.
+ * When a provider lifts leading system messages into `request.system`, compiled indices
+ * `0..staticPrefixEndIndex` map to `SYSTEM_MESSAGE` (`-1`) and remaining messages shift cleanly.
+ */
+export function indexProvenancePieces(
+    hasSeparateSystem: boolean,
+    provenance: PromptProvenance | null,
+): Map<number, ProvenancePiece[]> {
+    const map = new Map<number, ProvenancePiece[]>();
+    if (!provenance) {
+        return map;
+    }
+    const systemOffset = hasSeparateSystem ? provenance.staticPrefixEndIndex : 0;
+    for (const piece of provenance.pieces) {
+        const rawIndex = piece.messageIndex;
+        if (rawIndex === undefined || rawIndex === null) {
+            continue;
+        }
+        const targetIndex = hasSeparateSystem && rawIndex < provenance.staticPrefixEndIndex
+            ? SYSTEM_MESSAGE
+            : rawIndex - systemOffset;
+        const list = map.get(targetIndex) ?? [];
+        list.push(piece);
+        map.set(targetIndex, list);
+    }
+    return map;
+}
 
 /**
- * The rows of one message. Only a request message has sources; the text of a
- * response starts open.
+ * The rows of one message. Both preview and historical logged exchanges share the exact
+ * same Rust-native provenance mapping.
  */
 export function buildMessage(
     context: Context,
@@ -42,206 +68,138 @@ export function buildMessage(
     const { tr } = context;
     const id = `${side}.${index}`;
     const open = side === 'response';
-    const located = side === 'request' ? context.located : null;
-    const drafts: Draft[] = [];
+    const pieces = side === 'request' ? (context.piecesByMessage.get(index) ?? []) : [];
+    const rows: OutlineRow[] = [];
     const chatIds: number[] = [];
-    let placed = false;
-    let segments = 0;
+    let hasNonChatPiece = false;
 
-    const sourced = (draft: Draft, ref: PieceRef | null): Draft => {
-        const info = ref && pieceInfo(context, ref);
-        if (!info) {
-            return draft;
+    for (const piece of pieces) {
+        const chatId = parseChatMessageId(piece);
+        if (chatId !== null) {
+            chatIds.push(chatId);
+        } else {
+            hasNonChatPiece = true;
         }
-        const { piece } = info;
-        const chat = piece.type === 'chat';
-        if (!chat) {
-            placed = true;
-        } else if (piece.messageId !== undefined) {
-            chatIds.push(piece.messageId);
-        }
-        return {
-            row: { ...draft.row, origin: pieceOrigin(piece) },
-            unit: `${ref.source}:${ref.piece}`,
-            unitTokens: info.tokens,
-        };
-    };
+    }
+
+    const totalPieceTokens = pieces.length > 0
+        ? pieces.reduce((sum, piece) => sum + piece.tokens, 0)
+        : null;
+    const singlePiece = pieces.length === 1 ? pieces[0] ?? null : null;
+    const primarySegment = pieces[0]?.segment ?? null;
+    const allPinned = pieces.length > 0 && pieces.every(piece => piece.cachePinned);
+    const pieceOrigin: RowOrigin | null = singlePiece
+        ? { chat: singlePiece.sourceKind === 'chat', key: `${singlePiece.sourceKind}:${singlePiece.identifier}` }
+        : (pieces.length > 1
+            ? { chat: false, key: pieces.map(p => `${p.sourceKind}:${p.identifier}`).join('|') }
+            : null);
 
     message.parts.forEach((part, partIndex) => {
         const rowId = `${id}.${partIndex}`;
         const path = part.path ?? null;
         switch (part.type) {
             case 'text': {
-                const pieces = located?.segments.get(textPartKey(index, partIndex)) ?? [];
-                segments += pieces.length;
-                const whole = draft(textRow(rowId, part.text, path, open));
-                let rows: Draft[];
-                if (pieces.length === 0) {
-                    rows = [whole];
-                } else if (pieces.length > 1 && !context.split) {
-                    rows = [together(whole, pieces.map(segment => sourced(whole, segment)))];
-                } else {
-                    rows = pieces.map((segment, at) => {
-                        const text = part.text.slice(at === 0 ? 0 : segment.start, pieces[at + 1]?.start);
-                        const info = pieceInfo(context, segment);
-                        return sourced(draft({
-                            ...textRow(`${rowId}.${at}`, text, path, open, attachedLabels(text, info?.piece, context)),
-                            name: info?.name ?? '',
-                            note: info?.note ?? '',
-                        }), segment);
-                    });
+                const row = textRow(rowId, part.text, path, open);
+                if (singlePiece) {
+                    const info = formatProvenancePieceName(singlePiece, tr);
+                    row.name = info.name;
+                    row.note = info.note;
+                } else if (pieces.length > 1 && primarySegment) {
+                    row.name = segmentLabel(primarySegment, tr);
+                    row.note = fill(tr('{count} sources'), { count: pieces.length });
+                }
+                row.origin = pieceOrigin;
+                if (partIndex === 0 && totalPieceTokens !== null) {
+                    row.tokens = totalPieceTokens;
+                }
+                if (allPinned) {
+                    row.tags.push(tr('Cache pinned'));
                 }
                 if (part.cacheBreakpoint) {
-                    rows.at(-1)?.row.tags.push(tr('Cache breakpoint'));
+                    row.tags.push(tr('Cache breakpoint'));
                 }
-                drafts.push(...rows);
+                rows.push(row);
                 break;
             }
             case 'reasoning':
-                drafts.push(draft({
+                rows.push({
                     ...textRow(rowId, part.text, path, false),
                     name: tr('Reasoning'),
                     lead: fill(tr('{count} chars'), { count: formatCount(part.text.length) }),
-                }));
+                });
                 break;
             case 'nativeState':
                 break;
             case 'media':
-                drafts.push(draft({
+                rows.push({
                     ...emptyRow(rowId, path),
                     name: tr('Media'),
                     lead: [part.mime, part.encodedLength === undefined ? '' : formatBytes(Math.floor(part.encodedLength * 3 / 4))]
                         .filter(Boolean).join(' · '),
                     body: part.url === undefined ? null : { kind: 'text', text: part.url, labels: [] },
-                }));
+                });
                 break;
             case 'toolCall': {
-                const source = located?.calls.get(part.id);
-                const ref = source === undefined ? null : { source, piece: 0 };
-                drafts.push(sourced(draft({
+                const singleInfo = singlePiece ? formatProvenancePieceName(singlePiece, tr) : null;
+                rows.push({
                     ...emptyRow(rowId, path),
-                    name: (ref && pieceInfo(context, ref)?.name) ?? '',
+                    name: singleInfo?.name ?? '',
                     lead: firstLine(callLead(part.name, part.arguments, part.argumentsText)),
                     code: true,
+                    origin: pieceOrigin,
+                    tokens: partIndex === 0 ? totalPieceTokens : null,
                     body: part.argumentsText === undefined
                         ? { kind: 'json', value: part.arguments }
                         : { kind: 'text', text: part.argumentsText, labels: [] },
                     tags: part.argumentsText === undefined ? [] : [tr('Not valid JSON')],
-                }), ref));
+                });
                 break;
             }
             case 'toolResult': {
-                const source = located?.results.get(part.callId);
                 const text = resultText(part.parts);
-                drafts.push(sourced(draft({
+                rows.push({
                     ...textRow(rowId, text, path, false),
                     name: fill(tr('{name} result'), {
                         name: part.name ?? context.toolNames.get(part.callId) ?? part.callId,
                     }),
+                    origin: pieceOrigin,
+                    tokens: partIndex === 0 ? totalPieceTokens : null,
                     tags: part.isError ? [tr('Error')] : [],
-                }), source === undefined ? null : { source, piece: 0 }));
+                });
                 break;
             }
             case 'other':
-                drafts.push(draft({
+                rows.push({
                     ...emptyRow(rowId, path),
                     name: part.label,
                     lead: firstLine(compact(part.value)),
                     code: true,
                     body: { kind: 'json', value: part.value },
-                }));
+                });
                 break;
         }
     });
 
     const tone = TONES[message.role] ?? 'system';
-    const { rows, tokens } = sizeRows(drafts);
     const first = rows[0];
     if (first && message.name) {
         first.note = [message.name, first.note].filter(Boolean).join(' · ');
     }
+    const defaultNote = pieces.length > 1 && primarySegment
+        ? `${segmentLabel(primarySegment, tr)} · ${fill(tr('{count} sources'), { count: pieces.length })}`
+        : '';
+
     return {
         id,
         role: message.role,
         tone,
-        note: note || (segments > 1 ? fill(tr('Merged message · {count}'), { count: segments }) : ''),
-        tokens,
+        note: note || defaultNote,
+        tokens: totalPieceTokens,
         path: message.path ?? null,
         rows,
-        dialogue: tone !== 'system' && !placed,
+        dialogue: tone !== 'system' && !hasNonChatPiece,
         chatIds,
     };
-}
-
-/**
- * A size is shown once. A message assembled from one piece carries it on the
- * message; with several pieces, each piece's first row carries its share.
- */
-function sizeRows(drafts: Draft[]): { rows: OutlineRow[]; tokens: number | null } {
-    const units = new Map<string, number>();
-    for (const { unit, unitTokens } of drafts) {
-        if (unit !== null) {
-            units.set(unit, unitTokens);
-        }
-    }
-    const tokens = units.size === 0 ? null : [...units.values()].reduce((sum, value) => sum + value, 0);
-    const shown = new Set<string>();
-    const rows = drafts.map(({ row, unit }) => {
-        if (drafts.length === 1) {
-            return { ...row, tokens };
-        }
-        if (unit === null || units.size < 2 || shown.has(unit)) {
-            return row;
-        }
-        shown.add(unit);
-        return { ...row, tokens: units.get(unit) ?? null };
-    });
-    return { rows, tokens };
-}
-
-function pieceInfo(context: Context, ref: PieceRef): { piece: PromptPiece; name: string; note: string; tokens: number } | null {
-    const source = context.assembly?.promptSources[ref.source];
-    const piece = source?.pieces[ref.piece];
-    if (!source || !piece || !context.assembly) {
-        return null;
-    }
-    return {
-        piece,
-        ...pieceName(piece, context.assembly.promptNames, context.tr),
-        tokens: source.pieces.length > 1 ? piece.tokens : source.tokens,
-    };
-}
-
-function pieceOrigin(piece: PromptPiece): RowOrigin {
-    const chat = piece.type === 'chat';
-    const key = chat ? piece.messageId : piece.identifier;
-    return { chat, key: key === undefined ? null : `${piece.type}:${key}` };
-}
-
-function together(whole: Draft, pieces: Draft[]): Draft {
-    return {
-        row: whole.row,
-        unit: whole.row.id,
-        unitTokens: pieces.reduce((sum, piece) => sum + piece.unitTokens, 0),
-    };
-}
-
-function attachedLabels(text: string, piece: PromptPiece | undefined, context: Context): TextLabel[] {
-    const labels: TextLabel[] = [];
-    let from = 0;
-    for (const entry of piece?.attached ?? []) {
-        const needle = entry.text.trim();
-        const offset = needle ? text.indexOf(needle, from) : -1;
-        if (offset >= 0) {
-            labels.push({ offset, name: promptName(entry.identifier, context.assembly?.promptNames ?? {}) });
-            from = offset + needle.length;
-        }
-    }
-    return labels;
-}
-
-function draft(row: OutlineRow): Draft {
-    return { row, unit: null, unitTokens: 0 };
 }
 
 export function emptyRow(id: string, path: string | null): OutlineRow {

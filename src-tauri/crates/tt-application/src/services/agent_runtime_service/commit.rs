@@ -304,6 +304,44 @@ impl AgentRuntimeService {
         match host_result {
             Ok(result) => {
                 let message_index = message_index_from_message_id(result.message_id.as_deref());
+                // Execute AI-output template side effects strictly once per (chat, msg, swipe, sha256)
+                // when the committed reply carries EJS / `@INJECT` / mutating macro syntax.
+                if let (Ok(chat_target), Some(msg_idx)) = (run.chat_target(), message_index)
+                    && (self.prompt_template_service.has_template_syntax(&file.text)
+                        || file.text.contains("{{setvar::")
+                        || file.text.contains("{{setglobalvar::")
+                        || file.text.contains("{{addvar::")
+                        || file.text.contains("{{incvar::")
+                        || file.text.contains("{{decvar::"))
+                {
+                    let (character_name, chat_file, group_id) = match &chat_target.chat_ref {
+                        tt_domain::models::agent::AgentChatRef::Character {
+                            character_id,
+                            file_name,
+                        } => (Some(character_id.clone()), Some(file_name.clone()), None),
+                        tt_domain::models::agent::AgentChatRef::Group { chat_id } => {
+                            (None, Some(chat_id.clone()), Some(chat_id.clone()))
+                        }
+                    };
+                    let _ = self
+                        .prompt_template_service
+                        .apply_output_side_effects(
+                            tt_contracts::prompt_template::OutputSideEffectRequestDto {
+                                character_name,
+                                chat_file,
+                                group_id,
+                                stable_chat_id: chat_target.stable_chat_id.clone(),
+                                message_index: msg_idx,
+                                swipe_id: 0,
+                                content: file.text.clone(),
+                                parent_state_id: chat_target.persist_base_state_id.clone(),
+                                run_id: Some(run.id.clone()),
+                                user_name: None,
+                                active_world_books: Vec::new(),
+                            },
+                        )
+                        .await;
+                }
                 commit_ledger.record(
                     &file.path,
                     mode,
@@ -385,9 +423,27 @@ impl AgentRuntimeService {
 
         // Publication is atomic. Once it succeeds, only metadata remains to retry.
         if published_state.is_none() {
+            let effective_parent = match previous_published_state_id {
+                Some(id) if !id.trim().is_empty() => Some(id.to_string()),
+                _ => match run.chat_target() {
+                    Ok(target) => {
+                        let states = self
+                            .chat_state_service
+                            .list_states(&run.workspace_id)
+                            .await
+                            .unwrap_or_default();
+                        states
+                            .into_iter()
+                            .find(|s| s.run_id.as_deref() == Some(run_id))
+                            .map(|s| s.state_id)
+                            .or_else(|| target.persist_base_state_id.clone())
+                    }
+                    Err(_) => None,
+                },
+            };
             let persistent_changes = match self
                 .workspace_repository
-                .commit_persistent_changes(run_id, previous_published_state_id)
+                .commit_persistent_changes(run_id, effective_parent.as_deref())
                 .await
             {
                 Ok(changes) => changes,

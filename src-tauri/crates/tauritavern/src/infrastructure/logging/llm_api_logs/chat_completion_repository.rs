@@ -52,6 +52,7 @@ impl LoggingChatCompletionRepository {
                 http,
             ),
             call.is_stream(),
+            config.provenance.clone(),
         )
     }
 }

@@ -3,7 +3,7 @@ import { afterEach, expect, test } from '@rstest/core';
 
 import { mountTauriTavernRequestInspectorApp } from './RequestInspectorApp';
 import type {
-    EarlierPreview, LogIndexEntry, LogView, PromptSource, RequestInspectorActions, RequestInspectorHandle,
+    EarlierPreview, LogIndexEntry, LogView, PromptProvenance, RequestInspectorActions, RequestInspectorHandle,
     RequestInspectorMountOptions, RequestPreview,
 } from './RequestInspectorContract';
 
@@ -238,19 +238,57 @@ test('a keep reload trusts the host snapshot, merges raced events and drops a la
     expect(logSelect(container).value).toBe('7');
 });
 
-test('a preview is outlined by source: merged system rows, folded chat, tool turns by name', async () => {
-    const chat = (id: number): PromptSource => ({
-        role: id % 2 ? 'assistant' : 'user',
-        tokens: 5,
-        pieces: [{ type: 'chat', messageId: id, text: `line ${id}`, tokens: 5 }],
-    });
-    const promptSources: PromptSource[] = [
-        { role: 'system', tokens: 10, pieces: [{ type: 'prompt', identifier: 'main', text: 'You are a narrator.', tokens: 10 }] },
-        { role: 'system', tokens: 20, pieces: [{ type: 'prompt', identifier: 'worldInfoBefore', text: 'Keep the lamp lit.', tokens: 20 }] },
-        ...Array.from({ length: 9 }, (_, id) => chat(id)),
-        { role: 'assistant', tokens: 7, toolCallIds: ['call_1'], pieces: [{ type: 'chat', messageId: 9, text: '', tokens: 7 }] },
-        { role: 'tool', tokens: 3, toolCallId: 'call_1', pieces: [{ type: 'chat', text: '{"hp":62}', tokens: 3 }] },
-    ];
+test('a preview is outlined by Rust-native provenance, WorldInfo retrieval trace, and EJS template trace', async () => {
+    const provenance: PromptProvenance = {
+        staticPrefixEndIndex: 1,
+        historyEndIndex: 12,
+        totalTokens: 120,
+        staticPrefixTokens: 30,
+        historyTokens: 55,
+        ephemeralTailTokens: 35,
+        pieces: [
+            { segment: 'staticPrefix', sourceKind: 'preset', identifier: 'main', label: 'Main Prompt', tokens: 10, cachePinned: true, messageIndex: 0 },
+            { segment: 'staticPrefix', sourceKind: 'worldinfoL0', identifier: 'worldinfo_l0_catalog', label: 'WorldInfo L0 Catalog', tokens: 20, cachePinned: true, messageIndex: 0 },
+            ...Array.from({ length: 9 }, (_, id) => ({
+                segment: 'history' as const,
+                sourceKind: 'chat' as const,
+                identifier: `chat:${id}`,
+                label: `Message #${id}`,
+                tokens: 5,
+                cachePinned: true,
+                messageIndex: id + 1,
+            })),
+            { segment: 'history', sourceKind: 'chat', identifier: 'chat:9', label: 'Message #9', tokens: 7, cachePinned: true, messageIndex: 10 },
+            { segment: 'history', sourceKind: 'chat', identifier: 'chat:10', label: 'Message #10', tokens: 3, cachePinned: true, messageIndex: 11 },
+            { segment: 'ephemeralTail', sourceKind: 'worldinfoL1', identifier: 'worldinfo:Lore#42', label: 'Astral Compass', tokens: 20, cachePinned: false, messageIndex: 12 },
+            { segment: 'ephemeralTail', sourceKind: 'templateInject', identifier: 'boss_aura', label: 'Template @INJECT: boss_aura', tokens: 15, cachePinned: false, messageIndex: 12 },
+        ],
+        worldInfoTrace: {
+            effectiveBudgetTokens: 2048,
+            usedTokens: 20,
+            l0CatalogTokens: 20,
+            entries: [{
+                book: 'Lore',
+                uid: 42,
+                comment: 'Astral Compass',
+                sources: ['greenLight', 'graph'],
+                score: 0.92,
+                injectedLevel: 'l1',
+                tokens: 20,
+            }],
+        },
+        templateTrace: {
+            durationMs: 4,
+            mutations: [{
+                scope: 'local',
+                key: 'hero.hp',
+                previousValue: 100,
+                nextValue: 90,
+                source: 'preset:main',
+            }],
+            errors: [],
+        },
+    };
     const preview: RequestPreview = {
         source: 'custom',
         model: 'model-x',
@@ -262,35 +300,44 @@ test('a preview is outlined by source: merged system rows, folded chat, tool tur
                 kind: 'chat',
                 system: [],
                 messages: [
-                    { role: 'system', parts: [text('You are a narrator.\nKeep the lamp lit.')] },
+                    { role: 'system', parts: [text('You are a narrator.\n<worldinfo_catalog>Lore#42</worldinfo_catalog>')] },
                     ...Array.from({ length: 9 }, (_, id) => ({ role: id % 2 ? 'assistant' : 'user', parts: [text(`line ${id}`)] })),
                     { role: 'assistant', parts: [{ type: 'toolCall' as const, id: 'call_1', name: 'read_state', arguments: { target: 'keeper' } }] },
                     { role: 'tool', parts: [{ type: 'toolResult' as const, callId: 'call_1', parts: [text('{"hp":62}')] }] },
+                    { role: 'system', parts: [text('<worldinfo_context>Astral Compass</worldinfo_context>\nBoss aura active')] },
                 ],
                 tools: [],
                 parameters: [],
             },
         },
-        promptSources,
-        toolSources: [],
-        promptNames: { main: 'Main Prompt', worldInfoBefore: 'World Info (before)' },
-        chatHistory: { included: 10, candidates: 13 },
-        assemblyError: null,
-        mcpDiagnostics: [],
+        provenance,
     };
     const harness = createHarness(preview);
     const container = mountApp(harness, [1], 'preview');
     const view = within(container);
     await flushAct();
 
-    const system = view.getByRole('button', { name: /Main Prompt/u }).closest('section');
-    if (!system) throw new Error('system message not found');
-    expect(system.textContent).toContain('Merged message · 2');
-    expect(within(system).getByRole('button', { name: /World Info \(before\).*Keep the lamp lit\./u })).toBeTruthy();
+    // Native Rust provenance, WorldInfo retrieval trace, and EJS template mutation trace appear in outline head.
+    const provenanceButton = view.getByRole('button', { name: /Provenance 15/u });
+    expect(provenanceButton.textContent).toContain('Static prefix 30');
+    fireEvent.click(provenanceButton);
+    expect(container.textContent).toContain('Main Prompt');
+    expect(container.textContent).toContain('Template @INJECT: boss_aura');
+
+    const wiButton = view.getByRole('button', { name: /WorldInfo retrieval 1/u });
+    fireEvent.click(wiButton);
+    expect(container.textContent).toContain('Lore#42');
+    expect(container.textContent).toContain('greenLight + graph');
+
+    const tplButton = view.getByRole('button', { name: /Template execution/u });
+    expect(tplButton.textContent).toContain('4 ms');
+    fireEvent.click(tplButton);
+    expect(container.textContent).toContain('[local] hero.hp');
+    expect(container.textContent).toContain('100 → 90');
 
     // Eleven conversation messages in a row: all but the last two fold into one line.
     const fold = view.getByRole('button', { name: /Chat #0–#8/u });
-    expect(fold.textContent).toContain('9 messages · 3 more left out');
+    expect(fold.textContent).toContain('9 messages');
     expect(view.queryByText('line 3')).toBeNull();
     expect(view.getByRole('button', { name: /Chat #9.*read_state\(target: "keeper"\)/u })).toBeTruthy();
     expect(view.getByRole('button', { name: /read_state result.*\{"hp":62\}/u })).toBeTruthy();
@@ -312,23 +359,27 @@ test('a comparison lists what differs from the request before, and the base can 
                 kind: 'chat',
                 system: [],
                 messages: [
-                    { role: 'system', parts: [text(`You are a narrator.\n${style}`)] },
+                    { role: 'system', parts: [text('You are a narrator.')] },
                     { role: 'user', parts: [text('Open the door.')] },
+                    { role: 'system', parts: [text(style)] },
                 ],
                 tools: [],
                 parameters: [{ key: 'temperature', path: '/temperature', value: temperature }],
             },
         },
-        promptSources: [
-            { role: 'system', tokens: 10, pieces: [{ type: 'prompt', identifier: 'main', text: 'You are a narrator.', tokens: 10 }] },
-            { role: 'system', tokens: 8, pieces: [{ type: 'prompt', identifier: 'style', text: style, tokens: 8 }] },
-            { role: 'user', tokens: 4, pieces: [{ type: 'chat', messageId: 0, text: 'Open the door.', tokens: 4 }] },
-        ],
-        toolSources: [],
-        promptNames: { main: 'Main Prompt', style: 'Style' },
-        chatHistory: { included: 1, candidates: 1 },
-        assemblyError: null,
-        mcpDiagnostics: [],
+        provenance: {
+            staticPrefixEndIndex: 1,
+            historyEndIndex: 2,
+            totalTokens: 22,
+            staticPrefixTokens: 10,
+            historyTokens: 4,
+            ephemeralTailTokens: 8,
+            pieces: [
+                { segment: 'staticPrefix', sourceKind: 'preset', identifier: 'main', label: 'Main Prompt', tokens: 10, cachePinned: true, messageIndex: 0 },
+                { segment: 'history', sourceKind: 'chat', identifier: 'chat:0', label: 'Message #0', tokens: 4, cachePinned: true, messageIndex: 1 },
+                { segment: 'ephemeralTail', sourceKind: 'preset', identifier: 'style', label: 'Style', tokens: 8, cachePinned: false, messageIndex: 2 },
+            ],
+        },
     });
     // Assembled after the one sent request, so it is the nearest base.
     const earlier = { ...previewOf('Keep a restrained tone.', 1), timestampMs: 1750000050000 };
@@ -341,8 +392,7 @@ test('a comparison lists what differs from the request before, and the base can 
     const base = view.getByRole<HTMLSelectElement>('combobox', { name: 'Compared with' });
     expect(base.value).toBe('earlier');
     expect(view.getByRole('button', { name: /Changed.*Parameters.*temperature 1 → 0\.8/u })).toBeTruthy();
-    expect(view.getByRole('button', { name: /1 unchanged.*Main Prompt/u })).toBeTruthy();
-    expect(view.getByRole('button', { name: /1 unchanged.*Chat #0/u })).toBeTruthy();
+    expect(view.getByRole('button', { name: /2 unchanged.*Main Prompt/u })).toBeTruthy();
     expect(view.queryByText('Open the door.')).toBeNull();
 
     const style = view.getByRole('button', { name: /Changed.*Style.*Keep a cold tone\./u });
@@ -354,5 +404,5 @@ test('a comparison lists what differs from the request before, and the base can 
     await flushAct(() => fireEvent.change(base, { target: { value: '1' } }));
     await flushAct();
     expect(view.getByRole('button', { name: /Removed.*request-1/u })).toBeTruthy();
-    expect(view.getByRole('button', { name: /Added.*Merged message · 2.*You are a narrator\./u })).toBeTruthy();
+    expect(view.getByRole('button', { name: /Added.*Main Prompt.*You are a narrator\./u })).toBeTruthy();
 });

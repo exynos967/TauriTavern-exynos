@@ -290,6 +290,7 @@ mod tests {
             anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
+            provenance: None,
         }
     }
 

@@ -1,14 +1,14 @@
-import type { ExchangeView, Translate } from './RequestInspectorContract';
+import type { ExchangeView, PromptProvenance, Translate } from './RequestInspectorContract';
 import { compareHead } from './compare-head';
 import { UNCHANGED_LABEL, addedRow, changedRow, content, removedRow } from './compare-row';
 import { LEAD_LENGTH, clip, fill } from './format';
 import {
-    type Assembly, type Outline, type OutlineFold, type OutlineItem, type OutlineMessage, type OutlineRow,
+    type Outline, type OutlineFold, type OutlineItem, type OutlineMessage, type OutlineRow,
     FOLD_OVER, buildOutline, requestMessages,
 } from './outline';
 import { changedRanges, diffLines, diffSequences } from './text-diff';
 
-export type Comparable = { view: ExchangeView; assembly: Assembly | null };
+export type Comparable = { view: ExchangeView; provenance: PromptProvenance | null };
 
 export type Comparison = {
     outline: Outline;
@@ -245,11 +245,10 @@ function outlineItems(rows: Shown[], tr: Translate): OutlineItem[] {
     return items;
 }
 
-/** Both outlines are built at one granularity: a text is split into its pieces only when both requests know theirs. */
 export function compareRequests(base: Comparable, current: Comparable, tr: Translate): Comparison {
-    const bySource = base.assembly !== null && current.assembly !== null;
-    const before = buildOutline(base.view, base.assembly, tr, bySource);
-    const after = buildOutline(current.view, current.assembly, tr, bySource);
+    const bySource = base.provenance !== null && current.provenance !== null;
+    const before = buildOutline(base.view, base.provenance, tr);
+    const after = buildOutline(current.view, current.provenance, tr);
 
     const head = compareHead(before.head, after.head, tr);
     const rows = alignRows(before, after, bySource);
@@ -266,7 +265,6 @@ export function compareRequests(base: Comparable, current: Comparable, tr: Trans
             head,
             items,
             response: null,
-            unlocated: [],
             tokens: after.tokens,
             messageCount: after.messageCount,
             scale: Math.max(1, ...sizes.map(size => size ?? 0)),

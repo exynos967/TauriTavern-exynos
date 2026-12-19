@@ -117,9 +117,9 @@ function RequestInspectorApp({ options }: { options: RequestInspectorMountOption
     const baseLog = useLoad(mode === 'compare' && base?.ref.kind === 'log' ? base.ref.id : null, client.getLogView, actions.errorText);
     const baseRequest = useMemo((): LoadState<Comparable> | null => {
         if (baseKind === 'earlier') {
-            return earlier && { status: 'ready', value: { view: earlier.view, assembly: earlier } };
+            return earlier && { status: 'ready', value: { view: earlier.view, provenance: earlier.provenance ?? null } };
         }
-        return baseLog && mapLoad(baseLog, value => ({ view: value.view, assembly: null }));
+        return baseLog && mapLoad(baseLog, value => ({ view: value.view, provenance: value.provenance ?? null }));
     }, [baseKind, earlier, baseLog]);
 
     const select = (next: Selection) => {

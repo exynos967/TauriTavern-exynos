@@ -63,6 +63,8 @@ src-tauri/
     ├── tt-adapter-storage-userdata
     ├── tt-adapter-media
     ├── tt-adapter-extension
+    ├── tt-adapter-quickjs
+    ├── tt-adapter-prompt-template
     ├── tt-adapter-workspace-shell
     ├── tt-adapter-triviumdb
     ├── tt-adapter-sync
@@ -89,7 +91,9 @@ src-tauri/
 | `tt-adapter-storage-userdata` | 基于共享 `SqliteLibrary` 的 character 元数据索引、world info 与单条目 FTS5、agent profile/session/run/event 仓储，以及物理 PNG card/sprite/skill package/agent workspace 文件树 |
 | `tt-adapter-media` | persona/avatar/background/user media/image metadata、browser-visible host resource file store |
 | `tt-adapter-extension` | third-party extension 发现、安装、版本检查、更新、分支查询/切换、删除与移动；Gitoxide smart HTTP 与 embedded worktree |
-| `tt-adapter-workspace-shell` | Bashkit（含 jq/Python）与 QuickJS 执行；受限 `WorkspaceFs` 适配 |
+| `tt-adapter-quickjs` | 共享薄 QuickJS 沙箱边界（32 MiB 堆上限、256 KiB 栈上限、统一超时/取消中断处理器、并发运行池与异常格式化），由 `tt-adapter-workspace-shell` 与 `tt-adapter-prompt-template` 共同复用 |
+| `tt-adapter-prompt-template` | 原生 ST-Prompt-Template 兼容 EJS 模板编译器（512 项 SHA-256 LRU 缓存）、`@INJECT` 指令提取与 QuickJS 模板求值器（五级作用域与宿主回调绑定） |
+| `tt-adapter-workspace-shell` | Bashkit（含 jq/Python）与受限工作区 JavaScript 执行；复用 `tt-adapter-quickjs` 与受限 `WorkspaceFs` 适配 |
 | `tt-adapter-sync` | LAN Sync、TT-Sync v2 runtime、stores、client/server、sync jobs |
 | `tt-adapter-archive` | data archive import/export executor、archive path safety |
 
@@ -129,6 +133,8 @@ tt-adapter-vector           -> tt-adapter-http
 tt-adapter-extension        -> tt-adapter-http + tt-adapter-storage-core
 tt-adapter-storage-userdata -> tt-adapter-storage-core
 tt-adapter-media            -> tt-adapter-storage-core
+tt-adapter-workspace-shell  -> tt-adapter-quickjs
+tt-adapter-prompt-template  -> tt-adapter-quickjs
 ```
 
 禁止方向：
@@ -136,7 +142,8 @@ tt-adapter-media            -> tt-adapter-storage-core
 - `tt-domain` 不依赖 `tt-ports`、`tt-contracts`、adapter、Tauri、网络或文件系统。
 - `tt-contracts` 不依赖 `tt-ports`、`tt-application`、adapter 或 Tauri。
 - `tt-ports` 不依赖 adapter、Tauri、网络/文件系统具体实现。
-- `tt-application` 不依赖任何 `tt-adapter-*`、`tauritavern`、`reqwest`、`axum`、`tauri`、`zip`、`image`、`rusqlite`。
+- `tt-application` 不依赖任何 `tt-adapter-*`、`tauritavern`、`reqwest`、`axum`、`tauri`、`zip`、`image`、`rusqlite`、`rquickjs`。
+- 只有 `tt-adapter-quickjs` 直接封装 `rquickjs` 运行时边界；`tt-domain`、`tt-contracts`、`tt-ports` 与 `tt-application` 均不得直接依赖 `rquickjs`。
 - 只有 `tt-adapter-storage-core`（以及复用其 re-export 的 `tt-adapter-storage-userdata`）允许直接操作 SQLite；`tt-domain`、`tt-contracts`、`tt-ports`、`tt-application` 与 `tt-adapter-workspace-shell` 均不得依赖 `rusqlite`。
 - 任何 `tt-adapter-*` 不依赖 `tt-application` 或 `tauritavern`。
 - host 的 `infrastructure` 与 `platform` 不下沉为 application 或 adapter 的隐式依赖；具体服务装配集中在 `app/composition`。
@@ -255,7 +262,7 @@ adapter 是外层细节，但不是可以任意堆放的 common bucket。一个 
 - `tt-adapter-storage-userdata` 复用 `SqliteLibrary` 承载角色元数据索引、世界书（含按行增量 Diff 写入与 FTS5 trigram 检索）、Agent profile/session/run/event 结构化存储；物理 PNG 角色卡、立绘、Skill 包目录与 Agent 工作区/运行输入物理文件树保持独立文件存储。首次从平面目录升级时自动在 `_tauritavern/legacy-flat-backup-*` 留存只读备份并做全量条数与 SHA-256 校验；迁移完成后不再与原版 SillyTavern 原地混写同一平面目录。
 - `tt-adapter-extension` 承载 third-party extension 发现、安装、版本检查、更新、分支查询/切换、删除与移动，以及 Git transport、repository 与 worktree 物化边界。扩展仓库不是普通 user data JSON。
 - `tt-adapter-media` 承载浏览器可见的 avatar/background/user media 资源契约。
-- `tt-adapter-workspace-shell` 通过 `WorkspaceShell` 提供执行，经 `WorkspaceFs` 访问文件；权限、Skill 绑定、冻结宏投影与发布策略由 application 拥有。
+- `tt-adapter-quickjs` 统一承载 QuickJS 内存/栈/中断/并发沙箱基元；`tt-adapter-prompt-template` 在其上实现原生 EJS 模板编译缓存与求值，`tt-adapter-workspace-shell` 在其上实现工作区 JS 与 Bashkit（含 jq/Python）执行。权限、变量作用域、世界书检索、宏投影与发布策略均由 `tt-application` 拥有。
 - `tt-adapter-provider-http`、`tt-adapter-external-import`、`tt-adapter-mcp`、`tt-adapter-tokenization` 和 `tt-adapter-vector` 可以复用 `tt-adapter-http`，但协议/provider 规则不能下沉到通用 HTTP helper。
 - `tt-adapter-http` 构建出站 client 时统一设置传输规则：产品 UA、平台 TLS、每个请求新建连接、解析结果 IPv4 优先、h2 连接 30 秒收不到数据就发 PING、对端约 5 分钟没有回应才判定连接断开。profile 只增加超时、重定向等差异。传输失败也只在这里（`upstream`）分类。
 - 应用按 SHA-256 固定的远程文件只经 `tt-adapter-http` 的 `PinnedFileCache` 获取：固定文件记录 SHA-256、大小和提供相同字节的地址。每次下载同时请求所有地址，用最先给出可用应答的那个，其余连接断开。文件以 SHA-256 命名，完整下载并校验后才出现，中断的下载由下一次续传，续传可以换用另一个地址。
@@ -298,7 +305,9 @@ adapter 是外层细节，但不是可以任意堆放的 common bucket。一个 
 | 通用 HTTP pool/profile/helper | `tt-adapter-http` | 不放 provider 业务规则 |
 | LAN/TT Sync runtime | `tt-adapter-sync` | Tauri event/UI adapter 在 host `infrastructure/sync_host.rs`，经 `HostEnvironment` 交给 composition |
 | Data Archive import/export executor | `tt-adapter-archive` | Tauri picker/share 留 host infrastructure |
-| 工作区 Shell、jq、Python 与 JavaScript 执行 | `tt-adapter-workspace-shell` | 依赖 `WorkspaceShell` / `WorkspaceFs` port，复用调用方的文件范围；不接触物理路径 |
+| 共享 QuickJS 沙箱边界与中断池 | `tt-adapter-quickjs` | 只放运行时/资源限制基元，不放业务 API |
+| 原生 EJS 提示词模板编译缓存与求值 | `tt-adapter-prompt-template` | 实现 `tt-ports::prompt_template::PromptTemplateEvaluator`，不接触 SQLite 或宿主命令 |
+| 工作区 Shell、jq、Python 与 JavaScript 执行 | `tt-adapter-workspace-shell` | 复用 `tt-adapter-quickjs` 与 `WorkspaceFs` port，复用调用方的文件范围；不接触物理路径 |
 
 ## 10. 添加后端能力的最小流程
 

@@ -56,6 +56,7 @@ impl From<DomainError> for CommandError {
         match error {
             DomainError::NotFound(msg) => CommandError::NotFound(msg),
             DomainError::InvalidData(msg) => CommandError::BadRequest(msg),
+            DomainError::Unsupported(msg) => CommandError::BadRequest(msg),
             DomainError::Conflict(msg) => CommandError::Conflict(msg),
             DomainError::AuthenticationError(msg) => CommandError::Unauthorized(msg),
             error @ DomainError::WorkspaceAccessDenied { .. } => {

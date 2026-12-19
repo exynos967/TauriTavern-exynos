@@ -3,7 +3,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bashkit::ExecResult;
-use rquickjs::{Coerced, Context, Ctx, FromJs, Module, Runtime, Value};
+use tt_adapter_quickjs::rquickjs::{self, Module, Value};
+use tt_adapter_quickjs::{QuickJsSandbox, SandboxInterrupt, SandboxLimits, format_exception};
 use tt_domain::errors::DomainError;
 use tt_ports::workspace_shell::WorkspaceShellContext;
 
@@ -28,13 +29,15 @@ pub(super) fn execute(
     let mut argv = vec![script.command];
     argv.extend(entry);
     argv.extend(script.args);
-    let runtime = Runtime::new().map_err(internal_error)?;
-    runtime.set_memory_limit(32 * 1024 * 1024);
-    runtime.set_max_stack_size(256 * 1024);
     let control = files.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || control.check().is_err())));
-    runtime.set_loader(ModuleResolver, ModuleLoader(files.clone()));
-    let context = Context::full(&runtime).map_err(internal_error)?;
+    let sandbox = QuickJsSandbox::new(
+        SandboxLimits::default(),
+        SandboxInterrupt::new().with_external_check(move || control.check()),
+    )?;
+    sandbox
+        .runtime()
+        .set_loader(ModuleResolver, ModuleLoader(files.clone()));
+    let context = sandbox.new_full_context()?;
     let output = Rc::new(RefCell::new(Output::default()));
     let exit_code = Rc::new(Cell::new(0));
     let outcome = context.with(|ctx| {
@@ -55,7 +58,10 @@ pub(super) fn execute(
     });
     let failure = outcome.err().map(|error| match files.check() {
         Err(message) => message,
-        Ok(()) => context.with(|ctx| exception_message(&ctx, &error)),
+        Ok(()) => sandbox
+            .interrupt_reason()
+            .map(|reason| reason.into_message())
+            .unwrap_or_else(|| context.with(|ctx| format_exception(&ctx, &error))),
     });
     let mut output = output.borrow_mut();
     let exit_code = if let Some(message) = failure {
@@ -92,29 +98,5 @@ fn source(
             let text = files.read(&path)?;
             Ok((path.clone(), text, Some(path)))
         }
-    }
-}
-
-fn internal_error(error: rquickjs::Error) -> DomainError {
-    DomainError::InternalError(format!("Cannot initialize JavaScript runtime: {error}"))
-}
-
-fn exception_message(ctx: &Ctx<'_>, error: &rquickjs::Error) -> String {
-    if matches!(error, rquickjs::Error::WouldBlock) {
-        return "The awaited Promise is still pending, but no work remains to resolve it.".into();
-    }
-    if !matches!(error, rquickjs::Error::Exception) {
-        return error.to_string();
-    }
-    let thrown = ctx.catch();
-    let message = Coerced::<String>::from_js(ctx, thrown.clone())
-        .map(|value| value.0)
-        .unwrap_or_else(|_| "JavaScript threw a value that cannot be rendered.".into());
-    let stack = thrown
-        .as_object()
-        .and_then(|object| object.get::<_, String>("stack").ok());
-    match stack {
-        Some(stack) => format!("{message}\n{stack}"),
-        None => message,
     }
 }

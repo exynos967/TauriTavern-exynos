@@ -36,8 +36,10 @@ use tt_application::services::lan_sync_service::LanSyncService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
 use tt_application::services::preset_service::PresetService;
+use tt_application::services::prompt_template_service::PromptTemplateService;
 use tt_application::services::provider_metadata_service::ProviderMetadataService;
 use tt_application::services::quick_reply_service::QuickReplyService;
+use tt_application::services::regex_service::RegexService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::SettingsService;
@@ -45,6 +47,7 @@ use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
 use tt_application::services::stable_diffusion_service::StableDiffusionService;
 use tt_application::services::sync_automation_service::SyncAutomationService;
+use tt_application::services::tavern_helper_service::TavernHelperService;
 use tt_application::services::text_completion_service::TextCompletionService;
 use tt_application::services::theme_service::ThemeService;
 use tt_application::services::tokenization_service::TokenizationService;
@@ -112,6 +115,10 @@ pub(crate) struct AppServices {
     pub(crate) agent_runtime_service: Arc<AgentRuntimeService>,
     pub(crate) chat_state_service: Arc<ChatStateService>,
     pub(crate) context_compiler_service: Arc<ContextCompilerService>,
+    pub(crate) prompt_template_service: Arc<PromptTemplateService>,
+    #[allow(dead_code)]
+    pub(crate) regex_service: Arc<RegexService>,
+    pub(crate) tavern_helper_service: Arc<TavernHelperService>,
     #[allow(dead_code)]
     pub(crate) embedding_service: Arc<EmbeddingService>,
     pub(crate) world_info_engine_service: Arc<WorldInfoEngineService>,

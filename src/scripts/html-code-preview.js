@@ -1,4 +1,5 @@
 import { getChatSurfaceParticipantRegistry } from '../tauri/main/services/chat-surface/runtime.js';
+import { mountTavernHelperSandbox } from '../tauri/main/services/tavern-helper/sandbox-host-controller.js';
 
 const PREVIEW_CONTAINER_CLASS = 'mes-code-preview';
 const PREVIEW_FRAME_WRAP_CLASS = 'mes-code-preview-frame-wrap';
@@ -8,7 +9,6 @@ const PREVIEW_RELOCATED_CLASS = 'mes-code-preview-relocated';
 const PREVIEW_ACTIVE_HOST_CLASS = 'mes-code-preview-host-active';
 const PREVIEW_PLACEHOLDER_CLASS = 'mes-code-preview-placeholder';
 const PREVIEW_PENDING_CLASS = 'mes-code-preview-pending';
-const PREVIEW_MESSAGE_TYPE = 'tauritavern_html_code_preview_height';
 const PREVIEW_HEIGHT_FALLBACK = 220;
 const LAST_MESSAGE_SELECTOR = '.mes.last_mes.swipes_visible, .mes.last_mes';
 const EXPAND_ICON_CLASS = 'fa-up-right-and-down-left-from-center';
@@ -17,10 +17,6 @@ const RESTORE_ICON_CLASS = 'fa-down-left-and-up-right-to-center';
 const HTML_ROOT_PATTERN = /<\s*html[\s>]/i;
 const DOCTYPE_PATTERN = /<!doctype\b/i;
 const SCRIPT_PATTERN = /<\s*script\b/i;
-let previewCounter = 0;
-let isPreviewMessageListenerBound = false;
-/** @type {Map<string, HTMLIFrameElement>} */
-const previewFrames = new Map();
 /** @type {WeakMap<HTMLElement, PreviewExpansionState>} */
 const previewExpansionStates = new WeakMap();
 /** @type {HTMLElement | null} */
@@ -49,163 +45,6 @@ function isInteractiveHtmlSnippet(sourceCode) {
     return HTML_ROOT_PATTERN.test(sourceCode)
         || DOCTYPE_PATTERN.test(sourceCode)
         || SCRIPT_PATTERN.test(sourceCode);
-}
-
-/**
- * Builds srcdoc content for an iframe preview.
- * @param {string} sourceCode
- * @returns {string}
- */
-function buildPreviewSource(sourceCode) {
-    const source = sourceCode.trim();
-    if (!source) {
-        return '';
-    }
-
-    // If it already looks like a complete document, render it as-is.
-    if (DOCTYPE_PATTERN.test(source) || HTML_ROOT_PATTERN.test(source)) {
-        return source;
-    }
-
-    // Standalone <script> blocks are wrapped in a minimal HTML shell.
-    return [
-        '<!DOCTYPE html>',
-        '<html>',
-        '<head>',
-        '<meta charset="utf-8">',
-        '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
-        '</head>',
-        '<body>',
-        source,
-        '</body>',
-        '</html>',
-    ].join('\n');
-}
-
-/**
- * Creates a unique preview ID.
- * @returns {string}
- */
-function createPreviewId() {
-    previewCounter += 1;
-    return `tt-code-preview-${Date.now()}-${previewCounter}`;
-}
-
-/**
- * Creates a script block that reports iframe content height to the parent.
- * @param {string} previewId
- * @returns {string}
- */
-function createHeightReporter(previewId) {
-    const encodedPreviewId = JSON.stringify(previewId);
-    return [
-        '<script>',
-        '(function(){',
-        `const MESSAGE_TYPE = "${PREVIEW_MESSAGE_TYPE}";`,
-        `const PREVIEW_ID = ${encodedPreviewId};`,
-        'function getHeight(){',
-        'const root=document.documentElement;',
-        'const body=document.body;',
-        'return Math.max(',
-        'root?root.scrollHeight:0,',
-        'root?root.offsetHeight:0,',
-        'body?body.scrollHeight:0,',
-        'body?body.offsetHeight:0,',
-        'body?body.clientHeight:0',
-        ');',
-        '}',
-        'let pendingFrame=0;',
-        'let lastHeight=-1;',
-        'function postHeight(){',
-        'pendingFrame=0;',
-        'const h=getHeight();',
-        'if(h===lastHeight)return;',
-        'lastHeight=h;',
-        'try{ parent.postMessage({ type: MESSAGE_TYPE, previewId: PREVIEW_ID, height: h }, "*"); }catch{}',
-        '}',
-        'const schedule=()=>{if(!pendingFrame)pendingFrame=requestAnimationFrame(postHeight);};',
-        'let ro=null;',
-        'if(typeof ResizeObserver==="function"){',
-        'ro=new ResizeObserver(schedule);',
-        'if(document.documentElement) ro.observe(document.documentElement);',
-        'if(document.body) ro.observe(document.body);',
-        '}',
-        'let mo=null;',
-        'if(!ro&&typeof MutationObserver==="function"){',
-        'mo=new MutationObserver(schedule);',
-        'mo.observe(document.documentElement||document,{subtree:true,childList:true,attributes:true,characterData:true});',
-        '}',
-        'window.addEventListener("load",schedule);',
-        'window.addEventListener("resize",schedule);',
-        'window.addEventListener("pagehide",()=>{',
-        'if(pendingFrame){cancelAnimationFrame(pendingFrame);pendingFrame=0;}',
-        'if(ro){ro.disconnect();ro=null;}',
-        'if(mo){mo.disconnect();mo=null;}',
-        '});',
-        'schedule();',
-        '})();',
-        '</script>',
-    ].join('');
-}
-
-/**
- * Injects the height reporter script into srcdoc HTML.
- * @param {string} srcdoc
- * @param {string} previewId
- * @returns {string}
- */
-function injectHeightReporter(srcdoc, previewId) {
-    const reporter = createHeightReporter(previewId);
-    if (/<\/body\s*>/i.test(srcdoc)) {
-        return srcdoc.replace(/<\/body\s*>/i, `${reporter}</body>`);
-    }
-    return `${srcdoc}\n${reporter}`;
-}
-
-/**
- * Binds a single global message listener for iframe resize events.
- * @returns {void}
- */
-function bindPreviewMessageListener() {
-    if (isPreviewMessageListenerBound) {
-        return;
-    }
-
-    isPreviewMessageListenerBound = true;
-    window.addEventListener('message', (event) => {
-        const data = event.data;
-        if (!data || data.type !== PREVIEW_MESSAGE_TYPE || typeof data.previewId !== 'string') {
-            return;
-        }
-
-        const iframe = previewFrames.get(data.previewId);
-        if (!iframe) {
-            return;
-        }
-        if (event.source !== iframe.contentWindow) {
-            return;
-        }
-
-        if (!iframe.isConnected) {
-            previewFrames.delete(data.previewId);
-            return;
-        }
-
-        const height = Number(data.height);
-        if (!Number.isFinite(height)) {
-            return;
-        }
-
-        const nextHeight = Math.max(PREVIEW_HEIGHT_FALLBACK, Math.ceil(height));
-        const nextHeightPx = `${nextHeight}px`;
-        if (iframe.style.height !== nextHeightPx) {
-            iframe.style.height = nextHeightPx;
-        }
-        const frameWrap = iframe.parentElement;
-        if (frameWrap instanceof HTMLElement && frameWrap.style.height !== nextHeightPx) {
-            frameWrap.style.height = nextHeightPx;
-        }
-    });
 }
 
 /**
@@ -434,35 +273,28 @@ function scheduleDefaultReplacement(container, shouldReplaceLastMessageByDefault
 }
 
 /**
- * Creates a sandboxed iframe node for rendering user-provided code.
- * @param {string} srcdoc
- * @param {string} previewId
- * @returns {HTMLIFrameElement}
+ * Builds the active chat context passed into the unified TavernHelper sandbox controller.
+ * @param {number} mesid
+ * @returns {TauriTavernHelperChatContext}
  */
-function createPreviewIframe(srcdoc, previewId) {
-    const iframe = document.createElement('iframe');
-    iframe.className = PREVIEW_FRAME_CLASS;
-    iframe.loading = 'lazy';
-    iframe.referrerPolicy = 'no-referrer';
-    iframe.title = 'Interactive code preview';
-    iframe.allowFullscreen = true;
-    iframe.setAttribute('allowfullscreen', '');
-    iframe.setAttribute('allow', 'fullscreen');
-    iframe.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals');
-    iframe.srcdoc = injectHeightReporter(srcdoc, previewId);
-    iframe.style.height = `${PREVIEW_HEIGHT_FALLBACK}px`;
-    return iframe;
+function resolveFloorChatContext(mesid) {
+    const chatRef = globalThis.window?.__TAURITAVERN__?.api?.chat?.current?.ref?.() ?? undefined;
+    const stCtx = /** @type {any} */ (globalThis.window)?.SillyTavern?.getContext?.();
+    return {
+        ...(chatRef ? { chatRef } : {}),
+        ...(typeof stCtx?.name2 === 'string' && stCtx.name2 ? { characterName: stCtx.name2 } : {}),
+        ...(typeof stCtx?.name1 === 'string' && stCtx.name1 ? { userName: stCtx.name1 } : {}),
+        messageId: mesid,
+    };
 }
 
 /**
- * Creates an interactive preview container for a code block.
+ * Creates an interactive preview container backed by the unified TavernHelper sandbox runtime.
  * @param {string} sourceCode
- * @returns {{ container: HTMLDivElement; iframe: HTMLIFrameElement; previewId: string }}
+ * @param {number} mesid
+ * @returns {{ container: HTMLDivElement; sandbox: ReturnType<typeof mountTavernHelperSandbox> }}
  */
-function createPreviewContainer(sourceCode) {
-    const previewSource = buildPreviewSource(sourceCode);
-    const previewId = createPreviewId();
-
+function createPreviewContainer(sourceCode, mesid) {
     const container = document.createElement('div');
     container.className = PREVIEW_CONTAINER_CLASS;
     container.addEventListener('click', (event) => event.stopPropagation());
@@ -471,41 +303,47 @@ function createPreviewContainer(sourceCode) {
     frameWrap.className = PREVIEW_FRAME_WRAP_CLASS;
     frameWrap.style.height = `${PREVIEW_HEIGHT_FALLBACK}px`;
 
-    /** @type {HTMLIFrameElement | null} */
-    let iframe = null;
+    /** @type {ReturnType<typeof mountTavernHelperSandbox> | null} */
+    let sandbox = null;
     try {
-        iframe = createPreviewIframe(previewSource, previewId);
-        frameWrap.append(iframe);
+        sandbox = mountTavernHelperSandbox({
+            container: frameWrap,
+            html: sourceCode,
+            context: resolveFloorChatContext(mesid),
+            minHeight: PREVIEW_HEIGHT_FALLBACK,
+            iframeClassName: PREVIEW_FRAME_CLASS,
+            onHeightChange: (nextHeight) => {
+                const nextPx = `${Math.max(PREVIEW_HEIGHT_FALLBACK, nextHeight)}px`;
+                if (frameWrap.style.height !== nextPx) {
+                    frameWrap.style.height = nextPx;
+                }
+            },
+        });
         const toggleButton = createPreviewToggleButton(container);
         container.append(frameWrap, toggleButton);
-        return { container, iframe, previewId };
+        return { container, sandbox };
     } catch (error) {
-        if (iframe) {
-            iframe.srcdoc = '';
-            iframe.removeAttribute('srcdoc');
-        }
+        sandbox?.dispose();
         previewExpansionStates.delete(container);
         throw error;
     }
 }
 
-/** @param {HTMLElement} preBlock @param {() => boolean} shouldReplaceLastMessageByDefault */
-function activatePreview(preBlock, shouldReplaceLastMessageByDefault) {
+/** @param {HTMLElement} preBlock @param {number} mesid @param {() => boolean} shouldReplaceLastMessageByDefault */
+function activatePreview(preBlock, mesid, shouldReplaceLastMessageByDefault) {
     const codeBlock = preBlock.querySelector('code');
     const sourceCode = codeBlock?.textContent ?? '';
-    const { container, iframe, previewId } = createPreviewContainer(sourceCode);
+    const { container, sandbox } = createPreviewContainer(sourceCode, mesid);
     const sourceWasHidden = preBlock.hidden === true;
     let cancelDefaultReplacement = () => {};
     try {
         preBlock.before(container);
         preBlock.hidden = true;
-        previewFrames.set(previewId, iframe);
         cancelDefaultReplacement = scheduleDefaultReplacement(container, shouldReplaceLastMessageByDefault);
     } catch (error) {
         cancelDefaultReplacement();
-        previewFrames.delete(previewId);
+        sandbox.dispose();
         container.remove();
-        iframe.removeAttribute('srcdoc');
         preBlock.hidden = sourceWasHidden;
         throw error;
     }
@@ -518,9 +356,8 @@ function activatePreview(preBlock, shouldReplaceLastMessageByDefault) {
         disposed = true;
         cancelDefaultReplacement();
         collapseExpandedPreview(container);
-        previewFrames.delete(previewId);
+        sandbox.dispose();
         container.remove();
-        iframe.removeAttribute('srcdoc');
         preBlock.hidden = sourceWasHidden;
         previewExpansionStates.delete(container);
     };
@@ -565,7 +402,6 @@ export function createHtmlCodePreviewParticipant({
     }
 
     const didCommitContent = ({ element }) => {
-        bindPreviewMessageListener();
         decorateCodeBlocks(element);
         return () => {
             releaseRelocatedPreviewForMessage(element);
@@ -576,7 +412,7 @@ export function createHtmlCodePreviewParticipant({
     return Object.freeze({
         id: 'tauritavern/html-code-preview',
         protocolVersion: 1,
-        prepareContent({ content }, claims) {
+        prepareContent({ mesid, content }, claims) {
             if (!isEnabled() || isSuppressed()) {
                 return;
             }
@@ -601,6 +437,7 @@ export function createHtmlCodePreviewParticipant({
                     try {
                         disposePreview = activatePreview(
                             /** @type {HTMLElement} */ (source),
+                            mesid,
                             shouldReplaceLastMessageByDefault,
                         );
                     } catch (error) {

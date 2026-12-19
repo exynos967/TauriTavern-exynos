@@ -51,9 +51,7 @@ impl Javascript {
         // A shell timeout may discard the previous waiter. Join that script before
         // starting another; the shell is sequential and needs only this one slot.
         join_current(&mut current).await?;
-        let permit = crate::JAVASCRIPT_JOBS.acquire().await.map_err(|error| {
-            DomainError::InternalError(format!("JavaScript execution queue closed: {error}"))
-        })?;
+        let permit = crate::JAVASCRIPT_JOBS.acquire().await?;
         let context = self.context.clone();
         *current = Some(tokio::task::spawn_blocking(move || {
             let _permit = permit;

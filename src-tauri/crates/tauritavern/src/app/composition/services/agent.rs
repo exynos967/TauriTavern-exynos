@@ -14,6 +14,7 @@ use tt_application::services::chat_state_service::ChatStateService;
 use tt_application::services::context_compiler_service::ContextCompilerService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
+use tt_application::services::prompt_template_service::PromptTemplateService;
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::tokenization_service::TokenizationService;
 use tt_application::services::world_info_engine_service::WorldInfoEngineService;
@@ -38,6 +39,7 @@ pub(super) struct AgentDependencies {
     pub(super) context_compiler_service: Arc<ContextCompilerService>,
     pub(super) world_info_engine_service: Arc<WorldInfoEngineService>,
     pub(super) chat_state_service: Arc<ChatStateService>,
+    pub(super) prompt_template_service: Arc<PromptTemplateService>,
     pub(super) mcp_service: Arc<McpService>,
     pub(super) tokenization_service: Arc<TokenizationService>,
     pub(super) workspace_shell: Arc<dyn WorkspaceShell>,
@@ -56,6 +58,7 @@ pub(super) fn build(
         context_compiler_service,
         world_info_engine_service,
         chat_state_service,
+        prompt_template_service,
         mcp_service,
         tokenization_service,
         workspace_shell,
@@ -87,6 +90,7 @@ pub(super) fn build(
         context_compiler_service,
         world_info_engine_service,
         chat_state_service,
+        prompt_template_service,
         mcp_service,
         workspace_shell,
         extension_tools,

@@ -10,6 +10,7 @@ pub mod generation_stream;
 pub mod host_resource;
 pub mod lan_sync;
 pub mod mcp;
+pub mod prompt_template;
 pub mod repositories;
 pub mod runtime_paths;
 pub mod settings;

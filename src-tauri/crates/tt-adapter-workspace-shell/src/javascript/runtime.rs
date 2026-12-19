@@ -2,10 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rquickjs::function::{Opt, Rest};
-use rquickjs::module::{Declarations, Exports, ModuleDef};
-use rquickjs::object::Accessor;
-use rquickjs::{Coerced, Ctx, Exception, FromJs, Function, JsLifetime, Object, Result, Value};
+use tt_adapter_quickjs::rquickjs::function::{Opt, Rest};
+use tt_adapter_quickjs::rquickjs::module::{Declarations, Exports, ModuleDef};
+use tt_adapter_quickjs::rquickjs::object::Accessor;
+use tt_adapter_quickjs::rquickjs::{
+    Coerced, Ctx, Exception, FromJs, Function, JsLifetime, Object, Result, Value,
+};
 use tt_domain::macro_engine::MAX_EXPANDED_TEXT_BYTES;
 use tt_ports::workspace_shell::WorkspaceShellContext;
 

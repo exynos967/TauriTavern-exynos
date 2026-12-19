@@ -7,7 +7,8 @@ mod kit;
 
 pub use engine::WorkspaceShellEngine;
 
-pub(crate) static JAVASCRIPT_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+pub(crate) static JAVASCRIPT_JOBS: tt_adapter_quickjs::QuickJsConcurrencyPool =
+    tt_adapter_quickjs::QuickJsConcurrencyPool::new(2);
 
 #[cfg(test)]
 mod tests;

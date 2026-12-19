@@ -102,6 +102,7 @@ const AGENT_CONTRACT_ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod agent_runtime;
 mod character;
+mod compat_runtime;
 mod data_archive;
 mod host_resources;
 mod native_engine;
@@ -262,8 +263,16 @@ struct AgentRuntimeFixture {
     service: Arc<AgentRuntimeService>,
     agent_repository: Arc<NotifyingAgentRunRepository>,
     chat_repository: Arc<SqliteChatRepository>,
+    character_repository:
+        Arc<dyn tt_ports::repositories::character_repository::CharacterRepository>,
+    world_info_repository: Arc<SqliteWorldInfoRepository>,
+    settings_repository: Arc<SqliteSettingsRepository>,
+    llm_connection_service: Arc<LlmConnectionService>,
     world_info_engine: Arc<WorldInfoEngineService>,
     chat_state_service: Arc<ChatStateService>,
+    prompt_template_service:
+        Arc<tt_application::services::prompt_template_service::PromptTemplateService>,
+    regex_service: Arc<tt_application::services::regex_service::RegexService>,
     context_compiler: Arc<ContextCompilerService>,
     database_service: Arc<DatabaseService>,
     profile_service: Arc<AgentProfileService>,
@@ -541,14 +550,31 @@ fn agent_runtime_fixture_with_shell(
         database_service.clone(),
         tokenization_service.clone(),
     ));
+    let regex_service = Arc::new(tt_application::services::regex_service::RegexService::new(
+        settings_repository.clone(),
+        character_repository.clone(),
+        preset_repository.clone(),
+    ));
+    let prompt_template_service = Arc::new(
+        tt_application::services::prompt_template_service::PromptTemplateService::new(
+            Arc::new(tt_adapter_prompt_template::QuickJsPromptTemplateEvaluator::new()),
+            chat_state_service.clone(),
+            world_info_repository.clone(),
+            character_repository.clone(),
+            chat_sqlite_repository.clone(),
+            chat_sqlite_repository.clone(),
+        ),
+    );
     let context_compiler = Arc::new(ContextCompilerService::new(
         world_info_engine.clone(),
         chat_state_service.clone(),
-        character_repository,
+        prompt_template_service.clone(),
+        regex_service.clone(),
+        character_repository.clone(),
         chat_sqlite_repository.clone(),
         chat_sqlite_repository.clone(),
         preset_repository.clone(),
-        settings_repository,
+        settings_repository.clone(),
         tokenization_service.clone(),
         llm_connection_service.clone(),
     ));
@@ -571,10 +597,11 @@ fn agent_runtime_fixture_with_shell(
         skill_service,
         model_gateway.clone(),
         profile_service.clone(),
-        llm_connection_service,
+        llm_connection_service.clone(),
         context_compiler.clone(),
         world_info_engine.clone(),
         chat_state_service.clone(),
+        prompt_template_service.clone(),
         mcp_service.clone(),
         shell,
         extension_tools.clone(),
@@ -587,8 +614,14 @@ fn agent_runtime_fixture_with_shell(
         service,
         agent_repository,
         chat_repository: chat_sqlite_repository,
+        character_repository,
+        world_info_repository,
+        settings_repository,
+        llm_connection_service,
         world_info_engine,
         chat_state_service,
+        prompt_template_service,
+        regex_service,
         context_compiler,
         database_service,
         profile_service,

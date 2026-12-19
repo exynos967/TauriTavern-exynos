@@ -262,6 +262,38 @@ pub async fn compile_and_generate_chat_completion(
     )
     .await?;
 
+    if let Some(next_global) = compiled.next_global_variables {
+        app_state
+            .services
+            .chat_state_service
+            .set_global_variables(next_global)
+            .await
+            .map_err(map_command_error(
+                "Failed to persist global template variables",
+            ))?;
+    }
+    if compiled.next_variables != compiled.effective_state.variables
+        || compiled.next_scene_working_set != compiled.effective_state.scene_working_set
+    {
+        let parent_id = (!compiled.effective_state.state_id.is_empty())
+            .then_some(compiled.effective_state.state_id.clone());
+        app_state
+            .services
+            .chat_state_service
+            .commit_next_state(
+                &compiled.effective_state.workspace_key,
+                parent_id.as_deref(),
+                None,
+                compiled.next_variables,
+                compiled.next_scene_working_set,
+                None,
+            )
+            .await
+            .map_err(map_command_error(
+                "Failed to commit chat state version for generation",
+            ))?;
+    }
+
     app_state
         .services
         .chat_completion_service
@@ -302,6 +334,38 @@ pub async fn compile_and_start_chat_completion_stream(
         &app_state.services.user_endpoint_access_service,
     )
     .await?;
+
+    if let Some(next_global) = compiled.next_global_variables {
+        app_state
+            .services
+            .chat_state_service
+            .set_global_variables(next_global)
+            .await
+            .map_err(map_command_error(
+                "Failed to persist global template variables",
+            ))?;
+    }
+    if compiled.next_variables != compiled.effective_state.variables
+        || compiled.next_scene_working_set != compiled.effective_state.scene_working_set
+    {
+        let parent_id = (!compiled.effective_state.state_id.is_empty())
+            .then_some(compiled.effective_state.state_id.clone());
+        app_state
+            .services
+            .chat_state_service
+            .commit_next_state(
+                &compiled.effective_state.workspace_key,
+                parent_id.as_deref(),
+                None,
+                compiled.next_variables,
+                compiled.next_scene_working_set,
+                None,
+            )
+            .await
+            .map_err(map_command_error(
+                "Failed to commit chat state version for stream",
+            ))?;
+    }
 
     app_state
         .services

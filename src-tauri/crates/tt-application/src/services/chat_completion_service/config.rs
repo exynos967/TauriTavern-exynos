@@ -249,6 +249,7 @@ async fn resolve_api_config(
                 anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
                 aws_bedrock_custom_response_path: None,
                 aws_bedrock_custom_stream_path: None,
+                provenance: None,
             })
         }
         _ => {
@@ -298,6 +299,7 @@ async fn resolve_api_config(
                 anthropic_beta_header_mode: source_anthropic_beta_header_mode(source),
                 aws_bedrock_custom_response_path,
                 aws_bedrock_custom_stream_path,
+                provenance: None,
             })
         }
     }
@@ -565,6 +567,7 @@ async fn resolve_vertexai_generate_api_config(
             anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
+            provenance: None,
         });
     }
 
@@ -608,6 +611,7 @@ async fn resolve_vertexai_generate_api_config(
         anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
         aws_bedrock_custom_response_path: None,
         aws_bedrock_custom_stream_path: None,
+        provenance: None,
     })
 }
 

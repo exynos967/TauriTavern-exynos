@@ -1446,6 +1446,8 @@ type TauriTavernHostApi = {
     dev?: TauriTavernDevApi;
     worldInfo?: TauriTavernWorldInfoApi;
     extension?: TauriTavernExtensionApi;
+    promptTemplate?: TauriTavernPromptTemplateApi;
+    tavernHelper?: TauriTavernHelperApi;
 };
 
 type TauriTavernHostAbi = {
@@ -1582,6 +1584,88 @@ type TauriTavernExchangeView = {
     response?: TauriTavernResponseView;
 };
 
+type TauriTavernProvenanceSegmentKind = 'staticPrefix' | 'history' | 'ephemeralTail';
+
+type TauriTavernProvenanceSourceKind =
+    | 'preset'
+    | 'character'
+    | 'persona'
+    | 'worldinfoL0'
+    | 'worldinfoL1'
+    | 'worldinfoL2'
+    | 'templateInject'
+    | 'sceneState'
+    | 'chat'
+    | 'toolCatalog'
+    | 'skillCatalog'
+    | 'agentSystem'
+    | 'agentTask';
+
+type TauriTavernProvenancePiece = {
+    segment: TauriTavernProvenanceSegmentKind;
+    sourceKind: TauriTavernProvenanceSourceKind;
+    identifier: string;
+    label: string;
+    tokens: number;
+    cachePinned: boolean;
+    messageIndex?: number | null;
+};
+
+type TauriTavernWorldInfoRecallSource =
+    | 'constant'
+    | 'sticky'
+    | 'decorator'
+    | 'greenLight'
+    | 'fts5'
+    | 'vector'
+    | 'graph';
+
+type TauriTavernWorldInfoInjectedLevel = 'l0' | 'l1' | 'l2' | 'dropped';
+
+type TauriTavernWorldInfoRetrievalEntryTrace = {
+    book: string;
+    uid: number;
+    comment: string;
+    sources: TauriTavernWorldInfoRecallSource[];
+    score: number;
+    injectedLevel: TauriTavernWorldInfoInjectedLevel;
+    tokens: number;
+    dropReason?: string | null;
+};
+
+type TauriTavernWorldInfoRetrievalTrace = {
+    effectiveBudgetTokens: number;
+    usedTokens: number;
+    l0CatalogTokens: number;
+    entries: TauriTavernWorldInfoRetrievalEntryTrace[];
+};
+
+type TauriTavernVariableMutationPreview = {
+    scope: string;
+    key: string;
+    previousValue?: unknown;
+    nextValue?: unknown;
+    source?: string | null;
+};
+
+type TauriTavernTemplateExecutionTrace = {
+    durationMs: number;
+    mutations: TauriTavernVariableMutationPreview[];
+    errors: string[];
+};
+
+type TauriTavernPromptProvenance = {
+    staticPrefixEndIndex: number;
+    historyEndIndex: number;
+    totalTokens: number;
+    staticPrefixTokens: number;
+    historyTokens: number;
+    ephemeralTailTokens: number;
+    pieces: TauriTavernProvenancePiece[];
+    worldInfoTrace?: TauriTavernWorldInfoRetrievalTrace | null;
+    templateTrace?: TauriTavernTemplateExecutionTrace | null;
+};
+
 type TauriTavernLlmApiLogView = {
     id: number;
     timestampMs: number;
@@ -1594,32 +1678,7 @@ type TauriTavernLlmApiLogView = {
     stream: boolean;
     responseRawKind: TauriTavernLlmApiRawKind | null;
     view: TauriTavernExchangeView;
-};
-
-type TauriTavernPromptPiece = {
-    type: 'prompt' | 'extensionPrompt' | 'chat';
-    identifier?: string;
-    /** Index in the original chat, before filtering. */
-    messageId?: number;
-    depth?: number;
-    text: string;
-    tokens: number;
-    attached?: { identifier: string; text: string }[];
-};
-
-type TauriTavernPromptSource = {
-    role: string;
-    tokens: number;
-    toolCallIds?: string[];
-    toolCallId?: string;
-    pieces: TauriTavernPromptPiece[];
-};
-
-type TauriTavernToolSource = {
-    name: string;
-    type: 'prompt' | 'mcp' | 'function';
-    identifier?: string;
-    server?: string;
+    provenance?: TauriTavernPromptProvenance | null;
 };
 
 type TauriTavernRequestPreview = {
@@ -1629,12 +1688,174 @@ type TauriTavernRequestPreview = {
     requestRaw: string;
     requestReadable: string;
     view: TauriTavernExchangeView;
-    promptSources: TauriTavernPromptSource[];
-    toolSources: TauriTavernToolSource[];
-    promptNames: Record<string, string>;
-    chatHistory: { included: number; candidates: number };
-    assemblyError: string | null;
-    mcpDiagnostics: { code: string; message: string }[];
+    provenance?: TauriTavernPromptProvenance | null;
+};
+
+type TauriTavernPromptTemplateApi = {
+    previewTemplate: (request: {
+        template: string;
+        sourceLabel?: string;
+        characterName?: string;
+        chatFile?: string;
+        groupId?: string;
+        stableChatId?: string;
+        userName?: string;
+        messageIndex?: number;
+        activeWorldBooks?: string[];
+    }) => Promise<{
+        rendered: string;
+        durationMs: number;
+        mutations: TauriTavernVariableMutationPreview[];
+        injects: Array<{
+            id: string;
+            content: string;
+            priority: number;
+            role: string;
+            staticPrefix: boolean;
+            persistent: boolean;
+            source?: string | null;
+        }>;
+        errors: string[];
+    }>;
+    applyOutputSideEffects: (request: {
+        characterName?: string;
+        chatFile?: string;
+        groupId?: string;
+        stableChatId: string;
+        messageIndex: number;
+        swipeId: number;
+        content: string;
+        parentStateId?: string;
+        runId?: string;
+        userName?: string;
+        activeWorldBooks?: string[];
+    }) => Promise<{
+        applied: boolean;
+        idempotencyKey: string;
+        renderedText: string;
+        stateId?: string | null;
+        durationMs: number;
+        mutations: TauriTavernVariableMutationPreview[];
+        nextVariables: Record<string, unknown>;
+        nextMessageVars: Record<string, unknown>;
+    }>;
+};
+
+type TauriTavernHelperChatContext = {
+    chatRef?: TauriTavernAgentChatRef;
+    stableChatId?: string;
+    characterName?: string;
+    userName?: string;
+    presetName?: string;
+    messageId?: number;
+    swipeId?: number;
+};
+
+type TauriTavernHelperEventType =
+    | 'MESSAGE_RECEIVED'
+    | 'MESSAGE_UPDATED'
+    | 'MESSAGE_DELETED'
+    | 'MESSAGE_SWIPED'
+    | 'CHAT_CHANGED'
+    | 'GENERATION_STARTED'
+    | 'STREAM_TOKEN_RECEIVED'
+    | 'GENERATION_ENDED'
+    | 'VARIABLES_UPDATED'
+    | 'WORLDINFO_UPDATED';
+
+type TauriTavernHelperApi = {
+    getVariables: (
+        context: TauriTavernHelperChatContext,
+        option?: { scope?: 'global' | 'chat' | 'message'; messageId?: number; swipeId?: number },
+    ) => Promise<{ scope: string; variables: Record<string, unknown>; stateId?: string | null }>;
+    replaceVariables: (
+        context: TauriTavernHelperChatContext,
+        variables: Record<string, unknown>,
+        option?: { scope?: 'global' | 'chat' | 'message'; messageId?: number; swipeId?: number },
+    ) => Promise<{ scope: string; variables: Record<string, unknown>; stateId?: string | null }>;
+    insertOrAssignVariables: (
+        context: TauriTavernHelperChatContext,
+        variables: Record<string, unknown>,
+        option?: { scope?: 'global' | 'chat' | 'message'; messageId?: number; swipeId?: number },
+    ) => Promise<{ scope: string; variables: Record<string, unknown>; stateId?: string | null }>;
+    deleteVariable: (
+        context: TauriTavernHelperChatContext,
+        path: string,
+        option?: { scope?: 'global' | 'chat' | 'message'; messageId?: number; swipeId?: number },
+    ) => Promise<{ scope: string; variables: Record<string, unknown>; stateId?: string | null }>;
+    getLorebookNames: () => Promise<string[]>;
+    getCharLorebooks: (characterName: string) => Promise<{ primary: string | null; additional: string[] }>;
+    getCurrentCharPrimaryLorebook: (characterName: string) => Promise<string | null>;
+    getLorebookEntries: (book: string, filter?: Record<string, unknown>) => Promise<Record<string, unknown>[]>;
+    setLorebookEntries: (book: string, entries: Record<string, unknown>[]) => Promise<Record<string, unknown>[]>;
+    createLorebookEntries: (book: string, entries: Record<string, unknown>[]) => Promise<Record<string, unknown>[]>;
+    deleteLorebookEntries: (book: string, uids: number[]) => Promise<{ deleted: number }>;
+    getChatMessages: (
+        context: TauriTavernHelperChatContext,
+        range?: string | number,
+        options?: { includeSwipes?: boolean; role?: string; hideState?: string },
+    ) => Promise<Record<string, unknown>[]>;
+    setChatMessages: (
+        context: TauriTavernHelperChatContext,
+        messages: Record<string, unknown>[],
+    ) => Promise<Record<string, unknown>[]>;
+    createChatMessages: (
+        context: TauriTavernHelperChatContext,
+        messages: Record<string, unknown>[],
+    ) => Promise<Record<string, unknown>[]>;
+    deleteChatMessages: (context: TauriTavernHelperChatContext, ids: number[]) => Promise<{ deleted: number }>;
+    getLastMessageId: (context: TauriTavernHelperChatContext) => Promise<number>;
+    getTavernRegexes: (
+        context: TauriTavernHelperChatContext,
+        query?: { scope?: 'global' | 'preset' | 'scoped'; enableState?: string },
+    ) => Promise<Record<string, unknown>[]>;
+    replaceTavernRegexes: (
+        context: TauriTavernHelperChatContext,
+        scope: 'global' | 'preset' | 'scoped',
+        regexes: Record<string, unknown>[],
+    ) => Promise<Record<string, unknown>[]>;
+    formatAsTavernRegexedString: (
+        context: TauriTavernHelperChatContext,
+        request: {
+            text: string;
+            placement: number;
+            isMarkdown?: boolean;
+            isPrompt?: boolean;
+            isEdit?: boolean;
+            depth?: number;
+        },
+    ) => Promise<string>;
+    generate: (
+        context: TauriTavernHelperChatContext,
+        config?: Record<string, unknown>,
+        onStreamToken?: (chunk: { generationId: string; token: string; fullText: string }) => void,
+    ) => Promise<{ generationId: string; text: string }>;
+    generateRaw: (
+        context: TauriTavernHelperChatContext,
+        config?: Record<string, unknown>,
+        onStreamToken?: (chunk: { generationId: string; token: string; fullText: string }) => void,
+    ) => Promise<{ generationId: string; text: string }>;
+    stopGenerationById: (generationId: string) => Promise<{ stoppedIds: string[] }>;
+    stopAllGeneration: () => Promise<{ stoppedIds: string[] }>;
+    getContextSnapshot: (context: TauriTavernHelperChatContext) => Promise<Record<string, unknown>>;
+    substituteParams: (context: TauriTavernHelperChatContext, text: string) => Promise<string>;
+    triggerSlash: (
+        context: TauriTavernHelperChatContext,
+        command: string,
+    ) => Promise<{
+        pipe: string;
+        echoes: string[];
+        mutatedChat: boolean;
+        mutatedVariables: boolean;
+        mutatedWorldInfo: boolean;
+        triggerRequested: boolean;
+        generatedText?: string | null;
+    }>;
+    subscribeEvents: (
+        type: TauriTavernHelperEventType | '*',
+        handler: (event: { type: TauriTavernHelperEventType; args: unknown[] }) => void,
+    ) => () => void;
+    emitEvent: (type: TauriTavernHelperEventType, ...args: unknown[]) => void;
 };
 
 type TauriTavernWorldInfoEntryRef = {

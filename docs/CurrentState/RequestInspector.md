@@ -6,48 +6,38 @@
 
 | 段 | 输入与输出 | 位置 | 规则 |
 | --- | --- | --- | --- |
-| 组装 | 聊天与预设 → 生成 payload | 前端 | dry run 与发送共用 |
-| 准备 | 生成 payload → 原生 payload | 应用层 | 不写状态，发送与预览共用 |
+| 编译与出处 | 聊天、预设、世界书与 EJS 模板 → 生成 payload + 原生 `PromptProvenanceDto` | 应用层（`ContextCompilerService`） | 预览（只读事务）与真实发送共用 |
+| 准备 | 生成 payload → 原生 payload（剥离内部 `_tauritavern_provenance`） | 应用层（`ChatCompletionService`） | 不写状态，发送与预览共用 |
 | 构造 | 原生 payload → 线路请求 | 适配器 | 不联网，发送与描述共用 |
-| 记录 | 线路请求与响应 → 文件 | 日志装饰器 | 一条记录要么文件齐全且可见，要么不存在 |
+| 记录 | 线路请求、响应与 `provenance` → 文件 | 日志装饰器 | 一条记录要么文件齐全且可见，要么不存在 |
 | 合并 | 事件流 → 响应文档 | 读取时 | 只重组收到的内容 |
-| 投影 | 请求体与响应文档 → 结构化视图 | 读取时 | 格式的语义只在这里 |
-| 渲染 | 结构化视图 → 可读文本 | 读取时 | 不知道线路格式 |
+| 投影 | 请求体、响应文档与 `provenance` → 结构化视图 | 读取时 | 格式的语义只在这里 |
+| 渲染 | 结构化视图 → 可读文本 | 读取时 | 不知道线路格式，直接消费原生 `provenance` |
 
-预览走前三段，日志从第四段开始，两者显示的都是线路请求。它们由同一个函数得出请求体、`endpoint` 与 `model`，预览到的请求就是随后发出并记录的请求，例外见[第 3 节](#3-准备与预览)。
+预览走前三段，日志从第四段开始，两者显示的都是线路请求并共享同一份 Rust 原生 `PromptProvenanceDto`。它们由同一个函数得出请求体、`endpoint` 与 `model`，预览到的请求就是随后发出并记录的请求，例外见[第 3 节](#3-准备与预览)。
 
 - 生成 payload 是前端交给 Rust 命令的中间格式。
 - 原生 payload 是各家的原生格式，已经过 Additional Parameters 的覆盖与 Prompt Caching。
 - 线路请求是实际发出的请求行、请求头与请求体。请求体由适配器决定，可以与原生 payload 不同。
 - 记录的响应是 repository 交给上层的内容：非流式是归一化后的文档，流式是交给前端的事件流，见[原生模型 API](NativeApiFormats.md#1-格式与链路)。
 
-## 2. 组装
+## 2. 编译与原生出处
 
-- dry run 与发送走同一段组装代码，消息、工具与生成参数的规则不因 dry run 而不同。Prompt Manager 的刷新、Agent 的输入采集与请求预览都是 dry run。
-- dry run 不写聊天记录，不推进世界书的定时效果，不运行生成拦截器。宏照常求值，写变量的宏照常写入。
-- 组装带着错误继续时，结果给出原因，已组装的部分照常发出。
-- 合并 system 另成一份结果，不改动组装出的消息。dry run 之后 Prompt Manager 持有各条提示词，发送之后持有发出的消息；读 `promptManager.messages` 的扩展依赖后一种状态。
-
-组装出提示词的 dry run 返回 `{ generateData, promptAssembly }`，`promptAssembly` 说明每条消息与每个工具的出处：
-
-- 出处在创建消息的地方写下，在合并 system 之前读取一次。
-- 消息由片段组成，片段的出处是 Prompt Manager 提示词、扩展提示词或聊天记录。多个片段只出现在同深度同角色的聊天内注入合成的消息里。
-- 附着到已有消息的条目不另成片段，列在那条聊天记录的片段上。
-- 片段的正文是拼接时的文本。之后的宏替换改动了它时，在消息里定位不到这一段。
+- 预览与发送走同一套 Rust `ContextCompilerService`（冻结前缀 `StaticPrefix` + 追加历史 `AppendOnlyHistory` + 尾部易变参考区 `EphemeralTail`），不再依赖前端子串猜测或跨 WebView 折返组装。
+- 预览强制以 `TemplateExecutionMode::ReadOnlyPreview` 运行：不写聊天记录、不写变量/SQLite 脏状态、不推进世界书定时效果；变量读写与 `@INJECT` 指令全部在内存 overlay 上模拟并记入 `provenance.templateTrace`。
+- 编译产出的 `PromptProvenanceDto` 结构化记录每个编译段的区域（`StaticPrefix` / `AppendOnlyHistory` / `EphemeralTail`）、来源类型、token 估算、静态前缀指纹、世界书分级召回追踪（`worldInfoTrace`：L0/L1/L2 级别与召回来源）以及 EJS 模板追踪（`templateTrace`：求值段、耗时、变量模拟变更与注入指令）。
+- 发送阶段由 `ChatCompletionService` 提取内部 `_tauritavern_provenance` 传递给日志装饰器并在发往上游前剥离；日志记录将其随 `meta.json` 持久化，供历史日志查看与对比复用。
 
 ## 3. 准备与预览
 
-- 预览只支持聊天补全下打开的角色聊天。它做一次 `normal` 类型的 dry run，再用发送所用的函数得出生成 payload 与命令参数，交给预览命令。这两个函数不询问用户，也不改连接状态。
-- 预览等到没有生成在进行时才开始，这之前到达的预览请求共用这一次。
-- Prompt Caching 的新摘要随准备的结果返回，由发送写回。
-- 预览命令在准备之后向 repository 取线路请求。它不发送，也不需要[用户端点](UserEndpointAccess.md)授权。
+- 预览调用原生 `compile_chat_context_preview` 命令，由前端 `compile-preview-context.js` 收集当前聊天/角色/预设上下文与当前连接覆盖参数后直接交 Rust 完成只读编译、原生 payload 准备与 `describe_request` 线路描述。
+- 预览不发送网络请求，不需要[用户端点](UserEndpointAccess.md)授权，也不落盘任何聊天/变量/世界书状态。
 - 预览失败只回给调用方，不作为后端错误提示。
 
 预览与随后的发送在这些地方可以不同：
 
-- 只有发送才做的事不在预览中：`CHAT_COMPLETION_SETTINGS_READY` 监听者的改写、生成拦截器的运行，以及把输入框的内容与开场白的宏展开写进聊天记录。读聊天记录的宏在两边取到的文本因此可以不同。
-- 预览的是 `normal` 类型的 Legacy 请求。Agent 模式开启时，它不是 Agent 的首轮请求，也不带 Agent 的会话状态。
-- 世界书概率与随机宏每次组装重新取值。
+- 只有真实发送才做的事不在预览中：将用户输入写入聊天历史、提交 EJS/宏变量变更到分支状态树、以及推进世界书 sticky/cooldown 定时状态。
+- 依赖随机性的宏与世界书概率掷骰在每次编译时重新取值。
 
 ## 4. 线路请求
 
@@ -60,7 +50,7 @@
 
 ## 5. 记录
 
-- 一条记录是请求体、响应与 meta 三个文件。meta 保存索引字段、错误信息、响应文件的种类与请求描述，不保存派生内容。
+- 一条记录是请求体、响应与 meta 三个文件。meta 保存索引字段、错误信息、响应文件的种类、请求描述以及原生编译出处（`provenance`，存在时保存），不保存派生投影视图。
 - 记录在后台任务中完成，不阻塞响应。日志故障不影响生成结果与流式转发。
 - 流式生成被调用方中途放弃时，记录照常完成：结果记为取消，响应是已收到的事件。被取消的非流式请求不留记录。
 - 写入前把内联媒体换成只含类型与长度的占位标记，预览同样处理。
@@ -85,7 +75,7 @@
 
 - 三种看法出自同一份视图。结构是一份大纲，一段一行，点开才是正文；Payload 是请求行、请求头与请求体的树；对比见[第 8 节](#8-对比)。
 - 大纲的一行是一个文本段、一次工具调用、一个工具结果、一段思考、一个媒体或一个未识别的块，同一条消息的行共用一条角色色带。连续的对话消息超过 6 条时，除最后 2 条外折成一行。
-- 预览的行带出处与 token。出处按发送顺序在线路请求的文本里定位，游标只前进；工具回合按调用 id 对应。定位不到的出处单独列出，不猜位置。
+- 预览与原生编译日志的行直接展示后端给出的原生 `PromptProvenanceDto`（区域分组、出处标签、token 估算、静态前缀指纹、世界书 L0/L1/L2 召回轨迹与 EJS 模板求值/变量变更轨迹），不再做前端子串猜测；未附带 `provenance` 的历史旧日志仍按消息与内容块大纲正常展示。
 - 树上折叠节点的摘要取自大纲里同一路径的行；没有对应行的对象按通用规则，数组里的对象只列出与兄弟不同的标量。
 - 搜索是筛选：结构只留下命中的行，Payload 只留下通向命中的分支。
 - 页面上的内容不随请求变大：没有展开的部分不渲染，长正文先截断，子节点分批显示。
@@ -104,14 +94,14 @@
 
 Rust 路径相对 `src-tauri/crates/`，前端路径相对 `src/`。
 
-- 组装与来源：`script.js` 的 `GenerateInternal`；`scripts/openai.js` 的 `prepareOpenAIMessages`、`getPromptSources`、`populationInjectionPrompts`、`ChatCompletion.squashSystemMessages`；`scripts/prompt-injections.js`
-- 预览编排：`scripts/tauritavern/request-preview.js`；生成 payload 在 `scripts/openai.js` 的 `createCurrentGenerationParameters`，命令参数在 `tauri/main/services/ai/chat-completion-dto.js`
-- 视图类型：`tt-contracts/src/observability.rs`
+- 编译与原生出处：`tt-application/src/services/context_compiler_service.rs`、`tt-application/src/services/prompt_template_service.rs`、`tt-application/src/services/world_info_engine_service.rs`、`tt-adapter-prompt-template/src/`
+- 预览编排：`tauri/main/services/dev-logging/compile-preview-context.js`、`tauritavern/src/presentation/commands/chat_completion_commands.rs`（`compile_chat_context_preview`）
+- 视图类型：`tt-contracts/src/observability.rs`（`LlmApiLogViewDto`、`PromptProvenanceDto`、`TemplateEvalTraceDto`、`WorldInfoRetrievalTraceDto`）
 - 准备与预览命令：`tt-application/src/services/chat_completion_service/mod.rs`
 - 构造与凭据替换：`tt-adapter-provider-http/src/provider_request.rs`，各家的 `generation_request` 在 `http_chat_completion_repository/` 与 `http_text_completion_repository/`；端口在 `tt-ports/src/repositories/`
-- 记录与存储：`tauritavern/src/infrastructure/logging/llm_api_logs/` 的 `request.rs`、`recording.rs`、`store.rs`、`files.rs`
+- 记录与存储：`tauritavern/src/infrastructure/logging/llm_api_logs/` 的 `request.rs`、`recording.rs`、`store.rs`、`types.rs`、`files.rs`
 - 合并、投影与渲染：同目录 `readable/`
 - 适配器里的另一份合并：`http_chat_completion_repository/` 的 `openai.rs`、`claude.rs`、`gemini.rs`、`normalizers.rs`
 - 调试包：`tauritavern/src/infrastructure/logging/dev_bundle.rs`
 - 命令与宿主 API：`tauritavern/src/presentation/commands/`、`tauritavern/src/app/dev_observability.rs`，`tauri/main/api/dev.js`、`types.d.ts`
-- 界面：`scripts/tauri/setting/request-inspector-app/`（出处定位 `prompt-sources.ts`，大纲 `outline.ts` 与 `outline-message.ts`，树 `json-tree.ts`，对比 `compare*.ts`，序列比较 `text-diff.ts`），外壳与入口 `scripts/tauri/setting/request-inspector.js`
+- 界面：`scripts/tauri/setting/request-inspector-app/`（名称与出处映射 `source-names.ts`，大纲 `outline.ts` 与 `outline-message.ts`，详情与追踪渲染 `SubjectView.tsx`，树 `json-tree.ts`，对比 `compare*.ts`，序列比较 `text-diff.ts`），外壳与入口 `scripts/tauri/setting/request-inspector.js`

@@ -1,13 +1,13 @@
 // @ts-check
 
 import { createBackendLogBridge } from '../services/dev-logging/backend-log-bridge.js';
+import { buildCompilePreviewDto } from '../services/dev-logging/compile-preview-context.js';
 import {
     getFrontendLogEntries,
     isFrontendConsoleCaptureEnabled,
     setFrontendConsoleCaptureEnabled,
     subscribeFrontendLogs,
 } from '../services/dev-logging/frontend-log-capture.js';
-import { createChatCompletionDto } from '../services/ai/chat-completion-dto.js';
 import {
     createLlmApiLogBridge,
     requirePositiveInteger,
@@ -124,11 +124,14 @@ function createDevApi({ safeInvoke }) {
                     },
                 });
             },
-            async preview() {
-                const { previewRequest } = await import('../../../scripts/tauritavern/request-preview.js');
-                return previewRequest(async payload => safeInvoke('preview_chat_completion_request', {
-                    dto: await createChatCompletionDto(payload),
-                }));
+            /**
+             * Compiles the next request strictly in read-only preview mode via Rust
+             * `ContextCompilerService`, returning wire preview + native `PromptProvenance`.
+             * @param {Record<string, unknown>} [options]
+             */
+            async preview(options = {}) {
+                const dto = await buildCompilePreviewDto(options);
+                return safeInvoke('compile_chat_context_preview', { dto });
             },
         },
     };

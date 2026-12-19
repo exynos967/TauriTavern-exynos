@@ -1,0 +1,15 @@
+[package]
+name = "tt-adapter-quickjs"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rquickjs = { version = "0.12.2", features = ["loader"] }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+tt-domain = { path = "../tt-domain" }
+
+# Mobile targets need generated QuickJS bindings.
+[target.'cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))'.dependencies]
+rquickjs = { version = "0.12.2", features = ["bindgen"] }

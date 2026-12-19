@@ -1,0 +1,1048 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use async_trait::async_trait;
+use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+
+use super::*;
+use crate::infrastructure::logging::llm_api_logs::{
+    LlmApiLogStore, LoggingChatCompletionRepository,
+};
+use tt_adapter_storage_core::SqlitePromptCacheRepository;
+use tt_application::dto::generation_stream_dto::GenerationStreamEventDto;
+use tt_application::services::chat_commit_service::ChatCommitService;
+use tt_application::services::chat_completion_service::ChatCompletionService;
+use tt_application::services::context_compiler_service::CompileChatContextRequest;
+use tt_application::services::generation_runtime::GenerationRuntime;
+use tt_application::services::tavern_helper_service::TavernHelperService;
+use tt_contracts::context_compiler::CompilationMode;
+use tt_contracts::observability::{RequestDescriptionDto, RequestHeaderDto, RequestTransportDto};
+use tt_contracts::prompt_template::{OutputSideEffectRequestDto, PromptTemplatePreviewRequestDto};
+use tt_contracts::tavern_helper::{
+    TavernChatContextDto, TavernChatMessagePatchDto, TavernChatMessagesOptionsDto,
+    TavernCreateChatMessageDto, TavernFormatRegexRequestDto, TavernGenerateConfigDto,
+    TavernLorebookEntryFilterDto, TavernRegexQueryDto, TavernVariableOptionDto,
+    TavernVariableScopeDto,
+};
+use tt_domain::models::chat::{Chat, ChatMessage};
+use tt_domain::models::chat_state::set_message_vars;
+use tt_domain::models::regex_script::{RegexScript, RegexScriptScope};
+use tt_domain::models::secret::Secrets;
+use tt_domain::models::world_info::{WorldBookScope, WorldEntry};
+use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
+use tt_ports::repositories::character_repository::CharacterRepository;
+use tt_ports::repositories::chat_completion_repository::{
+    ChatCompletionApiConfig, ChatCompletionRepository, ChatCompletionRepositoryGenerateResponse,
+    ChatCompletionSource, ChatCompletionStreamDelta, GenerationCall, WireRequest,
+};
+use tt_ports::repositories::secret_repository::SecretRepository;
+
+struct StreamControl {
+    started: Arc<AtomicBool>,
+    started_notify: Arc<Notify>,
+    release_first: Arc<Notify>,
+    cancelled: Arc<AtomicBool>,
+    cancelled_notify: Arc<Notify>,
+}
+
+impl StreamControl {
+    fn new() -> Self {
+        Self {
+            started: Arc::new(AtomicBool::new(false)),
+            started_notify: Arc::new(Notify::new()),
+            release_first: Arc::new(Notify::new()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    async fn wait_started(&self) {
+        while !self.started.load(Ordering::SeqCst) {
+            let notified = self.started_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.started.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct RecordingChatCompletionRepo {
+    recorded_payloads: StdMutex<Vec<Value>>,
+    stream_controls: StdMutex<HashMap<String, Arc<StreamControl>>>,
+}
+
+impl RecordingChatCompletionRepo {
+    fn new() -> Self {
+        Self {
+            recorded_payloads: StdMutex::new(Vec::new()),
+            stream_controls: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn register_stream_control(&self, marker: &str) -> Arc<StreamControl> {
+        let ctrl = Arc::new(StreamControl::new());
+        self.stream_controls
+            .lock()
+            .unwrap()
+            .insert(marker.to_string(), Arc::clone(&ctrl));
+        ctrl
+    }
+}
+
+#[async_trait]
+impl ChatCompletionRepository for RecordingChatCompletionRepo {
+    async fn list_models(
+        &self,
+        _source: ChatCompletionSource,
+        _config: &ChatCompletionApiConfig,
+    ) -> Result<Value, DomainError> {
+        Ok(json!({ "data": [] }))
+    }
+
+    async fn generate(
+        &self,
+        _source: ChatCompletionSource,
+        _config: &ChatCompletionApiConfig,
+        _endpoint_path: &str,
+        payload: &Value,
+    ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+        self.recorded_payloads.lock().unwrap().push(payload.clone());
+        Ok(ChatCompletionRepositoryGenerateResponse::from_body(json!({
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Mock reply" },
+                "finish_reason": "stop"
+            }]
+        })))
+    }
+
+    async fn generate_stream(
+        &self,
+        _source: ChatCompletionSource,
+        _config: &ChatCompletionApiConfig,
+        _endpoint_path: &str,
+        payload: &Value,
+        sender: GenerationStreamSender,
+        mut cancel: GenerationCancelReceiver,
+    ) -> Result<(), DomainError> {
+        self.recorded_payloads.lock().unwrap().push(payload.clone());
+        let serialized = payload.to_string();
+        let control = {
+            let guard = self.stream_controls.lock().unwrap();
+            guard
+                .iter()
+                .find(|(marker, _)| serialized.contains(marker.as_str()))
+                .map(|(_, ctrl)| Arc::clone(ctrl))
+        };
+
+        if let Some(ctrl) = control {
+            struct DropCancelGuard(Arc<StreamControl>);
+            impl Drop for DropCancelGuard {
+                fn drop(&mut self) {
+                    self.0.cancelled.store(true, Ordering::SeqCst);
+                    self.0.cancelled_notify.notify_waiters();
+                }
+            }
+            let _drop_guard = DropCancelGuard(Arc::clone(&ctrl));
+            ctrl.started.store(true, Ordering::SeqCst);
+            ctrl.started_notify.notify_waiters();
+            tokio::select! {
+                _ = ctrl.release_first.notified() => {
+                    let _ = sender.send(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"chunk-1\"}}]}\n\n".to_string()
+                    );
+                }
+                _ = cancel.changed() => {
+                    return Err(DomainError::generation_cancelled_by_user());
+                }
+            }
+            if *cancel.borrow() {
+                return Err(DomainError::generation_cancelled_by_user());
+            }
+            let _ = cancel.changed().await;
+            return Err(DomainError::generation_cancelled_by_user());
+        }
+
+        let _ = sender
+            .send("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".to_string());
+        let _ = sender.send("data: [DONE]\n\n".to_string());
+        Ok(())
+    }
+
+    async fn generate_with_deltas(
+        &self,
+        source: ChatCompletionSource,
+        config: &ChatCompletionApiConfig,
+        endpoint_path: &str,
+        payload: &Value,
+        _on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
+    ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+        self.generate(source, config, endpoint_path, payload).await
+    }
+
+    async fn close_provider_session(&self, _session_id: &str) {}
+
+    fn describe_request<'a>(
+        &self,
+        _source: ChatCompletionSource,
+        config: &ChatCompletionApiConfig,
+        endpoint_path: &str,
+        payload: &'a Value,
+        _call: GenerationCall,
+    ) -> Result<WireRequest<'a>, DomainError> {
+        Ok(WireRequest {
+            http: RequestDescriptionDto {
+                transport: RequestTransportDto::Http,
+                method: "POST".to_string(),
+                url: format!("{}{}", config.base_url.trim_end_matches('/'), endpoint_path),
+                headers: vec![RequestHeaderDto {
+                    name: "content-type".to_string(),
+                    value: "application/json".to_string(),
+                }],
+            },
+            body: Cow::Borrowed(payload),
+        })
+    }
+}
+
+async fn save_test_character(
+    repo: &Arc<dyn CharacterRepository>,
+    name: &str,
+    world: &str,
+    initvar: Value,
+) {
+    let raw = json!({
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "name": name,
+        "description": "Keeper of the Silver Archive",
+        "personality": "Composed",
+        "scenario": "Library at dusk",
+        "first_mes": "Welcome.",
+        "data": {
+            "name": name,
+            "description": "Keeper of the Silver Archive",
+            "personality": "Composed",
+            "scenario": "Library at dusk",
+            "first_mes": "Welcome.",
+            "extensions": {
+                "world": world,
+                "initvar": initvar,
+            }
+        }
+    });
+    repo.create_with_avatar(name, &raw.to_string(), None, None)
+        .await
+        .expect("create test character");
+}
+
+async fn save_test_chat(
+    repo: &Arc<SqliteChatRepository>,
+    character: &str,
+    file_name: &str,
+    messages: Vec<ChatMessage>,
+) {
+    let mut chat = Chat::new("User", character);
+    chat.file_name = Some(file_name.to_string());
+    chat.messages = messages;
+    repo.save(&chat).await.expect("save test chat");
+}
+
+async fn save_openai_secret(repo: &Arc<SqliteSecretRepository>, key: &str) {
+    let mut secrets = Secrets::new();
+    secrets.write_secret(
+        "api_key_openai".to_string(),
+        key.to_string(),
+        "test".to_string(),
+    );
+    repo.save(&secrets).await.expect("save test api key");
+}
+
+#[tokio::test]
+async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempotency() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let book = "Chronicle";
+    let char_name = "Alice";
+    let chat_file = "alice_tpl.jsonl";
+    let stable_chat_id = "stable-alice-tpl";
+
+    save_test_character(
+        &fixture.character_repository,
+        char_name,
+        book,
+        json!({ "hp": 100, "mana": 50 }),
+    )
+    .await;
+
+    let mut init_entry = WorldEntry::new_default(book, 1, 0);
+    init_entry.comment = "[initvar]".to_string();
+    init_entry.content = r#"{"gold": 25}"#.to_string();
+    let mut lore_entry = WorldEntry::new_default(book, 2, 1);
+    lore_entry.comment = "Vault Lore".to_string();
+    lore_entry.keys = vec!["vault".to_string()];
+    lore_entry.content = "Secrets of the Vault".to_string();
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(book, vec![init_entry, lore_entry])
+        .await
+        .expect("seed world book");
+
+    let mut global_vars = Map::new();
+    global_vars.insert("world_day".to_string(), json!(7));
+    fixture
+        .chat_state_service
+        .set_global_variables(global_vars)
+        .await
+        .expect("seed global vars");
+
+    let mut msg0_val =
+        serde_json::to_value(ChatMessage::character(char_name, "Opening line")).expect("msg val");
+    let mut msg_vars = Map::new();
+    msg_vars.insert("mood".to_string(), json!("calm"));
+    set_message_vars(&mut msg0_val, msg_vars);
+    let msg0: ChatMessage = serde_json::from_value(msg0_val).expect("msg roundtrip");
+    save_test_chat(&fixture.chat_repository, char_name, chat_file, vec![msg0]).await;
+
+    let template = concat!(
+        "<% setvar('tmp', 99, { scope: 'cache' }); ",
+        "setvar('hp', 80); ",
+        "setvar('world_day', 8, { scope: 'global' }); %>",
+        "@INJECT(id=dyn_rule, role=system, priority=10) Dynamic note\n",
+        "@INJECT(id=static_rule, static=true, priority=5) Static note\n",
+        "day=<%- getvar('world_day', { scope: 'global' }) %>|",
+        "hp=<%- getvar('hp') %>|",
+        "init_hp=<%- getvar('hp', { scope: 'initial' }) %>|",
+        "gold=<%- getvar('gold') %>|",
+        "mood=<%- getmessagevar('mood') %>|",
+        "tmp=<%- getvar('tmp', { scope: 'cache' }) %>|",
+        "wi=<%- getwi('Chronicle', 'Vault Lore') %>|",
+        "char=<%- getchar('name') %>|",
+        "pair=<%- subst('{{user}}/{{char}}') %>"
+    );
+
+    let preview = fixture
+        .prompt_template_service
+        .preview_template(PromptTemplatePreviewRequestDto {
+            template: template.to_string(),
+            source_label: Some("preview:test".to_string()),
+            character_name: Some(char_name.to_string()),
+            chat_file: Some(chat_file.to_string()),
+            group_id: None,
+            stable_chat_id: Some(stable_chat_id.to_string()),
+            user_name: Some("Traveler".to_string()),
+            message_index: Some(0),
+            active_world_books: vec![book.to_string()],
+        })
+        .await
+        .expect("preview_template succeeds");
+
+    assert!(
+        preview.errors.is_empty(),
+        "unexpected errors: {:?}",
+        preview.errors
+    );
+    assert!(
+        preview.rendered.contains(
+            "day=8|hp=80|init_hp=100|gold=25|mood=calm|tmp=99|wi=Secrets of the Vault|char=Alice|pair=Traveler/Alice"
+        ),
+        "rendered mismatch: {}",
+        preview.rendered
+    );
+    assert!(
+        preview
+            .mutations
+            .iter()
+            .any(|m| m.scope == "local" && m.key == "hp"),
+        "expected local hp mutation preview: {:?}",
+        preview.mutations
+    );
+    assert!(
+        preview
+            .mutations
+            .iter()
+            .any(|m| m.scope == "global" && m.key == "world_day"),
+        "expected global world_day mutation preview: {:?}",
+        preview.mutations
+    );
+    assert_eq!(preview.injects.len(), 2, "expected two @INJECT directives");
+
+    // ReadOnlyPreview MUST leave SQLite completely untouched (zero dirty writes).
+    let persisted_global = fixture
+        .chat_state_service
+        .get_global_variables()
+        .await
+        .expect("read global vars");
+    assert_eq!(
+        persisted_global.get("world_day"),
+        Some(&json!(7)),
+        "ReadOnlyPreview mutated persisted global variables!"
+    );
+    let loaded_chat = fixture
+        .chat_repository
+        .get_chat(char_name, chat_file)
+        .await
+        .expect("load chat");
+    let raw_messages: Vec<Value> = loaded_chat
+        .messages
+        .iter()
+        .map(|m| serde_json::to_value(m).expect("serialize msg"))
+        .collect();
+    let effective = fixture
+        .chat_state_service
+        .resolve_effective_state(stable_chat_id, &raw_messages, Some(0), None)
+        .await
+        .expect("resolve state");
+    assert!(
+        effective.state_id.is_empty(),
+        "ReadOnlyPreview unexpectedly created a persisted state version: {}",
+        effective.state_id
+    );
+
+    // AI output side-effect single-commit idempotency.
+    let output_req = OutputSideEffectRequestDto {
+        character_name: Some(char_name.to_string()),
+        chat_file: Some(chat_file.to_string()),
+        group_id: None,
+        stable_chat_id: stable_chat_id.to_string(),
+        message_index: 0,
+        swipe_id: 0,
+        content: "<% setvar('hp', 77); addvar('score', 5); %>Done".to_string(),
+        parent_state_id: None,
+        run_id: None,
+        user_name: Some("Traveler".to_string()),
+        active_world_books: vec![book.to_string()],
+    };
+    let first = fixture
+        .prompt_template_service
+        .apply_output_side_effects(output_req.clone())
+        .await
+        .expect("first side effect commit");
+    assert!(first.applied, "first execution must apply");
+    assert!(first.state_id.is_some());
+    assert_eq!(first.next_variables.get("hp"), Some(&json!(77)));
+    assert_eq!(first.next_variables.get("score"), Some(&json!(5)));
+    assert_eq!(first.rendered_text, "Done");
+
+    // Re-running with same (chat_id, msg_idx, swipe_id, content_sha256) must be a strict no-op.
+    let mut second_req = output_req.clone();
+    second_req.parent_state_id = first.state_id.clone();
+    let second = fixture
+        .prompt_template_service
+        .apply_output_side_effects(second_req)
+        .await
+        .expect("second duplicate side effect call");
+    assert!(
+        !second.applied,
+        "duplicate output must not re-apply side effects"
+    );
+    assert_eq!(second.idempotency_key, first.idempotency_key);
+    assert_eq!(second.next_variables.get("score"), Some(&json!(5)));
+
+    // Different swipe_id on the same message creates a distinct idempotency key and applies once.
+    let mut swipe1_req = output_req;
+    swipe1_req.swipe_id = 1;
+    swipe1_req.parent_state_id = first.state_id.clone();
+    let swipe1 = fixture
+        .prompt_template_service
+        .apply_output_side_effects(swipe1_req)
+        .await
+        .expect("swipe 1 side effect");
+    assert!(swipe1.applied, "new swipe_id must apply side effects");
+    assert_ne!(swipe1.idempotency_key, first.idempotency_key);
+    assert_eq!(swipe1.next_variables.get("score"), Some(&json!(10)));
+}
+
+#[tokio::test]
+async fn context_compiler_provenance_persists_in_llm_api_log_and_strips_wire_field() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let char_name = "Alice";
+    let chat_file = "alice_prov.jsonl";
+    let book = "ProvBook";
+
+    save_test_character(
+        &fixture.character_repository,
+        char_name,
+        book,
+        json!({ "hp": 88 }),
+    )
+    .await;
+    let mut entry = WorldEntry::new_default(book, 1, 0);
+    entry.comment = "Citadel Rule".to_string();
+    entry.keys = vec!["citadel".to_string()];
+    entry.content = "The Citadel floats above the sea.".to_string();
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(book, vec![entry])
+        .await
+        .expect("seed world book");
+
+    let msg0 = ChatMessage::user("Traveler", "Tell me about the citadel.");
+    save_test_chat(&fixture.chat_repository, char_name, chat_file, vec![msg0]).await;
+
+    let preset_doc = JsonDocument::from_serialize(&json!({
+        "prompts": [
+            {
+                "identifier": "main",
+                "name": "Main System",
+                "role": "system",
+                "content": "You are {{char}}. <% setvar('seen', 1); %>Current HP=<%- getvar('hp') %>.",
+                "enabled": true
+            },
+            { "identifier": "chatHistory", "marker": true, "enabled": true }
+        ],
+        "prompt_order": [{
+            "character_id": 100001,
+            "order": [
+                { "identifier": "main", "enabled": true },
+                { "identifier": "chatHistory", "enabled": true }
+            ]
+        }]
+    }))
+    .expect("preset doc");
+    fixture
+        .preset_repository
+        .save_preset("ProvPreset", &PresetType::OpenAI, preset_doc)
+        .await
+        .expect("save preset");
+
+    let compiled = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextRequest {
+            chat_ref: AgentChatRef::Character {
+                character_id: char_name.to_string(),
+                file_name: chat_file.to_string(),
+            },
+            stable_chat_id: "stable-prov-test".to_string(),
+            generation_type: "normal".to_string(),
+            preset_name: Some("ProvPreset".to_string()),
+            inline_preset: None,
+            connection_ref: None,
+            model_id: Some("gpt-4o".to_string()),
+            user_name: Some("Traveler".to_string()),
+            persona_description: None,
+            extra_world_books: vec![(WorldBookScope::Global, book.to_string())],
+            compilation_mode: CompilationMode::Standard,
+            read_only_preview: true,
+            agent_system_prompt: None,
+            agent_task_prompt: None,
+            cache_scope_suffix: None,
+            up_to_message_count: None,
+            world_info_budget_pct: None,
+            world_info_hard_token_cap: Some(1200),
+            include_world_info: true,
+        })
+        .await
+        .expect("compile_chat_context succeeds");
+
+    let mut req_dto = compiled.to_chat_completion_request_dto(false);
+    assert!(
+        req_dto.payload.contains_key("_tauritavern_provenance"),
+        "compiled request DTO should carry internal _tauritavern_provenance before preparation"
+    );
+    assert!(
+        compiled
+            .provenance
+            .template_trace
+            .as_ref()
+            .is_some_and(|t| t.mutations.iter().any(|m| m.key == "seen")),
+        "expected EJS template mutation trace in provenance: {:?}",
+        compiled.provenance.template_trace
+    );
+    assert!(
+        compiled
+            .provenance
+            .world_info_trace
+            .as_ref()
+            .is_some_and(|w| !w.entries.is_empty()),
+        "expected world_info_trace in provenance"
+    );
+
+    // Wire ChatCompletionService with LoggingChatCompletionRepository + RecordingChatCompletionRepo.
+    let secret_repo = Arc::new(SqliteSecretRepository::new(Arc::clone(
+        &fixture.sqlite_library,
+    )));
+    save_openai_secret(&secret_repo, "sk-contract-test").await;
+
+    let recorded_entry_id = Arc::new(StdMutex::new(None::<u64>));
+    let log_published = Arc::new(Notify::new());
+    let id_clone = Arc::clone(&recorded_entry_id);
+    let notify_clone = Arc::clone(&log_published);
+    let log_store = Arc::new(LlmApiLogStore::with_publisher(
+        temp.path().join("llm-logs"),
+        move |entry| {
+            *id_clone.lock().unwrap() = Some(entry.id);
+            notify_clone.notify_waiters();
+        },
+    ));
+    log_store.set_stream_enabled(true);
+    let recording_repo = Arc::new(RecordingChatCompletionRepo::new());
+    let logging_repo: Arc<dyn ChatCompletionRepository> = Arc::new(
+        LoggingChatCompletionRepository::new(recording_repo.clone(), Arc::clone(&log_store)),
+    );
+    let generation_runtime = Arc::new(GenerationRuntime::new(None, false));
+    let ios_policy = tt_domain::ios_policy::resolve_ios_policy_activation_report(
+        tt_domain::ios_policy::IosPolicyScope::Ignored,
+        None,
+        None,
+    )
+    .expect("ios policy");
+    let chat_completion_service = ChatCompletionService::new(
+        logging_repo,
+        secret_repo,
+        fixture.settings_repository.clone(),
+        Arc::new(SqlitePromptCacheRepository::new(Arc::clone(
+            &fixture.sqlite_library,
+        ))),
+        Arc::clone(&generation_runtime),
+        ios_policy,
+    );
+
+    req_dto
+        .payload
+        .insert("chat_completion_source".to_string(), json!("openai"));
+    req_dto.payload.insert("model".to_string(), json!("gpt-4o"));
+
+    let registered = generation_runtime
+        .register_request("prov-req-1")
+        .expect("register request");
+    let _ = chat_completion_service
+        .generate_request(registered, req_dto)
+        .await
+        .expect("chat_completion_service.generate_request succeeds");
+
+    // Upstream wire payload MUST NOT leak `_tauritavern_provenance`.
+    let sent = recording_repo.recorded_payloads.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].get("_tauritavern_provenance").is_none(),
+        "internal _tauritavern_provenance leaked onto wire payload!"
+    );
+
+    // Wait deterministically for background log store write completion.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if recorded_entry_id.lock().unwrap().is_some() {
+                break;
+            }
+            let notified = log_published.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if recorded_entry_id.lock().unwrap().is_some() {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("LLM API log persisted");
+
+    let log_id = recorded_entry_id.lock().unwrap().expect("log id");
+    let view = log_store.get_view(log_id).await.expect("load log view");
+    let persisted_prov = view
+        .provenance
+        .expect("LlmApiLogViewDto must include persisted PromptProvenanceDto");
+    assert!(!persisted_prov.pieces.is_empty());
+    assert!(persisted_prov.total_tokens > 0);
+    assert!(
+        persisted_prov
+            .template_trace
+            .as_ref()
+            .is_some_and(|t| t.mutations.iter().any(|m| m.key == "seen"))
+    );
+    assert!(
+        persisted_prov
+            .world_info_trace
+            .as_ref()
+            .is_some_and(|w| !w.entries.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn tavern_helper_variables_lorebook_messages_regex_slash_and_concurrent_stream_stop() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let char_name = "Alice";
+    let chat_file = "alice_th.jsonl";
+    let book = "HelperBook";
+    let preset_name = "HelperPreset";
+
+    save_test_character(&fixture.character_repository, char_name, book, json!({})).await;
+    save_test_chat(
+        &fixture.chat_repository,
+        char_name,
+        chat_file,
+        vec![ChatMessage::character(char_name, "Initial greeting")],
+    )
+    .await;
+    let preset_doc = JsonDocument::from_serialize(&json!({
+        "prompts": [
+            { "identifier": "main", "role": "system", "content": "Helper test", "enabled": true },
+            { "identifier": "chatHistory", "marker": true, "enabled": true }
+        ],
+        "prompt_order": [{
+            "character_id": 100001,
+            "order": [
+                { "identifier": "main", "enabled": true },
+                { "identifier": "chatHistory", "enabled": true }
+            ]
+        }]
+    }))
+    .expect("preset doc");
+    fixture
+        .preset_repository
+        .save_preset(preset_name, &PresetType::OpenAI, preset_doc)
+        .await
+        .expect("save preset");
+
+    let secret_repo = Arc::new(SqliteSecretRepository::new(Arc::clone(
+        &fixture.sqlite_library,
+    )));
+    save_openai_secret(&secret_repo, "sk-helper-test").await;
+
+    let recording_repo = Arc::new(RecordingChatCompletionRepo::new());
+    let generation_runtime = Arc::new(GenerationRuntime::new(None, false));
+    let ios_policy = tt_domain::ios_policy::resolve_ios_policy_activation_report(
+        tt_domain::ios_policy::IosPolicyScope::Ignored,
+        None,
+        None,
+    )
+    .expect("ios policy");
+    let chat_completion_service = Arc::new(ChatCompletionService::new(
+        recording_repo.clone(),
+        secret_repo,
+        fixture.settings_repository.clone(),
+        Arc::new(SqlitePromptCacheRepository::new(Arc::clone(
+            &fixture.sqlite_library,
+        ))),
+        Arc::clone(&generation_runtime),
+        ios_policy,
+    ));
+    let chat_history_coordinator = Arc::new(ChatHistoryCoordinator::new(
+        fixture.chat_repository.clone(),
+        fixture.chat_repository.clone(),
+    ));
+    let chat_commit_service = Arc::new(ChatCommitService::new(
+        fixture.chat_repository.clone(),
+        chat_history_coordinator,
+    ));
+
+    let th = TavernHelperService::new(
+        fixture.chat_state_service.clone(),
+        fixture.world_info_engine.clone(),
+        fixture.world_info_repository.clone(),
+        fixture.chat_repository.clone(),
+        fixture.chat_repository.clone(),
+        chat_commit_service,
+        fixture.character_repository.clone(),
+        fixture.preset_repository.clone(),
+        fixture.regex_service.clone(),
+        fixture.context_compiler.clone(),
+        chat_completion_service,
+        Arc::clone(&generation_runtime),
+        fixture.llm_connection_service.clone(),
+    );
+
+    let ctx = TavernChatContextDto {
+        chat_ref: Some(AgentChatRef::Character {
+            character_id: char_name.to_string(),
+            file_name: chat_file.to_string(),
+        }),
+        stable_chat_id: Some("stable-th-1".to_string()),
+        character_name: Some(char_name.to_string()),
+        user_name: Some("Player".to_string()),
+        preset_name: Some(preset_name.to_string()),
+        message_id: Some(0),
+        swipe_id: Some(0),
+    };
+
+    // 1. Variables (chat + nested dot-path delete).
+    let mut chat_vars = Map::new();
+    chat_vars.insert("stats".to_string(), json!({ "hp": 100, "mp": 40 }));
+    let res = th
+        .insert_or_assign_variables(
+            &ctx,
+            chat_vars,
+            &TavernVariableOptionDto {
+                scope: TavernVariableScopeDto::Chat,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("insert chat vars");
+    assert!(res.state_id.is_some());
+    assert_eq!(res.variables["stats"]["hp"], json!(100));
+
+    let after_del = th
+        .delete_variable(
+            &ctx,
+            "stats.mp",
+            &TavernVariableOptionDto {
+                scope: TavernVariableScopeDto::Chat,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("delete nested variable");
+    assert!(after_del.variables["stats"].get("mp").is_none());
+    assert_eq!(after_del.variables["stats"]["hp"], json!(100));
+
+    // 2. Lossless single-entry WorldInfo CRUD.
+    let mut entry = WorldEntry::new_default(book, 0, 0);
+    entry.comment = "Sword Spec".to_string();
+    entry.keys = vec!["sword".to_string()];
+    entry.content = "Silver blade".to_string();
+    let created_entries = th
+        .create_lorebook_entries(book, vec![entry])
+        .await
+        .expect("create lorebook entry");
+    assert_eq!(created_entries.len(), 1);
+    let uid = created_entries[0].uid;
+
+    let fetched = th
+        .get_lorebook_entries(
+            book,
+            Some(&TavernLorebookEntryFilterDto {
+                uids: Some(vec![uid]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("get lorebook entry");
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].content, "Silver blade");
+
+    let mut updated_entry = fetched[0].clone();
+    updated_entry.content = "Enchanted silver blade".to_string();
+    th.set_lorebook_entries(book, vec![updated_entry])
+        .await
+        .expect("set lorebook entry");
+    assert_eq!(
+        th.get_lorebook_entries(book, None).await.unwrap()[0].content,
+        "Enchanted silver blade"
+    );
+
+    // 3. Chat messages CRUD.
+    let added = th
+        .create_chat_messages(
+            &ctx,
+            vec![TavernCreateChatMessageDto {
+                role: "user".to_string(),
+                name: Some("Player".to_string()),
+                message: "Draw the sword".to_string(),
+                is_hidden: false,
+                insert_at: None,
+                extra: None,
+            }],
+        )
+        .await
+        .expect("create chat message");
+    assert_eq!(added.len(), 1);
+    assert_eq!(th.get_last_message_id(&ctx).await.unwrap(), 1);
+
+    th.set_chat_messages(
+        &ctx,
+        vec![TavernChatMessagePatchDto {
+            message_id: 1,
+            message: Some("Draw the enchanted sword".to_string()),
+            name: None,
+            role: None,
+            is_hidden: None,
+            swipe_id: None,
+            swipes: None,
+            extra: None,
+        }],
+    )
+    .await
+    .expect("patch chat message");
+    let msgs = th
+        .get_chat_messages(&ctx, "0-1", &TavernChatMessagesOptionsDto::default())
+        .await
+        .expect("get chat messages");
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1].message, "Draw the enchanted sword");
+
+    // 4. 3-Layer Regex execution order: Global -> Preset -> Scoped.
+    let mk_regex = |id: &str, find: &str, replace: &str| RegexScript {
+        id: id.to_string(),
+        script_name: id.to_string(),
+        find_regex: find.to_string(),
+        replace_string: replace.to_string(),
+        trim_strings: Vec::new(),
+        placement: vec![2], // AiOutput
+        disabled: false,
+        markdown_only: true,
+        prompt_only: false,
+        run_on_edit: false,
+        substitute_regex: 0,
+        min_depth: None,
+        max_depth: None,
+        extra: Map::new(),
+    };
+    th.replace_tavern_regexes(
+        &ctx,
+        RegexScriptScope::Global,
+        vec![mk_regex("g1", "foo", "bar")],
+    )
+    .await
+    .expect("set global regex");
+    th.replace_tavern_regexes(
+        &ctx,
+        RegexScriptScope::Preset,
+        vec![mk_regex("p1", "bar", "baz")],
+    )
+    .await
+    .expect("set preset regex");
+    th.replace_tavern_regexes(
+        &ctx,
+        RegexScriptScope::Scoped,
+        vec![mk_regex("s1", "baz", "QUX")],
+    )
+    .await
+    .expect("set scoped regex");
+
+    let all_regexes = th
+        .get_tavern_regexes(&ctx, &TavernRegexQueryDto::default())
+        .await
+        .expect("get regexes");
+    assert_eq!(all_regexes.len(), 3);
+    let formatted = th
+        .format_as_tavern_regexed_string(
+            &ctx,
+            &TavernFormatRegexRequestDto {
+                text: "foo".to_string(),
+                placement: 2,
+                is_markdown: true,
+                is_prompt: false,
+                is_edit: false,
+                depth: Some(0),
+            },
+        )
+        .await
+        .expect("format regex");
+    assert_eq!(
+        formatted, "QUX",
+        "regex layers must chain Global -> Preset -> Scoped"
+    );
+
+    // 5. High-frequency triggerSlash subset & fail-fast on unsupported commands/closures.
+    let pipe_res = th
+        .trigger_slash(
+            &ctx,
+            "/setvar key=gold 10 | /addvar key=gold 5 | /getvar gold | /echo Gold={{pipe}}",
+        )
+        .await
+        .expect("triggerSlash pipeline");
+    assert_eq!(pipe_res.pipe, "Gold=15");
+    assert_eq!(pipe_res.echoes, vec!["Gold=15"]);
+    assert!(pipe_res.mutated_variables);
+
+    let unsupported_cmd = th.trigger_slash(&ctx, "/bg castle.png").await;
+    assert!(
+        matches!(&unsupported_cmd, Err(ApplicationError::ValidationError(msg)) if msg.contains("Unsupported")),
+        "unsupported slash command must fail fast with Unsupported error, got: {unsupported_cmd:?}"
+    );
+    let unsupported_closure = th.trigger_slash(&ctx, "{: /echo hi :}").await;
+    assert!(
+        matches!(&unsupported_closure, Err(ApplicationError::ValidationError(msg)) if msg.contains("Unsupported")),
+        "unsupported STscript closure must fail fast with Unsupported error, got: {unsupported_closure:?}"
+    );
+
+    // 6. Concurrent streaming generation + immediate stopGenerationById / stopAllGeneration.
+    let ctrl_a = recording_repo.register_stream_control("STREAM_MARKER_A");
+    let ctrl_b = recording_repo.register_stream_control("STREAM_MARKER_B");
+
+    let started_a = th
+        .generate(
+            &ctx,
+            TavernGenerateConfigDto {
+                generation_id: Some("gen_a".to_string()),
+                user_input: Some("STREAM_MARKER_A".to_string()),
+                should_stream: true,
+                model_id: Some("gpt-4o".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start concurrent stream A");
+    let started_b = th
+        .generate(
+            &ctx,
+            TavernGenerateConfigDto {
+                generation_id: Some("gen_b".to_string()),
+                user_input: Some("STREAM_MARKER_B".to_string()),
+                should_stream: true,
+                model_id: Some("gpt-4o".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start concurrent stream B");
+    assert!(started_a.streaming && started_b.streaming);
+
+    tokio::time::timeout(Duration::from_secs(5), ctrl_a.wait_started())
+        .await
+        .expect("stream A started");
+    tokio::time::timeout(Duration::from_secs(5), ctrl_b.wait_started())
+        .await
+        .expect("stream B started");
+
+    ctrl_a.release_first.notify_waiters();
+    let stream_a_id = started_a.stream_id.expect("stream_a id");
+    let batch = generation_runtime
+        .read_stream(&stream_a_id, 0)
+        .await
+        .expect("read stream A token");
+    assert!(
+        batch.events.iter().any(|e| matches!(
+            e,
+            GenerationStreamEventDto::Chunk { data, .. } if data.contains("chunk-1")
+        )),
+        "expected streamed chunk-1 from stream A: {:?}",
+        batch.events
+    );
+
+    // Stop only stream A: stream A cancels immediately while stream B stays alive.
+    let stopped_a = th.stop_generation_by_id("gen_a").await.expect("stop gen_a");
+    assert_eq!(stopped_a.stopped_ids, vec!["gen_a".to_string()]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ctrl_a.cancelled.load(Ordering::SeqCst) {
+            let n = ctrl_a.cancelled_notify.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if ctrl_a.cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+            n.await;
+        }
+    })
+    .await
+    .expect("stream A cancelled deterministically");
+    assert!(
+        !ctrl_b.cancelled.load(Ordering::SeqCst),
+        "stopping gen_a must not cancel independent concurrent stream gen_b"
+    );
+
+    // stop_all_generation cancels remaining stream B immediately.
+    let stopped_all = th.stop_all_generation().await.expect("stop all");
+    assert!(stopped_all.stopped_ids.contains(&"gen_b".to_string()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ctrl_b.cancelled.load(Ordering::SeqCst) {
+            let n = ctrl_b.cancelled_notify.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if ctrl_b.cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+            n.await;
+        }
+    })
+    .await
+    .expect("stream B cancelled deterministically");
+}

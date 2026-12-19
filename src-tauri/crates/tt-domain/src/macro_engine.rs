@@ -337,6 +337,30 @@ impl MacroEngine {
             .insert(name.into(), Arc::from(value.into()));
     }
 
+    pub fn set_local_variable(&mut self, key: impl Into<String>, value: Value) {
+        self.local_variables
+            .get_or_insert_with(HashMap::new)
+            .insert(key.into(), Arc::from(json_value_to_macro_string(&value)));
+    }
+
+    pub fn set_global_variable(&mut self, key: impl Into<String>, value: Value) {
+        self.global_variables
+            .get_or_insert_with(HashMap::new)
+            .insert(key.into(), Arc::from(json_value_to_macro_string(&value)));
+    }
+
+    pub fn remove_local_variable(&mut self, key: &str) {
+        if let Some(vars) = self.local_variables.as_mut() {
+            vars.remove(key);
+        }
+    }
+
+    pub fn remove_global_variable(&mut self, key: &str) {
+        if let Some(vars) = self.global_variables.as_mut() {
+            vars.remove(key);
+        }
+    }
+
     pub fn local_variables_as_map(&self) -> Map<String, Value> {
         self.local_variables
             .as_ref()

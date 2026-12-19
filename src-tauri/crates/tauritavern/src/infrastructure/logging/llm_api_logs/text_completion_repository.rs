@@ -46,6 +46,7 @@ impl LoggingTextCompletionRepository {
                 http,
             ),
             stream.is_some(),
+            None,
         )
     }
 }

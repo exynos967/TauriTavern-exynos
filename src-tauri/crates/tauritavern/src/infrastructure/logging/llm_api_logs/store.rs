@@ -40,7 +40,7 @@ impl LlmApiLogStore {
         })
     }
 
-    pub(super) fn with_publisher(
+    pub(crate) fn with_publisher(
         log_root: PathBuf,
         publish_entry: impl Fn(&LlmApiLogIndexEntryDto) + Send + Sync + 'static,
     ) -> Self {
@@ -130,7 +130,7 @@ impl LlmApiLogStore {
             stream: meta.stream,
             response_raw_kind: meta.response_raw_kind,
             view,
-            provenance: None,
+            provenance: meta.provenance,
         })
     }
 
@@ -412,6 +412,7 @@ mod tests {
             anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
+            provenance: None,
         }
     }
 

@@ -169,11 +169,11 @@ pub fn extract_state_id_from_extra(extra: &Value) -> Option<String> {
 }
 
 /// Extracts the effective `stateId` for a message, consulting the active `swipe_id`
-/// slot in `swipe_info` first and falling back to top-level `message.extra`.
+/// slot in `swipe_info` (defaulting to swipe 0 when `swipe_id` is omitted) first and
+/// falling back to top-level `message.extra`.
 pub fn extract_message_state_id(message: &Value) -> Option<String> {
-    if let Some(swipe_id) = message.get("swipe_id").and_then(Value::as_u64)
-        && let Some(id) = extract_swipe_state_id(message, swipe_id as usize)
-    {
+    let active_swipe = message.get("swipe_id").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if let Some(id) = extract_swipe_state_id(message, active_swipe) {
         return Some(id);
     }
     message.get("extra").and_then(extract_state_id_from_extra)
@@ -270,13 +270,13 @@ pub fn set_swipe_state_id(message: &mut Value, swipe_id: usize, state_id: &str) 
 
 /// Reads message-scoped variables (`extra.tauritavern.messageVars`) from the active swipe or message.
 pub fn extract_message_vars(message: &Value) -> Map<String, Value> {
-    if let Some(swipe_id) = message.get("swipe_id").and_then(Value::as_u64)
-        && let Some(vars) = message
-            .get("swipe_info")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.get(swipe_id as usize))
-            .and_then(|slot| slot.pointer("/extra/tauritavern/messageVars"))
-            .and_then(Value::as_object)
+    let active_swipe = message.get("swipe_id").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if let Some(vars) = message
+        .get("swipe_info")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.get(active_swipe))
+        .and_then(|slot| slot.pointer("/extra/tauritavern/messageVars"))
+        .and_then(Value::as_object)
     {
         return vars.clone();
     }

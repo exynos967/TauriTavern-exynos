@@ -49,6 +49,7 @@ pub(crate) const STABLE_CHAT_ID_FIELD: &str = "_tauritavern_stable_chat_id";
 pub(crate) const CACHE_SCOPE_FIELD: &str = "_tauritavern_cache_scope";
 pub(crate) const CACHE_STATIC_PREFIX_END_FIELD: &str = "_tauritavern_cache_static_prefix_end";
 pub(crate) const CACHE_HISTORY_END_FIELD: &str = "_tauritavern_cache_history_end";
+pub(crate) const PROVENANCE_FIELD: &str = "_tauritavern_provenance";
 const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 const FIREWORKS_SESSION_HEADER: &str = "x-session-affinity";
 const VERTEXAI_PROMPT_CACHE_SESSION_HEADER: &str = "X-Vertex-Ai-Session-Id";
@@ -500,6 +501,11 @@ impl ChatCompletionService {
         let settings = self.load_tauritavern_settings().await?;
         let prompt_caching_hints =
             prompt_caching_plan::PromptCachingRequestHints::from_payload(&dto.payload)?;
+        let provenance = dto
+            .payload
+            .get(PROVENANCE_FIELD)
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok());
         let mut config = config::resolve_generate_api_config(
             source,
             &dto,
@@ -507,6 +513,7 @@ impl ChatCompletionService {
             &self.secret_repository,
         )
         .await?;
+        config.provenance = provenance;
         apply_chat_session_header(source, &dto.payload, &mut config)?;
         let (endpoint_path, mut upstream_payload) = payload::build_payload(source, dto.payload)?;
         additional_parameters.apply_body_overrides(&mut upstream_payload)?;
@@ -922,6 +929,7 @@ mod tests {
             anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
+            provenance: None,
         };
         let key = PromptCacheKey::VertexAiClaude {
             scope: "scope".to_string(),
@@ -945,6 +953,7 @@ mod tests {
             anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
+            provenance: None,
         };
         let missing_id = json!({});
         let payload = json!({ "_tauritavern_stable_chat_id": " stable-空% \n" });

@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use tt_contracts::observability::RequestDescriptionDto;
+use tt_contracts::observability::{PromptProvenanceDto, RequestDescriptionDto};
 use tt_domain::errors::DomainError;
 
 use crate::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
@@ -39,6 +39,9 @@ pub struct ChatCompletionApiConfig {
     /// streaming chunk JSON. Empty / missing chunks are silently dropped so
     /// terminal sentinel events don't surface as blank deltas.
     pub aws_bedrock_custom_stream_path: Option<String>,
+    /// Native Rust context compilation provenance persisted alongside LLM API logs;
+    /// never transmitted to upstream model providers.
+    pub provenance: Option<PromptProvenanceDto>,
 }
 
 pub const CHAT_COMPLETION_PROVIDER_STATE_FIELD: &str = "_tauritavern_provider_state";

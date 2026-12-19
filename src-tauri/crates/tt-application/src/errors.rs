@@ -50,6 +50,7 @@ impl From<DomainError> for ApplicationError {
         match error {
             DomainError::NotFound(msg) => ApplicationError::NotFound(msg),
             DomainError::InvalidData(msg) => ApplicationError::ValidationError(msg),
+            DomainError::Unsupported(msg) => ApplicationError::ValidationError(msg),
             DomainError::Conflict(msg) => ApplicationError::Conflict(msg),
             DomainError::AuthenticationError(msg) => ApplicationError::Unauthorized(msg),
             DomainError::Cancelled(msg) => ApplicationError::Cancelled(msg),

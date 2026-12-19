@@ -1,0 +1,672 @@
+use fancy_regex::{Regex as FancyRegex, RegexBuilder as FancyRegexBuilder};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::errors::DomainError;
+use crate::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroEngine};
+
+const MAX_REGEX_BACKTRACKS: usize = 250_000;
+const MAX_REGEX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// SillyTavern regex placement codes (`src/scripts/extensions/regex/engine.js`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum RegexPlacement {
+    MdDisplay = 0,
+    UserInput = 1,
+    AiOutput = 2,
+    SlashCommand = 3,
+    WorldInfo = 5,
+    Reasoning = 6,
+}
+
+impl RegexPlacement {
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::MdDisplay),
+            1 => Some(Self::UserInput),
+            2 => Some(Self::AiOutput),
+            3 => Some(Self::SlashCommand),
+            5 => Some(Self::WorldInfo),
+            6 => Some(Self::Reasoning),
+            _ => None,
+        }
+    }
+}
+
+/// Macro substitution mode applied to `find_regex`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SubstituteFindRegex {
+    #[default]
+    None = 0,
+    Raw = 1,
+    Escaped = 2,
+}
+
+impl SubstituteFindRegex {
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Raw,
+            2 => Self::Escaped,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Execution scope ordering mirrors SillyTavern: Global -> Preset -> Scoped (Character).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RegexScriptScope {
+    Global,
+    Preset,
+    Scoped,
+}
+
+/// Lossless SillyTavern `RegexScriptData` domain model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegexScript {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub script_name: String,
+    #[serde(default)]
+    pub find_regex: String,
+    #[serde(default)]
+    pub replace_string: String,
+    #[serde(default)]
+    pub trim_strings: Vec<String>,
+    #[serde(default)]
+    pub placement: Vec<u8>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub markdown_only: bool,
+    #[serde(default)]
+    pub prompt_only: bool,
+    #[serde(default)]
+    pub run_on_edit: bool,
+    #[serde(default)]
+    pub substitute_regex: u8,
+    #[serde(default)]
+    pub min_depth: Option<i32>,
+    #[serde(default)]
+    pub max_depth: Option<i32>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RegexExecutionOptions {
+    pub placement: Option<RegexPlacement>,
+    pub is_markdown: bool,
+    pub is_prompt: bool,
+    pub is_edit: bool,
+    pub depth: Option<i32>,
+}
+
+/// Escapes regex metacharacters identically to SillyTavern `sanitizeRegexMacro`.
+pub fn sanitize_regex_macro(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '\\' | '^' | '$' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+            | '/' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Checks whether a regex script applies to the given execution context.
+pub fn is_regex_script_active(script: &RegexScript, options: RegexExecutionOptions) -> bool {
+    if script.disabled || script.find_regex.is_empty() {
+        return false;
+    }
+
+    // Strict 3-way ephemerality matching ST `isRegexScriptActiveForParams`:
+    // markdownOnly runs in display mode; promptOnly runs in prompt mode;
+    // neither set runs only in permanent mutation mode.
+    let ephemeral_matches = (script.markdown_only && options.is_markdown)
+        || (script.prompt_only && options.is_prompt)
+        || (!script.markdown_only
+            && !script.prompt_only
+            && !options.is_markdown
+            && !options.is_prompt);
+    if !ephemeral_matches {
+        return false;
+    }
+
+    if options.is_edit && !script.run_on_edit {
+        return false;
+    }
+
+    if let Some(depth) = options.depth {
+        if let Some(min_depth) = script.min_depth
+            && min_depth >= -1
+            && depth < min_depth
+        {
+            return false;
+        }
+        if let Some(max_depth) = script.max_depth
+            && max_depth >= 0
+            && depth > max_depth
+        {
+            return false;
+        }
+    }
+
+    if let Some(placement) = options.placement
+        && !script.placement.contains(&placement.code())
+    {
+        return false;
+    }
+
+    true
+}
+
+#[derive(Debug, Clone)]
+struct ParsedRegexLiteral {
+    pattern: String,
+    global: bool,
+    case_insensitive: bool,
+    multi_line: bool,
+    dot_all: bool,
+}
+
+/// Parses either `/pattern/flags` or a raw regex pattern, matching SillyTavern `regexFromString`.
+fn parse_regex_literal(raw: &str) -> ParsedRegexLiteral {
+    if let Some(rest) = raw.strip_prefix('/')
+        && let Some(last_slash) = rest.rfind('/')
+    {
+        let pattern = &rest[..last_slash];
+        let flags = &rest[last_slash + 1..];
+        let valid_flags = flags
+            .chars()
+            .all(|ch| matches!(ch, 'g' | 'i' | 'm' | 's' | 'u' | 'y' | 'd' | 'v'));
+        if valid_flags {
+            return ParsedRegexLiteral {
+                pattern: unescape_forward_slashes(pattern),
+                global: flags.contains('g'),
+                case_insensitive: flags.contains('i'),
+                multi_line: flags.contains('m'),
+                dot_all: flags.contains('s'),
+            };
+        }
+    }
+    ParsedRegexLiteral {
+        pattern: raw.to_string(),
+        global: true,
+        case_insensitive: false,
+        multi_line: false,
+        dot_all: false,
+    }
+}
+
+fn unescape_forward_slashes(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    out.push('/');
+                }
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                    out.push('\\');
+                }
+                _ => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+enum CompiledRegex {
+    Standard(Regex),
+    Fancy(FancyRegex),
+}
+
+fn compile_regex(parsed: &ParsedRegexLiteral) -> Result<CompiledRegex, DomainError> {
+    let std_attempt = RegexBuilder::new(&parsed.pattern)
+        .case_insensitive(parsed.case_insensitive)
+        .multi_line(parsed.multi_line)
+        .dot_matches_new_line(parsed.dot_all)
+        .build();
+    if let Ok(re) = std_attempt {
+        return Ok(CompiledRegex::Standard(re));
+    }
+
+    let mut prefixed = String::new();
+    if parsed.case_insensitive || parsed.multi_line || parsed.dot_all {
+        prefixed.push_str("(?");
+        if parsed.case_insensitive {
+            prefixed.push('i');
+        }
+        if parsed.multi_line {
+            prefixed.push('m');
+        }
+        if parsed.dot_all {
+            prefixed.push('s');
+        }
+        prefixed.push(')');
+    }
+    prefixed.push_str(&parsed.pattern);
+
+    let fancy = FancyRegexBuilder::new(&prefixed)
+        .backtrack_limit(MAX_REGEX_BACKTRACKS)
+        .build()
+        .map_err(|err| {
+            DomainError::InvalidData(format!("Invalid regex pattern `{}`: {err}", parsed.pattern))
+        })?;
+    Ok(CompiledRegex::Fancy(fancy))
+}
+
+fn render_macro_readonly(macros: Option<&MacroEngine>, text: &str) -> Result<String, DomainError> {
+    match macros {
+        Some(engine) => Ok(engine.render(text, MAX_EXPANDED_TEXT_BYTES)?.into_owned()),
+        None => Ok(text.to_string()),
+    }
+}
+
+fn filter_trimmed_capture(raw: &str, trim_strings: &[String]) -> String {
+    let mut value = raw.to_string();
+    for trim in trim_strings {
+        if !trim.is_empty() {
+            value = value.replace(trim, "");
+        }
+    }
+    value
+}
+
+fn expand_replacement_template(
+    template: &str,
+    get_numbered: &dyn Fn(usize) -> Option<String>,
+    get_named: &dyn Fn(&str) -> Option<String>,
+    trim_strings: &[String],
+    macros: Option<&MacroEngine>,
+) -> Result<String, DomainError> {
+    // Replace case-insensitive `{{match}}` with `$0` first, matching ST `runRegexScript`.
+    let normalized = replace_match_placeholder(template);
+    let mut out = String::with_capacity(normalized.len());
+    let bytes = normalized.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                out.push('$');
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len()
+                && bytes[i + 1] == b'<'
+                && let Some(close_rel) = normalized[i + 2..].find('>')
+            {
+                let name = &normalized[i + 2..i + 2 + close_rel];
+                if !name.is_empty() {
+                    if let Some(val) = get_named(name) {
+                        out.push_str(&filter_trimmed_capture(&val, trim_strings));
+                    }
+                    i += 2 + close_rel + 1;
+                    continue;
+                }
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1
+                && let Ok(num) = normalized[i + 1..j].parse::<usize>()
+            {
+                if let Some(val) = get_numbered(num) {
+                    out.push_str(&filter_trimmed_capture(&val, trim_strings));
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = normalized[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    render_macro_readonly(macros, &out)
+}
+
+fn replace_match_placeholder(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let lower = template.to_ascii_lowercase();
+    let needle = "{{match}}";
+    let mut cursor = 0;
+    while let Some(pos) = lower[cursor..].find(needle) {
+        let abs = cursor + pos;
+        out.push_str(&template[cursor..abs]);
+        out.push_str("$0");
+        cursor = abs + needle.len();
+    }
+    out.push_str(&template[cursor..]);
+    out
+}
+
+/// Applies a single regex script to `input` following SillyTavern semantics.
+pub fn run_regex_script(
+    script: &RegexScript,
+    input: &str,
+    macros: Option<&MacroEngine>,
+) -> Result<String, DomainError> {
+    if script.disabled || script.find_regex.is_empty() {
+        return Ok(input.to_string());
+    }
+
+    let resolved_find = match SubstituteFindRegex::from_code(script.substitute_regex) {
+        SubstituteFindRegex::None => script.find_regex.clone(),
+        SubstituteFindRegex::Raw => render_macro_readonly(macros, &script.find_regex)?,
+        SubstituteFindRegex::Escaped => {
+            // Substitute macros, escaping regex metacharacters inside substituted pattern.
+            let rendered = render_macro_readonly(macros, &script.find_regex)?;
+            if let Some(rest) = rendered.strip_prefix('/')
+                && let Some(last_slash) = rest.rfind('/')
+            {
+                let flags = &rest[last_slash + 1..];
+                let raw_find_body = script
+                    .find_regex
+                    .strip_prefix('/')
+                    .and_then(|r| r.rfind('/').map(|idx| &r[..idx]))
+                    .unwrap_or(&script.find_regex);
+                let escaped_body = substitute_escaped_macros(raw_find_body, macros)?;
+                format!("/{escaped_body}/{flags}")
+            } else {
+                substitute_escaped_macros(&script.find_regex, macros)?
+            }
+        }
+    };
+
+    let parsed = parse_regex_literal(&resolved_find);
+    let compiled = compile_regex(&parsed)?;
+
+    let mut resolved_trims = Vec::with_capacity(script.trim_strings.len());
+    for trim in &script.trim_strings {
+        if trim.is_empty() {
+            continue;
+        }
+        resolved_trims.push(render_macro_readonly(macros, trim)?);
+    }
+
+    match compiled {
+        CompiledRegex::Standard(re) => apply_standard_regex(
+            &re,
+            input,
+            &script.replace_string,
+            &resolved_trims,
+            parsed.global,
+            macros,
+        ),
+        CompiledRegex::Fancy(re) => apply_fancy_regex(
+            &re,
+            input,
+            &script.replace_string,
+            &resolved_trims,
+            parsed.global,
+            macros,
+        ),
+    }
+}
+
+/// Substitutes macros inside a pattern while escaping only the substituted macro values.
+fn substitute_escaped_macros(
+    pattern: &str,
+    macros: Option<&MacroEngine>,
+) -> Result<String, DomainError> {
+    let Some(engine) = macros else {
+        return Ok(pattern.to_string());
+    };
+    let mut out = String::with_capacity(pattern.len());
+    let mut cursor = 0;
+    while let Some(rel_start) = pattern[cursor..].find("{{") {
+        let start = cursor + rel_start;
+        out.push_str(&pattern[cursor..start]);
+        if let Some(rel_end) = pattern[start + 2..].find("}}") {
+            let end = start + 2 + rel_end + 2;
+            let token = &pattern[start..end];
+            let rendered = engine.render(token, MAX_EXPANDED_TEXT_BYTES)?;
+            out.push_str(&sanitize_regex_macro(&rendered));
+            cursor = end;
+        } else {
+            out.push_str(&pattern[start..]);
+            return Ok(out);
+        }
+    }
+    out.push_str(&pattern[cursor..]);
+    Ok(out)
+}
+
+fn apply_standard_regex(
+    re: &Regex,
+    input: &str,
+    template: &str,
+    trim_strings: &[String],
+    global: bool,
+    macros: Option<&MacroEngine>,
+) -> Result<String, DomainError> {
+    let mut out = String::with_capacity(input.len());
+    let mut last_end = 0;
+
+    for caps in re.captures_iter(input) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        out.push_str(&input[last_end..m.start()]);
+        let replaced = expand_replacement_template(
+            template,
+            &|idx| caps.get(idx).map(|g| g.as_str().to_string()),
+            &|name| caps.name(name).map(|g| g.as_str().to_string()),
+            trim_strings,
+            macros,
+        )?;
+        out.push_str(&replaced);
+        if out.len() > MAX_REGEX_OUTPUT_BYTES {
+            return Err(DomainError::InvalidData(
+                "Regex replacement output exceeded 4 MiB safety cap".to_string(),
+            ));
+        }
+        last_end = m.end();
+        if !global {
+            break;
+        }
+    }
+    out.push_str(&input[last_end..]);
+    Ok(out)
+}
+
+fn apply_fancy_regex(
+    re: &FancyRegex,
+    input: &str,
+    template: &str,
+    trim_strings: &[String],
+    global: bool,
+    macros: Option<&MacroEngine>,
+) -> Result<String, DomainError> {
+    let mut out = String::with_capacity(input.len());
+    let mut last_end = 0;
+    let mut search_from = 0;
+
+    while search_from <= input.len() {
+        let caps_opt = re.captures_from_pos(input, search_from).map_err(|err| {
+            DomainError::InvalidData(format!(
+                "Regex execution failed (possible backtracking): {err}"
+            ))
+        })?;
+        let Some(caps) = caps_opt else {
+            break;
+        };
+        let Some(m) = caps.get(0) else {
+            break;
+        };
+        out.push_str(&input[last_end..m.start()]);
+        let replaced = expand_replacement_template(
+            template,
+            &|idx| caps.get(idx).map(|g| g.as_str().to_string()),
+            &|name| caps.name(name).map(|g| g.as_str().to_string()),
+            trim_strings,
+            macros,
+        )?;
+        out.push_str(&replaced);
+        if out.len() > MAX_REGEX_OUTPUT_BYTES {
+            return Err(DomainError::InvalidData(
+                "Regex replacement output exceeded 4 MiB safety cap".to_string(),
+            ));
+        }
+        last_end = m.end();
+        if !global {
+            break;
+        }
+        if m.start() == m.end() {
+            if m.end() >= input.len() {
+                break;
+            }
+            let next_char_len = input[m.end()..].chars().next().map_or(1, char::len_utf8);
+            search_from = m.end() + next_char_len;
+        } else {
+            search_from = m.end();
+        }
+    }
+
+    out.push_str(&input[last_end..]);
+    Ok(out)
+}
+
+/// Applies an ordered list of regex scripts (Global -> Preset -> Scoped) to `input`.
+pub fn apply_regex_scripts(
+    scripts: &[RegexScript],
+    input: &str,
+    options: RegexExecutionOptions,
+    macros: Option<&MacroEngine>,
+) -> Result<String, DomainError> {
+    let mut current = input.to_string();
+    for script in scripts {
+        if !is_regex_script_active(script, options) {
+            continue;
+        }
+        current = run_regex_script(script, &current, macros)?;
+    }
+    Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macro_engine::MacroCompileInputs;
+
+    fn sample_script(find: &str, replace: &str) -> RegexScript {
+        RegexScript {
+            id: "s1".to_string(),
+            script_name: "Test".to_string(),
+            find_regex: find.to_string(),
+            replace_string: replace.to_string(),
+            trim_strings: Vec::new(),
+            placement: vec![RegexPlacement::AiOutput.code()],
+            disabled: false,
+            markdown_only: false,
+            prompt_only: true,
+            run_on_edit: false,
+            substitute_regex: 0,
+            min_depth: None,
+            max_depth: None,
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn enforces_ephemerality_depth_and_edit_gates() {
+        let mut s = sample_script("/foo/g", "bar");
+        s.min_depth = Some(1);
+        s.max_depth = Some(3);
+
+        assert!(!is_regex_script_active(
+            &s,
+            RegexExecutionOptions {
+                placement: Some(RegexPlacement::AiOutput),
+                is_prompt: false,
+                is_markdown: false,
+                is_edit: false,
+                depth: Some(2),
+            }
+        ));
+        assert!(is_regex_script_active(
+            &s,
+            RegexExecutionOptions {
+                placement: Some(RegexPlacement::AiOutput),
+                is_prompt: true,
+                is_markdown: false,
+                is_edit: false,
+                depth: Some(2),
+            }
+        ));
+        assert!(!is_regex_script_active(
+            &s,
+            RegexExecutionOptions {
+                placement: Some(RegexPlacement::AiOutput),
+                is_prompt: true,
+                is_markdown: false,
+                is_edit: false,
+                depth: Some(0),
+            }
+        ));
+        assert!(!is_regex_script_active(
+            &s,
+            RegexExecutionOptions {
+                placement: Some(RegexPlacement::AiOutput),
+                is_prompt: true,
+                is_markdown: false,
+                is_edit: true,
+                depth: Some(2),
+            }
+        ));
+    }
+
+    #[test]
+    fn supports_lookahead_match_placeholder_trim_and_escaped_macro_find() {
+        let macros = MacroEngine::from_compile_inputs(MacroCompileInputs {
+            char_name: "Alice (v2)".to_string(),
+            user_name: "Bob".to_string(),
+            ..Default::default()
+        });
+
+        // Lookahead (fancy-regex) + {{match}} + trim_strings
+        let mut s1 = sample_script("/(?<=\\[)([^\\]]+)(?=\\])/g", "<tag>{{match}}</tag>");
+        s1.trim_strings = vec!["!".to_string()];
+        let out = apply_regex_scripts(
+            &[s1],
+            "Status: [HP!100]",
+            RegexExecutionOptions {
+                placement: Some(RegexPlacement::AiOutput),
+                is_prompt: true,
+                ..Default::default()
+            },
+            Some(&macros),
+        )
+        .expect("apply");
+        assert_eq!(out, "Status: [<tag>HP100</tag>]");
+
+        // Escaped macro in find_regex so `(v2)` does not act as a capturing group
+        let mut s2 = sample_script("/{{char}}/g", "{{user}}");
+        s2.substitute_regex = SubstituteFindRegex::Escaped as u8;
+        let out2 = run_regex_script(&s2, "Hello Alice (v2)!", Some(&macros)).expect("escaped");
+        assert_eq!(out2, "Hello Bob!");
+    }
+}

@@ -10,6 +10,7 @@ use tokio::sync::Semaphore;
 use crate::app::{AppServices, StartupProfile};
 use tt_adapter_external_import::{HttpExternalImportDownloader, SiteImportContentResolver};
 use tt_adapter_mcp::RmcpMcpGateway;
+use tt_adapter_prompt_template::QuickJsPromptTemplateEvaluator;
 use tt_adapter_storage_core::file_system::DataDirectory;
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_userdata::PngCharacterCardEmbedder;
@@ -41,14 +42,17 @@ use tt_application::services::image_metadata_service::ImageMetadataService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
 use tt_application::services::preset_service::PresetService;
+use tt_application::services::prompt_template_service::PromptTemplateService;
 use tt_application::services::provider_metadata_service::ProviderMetadataService;
 use tt_application::services::quick_reply_service::QuickReplyService;
+use tt_application::services::regex_service::RegexService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::{HttpClientPoolRuntime, SettingsService};
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
 use tt_application::services::stable_diffusion_service::StableDiffusionService;
+use tt_application::services::tavern_helper_service::TavernHelperService;
 use tt_application::services::text_completion_service::TextCompletionService;
 use tt_application::services::theme_service::ThemeService;
 use tt_application::services::tokenization_service::TokenizationService;
@@ -229,9 +233,24 @@ pub(super) async fn build(
         database_service.clone(),
         tokenization_service.clone(),
     ));
+    let regex_service = Arc::new(RegexService::new(
+        repositories.settings_repository.clone(),
+        repositories.character_repository.clone(),
+        repositories.preset_repository.clone(),
+    ));
+    let prompt_template_service = Arc::new(PromptTemplateService::new(
+        Arc::new(QuickJsPromptTemplateEvaluator::new()),
+        chat_state_service.clone(),
+        repositories.world_info_repository.clone(),
+        repositories.character_repository.clone(),
+        repositories.chat_repository.clone(),
+        repositories.group_chat_repository.clone(),
+    ));
     let context_compiler_service = Arc::new(ContextCompilerService::new(
         world_info_engine_service.clone(),
         chat_state_service.clone(),
+        prompt_template_service.clone(),
+        regex_service.clone(),
         repositories.character_repository.clone(),
         repositories.chat_repository.clone(),
         repositories.group_chat_repository.clone(),
@@ -250,6 +269,7 @@ pub(super) async fn build(
             context_compiler_service: context_compiler_service.clone(),
             world_info_engine_service: world_info_engine_service.clone(),
             chat_state_service: chat_state_service.clone(),
+            prompt_template_service: prompt_template_service.clone(),
             mcp_service: mcp_service.clone(),
             tokenization_service: tokenization_service.clone(),
             workspace_shell: Arc::new(WorkspaceShellEngine),
@@ -284,6 +304,21 @@ pub(super) async fn build(
     let chat_commit_service = Arc::new(ChatCommitService::new(
         repositories.chat_commit_repository.clone(),
         chat_history_coordinator.clone(),
+    ));
+    let tavern_helper_service = Arc::new(TavernHelperService::new(
+        chat_state_service.clone(),
+        world_info_engine_service.clone(),
+        repositories.world_info_repository.clone(),
+        repositories.chat_repository.clone(),
+        repositories.group_chat_repository.clone(),
+        chat_commit_service.clone(),
+        repositories.character_repository.clone(),
+        repositories.preset_repository.clone(),
+        regex_service.clone(),
+        context_compiler_service.clone(),
+        chat_completion_service.clone(),
+        generation_runtime.clone(),
+        llm_connection_service.clone(),
     ));
 
     let group_service = Arc::new(GroupService::new(
@@ -371,6 +406,9 @@ pub(super) async fn build(
         agent_runtime_service: agent_services.agent_runtime_service,
         chat_state_service,
         context_compiler_service,
+        prompt_template_service,
+        regex_service,
+        tavern_helper_service,
         embedding_service,
         world_info_engine_service,
         generation_runtime,

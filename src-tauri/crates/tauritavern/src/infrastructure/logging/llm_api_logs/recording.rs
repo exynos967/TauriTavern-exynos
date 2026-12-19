@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
-use tt_contracts::observability::LlmApiRawKindDto;
+use tt_contracts::observability::{LlmApiRawKindDto, PromptProvenanceDto};
 use tt_domain::errors::DomainError;
 use tt_ports::generation_stream::GenerationStreamSender;
 
@@ -23,6 +23,7 @@ pub(super) struct GenerationLog<'a> {
     store: Arc<LlmApiLogStore>,
     request: LoggedRequest<'a>,
     stream: bool,
+    provenance: Option<PromptProvenanceDto>,
     started: Instant,
     started_at_ms: i64,
 }
@@ -32,11 +33,13 @@ impl<'a> GenerationLog<'a> {
         store: Arc<LlmApiLogStore>,
         request: LoggedRequest<'a>,
         stream: bool,
+        provenance: Option<PromptProvenanceDto>,
     ) -> Self {
         Self {
             store,
             request,
             stream,
+            provenance,
             started: Instant::now(),
             started_at_ms: chrono::Utc::now().timestamp_millis(),
         }
@@ -158,6 +161,7 @@ impl<'a> GenerationLog<'a> {
             error_message: error.map(ToString::to_string),
             response_raw_kind,
             http: self.request.http.clone(),
+            provenance: self.provenance.clone(),
         }
     }
 }
