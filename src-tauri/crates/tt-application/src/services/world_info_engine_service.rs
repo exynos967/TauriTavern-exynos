@@ -520,6 +520,131 @@ impl WorldInfoEngineService {
         Ok(())
     }
 
+    async fn query_vector_books(
+        &self,
+        books: &[String],
+        local_model: LocalEmbeddingModel,
+        query_text: &str,
+        top_k: usize,
+        min_score: f32,
+    ) -> Result<Vec<(String, i64, f32)>, ApplicationError> {
+        let ctx = EmbeddingSourceContext::local_default(local_model);
+        let mut indexed_books = Vec::new();
+        for book in books {
+            let collection = vector_collection_id(book);
+            let scope = ctx.scope(&collection);
+            match self.vector_repository.list_hashes(&scope).await {
+                Ok(hashes) if !hashes.is_empty() => {
+                    indexed_books.push((book.clone(), collection, scope));
+                }
+                Ok(_) | Err(DomainError::NotFound(_)) => {}
+                Err(err) => {
+                    return Err(ApplicationError::InternalError(format!(
+                        "WorldInfo vector index hash lookup failed for book `{book}` (collection `{collection}`): {err}"
+                    )));
+                }
+            }
+        }
+        if indexed_books.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut vecs = self
+            .embedding_service
+            .embed_local(local_model, vec![query_text.to_owned()], true)
+            .await
+            .map_err(|err| {
+                ApplicationError::InternalError(format!(
+                    "WorldInfo vector embedding failed for books {:?}: {err}",
+                    books
+                ))
+            })?;
+        let Some(query_vec) = vecs.pop() else {
+            return Err(ApplicationError::InternalError(format!(
+                "WorldInfo vector embedding returned empty batch for books {:?}",
+                books
+            )));
+        };
+
+        let mut all_matches = Vec::<(String, i64, f32)>::new();
+        for (book, collection, scope) in indexed_books {
+            let found = match self
+                .vector_repository
+                .query(&scope, query_vec.clone(), top_k)
+                .await
+            {
+                Ok(matches) => matches,
+                Err(DomainError::NotFound(_)) => continue,
+                Err(err) => {
+                    return Err(ApplicationError::InternalError(format!(
+                        "WorldInfo vector query failed for book `{book}` (collection `{collection}`): {err}"
+                    )));
+                }
+            };
+            for m in found {
+                if m.score >= min_score {
+                    all_matches.push((book.clone(), m.metadata.index, m.score));
+                }
+            }
+        }
+        all_matches.sort_by(|a, b| b.2.total_cmp(&a.2));
+        Ok(all_matches)
+    }
+
+    async fn expand_graph_neighbors(
+        &self,
+        seeds: &[(String, i64, u64)],
+        max_depth: usize,
+        min_edge_weight: f32,
+    ) -> Result<Vec<(u64, f32)>, ApplicationError> {
+        self.ensure_worldinfo_graph_open().await.map_err(|err| {
+            ApplicationError::InternalError(format!(
+                "WorldInfo graph open failed for namespace `{WORLDINFO_GRAPH_NAMESPACE}`: {err}"
+            ))
+        })?;
+        let mut weights = HashMap::<u64, f32>::new();
+        for (book, uid, seed_node) in seeds {
+            let op = DatabaseOperation::Subgraph {
+                id: *seed_node,
+                max_depth: Some(max_depth),
+                labels: Some(vec![
+                    "mentions".to_string(),
+                    "shared_key".to_string(),
+                    "same_group".to_string(),
+                ]),
+                direction: Some(Direction::Both),
+            };
+            match self.execute_graph_op(op).await {
+                Ok(DatabaseResponse::Subgraph(sub)) => {
+                    for edge in sub.edges {
+                        if edge.weight < min_edge_weight {
+                            continue;
+                        }
+                        for neighbor_id in [edge.source_id, edge.target_id] {
+                            if neighbor_id != *seed_node {
+                                *weights.entry(neighbor_id).or_insert(0.0) += edge.weight;
+                            }
+                        }
+                    }
+                }
+                Err(ApplicationError::NotFound(_)) => {
+                    // Unindexed graph node for this seed is a valid empty neighborhood.
+                }
+                Ok(other) => {
+                    return Err(ApplicationError::InternalError(format!(
+                        "WorldInfo graph subgraph returned unexpected response for `{WORLDINFO_GRAPH_NAMESPACE}` node {seed_node} ({book}#{uid}): {other:?}"
+                    )));
+                }
+                Err(err) => {
+                    return Err(ApplicationError::InternalError(format!(
+                        "WorldInfo graph subgraph failed for `{WORLDINFO_GRAPH_NAMESPACE}` node {seed_node} ({book}#{uid}): {err}"
+                    )));
+                }
+            }
+        }
+        Ok(weights.into_iter().collect())
+    }
+
     async fn execute_graph_op(
         &self,
         operation: DatabaseOperation,
@@ -660,34 +785,29 @@ impl WorldInfoEngineService {
         // ---------------------------------------------------------------------
         let mut rrf_scores = HashMap::<usize, f32>::new();
         if request.enable_fts && !query_text.is_empty() {
-            match self
+            let fts_hits = self
                 .world_info_repository
                 .search_entries_fts(&query_text, Some(&unique_book_names), false, 30)
                 .await
-            {
-                Ok(fts_hits) => {
-                    for (rank, hit) in fts_hits.into_iter().enumerate() {
-                        if let Some(&idx) =
-                            index_by_key.get(&(hit.entry.book_name.clone(), hit.entry.uid))
-                        {
-                            *rrf_scores.entry(idx).or_insert(0.0) +=
-                                1.0 / (RRF_K + (rank + 1) as f32);
-                            push_unique_source(
-                                &mut sources_by_idx,
-                                idx,
-                                WorldInfoRecallSource::Fts5,
-                            );
-                            raw_score_by_idx
-                                .entry(idx)
-                                .and_modify(|s| *s = s.max(hit.rank))
-                                .or_insert(hit.rank);
-                            if seed_indices.len() < 12 && !seed_indices.contains(&idx) {
-                                seed_indices.push(idx);
-                            }
-                        }
+                .map_err(|err| {
+                    ApplicationError::InternalError(format!(
+                        "WorldInfo FTS5 recall failed for books {:?}: {err}",
+                        unique_book_names
+                    ))
+                })?;
+            for (rank, hit) in fts_hits.into_iter().enumerate() {
+                if let Some(&idx) = index_by_key.get(&(hit.entry.book_name.clone(), hit.entry.uid))
+                {
+                    *rrf_scores.entry(idx).or_insert(0.0) += 1.0 / (RRF_K + (rank + 1) as f32);
+                    push_unique_source(&mut sources_by_idx, idx, WorldInfoRecallSource::Fts5);
+                    raw_score_by_idx
+                        .entry(idx)
+                        .and_modify(|s| *s = s.max(hit.rank))
+                        .or_insert(hit.rank);
+                    if seed_indices.len() < 12 && !seed_indices.contains(&idx) {
+                        seed_indices.push(idx);
                     }
                 }
-                Err(err) => diagnostics.push(format!("WorldInfo FTS5 recall failed: {err}")),
             }
         }
 
@@ -695,77 +815,30 @@ impl WorldInfoEngineService {
         // Path 3: Isolated Vector Semantic Search (`worldinfo-v1.redb`)
         // ---------------------------------------------------------------------
         if request.enable_vector && !query_text.is_empty() && request.vector_top_k > 0 {
-            let ctx = EmbeddingSourceContext::local_default(request.local_embedding_model);
-            // Only compute query embedding if at least one active book has vector hashes indexed.
-            let mut indexed_books = Vec::new();
-            for book in &unique_book_names {
-                let scope = ctx.scope(&vector_collection_id(book));
-                if let Ok(hashes) = self.vector_repository.list_hashes(&scope).await
-                    && !hashes.is_empty()
-                {
-                    indexed_books.push((book.clone(), scope));
+            let vector_hits = self
+                .query_vector_books(
+                    &unique_book_names,
+                    request.local_embedding_model,
+                    &query_text,
+                    request.vector_top_k,
+                    request.vector_threshold,
+                )
+                .await?;
+            let mut all_matches = Vec::<(usize, f32)>::new();
+            for (book, uid, score) in vector_hits {
+                if let Some(&idx) = index_by_key.get(&(book, uid)) {
+                    all_matches.push((idx, score));
                 }
             }
-            if !indexed_books.is_empty() {
-                match self
-                    .embedding_service
-                    .embed_local(
-                        request.local_embedding_model,
-                        vec![query_text.clone()],
-                        true,
-                    )
-                    .await
-                {
-                    Ok(mut vecs) => {
-                        if let Some(query_vec) = vecs.pop() {
-                            let mut all_matches = Vec::<(usize, f32)>::new();
-                            for (book, scope) in indexed_books {
-                                match self
-                                    .vector_repository
-                                    .query(&scope, query_vec.clone(), request.vector_top_k)
-                                    .await
-                                {
-                                    Ok(matches) => {
-                                        for m in matches {
-                                            if m.score < request.vector_threshold {
-                                                continue;
-                                            }
-                                            if let Some(&idx) =
-                                                index_by_key.get(&(book.clone(), m.metadata.index))
-                                            {
-                                                all_matches.push((idx, m.score));
-                                            }
-                                        }
-                                    }
-                                    Err(err) => diagnostics.push(format!(
-                                        "WorldInfo vector query for '{book}' skipped: {err}"
-                                    )),
-                                }
-                            }
-                            all_matches.sort_by(|a, b| b.1.total_cmp(&a.1));
-                            for (rank, (idx, score)) in all_matches.into_iter().enumerate() {
-                                *rrf_scores.entry(idx).or_insert(0.0) +=
-                                    1.2 / (RRF_K + (rank + 1) as f32);
-                                push_unique_source(
-                                    &mut sources_by_idx,
-                                    idx,
-                                    WorldInfoRecallSource::Vector,
-                                );
-                                raw_score_by_idx
-                                    .entry(idx)
-                                    .and_modify(|s| *s = s.max(score))
-                                    .or_insert(score);
-                                if seed_indices.len() < 12 && !seed_indices.contains(&idx) {
-                                    seed_indices.push(idx);
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        diagnostics.push(format!(
-                            "WorldInfo vector recall degraded (embedding unavailable): {err}"
-                        ));
-                    }
+            for (rank, (idx, score)) in all_matches.into_iter().enumerate() {
+                *rrf_scores.entry(idx).or_insert(0.0) += 1.2 / (RRF_K + (rank + 1) as f32);
+                push_unique_source(&mut sources_by_idx, idx, WorldInfoRecallSource::Vector);
+                raw_score_by_idx
+                    .entry(idx)
+                    .and_modify(|s| *s = s.max(score))
+                    .or_insert(score);
+                if seed_indices.len() < 12 && !seed_indices.contains(&idx) {
+                    seed_indices.push(idx);
                 }
             }
         }
@@ -774,58 +847,42 @@ impl WorldInfoEngineService {
         // Path 4: TriviumDB Entity-Relation Multi-Hop Expansion (`tt_worldinfo_graph`)
         // ---------------------------------------------------------------------
         if request.enable_graph && !seed_indices.is_empty() && request.graph_max_depth > 0 {
-            match self.ensure_worldinfo_graph_open().await {
-                Ok(()) => {
-                    let mut graph_scores = HashMap::<usize, f32>::new();
-                    for &seed_idx in seed_indices.iter().take(8) {
-                        let seed_entry = &candidates[seed_idx].entry;
-                        let seed_node = entry_graph_node_id(&seed_entry.book_name, seed_entry.uid);
-                        let op = DatabaseOperation::Subgraph {
-                            id: seed_node,
-                            max_depth: Some(request.graph_max_depth.clamp(1, 2)),
-                            labels: Some(vec![
-                                "mentions".to_string(),
-                                "shared_key".to_string(),
-                                "same_group".to_string(),
-                            ]),
-                            direction: Some(Direction::Both),
-                        };
-                        if let Ok(DatabaseResponse::Subgraph(sub)) = self.execute_graph_op(op).await
-                        {
-                            for edge in sub.edges {
-                                if edge.weight < request.graph_min_edge_weight {
-                                    continue;
-                                }
-                                for neighbor_id in [edge.source_id, edge.target_id] {
-                                    if neighbor_id == seed_node {
-                                        continue;
-                                    }
-                                    if let Some(&nbr_idx) = index_by_graph_id.get(&neighbor_id) {
-                                        if candidates[nbr_idx].entry.disabled {
-                                            continue;
-                                        }
-                                        *graph_scores.entry(nbr_idx).or_insert(0.0) += edge.weight;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let mut graph_ranked: Vec<(usize, f32)> = graph_scores.into_iter().collect();
-                    graph_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    for (rank, (idx, score)) in graph_ranked.into_iter().take(20).enumerate() {
-                        *rrf_scores.entry(idx).or_insert(0.0) += 0.9 / (RRF_K + (rank + 1) as f32);
-                        push_unique_source(&mut sources_by_idx, idx, WorldInfoRecallSource::Graph);
-                        raw_score_by_idx
-                            .entry(idx)
-                            .and_modify(|s| *s = s.max(score))
-                            .or_insert(score);
-                    }
+            let graph_seeds: Vec<(String, i64, u64)> = seed_indices
+                .iter()
+                .take(8)
+                .map(|&seed_idx| {
+                    let seed_entry = &candidates[seed_idx].entry;
+                    (
+                        seed_entry.book_name.clone(),
+                        seed_entry.uid,
+                        entry_graph_node_id(&seed_entry.book_name, seed_entry.uid),
+                    )
+                })
+                .collect();
+            let neighbor_weights = self
+                .expand_graph_neighbors(
+                    &graph_seeds,
+                    request.graph_max_depth.clamp(1, 2),
+                    request.graph_min_edge_weight,
+                )
+                .await?;
+            let mut graph_scores = HashMap::<usize, f32>::new();
+            for (neighbor_id, weight) in neighbor_weights {
+                if let Some(&nbr_idx) = index_by_graph_id.get(&neighbor_id)
+                    && !candidates[nbr_idx].entry.disabled
+                {
+                    *graph_scores.entry(nbr_idx).or_insert(0.0) += weight;
                 }
-                Err(err) => {
-                    diagnostics.push(format!(
-                        "WorldInfo graph recall degraded (tt_worldinfo_graph unavailable): {err}"
-                    ));
-                }
+            }
+            let mut graph_ranked: Vec<(usize, f32)> = graph_scores.into_iter().collect();
+            graph_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (rank, (idx, score)) in graph_ranked.into_iter().take(20).enumerate() {
+                *rrf_scores.entry(idx).or_insert(0.0) += 0.9 / (RRF_K + (rank + 1) as f32);
+                push_unique_source(&mut sources_by_idx, idx, WorldInfoRecallSource::Graph);
+                raw_score_by_idx
+                    .entry(idx)
+                    .and_modify(|s| *s = s.max(score))
+                    .or_insert(score);
             }
         }
 
@@ -1271,7 +1328,7 @@ impl WorldInfoEngineService {
 
         let mut scores = HashMap::<usize, f32>::new();
         let mut sources = HashMap::<usize, Vec<WorldInfoRecallSource>>::new();
-        let mut diagnostics = Vec::<String>::new();
+        let diagnostics = Vec::<String>::new();
         let mut seeds = Vec::<usize>::new();
 
         // 1. Keyword mode (exact key / comment / content match).
@@ -1311,113 +1368,69 @@ impl WorldInfoEngineService {
 
         // 2. FTS5 mode.
         if active_modes.contains(&WorldInfoSearchMode::Fts) {
-            match self
+            let hits = self
                 .world_info_repository
                 .search_entries_fts(query, Some(&target_books), false, top_k * 2)
                 .await
-            {
-                Ok(hits) => {
-                    for (rank, h) in hits.into_iter().enumerate() {
-                        if let Some(&idx) = by_key.get(&(h.entry.book_name, h.entry.uid)) {
-                            *scores.entry(idx).or_insert(0.0) += 1.2 / (RRF_K + (rank + 1) as f32);
-                            push_unique_source(&mut sources, idx, WorldInfoRecallSource::Fts5);
-                            if seeds.len() < 8 && !seeds.contains(&idx) {
-                                seeds.push(idx);
-                            }
-                        }
+                .map_err(|err| {
+                    ApplicationError::InternalError(format!(
+                        "WorldInfo FTS5 search failed for books {:?}: {err}",
+                        target_books
+                    ))
+                })?;
+            for (rank, h) in hits.into_iter().enumerate() {
+                if let Some(&idx) = by_key.get(&(h.entry.book_name, h.entry.uid)) {
+                    *scores.entry(idx).or_insert(0.0) += 1.2 / (RRF_K + (rank + 1) as f32);
+                    push_unique_source(&mut sources, idx, WorldInfoRecallSource::Fts5);
+                    if seeds.len() < 8 && !seeds.contains(&idx) {
+                        seeds.push(idx);
                     }
                 }
-                Err(err) => diagnostics.push(format!("FTS5 search error: {err}")),
             }
         }
 
         // 3. Vector mode (`worldinfo-v1.redb`).
         if active_modes.contains(&WorldInfoSearchMode::Vector) {
-            let ctx = EmbeddingSourceContext::local_default(local_model);
-            let mut indexed = Vec::new();
-            for book in &target_books {
-                let scope = ctx.scope(&vector_collection_id(book));
-                if let Ok(hashes) = self.vector_repository.list_hashes(&scope).await
-                    && !hashes.is_empty()
-                {
-                    indexed.push((book.clone(), scope));
+            let vector_hits = self
+                .query_vector_books(&target_books, local_model, query, top_k, f32::NEG_INFINITY)
+                .await?;
+            let mut matches = Vec::<(usize, f32)>::new();
+            for (book, uid, score) in vector_hits {
+                if let Some(&idx) = by_key.get(&(book, uid)) {
+                    matches.push((idx, score));
                 }
             }
-            if !indexed.is_empty() {
-                match self
-                    .embedding_service
-                    .embed_local(local_model, vec![query.to_owned()], true)
-                    .await
-                {
-                    Ok(mut vecs) => {
-                        if let Some(qvec) = vecs.pop() {
-                            let mut matches = Vec::<(usize, f32)>::new();
-                            for (book, scope) in indexed {
-                                if let Ok(found) = self
-                                    .vector_repository
-                                    .query(&scope, qvec.clone(), top_k)
-                                    .await
-                                {
-                                    for m in found {
-                                        if let Some(&idx) =
-                                            by_key.get(&(book.clone(), m.metadata.index))
-                                        {
-                                            matches.push((idx, m.score));
-                                        }
-                                    }
-                                }
-                            }
-                            matches.sort_by(|a, b| b.1.total_cmp(&a.1));
-                            for (rank, (idx, _)) in matches.into_iter().take(top_k * 2).enumerate()
-                            {
-                                *scores.entry(idx).or_insert(0.0) +=
-                                    1.2 / (RRF_K + (rank + 1) as f32);
-                                push_unique_source(
-                                    &mut sources,
-                                    idx,
-                                    WorldInfoRecallSource::Vector,
-                                );
-                                if seeds.len() < 8 && !seeds.contains(&idx) {
-                                    seeds.push(idx);
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => diagnostics.push(format!("Vector search degraded: {err}")),
+            for (rank, (idx, _)) in matches.into_iter().take(top_k * 2).enumerate() {
+                *scores.entry(idx).or_insert(0.0) += 1.2 / (RRF_K + (rank + 1) as f32);
+                push_unique_source(&mut sources, idx, WorldInfoRecallSource::Vector);
+                if seeds.len() < 8 && !seeds.contains(&idx) {
+                    seeds.push(idx);
                 }
             }
         }
 
         // 4. Graph expansion mode (`tt_worldinfo_graph`).
-        if active_modes.contains(&WorldInfoSearchMode::Graph)
-            && !seeds.is_empty()
-            && self.ensure_worldinfo_graph_open().await.is_ok()
-        {
+        if active_modes.contains(&WorldInfoSearchMode::Graph) && !seeds.is_empty() {
+            let graph_seeds: Vec<(String, i64, u64)> = seeds
+                .iter()
+                .map(|&seed_idx| {
+                    let seed = &entries[seed_idx];
+                    (
+                        seed.book_name.clone(),
+                        seed.uid,
+                        entry_graph_node_id(&seed.book_name, seed.uid),
+                    )
+                })
+                .collect();
+            let neighbor_weights = self
+                .expand_graph_neighbors(&graph_seeds, 1, f32::NEG_INFINITY)
+                .await?;
             let mut graph_scores = HashMap::<usize, f32>::new();
-            for &seed_idx in &seeds {
-                let seed = &entries[seed_idx];
-                let sid = entry_graph_node_id(&seed.book_name, seed.uid);
-                let op = DatabaseOperation::Subgraph {
-                    id: sid,
-                    max_depth: Some(1),
-                    labels: Some(vec![
-                        "mentions".to_string(),
-                        "shared_key".to_string(),
-                        "same_group".to_string(),
-                    ]),
-                    direction: Some(Direction::Both),
-                };
-                if let Ok(DatabaseResponse::Subgraph(sub)) = self.execute_graph_op(op).await {
-                    for edge in sub.edges {
-                        for nid in [edge.source_id, edge.target_id] {
-                            if nid != sid
-                                && let Some(&nidx) = by_graph.get(&nid)
-                                && !entries[nidx].disabled
-                            {
-                                *graph_scores.entry(nidx).or_insert(0.0) += edge.weight;
-                            }
-                        }
-                    }
+            for (nid, weight) in neighbor_weights {
+                if let Some(&nidx) = by_graph.get(&nid)
+                    && !entries[nidx].disabled
+                {
+                    *graph_scores.entry(nidx).or_insert(0.0) += weight;
                 }
             }
             let mut ranked: Vec<(usize, f32)> = graph_scores.into_iter().collect();

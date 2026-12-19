@@ -772,7 +772,7 @@ impl TavernHelperService {
                 });
         }
 
-        let mut dto = compiled.to_chat_completion_request_dto(config.should_stream);
+        let mut dto = compiled.to_chat_completion_request_dto(config.should_stream)?;
         if !dto.payload.contains_key("chat_completion_source") {
             dto.payload.insert(
                 "chat_completion_source".to_string(),

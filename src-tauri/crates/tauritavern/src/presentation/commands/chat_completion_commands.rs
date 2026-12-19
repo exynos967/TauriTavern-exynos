@@ -216,10 +216,15 @@ pub async fn compile_chat_context_preview(
         .compile_chat_context(into_compile_request(dto, true))
         .await
         .map_err(map_command_error("Failed to compile chat context preview"))?;
+    let request_dto = compiled
+        .to_chat_completion_request_dto(false)
+        .map_err(map_command_error(
+            "Failed to build chat completion preview request",
+        ))?;
     let request = app_state
         .services
         .chat_completion_service
-        .preview_request(compiled.to_chat_completion_request_dto(false))
+        .preview_request(request_dto)
         .await?;
 
     let mut preview = dev_observability::preview_chat_completion_request(request);
@@ -244,7 +249,9 @@ pub async fn compile_and_generate_chat_completion(
         .compile_chat_context(into_compile_request(dto, false))
         .await
         .map_err(map_command_error("Failed to compile chat context"))?;
-    let generate_dto = compiled.to_chat_completion_request_dto(false);
+    let generate_dto = compiled
+        .to_chat_completion_request_dto(false)
+        .map_err(map_command_error("Failed to build chat completion request"))?;
 
     let request = app_state
         .services
@@ -303,7 +310,11 @@ pub async fn compile_and_start_chat_completion_stream(
         .compile_chat_context(into_compile_request(dto, false))
         .await
         .map_err(map_command_error("Failed to compile chat context"))?;
-    let generate_dto = compiled.to_chat_completion_request_dto(true);
+    let generate_dto = compiled
+        .to_chat_completion_request_dto(true)
+        .map_err(map_command_error(
+            "Failed to build chat completion stream request",
+        ))?;
 
     let endpoint = app_state
         .services

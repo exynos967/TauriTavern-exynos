@@ -662,7 +662,9 @@ async fn context_compiler_provenance_persists_in_llm_api_log_and_strips_wire_fie
         .await
         .expect("compile_chat_context succeeds");
 
-    let mut req_dto = compiled.to_chat_completion_request_dto(false);
+    let mut req_dto = compiled
+        .to_chat_completion_request_dto(false)
+        .expect("build chat completion request dto with provenance");
     assert!(
         req_dto.payload.contains_key("_tauritavern_provenance"),
         "compiled request DTO should carry internal _tauritavern_provenance before preparation"
@@ -2170,4 +2172,400 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
             && side_effect_corrupt.to_string().contains("card png corrupt"),
         "expected CorruptChar locator + error, got: {side_effect_corrupt}"
     );
+}
+
+#[tokio::test]
+async fn context_compiler_and_worldinfo_fail_fast_on_preset_tool_id_and_recall_errors() {
+    use tt_application::services::world_info_engine_service::WorldInfoActivationRequest;
+    use tt_contracts::database::{DatabaseRequest, DatabaseResponse};
+    use tt_contracts::world_info::WorldInfoSearchMode;
+    use tt_domain::macro_engine::MacroEngine;
+    use tt_domain::models::world_info::matcher::GreenLightScanContext;
+    use tt_ports::database::DatabaseBackend;
+    use tt_ports::repositories::settings_repository::SettingsRepository;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingModel, VectorMatch, VectorRecord, VectorRepository, VectorScope,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let char_name = "Alice";
+    let chat_file = "strict_compile.jsonl";
+    save_test_chat(
+        &fixture.chat_repository,
+        char_name,
+        chat_file,
+        vec![ChatMessage::user("Traveler", "Hello world")],
+    )
+    .await;
+
+    let make_compile_req = |file: &str| CompileChatContextRequest {
+        chat_ref: AgentChatRef::Character {
+            character_id: char_name.to_string(),
+            file_name: file.to_string(),
+        },
+        stable_chat_id: "stable-strict-compile".to_string(),
+        generation_type: "normal".to_string(),
+        compilation_mode: CompilationMode::Standard,
+        read_only_preview: true,
+        preset_name: None,
+        inline_preset: None,
+        connection_ref: None,
+        model_id: None,
+        user_name: Some("Traveler".to_string()),
+        persona_description: None,
+        extra_world_books: Vec::new(),
+        agent_system_prompt: None,
+        agent_task_prompt: None,
+        cache_scope_suffix: None,
+        up_to_message_count: None,
+        world_info_budget_pct: None,
+        world_info_hard_token_cap: Some(512),
+        include_world_info: false,
+    };
+
+    // 1a. Missing named active preset configured in user settings fails fast instead of falling back to Default.
+    fixture
+        .settings_repository
+        .save_user_settings(user_settings(json!({
+            "oai_settings": { "preset_settings_openai": "MissingActivePreset" }
+        })))
+        .await
+        .expect("save missing active preset setting");
+    let missing_preset_err = fixture
+        .context_compiler
+        .compile_chat_context(make_compile_req(chat_file))
+        .await
+        .expect_err("missing active preset must fail fast");
+    assert!(
+        missing_preset_err
+            .to_string()
+            .contains("MissingActivePreset"),
+        "expected MissingActivePreset locator, got: {missing_preset_err}"
+    );
+
+    // 1b. Invalid active preset setting type fails fast instead of falling back to Default.
+    fixture
+        .settings_repository
+        .save_user_settings(user_settings(json!({
+            "oai_settings": { "preset_settings_openai": 12345 }
+        })))
+        .await
+        .expect("save invalid active preset setting type");
+    let invalid_setting_err = fixture
+        .context_compiler
+        .compile_chat_context(make_compile_req(chat_file))
+        .await
+        .expect_err("non-string preset_settings_openai must fail fast");
+    assert!(
+        invalid_setting_err
+            .to_string()
+            .contains("preset_settings_openai"),
+        "expected setting key locator, got: {invalid_setting_err}"
+    );
+
+    // 1c. Corrupt preset document fails fast instead of falling back to Default.
+    fixture
+        .preset_repository
+        .save_preset(
+            "BrokenPreset",
+            &PresetType::OpenAI,
+            JsonDocument::parse(br#"{"prompts": "not-an-array"}"#)
+                .expect("parse invalid preset json doc"),
+        )
+        .await
+        .expect("save corrupt preset doc");
+    fixture
+        .settings_repository
+        .save_user_settings(user_settings(json!({
+            "oai_settings": { "preset_settings_openai": "BrokenPreset" }
+        })))
+        .await
+        .expect("select BrokenPreset");
+    let corrupt_preset_err = fixture
+        .context_compiler
+        .compile_chat_context(make_compile_req(chat_file))
+        .await
+        .expect_err("corrupt active preset document must fail fast");
+    assert!(
+        corrupt_preset_err.to_string().contains("BrokenPreset"),
+        "expected BrokenPreset locator, got: {corrupt_preset_err}"
+    );
+
+    // 1d. Explicit "Default" active preset with no stored file legitimately uses built-in Default.
+    fixture
+        .settings_repository
+        .save_user_settings(user_settings(json!({
+            "oai_settings": { "preset_settings_openai": "Default" }
+        })))
+        .await
+        .expect("select Default preset");
+    fixture
+        .context_compiler
+        .compile_chat_context(make_compile_req(chat_file))
+        .await
+        .expect("Default preset allowed");
+
+    // 2a. Tool result missing tool_call_id fails fast with exact chat locator and index.
+    let bad_tool_res_file = "bad_tool_res.jsonl";
+    let mut bad_tool_msg = ChatMessage::character(char_name, "tool output");
+    bad_tool_msg
+        .additional
+        .insert("role".to_string(), json!("tool"));
+    bad_tool_msg.is_system = true;
+    save_test_chat(
+        &fixture.chat_repository,
+        char_name,
+        bad_tool_res_file,
+        vec![ChatMessage::user("Traveler", "run tool"), bad_tool_msg],
+    )
+    .await;
+    let missing_call_id_err = fixture
+        .context_compiler
+        .compile_chat_context(make_compile_req(bad_tool_res_file))
+        .await
+        .expect_err("tool result missing tool_call_id must fail fast");
+    let missing_call_id_str = missing_call_id_err.to_string();
+    assert!(
+        missing_call_id_str.contains("tool_call_id")
+            && missing_call_id_str.contains("index 1")
+            && missing_call_id_str.contains("character:Alice/bad_tool_res.jsonl"),
+        "expected locator and index in missing tool_call_id error, got: {missing_call_id_str}"
+    );
+
+    // 2b. Assistant tool_calls[0] missing id fails fast with exact locator, index, and slot.
+    let bad_tool_call_file = "bad_tool_call.jsonl";
+    let mut bad_asst_msg = ChatMessage::character(char_name, "");
+    bad_asst_msg.additional.insert(
+        "tool_calls".to_string(),
+        json!([{ "type": "function", "function": { "name": "lookup", "arguments": "{}" } }]),
+    );
+    save_test_chat(
+        &fixture.chat_repository,
+        char_name,
+        bad_tool_call_file,
+        vec![bad_asst_msg],
+    )
+    .await;
+    let missing_id_err = fixture
+        .context_compiler
+        .compile_chat_context(make_compile_req(bad_tool_call_file))
+        .await
+        .expect_err("assistant tool_call missing id must fail fast");
+    let missing_id_str = missing_id_err.to_string();
+    assert!(
+        missing_id_str.contains("tool_calls[0]")
+            && missing_id_str.contains("index 0")
+            && missing_id_str.contains("character:Alice/bad_tool_call.jsonl"),
+        "expected locator, index, and tool_calls[0] in error, got: {missing_id_str}"
+    );
+
+    // 3. WorldInfo vector & graph recall errors fail fast with exact book/collection/graph locator.
+    let book = "RecallFaultBook";
+    let mut entry = WorldEntry::new_default(book, 1, 0);
+    entry.keys = vec!["crystal".to_string()];
+    entry.comment = "Crystal Vault".to_string();
+    entry.content = "Ancient crystal lore.".to_string();
+    fixture
+        .world_info_repository
+        .upsert_entry(book, entry)
+        .await
+        .expect("seed world info entry");
+
+    enum VectorFaultMode {
+        FailListHashes,
+        FailQuery,
+        OkEmpty,
+    }
+    struct FaultInjectingVectorRepo(VectorFaultMode);
+
+    #[async_trait]
+    impl VectorRepository for FaultInjectingVectorRepo {
+        async fn list_hashes(&self, _: &VectorScope) -> Result<Vec<i64>, DomainError> {
+            match self.0 {
+                VectorFaultMode::FailListHashes => {
+                    Err(DomainError::InternalError("redb table corrupt".to_string()))
+                }
+                VectorFaultMode::FailQuery => Ok(vec![42]),
+                VectorFaultMode::OkEmpty => Ok(Vec::new()),
+            }
+        }
+        async fn upsert(&self, _: &VectorScope, _: Vec<VectorRecord>) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn delete_hashes(&self, _: &VectorScope, _: &[i64]) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn query(
+            &self,
+            _: &VectorScope,
+            _: Vec<f32>,
+            _: usize,
+        ) -> Result<Vec<VectorMatch>, DomainError> {
+            match self.0 {
+                VectorFaultMode::FailQuery => {
+                    Err(DomainError::Conflict("vector dim mismatch".to_string()))
+                }
+                _ => Ok(Vec::new()),
+            }
+        }
+        async fn purge_collection(&self, _: &str) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn purge_all(&self) -> Result<(), DomainError> {
+            unreachable!()
+        }
+    }
+
+    enum GraphFaultMode {
+        FailSubgraph,
+        NotFoundNode,
+    }
+    struct FaultInjectingGraphBackend(GraphFaultMode);
+
+    #[async_trait]
+    impl DatabaseBackend for FaultInjectingGraphBackend {
+        async fn execute(&self, request: DatabaseRequest) -> Result<DatabaseResponse, DomainError> {
+            match request {
+                DatabaseRequest::Open { .. } => Ok(DatabaseResponse::Unit),
+                DatabaseRequest::Execute { .. } => match self.0 {
+                    GraphFaultMode::FailSubgraph => {
+                        Err(DomainError::InternalError("triviumdb io fault".to_string()))
+                    }
+                    GraphFaultMode::NotFoundNode => {
+                        Err(DomainError::NotFound("node absent".to_string()))
+                    }
+                },
+                _ => Ok(DatabaseResponse::Unit),
+            }
+        }
+    }
+
+    let make_engine = |vec_mode: VectorFaultMode, graph_mode: GraphFaultMode| {
+        let embed_repo = Arc::new(DeterministicTestEmbeddingRepository);
+        let embed_svc = Arc::new(EmbeddingService::new(
+            embed_repo.clone(),
+            embed_repo,
+            Arc::new(SqliteSecretRepository::new(Arc::clone(
+                &fixture.sqlite_library,
+            ))),
+            tt_domain::ios_policy::resolve_ios_policy_activation_report(
+                tt_domain::ios_policy::IosPolicyScope::Ignored,
+                None,
+                None,
+            )
+            .expect("ios policy"),
+        ));
+        let tok_svc = Arc::new(TokenizationService::new(Arc::new(
+            MiktikTokenizerRepository::new(
+                temp.path().join("tokenizers"),
+                Arc::new(HttpClientPool::new("test")),
+            ),
+        )));
+        let db_svc = Arc::new(DatabaseService::new(Arc::new(FaultInjectingGraphBackend(
+            graph_mode,
+        ))));
+        WorldInfoEngineService::new(
+            fixture.world_info_repository.clone(),
+            Arc::new(FaultInjectingVectorRepo(vec_mode)),
+            embed_svc,
+            db_svc,
+            tok_svc,
+        )
+    };
+
+    let make_wi_req = |enable_vec: bool, enable_graph: bool| WorldInfoActivationRequest {
+        scoped_books: vec![(WorldBookScope::Global, book.to_string())],
+        scan: GreenLightScanContext {
+            messages: vec!["Tell me about the crystal".to_string()],
+            total_chat_messages: 1,
+            ..Default::default()
+        },
+        enable_fts: true,
+        enable_vector: enable_vec,
+        enable_graph,
+        ..Default::default()
+    };
+
+    let macros = MacroEngine::default();
+
+    // 3a. Vector list_hashes storage failure fails fast in both activate_for_context and search.
+    let list_fail_engine = make_engine(
+        VectorFaultMode::FailListHashes,
+        GraphFaultMode::NotFoundNode,
+    );
+    let err = list_fail_engine
+        .activate_for_context(&make_wi_req(true, false), &macros)
+        .await
+        .expect_err("vector list_hashes error must fail fast in activate_for_context");
+    assert!(
+        err.to_string().contains(book) && err.to_string().contains("redb table corrupt"),
+        "expected book locator + vector error, got: {err}"
+    );
+    let err = list_fail_engine
+        .search(
+            "crystal",
+            Some(&[book.to_string()]),
+            Some(&[WorldInfoSearchMode::Vector]),
+            5,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect_err("vector list_hashes error must fail fast in search");
+    assert!(err.to_string().contains(book) && err.to_string().contains("redb table corrupt"));
+
+    // 3b. Vector query failure fails fast in both activate_for_context and search.
+    let query_fail_engine = make_engine(VectorFaultMode::FailQuery, GraphFaultMode::NotFoundNode);
+    let err = query_fail_engine
+        .activate_for_context(&make_wi_req(true, false), &macros)
+        .await
+        .expect_err("vector query error must fail fast in activate_for_context");
+    assert!(
+        err.to_string().contains(book) && err.to_string().contains("vector dim mismatch"),
+        "expected book locator + query error, got: {err}"
+    );
+    let err = query_fail_engine
+        .search(
+            "crystal",
+            Some(&[book.to_string()]),
+            Some(&[WorldInfoSearchMode::Vector]),
+            5,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect_err("vector query error must fail fast in search");
+    assert!(err.to_string().contains(book) && err.to_string().contains("vector dim mismatch"));
+
+    // 3c. Graph subgraph storage failure fails fast; explicit missing node (NotFound) succeeds cleanly.
+    let graph_fail_engine = make_engine(VectorFaultMode::OkEmpty, GraphFaultMode::FailSubgraph);
+    let err = graph_fail_engine
+        .activate_for_context(&make_wi_req(false, true), &macros)
+        .await
+        .expect_err("graph subgraph error must fail fast in activate_for_context");
+    assert!(
+        err.to_string().contains("tt_worldinfo_graph")
+            && err.to_string().contains("triviumdb io fault"),
+        "expected graph namespace locator + io error, got: {err}"
+    );
+    let err = graph_fail_engine
+        .search(
+            "crystal",
+            Some(&[book.to_string()]),
+            Some(&[WorldInfoSearchMode::Keyword, WorldInfoSearchMode::Graph]),
+            5,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect_err("graph subgraph error must fail fast in search");
+    assert!(
+        err.to_string().contains("tt_worldinfo_graph")
+            && err.to_string().contains("triviumdb io fault")
+    );
+
+    let graph_not_found_engine =
+        make_engine(VectorFaultMode::OkEmpty, GraphFaultMode::NotFoundNode);
+    graph_not_found_engine
+        .activate_for_context(&make_wi_req(true, true), &macros)
+        .await
+        .expect("empty vector index and absent graph node succeed cleanly");
 }

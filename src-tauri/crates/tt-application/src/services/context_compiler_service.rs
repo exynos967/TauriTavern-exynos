@@ -156,7 +156,10 @@ impl CompiledContext {
     /// Converts the compiled 3-segment context into a `ChatCompletionGenerateRequestDto`
     /// carrying session-scoped cache hints (`_tauritavern_cache_*`) and native provenance
     /// (`_tauritavern_provenance`) for `ChatCompletionService`.
-    pub fn to_chat_completion_request_dto(&self, stream: bool) -> ChatCompletionGenerateRequestDto {
+    pub fn to_chat_completion_request_dto(
+        &self,
+        stream: bool,
+    ) -> Result<ChatCompletionGenerateRequestDto, ApplicationError> {
         let mut payload = self.generation_parameters.clone();
         payload.insert("stream".to_string(), Value::Bool(stream));
         payload.insert(
@@ -175,10 +178,14 @@ impl CompiledContext {
             CACHE_HISTORY_END_FIELD.to_string(),
             Value::from(self.history_end_index as u64),
         );
-        if let Ok(provenance_value) = serde_json::to_value(&self.provenance) {
-            payload.insert(PROVENANCE_FIELD.to_string(), provenance_value);
-        }
-        ChatCompletionGenerateRequestDto { payload }
+        let provenance_value = serde_json::to_value(&self.provenance).map_err(|err| {
+            ApplicationError::InternalError(format!(
+                "context_compiler.provenance_serialize_failed: failed to serialize prompt provenance for scope `{}`: {err}",
+                self.cache_scope
+            ))
+        })?;
+        payload.insert(PROVENANCE_FIELD.to_string(), provenance_value);
+        Ok(ChatCompletionGenerateRequestDto { payload })
     }
 
     pub fn to_openai_messages(&self) -> Vec<Value> {
@@ -792,11 +799,14 @@ impl ContextCompilerService {
         // === SEGMENT 2: Append-Only Immutable Chat History ===
         // Strict invariant: NEVER insert dynamic worldinfo or mutable variable blocks here.
         let history_macros = template_session.macro_engine_snapshot();
+        let chat_locator = format_chat_ref_locator(&request.chat_ref);
         let total_history = raw_messages.len();
         for (chat_idx, raw_msg) in raw_messages.iter().enumerate() {
             let depth = total_history.saturating_sub(1).saturating_sub(chat_idx) as i32;
             let Some(model_msg) = convert_chat_record_to_model_message(
                 raw_msg,
+                chat_idx,
+                &chat_locator,
                 &history_macros,
                 &regex_scripts,
                 depth,
@@ -1431,47 +1441,85 @@ impl ContextCompilerService {
         }
 
         if let Some(name) = preset_name.map(str::trim).filter(|s| !s.is_empty()) {
-            let preset_type = PresetType::OpenAI;
-            let loaded = match self
-                .preset_repository
-                .get_preset(name, &preset_type)
-                .await?
-            {
-                Some(doc) => Some(doc),
-                None => {
-                    self.preset_repository
-                        .get_default_preset(name, &preset_type)
-                        .await?
-                }
-            };
-            let Some(json_doc) = loaded else {
-                return Err(ApplicationError::NotFound(format!(
-                    "context_compiler.preset_not_found: preset `{name}` for apiId `openai` does not exist"
-                )));
-            };
-            let mut doc = PresetDocument::from_json_document(&json_doc)?;
-            if doc.name.is_empty() {
-                doc.name = name.to_owned();
+            return self.load_named_openai_preset(name, false).await;
+        }
+
+        // Resolve user's active OpenAI preset from user settings; only explicit NotFound / unset
+        // falls back to built-in Default. Storage, settings-schema, missing custom preset, and
+        // preset-parse errors propagate fail-fast with exact locator context.
+        let stored = match self.settings_repository.load_user_settings().await {
+            Ok(stored) => stored,
+            Err(tt_domain::errors::DomainError::NotFound(_)) => {
+                return Ok(("Default".to_string(), PresetDocument::default()));
             }
-            return Ok((name.to_owned(), doc));
-        }
+            Err(err) => {
+                return Err(ApplicationError::InternalError(format!(
+                    "context_compiler.settings_load_failed: failed to load user settings for active OpenAI preset: {err}"
+                )));
+            }
+        };
+        let active_name = stored
+            .settings
+            .get::<String>(&["oai_settings", "preset_settings_openai"])
+            .map_err(|err| {
+                ApplicationError::ValidationError(format!(
+                    "context_compiler.invalid_active_preset_setting: invalid `oai_settings.preset_settings_openai`: {err}"
+                ))
+            })?;
+        let Some(active_name) = active_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(("Default".to_string(), PresetDocument::default()));
+        };
+        self.load_named_openai_preset(active_name, active_name.eq_ignore_ascii_case("Default"))
+            .await
+    }
 
-        // Fall back to user's active OpenAI preset name in user settings if available.
-        if let Ok(stored) = self.settings_repository.load_user_settings().await
-            && let Ok(Some(active_name)) = stored
-                .settings
-                .get::<String>(&["oai_settings", "preset_settings_openai"])
-            && !active_name.trim().is_empty()
-            && let Ok(Some(json_doc)) = self
+    async fn load_named_openai_preset(
+        &self,
+        name: &str,
+        allow_builtin_default_fallback: bool,
+    ) -> Result<(String, PresetDocument), ApplicationError> {
+        let preset_type = PresetType::OpenAI;
+        let loaded = match self
+            .preset_repository
+            .get_preset(name, &preset_type)
+            .await
+            .map_err(|err| {
+                ApplicationError::InternalError(format!(
+                    "context_compiler.preset_load_failed: failed to read preset `{name}` for apiId `openai`: {err}"
+                ))
+            })? {
+            Some(doc) => Some(doc),
+            None => self
                 .preset_repository
-                .get_preset(&active_name, &PresetType::OpenAI)
+                .get_default_preset(name, &preset_type)
                 .await
-            && let Ok(doc) = PresetDocument::from_json_document(&json_doc)
-        {
-            return Ok((active_name, doc));
+                .map_err(|err| {
+                    ApplicationError::InternalError(format!(
+                        "context_compiler.default_preset_load_failed: failed to read default preset `{name}` for apiId `openai`: {err}"
+                    ))
+                })?,
+        };
+        let Some(json_doc) = loaded else {
+            if allow_builtin_default_fallback {
+                return Ok(("Default".to_string(), PresetDocument::default()));
+            }
+            return Err(ApplicationError::NotFound(format!(
+                "context_compiler.preset_not_found: preset `{name}` for apiId `openai` does not exist"
+            )));
+        };
+        let mut doc = PresetDocument::from_json_document(&json_doc).map_err(|err| {
+            ApplicationError::ValidationError(format!(
+                "context_compiler.invalid_preset_document: failed to parse preset `{name}` for apiId `openai`: {err}"
+            ))
+        })?;
+        if doc.name.is_empty() {
+            doc.name = name.to_owned();
         }
-
-        Ok(("Default".to_string(), PresetDocument::default()))
+        Ok((name.to_owned(), doc))
     }
 
     async fn resolve_profile_preset(
@@ -1716,15 +1764,45 @@ fn extract_recent_role_texts(
     (last_message, last_user, last_char)
 }
 
+fn format_chat_ref_locator(chat_ref: &AgentChatRef) -> String {
+    match chat_ref {
+        AgentChatRef::Character {
+            character_id,
+            file_name,
+        } => format!("character:{character_id}/{file_name}"),
+        AgentChatRef::Group { chat_id } => format!("group:{chat_id}"),
+    }
+}
+
+fn parse_required_tool_id(raw_name: &str, context_label: &str) -> Result<ToolId, ApplicationError> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return Err(ApplicationError::ValidationError(format!(
+            "context_compiler.invalid_tool_name: {context_label} has empty tool name"
+        )));
+    }
+    ToolId::parse(trimmed)
+        .or_else(|_| ToolId::prompt(trimmed))
+        .map_err(|err| {
+            ApplicationError::ValidationError(format!(
+                "context_compiler.invalid_tool_name: {context_label} has invalid tool name `{trimmed}`: {err}"
+            ))
+        })
+}
+
 fn convert_chat_record_to_model_message(
     record: &Value,
+    message_index: usize,
+    chat_locator: &str,
     macros: &MacroEngine,
     regex_scripts: &[RegexScript],
     depth: i32,
 ) -> Result<Option<AgentModelMessage>, ApplicationError> {
-    let Some(obj) = record.as_object() else {
-        return Ok(None);
-    };
+    let obj = record.as_object().ok_or_else(|| {
+        ApplicationError::ValidationError(format!(
+            "context_compiler.invalid_message_record: message at `{chat_locator}` index {message_index} must be a JSON object"
+        ))
+    })?;
     let explicit_role = obj.get("role").and_then(Value::as_str);
     let is_user = obj.get("is_user").and_then(Value::as_bool).unwrap_or(false);
     let is_system = obj
@@ -1735,7 +1813,11 @@ fn convert_chat_record_to_model_message(
     let macro_rendered = macros
         .render(mes, MAX_EXPANDED_TEXT_BYTES)
         .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|_| mes.to_owned());
+        .map_err(|err| {
+            ApplicationError::ValidationError(format!(
+                "context_compiler.macro_render_failed: message at `{chat_locator}` index {message_index}: {err}"
+            ))
+        })?;
 
     let placement = if explicit_role == Some("user") || (explicit_role.is_none() && is_user) {
         Some(RegexPlacement::UserInput)
@@ -1769,12 +1851,29 @@ fn convert_chat_record_to_model_message(
         let call_id = obj
             .get("tool_call_id")
             .and_then(Value::as_str)
-            .unwrap_or_default()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApplicationError::ValidationError(format!(
+                    "context_compiler.invalid_tool_result: tool message at `{chat_locator}` index {message_index} is missing a non-empty `tool_call_id`"
+                ))
+            })?
             .to_owned();
-        let tool_name = obj.get("name").and_then(Value::as_str).unwrap_or("tool");
-        let tool_id = ToolId::parse(tool_name)
-            .or_else(|_| ToolId::prompt(tool_name))
-            .unwrap_or_else(|_| ToolId::prompt("tool").expect("static valid tool id"));
+        let tool_id = match obj.get("name") {
+            None | Some(Value::Null) => ToolId::prompt("tool").expect("static valid tool id"),
+            Some(Value::String(raw)) if raw.trim().is_empty() => {
+                ToolId::prompt("tool").expect("static valid tool id")
+            }
+            Some(Value::String(raw)) => parse_required_tool_id(
+                raw,
+                &format!("tool result at `{chat_locator}` index {message_index}"),
+            )?,
+            Some(other) => {
+                return Err(ApplicationError::ValidationError(format!(
+                    "context_compiler.invalid_tool_name: tool result at `{chat_locator}` index {message_index} has non-string `name`: {other}"
+                )));
+            }
+        };
         return Ok(Some(AgentModelMessage {
             role: AgentModelRole::Tool,
             parts: vec![AgentModelContentPart::ToolResult {
@@ -1817,26 +1916,56 @@ fn convert_chat_record_to_model_message(
 
     // First-class Assistant `tool_calls[]`.
     if role == AgentModelRole::Assistant
-        && let Some(calls) = obj.get("tool_calls").and_then(Value::as_array)
+        && let Some(raw_calls) = obj.get("tool_calls")
+        && !raw_calls.is_null()
     {
-        for call in calls {
-            let Some(call_obj) = call.as_object() else {
-                continue;
-            };
+        let calls = raw_calls.as_array().ok_or_else(|| {
+            ApplicationError::ValidationError(format!(
+                "context_compiler.invalid_tool_calls: assistant message at `{chat_locator}` index {message_index} has non-array `tool_calls`"
+            ))
+        })?;
+        for (call_idx, call) in calls.iter().enumerate() {
+            let call_obj = call.as_object().ok_or_else(|| {
+                ApplicationError::ValidationError(format!(
+                    "context_compiler.invalid_tool_call: assistant message at `{chat_locator}` index {message_index} tool_calls[{call_idx}] must be a JSON object"
+                ))
+            })?;
             let call_id = call_obj
                 .get("id")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApplicationError::ValidationError(format!(
+                        "context_compiler.invalid_tool_call_id: assistant message at `{chat_locator}` index {message_index} tool_calls[{call_idx}] is missing a non-empty `id`"
+                    ))
+                })?
                 .to_owned();
-            let func = call_obj.get("function").and_then(Value::as_object);
+            let func = call_obj
+                .get("function")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    ApplicationError::ValidationError(format!(
+                        "context_compiler.invalid_tool_call: assistant message at `{chat_locator}` index {message_index} tool_calls[{call_idx}] is missing `function` object"
+                    ))
+                })?;
             let name = func
-                .and_then(|f| f.get("name"))
+                .get("name")
                 .and_then(Value::as_str)
-                .unwrap_or("tool");
-            let arguments = ToolArguments::decode(func.and_then(|f| f.get("arguments")));
-            let tool_id = ToolId::parse(name)
-                .or_else(|_| ToolId::prompt(name))
-                .unwrap_or_else(|_| ToolId::prompt("tool").expect("static valid tool id"));
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApplicationError::ValidationError(format!(
+                        "context_compiler.invalid_tool_call_name: assistant message at `{chat_locator}` index {message_index} tool_calls[{call_idx}] is missing a non-empty `function.name`"
+                    ))
+                })?;
+            let arguments = ToolArguments::decode(func.get("arguments"));
+            let tool_id = parse_required_tool_id(
+                name,
+                &format!(
+                    "assistant message at `{chat_locator}` index {message_index} tool_calls[{call_idx}]"
+                ),
+            )?;
             parts.push(AgentModelContentPart::ToolCall {
                 call: ToolInvocation {
                     call_id,
