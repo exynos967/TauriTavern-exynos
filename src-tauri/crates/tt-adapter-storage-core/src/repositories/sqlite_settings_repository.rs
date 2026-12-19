@@ -360,30 +360,45 @@ pub fn load_tauritavern_settings_for_data_root(
     data_root: &Path,
     initial_settings: &TauriTavernSettings,
 ) -> Result<TauriTavernSettings, DomainError> {
+    load_tauritavern_settings_for_data_root_with_progress(data_root, initial_settings, &|_| {})
+        .map(|(settings, _)| settings)
+}
+
+pub fn load_tauritavern_settings_for_data_root_with_progress(
+    data_root: &Path,
+    initial_settings: &TauriTavernSettings,
+    on_stage: &dyn Fn(&str),
+) -> Result<(TauriTavernSettings, Option<Arc<SqliteLibrary>>), DomainError> {
     let db_path = crate::sqlite::library_db_path(data_root);
     crate::sqlite::recover_interrupted_sqlite_import(&db_path)?;
     if !db_path.is_file() {
         if crate::sqlite::migration::has_legacy_flat_data(data_root)? {
-            return read_legacy_flat_tauritavern_settings(
-                &data_root.join("default-user"),
-                initial_settings,
-            );
+            return Ok((
+                read_legacy_flat_tauritavern_settings(
+                    &data_root.join("default-user"),
+                    initial_settings,
+                )?,
+                None,
+            ));
         }
-        let library = SqliteLibrary::open(data_root)?;
-        return load_native_settings_from_sqlite(&library, initial_settings);
+        let library = SqliteLibrary::open_with_progress(data_root, on_stage)?;
+        let settings = load_native_settings_from_sqlite(&library, initial_settings)?;
+        return Ok((settings, Some(library)));
     }
 
-    let library = SqliteLibrary::open(data_root)?;
+    let library = SqliteLibrary::open_with_progress(data_root, on_stage)?;
     if !crate::sqlite::migration::is_flat_migration_completed(&library)?
         && crate::sqlite::migration::has_legacy_flat_data(data_root)?
     {
-        return read_legacy_flat_tauritavern_settings(
+        let settings = read_legacy_flat_tauritavern_settings(
             &data_root.join("default-user"),
             initial_settings,
-        );
+        )?;
+        return Ok((settings, Some(library)));
     }
 
-    load_native_settings_from_sqlite(&library, initial_settings)
+    let settings = load_native_settings_from_sqlite(&library, initial_settings)?;
+    Ok((settings, Some(library)))
 }
 
 pub fn load_native_settings_from_sqlite(

@@ -142,7 +142,7 @@ pub(in crate::app::composition) struct AppRepositories {
 pub(in crate::app::composition) async fn open_and_migrate_sqlite_library(
     data_directory: &DataDirectory,
 ) -> Result<Arc<SqliteLibrary>, DomainError> {
-    open_and_migrate_sqlite_library_with_progress(data_directory, Arc::new(|_| {})).await
+    open_and_migrate_sqlite_library_with_progress(data_directory, Arc::new(|_| {}), None).await
 }
 
 /// Opens the primary SQLite WAL library and, on first upgrade from a legacy flat
@@ -152,12 +152,16 @@ pub(in crate::app::composition) async fn open_and_migrate_sqlite_library(
 pub(in crate::app::composition) async fn open_and_migrate_sqlite_library_with_progress(
     data_directory: &DataDirectory,
     on_stage: Arc<dyn Fn(&str) + Send + Sync>,
+    existing_library: Option<Arc<SqliteLibrary>>,
 ) -> Result<Arc<SqliteLibrary>, DomainError> {
     let data_root = data_directory.root().to_path_buf();
 
     tokio::task::spawn_blocking(move || -> Result<Arc<SqliteLibrary>, DomainError> {
         let report_stage = |stage: &str| on_stage(stage);
-        let library = SqliteLibrary::open_with_progress(&data_root, &report_stage)?;
+        let library = match existing_library {
+            Some(library) => library,
+            None => SqliteLibrary::open_with_progress(&data_root, &report_stage)?,
+        };
         if let Some(report) = run_full_flat_migration_if_needed_with_progress(
             &library,
             tt_adapter_media::persona_cards::migrate_personas,
@@ -239,6 +243,7 @@ pub(super) async fn build(
     app_root: &Path,
     data_directory: &DataDirectory,
     tauritavern_settings: &TauriTavernSettings,
+    existing_library: Option<Arc<SqliteLibrary>>,
 ) -> Result<AppRepositories, DomainError> {
     let chat_backup_settings: ChatBackupSettings = tauritavern_settings.chat_backups;
     let http_client_pool = environment.http_client_pool.clone();
@@ -249,6 +254,7 @@ pub(super) async fn build(
     let sqlite_library = open_and_migrate_sqlite_library_with_progress(
         data_directory,
         environment.startup_status.clone(),
+        existing_library,
     )
     .await?;
 

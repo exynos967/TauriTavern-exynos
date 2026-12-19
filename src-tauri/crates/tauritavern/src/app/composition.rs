@@ -29,8 +29,16 @@ pub(super) async fn build_services(
     app_root: &Path,
     data_directory: &DataDirectory,
     startup_profile: &StartupProfile,
+    sqlite_library: Option<Arc<tt_adapter_storage_core::sqlite::SqliteLibrary>>,
 ) -> Result<AppServices, DomainError> {
-    services::build(environment, app_root, data_directory, startup_profile).await
+    services::build(
+        environment,
+        app_root,
+        data_directory,
+        startup_profile,
+        sqlite_library,
+    )
+    .await
 }
 
 pub(super) async fn safe_mode_service(
@@ -49,6 +57,7 @@ pub(super) async fn safe_mode_service(
     let sqlite_library = repositories::open_and_migrate_sqlite_library_with_progress(
         &data_directory,
         environment.startup_status.clone(),
+        None,
     )
     .await?;
     let settings_repository =

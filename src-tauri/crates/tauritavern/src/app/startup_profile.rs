@@ -1,10 +1,12 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, de::value::StrDeserializer};
 
 use crate::infrastructure::ios_policy_cache::resolve_effective_raw_policy_sync;
 use crate::platform::identity::HOST_IDENTITY;
-use tt_adapter_storage_core::load_tauritavern_settings_for_data_root;
+use tt_adapter_storage_core::load_tauritavern_settings_for_data_root_with_progress;
+use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_contracts::host::HostPlatform;
 use tt_domain::errors::DomainError;
 use tt_domain::ios_policy::{
@@ -20,9 +22,21 @@ pub(crate) struct StartupProfile {
 }
 
 impl StartupProfile {
+    #[cfg(test)]
     pub(crate) fn load(data_root: &Path) -> Result<Self, DomainError> {
-        let tauritavern_settings =
-            load_tauritavern_settings_for_data_root(data_root, &initial_tauritavern_settings())?;
+        Self::load_with_progress(data_root, &|_| {}).map(|(profile, _)| profile)
+    }
+
+    pub(crate) fn load_with_progress(
+        data_root: &Path,
+        on_stage: &dyn Fn(&str),
+    ) -> Result<(Self, Option<Arc<SqliteLibrary>>), DomainError> {
+        let (tauritavern_settings, library) =
+            load_tauritavern_settings_for_data_root_with_progress(
+                data_root,
+                &initial_tauritavern_settings(),
+                on_stage,
+            )?;
         tauritavern_settings
             .chat_backups
             .validate()
@@ -43,10 +57,13 @@ impl StartupProfile {
             factory_ios_profile(),
         )?;
 
-        Ok(Self {
-            tauritavern_settings,
-            ios_policy,
-        })
+        Ok((
+            Self {
+                tauritavern_settings,
+                ios_policy,
+            },
+            library,
+        ))
     }
 }
 
@@ -72,6 +89,8 @@ fn factory_ios_profile() -> Option<IosPolicyProfile> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Mutex;
+    use tt_adapter_storage_core::sqlite::SqliteLibrary;
 
     #[test]
     fn load_creates_default_tauritavern_settings_file() {
@@ -83,6 +102,41 @@ mod tests {
         assert_eq!(
             profile.tauritavern_settings.ios_policy,
             initial_tauritavern_settings().ios_policy
+        );
+    }
+
+    #[test]
+    fn load_with_progress_reports_schema_upgrade_and_returns_library() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("create library");
+        library
+            .with_write(|conn| {
+                conn.pragma_update(None, "user_version", 5i64)
+                    .map_err(|error| {
+                        tt_adapter_storage_core::sqlite::map_sqlite_error(
+                            "downgrade test schema",
+                            error,
+                        )
+                    })
+            })
+            .expect("set older schema version");
+        library.close_all_connections().expect("close seed library");
+        drop(library);
+
+        let stages = Mutex::new(Vec::new());
+        let (profile, reopened) = StartupProfile::load_with_progress(temp.path(), &|stage| {
+            stages.lock().expect("stages mutex").push(stage.to_string());
+        })
+        .expect("load and upgrade profile");
+
+        assert_eq!(
+            profile.tauritavern_settings.chat_backups,
+            initial_tauritavern_settings().chat_backups
+        );
+        assert!(reopened.is_some());
+        assert_eq!(
+            stages.lock().expect("stages mutex").as_slice(),
+            &["migrating_schema"]
         );
     }
 

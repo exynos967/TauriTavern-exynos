@@ -94,8 +94,9 @@ pub(super) fn mock_app(
 pub(super) async fn start_backend(app: &App<MockRuntime>, root: &Path) -> Result<(), String> {
     let runtime_paths = RuntimePaths::new(RuntimeMode::Standard, root.to_path_buf());
     app.manage(Arc::new(SafeMode::register_launch(&runtime_paths.app_root)));
-    let startup_profile =
-        StartupProfile::load(&runtime_paths.data_root).map_err(|error| error.to_string())?;
+    let (startup_profile, sqlite_library) =
+        StartupProfile::load_with_progress(&runtime_paths.data_root, &|_| {})
+            .map_err(|error| error.to_string())?;
     let environment = HostEnvironment {
         http_client_pool: Arc::new(HttpClientPool::new(crate::product::USER_AGENT)),
         page_generation: Arc::new(PageGeneration::default()),
@@ -112,7 +113,7 @@ pub(super) async fn start_backend(app: &App<MockRuntime>, root: &Path) -> Result
         local_model_download_events: Arc::new(Detached),
         startup_status: Arc::new(|_| {}),
     };
-    let state = AppState::new(environment, runtime_paths, startup_profile)
+    let state = AppState::new(environment, runtime_paths, startup_profile, sqlite_library)
         .await
         .map_err(|error| error.to_string())?;
     state

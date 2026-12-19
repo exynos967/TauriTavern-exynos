@@ -184,6 +184,13 @@ fn configure_reader_connection(conn: &Connection) -> Result<(), DomainError> {
     .map_err(|error| map_sqlite_error("Failed to configure SQLite reader PRAGMAs", error))
 }
 
+fn should_compact_after_migration(total_bytes: u64, reclaimable_bytes: u64) -> bool {
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    reclaimable_bytes > 0
+        && (total_bytes <= LIMIT
+            || (reclaimable_bytes >= LIMIT && reclaimable_bytes.saturating_mul(4) >= total_bytes))
+}
+
 fn open_writer_connection(db_path: &Path) -> Result<Connection, DomainError> {
     open_writer_connection_with_progress(db_path, &|_| {})
 }
@@ -213,16 +220,50 @@ fn open_writer_connection_with_progress(
     configure_writer_connection(&conn)?;
     let needs_vacuum = schema::apply_migrations(&mut conn, db_path, on_stage)?;
     if needs_vacuum {
-        on_stage("migrating_compact");
-        let _ = conn.execute_batch(&format!(
-            "PRAGMA cache_size = {BULK_MIGRATION_CACHE_SIZE_KIB};"
-        ));
-        let vacuum_result = conn.execute_batch(
-            "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
-        );
-        let _ = conn.execute_batch(&format!("PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};"));
-        if let Err(error) = vacuum_result {
-            tracing::warn!("Failed to compact SQLite database after schema upgrade: {error}");
+        let (page_size, page_count, freelist_count): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT page_size FROM pragma_page_size), (SELECT page_count FROM pragma_page_count), (SELECT freelist_count FROM pragma_freelist_count)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| map_sqlite_error("Read SQLite compaction metrics", error))?;
+        let total_bytes = (page_size.max(0) as u64).saturating_mul(page_count.max(0) as u64);
+        let reclaimable_bytes =
+            (page_size.max(0) as u64).saturating_mul(freelist_count.max(0) as u64);
+        if should_compact_after_migration(total_bytes, reclaimable_bytes) {
+            on_stage("migrating_compact");
+            let started = std::time::Instant::now();
+            let vacuum_result = conn.execute_batch(&format!(
+                "PRAGMA temp_store = FILE; PRAGMA cache_size = {BULK_MIGRATION_CACHE_SIZE_KIB}; PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"
+            ));
+            let restore_result = conn.execute_batch(&format!(
+                "PRAGMA temp_store = MEMORY; PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};"
+            ));
+            match vacuum_result {
+                Ok(()) => tracing::info!(
+                    total_bytes,
+                    reclaimable_bytes,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "SQLite migration compaction completed"
+                ),
+                Err(error) => tracing::warn!(
+                    total_bytes,
+                    reclaimable_bytes,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "Failed to compact SQLite database after schema upgrade: {error}"
+                ),
+            }
+            if let Err(error) = restore_result {
+                tracing::warn!(
+                    "Failed to restore SQLite connection PRAGMAs after compaction: {error}"
+                );
+            }
+        } else {
+            tracing::info!(
+                total_bytes,
+                reclaimable_bytes,
+                "Skipped SQLite migration compaction; freelist pages will be reused"
+            );
         }
     }
     Ok(conn)
@@ -1300,6 +1341,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compaction_policy_uses_size_and_reclaimable_ratio() {
+        const MIB: u64 = 1024 * 1024;
+        assert!(should_compact_after_migration(32 * MIB, 1));
+        assert!(!should_compact_after_migration(32 * MIB, 0));
+        assert!(!should_compact_after_migration(512 * MIB, 63 * MIB));
+        assert!(!should_compact_after_migration(512 * MIB, 127 * MIB));
+        assert!(should_compact_after_migration(512 * MIB, 128 * MIB));
+    }
+
+    #[test]
     fn opens_wal_database_with_fts5_and_enforces_schema_version() {
         let temp = tempfile::tempdir().expect("create temp dir");
         let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
@@ -1403,10 +1454,20 @@ mod tests {
                  END;
                  INSERT INTO world_infos (name, raw_json, entry_count, updated_at_ms)
                  VALUES ('Lore', '{\"entries\":{\"0\":{\"content\":\"keep\"}}}', 1, 1);
-                 INSERT INTO world_info_entries (world_name, uid, content) VALUES ('Lore', '0', 'keep');
                  PRAGMA user_version = 3;",
             )
             .expect("seed v3 db");
+            for index in 0..20 {
+                conn.execute(
+                    "INSERT INTO world_info_entries (world_name, uid, content) VALUES ('Legacy', ?1, ?2)",
+                    rusqlite::params![index.to_string(), "x".repeat(4096)],
+                )
+                .expect("seed reclaimable legacy row");
+            }
+            conn.execute(
+                "INSERT INTO world_info_entries (world_name, uid, content) VALUES ('Lore', '0', 'keep')",
+                [],
+            ).expect("seed retained legacy row");
         }
 
         let stages = Mutex::new(Vec::<String>::new());
@@ -1426,6 +1487,9 @@ mod tests {
                 let cache_size: i64 = conn
                     .pragma_query_value(None, "cache_size", |r| r.get(0))
                     .map_err(|e| map_sqlite_error("cache_size", e))?;
+                let temp_store: i64 = conn
+                    .pragma_query_value(None, "temp_store", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("temp_store", e))?;
                 let leftover: i64 = conn
                     .query_row(
                         "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'world_info_entries%' OR name LIKE 'trg_world_info_entries%'",
@@ -1456,6 +1520,7 @@ mod tests {
                     .map_err(|e| map_sqlite_error("query world_entries_fts", e))?;
                 assert_eq!(version, schema::SCHEMA_VERSION);
                 assert_eq!(cache_size, DEFAULT_CACHE_SIZE_KIB);
+                assert_eq!(temp_store, 2);
                 assert_eq!(leftover, 0);
                 assert_eq!(legacy_world_infos, 0);
                 assert_eq!(content, "keep");

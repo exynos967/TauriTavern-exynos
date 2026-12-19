@@ -474,6 +474,15 @@ pub(super) fn apply_migrations(
         return Ok(false);
     }
 
+    let migration_started = std::time::Instant::now();
+    if current_version >= 1 {
+        tracing::info!(
+            from_version = current_version,
+            to_version = SCHEMA_VERSION,
+            "Starting SQLite schema migration"
+        );
+    }
+
     if current_version >= 1 {
         on_stage("migrating_schema");
     }
@@ -576,6 +585,16 @@ pub(super) fn apply_migrations(
 
     tx.commit()
         .map_err(|error| map_sqlite_error("Failed to commit SQLite schema migration", error))?;
+
+    if current_version >= 1 {
+        tracing::info!(
+            from_version = current_version,
+            to_version = SCHEMA_VERSION,
+            dropped_legacy_tables,
+            elapsed_ms = migration_started.elapsed().as_millis(),
+            "Completed SQLite schema migration"
+        );
+    }
 
     Ok(dropped_legacy_tables)
 }

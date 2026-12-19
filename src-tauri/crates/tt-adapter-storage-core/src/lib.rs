@@ -17,5 +17,5 @@ pub use repositories::{
     SqliteMcpServerRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
     SqliteSecretRepository, SqliteSettingsRepository, SqliteThemeRepository,
     load_native_settings_from_sqlite, load_tauritavern_settings_for_data_root,
-    validate_user_settings_blocking,
+    load_tauritavern_settings_for_data_root_with_progress, validate_user_settings_blocking,
 };

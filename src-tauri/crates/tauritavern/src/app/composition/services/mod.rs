@@ -73,10 +73,17 @@ pub(super) async fn build(
     app_root: &Path,
     data_directory: &DataDirectory,
     startup_profile: &StartupProfile,
+    sqlite_library: Option<Arc<tt_adapter_storage_core::sqlite::SqliteLibrary>>,
 ) -> Result<AppServices, DomainError> {
     let tauritavern_settings = &startup_profile.tauritavern_settings;
-    let repositories =
-        repositories::build(environment, app_root, data_directory, tauritavern_settings).await?;
+    let repositories = repositories::build(
+        environment,
+        app_root,
+        data_directory,
+        tauritavern_settings,
+        sqlite_library,
+    )
+    .await?;
     let ios_policy = startup_profile.ios_policy.clone();
 
     let http_client_pool = environment.http_client_pool.clone();

@@ -103,13 +103,16 @@ async fn initialize_app_state(
     }
 
     let data_root = runtime_paths.data_root.clone();
-    let startup_profile = tokio::task::spawn_blocking(move || StartupProfile::load(&data_root))
-        .await
-        .map_err(|error| format!("Startup settings task failed: {error}"))?
-        .map_err(|error| format!("Failed to load startup settings: {error}"))?;
+    let startup_status = environment.startup_status.clone();
+    let (startup_profile, sqlite_library) = tokio::task::spawn_blocking(move || {
+        StartupProfile::load_with_progress(&data_root, startup_status.as_ref())
+    })
+    .await
+    .map_err(|error| format!("Startup settings task failed: {error}"))?
+    .map_err(|error| format!("Failed to load startup settings: {error}"))?;
     host::apply_startup_profile(app_handle, &startup_profile);
 
-    let state = AppState::new(environment, runtime_paths, startup_profile)
+    let state = AppState::new(environment, runtime_paths, startup_profile, sqlite_library)
         .await
         .map(Arc::new)
         .map_err(|error| format!("Failed to initialize application state: {error}"))?;

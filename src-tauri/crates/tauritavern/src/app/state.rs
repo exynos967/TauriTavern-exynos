@@ -170,6 +170,7 @@ impl AppState {
         environment: HostEnvironment,
         runtime_paths: RuntimePaths,
         startup_profile: StartupProfile,
+        sqlite_library: Option<Arc<SqliteLibrary>>,
     ) -> Result<Self, DomainError> {
         tracing::info!(
             "Initializing application in {:?} mode with data root: {:?}",
@@ -184,6 +185,7 @@ impl AppState {
             &runtime_paths.app_root,
             &data_directory,
             &startup_profile,
+            sqlite_library,
         )
         .await?;
 
