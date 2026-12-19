@@ -412,16 +412,29 @@ test('freezes thin SillyTavern.getContext() snapshot against nested mutation and
     expect(unwiredViolations.some((v) => v.operation === 'saveChat')).toBe(true);
 });
 
-test('drops out-of-order stale context_sync snapshots and surfaces sync failures visibly', async () => {
+test('drops stale context_sync snapshots and keeps committed mutations successful when sync fails', async () => {
     const { bridge, emittedEvents } = createMockTavernHelperBridge();
     const violations: TavernHelperViolation[] = [];
     let snapshotCall = 0;
+    let createCalls = 0;
+    let slashCalls = 0;
     const makeSnapshot = (mes: string) => ({
         chat: [{ mes }], characters: [{ name: 'Alice' }], characterId: 'Alice', groupId: null,
         name1: 'Traveler', name2: 'Alice', chatId: 'chat-order', chatMetadata: {}, variables: { hp: 100 },
     });
     let releaseStaleSnapshot: ((snap: ReturnType<typeof makeSnapshot>) => void) | null = null;
 
+    bridge.createChatMessages = (_ctx, messages) => {
+        createCalls += 1;
+        return Promise.resolve(messages.map((m, idx) => ({ messageId: createCalls * 10 + idx, message: m.message })));
+    };
+    bridge.triggerSlash = () => {
+        slashCalls += 1;
+        return Promise.resolve({
+            pipe: 'sent-42', echoes: [], mutatedChat: true,
+            mutatedVariables: false, mutatedWorldInfo: false, triggerRequested: false,
+        });
+    };
     bridge.getContextSnapshot = () => {
         snapshotCall += 1;
         if (snapshotCall === 1) return Promise.resolve(makeSnapshot('initial-v0'));
@@ -443,10 +456,11 @@ test('drops out-of-order stale context_sync snapshots and surfaces sync failures
             const p2 = TavernHelper.createChatMessages([{ role: 'user', message: 'm2' }]);
             await Promise.all([p1, p2]);
             const afterOrder = SillyTavern.getContext().chat[0]?.mes ?? '';
-            let syncErr = '';
-            try { await TavernHelper.createChatMessages([{ role: 'user', message: 'm3' }]); }
-            catch (err) { syncErr = String(err.message || err); }
-            await TavernHelper.eventEmit('MESSAGE_UPDATED', JSON.stringify({ afterOrder, syncErr }));
+            const created = await TavernHelper.createChatMessages([{ role: 'user', message: 'm3' }]);
+            const slash = await TavernHelper.triggerSlash('/send hi');
+            await TavernHelper.eventEmit('MESSAGE_UPDATED', JSON.stringify({
+                afterOrder, createdId: created[0]?.messageId ?? -1, slashPipe: slash.pipe,
+            }));
         })();
         </script>
     `;
@@ -469,9 +483,12 @@ test('drops out-of-order stale context_sync snapshots and surfaces sync failures
         rawResult = typeof firstArg === 'string' ? firstArg : '';
     }, { timeout: 5000 });
 
-    const parsed = JSON.parse(rawResult) as { afterOrder: string; syncErr: string };
+    const parsed = JSON.parse(rawResult) as { afterOrder: string; createdId: number; slashPipe: string };
     expect(parsed.afterOrder).toBe('fresh-v2');
-    expect(parsed.syncErr).toContain('corrupt chat payload');
-    expect(violations.some((v) => v.code === 'TAVERN_HELPER_CONTEXT_SYNC_FAILED')).toBe(true);
+    expect(parsed.createdId).toBe(30);
+    expect(parsed.slashPipe).toBe('sent-42');
+    expect(createCalls).toBe(3);
+    expect(slashCalls).toBe(1);
+    expect(violations.filter((v) => v.code === 'TAVERN_HELPER_CONTEXT_SYNC_FAILED').length).toBe(2);
     expect(rendered.container.querySelector('[role="alert"]')?.textContent ?? '').toContain('TAVERN_HELPER_CONTEXT_SYNC_FAILED');
 });

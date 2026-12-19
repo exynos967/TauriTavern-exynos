@@ -334,21 +334,11 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
             const res = await safeInvoke('tavern_helper_handle', {
                 request: { action: 'trigger_slash', context: chatContext ?? {}, command, locale },
             });
-            if (res?.mutatedVariables) {
-                let freshVars = null;
-                if (chatContext?.chatRef) {
-                    const varsRes = await safeInvoke('tavern_helper_handle', {
-                        request: {
-                            action: 'get_variables',
-                            context: chatContext,
-                            option: { scope: 'chat' },
-                        },
-                    });
-                    if (varsRes?.variables && typeof varsRes.variables === 'object') {
-                        freshVars = varsRes.variables;
-                    }
-                }
-                emitEvent(TAVERN_HELPER_EVENTS.VARIABLES_UPDATED, freshVars, 'chat');
+            if (res?.chatVariables && typeof res.chatVariables === 'object') {
+                emitEvent(TAVERN_HELPER_EVENTS.VARIABLES_UPDATED, res.chatVariables, 'chat');
+            }
+            if (res?.globalVariables && typeof res.globalVariables === 'object') {
+                emitEvent(TAVERN_HELPER_EVENTS.VARIABLES_UPDATED, res.globalVariables, 'global');
             }
             if (res?.mutatedWorldInfo) {
                 emitEvent(TAVERN_HELPER_EVENTS.WORLDINFO_UPDATED);

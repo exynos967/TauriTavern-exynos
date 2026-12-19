@@ -262,6 +262,10 @@ pub struct TavernSlashExecuteResultDto {
     pub trigger_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_variables: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_variables: Option<Map<String, Value>>,
 }
 
 /// Read-only data snapshot backing the thin `window.SillyTavern.getContext()` proxy in sandboxed iframes.

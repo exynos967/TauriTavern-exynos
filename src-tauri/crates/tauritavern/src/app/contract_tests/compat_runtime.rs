@@ -1445,4 +1445,149 @@ async fn agent_output_side_effect_failure_halts_in_partial_success_with_exact_sw
             .get("era"),
         Some(&json!("gold"))
     );
+
+    // 4. Out-of-bounds swipe_id on committed message fails fast BEFORE applying output side effects.
+    let oob_temp = tempfile::tempdir().expect("oob tempdir");
+    let oob_responses = vec![json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "Commit with valid side-effect EJS.",
+                "tool_calls": [
+                    {
+                        "id": "call_write_oob",
+                        "type": "function",
+                        "function": {
+                            "name": "workspace_write_file",
+                            "arguments": "{\"path\":\"output/main.md\",\"content\":\"<% setvar('should_not_commit', 99, { scope: 'global' }); %>Draft\"}"
+                        }
+                    },
+                    {
+                        "id": "call_commit_oob",
+                        "type": "function",
+                        "function": {
+                            "name": "workspace_commit",
+                            "arguments": "{}"
+                        }
+                    }
+                ]
+            }
+        }]
+    })];
+    let oob_fixture = agent_runtime_fixture_with_responses(oob_temp.path(), oob_responses);
+    let oob_profile = resolve_contract_profile(&oob_fixture).await;
+    let oob_file = "oob_swipe.jsonl";
+    let mut oob_msg = ChatMessage::character("Alice", "Swipe 0");
+    oob_msg.additional.insert("swipe_id".to_string(), json!(5));
+    oob_msg
+        .additional
+        .insert("swipes".to_string(), json!(["Swipe 0", "Swipe 1"]));
+    save_test_chat(
+        &oob_fixture.chat_repository,
+        "Alice",
+        oob_file,
+        vec![oob_msg],
+    )
+    .await;
+
+    let mut oob_run = contract_run(
+        "run_oob_swipe_contract",
+        AgentRunPresentation::Foreground,
+        &oob_profile,
+    );
+    oob_run.target = tt_domain::models::agent::AgentRunTarget::Chat(
+        tt_domain::models::agent::AgentChatRunTarget {
+            stable_chat_id: "stable-oob-swipe".to_string(),
+            chat_ref: AgentChatRef::Character {
+                character_id: "Alice".to_string(),
+                file_name: oob_file.to_string(),
+            },
+            generation_type: "normal".to_string(),
+            skill_scope_refs: Default::default(),
+            persist_base_state_id: None,
+            input_message_count: None,
+            presentation: AgentRunPresentation::Foreground,
+        },
+    );
+    oob_fixture
+        .agent_repository
+        .create_run(&oob_run)
+        .await
+        .expect("create oob run");
+    let (_oob_cancel_tx, mut oob_cancel_rx) = watch::channel(false);
+    let oob_svc = oob_fixture.service.clone();
+    let oob_repo = oob_fixture.agent_repository.clone();
+    let oob_run_id = oob_run.id.clone();
+    let oob_resolver = async move {
+        let mut resolved = 0usize;
+        loop {
+            let notified = oob_repo.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let evs = read_agent_events(&oob_repo, &oob_run_id).await;
+            for ev in evs
+                .iter()
+                .filter(|e| e.event_type == "chat_commit_requested")
+                .skip(resolved)
+            {
+                oob_svc
+                    .resolve_chat_commit(AgentResolveChatCommitDto {
+                        run_id: oob_run_id.clone(),
+                        commit_id: ev.payload["commitId"].as_str().unwrap().to_string(),
+                        message_id: Some("0".to_string()),
+                        error: None,
+                    })
+                    .await?;
+                resolved += 1;
+            }
+            let cur = oob_repo.load_run(&oob_run_id).await.expect("load oob run");
+            if matches!(
+                cur.status,
+                AgentRunStatus::Completed
+                    | AgentRunStatus::PartialSuccess
+                    | AgentRunStatus::Cancelled
+                    | AgentRunStatus::Failed
+            ) {
+                return Ok(());
+            }
+            notified.await;
+        }
+    };
+    let _ = execute_agent_loop_with_host_resolver(
+        oob_fixture.service.clone(),
+        oob_run.id.clone(),
+        json!({ "chatCompletionPayload": chat_request("oob").payload }),
+        oob_profile,
+        &mut oob_cancel_rx,
+        oob_resolver,
+    )
+    .await;
+
+    let oob_terminal = oob_fixture
+        .agent_repository
+        .load_run(&oob_run.id)
+        .await
+        .expect("load oob terminal");
+    assert_eq!(oob_terminal.status, AgentRunStatus::PartialSuccess);
+    let oob_events = read_agent_events(&oob_fixture.agent_repository, &oob_run.id).await;
+    let oob_err = oob_events
+        .iter()
+        .find(|e| e.event_type == "output_side_effects_failed")
+        .expect("output_side_effects_failed emitted for out-of-bounds swipe_id");
+    assert_eq!(oob_err.level, AgentRunEventLevel::Error);
+    let oob_msg_text = oob_err.payload["message"].as_str().unwrap_or_default();
+    assert!(
+        oob_msg_text.contains("index 0") && oob_msg_text.contains("swipe_id 5"),
+        "expected out-of-bounds swipe error with index & swipe_id, got: {oob_msg_text}"
+    );
+    assert!(
+        oob_fixture
+            .chat_state_service
+            .get_global_variables()
+            .await
+            .unwrap()
+            .get("should_not_commit")
+            .is_none(),
+        "side effects must NOT execute when swipe_id is out of swipes bounds"
+    );
 }

@@ -1115,6 +1115,8 @@ impl TavernHelperService {
         let mut mutated_world_info = false;
         let mut trigger_requested = false;
         let mut generated_text: Option<String> = None;
+        let mut chat_variables: Option<Map<String, Value>> = None;
+        let mut global_variables: Option<Map<String, Value>> = None;
 
         for stage in pipeline.stages {
             let arg = substitute_pipe(&stage.unnamed_arg, &pipe);
@@ -1278,19 +1280,25 @@ impl TavernHelperService {
                         ))
                     })?;
                     let val = parse_slash_scalar_or_json(&arg);
-                    self.mutate_variables(
-                        ctx,
-                        &TavernVariableOptionDto {
-                            scope,
-                            ..Default::default()
-                        },
-                        move |mut vars| {
-                            set_path_value(&mut vars, &key, val);
-                            vars
-                        },
-                    )
-                    .await?;
+                    let res = self
+                        .mutate_variables(
+                            ctx,
+                            &TavernVariableOptionDto {
+                                scope,
+                                ..Default::default()
+                            },
+                            move |mut vars| {
+                                set_path_value(&mut vars, &key, val);
+                                vars
+                            },
+                        )
+                        .await?;
                     mutated_variables = true;
+                    match scope {
+                        TavernVariableScopeDto::Chat => chat_variables = Some(res.variables),
+                        TavernVariableScopeDto::Global => global_variables = Some(res.variables),
+                        _ => {}
+                    }
                     pipe = arg;
                 }
                 SlashCommandKind::GetVar | SlashCommandKind::GetGlobalVar => {
@@ -1339,6 +1347,7 @@ impl TavernHelperService {
                     pipe = get_path_value(&res.variables, &key)
                         .map(json_to_slash_string)
                         .unwrap_or_default();
+                    chat_variables = Some(res.variables);
                 }
                 SlashCommandKind::IncVar | SlashCommandKind::DecVar => {
                     let key = named("key")
@@ -1375,21 +1384,24 @@ impl TavernHelperService {
                     pipe = get_path_value(&res.variables, &key)
                         .map(json_to_slash_string)
                         .unwrap_or_default();
+                    chat_variables = Some(res.variables);
                 }
                 SlashCommandKind::FlushVar => {
                     let key = named("key")
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| arg.trim().to_string());
-                    self.delete_variable(
-                        ctx,
-                        &key,
-                        &TavernVariableOptionDto {
-                            scope: TavernVariableScopeDto::Chat,
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
+                    let res = self
+                        .delete_variable(
+                            ctx,
+                            &key,
+                            &TavernVariableOptionDto {
+                                scope: TavernVariableScopeDto::Chat,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
                     mutated_variables = true;
+                    chat_variables = Some(res.variables);
                     pipe = String::new();
                 }
                 SlashCommandKind::GetWi => {
@@ -1468,6 +1480,8 @@ impl TavernHelperService {
             mutated_world_info,
             trigger_requested,
             generated_text,
+            chat_variables,
+            global_variables,
         })
     }
 
@@ -1484,26 +1498,26 @@ impl TavernHelperService {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            Some(name) => self
-                .character_repository
-                .find_shared_by_name(name)
-                .await
-                .ok(),
+            Some(name) => match self.character_repository.find_shared_by_name(name).await {
+                Ok(ch) => Some(ch),
+                Err(tt_domain::errors::DomainError::NotFound(_)) => None,
+                Err(err) => return Err(err.into()),
+            },
             None => None,
         };
         let global_variables = self.chat_state_service.get_global_variables().await?;
         let local_variables = match ctx.chat_ref.as_ref() {
-            Some(_) => self
-                .get_variables(
+            Some(_) => {
+                self.get_variables(
                     ctx,
                     &TavernVariableOptionDto {
                         scope: TavernVariableScopeDto::Chat,
                         ..Default::default()
                     },
                 )
-                .await
-                .map(|r| r.variables)
-                .unwrap_or_default(),
+                .await?
+                .variables
+            }
             None => Map::new(),
         };
 

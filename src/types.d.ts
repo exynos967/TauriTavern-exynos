@@ -1810,6 +1810,8 @@ type TauriTavernHelperApi = {
         mutatedWorldInfo: boolean;
         triggerRequested: boolean;
         generatedText?: string | null;
+        chatVariables?: Record<string, unknown> | null;
+        globalVariables?: Record<string, unknown> | null;
     }>;
     subscribeEvents: (
         type: TauriTavernHelperEventType | '*',

@@ -955,11 +955,19 @@ impl SqliteChatRepository {
                     .optional()
                     .map_err(|e| map_sqlite_error("Read raw message by index", e))?;
                 match raw {
-                    Some(text) => serde_json::from_str::<Value>(&text).map(Some).map_err(|e| {
-                        DomainError::InvalidData(format!(
-                            "Corrupt JSONL message at index {index} in {kind} chat `{stem}`: {e}"
-                        ))
-                    }),
+                    Some(text) => {
+                        let parsed = serde_json::from_str::<Value>(&text).map_err(|e| {
+                            DomainError::InvalidData(format!(
+                                "Corrupt JSONL message at index {index} in {kind} chat `{stem}`: {e}"
+                            ))
+                        })?;
+                        if !parsed.is_object() {
+                            return Err(DomainError::InvalidData(format!(
+                                "JSONL message at index {index} in {kind} chat `{stem}` must be a JSON object"
+                            )));
+                        }
+                        Ok(Some(parsed))
+                    }
                     None => Ok(None),
                 }
             })

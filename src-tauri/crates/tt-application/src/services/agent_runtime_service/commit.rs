@@ -686,20 +686,112 @@ impl AgentRuntimeService {
                 "Committed message at absolute index {message_index} not found in {chat_ref:?}"
             ))
         })?;
-        match message.get("swipe_id") {
-            None | Some(serde_json::Value::Null) => Ok(0),
-            Some(val) => val
-                .as_u64()
-                .map(|id| id as usize)
-                .ok_or_else(|| {
-                    ApplicationError::ValidationError(format!(
-                        "Committed message at index {message_index} has invalid non-integer swipe_id: {val}"
-                    ))
-                }),
+        resolve_swipe_id_from_message(&message, message_index)
+    }
+}
+
+fn resolve_swipe_id_from_message(
+    message: &serde_json::Value,
+    message_index: usize,
+) -> Result<usize, ApplicationError> {
+    let swipe_id = match message.get("swipe_id") {
+        None | Some(serde_json::Value::Null) => 0usize,
+        Some(val) => {
+            let raw = val.as_u64().ok_or_else(|| {
+                ApplicationError::ValidationError(format!(
+                    "Committed message at index {message_index} has invalid non-integer swipe_id: {val}"
+                ))
+            })?;
+            usize::try_from(raw).map_err(|_| {
+                ApplicationError::ValidationError(format!(
+                    "Committed message at index {message_index} has swipe_id {raw} out of platform range"
+                ))
+            })?
+        }
+    };
+
+    match message.get("swipes") {
+        None | Some(serde_json::Value::Null) => {
+            if swipe_id != 0 {
+                return Err(ApplicationError::ValidationError(format!(
+                    "Committed message at index {message_index} specifies non-zero swipe_id {swipe_id} without a swipes array"
+                )));
+            }
+        }
+        Some(serde_json::Value::Array(swipes)) => {
+            if swipe_id >= swipes.len() {
+                return Err(ApplicationError::ValidationError(format!(
+                    "Committed message at index {message_index} has out-of-bounds swipe_id {swipe_id} for swipes length {}",
+                    swipes.len()
+                )));
+            }
+        }
+        Some(other) => {
+            return Err(ApplicationError::ValidationError(format!(
+                "Committed message at index {message_index} has invalid non-array swipes field: {other}"
+            )));
         }
     }
+
+    Ok(swipe_id)
 }
 
 fn message_index_from_message_id(message_id: Option<&str>) -> Option<usize> {
     message_id?.trim().parse::<usize>().ok()
+}
+
+#[cfg(test)]
+mod swipe_resolution_tests {
+    use serde_json::json;
+
+    use super::resolve_swipe_id_from_message;
+
+    #[test]
+    fn validates_swipe_id_against_swipes_array_bounds() {
+        assert_eq!(
+            resolve_swipe_id_from_message(&json!({ "mes": "single" }), 0).unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_swipe_id_from_message(&json!({ "mes": "single", "swipe_id": 0 }), 0).unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_swipe_id_from_message(
+                &json!({ "mes": "b", "swipe_id": 1, "swipes": ["a", "b"] }),
+                3
+            )
+            .unwrap(),
+            1
+        );
+
+        let err_oob = resolve_swipe_id_from_message(
+            &json!({ "mes": "b", "swipe_id": 2, "swipes": ["a", "b"] }),
+            4,
+        )
+        .expect_err("swipe_id == swipes.len() must fail fast");
+        assert!(
+            err_oob.to_string().contains("index 4") && err_oob.to_string().contains("swipe_id 2")
+        );
+
+        let err_missing_swipes =
+            resolve_swipe_id_from_message(&json!({ "mes": "x", "swipe_id": 1 }), 5)
+                .expect_err("non-zero swipe_id without swipes array must fail fast");
+        assert!(
+            err_missing_swipes.to_string().contains("index 5")
+                && err_missing_swipes.to_string().contains("swipe_id 1")
+        );
+
+        let err_empty_swipes =
+            resolve_swipe_id_from_message(&json!({ "mes": "x", "swipe_id": 0, "swipes": [] }), 6)
+                .expect_err("empty swipes array must fail fast");
+        assert!(err_empty_swipes.to_string().contains("swipes length 0"));
+
+        let err_bad_swipes = resolve_swipe_id_from_message(
+            &json!({ "mes": "x", "swipe_id": 0, "swipes": "oops" }),
+            7,
+        )
+        .expect_err("non-array swipes must fail fast");
+        assert!(err_bad_swipes.to_string().contains("non-array swipes"));
+    }
 }
