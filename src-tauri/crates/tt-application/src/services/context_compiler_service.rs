@@ -177,7 +177,7 @@ impl CompiledContext {
         payload.insert("stream".to_string(), Value::Bool(stream));
         payload.insert(
             "messages".to_string(),
-            Value::Array(self.to_openai_messages_checked()?),
+            Value::Array(self.to_openai_messages()?),
         );
         payload.insert(
             CACHE_SCOPE_FIELD.to_string(),
@@ -198,18 +198,11 @@ impl CompiledContext {
         Ok(ChatCompletionGenerateRequestDto { payload })
     }
 
-    pub fn to_openai_messages(&self) -> Vec<Value> {
-        self.messages
-            .iter()
-            .map(agent_message_to_openai_value)
-            .collect()
-    }
-
-    fn to_openai_messages_checked(&self) -> Result<Vec<Value>, ApplicationError> {
+    pub fn to_openai_messages(&self) -> Result<Vec<Value>, ApplicationError> {
         self.messages
             .iter()
             .enumerate()
-            .map(|(idx, msg)| agent_message_to_openai_value_checked(msg, idx))
+            .map(|(idx, msg)| agent_message_to_openai_value(msg, idx))
             .collect()
     }
 
@@ -2114,20 +2107,9 @@ fn tool_result_wire_content(result: &AgentToolResult) -> String {
     }
 }
 
-fn agent_message_to_openai_value(message: &AgentModelMessage) -> Value {
-    agent_message_to_openai_value_inner(message, None).expect("unchecked conversion cannot fail")
-}
-
-fn agent_message_to_openai_value_checked(
+fn agent_message_to_openai_value(
     message: &AgentModelMessage,
     message_index: usize,
-) -> Result<Value, ApplicationError> {
-    agent_message_to_openai_value_inner(message, Some(message_index))
-}
-
-fn agent_message_to_openai_value_inner(
-    message: &AgentModelMessage,
-    validate_index: Option<usize>,
 ) -> Result<Value, ApplicationError> {
     let role = CanonicalRole::from(message.role);
     let mut canonical = CanonicalMessage::new(role);
@@ -2166,21 +2148,19 @@ fn agent_message_to_openai_value_inner(
                 canonical.name = explicit_name.or_else(|| {
                     (!omit_name).then(|| tool_id_wire_name(&result.tool_id).to_owned())
                 });
-                let raw_meta = CanonicalToolResultMeta {
+                let meta = CanonicalToolResultMeta {
                     is_error: result.is_error,
                     error_code: result.error_code.clone(),
                     structured: (!result.structured.is_null()).then(|| result.structured.clone()),
                     resource_refs: result.resource_refs.clone(),
-                };
-                let meta = match validate_index {
-                    Some(idx) => raw_meta.normalize_and_validate().map_err(|err| {
-                        ApplicationError::ValidationError(format!(
-                            "context_compiler.invalid_tool_result: compiled message index {idx} (tool_call_id `{}`): {err}",
-                            result.call_id
-                        ))
-                    })?,
-                    None => raw_meta,
-                };
+                }
+                .normalize_and_validate()
+                .map_err(|err| {
+                    ApplicationError::ValidationError(format!(
+                        "context_compiler.invalid_tool_result: compiled message index {message_index} (tool_call_id `{}`): {err}",
+                        result.call_id
+                    ))
+                })?;
                 if !meta.is_empty() {
                     canonical.tool_result = Some(meta);
                 }

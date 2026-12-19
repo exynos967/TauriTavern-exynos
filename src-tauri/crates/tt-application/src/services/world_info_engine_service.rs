@@ -475,25 +475,82 @@ impl WorldInfoEngineService {
         let Some(node) = node_opt else {
             return Ok((false, Vec::new()));
         };
-        let ids = node
+        let kind = node.payload.get("kind").and_then(Value::as_str);
+        if kind != Some("book_index") {
+            return Err(ApplicationError::InternalError(format!(
+                "WorldInfo graph index node {index_id} for book `{book_name}` has unexpected kind: {kind:?}"
+            )));
+        }
+        let indexed_book = node.payload.get("indexBook").and_then(Value::as_str);
+        if indexed_book != Some(book_name) {
+            return Err(ApplicationError::InternalError(format!(
+                "WorldInfo graph index node {index_id} ownership mismatch: expected book `{book_name}`, got {indexed_book:?}"
+            )));
+        }
+        if node.payload.get("nodeIds").is_some() {
+            return Err(ApplicationError::InternalError(format!(
+                "WorldInfo graph index node {index_id} for book `{book_name}` contains untrusted raw `nodeIds`; expected deterministic `uids` only"
+            )));
+        }
+        let uids = node
             .payload
-            .get("nodeIds")
+            .get("uids")
             .and_then(Value::as_array)
             .ok_or_else(|| {
                 ApplicationError::InternalError(format!(
-                    "WorldInfo graph index node {index_id} for book `{book_name}` has corrupt `nodeIds` payload"
+                    "WorldInfo graph index node {index_id} for book `{book_name}` has corrupt `uids` payload"
                 ))
             })?;
-        let mut parsed = Vec::with_capacity(ids.len());
-        for (idx, item) in ids.iter().enumerate() {
-            let nid = item.as_u64().ok_or_else(|| {
+        let mut derived_ids = Vec::with_capacity(uids.len());
+        for (idx, item) in uids.iter().enumerate() {
+            let uid = item.as_i64().ok_or_else(|| {
                 ApplicationError::InternalError(format!(
-                    "WorldInfo graph index node {index_id} for book `{book_name}` has non-u64 `nodeIds[{idx}]`: {item}"
+                    "WorldInfo graph index node {index_id} for book `{book_name}` has non-i64 `uids[{idx}]`: {item}"
                 ))
             })?;
-            parsed.push(nid);
+            derived_ids.push(entry_graph_node_id(book_name, uid));
         }
-        Ok((true, parsed))
+        Ok((true, derived_ids))
+    }
+
+    /// Confirms a candidate graph node exists and does not belong to another book or a book index
+    /// before any unlink or delete runs. Rejects cross-book or index-node tampering fail-fast.
+    async fn verify_purge_candidate_ownership(
+        &self,
+        book_name: &str,
+        nid: NodeId,
+    ) -> Result<bool, ApplicationError> {
+        let response = self
+            .execute_graph_op(DatabaseOperation::Get { id: nid })
+            .await?;
+        let DatabaseResponse::Node(node_opt) = response else {
+            return Err(ApplicationError::InternalError(format!(
+                "WorldInfo graph ownership lookup for node {nid} (book `{book_name}`) returned unexpected response: {response:?}"
+            )));
+        };
+        let Some(node) = node_opt else {
+            return Ok(false);
+        };
+        if node.payload.get("kind").and_then(Value::as_str) == Some("book_index") {
+            return Err(ApplicationError::InternalError(format!(
+                "WorldInfo graph purge refused to delete book_index node {nid} while syncing `{book_name}`"
+            )));
+        }
+        if let Some(other_book) = node.payload.get("book").and_then(Value::as_str)
+            && other_book != book_name
+        {
+            return Err(ApplicationError::InternalError(format!(
+                "WorldInfo graph purge ownership mismatch for node {nid}: belongs to book `{other_book}`, refusing delete while syncing `{book_name}`"
+            )));
+        }
+        if let Some(other_index_book) = node.payload.get("indexBook").and_then(Value::as_str)
+            && other_index_book != book_name
+        {
+            return Err(ApplicationError::InternalError(format!(
+                "WorldInfo graph purge ownership mismatch for node {nid}: belongs to indexBook `{other_index_book}`, refusing delete while syncing `{book_name}`"
+            )));
+        }
+        Ok(true)
     }
 
     async fn list_book_graph_nodes(
@@ -528,9 +585,10 @@ impl WorldInfoEngineService {
     }
 
     /// Reconciles and purges every existing graph node for `book_name` from three authoritative
-    /// sources — deterministic book index node, SQLite entries (including disabled), and payload
-    /// query — explicitly unlinking ALL incident edges (both outgoing and cross-book incoming)
-    /// before deleting each node. Returns whether a book index node currently exists.
+    /// sources — deterministic book index (`uids`), SQLite entries (including disabled), and payload
+    /// query — verifying book ownership of every existing node before unlinking ALL incident edges
+    /// (both outgoing and cross-book incoming) and deleting each node. Returns whether a book index
+    /// node currently exists.
     async fn purge_book_graph_nodes(
         &self,
         book_name: &str,
@@ -551,25 +609,41 @@ impl WorldInfoEngineService {
             candidate_ids.insert(node.id);
         }
         // Keep the deterministic book index node alive until every entry node is deleted
-        // so mid-purge failures retain full node-id visibility for subsequent retries.
+        // so mid-purge failures retain full uid visibility for subsequent retries.
         candidate_ids.remove(&index_id);
 
         if candidate_ids.is_empty() {
             return Ok(has_book_index);
         }
 
+        // Verify ownership for ALL candidates before performing any Unlink or Delete so a
+        // cross-book or tampered index fails fast without mutating any other book's nodes/edges.
+        let mut verified_ids = BTreeSet::<NodeId>::new();
+        for nid in candidate_ids {
+            if self
+                .verify_purge_candidate_ownership(book_name, nid)
+                .await?
+            {
+                verified_ids.insert(nid);
+            }
+        }
+
+        if verified_ids.is_empty() {
+            return Ok(has_book_index);
+        }
+
         let mut edges_to_unlink = BTreeSet::<(NodeId, NodeId, String)>::new();
         for node in &tql_nodes {
-            if candidate_ids.contains(&node.id) {
+            if verified_ids.contains(&node.id) {
                 for edge in &node.edges {
                     edges_to_unlink.insert((node.id, edge.target_id, edge.label.clone()));
                 }
             }
         }
 
-        // Explicitly inspect bidirectional 1-hop neighborhoods (all labels) for every candidate
+        // Explicitly inspect bidirectional 1-hop neighborhoods (all labels) for every verified
         // node so cross-book incoming edges are unlinked even on backends without cascading delete.
-        for &nid in &candidate_ids {
+        for &nid in &verified_ids {
             let op = DatabaseOperation::Subgraph {
                 id: nid,
                 max_depth: Some(1),
@@ -608,7 +682,7 @@ impl WorldInfoEngineService {
             }
         }
 
-        for nid in candidate_ids {
+        for nid in verified_ids {
             match self
                 .execute_graph_op(DatabaseOperation::Delete { id: nid })
                 .await
@@ -645,10 +719,10 @@ impl WorldInfoEngineService {
 
         // Upsert entry nodes with deterministic node IDs.
         let unit_vec = vec![1.0_f32; GRAPH_FIXED_DIM];
-        let mut active_node_ids = Vec::with_capacity(active.len());
+        let mut active_uids = Vec::with_capacity(active.len());
         for entry in &active {
             let nid = entry_graph_node_id(&entry.book_name, entry.uid);
-            active_node_ids.push(nid);
+            active_uids.push(entry.uid);
             self.execute_graph_op(DatabaseOperation::Upsert {
                 id: nid,
                 vector: unit_vec.clone(),
@@ -661,15 +735,15 @@ impl WorldInfoEngineService {
             })
             .await?;
         }
-        // Persist deterministic book-level node-id index immediately after node upserts so
-        // future purges remain authoritative even if entry payloads are corrupted or SQLite rows vanish.
+        // Persist deterministic book-level `uids` index immediately after node upserts; future
+        // purges always re-derive NodeIds from `(book_name, uid)` and verify target ownership.
         self.execute_graph_op(DatabaseOperation::Upsert {
             id: index_id,
             vector: unit_vec,
             payload: json!({
                 "kind": "book_index",
                 "indexBook": book_name,
-                "nodeIds": active_node_ids,
+                "uids": active_uids,
             }),
         })
         .await?;

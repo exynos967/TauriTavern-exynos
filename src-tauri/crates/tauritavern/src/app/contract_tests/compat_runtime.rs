@@ -2825,6 +2825,54 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
         "expected structured size limit error, got: {huge_meta_err}"
     );
 
+    // Direct `CompiledContext::to_openai_messages()` shares the exact same checked validation
+    // path (no unchecked bypass): oversized error_code fails fast and unordered duplicate refs normalize.
+    let mut mutated_compiled = compiled;
+    for msg in &mut mutated_compiled.messages {
+        for part in &mut msg.parts {
+            if let tt_domain::models::agent::AgentModelContentPart::ToolResult { result } = part
+                && result.call_id == "call_err"
+            {
+                result.error_code =
+                    Some("e".repeat(tt_contracts::llm_ir::MAX_TOOL_RESULT_ERROR_CODE_BYTES + 1));
+                result.resource_refs = vec![
+                    "z:ref".to_string(),
+                    "a:ref".to_string(),
+                    "z:ref".to_string(),
+                ];
+            }
+        }
+    }
+    let direct_oversized_err = mutated_compiled
+        .to_openai_messages()
+        .expect_err("to_openai_messages() must reject oversized error_code without bypass");
+    assert!(
+        direct_oversized_err.to_string().contains("error_code")
+            && direct_oversized_err.to_string().contains("exceeds"),
+        "expected error_code size limit error from to_openai_messages(), got: {direct_oversized_err}"
+    );
+    for msg in &mut mutated_compiled.messages {
+        for part in &mut msg.parts {
+            if let tt_domain::models::agent::AgentModelContentPart::ToolResult { result } = part
+                && result.call_id == "call_err"
+            {
+                result.error_code = Some("worldinfo.book_locked".to_string());
+            }
+        }
+    }
+    let direct_wire = mutated_compiled
+        .to_openai_messages()
+        .expect("to_openai_messages() succeeds after fixing error_code");
+    let direct_err_msg = direct_wire
+        .iter()
+        .find(|m| m.get("tool_call_id").and_then(Value::as_str) == Some("call_err"))
+        .expect("call_err in direct to_openai_messages");
+    assert_eq!(
+        direct_err_msg["resource_refs"],
+        json!(["a:ref", "z:ref"]),
+        "to_openai_messages() must normalize duplicate/unordered resource_refs"
+    );
+
     // -------------------------------------------------------------------------
     // 2. Downstream provenance fail-fast + Claude is_error forwarding
     // -------------------------------------------------------------------------
@@ -3776,4 +3824,254 @@ async fn worldinfo_sync_book_graph_purges_disabled_and_emptied_book_nodes_and_ed
     assert_eq!(survivor_search.hits.len(), 1);
     assert_eq!(survivor_search.hits[0].book, survivor_book);
     assert_eq!(survivor_search.hits[0].uid, 1);
+
+    // 4. Cross-book tampered `book_index` & ownership-mismatch guard:
+    // Give `SurvivorBook` a second linked entry so we verify its nodes, internal edges, and
+    // Graph recall all survive tampered index/ownership attacks against `purge_book`.
+    let mut s1_linked = WorldEntry::new_default(survivor_book, 1, 0);
+    s1_linked.keys = vec!["harbor".to_string()];
+    s1_linked.comment = "Harbor Keep".to_string();
+    s1_linked.content = "Safe harbor tower guiding ships to the lighthouse.".to_string();
+    let mut s2 = WorldEntry::new_default(survivor_book, 2, 0);
+    s2.keys = vec!["lighthouse".to_string()];
+    s2.comment = "Lighthouse".to_string();
+    s2.content = "Ancient beacon overlooking the harbor.".to_string();
+    fixture
+        .world_info_engine
+        .upsert_entries_batch(survivor_book, vec![s1_linked, s2])
+        .await
+        .expect("seed 2 linked entries in survivor book");
+
+    let mut p_guard = WorldEntry::new_default(purge_book, 10, 0);
+    p_guard.keys = vec!["citadel".to_string()];
+    p_guard.comment = "Citadel".to_string();
+    p_guard.content = "Isolated purge book entry.".to_string();
+    fixture
+        .world_info_engine
+        .upsert_entry(purge_book, p_guard)
+        .await
+        .expect("seed purge book entry 10");
+
+    let survivor_ids_2 = list_node_ids_by_uid(survivor_book.to_string()).await;
+    let survivor_nid_1 = survivor_ids_2[&1];
+    let survivor_nid_2 = survivor_ids_2[&2];
+    let purge_guard_nid = list_node_ids_by_uid(purge_book.to_string()).await[&10];
+
+    let find_book_index_nid = |book: String| {
+        let db = Arc::clone(&fixture.database_service);
+        async move {
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("book".to_string(), Value::String(book));
+            let resp = db
+                .execute(DatabaseRequest::Execute {
+                    namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+                    operation: Box::new(DatabaseOperation::Query {
+                        query: "MATCH (n) WHERE n.indexBook == $book RETURN n".to_string(),
+                        params,
+                    }),
+                })
+                .await
+                .expect("find book_index node");
+            let DatabaseResponse::Query(QueryResult::Query { mut rows }) = resp else {
+                panic!("expected QueryResult::Query");
+            };
+            assert_eq!(rows.len(), 1, "expected exactly 1 book_index node");
+            match rows.remove(0).remove("n") {
+                Some(tt_contracts::database::QueryValue::Node(node)) => node.id,
+                other => panic!("unexpected book_index cell: {other:?}"),
+            }
+        }
+    };
+    let purge_index_nid = find_book_index_nid(purge_book.to_string()).await;
+
+    let assert_survivor_intact = || {
+        let engine = Arc::clone(&fixture.world_info_engine);
+        let db = Arc::clone(&fixture.database_service);
+        let survivor_book = survivor_book.to_string();
+        async move {
+            for nid in [survivor_nid_1, survivor_nid_2] {
+                let resp = db
+                    .execute(DatabaseRequest::Execute {
+                        namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+                        operation: Box::new(DatabaseOperation::Get { id: nid }),
+                    })
+                    .await
+                    .expect("get survivor node");
+                assert!(
+                    matches!(resp, DatabaseResponse::Node(Some(_))),
+                    "survivor node {nid} must remain intact"
+                );
+            }
+            let search = engine
+                .search(
+                    "harbor",
+                    Some(std::slice::from_ref(&survivor_book)),
+                    Some(&[WorldInfoSearchMode::Keyword, WorldInfoSearchMode::Graph]),
+                    10,
+                    LocalEmbeddingModel::default(),
+                )
+                .await
+                .expect("survivor graph recall must remain intact");
+            assert!(
+                search.hits.iter().any(|h| h.book == survivor_book
+                    && h.uid == 2
+                    && h.sources.contains(&WorldInfoRecallSource::Graph)),
+                "survivor internal Graph edge (harbor -> lighthouse) must remain intact: {:?}",
+                search.hits
+            );
+        }
+    };
+
+    // 4a. Injecting raw `nodeIds` pointing to SurvivorBook nodes into `purge_book`'s index fails fast.
+    fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::UpdatePayload {
+                id: purge_index_nid,
+                payload: json!({
+                    "kind": "book_index",
+                    "indexBook": purge_book,
+                    "nodeIds": [survivor_nid_1, survivor_nid_2],
+                    "uids": [10],
+                }),
+            }),
+        })
+        .await
+        .expect("tamper book_index with raw cross-book nodeIds");
+    let raw_ids_err = fixture
+        .world_info_engine
+        .sync_book_graph(purge_book)
+        .await
+        .expect_err("tampered raw nodeIds in book_index must fail fast");
+    assert!(
+        raw_ids_err.to_string().contains("nodeIds"),
+        "expected raw nodeIds rejection, got: {raw_ids_err}"
+    );
+    assert!(
+        fixture
+            .world_info_engine
+            .search(
+                "citadel",
+                Some(&[purge_book.to_string()]),
+                Some(&[WorldInfoSearchMode::Graph]),
+                5,
+                LocalEmbeddingModel::default(),
+            )
+            .await
+            .expect_err("purge_book must remain stale after tampered index failure")
+            .to_string()
+            .contains("stale")
+    );
+    assert_survivor_intact().await;
+
+    // 4b. Tampering `indexBook` to point at SurvivorBook fails fast without touching SurvivorBook.
+    fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::UpdatePayload {
+                id: purge_index_nid,
+                payload: json!({
+                    "kind": "book_index",
+                    "indexBook": survivor_book,
+                    "uids": [1, 2],
+                }),
+            }),
+        })
+        .await
+        .expect("tamper book_index indexBook");
+    let wrong_book_err = fixture
+        .world_info_engine
+        .sync_book_graph(purge_book)
+        .await
+        .expect_err("cross-book indexBook mismatch must fail fast");
+    assert!(
+        wrong_book_err.to_string().contains("ownership mismatch"),
+        "expected ownership mismatch error, got: {wrong_book_err}"
+    );
+    assert_survivor_intact().await;
+
+    // 4c. Even with a valid book_index, a candidate node whose payload claims another book
+    // fails ownership verification before any Unlink or Delete runs.
+    fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::UpdatePayload {
+                id: purge_index_nid,
+                payload: json!({
+                    "kind": "book_index",
+                    "indexBook": purge_book,
+                    "uids": [10],
+                }),
+            }),
+        })
+        .await
+        .expect("restore valid book_index payload");
+    fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::UpdatePayload {
+                id: purge_guard_nid,
+                payload: json!({
+                    "kind": "entry",
+                    "book": survivor_book,
+                    "uid": 99,
+                }),
+            }),
+        })
+        .await
+        .expect("forge cross-book payload on purge candidate node");
+    let candidate_mismatch_err = fixture
+        .world_info_engine
+        .sync_book_graph(purge_book)
+        .await
+        .expect_err("cross-book candidate node payload must fail fast before delete");
+    assert!(
+        candidate_mismatch_err
+            .to_string()
+            .contains("ownership mismatch")
+            && candidate_mismatch_err.to_string().contains(survivor_book),
+        "expected candidate ownership mismatch mentioning SurvivorBook, got: {candidate_mismatch_err}"
+    );
+    let forged_still_present = fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::Get {
+                id: purge_guard_nid,
+            }),
+        })
+        .await
+        .expect("check mismatched node not deleted");
+    assert!(
+        matches!(forged_still_present, DatabaseResponse::Node(Some(_))),
+        "node failing ownership verification must not be deleted"
+    );
+    assert_survivor_intact().await;
+
+    // 4d. Repairing the candidate payload lets sync_book_graph succeed and clears stale.
+    fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::UpdatePayload {
+                id: purge_guard_nid,
+                payload: json!({
+                    "kind": "entry",
+                    "book": purge_book,
+                    "uid": 10,
+                }),
+            }),
+        })
+        .await
+        .expect("repair purge candidate payload");
+    fixture
+        .world_info_engine
+        .sync_book_graph(purge_book)
+        .await
+        .expect("sync recovers and clears stale after repair");
+    assert_survivor_intact().await;
 }
