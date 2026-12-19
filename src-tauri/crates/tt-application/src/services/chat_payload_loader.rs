@@ -6,9 +6,10 @@
 //! - Both character and group chats use the repository's structured header/lines pagination
 //!   ports (`*_tail_lines` + `*_before_lines`) so headers are never guessed from message
 //!   shape heuristics and first messages without legacy `mes`/`is_user` fields are never dropped.
-//! - Backward pagination enforces strict monotonic cursor progress (`next.offset < prev.offset`)
-//!   and `has_more_before`/`offset` consistency so corrupt pagination metadata fails fast
-//!   instead of looping infinitely or truncating history.
+//! - Backward pagination enforces strict contiguous ranges (`next.offset + next.lines.len() == prev.offset`),
+//!   `has_more_before`/`offset` consistency, and checked arithmetic throughout so corrupt
+//!   pagination metadata (stalls, gaps, overlaps, or extreme offsets) fails fast instead of
+//!   looping, skipping messages, or overflowing.
 //! - Every non-empty header and JSONL message line must parse as a JSON object; any storage
 //!   error or format corruption fails fast with exact chat locator and 0-based absolute index.
 
@@ -48,8 +49,10 @@ pub(crate) async fn load_chat_header_and_messages(
 
     validate_tail_cursor(&tail, &locator)?;
 
-    let mut pages: Vec<(usize, Vec<String>)> =
-        vec![(offset_to_usize(tail.cursor.offset, &locator)?, tail.lines)];
+    let tail_start = offset_to_usize(tail.cursor.offset, &locator)?;
+    checked_range_end_usize(tail_start, tail.lines.len(), &locator)?;
+
+    let mut pages: Vec<(usize, Vec<String>)> = vec![(tail_start, tail.lines)];
     let mut cursor = tail.cursor;
     let mut has_more = tail.has_more_before;
 
@@ -68,17 +71,30 @@ pub(crate) async fn load_chat_header_and_messages(
         validate_before_chunk(&chunk, prev_offset, &locator)?;
 
         let page_start = offset_to_usize(chunk.cursor.offset, &locator)?;
+        checked_range_end_usize(page_start, chunk.lines.len(), &locator)?;
         pages.push((page_start, chunk.lines));
         cursor = chunk.cursor;
         has_more = chunk.has_more_before;
     }
 
     pages.reverse();
-    let total_lines: usize = pages.iter().map(|(_, lines)| lines.len()).sum();
+    let mut total_lines = 0usize;
+    for (_, lines) in &pages {
+        total_lines = total_lines.checked_add(lines.len()).ok_or_else(|| {
+            ApplicationError::InternalError(format!(
+                "Chat pagination total message count overflow for `{locator}`"
+            ))
+        })?;
+    }
+
     let mut messages = Vec::with_capacity(total_lines);
     for (page_start, lines) in pages {
         for (rel_idx, line) in lines.into_iter().enumerate() {
-            let abs_idx = page_start + rel_idx;
+            let abs_idx = page_start.checked_add(rel_idx).ok_or_else(|| {
+                ApplicationError::InternalError(format!(
+                    "Chat pagination message index overflow at page offset {page_start} + {rel_idx} for `{locator}`"
+                ))
+            })?;
             let parsed = serde_json::from_str::<Value>(&line).map_err(|err| {
                 ApplicationError::ValidationError(format!(
                     "Invalid JSONL message at index {abs_idx} for `{locator}`: {err}"
@@ -215,7 +231,37 @@ fn offset_to_usize(offset: u64, locator: &str) -> Result<usize, ApplicationError
     })
 }
 
+fn checked_range_end_u64(
+    offset: u64,
+    line_count: usize,
+    locator: &str,
+) -> Result<u64, ApplicationError> {
+    let len_u64 = u64::try_from(line_count).map_err(|_| {
+        ApplicationError::InternalError(format!(
+            "Chat pagination page length {line_count} exceeds u64 for `{locator}`"
+        ))
+    })?;
+    offset.checked_add(len_u64).ok_or_else(|| {
+        ApplicationError::InternalError(format!(
+            "Chat pagination cursor range overflow for `{locator}`: offset {offset} + {line_count} lines"
+        ))
+    })
+}
+
+fn checked_range_end_usize(
+    start: usize,
+    line_count: usize,
+    locator: &str,
+) -> Result<usize, ApplicationError> {
+    start.checked_add(line_count).ok_or_else(|| {
+        ApplicationError::InternalError(format!(
+            "Chat pagination index range overflow for `{locator}`: offset {start} + {line_count} lines"
+        ))
+    })
+}
+
 fn validate_tail_cursor(tail: &ChatPayloadTail, locator: &str) -> Result<(), ApplicationError> {
+    checked_range_end_u64(tail.cursor.offset, tail.lines.len(), locator)?;
     if tail.has_more_before && tail.cursor.offset == 0 {
         return Err(ApplicationError::InternalError(format!(
             "Inconsistent tail pagination cursor for `{locator}`: has_more_before is true at offset 0"
@@ -253,9 +299,17 @@ fn validate_before_chunk(
             chunk.cursor.offset
         )));
     }
-    if chunk.cursor.offset.saturating_add(chunk.lines.len() as u64) > prev_offset {
+    let page_end = checked_range_end_u64(chunk.cursor.offset, chunk.lines.len(), locator)?;
+    if page_end > prev_offset {
         return Err(ApplicationError::InternalError(format!(
-            "Chat pagination page overlaps previous offset for `{locator}`: returned offset {} + {} lines exceeds previous offset {prev_offset}",
+            "Chat pagination page overlaps previous offset for `{locator}`: returned offset {} + {} lines = {page_end} exceeds previous offset {prev_offset}",
+            chunk.cursor.offset,
+            chunk.lines.len()
+        )));
+    }
+    if page_end < prev_offset {
+        return Err(ApplicationError::InternalError(format!(
+            "Chat pagination page has a gap before offset {prev_offset} for `{locator}`: returned offset {} + {} lines ends at {page_end}",
             chunk.cursor.offset,
             chunk.lines.len()
         )));
@@ -699,7 +753,7 @@ mod tests {
             chat_id: "g1".to_string(),
         };
 
-        // 1. Multi-page group pagination stitches pages in exact order.
+        // 1. Multi-page group pagination stitches contiguous pages in exact order.
         let paged_repo = FakeGroupRepo {
             tail: Some(ChatPayloadTail {
                 header: json!({ "chat_metadata": { "tag": "ok" } }).to_string(),
@@ -766,7 +820,96 @@ mod tests {
             );
         }
 
-        // 3. Inconsistent has_more_before vs offset fails fast (both tail and before).
+        // 3. Gap between pages (e.g. tail offset 10, before offset 0 with only 5 lines -> skips 5..9)
+        // must fail fast instead of silently dropping intermediate floors.
+        let gap_repo = FakeGroupRepo {
+            tail: Some(ChatPayloadTail {
+                header: json!({ "chat_metadata": {} }).to_string(),
+                lines: (10..15)
+                    .map(|i| json!({ "mes": format!("m-{i}") }).to_string())
+                    .collect(),
+                cursor: ChatPayloadCursor {
+                    offset: 10,
+                    size: 100,
+                    modified_millis: 1,
+                },
+                has_more_before: true,
+            }),
+            before: Some(ChatPayloadChunk {
+                lines: (0..5)
+                    .map(|i| json!({ "mes": format!("m-{i}") }).to_string())
+                    .collect(),
+                cursor: ChatPayloadCursor {
+                    offset: 0,
+                    size: 100,
+                    modified_millis: 1,
+                },
+                has_more_before: false,
+            }),
+        };
+        let err = load_chat_header_and_messages(&group_ref, &empty_chat, &gap_repo)
+            .await
+            .expect_err("pagination gap must fail fast");
+        assert!(
+            err.to_string().contains("gap") && err.to_string().contains("group:g1"),
+            "expected pagination gap error, got: {err}"
+        );
+
+        // 4. Overlapping page range fails fast.
+        let overlap_repo = FakeGroupRepo {
+            tail: Some(ChatPayloadTail {
+                header: json!({ "chat_metadata": {} }).to_string(),
+                lines: vec![json!({ "mes": "m-4" }).to_string()],
+                cursor: ChatPayloadCursor {
+                    offset: 4,
+                    size: 100,
+                    modified_millis: 1,
+                },
+                has_more_before: true,
+            }),
+            before: Some(ChatPayloadChunk {
+                lines: (2..6)
+                    .map(|i| json!({ "mes": format!("m-{i}") }).to_string())
+                    .collect(),
+                cursor: ChatPayloadCursor {
+                    offset: 2,
+                    size: 100,
+                    modified_millis: 1,
+                },
+                has_more_before: true,
+            }),
+        };
+        let err = load_chat_header_and_messages(&group_ref, &empty_chat, &overlap_repo)
+            .await
+            .expect_err("overlapping page must fail fast");
+        assert!(err.to_string().contains("overlaps"));
+
+        // 5. Extreme offset / arithmetic overflow fails fast without panicking or looping.
+        let overflow_tail_repo = FakeGroupRepo {
+            tail: Some(ChatPayloadTail {
+                header: json!({ "chat_metadata": {} }).to_string(),
+                lines: vec![
+                    json!({ "mes": "a" }).to_string(),
+                    json!({ "mes": "b" }).to_string(),
+                ],
+                cursor: ChatPayloadCursor {
+                    offset: u64::MAX - 1,
+                    size: 100,
+                    modified_millis: 1,
+                },
+                has_more_before: true,
+            }),
+            before: None,
+        };
+        let err = load_chat_header_and_messages(&group_ref, &empty_chat, &overflow_tail_repo)
+            .await
+            .expect_err("extreme offset overflow must fail fast");
+        assert!(
+            err.to_string().contains("overflow") && err.to_string().contains("group:g1"),
+            "expected overflow error, got: {err}"
+        );
+
+        // 6. Inconsistent has_more_before vs offset fails fast.
         let truncated_tail_repo = FakeGroupRepo {
             tail: Some(ChatPayloadTail {
                 header: json!({ "chat_metadata": {} }).to_string(),
@@ -788,7 +931,7 @@ mod tests {
                 .contains("Inconsistent tail pagination cursor")
         );
 
-        // 4. Character chat first message without legacy `mes`/`is_user` (e.g. tool/role-content)
+        // 7. Character chat first message without legacy `mes`/`is_user` (e.g. tool/role-content)
         // is preserved intact alongside its structured header — zero header-guessing loss.
         let modern_char_repo = FakeChatRepo {
             tail: Some(ChatPayloadTail {
@@ -821,23 +964,26 @@ mod tests {
         assert_eq!(char_msgs[0]["role"], json!("tool"));
         assert_eq!(char_msgs[0]["tool_call_id"], json!("call_1"));
 
-        // 5. Corrupt JSONL line at absolute index 50001 fails fast with exact index & locator.
+        // 8. Corrupt JSONL line at absolute index 3 in second page fails fast with exact index & locator.
         let corrupt_line_repo = FakeGroupRepo {
             tail: Some(ChatPayloadTail {
                 header: json!({ "chat_metadata": {} }).to_string(),
                 lines: vec![
-                    json!({ "mes": "valid-50000" }).to_string(),
+                    json!({ "mes": "valid-2" }).to_string(),
                     "{not valid json".to_string(),
                 ],
                 cursor: ChatPayloadCursor {
-                    offset: 50_000,
+                    offset: 2,
                     size: 100,
                     modified_millis: 1,
                 },
                 has_more_before: true,
             }),
             before: Some(ChatPayloadChunk {
-                lines: vec![json!({ "mes": "prefix" }).to_string()],
+                lines: vec![
+                    json!({ "mes": "m0" }).to_string(),
+                    json!({ "mes": "m1" }).to_string(),
+                ],
                 cursor: ChatPayloadCursor {
                     offset: 0,
                     size: 100,
@@ -850,11 +996,11 @@ mod tests {
             .await
             .expect_err("corrupt JSONL line must fail fast");
         assert!(
-            err.to_string().contains("50001") && err.to_string().contains("group:g1"),
+            err.to_string().contains("index 3") && err.to_string().contains("group:g1"),
             "error must report exact absolute index and locator: {err}"
         );
 
-        // 6. Corrupt or non-object header fails fast.
+        // 9. Corrupt or non-object header fails fast.
         for bad_header in ["{broken header", "[\"not\", \"object\"]"] {
             let corrupt_header_repo = FakeGroupRepo {
                 tail: Some(ChatPayloadTail {
@@ -875,7 +1021,7 @@ mod tests {
             assert!(err.to_string().contains("header"));
         }
 
-        // 7. Explicit NotFound returns empty; real storage errors propagate.
+        // 10. Explicit NotFound returns empty; real storage errors propagate.
         let missing_char = AgentChatRef::Character {
             character_id: "Alice".to_string(),
             file_name: "missing".to_string(),

@@ -115,6 +115,7 @@ mod world_info;
 struct NotifyingAgentRunRepository {
     inner: Arc<SqliteAgentRepository>,
     notify: Arc<Notify>,
+    fail_append_event_type: std::sync::Mutex<Option<(String, String)>>,
 }
 
 impl NotifyingAgentRunRepository {
@@ -122,7 +123,13 @@ impl NotifyingAgentRunRepository {
         Self {
             inner,
             notify: Arc::new(Notify::new()),
+            fail_append_event_type: std::sync::Mutex::new(None),
         }
+    }
+
+    fn fail_append_event_for(&self, event_type: &str, message: &str) {
+        *self.fail_append_event_type.lock().unwrap() =
+            Some((event_type.to_string(), message.to_string()));
     }
 }
 
@@ -232,6 +239,11 @@ impl AgentRunRepository for NotifyingAgentRunRepository {
         event_type: &str,
         payload: Value,
     ) -> Result<tt_domain::models::agent::AgentRunEvent, DomainError> {
+        if let Some((target_type, message)) = self.fail_append_event_type.lock().unwrap().clone()
+            && target_type == event_type
+        {
+            return Err(DomainError::InternalError(message));
+        }
         let result = self
             .inner
             .append_event(run_id, level, event_type, payload)

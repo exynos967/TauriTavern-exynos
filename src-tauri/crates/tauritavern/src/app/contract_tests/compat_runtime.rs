@@ -1591,3 +1591,491 @@ async fn agent_output_side_effect_failure_halts_in_partial_success_with_exact_sw
         "side effects must NOT execute when swipe_id is out of swipes bounds"
     );
 }
+
+#[tokio::test]
+async fn output_side_effects_event_persistence_failure_does_not_mask_root_error() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let responses = vec![json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "Commit broken template.",
+                "tool_calls": [
+                    {
+                        "id": "call_write_mask",
+                        "type": "function",
+                        "function": {
+                            "name": "workspace_write_file",
+                            "arguments": "{\"path\":\"output/main.md\",\"content\":\"<% throw new Error('template_boom'); %>Committed\"}"
+                        }
+                    },
+                    {
+                        "id": "call_commit_mask",
+                        "type": "function",
+                        "function": {
+                            "name": "workspace_commit",
+                            "arguments": "{}"
+                        }
+                    }
+                ]
+            }
+        }]
+    })];
+    let fixture = agent_runtime_fixture_with_responses(temp.path(), responses);
+    fixture
+        .agent_repository
+        .fail_append_event_for("output_side_effects_failed", "event journal disk full");
+    let profile = resolve_contract_profile(&fixture).await;
+
+    let file_name = "mask_test.jsonl";
+    let mut msg0 = ChatMessage::character("Alice", "Swipe 0");
+    msg0.additional.insert("swipe_id".to_string(), json!(2));
+    msg0.additional
+        .insert("swipes".to_string(), json!(["s0", "s1", "s2"]));
+    save_test_chat(&fixture.chat_repository, "Alice", file_name, vec![msg0]).await;
+
+    let mut run = contract_run(
+        "run_event_fail_no_mask",
+        AgentRunPresentation::Foreground,
+        &profile,
+    );
+    run.target = tt_domain::models::agent::AgentRunTarget::Chat(
+        tt_domain::models::agent::AgentChatRunTarget {
+            stable_chat_id: "stable-mask-check".to_string(),
+            chat_ref: AgentChatRef::Character {
+                character_id: "Alice".to_string(),
+                file_name: file_name.to_string(),
+            },
+            generation_type: "normal".to_string(),
+            skill_scope_refs: Default::default(),
+            persist_base_state_id: None,
+            input_message_count: None,
+            presentation: AgentRunPresentation::Foreground,
+        },
+    );
+    fixture
+        .agent_repository
+        .create_run(&run)
+        .await
+        .expect("create run");
+
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+    let resolver_svc = fixture.service.clone();
+    let resolver_repo = fixture.agent_repository.clone();
+    let resolver_run_id = run.id.clone();
+    let resolver = async move {
+        let mut resolved = 0usize;
+        loop {
+            let notified = resolver_repo.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let evs = read_agent_events(&resolver_repo, &resolver_run_id).await;
+            for ev in evs
+                .iter()
+                .filter(|e| e.event_type == "chat_commit_requested")
+                .skip(resolved)
+            {
+                resolver_svc
+                    .resolve_chat_commit(AgentResolveChatCommitDto {
+                        run_id: resolver_run_id.clone(),
+                        commit_id: ev.payload["commitId"].as_str().unwrap().to_string(),
+                        message_id: Some("0".to_string()),
+                        error: None,
+                    })
+                    .await?;
+                resolved += 1;
+            }
+            let cur = resolver_repo
+                .load_run(&resolver_run_id)
+                .await
+                .expect("load run");
+            if matches!(
+                cur.status,
+                AgentRunStatus::Completed
+                    | AgentRunStatus::PartialSuccess
+                    | AgentRunStatus::Cancelled
+                    | AgentRunStatus::Failed
+            ) {
+                return Ok(());
+            }
+            notified.await;
+        }
+    };
+
+    let loop_result = execute_agent_loop_with_host_resolver(
+        fixture.service.clone(),
+        run.id.clone(),
+        json!({ "chatCompletionPayload": chat_request("mask").payload }),
+        profile,
+        &mut cancel_rx,
+        resolver,
+    )
+    .await;
+
+    let terminal = fixture
+        .agent_repository
+        .load_run(&run.id)
+        .await
+        .expect("load terminal run");
+    assert_eq!(terminal.status, AgentRunStatus::PartialSuccess);
+
+    let events = read_agent_events(&fixture.agent_repository, &run.id).await;
+    let partial_ev = events
+        .iter()
+        .find(|e| e.event_type == "run_partial_success")
+        .expect("run_partial_success emitted");
+    let partial_msg = partial_ev.payload["message"].as_str().unwrap_or_default();
+    assert!(
+        partial_msg.contains("template_boom")
+            && partial_msg.contains("stableChatId=stable-mask-check")
+            && partial_msg.contains("messageIndex=0")
+            && partial_msg.contains("swipeId=2")
+            && partial_msg.contains("retryAction=prompt_template_handle:apply_output_side_effects")
+            && !partial_msg.contains("event journal disk full"),
+        "original side-effect error and retry context must survive event write failure, got: {partial_msg}"
+    );
+    if let Err(err) = loop_result {
+        let err_str = err.to_string();
+        assert!(
+            err_str.contains("template_boom") && !err_str.contains("event journal disk full"),
+            "returned loop error must preserve original side-effect error: {err_str}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_while_allowing_not_found()
+ {
+    use tt_application::services::prompt_template_service::{
+        PromptTemplateService, TemplateSessionInit,
+    };
+    use tt_contracts::byte_commit::CommitBegin;
+    use tt_contracts::character::{CharacterChat, CharacterCreateResult};
+    use tt_contracts::prompt_template::TemplateEvalMode;
+    use tt_contracts::world_info::WorldInfoListItem;
+    use tt_domain::macro_engine::MacroEngine;
+    use tt_domain::models::character::Character;
+    use tt_domain::models::world_info::{WorldBookMeta, WorldEntryL1Source};
+    use tt_ports::avatar_images::ImageCrop;
+    use tt_ports::repositories::world_info_repository::{WorldEntryFtsHit, WorldInfoRepository};
+
+    struct FaultInjectingWorldInfoRepo;
+
+    #[async_trait]
+    impl WorldInfoRepository for FaultInjectingWorldInfoRepo {
+        async fn read_world_info_json(&self, _: &str) -> Result<Option<Vec<u8>>, DomainError> {
+            unreachable!()
+        }
+        async fn write_world_info_json(&self, _: &str, _: Vec<u8>) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn begin_commit(&self) -> Result<CommitBegin, DomainError> {
+            unreachable!()
+        }
+        async fn append_commit(&self, _: &str, _: u64, _: &[u8]) -> Result<u64, DomainError> {
+            unreachable!()
+        }
+        async fn finish_commit(&self, _: &str, _: u64) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn abort_commit(&self, _: &str) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn delete_world_info(&self, _: &str) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn import_world_info(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn list_world_names(&self) -> Result<Vec<String>, DomainError> {
+            unreachable!()
+        }
+        async fn list_world_info(&self) -> Result<Vec<WorldInfoListItem>, DomainError> {
+            unreachable!()
+        }
+        async fn get_world_book_meta(&self, _: &str) -> Result<Option<WorldBookMeta>, DomainError> {
+            unreachable!()
+        }
+        async fn list_world_books_meta(&self) -> Result<Vec<WorldBookMeta>, DomainError> {
+            unreachable!()
+        }
+        async fn list_entries(&self, book_name: &str) -> Result<Vec<WorldEntry>, DomainError> {
+            match book_name {
+                "MissingBook" => Err(DomainError::NotFound("book not found".to_string())),
+                "CorruptBook" => Err(DomainError::InternalError(
+                    "sqlite page corrupt".to_string(),
+                )),
+                _ => Ok(Vec::new()),
+            }
+        }
+        async fn list_entries_for_books(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            unreachable!()
+        }
+        async fn get_entry(&self, _: &str, _: i64) -> Result<Option<WorldEntry>, DomainError> {
+            unreachable!()
+        }
+        async fn upsert_entry(&self, _: &str, _: WorldEntry) -> Result<WorldEntry, DomainError> {
+            unreachable!()
+        }
+        async fn upsert_entries_batch(
+            &self,
+            _: &str,
+            _: Vec<WorldEntry>,
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            unreachable!()
+        }
+        async fn delete_entries(&self, _: &str, _: &[i64]) -> Result<usize, DomainError> {
+            unreachable!()
+        }
+        async fn update_entry_l1(
+            &self,
+            _: &str,
+            _: i64,
+            _: String,
+            _: WorldEntryL1Source,
+            _: String,
+        ) -> Result<WorldEntry, DomainError> {
+            unreachable!()
+        }
+        async fn search_entries_fts(
+            &self,
+            _: &str,
+            _: Option<&[String]>,
+            _: bool,
+            _: usize,
+        ) -> Result<Vec<WorldEntryFtsHit>, DomainError> {
+            unreachable!()
+        }
+        async fn export_world_info_png(
+            &self,
+            _: &str,
+            _: Option<&[u8]>,
+        ) -> Result<Vec<u8>, DomainError> {
+            unreachable!()
+        }
+    }
+
+    struct FaultInjectingCharacterRepo;
+
+    #[async_trait]
+    impl CharacterRepository for FaultInjectingCharacterRepo {
+        async fn find_by_name(&self, name: &str) -> Result<Character, DomainError> {
+            match name {
+                "MissingChar" => Err(DomainError::NotFound("character missing".to_string())),
+                "CorruptChar" => Err(DomainError::InternalError("card png corrupt".to_string())),
+                _ => Err(DomainError::NotFound(name.to_string())),
+            }
+        }
+        async fn find_all(&self, _: bool) -> Result<Vec<Character>, DomainError> {
+            unreachable!()
+        }
+        async fn list_avatar_filenames(&self) -> Result<Vec<String>, DomainError> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &str, _: bool) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn write_character_card_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&Path>,
+            _: Option<ImageCrop>,
+        ) -> Result<Character, DomainError> {
+            unreachable!()
+        }
+        async fn rename(&self, _: &str, _: &str) -> Result<Character, DomainError> {
+            unreachable!()
+        }
+        async fn duplicate(&self, _: &str) -> Result<Character, DomainError> {
+            unreachable!()
+        }
+        async fn import_character(
+            &self,
+            _: &Path,
+            _: Option<String>,
+        ) -> Result<Character, DomainError> {
+            unreachable!()
+        }
+        async fn replace_character(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> Result<Character, DomainError> {
+            unreachable!()
+        }
+        async fn read_character_card_json(&self, _: &str) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn export_character_png_bytes(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<u8>, DomainError> {
+            unreachable!()
+        }
+        async fn create_with_avatar(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&Path>,
+            _: Option<ImageCrop>,
+        ) -> Result<CharacterCreateResult, DomainError> {
+            unreachable!()
+        }
+        async fn get_character_chats(
+            &self,
+            _: &str,
+            _: bool,
+        ) -> Result<Vec<CharacterChat>, DomainError> {
+            unreachable!()
+        }
+        async fn clear_cache(&self) -> Result<(), DomainError> {
+            unreachable!()
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let tpl_svc = PromptTemplateService::new(
+        Arc::new(tt_adapter_prompt_template::QuickJsPromptTemplateEvaluator::new()),
+        fixture.chat_state_service.clone(),
+        Arc::new(FaultInjectingWorldInfoRepo),
+        Arc::new(FaultInjectingCharacterRepo),
+        fixture.chat_repository.clone(),
+        fixture.chat_repository.clone(),
+    );
+
+    // 1. begin_session allows NotFound world book, but fails fast on real storage errors.
+    let ok_session = tpl_svc
+        .begin_session(TemplateSessionInit {
+            mode: TemplateEvalMode::ReadOnlyPreview,
+            character: None,
+            chat_messages: Vec::new(),
+            active_world_books: vec!["MissingBook".to_string()],
+            global_variables: Map::new(),
+            local_variables: Map::new(),
+            message_variables: Map::new(),
+            materialize_initial_into_local: false,
+            macro_engine: MacroEngine::default(),
+        })
+        .await
+        .expect("NotFound world book allowed in begin_session");
+
+    // 2. Dynamic getwi('MissingBook', ...) returns empty string; getwi('CorruptBook', ...) fails fast!
+    let missing_wi_rendered = ok_session
+        .evaluate_segment(
+            "<%= getwi('MissingBook', 'any') %>",
+            "test:missing_wi",
+            None,
+        )
+        .await
+        .expect("getwi on NotFound book returns empty string");
+    assert_eq!(missing_wi_rendered, "");
+
+    let corrupt_wi_err = ok_session
+        .evaluate_segment(
+            "<%= getwi('CorruptBook', 'any') %>",
+            "test:corrupt_wi",
+            None,
+        )
+        .await
+        .expect_err("getwi on corrupt world book must fail fast");
+    assert!(
+        corrupt_wi_err.to_string().contains("CorruptBook")
+            && corrupt_wi_err.to_string().contains("sqlite page corrupt"),
+        "expected world book locator + root error, got: {corrupt_wi_err}"
+    );
+
+    let begin_err = match tpl_svc
+        .begin_session(TemplateSessionInit {
+            mode: TemplateEvalMode::ReadOnlyPreview,
+            character: None,
+            chat_messages: Vec::new(),
+            active_world_books: vec!["CorruptBook".to_string()],
+            global_variables: Map::new(),
+            local_variables: Map::new(),
+            message_variables: Map::new(),
+            materialize_initial_into_local: false,
+            macro_engine: MacroEngine::default(),
+        })
+        .await
+    {
+        Ok(_) => panic!("begin_session must fail fast on world book storage error"),
+        Err(err) => err,
+    };
+    assert!(
+        begin_err.to_string().contains("CorruptBook")
+            && begin_err.to_string().contains("sqlite page corrupt"),
+        "expected CorruptBook locator + error, got: {begin_err}"
+    );
+
+    // 3. preview_template allows NotFound character, but fails fast on corrupt character card.
+    let preview_missing = tpl_svc
+        .preview_template(PromptTemplatePreviewRequestDto {
+            template: "<%= 2 + 2 %>".to_string(),
+            character_name: Some("MissingChar".to_string()),
+            chat_file: None,
+            group_id: None,
+            stable_chat_id: None,
+            message_index: None,
+            user_name: None,
+            active_world_books: vec!["MissingBook".to_string()],
+            source_label: None,
+        })
+        .await
+        .expect("NotFound character allowed in preview_template");
+    assert_eq!(preview_missing.rendered, "4");
+
+    let preview_corrupt = tpl_svc
+        .preview_template(PromptTemplatePreviewRequestDto {
+            template: "<%= 2 + 2 %>".to_string(),
+            character_name: Some("CorruptChar".to_string()),
+            chat_file: None,
+            group_id: None,
+            stable_chat_id: None,
+            message_index: None,
+            user_name: None,
+            active_world_books: Vec::new(),
+            source_label: None,
+        })
+        .await
+        .expect_err("corrupt character must fail fast in preview_template");
+    assert!(
+        preview_corrupt.to_string().contains("CorruptChar")
+            && preview_corrupt.to_string().contains("card png corrupt"),
+        "expected CorruptChar locator + error, got: {preview_corrupt}"
+    );
+
+    // 4. apply_output_side_effects fails fast on corrupt character card instead of swallowing.
+    let side_effect_corrupt = tpl_svc
+        .apply_output_side_effects(OutputSideEffectRequestDto {
+            character_name: Some("CorruptChar".to_string()),
+            chat_file: Some("missing_chat.jsonl".to_string()),
+            group_id: None,
+            stable_chat_id: "stable-corrupt-char".to_string(),
+            message_index: 0,
+            swipe_id: 0,
+            content: "<% setvar('x', 1); %>hi".to_string(),
+            parent_state_id: None,
+            run_id: None,
+            user_name: None,
+            active_world_books: Vec::new(),
+        })
+        .await
+        .expect_err("corrupt character must fail fast in apply_output_side_effects");
+    assert!(
+        side_effect_corrupt.to_string().contains("CorruptChar")
+            && side_effect_corrupt.to_string().contains("card png corrupt"),
+        "expected CorruptChar locator + error, got: {side_effect_corrupt}"
+    );
+}

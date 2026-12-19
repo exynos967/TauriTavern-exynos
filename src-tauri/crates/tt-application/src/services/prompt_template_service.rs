@@ -83,9 +83,14 @@ impl PromptTemplateService {
             if world_entries_by_book.contains_key(book) {
                 continue;
             }
-            if let Ok(entries) = self.world_info_repository.list_entries(book).await {
-                world_entries_by_book.insert(book.clone(), entries);
-            }
+            let entries = match self.world_info_repository.list_entries(book).await {
+                Ok(entries) => entries,
+                Err(DomainError::NotFound(_)) => Vec::new(),
+                Err(err) => {
+                    return Err(map_repo_error_with_locator("world info book", book, err));
+                }
+            };
+            world_entries_by_book.insert(book.clone(), entries);
         }
 
         let initial_vars = extract_initial_variables(
@@ -102,11 +107,15 @@ impl PromptTemplateService {
             }
         }
 
-        let character_json = params
-            .character
-            .as_deref()
-            .and_then(|c| serde_json::to_value(c).ok())
-            .unwrap_or(Value::Null);
+        let character_json = match params.character.as_deref() {
+            Some(c) => serde_json::to_value(c).map_err(|err| {
+                ApplicationError::InternalError(format!(
+                    "Failed to serialize character `{}` for template context: {err}",
+                    c.name
+                ))
+            })?,
+            None => Value::Null,
+        };
 
         let shared = Arc::new(TemplateTransactionState {
             mode: params.mode,
@@ -151,11 +160,7 @@ impl PromptTemplateService {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            Some(name) => self
-                .character_repository
-                .find_shared_by_name(name)
-                .await
-                .ok(),
+            Some(name) => load_optional_character(self.character_repository.as_ref(), name).await?,
             None => None,
         };
 
@@ -333,11 +338,9 @@ impl PromptTemplateService {
         };
 
         let character = match &chat_ref {
-            AgentChatRef::Character { character_id, .. } => self
-                .character_repository
-                .find_shared_by_name(character_id)
-                .await
-                .ok(),
+            AgentChatRef::Character { character_id, .. } => {
+                load_optional_character(self.character_repository.as_ref(), character_id).await?
+            }
             AgentChatRef::Group { .. } => None,
         };
         let mut active_books = request.active_world_books.clone();
@@ -776,28 +779,36 @@ impl TemplateTransactionState {
         Ok(rendered)
     }
 
-    fn load_book_entries(&self, book: &str) -> Vec<WorldEntry> {
+    fn load_book_entries(&self, book: &str) -> Result<Vec<WorldEntry>, DomainError> {
         {
             let guard = self
                 .world_entries_by_book
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(entries) = guard.get(book) {
-                return entries.clone();
+                return Ok(entries.clone());
             }
         }
         let repo = Arc::clone(&self.world_info_repository);
         let book_owned = book.to_string();
-        let loaded = self
+        let loaded = match self
             .tokio_handle
             .block_on(async move { repo.list_entries(&book_owned).await })
-            .unwrap_or_default();
+        {
+            Ok(entries) => entries,
+            Err(DomainError::NotFound(_)) => Vec::new(),
+            Err(err) => {
+                return Err(DomainError::InternalError(format!(
+                    "Failed to load world info book `{book}`: {err}"
+                )));
+            }
+        };
         let mut guard = self
             .world_entries_by_book
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.insert(book.to_string(), loaded.clone());
-        loaded
+        Ok(loaded)
     }
 }
 
@@ -958,7 +969,7 @@ impl PromptTemplateHost for TemplateTransactionState {
         let needle_uid = needle.parse::<i64>().ok();
 
         for book in target_books {
-            let entries = self.load_book_entries(&book);
+            let entries = self.load_book_entries(&book)?;
             if let Some(found) = entries.iter().find(|entry| {
                 needle_uid.is_some_and(|uid| entry.uid == uid)
                     || entry.entry_key == needle
@@ -1185,4 +1196,41 @@ pub fn compute_output_idempotency_key(
         "{stable_chat_id}:{message_index}:{swipe_id}:{}",
         sha256_hex(content)
     )
+}
+
+pub(crate) async fn load_optional_character(
+    character_repository: &dyn CharacterRepository,
+    name: &str,
+) -> Result<Option<Arc<Character>>, ApplicationError> {
+    match character_repository.find_shared_by_name(name).await {
+        Ok(ch) => Ok(Some(ch)),
+        Err(DomainError::NotFound(_)) => Ok(None),
+        Err(err) => Err(map_repo_error_with_locator("character", name, err)),
+    }
+}
+
+fn map_repo_error_with_locator(kind: &str, name: &str, err: DomainError) -> ApplicationError {
+    let prefix = format!("Failed to load {kind} `{name}`");
+    match ApplicationError::from(err) {
+        ApplicationError::InternalError(msg) => {
+            ApplicationError::InternalError(format!("{prefix}: {msg}"))
+        }
+        ApplicationError::ValidationError(msg) => {
+            ApplicationError::ValidationError(format!("{prefix}: {msg}"))
+        }
+        ApplicationError::PermissionDenied(msg) => {
+            ApplicationError::PermissionDenied(format!("{prefix}: {msg}"))
+        }
+        ApplicationError::Unauthorized(msg) => {
+            ApplicationError::Unauthorized(format!("{prefix}: {msg}"))
+        }
+        ApplicationError::Conflict(msg) => ApplicationError::Conflict(format!("{prefix}: {msg}")),
+        ApplicationError::Transient(msg) => ApplicationError::Transient(format!("{prefix}: {msg}")),
+        ApplicationError::RateLimited(msg) => {
+            ApplicationError::RateLimited(format!("{prefix}: {msg}"))
+        }
+        ApplicationError::Cancelled(msg) => ApplicationError::Cancelled(format!("{prefix}: {msg}")),
+        ApplicationError::NotFound(msg) => ApplicationError::NotFound(format!("{prefix}: {msg}")),
+        ApplicationError::UpstreamFailure(failure) => ApplicationError::UpstreamFailure(failure),
+    }
 }

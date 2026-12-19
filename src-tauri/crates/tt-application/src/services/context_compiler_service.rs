@@ -333,11 +333,13 @@ impl ContextCompilerService {
 
         // 2. Load Character (when character chat) and Chat history directly from SQLite.
         let character: Option<Arc<Character>> = match &request.chat_ref {
-            AgentChatRef::Character { character_id, .. } => self
-                .character_repository
-                .find_shared_by_name(character_id)
-                .await
-                .ok(),
+            AgentChatRef::Character { character_id, .. } => {
+                crate::services::prompt_template_service::load_optional_character(
+                    self.character_repository.as_ref(),
+                    character_id,
+                )
+                .await?
+            }
             AgentChatRef::Group { .. } => None,
         };
 

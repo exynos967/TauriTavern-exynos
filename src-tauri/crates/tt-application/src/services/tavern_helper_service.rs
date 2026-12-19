@@ -366,11 +366,15 @@ impl TavernHelperService {
                 entry.entry_key = entry.uid.to_string();
             }
             // Merge with existing unknown fields when updating an existing entry by UID/key.
-            if let Ok(Some(existing)) = self.world_info_engine.get_entry(book, entry.uid).await {
-                if entry.extra_raw_json == "{}" || entry.extra_raw_json.trim().is_empty() {
-                    entry.extra_raw_json = existing.extra_raw_json;
+            match self.world_info_engine.get_entry(book, entry.uid).await {
+                Ok(Some(existing)) => {
+                    if entry.extra_raw_json == "{}" || entry.extra_raw_json.trim().is_empty() {
+                        entry.extra_raw_json = existing.extra_raw_json;
+                    }
+                    entry.entry_key = existing.entry_key;
                 }
-                entry.entry_key = existing.entry_key;
+                Ok(None) | Err(ApplicationError::NotFound(_)) => {}
+                Err(err) => return Err(err),
             }
             updated.push(self.world_info_engine.upsert_entry(book, entry).await?);
         }
@@ -382,11 +386,11 @@ impl TavernHelperService {
         book: &str,
         entries: Vec<WorldEntry>,
     ) -> Result<Vec<WorldEntry>, ApplicationError> {
-        let existing = self
-            .world_info_engine
-            .list_entries(book)
-            .await
-            .unwrap_or_default();
+        let existing = match self.world_info_engine.list_entries(book).await {
+            Ok(list) => list,
+            Err(ApplicationError::NotFound(_)) => Vec::new(),
+            Err(err) => return Err(err),
+        };
         let mut next_uid = existing
             .iter()
             .map(|e| e.uid)
@@ -682,7 +686,7 @@ impl TavernHelperService {
                 request.placement
             ))
         })?;
-        let macros = self.build_macro_engine(ctx).await.ok();
+        let macros = self.build_macro_engine(ctx).await?;
         self.regex_service
             .format_string(
                 &request.text,
@@ -695,7 +699,7 @@ impl TavernHelperService {
                 },
                 ctx.character_name.as_deref(),
                 ctx.preset_name.as_deref(),
-                macros.as_ref(),
+                Some(&macros),
             )
             .await
     }
@@ -1498,11 +1502,13 @@ impl TavernHelperService {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            Some(name) => match self.character_repository.find_shared_by_name(name).await {
-                Ok(ch) => Some(ch),
-                Err(tt_domain::errors::DomainError::NotFound(_)) => None,
-                Err(err) => return Err(err.into()),
-            },
+            Some(name) => {
+                crate::services::prompt_template_service::load_optional_character(
+                    self.character_repository.as_ref(),
+                    name,
+                )
+                .await?
+            }
             None => None,
         };
         let global_variables = self.chat_state_service.get_global_variables().await?;

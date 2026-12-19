@@ -372,21 +372,15 @@ impl AgentRuntimeService {
                     {
                         Ok(id) => id,
                         Err(error) => {
-                            self.event(
-                                run_id,
-                                AgentRunEventLevel::Error,
-                                "output_side_effects_failed",
-                                json!({
-                                    "messageIndex": msg_idx,
-                                    "stableChatId": chat_target.stable_chat_id.as_str(),
-                                    "retryAction": "prompt_template_handle:apply_output_side_effects",
-                                    "message": error.to_string(),
-                                }),
-                            )
-                            .await?;
-                            return Err(ApplicationError::ValidationError(format!(
-                                "agent.output_side_effects_failed: {error}"
-                            )));
+                            return Err(self
+                                .fail_output_side_effects(
+                                    run_id,
+                                    chat_target.stable_chat_id.as_str(),
+                                    msg_idx,
+                                    None,
+                                    &error,
+                                )
+                                .await);
                         }
                     };
                     match self
@@ -425,22 +419,15 @@ impl AgentRuntimeService {
                         }
                         Ok(_) => {}
                         Err(error) => {
-                            self.event(
-                                run_id,
-                                AgentRunEventLevel::Error,
-                                "output_side_effects_failed",
-                                json!({
-                                    "messageIndex": msg_idx,
-                                    "swipeId": swipe_id,
-                                    "stableChatId": chat_target.stable_chat_id.as_str(),
-                                    "retryAction": "prompt_template_handle:apply_output_side_effects",
-                                    "message": error.to_string(),
-                                }),
-                            )
-                            .await?;
-                            return Err(ApplicationError::ValidationError(format!(
-                                "agent.output_side_effects_failed: {error}"
-                            )));
+                            return Err(self
+                                .fail_output_side_effects(
+                                    run_id,
+                                    chat_target.stable_chat_id.as_str(),
+                                    msg_idx,
+                                    Some(swipe_id),
+                                    &error,
+                                )
+                                .await);
                         }
                     }
                 }
@@ -667,6 +654,52 @@ impl AgentRuntimeService {
         self.active_persistent_state_metadata_updates
             .clear_for_run(run_id)
             .await;
+    }
+
+    async fn fail_output_side_effects(
+        &self,
+        run_id: &str,
+        stable_chat_id: &str,
+        message_index: usize,
+        swipe_id: Option<usize>,
+        root_error: &ApplicationError,
+    ) -> ApplicationError {
+        const RETRY_ACTION: &str = "prompt_template_handle:apply_output_side_effects";
+        let mut payload = json!({
+            "messageIndex": message_index,
+            "stableChatId": stable_chat_id,
+            "retryAction": RETRY_ACTION,
+            "message": root_error.to_string(),
+        });
+        if let Some(id) = swipe_id {
+            payload["swipeId"] = json!(id);
+        }
+        if let Err(event_error) = self
+            .event(
+                run_id,
+                AgentRunEventLevel::Error,
+                "output_side_effects_failed",
+                payload,
+            )
+            .await
+        {
+            tracing::warn!(
+                run_id = %run_id,
+                stable_chat_id = %stable_chat_id,
+                message_index,
+                swipe_id = ?swipe_id,
+                retry_action = RETRY_ACTION,
+                root_error = %root_error,
+                event_error = %event_error,
+                "Failed to persist output_side_effects_failed event; preserving original side-effect error"
+            );
+        }
+        let swipe_ctx = swipe_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        ApplicationError::ValidationError(format!(
+            "agent.output_side_effects_failed (stableChatId={stable_chat_id}, messageIndex={message_index}, swipeId={swipe_ctx}, retryAction={RETRY_ACTION}): {root_error}"
+        ))
     }
 
     async fn resolve_committed_message_swipe_id(

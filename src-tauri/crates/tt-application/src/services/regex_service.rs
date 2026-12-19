@@ -50,14 +50,21 @@ impl RegexService {
             });
         }
         // Fallback read from existing ST user settings (`extension_settings.regex`) before first native save.
-        if let Ok(stored) = self.settings_repository.load_user_settings().await
-            && let Ok(Some(scripts)) = stored
-                .settings
-                .get::<Vec<RegexScript>>(&["extension_settings", "regex"])
-        {
-            return Ok(scripts);
-        }
-        Ok(Vec::new())
+        let stored = match self.settings_repository.load_user_settings().await {
+            Ok(stored) => stored,
+            Err(tt_domain::errors::DomainError::NotFound(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(ApplicationError::from(err)),
+        };
+        let scripts = stored
+            .settings
+            .get::<Vec<RegexScript>>(&["extension_settings", "regex"])
+            .map_err(|err| {
+                ApplicationError::ValidationError(format!(
+                    "Invalid legacy user settings `extension_settings.regex`: {err}"
+                ))
+            })?
+            .unwrap_or_default();
+        Ok(scripts)
     }
 
     pub async fn replace_global_regexes(
@@ -156,9 +163,13 @@ impl RegexService {
         if name.is_empty() {
             return Ok(Vec::new());
         }
-        let character = match self.character_repository.find_shared_by_name(name).await {
-            Ok(ch) => ch,
-            Err(_) => return Ok(Vec::new()),
+        let Some(character) = crate::services::prompt_template_service::load_optional_character(
+            self.character_repository.as_ref(),
+            name,
+        )
+        .await?
+        else {
+            return Ok(Vec::new());
         };
         let Some(raw_scripts) = character.data.extensions.get("regex_scripts") else {
             return Ok(Vec::new());
