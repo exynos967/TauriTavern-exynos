@@ -383,6 +383,15 @@ impl AgentRuntimeService {
                                 .await);
                         }
                     };
+                    let parent_state_id = self
+                        .latest_run_state_id(
+                            &run.workspace_id,
+                            run_id,
+                            chat_target.persist_base_state_id.as_deref(),
+                        )
+                        .await?;
+                    let base_message_vars =
+                        self.latest_run_message_vars(run_id, Some(msg_idx)).await?;
                     match self
                         .prompt_template_service
                         .apply_output_side_effects(
@@ -394,26 +403,34 @@ impl AgentRuntimeService {
                                 message_index: msg_idx,
                                 swipe_id,
                                 content: file.text.clone(),
-                                parent_state_id: chat_target.persist_base_state_id.clone(),
+                                parent_state_id,
                                 run_id: Some(run.id.clone()),
                                 user_name: None,
                                 active_world_books: Vec::new(),
+                                base_message_vars,
                             },
                         )
                         .await
                     {
                         Ok(outcome) if outcome.applied => {
+                            let message_vars_mutated =
+                                outcome.mutations.iter().any(|m| m.scope == "message");
+                            let mut payload = json!({
+                                "messageIndex": msg_idx,
+                                "swipeId": swipe_id,
+                                "stateId": outcome.state_id,
+                                "idempotencyKey": outcome.idempotency_key,
+                                "mutationCount": outcome.mutations.len(),
+                            });
+                            if message_vars_mutated {
+                                payload["messageVars"] =
+                                    serde_json::Value::Object(outcome.next_message_vars);
+                            }
                             self.event(
                                 run_id,
                                 AgentRunEventLevel::Info,
                                 "output_side_effects_applied",
-                                json!({
-                                    "messageIndex": msg_idx,
-                                    "swipeId": swipe_id,
-                                    "stateId": outcome.state_id,
-                                    "idempotencyKey": outcome.idempotency_key,
-                                    "mutationCount": outcome.mutations.len(),
-                                }),
+                                payload,
                             )
                             .await?;
                         }
@@ -481,15 +498,12 @@ impl AgentRuntimeService {
                 Some(id) if !id.trim().is_empty() => Some(id.to_string()),
                 _ => match run.chat_target() {
                     Ok(target) => {
-                        let states = self
-                            .chat_state_service
-                            .list_states(&run.workspace_id)
-                            .await?;
-                        states
-                            .into_iter()
-                            .find(|s| s.run_id.as_deref() == Some(run_id))
-                            .map(|s| s.state_id)
-                            .or_else(|| target.persist_base_state_id.clone())
+                        self.latest_run_state_id(
+                            &run.workspace_id,
+                            run_id,
+                            target.persist_base_state_id.as_deref(),
+                        )
+                        .await?
                     }
                     Err(_) => None,
                 },
@@ -575,24 +589,35 @@ impl AgentRuntimeService {
             .register(&update_id, run.id.clone())
             .await?;
 
+        let latest_message_vars = self
+            .latest_run_message_vars(
+                run.id.as_str(),
+                message_index_from_message_id(Some(message_id)),
+            )
+            .await?;
+        let mut update_payload = json!({
+            "updateId": update_id.as_str(),
+            "runId": run.id.as_str(),
+            "workspaceId": run.workspace_id.as_str(),
+            "stableChatId": run.chat_target()?.stable_chat_id.as_str(),
+            "chatRef": &run.chat_target()?.chat_ref,
+            "generationType": run.chat_target()?.generation_type.as_str(),
+            "profileId": run.profile_id.as_ref(),
+            "messageId": message_id,
+            "stateId": persistent_changes.state_id.as_str(),
+            "baseStateId": persistent_changes.base_state_id.as_deref(),
+            "changeCount": persistent_changes.changes.len(),
+            "changes": persistent_changes.changes,
+        });
+        if let Some(vars) = latest_message_vars {
+            update_payload["messageVars"] = serde_json::Value::Object(vars);
+        }
+
         self.event(
             run.id.as_str(),
             AgentRunEventLevel::Info,
             "persistent_state_metadata_update_requested",
-            json!({
-                "updateId": update_id.as_str(),
-                "runId": run.id.as_str(),
-                "workspaceId": run.workspace_id.as_str(),
-                "stableChatId": run.chat_target()?.stable_chat_id.as_str(),
-                "chatRef": &run.chat_target()?.chat_ref,
-                "generationType": run.chat_target()?.generation_type.as_str(),
-                "profileId": run.profile_id.as_ref(),
-                "messageId": message_id,
-                "stateId": persistent_changes.state_id.as_str(),
-                "baseStateId": persistent_changes.base_state_id.as_deref(),
-                "changeCount": persistent_changes.changes.len(),
-                "changes": persistent_changes.changes,
-            }),
+            update_payload,
         )
         .await?;
 
@@ -700,6 +725,51 @@ impl AgentRuntimeService {
         ApplicationError::ValidationError(format!(
             "agent.output_side_effects_failed (stableChatId={stable_chat_id}, messageIndex={message_index}, swipeId={swipe_ctx}, retryAction={RETRY_ACTION}): {root_error}"
         ))
+    }
+
+    async fn latest_run_state_id(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+        fallback_base_state_id: Option<&str>,
+    ) -> Result<Option<String>, ApplicationError> {
+        let states = self.chat_state_service.list_states(workspace_id).await?;
+        Ok(states
+            .into_iter()
+            .rfind(|s| s.run_id.as_deref() == Some(run_id))
+            .map(|s| s.state_id)
+            .or_else(|| fallback_base_state_id.map(ToOwned::to_owned)))
+    }
+
+    async fn latest_run_message_vars(
+        &self,
+        run_id: &str,
+        message_index: Option<usize>,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, ApplicationError> {
+        let events = self.run_repository.read_all_events(run_id).await?;
+        for event in events.into_iter().rev() {
+            if event.event_type != "output_side_effects_applied" {
+                continue;
+            }
+            if let Some(expected_idx) = message_index {
+                let event_idx = event
+                    .payload
+                    .get("messageIndex")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok());
+                if event_idx != Some(expected_idx) {
+                    continue;
+                }
+            }
+            if let Some(vars) = event
+                .payload
+                .get("messageVars")
+                .and_then(serde_json::Value::as_object)
+            {
+                return Ok(Some(vars.clone()));
+            }
+        }
+        Ok(None)
     }
 
     async fn resolve_committed_message_swipe_id(

@@ -287,6 +287,7 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
       : (typeof cfg.generationId === 'string' && cfg.generationId
         ? cfg.generationId
         : 'gen_' + Date.now() + '_' + Math.random().toString(16).slice(2, 10));
+    delete cfg.generation_id;
     cfg.generationId = genId;
     if (onStream) streamHandlers.set(genId, onStream);
     try {

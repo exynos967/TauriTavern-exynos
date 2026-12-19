@@ -137,25 +137,65 @@ impl SqliteAgentRepository {
             directories,
         };
         let current = scan_tree(&run_dir, &roots).await?;
-        if let Some(id) = previous_state_id
-            && let Some((dir, previous)) = self
+        let computed_changes = persistent_changes(&base, &current);
+        let normalized_previous_id = previous_state_id.map(str::trim).filter(|id| !id.is_empty());
+
+        if let Some(id) = normalized_previous_id {
+            // Case 1: Idempotent retry of a previously published persist state whose own manifest
+            // directory (`previous.state_id == id`) matches the current `persist/` tree.
+            if let Some((dir, previous)) = self
                 .resolve_persistent_state_disk_and_manifest(&run.workspace_id, id)
                 .await?
-            && snapshot.base_state_id == previous.base_state_id
-            && current.files == previous.files
-            && current.directories == state_directories(&dir, &previous, &roots).await?
-        {
-            return Ok(WorkspacePersistentChangeSet {
-                state_id: previous.state_id,
-                base_state_id: previous.base_state_id,
-                changes: previous.changes,
-            });
+                && previous.state_id == id
+                && snapshot.base_state_id == previous.base_state_id
+                && current.files == previous.files
+                && current.directories == state_directories(&dir, &previous, &roots).await?
+            {
+                return Ok(WorkspacePersistentChangeSet {
+                    state_id: previous.state_id,
+                    base_state_id: previous.base_state_id,
+                    changes: previous.changes,
+                });
+            }
+
+            // Case 2: This run already committed an intermediate branch state version (e.g. EJS
+            // output side effects during `workspace_commit`) that inherited `base_state_id`'s
+            // `persist_manifest_json`, and `persist/` files/directories did not change. Reuse
+            // that run-owned state directly so branch variables and persistent `@INJECT`s are
+            // preserved without creating a redundant state node.
+            if computed_changes.is_empty()
+                && current.files == base.files
+                && current.directories == base.directories
+            {
+                let ws_key = run.workspace_id.clone();
+                let candidate_id = id.to_owned();
+                let candidate_run_id: Option<Option<String>> = self
+                    .library
+                    .read_async(move |conn| {
+                        query_optional(
+                            conn,
+                            "SELECT run_id FROM chat_state_versions
+                             WHERE workspace_key = ?1 AND state_id = ?2",
+                            params![ws_key, candidate_id],
+                            |r| r.get::<_, Option<String>>(0),
+                            "Check previous chat_state_version owner before persist commit",
+                        )
+                    })
+                    .await?;
+                if matches!(candidate_run_id, Some(Some(ref owner)) if owner == &run.id) {
+                    return Ok(WorkspacePersistentChangeSet {
+                        state_id: id.to_owned(),
+                        base_state_id: snapshot.base_state_id,
+                        changes: Vec::new(),
+                    });
+                }
+            }
         }
 
         let result = WorkspacePersistentChangeSet {
             state_id: Uuid::new_v4().to_string(),
             base_state_id: snapshot.base_state_id,
-            changes: persistent_changes(&base, &current),
+            changes: computed_changes,
         };
         let state_dir = self.persistent_state_dir(&run.workspace_id, &result.state_id)?;
         let states_dir = state_dir.parent().expect("state directory has a parent");
@@ -199,16 +239,21 @@ impl SqliteAgentRepository {
 
         let ws_key = run.workspace_id.clone();
         let st_id = result.state_id.clone();
-        let parent_id = result.base_state_id.clone();
+        // Chain after any run-owned intermediate branch state (e.g. EJS output side effects) so
+        // `variables_json` and `scene_working_set_json` committed during `workspace_commit` are
+        // preserved alongside the new `persist/` snapshot.
+        let effective_parent_id = normalized_previous_id
+            .map(ToOwned::to_owned)
+            .or_else(|| result.base_state_id.clone());
         let run_id_owned = run.id.clone();
         let now = now_epoch_ms();
         let db_res = self
             .library
             .tx_async(move |tx| {
-                // Inherit branch variables and scene working set from parent state version so
+                // Inherit branch variables and scene working set from effective parent state so
                 // Agent `persist/` publications never reset branch state.
                 let (variables_json, scene_working_set_json) =
-                    if let Some(pid) = parent_id.as_deref() {
+                    if let Some(pid) = effective_parent_id.as_deref() {
                         query_optional(
                             tx,
                             "SELECT variables_json, scene_working_set_json
@@ -229,7 +274,7 @@ impl SqliteAgentRepository {
                 );
                 exec(
                     tx,
-                    "INSERT OR REPLACE INTO chat_state_versions
+                    "INSERT INTO chat_state_versions
                         (workspace_key, state_id, parent_state_id, run_id,
                          variables_json, scene_working_set_json, persist_manifest_json,
                          content_digest, created_at_ms)
@@ -237,7 +282,7 @@ impl SqliteAgentRepository {
                     params![
                         ws_key,
                         st_id,
-                        parent_id,
+                        effective_parent_id,
                         run_id_owned,
                         variables_json,
                         scene_working_set_json,

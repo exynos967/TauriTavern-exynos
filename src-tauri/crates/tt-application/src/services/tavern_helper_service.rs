@@ -7,13 +7,16 @@ use tt_contracts::tavern_helper::{
     TavernCharLorebooksDto, TavernChatContextDto, TavernChatMessageDto, TavernChatMessagePatchDto,
     TavernChatMessagesOptionsDto, TavernContextSnapshotDto, TavernCreateChatMessageDto,
     TavernFormatRegexRequestDto, TavernGenerateConfigDto, TavernGenerateRawConfigDto,
-    TavernGenerateResultDto, TavernLorebookEntryFilterDto, TavernRegexQueryDto,
-    TavernScopedRegexDto, TavernSlashExecuteResultDto, TavernStopGenerationResultDto,
-    TavernVariableOptionDto, TavernVariableScopeDto, TavernVariablesResultDto,
+    TavernGenerateResultDto, TavernLorebookEntryFilterDto, TavernLorebookEntryInputDto,
+    TavernRegexQueryDto, TavernScopedRegexDto, TavernSlashExecuteResultDto,
+    TavernStopGenerationResultDto, TavernVariableOptionDto, TavernVariableScopeDto,
+    TavernVariablesResultDto,
 };
 use tt_domain::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroCompileInputs, MacroEngine};
 use tt_domain::models::agent::AgentChatRef;
-use tt_domain::models::chat_state::{extract_message_vars, set_message_vars, set_swipe_state_id};
+use tt_domain::models::chat_state::{
+    extract_swipe_message_vars, set_swipe_message_vars, set_swipe_state_id,
+};
 use tt_domain::models::regex_script::{
     RegexExecutionOptions, RegexPlacement, RegexScript, RegexScriptScope,
 };
@@ -143,7 +146,9 @@ impl TavernHelperService {
                 let (_header, messages) = self.load_raw_chat_records(ctx).await?;
                 let idx =
                     resolve_message_index(option.message_id.or(ctx.message_id), messages.len())?;
-                let variables = extract_message_vars(&messages[idx]);
+                let swipe_id =
+                    resolve_target_swipe_id(&messages[idx], option.swipe_id, ctx.swipe_id);
+                let variables = extract_swipe_message_vars(&messages[idx], Some(swipe_id));
                 Ok(TavernVariablesResultDto {
                     scope: TavernVariableScopeDto::Message,
                     variables,
@@ -278,9 +283,11 @@ impl TavernHelperService {
                 let (header_record, mut messages) = self.load_raw_chat_records(ctx).await?;
                 let idx =
                     resolve_message_index(option.message_id.or(ctx.message_id), messages.len())?;
-                let current = extract_message_vars(&messages[idx]);
+                let swipe_id =
+                    resolve_target_swipe_id(&messages[idx], option.swipe_id, ctx.swipe_id);
+                let current = extract_swipe_message_vars(&messages[idx], Some(swipe_id));
                 let next = transform(current);
-                set_message_vars(&mut messages[idx], next.clone());
+                set_swipe_message_vars(&mut messages[idx], swipe_id, next.clone());
                 self.commit_chat_records(&chat_ref, header_record, &messages)
                     .await?;
                 Ok(TavernVariablesResultDto {
@@ -357,25 +364,33 @@ impl TavernHelperService {
     pub async fn set_lorebook_entries(
         &self,
         book: &str,
-        entries: Vec<WorldEntry>,
+        entries: Vec<TavernLorebookEntryInputDto>,
     ) -> Result<Vec<WorldEntry>, ApplicationError> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut updated = Vec::with_capacity(entries.len());
-        for mut entry in entries {
-            entry.book_name = book.to_string();
-            if entry.entry_key.trim().is_empty() {
-                entry.entry_key = entry.uid.to_string();
-            }
-            // Merge with existing unknown fields when updating an existing entry by UID/key.
-            match self.world_info_engine.get_entry(book, entry.uid).await {
-                Ok(Some(existing)) => {
-                    if entry.extra_raw_json == "{}" || entry.extra_raw_json.trim().is_empty() {
-                        entry.extra_raw_json = existing.extra_raw_json;
-                    }
-                    entry.entry_key = existing.entry_key;
+        for input in entries {
+            let uid = input.uid.ok_or_else(|| {
+                ApplicationError::ValidationError(
+                    "setLorebookEntries requires each entry to specify an integer uid".to_string(),
+                )
+            })?;
+            let mut entry = match self.world_info_engine.get_entry(book, uid).await {
+                Ok(Some(existing)) => existing,
+                Ok(None) | Err(ApplicationError::NotFound(_)) => {
+                    WorldEntry::new_default(book, uid, now_ms)
                 }
-                Ok(None) | Err(ApplicationError::NotFound(_)) => {}
                 Err(err) => return Err(err),
+            };
+            let preserved_key = entry.entry_key.clone();
+            input.apply_to(&mut entry);
+            entry.book_name = book.to_string();
+            entry.uid = uid;
+            if !preserved_key.trim().is_empty() {
+                entry.entry_key = preserved_key;
+            } else if entry.entry_key.trim().is_empty() {
+                entry.entry_key = uid.to_string();
             }
+            entry.updated_at_ms = now_ms;
             updated.push(self.world_info_engine.upsert_entry(book, entry).await?);
         }
         Ok(updated)
@@ -384,33 +399,46 @@ impl TavernHelperService {
     pub async fn create_lorebook_entries(
         &self,
         book: &str,
-        entries: Vec<WorldEntry>,
+        entries: Vec<TavernLorebookEntryInputDto>,
     ) -> Result<Vec<WorldEntry>, ApplicationError> {
         let existing = match self.world_info_engine.list_entries(book).await {
             Ok(list) => list,
             Err(ApplicationError::NotFound(_)) => Vec::new(),
             Err(err) => return Err(err),
         };
+        let mut used_uids: std::collections::HashSet<i64> =
+            existing.iter().map(|e| e.uid).collect();
         let mut next_uid = existing
             .iter()
             .map(|e| e.uid)
             .max()
             .map_or(0, |max_uid| max_uid + 1);
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut created = Vec::with_capacity(entries.len());
-        for mut entry in entries {
-            let uid = if existing.iter().any(|e| e.uid == entry.uid) || entry.uid < 0 {
-                let assigned = next_uid;
-                next_uid += 1;
-                assigned
-            } else {
-                next_uid = next_uid.max(entry.uid + 1);
-                entry.uid
+        for input in entries {
+            let uid = match input.uid {
+                Some(candidate) if candidate >= 0 && !used_uids.contains(&candidate) => {
+                    next_uid = next_uid.max(candidate + 1);
+                    candidate
+                }
+                _ => {
+                    while used_uids.contains(&next_uid) {
+                        next_uid += 1;
+                    }
+                    let assigned = next_uid;
+                    next_uid += 1;
+                    assigned
+                }
             };
+            used_uids.insert(uid);
+            let mut entry = WorldEntry::new_default(book, uid, now_ms);
+            input.apply_to(&mut entry);
             entry.book_name = book.to_string();
             entry.uid = uid;
             if entry.entry_key.trim().is_empty() {
                 entry.entry_key = uid.to_string();
             }
+            entry.updated_at_ms = now_ms;
             created.push(self.world_info_engine.upsert_entry(book, entry).await?);
         }
         Ok(created)
@@ -714,11 +742,20 @@ impl TavernHelperService {
         config: TavernGenerateConfigDto,
     ) -> Result<(String, bool, ChatCompletionGenerateRequestDto), ApplicationError> {
         let chat_ref = require_chat_ref(ctx)?;
-        let stable_chat_id = ctx
+        let header = if ctx
             .stable_chat_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| default_stable_chat_id(&chat_ref));
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || matches!(chat_ref, AgentChatRef::Group { .. })
+        {
+            None
+        } else {
+            let (header, _messages) = self.load_raw_chat_records(ctx).await?;
+            header
+        };
+        let stable_chat_id =
+            resolve_stable_chat_id(&chat_ref, ctx.stable_chat_id.as_deref(), header.as_ref())?;
         let generation_id = config
             .generation_id
             .clone()
@@ -1563,13 +1600,10 @@ impl TavernHelperService {
         ctx: &TavernChatContextDto,
     ) -> Result<(String, Option<Value>, Vec<Value>), ApplicationError> {
         let chat_ref = require_chat_ref(ctx)?;
-        let stable_chat_id = ctx
-            .stable_chat_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| default_stable_chat_id(&chat_ref));
-        let workspace_key = workspace_id_for_stable_chat_id(&chat_ref, &stable_chat_id)?;
         let (header, messages) = self.load_raw_chat_records(ctx).await?;
+        let stable_chat_id =
+            resolve_stable_chat_id(&chat_ref, ctx.stable_chat_id.as_deref(), header.as_ref())?;
+        let workspace_key = workspace_id_for_stable_chat_id(&chat_ref, &stable_chat_id)?;
         Ok((workspace_key, header, messages))
     }
 
@@ -1664,14 +1698,58 @@ fn require_chat_ref(ctx: &TavernChatContextDto) -> Result<AgentChatRef, Applicat
     })
 }
 
-fn default_stable_chat_id(chat_ref: &AgentChatRef) -> String {
+fn resolve_stable_chat_id(
+    chat_ref: &AgentChatRef,
+    explicit_stable_chat_id: Option<&str>,
+    header: Option<&Value>,
+) -> Result<String, ApplicationError> {
+    if let Some(explicit) = explicit_stable_chat_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(explicit.to_owned());
+    }
     match chat_ref {
+        AgentChatRef::Group { chat_id } => {
+            let trimmed = chat_id.trim();
+            if trimmed.is_empty() {
+                return Err(ApplicationError::ValidationError(
+                    "Group chatRef.chatId is required to derive stableChatId".to_string(),
+                ));
+            }
+            Ok(trimmed.to_owned())
+        }
         AgentChatRef::Character {
             character_id,
             file_name,
-        } => format!("character:{character_id}:{file_name}"),
-        AgentChatRef::Group { chat_id } => format!("group:{chat_id}"),
+        } => header
+            .and_then(|h| h.pointer("/chat_metadata/integrity"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                ApplicationError::ValidationError(format!(
+                    "Character chat `{character_id}/{file_name}` is missing chat_metadata.integrity; pass stableChatId or initialize chat header integrity"
+                ))
+            }),
     }
+}
+
+fn resolve_target_swipe_id(
+    message: &Value,
+    option_swipe_id: Option<usize>,
+    ctx_swipe_id: Option<usize>,
+) -> usize {
+    option_swipe_id
+        .or(ctx_swipe_id)
+        .or_else(|| {
+            message
+                .get("swipe_id")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+        })
+        .unwrap_or(0)
 }
 
 fn resolve_up_to_index(message_id: Option<i64>, len: usize) -> Option<usize> {

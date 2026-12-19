@@ -14,7 +14,9 @@ use tt_domain::errors::DomainError;
 use tt_domain::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroCompileInputs, MacroEngine};
 use tt_domain::models::agent::AgentChatRef;
 use tt_domain::models::character::Character;
-use tt_domain::models::chat_state::{PersistentInject, extract_message_vars};
+use tt_domain::models::chat_state::{
+    PersistentInject, extract_message_vars, extract_swipe_message_vars,
+};
 use tt_domain::models::world_info::WorldEntry;
 use tt_ports::prompt_template::{
     PromptTemplateEvalRequest, PromptTemplateEvaluator, PromptTemplateHost,
@@ -303,7 +305,9 @@ impl PromptTemplateService {
         let (header_meta, raw_messages) = self.load_chat_history(&chat_ref).await?;
         let target_message =
             require_message_at_index(&raw_messages, request.message_index, &chat_ref)?;
-        let message_variables = extract_message_vars(target_message);
+        let message_variables = request
+            .base_message_vars
+            .unwrap_or_else(|| extract_swipe_message_vars(target_message, Some(request.swipe_id)));
 
         // Fast-path idempotency lookup against the single authoritative SQLite guard table.
         if let Some(existing_state) = self

@@ -417,6 +417,7 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
         run_id: None,
         user_name: Some("Traveler".to_string()),
         active_world_books: vec![book.to_string()],
+        base_message_vars: None,
     };
     let (res_a, res_b) = tokio::join!(
         fixture
@@ -922,7 +923,7 @@ async fn tavern_helper_variables_lorebook_messages_regex_slash_and_concurrent_st
     entry.keys = vec!["sword".to_string()];
     entry.content = "Silver blade".to_string();
     let created_entries = th
-        .create_lorebook_entries(book, vec![entry])
+        .create_lorebook_entries(book, vec![entry.into()])
         .await
         .expect("create lorebook entry");
     assert_eq!(created_entries.len(), 1);
@@ -943,7 +944,7 @@ async fn tavern_helper_variables_lorebook_messages_regex_slash_and_concurrent_st
 
     let mut updated_entry = fetched[0].clone();
     updated_entry.content = "Enchanted silver blade".to_string();
-    th.set_lorebook_entries(book, vec![updated_entry])
+    th.set_lorebook_entries(book, vec![updated_entry.into()])
         .await
         .expect("set lorebook entry");
     assert_eq!(
@@ -2110,6 +2111,7 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
             run_id: None,
             user_name: None,
             active_world_books: Vec::new(),
+            base_message_vars: None,
         })
         .await
         .expect_err("out-of-bounds message_index must fail fast in apply_output_side_effects");
@@ -2134,6 +2136,7 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
             run_id: None,
             user_name: None,
             active_world_books: Vec::new(),
+            base_message_vars: None,
         })
         .await
         .expect_err("missing explicit parent_state_id must fail fast instead of falling back");
@@ -2164,6 +2167,7 @@ async fn prompt_template_service_propagates_worldinfo_and_character_repo_errors_
             run_id: None,
             user_name: None,
             active_world_books: Vec::new(),
+            base_message_vars: None,
         })
         .await
         .expect_err("corrupt character must fail fast in apply_output_side_effects");
@@ -4074,4 +4078,833 @@ async fn worldinfo_sync_book_graph_purges_disabled_and_emptied_book_nodes_and_ed
         .await
         .expect("sync recovers and clears stale after repair");
     assert_survivor_intact().await;
+}
+
+fn build_test_tavern_helper(
+    fixture: &AgentRuntimeFixture,
+    recording_repo: Arc<RecordingChatCompletionRepo>,
+) -> TavernHelperService {
+    let secret_repo = Arc::new(SqliteSecretRepository::new(Arc::clone(
+        &fixture.sqlite_library,
+    )));
+    let generation_runtime = Arc::new(GenerationRuntime::new(None, false));
+    let ios_policy = tt_domain::ios_policy::resolve_ios_policy_activation_report(
+        tt_domain::ios_policy::IosPolicyScope::Ignored,
+        None,
+        None,
+    )
+    .expect("ios policy");
+    let chat_completion_service = Arc::new(ChatCompletionService::new(
+        recording_repo,
+        secret_repo,
+        fixture.settings_repository.clone(),
+        Arc::new(SqlitePromptCacheRepository::new(Arc::clone(
+            &fixture.sqlite_library,
+        ))),
+        Arc::clone(&generation_runtime),
+        ios_policy,
+    ));
+    let chat_history_coordinator = Arc::new(ChatHistoryCoordinator::new(
+        fixture.chat_repository.clone(),
+        fixture.chat_repository.clone(),
+    ));
+    let chat_commit_service = Arc::new(ChatCommitService::new(
+        fixture.chat_repository.clone(),
+        chat_history_coordinator,
+    ));
+    TavernHelperService::new(
+        fixture.chat_state_service.clone(),
+        fixture.world_info_engine.clone(),
+        fixture.world_info_repository.clone(),
+        fixture.chat_repository.clone(),
+        fixture.chat_repository.clone(),
+        chat_commit_service,
+        fixture.character_repository.clone(),
+        fixture.preset_repository.clone(),
+        fixture.regex_service.clone(),
+        fixture.context_compiler.clone(),
+        chat_completion_service,
+        generation_runtime,
+        fixture.llm_connection_service.clone(),
+    )
+}
+
+fn test_tool_call(id: &str, name: &str, arguments: Value) -> Value {
+    json!({
+        "id": id,
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": arguments.to_string(),
+        }
+    })
+}
+
+fn test_tool_response(calls: Vec<Value>) -> Value {
+    json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": calls,
+            }
+        }]
+    })
+}
+
+#[tokio::test]
+async fn tavern_helper_partial_lorebook_and_integrity_workspace_key_unification() {
+    use tt_application::services::agent_identity::workspace_id_for_stable_chat_id;
+    use tt_contracts::tavern_helper::TavernLorebookEntryInputDto;
+    use tt_domain::models::chat_state::{SceneWorkingSet, set_swipe_state_id};
+    use tt_domain::models::world_info::SelectiveLogic;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let fixture = agent_runtime_fixture(root);
+
+    let char_name = "Alice";
+    let chat_file = "integrity_unify.jsonl";
+    let book = "CardBook";
+    let integrity = "integrity-uuid-round12";
+    save_test_character(&fixture.character_repository, char_name, book, json!({})).await;
+
+    let chat_ref = AgentChatRef::Character {
+        character_id: char_name.to_string(),
+        file_name: chat_file.to_string(),
+    };
+    let expected_ws = workspace_id_for_stable_chat_id(&chat_ref, integrity).expect("workspace key");
+
+    // 1. Partial community/ST lorebook entry create & update preserves extra_raw_json and refreshes L0/L1.
+    let minimal_create: Vec<TavernLorebookEntryInputDto> = serde_json::from_value(json!([
+        {
+            "comment": "Vault",
+            "keys": ["vault", "gold"],
+            "content": "Ancient silver vault beneath the abbey."
+        },
+        {
+            "name": "Gate",
+            "key": ["gate"],
+            "keysecondary": ["key"],
+            "order": 33,
+            "disable": true,
+            "selectiveLogic": 2,
+            "content": "Iron gate sealed by rune.",
+            "extra_raw_json": "{\"customExtension\":77}"
+        }
+    ]))
+    .expect("deserialize minimal community lorebook entries");
+
+    let recording_repo = Arc::new(RecordingChatCompletionRepo::new());
+    let th = build_test_tavern_helper(&fixture, recording_repo);
+
+    let created = th
+        .create_lorebook_entries(book, minimal_create)
+        .await
+        .expect("create minimal lorebook entries");
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0].comment, "Vault");
+    assert_eq!(created[0].keys, vec!["vault", "gold"]);
+    assert!(!created[0].l0_line.is_empty());
+    assert_eq!(created[0].l1_card, created[0].content);
+    assert!(created[0].token_count > 0);
+    assert_eq!(created[1].comment, "Gate");
+    assert_eq!(created[1].display_order, 33);
+    assert!(created[1].disabled);
+    assert_eq!(created[1].selective_logic, SelectiveLogic::NotAny);
+
+    // Partial update via `{ uid, content, enabled: false }` keeps comment, keys, and extra_raw_json intact.
+    let gate_uid = created[1].uid;
+    let partial_update: Vec<TavernLorebookEntryInputDto> = serde_json::from_value(json!([
+        { "uid": gate_uid, "content": "Unlocked iron gate.", "enabled": true }
+    ]))
+    .expect("deserialize partial update");
+    let updated = th
+        .set_lorebook_entries(book, partial_update)
+        .await
+        .expect("partial set_lorebook_entries");
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].comment, "Gate");
+    assert_eq!(updated[0].keys, vec!["gate"]);
+    assert_eq!(updated[0].content, "Unlocked iron gate.");
+    assert!(!updated[0].disabled);
+    assert!(updated[0].extra_raw_json.contains("customExtension"));
+
+    // Missing `uid` in `set_lorebook_entries` must fail fast.
+    let missing_uid: Vec<TavernLorebookEntryInputDto> =
+        serde_json::from_value(json!([{ "content": "No uid" }])).expect("deserialize");
+    let missing_uid_err = th
+        .set_lorebook_entries(book, missing_uid)
+        .await
+        .expect_err("set_lorebook_entries without uid must fail fast");
+    assert!(missing_uid_err.to_string().contains("uid"));
+
+    // 2. Seed an Agent-committed state version carrying a persist manifest under the integrity workspace key.
+    let seed_manifest = json!({
+        "version": 2,
+        "stateId": "agent-persist-0",
+        "runId": "run-seed",
+        "baseStateId": null,
+        "createdAt": "2026-01-01T00:00:00Z",
+        "files": [],
+        "directories": [],
+        "changes": []
+    })
+    .to_string();
+    let mut initial_vars = Map::new();
+    initial_vars.insert("seed_flag".to_string(), json!("alive"));
+    let agent_state = fixture
+        .chat_state_service
+        .commit_next_state(
+            &expected_ws,
+            None,
+            Some("run-seed"),
+            initial_vars,
+            SceneWorkingSet::default(),
+            Some(seed_manifest.clone()),
+        )
+        .await
+        .expect("commit seed agent state");
+
+    let mut msg0 = json!({
+        "name": char_name,
+        "is_user": false,
+        "mes": "Welcome, traveler.",
+        "swipe_id": 0,
+        "swipes": ["Welcome, traveler."],
+        "swipe_info": [{}]
+    });
+    set_swipe_state_id(&mut msg0, 0, &agent_state.state_id);
+
+    let mut chat = Chat::new("Traveler", char_name);
+    chat.file_name = Some(chat_file.to_string());
+    chat.chat_metadata.integrity = Some(integrity.to_string());
+    chat.messages
+        .push(serde_json::from_value::<ChatMessage>(msg0).expect("chat message"));
+    fixture
+        .chat_repository
+        .save(&chat)
+        .await
+        .expect("save chat");
+
+    // 3. Call TavernHelper WITHOUT passing `stable_chat_id` (only `chat_ref`), simulating a floor iframe.
+    let ctx_without_stable = TavernChatContextDto {
+        chat_ref: Some(chat_ref.clone()),
+        stable_chat_id: None,
+        character_name: Some(char_name.to_string()),
+        user_name: Some("Traveler".to_string()),
+        preset_name: None,
+        message_id: Some(0),
+        swipe_id: Some(0),
+    };
+    let mut patch = Map::new();
+    patch.insert("quest_rank".to_string(), json!("S"));
+    let mutated = th
+        .insert_or_assign_variables(
+            &ctx_without_stable,
+            patch,
+            &TavernVariableOptionDto::default(),
+        )
+        .await
+        .expect("TavernHelper variable mutation resolves workspace_key from header integrity");
+    let committed_id = mutated.state_id.as_deref().expect("committed state id");
+    assert_eq!(mutated.variables["seed_flag"], json!("alive"));
+    assert_eq!(mutated.variables["quest_rank"], json!("S"));
+
+    // Verify the state lives in the exact integrity workspace_key AND preserved Agent persist_manifest_json.
+    let stored = fixture
+        .chat_state_service
+        .get_state(&expected_ws, committed_id)
+        .await
+        .expect("read state")
+        .expect("state must exist under canonical integrity workspace_key");
+    assert_eq!(
+        stored.persist_manifest_json.as_deref(),
+        Some(seed_manifest.as_str())
+    );
+    assert_eq!(stored.variables["quest_rank"], json!("S"));
+
+    // Verify ContextCompiler compiles from the exact same workspace_key and reads TavernHelper's variable.
+    let compiled = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextRequest {
+            chat_ref: chat_ref.clone(),
+            stable_chat_id: integrity.to_string(),
+            generation_type: "normal".to_string(),
+            preset_name: None,
+            inline_preset: Some(json!({
+                "prompts": [
+                    {
+                        "identifier": "main",
+                        "role": "system",
+                        "content": "Rank is <%= getvar('quest_rank') %>"
+                    }
+                ],
+                "prompt_order": [{
+                    "character_id": 100001,
+                    "order": [
+                        { "identifier": "main", "enabled": true },
+                        { "identifier": "chatHistory", "enabled": true }
+                    ]
+                }]
+            })),
+            connection_ref: None,
+            model_id: None,
+            user_name: Some("Traveler".to_string()),
+            persona_description: None,
+            extra_world_books: Vec::new(),
+            compilation_mode: CompilationMode::Standard,
+            read_only_preview: true,
+            agent_system_prompt: None,
+            agent_task_prompt: None,
+            cache_scope_suffix: None,
+            up_to_message_count: None,
+            world_info_budget_pct: None,
+            world_info_hard_token_cap: None,
+            include_world_info: false,
+        })
+        .await
+        .expect("context compiler sees TavernHelper variable");
+    let rendered_prompt = serde_json::to_string(&compiled.messages).expect("serialize compiled");
+    assert!(
+        rendered_prompt.contains("Rank is S"),
+        "ContextCompiler must see variable written via TavernHelper without stableChatId: {rendered_prompt}"
+    );
+
+    // 4. Character chat missing `chat_metadata.integrity` with `stable_chat_id: None` must fail fast.
+    let no_integrity_file = "missing_integrity.jsonl";
+    let mut bad_chat = Chat::new("Traveler", char_name);
+    bad_chat.file_name = Some(no_integrity_file.to_string());
+    bad_chat.chat_metadata.integrity = None;
+    fixture
+        .chat_repository
+        .save(&bad_chat)
+        .await
+        .expect("save chat without integrity");
+    let missing_ctx = TavernChatContextDto {
+        chat_ref: Some(AgentChatRef::Character {
+            character_id: char_name.to_string(),
+            file_name: no_integrity_file.to_string(),
+        }),
+        stable_chat_id: None,
+        ..Default::default()
+    };
+    let err = th
+        .get_variables(&missing_ctx, &TavernVariableOptionDto::default())
+        .await
+        .expect_err(
+            "missing chat_metadata.integrity must fail fast instead of fabricating workspace_key",
+        );
+    assert!(
+        err.to_string().contains("chat_metadata.integrity"),
+        "expected integrity validation error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn tavern_helper_and_template_message_vars_are_strictly_swipe_isolated() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let fixture = agent_runtime_fixture(root);
+
+    let char_name = "Alice";
+    let chat_file = "swipe_msg_vars.jsonl";
+    let integrity = "integrity-swipe-isolation";
+    save_test_character(
+        &fixture.character_repository,
+        char_name,
+        "SwipeBook",
+        json!({}),
+    )
+    .await;
+
+    // Seed message 0 with 2 swipes and a legacy top-level messageVars entry belonging to active swipe 0.
+    let msg0 = json!({
+        "name": char_name,
+        "is_user": false,
+        "mes": "Swipe zero text",
+        "swipe_id": 0,
+        "swipes": ["Swipe zero text", "Swipe one text"],
+        "swipe_info": [{}, {}],
+        "extra": {
+            "tauritavern": {
+                "messageVars": { "origin": "legacy_s0" }
+            }
+        }
+    });
+    let mut chat = Chat::new("Traveler", char_name);
+    chat.file_name = Some(chat_file.to_string());
+    chat.chat_metadata.integrity = Some(integrity.to_string());
+    chat.messages
+        .push(serde_json::from_value::<ChatMessage>(msg0).expect("chat message"));
+    fixture
+        .chat_repository
+        .save(&chat)
+        .await
+        .expect("save chat");
+
+    let recording_repo = Arc::new(RecordingChatCompletionRepo::new());
+    let th = build_test_tavern_helper(&fixture, recording_repo);
+    let base_ctx = TavernChatContextDto {
+        chat_ref: Some(AgentChatRef::Character {
+            character_id: char_name.to_string(),
+            file_name: chat_file.to_string(),
+        }),
+        stable_chat_id: None,
+        character_name: Some(char_name.to_string()),
+        user_name: Some("Traveler".to_string()),
+        preset_name: None,
+        message_id: Some(0),
+        swipe_id: None,
+    };
+
+    // Mutate swipe 1 FIRST — must preserve swipe 0's legacy top-level vars and keep swipe 1 isolated.
+    let mut s1_patch = Map::new();
+    s1_patch.insert("mood".to_string(), json!("berserk"));
+    s1_patch.insert("phase".to_string(), json!(2));
+    th.insert_or_assign_variables(
+        &base_ctx,
+        s1_patch,
+        &TavernVariableOptionDto {
+            scope: TavernVariableScopeDto::Message,
+            message_id: Some(0),
+            swipe_id: Some(1),
+        },
+    )
+    .await
+    .expect("write swipe 1 message vars");
+
+    // Mutate swipe 0 separately.
+    let mut s0_patch = Map::new();
+    s0_patch.insert("mood".to_string(), json!("calm"));
+    th.insert_or_assign_variables(
+        &base_ctx,
+        s0_patch,
+        &TavernVariableOptionDto {
+            scope: TavernVariableScopeDto::Message,
+            message_id: Some(0),
+            swipe_id: Some(0),
+        },
+    )
+    .await
+    .expect("write swipe 0 message vars");
+
+    let read_s0 = th
+        .get_variables(
+            &base_ctx,
+            &TavernVariableOptionDto {
+                scope: TavernVariableScopeDto::Message,
+                message_id: Some(0),
+                swipe_id: Some(0),
+            },
+        )
+        .await
+        .expect("read swipe 0");
+    assert_eq!(read_s0.variables["origin"], json!("legacy_s0"));
+    assert_eq!(read_s0.variables["mood"], json!("calm"));
+    assert!(read_s0.variables.get("phase").is_none());
+
+    let read_s1 = th
+        .get_variables(
+            &base_ctx,
+            &TavernVariableOptionDto {
+                scope: TavernVariableScopeDto::Message,
+                message_id: Some(0),
+                swipe_id: Some(1),
+            },
+        )
+        .await
+        .expect("read swipe 1");
+    assert_eq!(read_s1.variables["mood"], json!("berserk"));
+    assert_eq!(read_s1.variables["phase"], json!(2));
+    assert!(read_s1.variables.get("origin").is_none());
+
+    // PromptTemplateService::apply_output_side_effects targeting swipe 1 reads swipe 1's messageVars (not swipe 0's).
+    let side_effect = fixture
+        .prompt_template_service
+        .apply_output_side_effects(OutputSideEffectRequestDto {
+            character_name: Some(char_name.to_string()),
+            chat_file: Some(chat_file.to_string()),
+            group_id: None,
+            stable_chat_id: integrity.to_string(),
+            message_index: 0,
+            swipe_id: 1,
+            content: "<% setvar('observed_mood', getvar('mood', { scope: 'message' })); setvar('tag', 's1_done', { scope: 'message' }); %>Ok"
+                .to_string(),
+            parent_state_id: None,
+            run_id: None,
+            user_name: Some("Traveler".to_string()),
+            active_world_books: Vec::new(),
+            base_message_vars: None,
+        })
+        .await
+        .expect("apply output side effects on swipe 1");
+    assert!(side_effect.applied);
+    assert_eq!(
+        side_effect.next_variables["observed_mood"],
+        json!("berserk")
+    );
+    assert_eq!(side_effect.next_message_vars["mood"], json!("berserk"));
+    assert_eq!(side_effect.next_message_vars["tag"], json!("s1_done"));
+    assert!(side_effect.next_message_vars.get("origin").is_none());
+}
+
+#[tokio::test]
+async fn agent_workspace_commit_ejs_side_effects_survive_workspace_finish_with_and_without_persist_edits()
+ {
+    use tt_application::services::agent_identity::workspace_id_for_stable_chat_id;
+    use tt_domain::models::chat_state::{
+        SceneWorkingSet, extract_swipe_message_vars, set_swipe_message_vars, set_swipe_state_id,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+
+    // Run 1: NO `persist/` edits + 2 `workspace_commit`s mutating chat vars, persistent `@INJECT`, and message vars.
+    // Run 2: Modifies `persist/journal.md` AND triggers EJS `workspace_commit`, chaining from Run 1's state.
+    let fixture = agent_runtime_fixture_with_responses(
+        root,
+        vec![
+            // --- Run 1 turn 1: write + commit 1 ---
+            test_tool_response(vec![
+                test_tool_call(
+                    "r1_write_1",
+                    "workspace_write_file",
+                    json!({
+                        "path": "output/main.md",
+                        "content": "<% setvar('hp', 85); setvar('tag', 'step1', { scope: 'message' }); %>\n@INJECT(id=combat, role=system, priority=10, persistent=true) Boss enraged\nDraft 1"
+                    }),
+                ),
+                test_tool_call("r1_commit_1", "workspace_commit", json!({})),
+            ]),
+            // --- Run 1 turn 2: write + commit 2 + finish (no persist/ changes) ---
+            test_tool_response(vec![
+                test_tool_call(
+                    "r1_write_2",
+                    "workspace_write_file",
+                    json!({
+                        "path": "output/main.md",
+                        "content": "<% setvar('mp', 40); setvar('mood', 'alert', { scope: 'message' }); %>Final reply 1"
+                    }),
+                ),
+                test_tool_call("r1_commit_2", "workspace_commit", json!({})),
+                test_tool_call("r1_finish", "workspace_finish", json!({})),
+            ]),
+            // --- Run 2 turn 1: edit persist/journal.md + write EJS output + commit + finish ---
+            test_tool_response(vec![
+                test_tool_call(
+                    "r2_persist",
+                    "workspace_write_file",
+                    json!({
+                        "path": "persist/journal.md",
+                        "content": "Boss defeated in turn 2."
+                    }),
+                ),
+                test_tool_call(
+                    "r2_write",
+                    "workspace_write_file",
+                    json!({
+                        "path": "output/main.md",
+                        "content": "<% setvar('hp', 42); setvar('mood', 'weary', { scope: 'message' }); %>Final reply 2"
+                    }),
+                ),
+                test_tool_call("r2_commit", "workspace_commit", json!({})),
+                test_tool_call("r2_finish", "workspace_finish", json!({})),
+            ]),
+        ],
+    );
+
+    let char_name = "Alice";
+    let chat_file = "agent_ejs_finish.jsonl";
+    let stable_chat_id = "stable-agent-ejs-finish";
+    save_test_character(
+        &fixture.character_repository,
+        char_name,
+        "AgentBook",
+        json!({}),
+    )
+    .await;
+
+    let chat_ref = AgentChatRef::Character {
+        character_id: char_name.to_string(),
+        file_name: chat_file.to_string(),
+    };
+    let workspace_id =
+        workspace_id_for_stable_chat_id(&chat_ref, stable_chat_id).expect("workspace id");
+
+    // Seed initial state S_0 and message 0.
+    let mut s0_vars = Map::new();
+    s0_vars.insert("initial_var".to_string(), json!("from_s0"));
+    let s0 = fixture
+        .chat_state_service
+        .commit_next_state(
+            &workspace_id,
+            None,
+            None,
+            s0_vars,
+            SceneWorkingSet::default(),
+            None,
+        )
+        .await
+        .expect("commit S_0");
+
+    let mut msg0 = json!({
+        "name": char_name,
+        "is_user": false,
+        "mes": "Welcome to the boss arena.",
+        "swipe_id": 0,
+        "swipes": ["Welcome to the boss arena."],
+        "swipe_info": [{}]
+    });
+    set_swipe_state_id(&mut msg0, 0, &s0.state_id);
+
+    let mut chat = Chat::new("Traveler", char_name);
+    chat.file_name = Some(chat_file.to_string());
+    chat.chat_metadata.integrity = Some(stable_chat_id.to_string());
+    chat.messages
+        .push(serde_json::from_value::<ChatMessage>(msg0).expect("msg0"));
+    fixture
+        .chat_repository
+        .save(&chat)
+        .await
+        .expect("save chat");
+
+    let profile = resolve_contract_profile(&fixture).await;
+    let request = chat_request("Execute boss turn");
+
+    // Helper: runs one Agent run while simulating the real host chat commit + metadata update bridge.
+    let run_and_resolve = |run_label: &'static str,
+                           base_state_id: String,
+                           target_msg_index: usize| {
+        let service = fixture.service.clone();
+        let agent_repo = fixture.agent_repository.clone();
+        let chat_repo = fixture.chat_repository.clone();
+        let profile = profile.clone();
+        let chat_ref = chat_ref.clone();
+        let payload = request.payload.clone();
+        async move {
+            let started = service
+                .start_run(AgentStartRunDto {
+                    chat_ref: chat_ref.clone(),
+                    stable_chat_id: stable_chat_id.to_string(),
+                    generation_type: "normal".to_string(),
+                    profile_id: Some(profile.id.as_str().to_string()),
+                    persist_base_state_id: Some(base_state_id),
+                    prompt_snapshot: Some(json!({
+                        "contextPolicy": &profile.context,
+                        "chatCompletionPayload": payload,
+                    })),
+                    frozen_run_input_snapshot: Some(contract_frozen_run_input()),
+                    generation_intent: None,
+                    skill_scope_refs: AgentSkillScopeRefsDto::default(),
+                    options: Default::default(),
+                })
+                .await
+                .unwrap_or_else(|e| panic!("start {run_label}: {e}"));
+
+            let run_id = started.run_id.clone();
+            let mut resolved_commits = 0usize;
+            let metadata_payload = tokio::time::timeout(AGENT_CONTRACT_ASYNC_TIMEOUT, async {
+                loop {
+                    let notified = agent_repo.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let events = read_agent_events(&agent_repo, &run_id).await;
+                    for event in events
+                        .iter()
+                        .filter(|e| e.event_type == "chat_commit_requested")
+                        .skip(resolved_commits)
+                    {
+                        // Persist committed assistant message into SQLite before resolving chat commit.
+                        let mut persisted = chat_repo
+                            .get_chat(char_name, chat_file)
+                            .await
+                            .expect("load chat");
+                        while persisted.messages.len() <= target_msg_index {
+                            let placeholder: ChatMessage = serde_json::from_value(json!({
+                                "name": char_name,
+                                "is_user": false,
+                                "mes": "committed",
+                                "swipe_id": 0,
+                                "swipes": ["committed"],
+                                "swipe_info": [{}]
+                            }))
+                            .expect("placeholder msg");
+                            persisted.messages.push(placeholder);
+                        }
+                        chat_repo
+                            .save(&persisted)
+                            .await
+                            .expect("save committed msg");
+
+                        service
+                            .resolve_chat_commit(AgentResolveChatCommitDto {
+                                run_id: run_id.clone(),
+                                commit_id: event.payload["commitId"].as_str().unwrap().to_string(),
+                                message_id: Some(target_msg_index.to_string()),
+                                error: None,
+                            })
+                            .await
+                            .expect("resolve chat commit");
+                        resolved_commits += 1;
+                    }
+                    if let Some(meta_event) = events
+                        .iter()
+                        .find(|e| e.event_type == "persistent_state_metadata_update_requested")
+                    {
+                        let state_id = meta_event.payload["stateId"]
+                            .as_str()
+                            .expect("stateId")
+                            .to_string();
+                        let msg_vars = meta_event
+                            .payload
+                            .get("messageVars")
+                            .and_then(Value::as_object)
+                            .cloned();
+
+                        // Mirror `mergePersistentStateExtraIntoMessage` on the chat record.
+                        let mut persisted = chat_repo
+                            .get_chat(char_name, chat_file)
+                            .await
+                            .expect("load chat");
+                        let mut msg_val =
+                            serde_json::to_value(&persisted.messages[target_msg_index])
+                                .expect("serialize msg");
+                        set_swipe_state_id(&mut msg_val, 0, &state_id);
+                        if let Some(vars) = msg_vars {
+                            set_swipe_message_vars(&mut msg_val, 0, vars);
+                        }
+                        persisted.messages[target_msg_index] =
+                            serde_json::from_value(msg_val).expect("deserialize msg");
+                        chat_repo
+                            .save(&persisted)
+                            .await
+                            .expect("save metadata-bound chat");
+
+                        service
+                            .resolve_persistent_state_metadata_update(
+                                AgentResolvePersistentStateMetadataUpdateDto {
+                                    run_id: run_id.clone(),
+                                    update_id: meta_event.payload["updateId"]
+                                        .as_str()
+                                        .unwrap()
+                                        .to_string(),
+                                    error: None,
+                                },
+                            )
+                            .await
+                            .expect("resolve persistent metadata update");
+                        return meta_event.payload.clone();
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("agent host resolver timed out");
+
+            let terminal = wait_for_terminal_agent_run(&agent_repo, &run_id).await;
+            assert_eq!(terminal.status, AgentRunStatus::Completed);
+            (run_id, metadata_payload)
+        }
+    };
+
+    // === Verify Run 1 (no persist/ edits, 2 commits) ===
+    let (_run1_id, meta1) = run_and_resolve("run1", s0.state_id.clone(), 1).await;
+    let state1_id = meta1["stateId"].as_str().expect("run1 stateId").to_string();
+    assert_eq!(meta1["changeCount"], json!(0));
+    assert_eq!(meta1["messageVars"]["tag"], json!("step1"));
+    assert_eq!(meta1["messageVars"]["mood"], json!("alert"));
+
+    let state1 = fixture
+        .chat_state_service
+        .get_state(&workspace_id, &state1_id)
+        .await
+        .expect("get state1")
+        .expect("state1 exists");
+    assert_eq!(state1.variables["initial_var"], json!("from_s0"));
+    assert_eq!(state1.variables["hp"], json!(85));
+    assert_eq!(state1.variables["mp"], json!(40));
+    assert!(
+        state1
+            .scene_working_set
+            .persistent_injects
+            .iter()
+            .any(|inj| inj.id == "combat" && inj.content == "Boss enraged"),
+        "persistent @INJECT from workspace_commit must survive workspace_finish"
+    );
+
+    // === Verify Run 2 (WITH persist/journal.md edit AND EJS commit) ===
+    let (run2_id, meta2) = run_and_resolve("run2", state1_id.clone(), 2).await;
+    let state2_id = meta2["stateId"].as_str().expect("run2 stateId").to_string();
+    assert_ne!(state2_id, state1_id);
+    assert_eq!(meta2["changeCount"], json!(1));
+    assert_eq!(meta2["messageVars"]["mood"], json!("weary"));
+
+    let state2 = fixture
+        .chat_state_service
+        .get_state(&workspace_id, &state2_id)
+        .await
+        .expect("get state2")
+        .expect("state2 exists");
+    assert!(
+        state2.persist_manifest_json.is_some(),
+        "Run 2 must publish persist/journal.md manifest"
+    );
+    assert_eq!(state2.variables["initial_var"], json!("from_s0"));
+    assert_eq!(state2.variables["hp"], json!(42));
+    assert_eq!(state2.variables["mp"], json!(40));
+    assert!(
+        state2
+            .scene_working_set
+            .persistent_injects
+            .iter()
+            .any(|inj| inj.id == "combat"),
+        "Run 2 final persist state must retain persistent @INJECT from earlier state"
+    );
+    // Parent of Run 2's final persist state must be Run 2's EJS intermediate state, NOT S_1 directly.
+    let run2_parent = state2
+        .parent_state_id
+        .as_deref()
+        .expect("state2 has parent");
+    assert_ne!(run2_parent, state1_id.as_str());
+    let run2_ejs = fixture
+        .chat_state_service
+        .get_state(&workspace_id, run2_parent)
+        .await
+        .expect("get run2 ejs")
+        .expect("run2 ejs exists");
+    assert_eq!(run2_ejs.run_id.as_deref(), Some(run2_id.as_str()));
+
+    // Next turn: resolve_effective_state & extract_swipe_message_vars read back everything cleanly.
+    let final_chat = fixture
+        .chat_repository
+        .get_chat(char_name, chat_file)
+        .await
+        .expect("load final chat");
+    let raw_msgs: Vec<Value> = final_chat
+        .messages
+        .iter()
+        .map(|m| serde_json::to_value(m).expect("msg json"))
+        .collect();
+    let effective = fixture
+        .chat_state_service
+        .resolve_effective_state(&workspace_id, &raw_msgs, None, None)
+        .await
+        .expect("resolve effective state");
+    assert_eq!(effective.state_id, state2_id);
+    assert_eq!(effective.variables["hp"], json!(42));
+    assert_eq!(effective.variables["mp"], json!(40));
+    assert!(effective.persist_manifest_json.is_some());
+    assert_eq!(
+        extract_swipe_message_vars(&raw_msgs[1], Some(0))["tag"],
+        json!("step1")
+    );
+    assert_eq!(
+        extract_swipe_message_vars(&raw_msgs[1], Some(0))["mood"],
+        json!("alert")
+    );
+    assert_eq!(
+        extract_swipe_message_vars(&raw_msgs[2], Some(0))["mood"],
+        json!("weary")
+    );
 }

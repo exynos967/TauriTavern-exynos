@@ -280,11 +280,27 @@ function scheduleDefaultReplacement(container, shouldReplaceLastMessageByDefault
 function resolveFloorChatContext(mesid) {
     const chatRef = globalThis.window?.__TAURITAVERN__?.api?.chat?.current?.ref?.() ?? undefined;
     const stCtx = /** @type {any} */ (globalThis.window)?.SillyTavern?.getContext?.();
+    const stableChatId = chatRef?.kind === 'group'
+        ? (typeof chatRef.chatId === 'string' && chatRef.chatId.trim() ? chatRef.chatId.trim() : undefined)
+        : (typeof stCtx?.chatMetadata?.integrity === 'string' && stCtx.chatMetadata.integrity.trim()
+            ? stCtx.chatMetadata.integrity.trim()
+            : undefined);
+    const presetName = typeof stCtx?.chatCompletionSettings?.preset_settings_openai === 'string'
+        && stCtx.chatCompletionSettings.preset_settings_openai.trim()
+        ? stCtx.chatCompletionSettings.preset_settings_openai.trim()
+        : undefined;
+    const rawSwipeId = stCtx?.chat?.[mesid]?.swipe_id;
+    const swipeId = typeof rawSwipeId === 'number' && Number.isInteger(rawSwipeId) && rawSwipeId >= 0
+        ? rawSwipeId
+        : undefined;
     return {
         ...(chatRef ? { chatRef } : {}),
+        ...(stableChatId ? { stableChatId } : {}),
         ...(typeof stCtx?.name2 === 'string' && stCtx.name2 ? { characterName: stCtx.name2 } : {}),
         ...(typeof stCtx?.name1 === 'string' && stCtx.name1 ? { userName: stCtx.name1 } : {}),
+        ...(presetName ? { presetName } : {}),
         messageId: mesid,
+        ...(swipeId !== undefined ? { swipeId } : {}),
     };
 }
 

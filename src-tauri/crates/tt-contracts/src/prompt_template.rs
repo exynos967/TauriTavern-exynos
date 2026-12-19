@@ -93,6 +93,10 @@ pub struct OutputSideEffectRequestDto {
     pub user_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_world_books: Vec<String>,
+    /// Optional in-flight message-scope variable baseline (e.g. from an earlier commit in the
+    /// same Agent run before the host chat record flushes `messageVars` at `workspace_finish`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_message_vars: Option<Map<String, Value>>,
 }
 
 /// Result of single-commit idempotent AI-output side effect evaluation.

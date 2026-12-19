@@ -169,6 +169,9 @@ export function mergePersistentStateExtraIntoMessage(chat, messageId, payload, s
     message.extra ??= {};
     message.extra.tauritavern ??= {};
     message.extra.tauritavern.stateId = stateId;
+    if (payload.messageVars && typeof payload.messageVars === 'object' && !Array.isArray(payload.messageVars)) {
+        message.extra.tauritavern.messageVars = structuredClone(payload.messageVars);
+    }
     mergeAgentExtra(message, {
         persistStateId: stateId,
         persistBaseStateId: payload.baseStateId ?? null,

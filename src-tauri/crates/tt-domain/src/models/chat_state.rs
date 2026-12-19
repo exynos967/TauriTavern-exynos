@@ -266,27 +266,29 @@ pub fn set_swipe_state_id(message: &mut Value, swipe_id: usize, state_id: &str) 
     set_message_state_id(&mut arr[swipe_id], state_id);
 }
 
-/// Reads message-scoped variables (`extra.tauritavern.messageVars`) from the active swipe or message.
-pub fn extract_message_vars(message: &Value) -> Map<String, Value> {
-    let active_swipe = message.get("swipe_id").and_then(Value::as_u64).unwrap_or(0) as usize;
-    if let Some(vars) = message
-        .get("swipe_info")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.get(active_swipe))
-        .and_then(|slot| slot.pointer("/extra/tauritavern/messageVars"))
-        .and_then(Value::as_object)
-    {
-        return vars.clone();
-    }
+fn active_swipe_index(message: &Value) -> usize {
     message
-        .pointer("/extra/tauritavern/messageVars")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
+        .get("swipe_id")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
 }
 
-pub fn set_message_vars(message: &mut Value, vars: Map<String, Value>) {
-    let Some(obj) = message.as_object_mut() else {
+fn any_swipe_has_message_vars(message: &Value) -> bool {
+    message
+        .get("swipe_info")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|slot| {
+                slot.pointer("/extra/tauritavern/messageVars")
+                    .and_then(Value::as_object)
+                    .is_some()
+            })
+        })
+}
+
+fn write_top_level_message_vars(target: &mut Value, vars: Map<String, Value>) {
+    let Some(obj) = target.as_object_mut() else {
         return;
     };
     let extra = obj
@@ -306,6 +308,94 @@ pub fn set_message_vars(message: &mut Value, vars: Map<String, Value>) {
     tt.as_object_mut()
         .expect("object")
         .insert("messageVars".to_string(), Value::Object(vars));
+}
+
+/// Reads message-scoped variables (`extra.tauritavern.messageVars`) for a specific swipe
+/// (or the message's active swipe when `swipe_id` is `None`).
+///
+/// Falls back to legacy top-level `message.extra.tauritavern.messageVars` only when reading
+/// the active swipe of a message that has not yet stored swipe-scoped `messageVars` in
+/// `swipe_info[*]`, preventing cross-swipe variable leakage.
+pub fn extract_swipe_message_vars(message: &Value, swipe_id: Option<usize>) -> Map<String, Value> {
+    let active_swipe = active_swipe_index(message);
+    let target_swipe = swipe_id.unwrap_or(active_swipe);
+    if let Some(vars) = message
+        .get("swipe_info")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.get(target_swipe))
+        .and_then(|slot| slot.pointer("/extra/tauritavern/messageVars"))
+        .and_then(Value::as_object)
+    {
+        return vars.clone();
+    }
+    if target_swipe == active_swipe && !any_swipe_has_message_vars(message) {
+        return message
+            .pointer("/extra/tauritavern/messageVars")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+    }
+    Map::new()
+}
+
+/// Reads message-scoped variables (`extra.tauritavern.messageVars`) for the active swipe.
+pub fn extract_message_vars(message: &Value) -> Map<String, Value> {
+    extract_swipe_message_vars(message, None)
+}
+
+/// Writes message-scoped variables onto `swipe_info[swipe_id].extra.tauritavern.messageVars`
+/// so swipes of the same message remain strictly isolated.
+///
+/// If the message previously stored legacy top-level `messageVars` without per-swipe slots,
+/// those legacy variables are preserved under `swipe_info[active_swipe]` before mutating
+/// `swipe_id`. When `swipe_id` is the active swipe, top-level `message.extra.tauritavern.messageVars`
+/// is mirrored to match SillyTavern's active-swipe convention.
+pub fn set_swipe_message_vars(message: &mut Value, swipe_id: usize, vars: Map<String, Value>) {
+    if !message.is_object() {
+        return;
+    }
+    let active_swipe = active_swipe_index(message);
+    let legacy_active_vars = if swipe_id != active_swipe && !any_swipe_has_message_vars(message) {
+        message
+            .pointer("/extra/tauritavern/messageVars")
+            .and_then(Value::as_object)
+            .cloned()
+    } else {
+        None
+    };
+
+    {
+        let obj = message.as_object_mut().expect("object");
+        let swipes = obj
+            .entry("swipe_info")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if !swipes.is_array() {
+            *swipes = Value::Array(Vec::new());
+        }
+        let arr = swipes.as_array_mut().expect("array");
+        let needed_len = swipe_id.max(if legacy_active_vars.is_some() {
+            active_swipe
+        } else {
+            0
+        }) + 1;
+        while arr.len() < needed_len {
+            arr.push(Value::Object(Map::new()));
+        }
+        if let Some(legacy_vars) = legacy_active_vars {
+            write_top_level_message_vars(&mut arr[active_swipe], legacy_vars);
+        }
+        write_top_level_message_vars(&mut arr[swipe_id], vars.clone());
+    }
+
+    if swipe_id == active_swipe {
+        write_top_level_message_vars(message, vars);
+    }
+}
+
+/// Writes message-scoped variables onto the message's active swipe.
+pub fn set_message_vars(message: &mut Value, vars: Map<String, Value>) {
+    let active_swipe = active_swipe_index(message);
+    set_swipe_message_vars(message, active_swipe, vars);
 }
 
 /// Projects effective `ChatStateVersion` into ST `.jsonl` header `chat_metadata` on export.

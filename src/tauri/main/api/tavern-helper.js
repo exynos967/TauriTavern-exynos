@@ -1,15 +1,14 @@
 // @ts-check
 
+import { consumeGenerationStream } from '../services/ai/generation-stream.js';
 import { TAVERN_HELPER_EVENTS } from '../services/tavern-helper/protocol.js';
 
-/** @param {string} sseChunk */
-function extractDeltaTextFromSseLine(sseChunk) {
-    const trimmed = sseChunk.trim();
+/** @param {string} jsonPayload */
+function extractDeltaTextFromJsonPayload(jsonPayload) {
+    const trimmed = jsonPayload.trim();
     if (!trimmed || trimmed === '[DONE]') return '';
-    const payload = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
-    if (!payload || payload === '[DONE]') return '';
     try {
-        const parsed = JSON.parse(payload);
+        const parsed = JSON.parse(trimmed);
         const openai = parsed?.choices?.[0]?.delta?.content;
         if (typeof openai === 'string') return openai;
         const claude = parsed?.delta?.text;
@@ -21,6 +20,25 @@ function extractDeltaTextFromSseLine(sseChunk) {
         // Non-JSON keepalive or comment frame.
     }
     return '';
+}
+
+/** @param {string} sseChunk */
+function extractDeltaTextFromSseLine(sseChunk) {
+    const trimmed = sseChunk.trim();
+    if (!trimmed || trimmed === '[DONE]') return '';
+    if (!trimmed.includes('\n')) {
+        const payload = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
+        return extractDeltaTextFromJsonPayload(payload);
+    }
+    const direct = extractDeltaTextFromJsonPayload(trimmed);
+    if (direct) return direct;
+    let combined = '';
+    for (const line of trimmed.split(/\r?\n/)) {
+        const stripped = line.trim();
+        if (!stripped.startsWith('data:')) continue;
+        combined += extractDeltaTextFromJsonPayload(stripped.slice(5));
+    }
+    return combined;
 }
 
 /**
@@ -98,35 +116,37 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
         }
 
         const streamId = String(started.streamId ?? generationId);
-        let afterSeq = 0;
         let fullText = '';
+        let finished = false;
+        /** @type {Error | null} */
+        let streamError = null;
         try {
-            for (;;) {
-                const batch = await safeInvoke('read_generation_stream', {
-                    streamId,
-                    afterSeq,
-                });
-                const events = Array.isArray(batch?.events) ? batch.events : [];
-                for (const item of events) {
-                    if (typeof item?.seq === 'number' && item.seq > afterSeq) {
-                        afterSeq = item.seq;
+            await consumeGenerationStream({
+                safeInvoke,
+                streamId,
+                isClosed: () => finished,
+                onEvent: (event) => {
+                    if (event.type === 'chunk') {
+                        const delta = extractDeltaTextFromSseLine(String(event.data ?? ''));
+                        if (delta) {
+                            fullText += delta;
+                            onStreamToken?.({ generationId, token: delta, fullText });
+                            emitEvent(TAVERN_HELPER_EVENTS.STREAM_TOKEN_RECEIVED, fullText, generationId, delta);
+                        }
+                        return;
                     }
-                    const raw = typeof item?.data === 'string'
-                        ? item.data
-                        : (typeof item?.chunk === 'string' ? item.chunk : '');
-                    const delta = extractDeltaTextFromSseLine(raw);
-                    if (delta) {
-                        fullText += delta;
-                        onStreamToken?.({ generationId, token: delta, fullText });
-                        emitEvent(TAVERN_HELPER_EVENTS.STREAM_TOKEN_RECEIVED, fullText, generationId, delta);
+                    if (event.type === 'done') {
+                        finished = true;
+                        return;
                     }
-                }
-                if (batch?.done || batch?.closed) {
-                    if (batch?.error) {
-                        throw new Error(String(batch.error));
+                    if (event.type === 'error') {
+                        streamError = new Error(String(event.message || 'Generation stream failed'));
+                        finished = true;
                     }
-                    break;
-                }
+                },
+            });
+            if (streamError) {
+                throw streamError;
             }
         } finally {
             await safeInvoke('close_generation_stream', { streamId }).catch(() => {});

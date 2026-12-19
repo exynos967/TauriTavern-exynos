@@ -5,7 +5,7 @@ use crate::errors::ApplicationError;
 use crate::services::hashing::hex_lower;
 use tt_domain::models::agent::AgentChatRef;
 
-pub(crate) fn workspace_id_for_stable_chat_id(
+pub fn workspace_id_for_stable_chat_id(
     chat_ref: &AgentChatRef,
     stable_chat_id: &str,
 ) -> Result<String, ApplicationError> {
