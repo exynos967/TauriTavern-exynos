@@ -9,7 +9,7 @@ First-party UI 包含：
 - Agent System；
 - In-App Assistant；
 - MCP Manager；
-- Tauri Settings、Dev Logs、请求查看器、Sync 与 Web Storage。
+- Tauri Settings、Dev Logs、请求查看器、Sync、Web Storage 与世界书引擎/分支状态。
 
 这些界面统一使用 React、React DOM 与 strict TypeScript/TSX。上游 SillyTavern 前端、第三方扩展和由 WebView 直接加载的宿主脚本不属于 React 组件源码。
 
@@ -43,6 +43,7 @@ src/scripts/tauri/setting/dev-logs-app
 src/scripts/tauri/setting/request-inspector-app
 src/scripts/tauri/setting/sync-app
 src/scripts/tauri/setting/web-storage-app
+src/scripts/tauri/setting/world-info-engine-app
 ```
 
 入口和稳定输出如下：
@@ -57,6 +58,7 @@ src/scripts/tauri/setting/web-storage-app
 | 请求查看器 | `request-inspector-app/RequestInspectorApp.tsx` | `setting/dist/request-inspector.bundle.js` | `setting/request-inspector.js` |
 | Sync | `sync-app/index.ts` | `setting/dist/sync.bundle.js` | Sync popup 与 listener 外壳 |
 | Web Storage | `web-storage-app/WebStorageApp.tsx` | `setting/dist/web-storage.bundle.js` | `setting/web-storage.js` |
+| World Info Engine | `world-info-engine-app/WorldInfoEngineApp.tsx` | `setting/dist/world-info-engine.bundle.js` | `setting/world-info-engine.js` |
 
 In-App Assistant 的 manifest 加载构建生成的 `dist/index.bundle.css`，因为光标样式要从 app-use 包导入；Agent System 与 MCP Manager 的 manifest 直接加载 `style.css`。所以改了助手的 `style.css`，要经 rspack 重新构建才会生效。
 

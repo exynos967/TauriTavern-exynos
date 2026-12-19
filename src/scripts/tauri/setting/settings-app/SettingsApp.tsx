@@ -364,6 +364,7 @@ function SettingsApp({
                     <ActionButton label={tr('Frontend Logs')} icon="fa-terminal" onClick={() => void actions.openFrontendLogs()} />
                     <ActionButton label={tr('Backend Logs')} icon="fa-server" onClick={() => void actions.openBackendLogs()} />
                     <ActionButton label={tr('Request Inspector')} icon="fa-file-lines" onClick={() => void actions.openRequestInspector()} />
+                    <ActionButton label={tr('World Info Engine')} icon="fa-book-open" onClick={() => void actions.openWorldInfoEngine()} />
                 </div>
             </SettingsSection>
 

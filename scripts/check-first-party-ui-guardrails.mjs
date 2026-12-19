@@ -20,6 +20,7 @@ const COMPILER_OWNED_ROOTS = [
     'src/scripts/tauri/setting/request-inspector-app',
     'src/scripts/tauri/setting/sync-app',
     'src/scripts/tauri/setting/web-storage-app',
+    'src/scripts/tauri/setting/world-info-engine-app',
     'src/scripts/tauri/ui',
 ];
 

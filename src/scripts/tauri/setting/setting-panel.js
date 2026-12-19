@@ -18,6 +18,9 @@ export async function installTauriTavernSettingsPanel() {
     void import('./request-inspector.js')
         .then(({ installRequestPreviewButton }) => installRequestPreviewButton())
         .catch(error => console.error('Failed to install the request preview button:', error));
+    void import('./world-info-engine.js').then(({ installWorldInfoEngineButton }) => {
+        onDrawerHydrated('WorldInfo', installWorldInfoEngineButton);
+    }).catch(error => console.error('Failed to install World Info Engine button:', error));
 
     onDrawerHydrated('user-settings-block', () => {
         document.getElementById(TAURITAVERN_SETTINGS_BUTTON_ID)?.addEventListener('click', () => {

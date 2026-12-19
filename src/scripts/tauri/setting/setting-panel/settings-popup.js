@@ -413,6 +413,10 @@ function createSettingsActions(backgroundOptions) {
             const { openRequestInspector } = await import('../request-inspector.js');
             await openRequestInspector({ select: 'latest' });
         }),
+        openWorldInfoEngine: () => runTaskOrPopup(async () => {
+            const { openWorldInfoEnginePanel } = await import('../world-info-engine.js');
+            await openWorldInfoEnginePanel();
+        }),
         openSync: () => runTaskOrPopup(async () => {
             const { openSyncPopup } = await import('./sync-popup.js');
             await openSyncPopup();

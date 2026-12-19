@@ -185,6 +185,7 @@ export type SettingsActions = {
     openFrontendLogs: () => Promise<unknown>;
     openBackendLogs: () => Promise<unknown>;
     openRequestInspector: () => Promise<unknown>;
+    openWorldInfoEngine: () => Promise<unknown>;
     openSync: () => Promise<unknown>;
 };
 
@@ -215,6 +216,7 @@ const REQUIRED_ACTIONS = [
     'openFrontendLogs',
     'openBackendLogs',
     'openRequestInspector',
+    'openWorldInfoEngine',
     'openSync',
 ] as const;
 

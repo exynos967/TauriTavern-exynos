@@ -1,0 +1,32 @@
+// @ts-check
+
+import { sha256 } from '../../../lib.js';
+import { getActiveChatSnapshot } from '../adapters/st/active-chat-ref.js';
+
+/** @param {import('../context/types.js').TauriMainContext} context */
+export function createChatStateApi(context) {
+    const request = (action, fields = {}) => context.safeInvoke('chat_state_handle', { request: { action, ...fields } });
+    const resolveWorkspaceKey = async (chatRef, stableChatId) => {
+        const digest = await sha256(JSON.stringify({ kind: chatRef.kind, stableChatId }));
+        return `chat_${String(digest).slice(0, 16).toLowerCase()}`;
+    };
+    return {
+        listStates: (workspaceKey) => request('list_states', { workspaceKey }),
+        getState: (workspaceKey, stateId) => request('get_state', { workspaceKey, stateId }),
+        commitState: (options) => request('commit_state', options),
+        pruneUnreachableStates: (options) => request('prune_unreachable_states', options),
+        getGlobalVariables: () => request('get_global_variables'),
+        setGlobalVariables: (variables) => request('set_global_variables', { variables }),
+        resolveWorkspaceKey,
+        async resolveCurrentWorkspaceKey() {
+            const { ref } = getActiveChatSnapshot();
+            const stableChatId = ref.kind === 'group'
+                ? ref.chatId
+                : await context.safeInvoke('chat_api_handle', { request: {
+                    action: 'get_character_integrity', characterName: ref.characterId, fileName: ref.fileName,
+                } });
+            if (stableChatId === null || stableChatId === undefined) throw new Error('Chat has no stable identity');
+            return resolveWorkspaceKey(ref, String(stableChatId));
+        },
+    };
+}

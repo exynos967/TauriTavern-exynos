@@ -75,7 +75,19 @@ type TauriTavernChatApi = {
         handle: () => TauriTavernChatHandle;
         windowInfo: () => Promise<TauriTavernChatWindowInfo>;
     };
+    state: {
+        listStates: (workspaceKey: string) => Promise<TauriTavernChatStateVersion[]>;
+        getState: (workspaceKey: string, stateId: string) => Promise<TauriTavernChatStateVersion>;
+        commitState: (options: Record<string, unknown>) => Promise<TauriTavernChatStateVersion>;
+        pruneUnreachableStates: (options: { workspaceKey: string; retainedStateIds: string[] }) => Promise<number>;
+        getGlobalVariables: () => Promise<Record<string, unknown>>;
+        setGlobalVariables: (variables: Record<string, unknown>) => Promise<void>;
+        resolveWorkspaceKey: (chatRef: TauriTavernChatRef, stableChatId: string) => Promise<string>;
+        resolveCurrentWorkspaceKey: () => Promise<string>;
+    };
 };
+
+type TauriTavernChatStateVersion = { stateId: string; parentStateId: string | null; runId: string | null; contentDigest: string; createdAtMs: number; variables: Record<string, unknown>; sceneWorkingSet: Record<string, unknown>; persistManifestJson: string | null };
 
 type TauriTavernAgentRunStatus =
     | 'created'
@@ -1218,7 +1230,21 @@ type TauriTavernWorldInfoApi = {
         handler: (batch: TauriTavernWorldInfoActivationBatch) => void,
     ) => Promise<TauriTavernHostUnsubscribe>;
     openEntry: (ref: TauriTavernWorldInfoEntryRef) => Promise<{ opened: boolean }>;
+    engine: {
+        listBooks: () => Promise<TauriTavernWorldInfoBook[]>;
+        listEntries: (bookName: string) => Promise<TauriTavernWorldInfoEntry[]>;
+        getEntry: (bookName: string, uid: number) => Promise<TauriTavernWorldInfoEntry>;
+        updateEntryL1: (options: { bookName: string; uid: number; l1Card: string; source?: 'auto' | 'manual' | 'llm' }) => Promise<unknown>;
+        syncBookVectors: (options: { bookName: string; model?: string }) => Promise<unknown>;
+        syncBookGraph: (bookName: string) => Promise<unknown>;
+        listCatalog: (options?: Record<string, unknown>) => Promise<unknown[]>;
+        search: (options: { query: string; books?: string[]; modes?: string[]; topK?: number; model?: string }) => Promise<unknown[]>;
+        readEntries: (entries: unknown[]) => Promise<unknown[]>;
+    };
 };
+
+type TauriTavernWorldInfoBook = { name: string; displayName: string; entryCount: number; revision: number; updatedAtMs: number };
+type TauriTavernWorldInfoEntry = { uid: number; l0?: string; l0Line?: string; l1Card?: string; l1Source?: 'auto' | 'manual' | 'llm'; l1Stale: boolean; tokenCount: number; l2?: string; content?: string };
 
 type TauriTavernExtensionStoreApi = {
     getJson: (options: { namespace: string; key: string; table?: string }) => Promise<any>;

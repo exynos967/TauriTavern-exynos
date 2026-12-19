@@ -1,6 +1,7 @@
 // @ts-check
 
 import { getActiveChatSnapshot } from '../adapters/st/active-chat-ref.js';
+import { createChatStateApi } from './chat-state.js';
 import { commitChatMetadataExtension } from '../../../scripts/chat-payload-transport.js';
 import { createChatSearchMessages } from './chat-search-messages.js';
 import { mustArray, mustNumber, normalizeChatRef, parseJsonLines } from './chat-utils.js';
@@ -283,7 +284,7 @@ function createChatApi({ safeInvoke }) {
         },
     };
 
-    return { open, current };
+    return { open, current, state: createChatStateApi({ safeInvoke }) };
 }
 
 /**

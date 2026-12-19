@@ -82,6 +82,7 @@ function createActions(overrides: Partial<SettingsActions> = {}): SettingsAction
         openFrontendLogs: () => Promise.resolve(),
         openBackendLogs: () => Promise.resolve(),
         openRequestInspector: () => Promise.resolve(),
+        openWorldInfoEngine: () => Promise.resolve(),
         openSync: () => Promise.resolve(),
         ...overrides,
     };

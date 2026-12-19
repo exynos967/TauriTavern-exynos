@@ -53,6 +53,21 @@ function createWorldInfoApi() {
 }
 
 /** @param {TauriTavernHostApi} api */
-export function installWorldInfoApi(api) {
-    api.worldInfo = createWorldInfoApi();
+export function installWorldInfoApi(api, context) {
+    api.worldInfo = { ...createWorldInfoApi(), engine: createWorldInfoEngineApi(context) };
+}
+
+function createWorldInfoEngineApi(context) {
+    const request = (action, fields = {}) => context.safeInvoke('world_info_engine_handle', { request: { action, ...fields } });
+    return {
+        listBooks: () => request('list_books'),
+        listEntries: (bookName) => request('list_entries', { bookName }),
+        getEntry: (bookName, uid) => request('get_entry', { bookName, uid }),
+        updateEntryL1: (options) => request('update_entry_l1', options),
+        syncBookVectors: (options) => request('sync_book_vectors', options),
+        syncBookGraph: (bookName) => request('sync_book_graph', { bookName }),
+        listCatalog: (options = {}) => request('list_catalog', options),
+        search: (options) => request('search', options),
+        readEntries: (entries) => request('read_entries', { entries }),
+    };
 }
