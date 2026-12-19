@@ -925,6 +925,47 @@ impl SqliteChatRepository {
             .await
     }
 
+    pub(super) async fn get_raw_message_internal(
+        &self,
+        kind: &'static str,
+        owner_key: String,
+        stem: String,
+        index: usize,
+    ) -> Result<Option<Value>, DomainError> {
+        let index_i64 = i64::try_from(index).map_err(|_| {
+            DomainError::InvalidData(format!("Message index {index} exceeds SQLite range"))
+        })?;
+        self.library
+            .read_async(move |conn| {
+                let chat_id: i64 = require_chat_row(
+                    conn,
+                    kind,
+                    &owner_key,
+                    &stem,
+                    "id",
+                    |r| r.get(0),
+                    "Lookup chat for raw message by index",
+                )?;
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT raw_json FROM chat_messages WHERE chat_id = ?1 AND msg_idx = ?2",
+                        params![chat_id, index_i64],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Read raw message by index", e))?;
+                match raw {
+                    Some(text) => serde_json::from_str::<Value>(&text).map(Some).map_err(|e| {
+                        DomainError::InvalidData(format!(
+                            "Corrupt JSONL message at index {index} in {kind} chat `{stem}`: {e}"
+                        ))
+                    }),
+                    None => Ok(None),
+                }
+            })
+            .await
+    }
+
     pub(super) async fn search_messages_internal(
         &self,
         kind: &'static str,

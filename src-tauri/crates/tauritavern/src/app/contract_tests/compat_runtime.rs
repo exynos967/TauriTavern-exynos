@@ -1167,3 +1167,282 @@ async fn tavern_helper_variables_lorebook_messages_regex_slash_and_concurrent_st
     .await
     .expect("stream B cancelled deterministically");
 }
+
+#[tokio::test]
+async fn agent_output_side_effect_failure_halts_in_partial_success_with_exact_swipe_and_group_lookup()
+ {
+    use tt_ports::repositories::chat_commit_repository::ChatCommitOperation;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    // Round 1 writes a reply with a broken EJS template and commits to chat;
+    // round 2 MUST NEVER run because the side-effect failure halts the run in PartialSuccess.
+    let responses = vec![
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Writing and committing reply.",
+                    "tool_calls": [
+                        {
+                            "id": "call_write_broken_ejs",
+                            "type": "function",
+                            "function": {
+                                "name": "workspace_write_file",
+                                "arguments": "{\"path\":\"output/main.md\",\"content\":\"<% throw new Error('template_boom'); %>Committed draft\"}"
+                            }
+                        },
+                        {
+                            "id": "call_commit_broken_ejs",
+                            "type": "function",
+                            "function": {
+                                "name": "workspace_commit",
+                                "arguments": "{}"
+                            }
+                        }
+                    ]
+                }
+            }]
+        }),
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_finish_never_reached",
+                        "type": "function",
+                        "function": {
+                            "name": "workspace_finish",
+                            "arguments": "{}"
+                        }
+                    }]
+                }
+            }]
+        }),
+    ];
+    let fixture = agent_runtime_fixture_with_responses(temp.path(), responses);
+    let profile = resolve_contract_profile(&fixture).await;
+
+    // Seed character chat with message index 0 at top-level ST JSONL `swipe_id == 2`.
+    let label = "side_effect_fail";
+    let file_name = format!("{label}.jsonl");
+    let mut msg0 = ChatMessage::character("Alice", "Original swipe 0");
+    msg0.additional.insert("swipe_id".to_string(), json!(2));
+    msg0.additional.insert(
+        "swipes".to_string(),
+        json!(["Original swipe 0", "Swipe 1", "Swipe 2"]),
+    );
+    save_test_chat(&fixture.chat_repository, "Alice", &file_name, vec![msg0]).await;
+
+    let mut run = contract_run(
+        "run_side_effect_failure_contract",
+        AgentRunPresentation::Foreground,
+        &profile,
+    );
+    run.target = tt_domain::models::agent::AgentRunTarget::Chat(
+        tt_domain::models::agent::AgentChatRunTarget {
+            stable_chat_id: format!("stable-{label}"),
+            chat_ref: AgentChatRef::Character {
+                character_id: "Alice".to_string(),
+                file_name: file_name.clone(),
+            },
+            generation_type: "normal".to_string(),
+            skill_scope_refs: Default::default(),
+            persist_base_state_id: None,
+            input_message_count: None,
+            presentation: AgentRunPresentation::Foreground,
+        },
+    );
+    fixture
+        .agent_repository
+        .create_run(&run)
+        .await
+        .expect("create run");
+
+    let prompt_snapshot = json!({
+        "chatCompletionPayload": chat_request(label).payload,
+    });
+    let (_cancel_sender, mut cancel_receiver) = watch::channel(false);
+
+    let resolver_service = fixture.service.clone();
+    let resolver_repo = fixture.agent_repository.clone();
+    let resolver_run_id = run.id.clone();
+    let resolver = async move {
+        let mut resolved_commits = 0usize;
+        loop {
+            let notified = resolver_repo.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let events = read_agent_events(&resolver_repo, &resolver_run_id).await;
+            for event in events
+                .iter()
+                .filter(|event| event.event_type == "chat_commit_requested")
+                .skip(resolved_commits)
+            {
+                resolver_service
+                    .resolve_chat_commit(AgentResolveChatCommitDto {
+                        run_id: resolver_run_id.clone(),
+                        commit_id: event.payload["commitId"].as_str().unwrap().to_string(),
+                        message_id: Some("0".to_string()),
+                        error: None,
+                    })
+                    .await?;
+                resolved_commits += 1;
+            }
+            let current = resolver_repo
+                .load_run(&resolver_run_id)
+                .await
+                .expect("load run");
+            if matches!(
+                current.status,
+                AgentRunStatus::Completed
+                    | AgentRunStatus::PartialSuccess
+                    | AgentRunStatus::Cancelled
+                    | AgentRunStatus::Failed
+            ) {
+                return Ok(());
+            }
+            notified.await;
+        }
+    };
+
+    let _loop_res = execute_agent_loop_with_host_resolver(
+        fixture.service.clone(),
+        run.id.clone(),
+        prompt_snapshot,
+        profile,
+        &mut cancel_receiver,
+        resolver,
+    )
+    .await;
+
+    let terminal = fixture
+        .agent_repository
+        .load_run(&run.id)
+        .await
+        .expect("load terminal run");
+    assert_eq!(
+        terminal.status,
+        AgentRunStatus::PartialSuccess,
+        "output side-effect failure after host commit must halt run in PartialSuccess, not swallow error"
+    );
+    assert_eq!(
+        fixture.model_gateway.requests().await.len(),
+        1,
+        "agent loop must halt immediately without running round 2 after side-effect failure"
+    );
+
+    let events = read_agent_events(&fixture.agent_repository, &run.id).await;
+    let se_fail = events
+        .iter()
+        .find(|e| e.event_type == "output_side_effects_failed")
+        .expect("output_side_effects_failed event emitted");
+    assert_eq!(se_fail.level, AgentRunEventLevel::Error);
+    assert_eq!(se_fail.payload["swipeId"], json!(2));
+    assert_eq!(
+        se_fail.payload["retryAction"],
+        json!("prompt_template_handle:apply_output_side_effects")
+    );
+    assert!(
+        se_fail.payload["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("template_boom"),
+        "expected root EJS error in event payload: {:?}",
+        se_fail.payload
+    );
+    assert!(
+        events.iter().any(|e| e.event_type == "run_partial_success"),
+        "expected run_partial_success terminal event"
+    );
+
+    // 2. Verify exact absolute-index raw message lookup on group chats (O(1) by msg_idx).
+    let chat_history_coordinator = Arc::new(ChatHistoryCoordinator::new(
+        fixture.chat_repository.clone(),
+        fixture.chat_repository.clone(),
+    ));
+    let chat_commit_service = Arc::new(ChatCommitService::new(
+        fixture.chat_repository.clone(),
+        chat_history_coordinator,
+    ));
+    let group_id = "grp_exact_swipe_test";
+    let group_jsonl = [
+        json!({ "chat_metadata": { "integrity": "g-int-1" } }).to_string(),
+        json!({ "name": "User", "is_user": true, "mes": "m0" }).to_string(),
+        json!({ "name": "Alice", "is_user": false, "mes": "m1", "swipe_id": 1 }).to_string(),
+        json!({ "name": "Bob", "is_user": false, "mes": "m2", "swipe_id": 4 }).to_string(),
+    ]
+    .join("\n");
+    let begin = chat_commit_service
+        .begin(
+            tt_application::dto::chat_history_dto::ChatHistoryLocator::Group {
+                chat_id: group_id.to_string(),
+            },
+            ChatCommitOperation::Payload {
+                force: true,
+                cold_source: None,
+            },
+        )
+        .await
+        .expect("begin group chat commit");
+    chat_commit_service
+        .append(&begin.session_id, 0, group_jsonl.as_bytes())
+        .await
+        .expect("append group jsonl");
+    chat_commit_service
+        .finish(
+            &begin.session_id,
+            group_jsonl.len() as u64,
+            tt_application::dto::chat_history_dto::CurrentCommitReason::Mutation,
+        )
+        .await
+        .expect("finish group commit");
+
+    let msg2 = fixture
+        .chat_repository
+        .get_group_chat_raw_message(group_id, 2)
+        .await
+        .expect("read group raw msg 2")
+        .expect("msg 2 present");
+    assert_eq!(msg2["swipe_id"], json!(4));
+    assert_eq!(msg2["mes"], json!("m2"));
+    assert!(
+        fixture
+            .chat_repository
+            .get_group_chat_raw_message(group_id, 99)
+            .await
+            .expect("out-of-bounds query succeeds with None")
+            .is_none()
+    );
+
+    // 3. Global-only commit_compiled_context_state goes through unified transactional port.
+    let base = tt_domain::models::chat_state::ChatStateVersion::empty_root(
+        "ws_global_only_tx",
+        chrono::Utc::now().timestamp_millis(),
+    );
+    let mut only_globals = Map::new();
+    only_globals.insert("era".to_string(), json!("gold"));
+    let branch_res = fixture
+        .chat_state_service
+        .commit_compiled_context_state(
+            &base,
+            base.variables.clone(),
+            base.scene_working_set.clone(),
+            Some(only_globals),
+        )
+        .await
+        .expect("global-only atomic commit succeeds");
+    assert!(
+        branch_res.is_none(),
+        "no branch row created for global-only"
+    );
+    assert_eq!(
+        fixture
+            .chat_state_service
+            .get_global_variables()
+            .await
+            .unwrap()
+            .get("era"),
+        Some(&json!("gold"))
+    );
+}

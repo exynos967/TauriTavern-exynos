@@ -38,10 +38,7 @@ function createMockTavernHelperBridge() {
             emitEvent('VARIABLES_UPDATED', { ...patch }, scope);
             return Promise.resolve({ scope, variables: { ...patch } });
         },
-        deleteVariable: (_ctx, path) => {
-            delete vars[path];
-            return Promise.resolve({ scope: 'chat', variables: { ...vars }, stateId: 'st-4' });
-        },
+        deleteVariable: (_ctx, path) => { delete vars[path]; return Promise.resolve({ scope: 'chat', variables: { ...vars }, stateId: 'st-4' }); },
         getLorebookNames: () => Promise.resolve(['Chronicle']),
         getCharLorebooks: () => Promise.resolve({ primary: 'Chronicle', additional: [] }),
         getCurrentCharPrimaryLorebook: () => Promise.resolve('Chronicle'),
@@ -65,46 +62,18 @@ function createMockTavernHelperBridge() {
             emitEvent('STREAM_TOKEN_RECEIVED', 'Hello', genId, 'lo');
             return Promise.resolve({ generationId: genId, text: 'Hello' });
         },
-        generateRaw: (_ctx, config) => Promise.resolve({
-            generationId: typeof config?.generationId === 'string' ? config.generationId : 'raw_1',
-            text: 'RawReply',
-        }),
-        stopGenerationById: (id) => {
-            stoppedIds.push(id);
-            return Promise.resolve({ stoppedIds: [id] });
-        },
+        generateRaw: (_ctx, config) => Promise.resolve({ generationId: typeof config?.generationId === 'string' ? config.generationId : 'raw_1', text: 'RawReply' }),
+        stopGenerationById: (id) => { stoppedIds.push(id); return Promise.resolve({ stoppedIds: [id] }); },
         stopAllGeneration: () => Promise.resolve({ stoppedIds: [...stoppedIds] }),
-        getContextSnapshot: () => Promise.resolve({
-            chat: [],
-            characters: [{ name: 'Alice' }],
-            characterId: 'Alice',
-            groupId: null,
-            name1: 'Traveler',
-            name2: 'Alice',
-            chatId: 'chat-1',
-            chatMetadata: {},
-            variables: { ...vars },
-        }),
+        getContextSnapshot: () => Promise.resolve({ chat: [], characters: [{ name: 'Alice' }], characterId: 'Alice', groupId: null, name1: 'Traveler', name2: 'Alice', chatId: 'chat-1', chatMetadata: {}, variables: { ...vars } }),
         substituteParams: (_ctx, text) => Promise.resolve(text.replaceAll('{{char}}', 'Alice')),
-        triggerSlash: (_ctx, command) => Promise.resolve({
-            pipe: `ran:${command}`,
-            echoes: [],
-            mutatedChat: false,
-            mutatedVariables: false,
-            mutatedWorldInfo: false,
-            triggerRequested: false,
-        }),
+        triggerSlash: (_ctx, command) => Promise.resolve({ pipe: `ran:${command}`, echoes: [], mutatedChat: false, mutatedVariables: false, mutatedWorldInfo: false, triggerRequested: false }),
         emitEvent,
         subscribeEvents: (type, handler) => {
             let set = subscribers.get(type);
-            if (!set) {
-                set = new Set();
-                subscribers.set(type, set);
-            }
+            if (!set) { set = new Set(); subscribers.set(type, set); }
             set.add(handler);
-            return () => {
-                set.delete(handler);
-            };
+            return () => { set.delete(handler); };
         },
     };
 
@@ -441,4 +410,68 @@ test('freezes thin SillyTavern.getContext() snapshot against nested mutation and
         expect(msg?.args[0]).toBe('TavernHelperSandboxViolationError');
     }, { timeout: 5000 });
     expect(unwiredViolations.some((v) => v.operation === 'saveChat')).toBe(true);
+});
+
+test('drops out-of-order stale context_sync snapshots and surfaces sync failures visibly', async () => {
+    const { bridge, emittedEvents } = createMockTavernHelperBridge();
+    const violations: TavernHelperViolation[] = [];
+    let snapshotCall = 0;
+    const makeSnapshot = (mes: string) => ({
+        chat: [{ mes }], characters: [{ name: 'Alice' }], characterId: 'Alice', groupId: null,
+        name1: 'Traveler', name2: 'Alice', chatId: 'chat-order', chatMetadata: {}, variables: { hp: 100 },
+    });
+    let releaseStaleSnapshot: ((snap: ReturnType<typeof makeSnapshot>) => void) | null = null;
+
+    bridge.getContextSnapshot = () => {
+        snapshotCall += 1;
+        if (snapshotCall === 1) return Promise.resolve(makeSnapshot('initial-v0'));
+        if (snapshotCall === 2) return new Promise((resolve) => { releaseStaleSnapshot = resolve; });
+        if (snapshotCall === 3) {
+            queueMicrotask(() => releaseStaleSnapshot?.(makeSnapshot('stale-v1')));
+            return Promise.resolve(makeSnapshot('fresh-v2'));
+        }
+        return Promise.reject(new Error('corrupt chat payload'));
+    };
+
+    const html = `
+        <script>
+        (async function () {
+            const ctx = SillyTavern.getContext();
+            const deadline = Date.now() + 3000;
+            while (ctx.chat.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+            const p1 = TavernHelper.createChatMessages([{ role: 'user', message: 'm1' }]);
+            const p2 = TavernHelper.createChatMessages([{ role: 'user', message: 'm2' }]);
+            await Promise.all([p1, p2]);
+            const afterOrder = SillyTavern.getContext().chat[0]?.mes ?? '';
+            let syncErr = '';
+            try { await TavernHelper.createChatMessages([{ role: 'user', message: 'm3' }]); }
+            catch (err) { syncErr = String(err.message || err); }
+            await TavernHelper.eventEmit('MESSAGE_UPDATED', JSON.stringify({ afterOrder, syncErr }));
+        })();
+        </script>
+    `;
+
+    const rendered = render(
+        <TavernHelperSandboxFrame
+            html={html}
+            bridge={bridge}
+            context={{ chatRef: { kind: 'character', characterId: 'Alice', fileName: 'chat-order.jsonl' }, characterName: 'Alice' }}
+            onViolation={(v) => violations.push(v)}
+        />,
+    );
+    cleanups.push(() => rendered.unmount());
+
+    let rawResult = '';
+    await waitFor(() => {
+        const msg = emittedEvents.find((e) => e.type === 'MESSAGE_UPDATED');
+        expect(msg).toBeDefined();
+        const firstArg = msg?.args[0];
+        rawResult = typeof firstArg === 'string' ? firstArg : '';
+    }, { timeout: 5000 });
+
+    const parsed = JSON.parse(rawResult) as { afterOrder: string; syncErr: string };
+    expect(parsed.afterOrder).toBe('fresh-v2');
+    expect(parsed.syncErr).toContain('corrupt chat payload');
+    expect(violations.some((v) => v.code === 'TAVERN_HELPER_CONTEXT_SYNC_FAILED')).toBe(true);
+    expect(rendered.container.querySelector('[role="alert"]')?.textContent ?? '').toContain('TAVERN_HELPER_CONTEXT_SYNC_FAILED');
 });

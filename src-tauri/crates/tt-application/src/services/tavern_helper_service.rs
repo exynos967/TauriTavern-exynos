@@ -11,7 +11,6 @@ use tt_contracts::tavern_helper::{
     TavernScopedRegexDto, TavernSlashExecuteResultDto, TavernStopGenerationResultDto,
     TavernVariableOptionDto, TavernVariableScopeDto, TavernVariablesResultDto,
 };
-use tt_domain::errors::DomainError;
 use tt_domain::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroCompileInputs, MacroEngine};
 use tt_domain::models::agent::AgentChatRef;
 use tt_domain::models::chat_state::{extract_message_vars, set_message_vars, set_swipe_state_id};
@@ -34,6 +33,7 @@ use crate::errors::ApplicationError;
 use crate::services::agent_identity::workspace_id_for_stable_chat_id;
 use crate::services::chat_commit_service::ChatCommitService;
 use crate::services::chat_completion_service::ChatCompletionService;
+use crate::services::chat_payload_loader::load_chat_header_and_messages;
 use crate::services::chat_state_service::ChatStateService;
 use crate::services::context_compiler_service::{
     CompileChatContextRequest, ContextCompilerService,
@@ -1009,21 +1009,18 @@ impl TavernHelperService {
         &self,
         ctx: &TavernChatContextDto,
     ) -> Result<TavernContextSnapshotDto, ApplicationError> {
-        let (header, raw_messages) = self
-            .load_raw_chat_records(ctx)
-            .await
-            .unwrap_or_else(|_| (None, Vec::new()));
+        let (header, raw_messages) = if ctx.chat_ref.is_some() {
+            self.load_raw_chat_records(ctx).await?
+        } else {
+            (None, Vec::new())
+        };
         let chat: Vec<TavernChatMessageDto> = raw_messages
             .iter()
             .enumerate()
             .map(|(i, rec)| raw_record_to_tavern_message(i, rec, true))
             .collect();
 
-        let all_chars = self
-            .character_repository
-            .find_all(true)
-            .await
-            .unwrap_or_default();
+        let all_chars = self.character_repository.find_all(true).await?;
         let character_id = ctx.character_name.as_deref().and_then(|target| {
             all_chars
                 .iter()
@@ -1036,17 +1033,17 @@ impl TavernHelperService {
 
         let global_variables = self.chat_state_service.get_global_variables().await?;
         let variables = match ctx.chat_ref.as_ref() {
-            Some(_) => self
-                .get_variables(
+            Some(_) => {
+                self.get_variables(
                     ctx,
                     &TavernVariableOptionDto {
                         scope: TavernVariableScopeDto::Chat,
                         ..Default::default()
                     },
                 )
-                .await
-                .map(|r| r.variables)
-                .unwrap_or_default(),
+                .await?
+                .variables
+            }
             None => Map::new(),
         };
 
@@ -1561,54 +1558,12 @@ impl TavernHelperService {
         ctx: &TavernChatContextDto,
     ) -> Result<(Option<Value>, Vec<Value>), ApplicationError> {
         let chat_ref = require_chat_ref(ctx)?;
-        let records = match &chat_ref {
-            AgentChatRef::Character {
-                character_id,
-                file_name,
-            } => match self
-                .chat_repository
-                .get_chat_payload(character_id, file_name)
-                .await
-            {
-                Ok(recs) => recs,
-                Err(DomainError::NotFound(_)) => return Ok((None, Vec::new())),
-                Err(err) => return Err(ApplicationError::from(err)),
-            },
-            AgentChatRef::Group { chat_id } => {
-                let tail = match self
-                    .group_chat_repository
-                    .get_group_chat_payload_tail_lines(chat_id, 50_000)
-                    .await
-                {
-                    Ok(t) => t,
-                    Err(DomainError::NotFound(_)) => return Ok((None, Vec::new())),
-                    Err(err) => return Err(ApplicationError::from(err)),
-                };
-                let mut rows = Vec::with_capacity(tail.lines.len() + 1);
-                if !tail.header.trim().is_empty()
-                    && let Ok(h) = serde_json::from_str::<Value>(&tail.header)
-                {
-                    rows.push(h);
-                }
-                for line in tail.lines {
-                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                        rows.push(v);
-                    }
-                }
-                rows
-            }
-        };
-
-        if records.is_empty() {
-            return Ok((None, Vec::new()));
-        }
-        let first_is_header = records[0].get("chat_metadata").is_some()
-            || (records[0].get("mes").is_none() && records[0].get("is_user").is_none());
-        if first_is_header {
-            Ok((Some(records[0].clone()), records[1..].to_vec()))
-        } else {
-            Ok((None, records))
-        }
+        load_chat_header_and_messages(
+            &chat_ref,
+            self.chat_repository.as_ref(),
+            self.group_chat_repository.as_ref(),
+        )
+        .await
     }
 
     async fn commit_chat_records(

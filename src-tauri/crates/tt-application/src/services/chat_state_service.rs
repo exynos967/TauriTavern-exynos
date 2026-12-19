@@ -178,7 +178,7 @@ impl ChatStateService {
     }
 
     /// Atomically persists any variable/scene-working-set mutations produced during real
-    /// context compilation (global + branch state inside one SQLite write transaction).
+    /// context compilation (global-only, branch-only, or combined inside one SQLite write tx).
     pub async fn commit_compiled_context_state(
         &self,
         effective_state: &ChatStateVersion,
@@ -188,31 +188,32 @@ impl ChatStateService {
     ) -> Result<Option<ChatStateVersion>, ApplicationError> {
         let branch_changed = next_variables != effective_state.variables
             || next_scene_working_set != effective_state.scene_working_set;
-        if !branch_changed {
-            if let Some(globals) = next_global_variables {
-                self.set_global_variables(globals).await?;
-            }
+        if !branch_changed && next_global_variables.is_none() {
             return Ok(None);
         }
 
-        let parent_id =
-            (!effective_state.state_id.is_empty()).then_some(effective_state.state_id.as_str());
-        let version = self
-            .build_next_state_version(
-                &effective_state.workspace_key,
-                parent_id,
-                None,
-                next_variables,
-                next_scene_working_set,
-                None,
+        let version = if branch_changed {
+            let parent_id =
+                (!effective_state.state_id.is_empty()).then_some(effective_state.state_id.as_str());
+            Some(
+                self.build_next_state_version(
+                    &effective_state.workspace_key,
+                    parent_id,
+                    None,
+                    next_variables,
+                    next_scene_working_set,
+                    None,
+                )
+                .await?,
             )
-            .await?;
+        } else {
+            None
+        };
         let global_update = Self::serialize_global_variables_update(next_global_variables)?;
-        let committed = self
+        Ok(self
             .state_repository
-            .commit_state_with_globals(version, global_update)
-            .await?;
-        Ok(Some(committed))
+            .commit_state_and_globals(version, global_update)
+            .await?)
     }
 
     pub async fn get_output_side_effect_state(
@@ -324,11 +325,9 @@ impl ChatStateService {
         &self,
         vars: Map<String, Value>,
     ) -> Result<(), ApplicationError> {
-        let raw = serde_json::to_string(&Value::Object(vars)).map_err(|e| {
-            ApplicationError::ValidationError(format!("Serialize template_global_vars: {e}"))
-        })?;
-        self.settings_repository
-            .save_native_json(TEMPLATE_GLOBAL_VARS_NATIVE_KEY, &raw)
+        let global_update = Self::serialize_global_variables_update(Some(vars))?;
+        self.state_repository
+            .commit_state_and_globals(None, global_update)
             .await?;
         Ok(())
     }

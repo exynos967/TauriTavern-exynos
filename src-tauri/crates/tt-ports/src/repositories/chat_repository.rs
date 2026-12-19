@@ -256,6 +256,15 @@ pub trait ChatRepository: Send + Sync {
         indices: &[usize],
     ) -> Result<ChatMessagesReadResult, DomainError>;
 
+    /// Read a single raw JSON message by absolute 0-based message index.
+    /// Returns `Ok(None)` when the index is out of range; fails fast on corrupt JSON or IO errors.
+    async fn get_character_chat_raw_message(
+        &self,
+        character_name: &str,
+        file_name: &str,
+        index: usize,
+    ) -> Result<Option<Value>, DomainError>;
+
     /// Search messages inside a character chat payload.
     async fn search_character_chat_messages(
         &self,

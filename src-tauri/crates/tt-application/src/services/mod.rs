@@ -21,6 +21,7 @@ pub mod chat_commit_service;
 pub mod chat_completion_service;
 mod chat_file_validation;
 pub mod chat_history_coordinator;
+mod chat_payload_loader;
 pub mod chat_service;
 pub mod chat_state_service;
 mod client_attribution;

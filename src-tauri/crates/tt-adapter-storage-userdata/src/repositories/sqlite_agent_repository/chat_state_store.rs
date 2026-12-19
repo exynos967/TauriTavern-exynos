@@ -95,14 +95,32 @@ impl ChatStateRepository for SqliteAgentRepository {
             .await
     }
 
-    async fn commit_state_with_globals(
+    async fn commit_state_and_globals(
         &self,
-        version: ChatStateVersion,
+        version: Option<ChatStateVersion>,
         global_variables_update: Option<(String, String)>,
-    ) -> Result<ChatStateVersion, DomainError> {
-        let prepared = prepare_version_for_commit(version)?;
+    ) -> Result<Option<ChatStateVersion>, DomainError> {
+        let prepared = match version {
+            Some(v) => Some(prepare_version_for_commit(v)?),
+            None => None,
+        };
+        if prepared.is_none() && global_variables_update.is_none() {
+            return Ok(None);
+        }
         self.library
-            .tx_async(move |tx| commit_version_in_tx(tx, prepared, global_variables_update, false))
+            .tx_async(move |tx| {
+                let ts = prepared
+                    .as_ref()
+                    .map(|p| p.version.created_at_ms)
+                    .unwrap_or_else(now_epoch_ms);
+                if let Some((native_key, raw_json)) = global_variables_update {
+                    write_global_variables_in_tx(tx, &native_key, &raw_json, ts)?;
+                }
+                match prepared {
+                    Some(prepared) => Ok(Some(commit_version_in_tx(tx, prepared, false)?)),
+                    None => Ok(None),
+                }
+            })
             .await
     }
 
@@ -194,7 +212,15 @@ impl ChatStateRepository for SqliteAgentRepository {
                 }
 
                 // 2-3. Write global vars (if any) and branch state version atomically with strict INSERT.
-                let committed = commit_version_in_tx(tx, prepared, global_variables_update, true)?;
+                if let Some((native_key, raw_json)) = global_variables_update {
+                    write_global_variables_in_tx(
+                        tx,
+                        &native_key,
+                        &raw_json,
+                        prepared.version.created_at_ms,
+                    )?;
+                }
+                let committed = commit_version_in_tx(tx, prepared, true)?;
 
                 // 4. Register the unique `(workspace_key, idempotency_key)` guard in the same tx.
                 tx.execute(
@@ -493,10 +519,24 @@ fn prepare_version_for_commit(
     })
 }
 
+fn write_global_variables_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    native_key: &str,
+    raw_json: &str,
+    updated_at_ms: i64,
+) -> Result<(), DomainError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+         VALUES (?1, ?2, ?3)",
+        params![native_key, raw_json, updated_at_ms],
+    )
+    .map_err(|e| map_sqlite_error("Update native_settings global vars in tx", e))?;
+    Ok(())
+}
+
 fn commit_version_in_tx(
     tx: &rusqlite::Transaction<'_>,
     prepared: PreparedVersionCommit,
-    global_variables_update: Option<(String, String)>,
     strict_insert: bool,
 ) -> Result<ChatStateVersion, DomainError> {
     let PreparedVersionCommit {
@@ -505,15 +545,6 @@ fn commit_version_in_tx(
         scene_working_set_json,
         digest,
     } = prepared;
-
-    if let Some((native_key, raw_json)) = global_variables_update {
-        tx.execute(
-            "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
-             VALUES (?1, ?2, ?3)",
-            params![&native_key, &raw_json, version.created_at_ms],
-        )
-        .map_err(|e| map_sqlite_error("Update native_settings global vars in tx", e))?;
-    }
 
     if let Some(parent_id) = version.parent_state_id.as_deref() {
         let parent_sql = format!(

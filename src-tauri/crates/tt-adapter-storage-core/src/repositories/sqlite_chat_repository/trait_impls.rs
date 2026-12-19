@@ -561,6 +561,21 @@ impl ChatRepository for SqliteChatRepository {
         .await
     }
 
+    async fn get_character_chat_raw_message(
+        &self,
+        character_name: &str,
+        file_name: &str,
+        index: usize,
+    ) -> Result<Option<Value>, DomainError> {
+        self.get_raw_message_internal(
+            "character",
+            Self::owner_key_for_character(character_name),
+            Self::normalize_stem(file_name)?,
+            index,
+        )
+        .await
+    }
+
     async fn search_character_chat_messages(
         &self,
         character_name: &str,
@@ -907,6 +922,20 @@ impl GroupChatRepository for SqliteChatRepository {
             String::new(),
             Self::normalize_stem(chat_id)?,
             indices,
+        )
+        .await
+    }
+
+    async fn get_group_chat_raw_message(
+        &self,
+        chat_id: &str,
+        index: usize,
+    ) -> Result<Option<Value>, DomainError> {
+        self.get_raw_message_internal(
+            "group",
+            String::new(),
+            Self::normalize_stem(chat_id)?,
+            index,
         )
         .await
     }

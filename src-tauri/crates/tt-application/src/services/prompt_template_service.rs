@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tt_contracts::observability::{TemplateExecutionTraceDto, VariableMutationPreviewDto};
@@ -27,6 +27,7 @@ use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
 use crate::errors::ApplicationError;
 use crate::services::agent_identity::workspace_id_for_stable_chat_id;
+use crate::services::chat_payload_loader::load_chat_header_and_messages;
 use crate::services::chat_state_service::ChatStateService;
 
 /// Default hard timeout for a single EJS template evaluation (spec §4.1.2).
@@ -164,7 +165,7 @@ impl PromptTemplateService {
             request.group_id.as_deref(),
         );
         let (header_meta, raw_messages) = match &chat_ref {
-            Some(chat_ref) => self.load_chat_history(chat_ref).await.unwrap_or_default(),
+            Some(chat_ref) => self.load_chat_history(chat_ref).await?,
             None => (None, Vec::new()),
         };
 
@@ -289,8 +290,7 @@ impl PromptTemplateService {
         // authoritative durability guard across connections and restarts.
         let _commit_guard = self.output_commit_lock.lock().await;
 
-        let (header_meta, raw_messages) =
-            self.load_chat_history(&chat_ref).await.unwrap_or_default();
+        let (header_meta, raw_messages) = self.load_chat_history(&chat_ref).await?;
 
         // Fast-path idempotency lookup against the single authoritative SQLite guard table.
         if let Some(existing_state) = self
@@ -463,52 +463,14 @@ impl PromptTemplateService {
         &self,
         chat_ref: &AgentChatRef,
     ) -> Result<(Option<Value>, Vec<Value>), ApplicationError> {
-        let records = match chat_ref {
-            AgentChatRef::Character {
-                character_id,
-                file_name,
-            } => self
-                .chat_repository
-                .get_chat_payload(character_id, file_name)
-                .await
-                .unwrap_or_default(),
-            AgentChatRef::Group { chat_id } => {
-                let tail = self
-                    .group_chat_repository
-                    .get_group_chat_payload_tail_lines(chat_id, 50_000)
-                    .await
-                    .ok();
-                let mut rows = Vec::new();
-                if let Ok(raw_meta) = self
-                    .group_chat_repository
-                    .get_group_chat_metadata(chat_id)
-                    .await
-                    && let Ok(meta) = serde_json::from_str::<Value>(raw_meta.get())
-                {
-                    rows.push(json!({ "chat_metadata": meta }));
-                }
-                if let Some(t) = tail {
-                    for line in t.lines {
-                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                            rows.push(v);
-                        }
-                    }
-                }
-                rows
-            }
-        };
-
-        if records.is_empty() {
-            return Ok((None, Vec::new()));
-        }
-        let first_is_header = records[0].get("chat_metadata").is_some()
-            || (records[0].get("mes").is_none() && records[0].get("is_user").is_none());
-        if first_is_header {
-            let meta = records[0].get("chat_metadata").cloned();
-            Ok((meta, records[1..].to_vec()))
-        } else {
-            Ok((None, records))
-        }
+        let (header, messages) = load_chat_header_and_messages(
+            chat_ref,
+            self.chat_repository.as_ref(),
+            self.group_chat_repository.as_ref(),
+        )
+        .await?;
+        let header_meta = header.and_then(|h| h.get("chat_metadata").cloned());
+        Ok((header_meta, messages))
     }
 }
 

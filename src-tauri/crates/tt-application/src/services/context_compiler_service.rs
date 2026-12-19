@@ -15,6 +15,7 @@ use crate::services::chat_completion_service::{
     CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, PROVENANCE_FIELD,
     STABLE_CHAT_ID_FIELD,
 };
+use crate::services::chat_payload_loader::load_chat_header_and_messages;
 use crate::services::chat_state_service::ChatStateService;
 use crate::services::llm_connection_service::LlmConnectionService;
 use crate::services::prompt_template_service::{
@@ -1554,46 +1555,13 @@ impl ContextCompilerService {
         chat_ref: &AgentChatRef,
         up_to_message_count: Option<usize>,
     ) -> Result<(Option<Value>, Vec<Value>), ApplicationError> {
-        let raw_payload = match chat_ref {
-            AgentChatRef::Character {
-                character_id,
-                file_name,
-            } => {
-                self.chat_repository
-                    .get_chat_payload(character_id, file_name)
-                    .await
-            }
-            AgentChatRef::Group { chat_id } => self
-                .group_chat_repository
-                .get_group_chat_payload_tail_lines(chat_id, usize::MAX / 2)
-                .await
-                .map(|tail| {
-                    let mut records = Vec::with_capacity(tail.lines.len() + 1);
-                    if !tail.header.trim().is_empty()
-                        && let Ok(val) = serde_json::from_str::<Value>(&tail.header)
-                    {
-                        records.push(val);
-                    }
-                    for line in tail.lines {
-                        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                            records.push(val);
-                        }
-                    }
-                    records
-                }),
-        };
-
-        let records = match raw_payload {
-            Ok(list) => list,
-            Err(tt_domain::errors::DomainError::NotFound(_)) => return Ok((None, Vec::new())),
-            Err(err) => return Err(ApplicationError::from(err)),
-        };
-
-        let mut iter = records.into_iter();
-        let header_meta = iter
-            .next()
-            .and_then(|header| header.get("chat_metadata").cloned());
-        let mut messages: Vec<Value> = iter.collect();
+        let (header, mut messages) = load_chat_header_and_messages(
+            chat_ref,
+            self.chat_repository.as_ref(),
+            self.group_chat_repository.as_ref(),
+        )
+        .await?;
+        let header_meta = header.and_then(|h| h.get("chat_metadata").cloned());
         if let Some(limit) = up_to_message_count {
             messages.truncate(limit);
         }

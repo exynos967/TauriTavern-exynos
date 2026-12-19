@@ -67,6 +67,8 @@ export function mountTavernHelperSandbox(options) {
     /** @type {Set<string>} */
     const activeFloorGenerations = new Set();
     let suppressEchoDepth = 0;
+    let snapshotRevision = 0;
+    let appliedSnapshotRevision = 0;
     /** @type {HTMLElement | null} */
     let bannerEl = null;
 
@@ -153,17 +155,17 @@ export function mountTavernHelperSandbox(options) {
                 return bridge.getChatMessages(context, params.range, params.options);
             case 'setChatMessages': {
                 const res = await bridge.setChatMessages(context, params.messages ?? []);
-                pushContextSnapshot();
+                await pushContextSnapshot({ propagateError: true });
                 return res;
             }
             case 'createChatMessages': {
                 const res = await bridge.createChatMessages(context, params.messages ?? []);
-                pushContextSnapshot();
+                await pushContextSnapshot({ propagateError: true });
                 return res;
             }
             case 'deleteChatMessages': {
                 const res = await bridge.deleteChatMessages(context, params.ids ?? []);
-                pushContextSnapshot();
+                await pushContextSnapshot({ propagateError: true });
                 return res;
             }
             case 'getLastMessageId':
@@ -240,7 +242,7 @@ export function mountTavernHelperSandbox(options) {
             case 'triggerSlash': {
                 const res = await bridge.triggerSlash(context, params.command);
                 if (res?.mutatedChat) {
-                    pushContextSnapshot();
+                    await pushContextSnapshot({ propagateError: true });
                 }
                 return res;
             }
@@ -305,15 +307,38 @@ export function mountTavernHelperSandbox(options) {
         }
     }
 
-    function pushContextSnapshot() {
+    /**
+     * Fetches a fresh read-only context snapshot from Rust with a monotonic revision number.
+     * Out-of-order stale responses are dropped; sync failures are surfaced visibly rather than
+     * silently swallowed.
+     *
+     * @param {{ propagateError?: boolean }} [opts]
+     */
+    async function pushContextSnapshot({ propagateError = false } = {}) {
         if (disposed || !hostPort || !bridge || typeof bridge.getContextSnapshot !== 'function' || !context.chatRef) {
             return;
         }
-        void bridge.getContextSnapshot(context).then((snapshot) => {
-            if (!disposed && hostPort) {
-                hostPort.postMessage({ type: 'context_sync', snapshot });
+        const revision = ++snapshotRevision;
+        try {
+            const snapshot = await bridge.getContextSnapshot(context);
+            if (disposed || !hostPort || revision < appliedSnapshotRevision) {
+                return;
             }
-        }).catch(() => {});
+            appliedSnapshotRevision = revision;
+            hostPort.postMessage({ type: 'context_sync', revision, snapshot });
+        } catch (error) {
+            if (!disposed && revision >= appliedSnapshotRevision) {
+                const message = error instanceof Error ? error.message : String(error);
+                surfaceViolation({
+                    code: 'TAVERN_HELPER_CONTEXT_SYNC_FAILED',
+                    message: `Failed to synchronize TavernHelper context snapshot: ${message}`,
+                    operation: 'context_sync',
+                });
+            }
+            if (propagateError) {
+                throw error;
+            }
+        }
     }
 
     /** @param {MessageEvent} event */
@@ -337,7 +362,7 @@ export function mountTavernHelperSandbox(options) {
         );
 
         // Push fresh read-only context snapshot from Rust once port is connected.
-        pushContextSnapshot();
+        void pushContextSnapshot({ propagateError: false });
     }
 
     window.addEventListener('message', onWindowMessage);

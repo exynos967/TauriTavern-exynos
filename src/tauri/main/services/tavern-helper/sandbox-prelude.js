@@ -68,6 +68,7 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
   }
   let port = null;
   let nextReqId = 1;
+  let lastContextRevision = 0;
   const pending = new Map();
   const outboundQueue = [];
   const listeners = new Map();
@@ -192,6 +193,10 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
         return;
       }
       if (msg.type === 'context_sync' && msg.snapshot && typeof msg.snapshot === 'object') {
+        if (typeof msg.revision === 'number') {
+          if (msg.revision < lastContextRevision) return;
+          lastContextRevision = msg.revision;
+        }
         applyFrozenSnapshot(msg.snapshot);
       }
     };
