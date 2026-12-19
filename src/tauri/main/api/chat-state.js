@@ -1,14 +1,23 @@
 // @ts-check
 
-import { sha256 } from '../../../lib.js';
 import { getActiveChatSnapshot } from '../adapters/st/active-chat-ref.js';
+
+/** @param {string} text */
+async function sha256Hex(text) {
+    if (globalThis.crypto?.subtle) {
+        const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+        return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    }
+    const { sha256 } = await import('../../../lib.js');
+    return String(await sha256(text));
+}
 
 /** @param {import('../context/types.js').TauriMainContext} context */
 export function createChatStateApi(context) {
     const request = (action, fields = {}) => context.safeInvoke('chat_state_handle', { request: { action, ...fields } });
     const resolveWorkspaceKey = async (chatRef, stableChatId) => {
-        const digest = await sha256(JSON.stringify({ kind: chatRef.kind, stableChatId }));
-        return `chat_${String(digest).slice(0, 16).toLowerCase()}`;
+        const digest = await sha256Hex(JSON.stringify({ kind: chatRef.kind, stableChatId }));
+        return `chat_${digest.slice(0, 16).toLowerCase()}`;
     };
     return {
         listStates: (workspaceKey) => request('list_states', { workspaceKey }),

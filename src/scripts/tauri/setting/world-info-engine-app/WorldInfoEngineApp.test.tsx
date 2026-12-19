@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return, @typescript-eslint/require-await */
+/* eslint-disable @typescript-eslint/require-await */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, test } from '@rstest/core';
 import { WorldInfoEngineApp, mountTauriTavernWorldInfoEngineApp } from './WorldInfoEngineApp';
@@ -53,4 +53,3 @@ test('branch timeline, selected version and no-chat empty state', async () => {
 function WorldInfoAppForTest({ options: api }: { options: ReturnType<typeof options> }) {
     return <WorldInfoEngineApp options={api} />;
 }
-/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return */

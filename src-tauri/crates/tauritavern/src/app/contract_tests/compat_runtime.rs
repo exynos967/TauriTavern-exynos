@@ -4917,3 +4917,276 @@ async fn agent_workspace_commit_ejs_side_effects_survive_workspace_finish_with_a
         json!("weary")
     );
 }
+
+#[tokio::test]
+async fn context_compiler_ejs_opt_out_extension_prompt_positions_and_chat_global_var_convergence() {
+    use tt_contracts::context_compiler::{CompilationMode, ExtensionPromptDto};
+    use tt_ports::repositories::chat_commit_repository::{
+        ChatCommitOperation, ChatCommitRepository, ChatCommitTarget,
+    };
+    use tt_ports::repositories::settings_repository::SettingsRepository;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+
+    let char_name = "Alice";
+    let chat_file = "ordinary_compile_convergence.jsonl";
+    let integrity = "integrity-ordinary-convergence";
+    save_test_character(
+        &fixture.character_repository,
+        char_name,
+        "ConvBook",
+        json!({}),
+    )
+    .await;
+
+    let mut chat = Chat::new("Traveler", char_name);
+    chat.file_name = Some(chat_file.to_string());
+    chat.chat_metadata.integrity = Some(integrity.to_string());
+    chat.chat_metadata
+        .variables
+        .insert("legacy_seed".to_string(), json!("from_meta"));
+    let user_msg = json!({
+        "name": "Traveler",
+        "is_user": true,
+        "mes": "Hello <% setvar('should_not_run', 1) %><%= 2 + 2 %>"
+    });
+    let ai_msg = json!({
+        "name": char_name,
+        "is_user": false,
+        "mes": "Greetings"
+    });
+    chat.messages
+        .push(serde_json::from_value::<ChatMessage>(user_msg).expect("user msg"));
+    chat.messages
+        .push(serde_json::from_value::<ChatMessage>(ai_msg).expect("ai msg"));
+    fixture
+        .chat_repository
+        .save(&chat)
+        .await
+        .expect("save initial chat");
+
+    let chat_ref = AgentChatRef::Character {
+        character_id: char_name.to_string(),
+        file_name: chat_file.to_string(),
+    };
+    let workspace_id = tt_application::services::agent_identity::workspace_id_for_stable_chat_id(
+        &chat_ref, integrity,
+    )
+    .expect("workspace_id");
+
+    // 1. evaluate_ejs = false must preserve `<% ... %>` verbatim & insert extension_prompts at ST positions 2/0/1.
+    let compiled = fixture
+        .context_compiler
+        .compile_chat_context(CompileChatContextRequest {
+            chat_ref: chat_ref.clone(),
+            stable_chat_id: integrity.to_string(),
+            generation_type: "normal".to_string(),
+            preset_name: None,
+            inline_preset: None,
+            connection_ref: None,
+            model_id: None,
+            user_name: Some("Traveler".to_string()),
+            persona_description: None,
+            extra_world_books: Vec::new(),
+            compilation_mode: CompilationMode::Standard,
+            read_only_preview: true,
+            agent_system_prompt: None,
+            agent_task_prompt: None,
+            cache_scope_suffix: None,
+            up_to_message_count: None,
+            world_info_budget_pct: None,
+            world_info_hard_token_cap: None,
+            evaluate_ejs: false,
+            extension_prompts: vec![
+                ExtensionPromptDto {
+                    identifier: "ext_before".to_string(),
+                    value: "EXT_POS_BEFORE".to_string(),
+                    position: 2,
+                    depth: 0,
+                    role: 0,
+                    scan: false,
+                },
+                ExtensionPromptDto {
+                    identifier: "ext_after_prefix".to_string(),
+                    value: "EXT_POS_AFTER_PREFIX".to_string(),
+                    position: 0,
+                    depth: 0,
+                    role: 0,
+                    scan: false,
+                },
+                ExtensionPromptDto {
+                    identifier: "ext_depth_1".to_string(),
+                    value: "EXT_POS_DEPTH_1".to_string(),
+                    position: 1,
+                    depth: 1,
+                    role: 0,
+                    scan: false,
+                },
+            ],
+            include_world_info: false,
+        })
+        .await
+        .expect("compile with evaluate_ejs=false and extension_prompts");
+
+    let texts: Vec<String> = compiled
+        .messages
+        .iter()
+        .map(|m| {
+            m.parts
+                .iter()
+                .filter_map(|p| match p {
+                    tt_domain::models::agent::AgentModelContentPart::Text { text } => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect();
+    assert_eq!(texts.first().map(String::as_str), Some("EXT_POS_BEFORE"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("<% setvar('should_not_run', 1) %><%= 2 + 2 %>")),
+        "evaluate_ejs=false must pass raw EJS tags through untouched: {texts:?}"
+    );
+    assert!(
+        !compiled.next_variables.contains_key("should_not_run"),
+        "evaluate_ejs=false must not mutate variables"
+    );
+    let idx_after = texts
+        .iter()
+        .position(|t| t == "EXT_POS_AFTER_PREFIX")
+        .expect("position=0 prompt present");
+    let idx_depth = texts
+        .iter()
+        .position(|t| t == "EXT_POS_DEPTH_1")
+        .expect("position=1 depth=1 prompt present");
+    assert!(
+        idx_after < compiled.static_prefix_end_index,
+        "position=0 prompt must stay within static_prefix_end_index"
+    );
+    assert!(
+        idx_depth >= compiled.static_prefix_end_index && idx_depth < compiled.history_end_index,
+        "position=1 in-chat prompt must land inside history window"
+    );
+    assert!(compiled.history_end_index <= compiled.messages.len());
+
+    // 2. Global variable convergence: writing via ChatStateService persists into core settings
+    // `extension_settings.variables.global` and reads back identically.
+    let mut global_update = Map::new();
+    global_update.insert("shared_day".to_string(), json!(17));
+    let committed = fixture
+        .chat_state_service
+        .commit_compiled_context_state(
+            compiled.state_binding.clone(),
+            &compiled.effective_state,
+            Map::from_iter([
+                ("legacy_seed".to_string(), json!("from_meta")),
+                ("local_score".to_string(), json!(5)),
+            ]),
+            compiled.effective_state.scene_working_set.clone(),
+            Some(global_update),
+        )
+        .await
+        .expect("commit compiled state and global var")
+        .expect("state committed");
+
+    let global_vars = fixture
+        .chat_state_service
+        .get_global_variables()
+        .await
+        .expect("read global variables");
+    assert_eq!(global_vars.get("shared_day"), Some(&json!(17)));
+
+    let stored_settings = fixture
+        .settings_repository
+        .load_user_settings()
+        .await
+        .expect("load core settings");
+    let shared_day: Option<Value> = stored_settings
+        .settings
+        .get(&["extension_settings", "variables", "global", "shared_day"])
+        .expect("read shared_day from core settings");
+    assert_eq!(shared_day, Some(json!(17)));
+
+    // 3. Chat/Local convergence: editing `chat_metadata.variables` via ChatCommitService::finish
+    // (external ST plugin mutation with stale projectedStateId watermark) must reconcile a new state version.
+    let mut updated_chat = fixture
+        .chat_repository
+        .get_chat(char_name, chat_file)
+        .await
+        .expect("reload projected chat");
+    assert_eq!(
+        updated_chat.chat_metadata.variables.get("local_score"),
+        Some(&json!(5))
+    );
+    updated_chat
+        .chat_metadata
+        .variables
+        .insert("plugin_edited".to_string(), json!("yes"));
+
+    let mut payload = String::new();
+    let header_value = serde_json::json!({
+        "user_name": updated_chat.user_name,
+        "character_name": updated_chat.character_name,
+        "create_date": updated_chat.create_date,
+        "chat_metadata": updated_chat.chat_metadata,
+    });
+    payload.push_str(&serde_json::to_string(&header_value).expect("header"));
+    payload.push('\n');
+    for msg in &updated_chat.messages {
+        payload.push_str(&serde_json::to_string(msg).expect("msg"));
+        payload.push('\n');
+    }
+    let bytes = payload.into_bytes();
+    let begin = fixture
+        .chat_repository
+        .begin(
+            ChatCommitTarget::Character {
+                character_id: char_name.to_string(),
+                file_name: chat_file.to_string(),
+            },
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+        )
+        .await
+        .expect("begin commit");
+    fixture
+        .chat_repository
+        .append(&begin.session_id, 0, &bytes)
+        .await
+        .expect("append commit");
+    fixture
+        .chat_repository
+        .finish(&begin.session_id, bytes.len() as u64)
+        .await
+        .expect("finish commit");
+
+    let reloaded = fixture
+        .chat_repository
+        .get_chat(char_name, chat_file)
+        .await
+        .expect("reload chat after commit");
+    let raw_msgs: Vec<Value> = reloaded
+        .messages
+        .iter()
+        .map(|m| serde_json::to_value(m).expect("msg"))
+        .collect();
+    let header_meta = serde_json::to_value(&reloaded.chat_metadata).expect("meta");
+    let reconciled = fixture
+        .chat_state_service
+        .resolve_effective_state(&workspace_id, &raw_msgs, None, Some(&header_meta))
+        .await
+        .expect("resolve reconciled state");
+    assert_ne!(reconciled.state_id, committed.state_id);
+    assert_eq!(
+        reconciled.variables.get("plugin_edited"),
+        Some(&json!("yes"))
+    );
+    assert_eq!(reconciled.variables.get("local_score"), Some(&json!(5)));
+}

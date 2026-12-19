@@ -511,6 +511,7 @@ const TAURI_BACKEND_ERROR_QUEUE_KEY = '__TAURITAVERN_BACKEND_ERROR_QUEUE__';
 const TAURI_BACKEND_ERROR_READY_KEY = '__TAURITAVERN_BACKEND_ERROR_CONSUMER_READY__';
 const BACKEND_ERROR_DEDUPE_WINDOW_MS = 1200;
 const backendErrorToastTimestamps = new Map();
+let hostSupportsNativeChatCompiler = true;
 
 function normalizeBackendErrorMessage(payload) {
     if (typeof payload === 'string') {
@@ -1253,6 +1254,7 @@ async function firstLoadInit() {
         }
         chatCompletionSources.install(bootstrapMetadata.available_chat_completion_sources);
         textCompletionTypes.install(bootstrapMetadata.available_text_completion_types);
+        hostSupportsNativeChatCompiler = bootstrapMetadata?.supports_native_chat_compiler !== false;
         applyIosPolicyUiProjection();
         const extensionsEnabled = Boolean(settingsSnapshot?.enable_extensions)
             && settingsSnapshot?.result != 'file not find'
@@ -5932,7 +5934,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     }
 
     const chatApi = window.__TAURITAVERN__?.api?.chat;
-    const useNativeChatCompiler = main_api === 'openai' && !agentMode && !selected_group && !quiet_prompt
+    const useNativeChatCompiler = hostSupportsNativeChatCompiler && main_api === 'openai' && !agentMode && !selected_group && !quiet_prompt
         && !quietToolRequest && !legacyMcpToolRound && !canAdvertiseToolCalls
         && ['normal', 'regenerate', 'swipe', undefined].includes(type)
         && (chat.length > 0 || dryRun) && Boolean(chatApi?.current?.ref && chatApi?.current?.handle);
@@ -8507,7 +8509,7 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
 }
 
 async function applyNativeOutputSideEffects(messageId, type) {
-    if (main_api !== 'openai' || selected_group || isPromptTemplateDelegatedToThirdParty()
+    if (!hostSupportsNativeChatCompiler || main_api !== 'openai' || selected_group || isPromptTemplateDelegatedToThirdParty()
         || !['normal', 'regenerate', 'swipe', undefined].includes(type)) return;
     const api = window.__TAURITAVERN__?.api;
     if (!api?.chat?.current?.ref || !api?.chat?.current?.handle || !api.promptTemplate?.applyOutputSideEffects) return;

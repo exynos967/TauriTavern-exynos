@@ -74,6 +74,7 @@ import {
 import {
     extension_settings,
     getExtensionManifest,
+    isPromptTemplateDelegatedToThirdParty,
     ModuleWorkerWrapper,
     openThirdPartyExtensionMenu,
     renderExtensionTemplate,
@@ -207,6 +208,7 @@ export function getContext() {
         hideLoader,
         mainApi: main_api,
         extensionSettings: extension_settings,
+        isPromptTemplateDelegatedToThirdParty,
         ModuleWorkerWrapper,
         getTokenizerModel,
         generateQuietPrompt,

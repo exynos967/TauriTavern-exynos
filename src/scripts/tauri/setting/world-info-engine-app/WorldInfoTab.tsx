@@ -20,4 +20,3 @@ export function WorldInfoTab({ engine, initialBook }: EngineOptions) {
         <div className="tt-wie-columns"><ul aria-label="Entries">{shown.map(entry => <li key={entry.uid}><button aria-pressed={selected?.uid === entry.uid} onClick={() => setSelected(entry)}>{entry.l0Line} · {entry.tokenCount} tokens · {entry.l1Source}{entry.l1Stale && <span className="tt-wie-badge">L1 stale</span>}</button></li>)}</ul><EntryDetailPane entry={selected} book={book} engine={engine} onSaved={() => { setStatus('L1 summary saved'); void load(book); }} /></div>
     </section>;
 }
-/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return */

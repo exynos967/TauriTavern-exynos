@@ -36,6 +36,7 @@ export function createReadCommands(backend) {
             avatars: json('/api/avatars/get'), secret_state: json('/api/secrets/read'),
             available_chat_completion_sources: 'all',
             available_text_completion_types: 'all',
+            supports_native_chat_compiler: false,
         }),
         get_sillytavern_settings: () => {
             const response = json('/api/settings/get');

@@ -85,6 +85,7 @@ pub async fn get_bootstrap_metadata(
         ios_policy: app_state.ios_policy.clone(),
         available_chat_completion_sources,
         available_text_completion_types,
+        supports_native_chat_compiler: true,
         characters,
         groups,
         avatars,

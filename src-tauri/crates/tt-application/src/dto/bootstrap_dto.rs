@@ -14,4 +14,10 @@ pub struct BootstrapMetadataDto {
     pub ios_policy: IosPolicyActivationReport,
     pub available_chat_completion_sources: Vec<String>,
     pub available_text_completion_types: Vec<String>,
+    #[serde(default = "default_true")]
+    pub supports_native_chat_compiler: bool,
+}
+
+fn default_true() -> bool {
+    true
 }

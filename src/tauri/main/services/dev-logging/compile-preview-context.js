@@ -1,7 +1,6 @@
 // @ts-check
 
 import { resolveRequiredChatIdentity } from '../../api/agent-chat-identity.js';
-import { isPromptTemplateDelegatedToThirdParty } from '../../../../scripts/extensions.js';
 
 /**
  * Builds a `CompileChatContextDto` for Rust `compile_chat_context_preview` using the active
@@ -10,10 +9,19 @@ import { isPromptTemplateDelegatedToThirdParty } from '../../../../scripts/exten
  * @param {Record<string, any>} [overrides]
  */
 export async function buildCompilePreviewDto(overrides = {}) {
+    const rawChatRef = overrides.chatRef ?? globalThis.window?.__TAURITAVERN__?.api?.chat?.current?.ref?.() ?? null;
+    if (!rawChatRef || typeof rawChatRef !== 'object') {
+        throw new Error('request_preview.chat_required: A request preview needs an open chat');
+    }
     const { chatRef, stableChatId } = await resolveRequiredChatIdentity({
-        chatRef: overrides.chatRef,
+        chatRef: rawChatRef,
         stableChatId: overrides.stableChatId,
     });
+
+    const isDelegated = /** @type {any} */ (globalThis.window)?.SillyTavern?.getContext?.()?.isPromptTemplateDelegatedToThirdParty;
+    const evaluateEjs = typeof overrides.evaluateEjs === 'boolean'
+        ? overrides.evaluateEjs
+        : (typeof isDelegated === 'function' ? !isDelegated() : true);
 
     /** @type {Record<string, unknown>} */
     const dto = {
@@ -22,7 +30,7 @@ export async function buildCompilePreviewDto(overrides = {}) {
         generationType: typeof overrides.generationType === 'string' ? overrides.generationType : 'normal',
         compilationMode: typeof overrides.compilationMode === 'string' ? overrides.compilationMode : 'standard',
         includeWorldInfo: overrides.includeWorldInfo !== false,
-        evaluateEjs: !isPromptTemplateDelegatedToThirdParty(),
+        evaluateEjs,
     };
 
     for (const key of [
