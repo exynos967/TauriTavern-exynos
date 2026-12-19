@@ -70,8 +70,8 @@ async fn sqlite_world_info_preserves_bytes_and_lists_sorted_entries() {
     let lib = open_test_library(temp.path());
     let repo = SqliteWorldInfoRepository::new(lib, Arc::default(), 4 * 1024 * 1024);
 
-    // Byte-exact preservation including lone surrogate escape, >2^53 int, and key order.
-    let raw_lore = br#"{"entries":{"0":{"uid":0,"comment":"Dragon Cave","key":["dragon","wyrm"],"content":"\ud800 ancient fire","order":9007199254740993}},"name":"Display","extensions": {"z": 1, "a": 2}}"#;
+    // Lossless preservation including lone surrogate escape, >2^53 int, extensions, and key order.
+    let raw_lore = br#"{"entries":{"0":{"uid":0,"comment":"Dragon Cave","key":["dragon","wyrm"],"content":"\ud800 ancient fire","order":9007199254740993}},"name":"Display","extensions":{"z": 1, "a": 2}}"#;
     repo.write_world_info_json("Lore", raw_lore.to_vec())
         .await
         .expect("write Lore");

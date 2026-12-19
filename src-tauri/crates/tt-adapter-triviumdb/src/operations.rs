@@ -47,8 +47,15 @@ pub(crate) fn execute(
             dst,
             label,
             weight,
-        } => db.link(src, dst, &label, weight)?,
-        Op::Unlink { src, dst } => db.unlink(src, dst)?,
+            metadata,
+        } => match metadata {
+            Some(meta) => db.upsert_edge(src, dst, &label, weight, meta)?,
+            None => db.link(src, dst, &label, weight)?,
+        },
+        Op::Unlink { src, dst, label } => match label {
+            Some(lbl) => db.unlink_label(src, dst, &lbl)?,
+            None => db.unlink(src, dst)?,
+        },
         Op::ShortestPath {
             source,
             target,

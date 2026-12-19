@@ -12,7 +12,7 @@ use crate::services::agent_tools::common::{
 };
 use crate::services::agent_tools::dispatcher::AgentToolEffect;
 use tt_domain::errors::DomainError;
-use tt_domain::frozen_macros::FrozenMacros;
+use tt_domain::macro_engine::MacroEngine;
 use tt_domain::models::agent::{AgentChatRef, AgentToolResult};
 use tt_domain::models::tool::ToolInvocation;
 use tt_domain::text_metrics::TextMetrics;
@@ -51,7 +51,7 @@ pub(in crate::services::agent_tools) async fn search(
     run_id: &str,
     call: &ToolInvocation,
     args: &Map<String, Value>,
-    macros: &Arc<FrozenMacros>,
+    macros: &Arc<MacroEngine>,
 ) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
     let query = required_trimmed_string_arg(args, "query")
         .ok_or_else(|| ToolStepError::invalid_args("query is required"))?
@@ -59,7 +59,7 @@ pub(in crate::services::agent_tools) async fn search(
     let mut search_query =
         parse_search_query(args, query.clone()).map_err(ToolStepError::invalid_args)?;
 
-    search_query.frozen_macros = Some(macros.clone());
+    search_query.macro_engine = Some(macros.clone());
     let run = run_repository.load_run(run_id).await?;
     if run.chat_target()?.input_message_count.is_some() {
         let raw_total = match raw_total_messages(
@@ -228,7 +228,7 @@ fn parse_search_query(
         };
 
     Ok(ChatMessageSearchQuery {
-        frozen_macros: None,
+        macro_engine: None,
         query,
         limit,
         filters,

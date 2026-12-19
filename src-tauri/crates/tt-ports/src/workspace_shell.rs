@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::watch;
 use tt_domain::errors::DomainError;
-use tt_domain::frozen_macros::FrozenMacros;
+use tt_domain::macro_engine::MacroEngine;
 
 use crate::workspace_fs::WorkspaceFs;
 
@@ -18,14 +18,14 @@ pub struct WorkspaceShellRequest {
 /// Frozen host facts, separate from the ability to execute ordinary workspace code.
 #[derive(Debug)]
 pub struct WorkspaceShellContext {
-    pub frozen_macros: Arc<FrozenMacros>,
+    pub macro_engine: Arc<MacroEngine>,
     pub host: Result<serde_json::Value, String>,
 }
 
 impl Default for WorkspaceShellContext {
     fn default() -> Self {
         Self {
-            frozen_macros: Arc::default(),
+            macro_engine: Arc::default(),
             host: Err(
                 "This run has no JavaScript host context. Workspace files remain available.".into(),
             ),

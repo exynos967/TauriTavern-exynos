@@ -2,7 +2,7 @@ use serde_json::{Map, Value, json};
 
 use crate::errors::ApplicationError;
 
-/// 把本次 run 的宿主事实投影为引擎无关的 JSON context。
+/// Projects host-captured run facts into an engine-agnostic JSON context for workspace shell JS.
 pub(crate) fn build_script_context_json(
     prompt_snapshot: &Value,
 ) -> Result<Value, ApplicationError> {
@@ -14,7 +14,7 @@ pub(crate) fn build_script_context_json(
     let world_info_entries = entries
         .iter()
         .enumerate()
-        .map(|(index, entry)| super::world_info::normalize_entry_json(index, entry))
+        .map(|(index, entry)| normalize_world_info_entry(index, entry))
         .collect::<Result<Vec<_>, ApplicationError>>()?;
 
     let frozen = prompt_snapshot
@@ -59,6 +59,39 @@ pub(crate) fn build_script_context_json(
         "worldInfo": { "entries": world_info_entries },
         "variables": variables,
         "macro": macro_context,
+    }))
+}
+
+fn normalize_world_info_entry(index: usize, entry: &Value) -> Result<Value, ApplicationError> {
+    let obj = entry.as_object().ok_or_else(|| {
+        invalid_script_context(&format!(
+            "worldInfoActivation.entries[{index}] must be an object"
+        ))
+    })?;
+    let world = obj.get("world").and_then(Value::as_str).unwrap_or("");
+    let uid = match obj.get("uid") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    let ref_id = if world.is_empty() || uid.is_empty() {
+        format!("worldinfo:activated#{index}")
+    } else {
+        format!("worldinfo:{world}#{uid}")
+    };
+    let content = obj.get("content").and_then(Value::as_str).ok_or_else(|| {
+        invalid_script_context(&format!(
+            "worldInfoActivation.entries[{index}].content must be a string"
+        ))
+    })?;
+    Ok(json!({
+        "uid": uid,
+        "ref": ref_id,
+        "content": content,
+        "constant": obj.get("constant").and_then(Value::as_bool).unwrap_or(false),
+        "world": world,
+        "position": obj.get("position").and_then(Value::as_str),
+        "displayName": obj.get("displayName").and_then(Value::as_str),
     }))
 }
 

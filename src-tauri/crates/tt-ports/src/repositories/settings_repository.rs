@@ -86,4 +86,14 @@ pub trait SettingsRepository: Send + Sync {
     async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError>;
 
     async fn get_world_names(&self) -> Result<Vec<String>, DomainError>;
+
+    /// Reads an arbitrary JSON blob from `native_settings` (e.g. `template_global_vars`).
+    async fn load_native_json(&self, _key: &str) -> Result<Option<String>, DomainError> {
+        Ok(None)
+    }
+
+    /// Writes an arbitrary JSON blob into `native_settings`.
+    async fn save_native_json(&self, _key: &str, _raw_json: &str) -> Result<(), DomainError> {
+        Ok(())
+    }
 }

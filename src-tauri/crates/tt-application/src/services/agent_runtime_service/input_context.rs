@@ -147,39 +147,38 @@ fn persist_state_id_from_message(
         return Ok(None);
     }
 
-    let Some(metadata) = message
+    if let Some(metadata) = message
         .pointer("/extra/tauritavern/agent")
         .and_then(Value::as_object)
-    else {
-        return Ok(None);
-    };
+    {
+        let status = metadata
+            .get("persistStateStatus")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if status == "not_committed" {
+            return Ok(tt_domain::models::chat_state::extract_message_state_id(
+                message,
+            ));
+        }
+        if !status.is_empty() && status != "committed" {
+            return Err(ApplicationError::ValidationError(format!(
+                "agent.persist_state_status_invalid: Agent result at chat message {index} has invalid persistStateStatus"
+            )));
+        }
 
-    let status = metadata
-        .get("persistStateStatus")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    if status == "not_committed" {
-        return Ok(None);
-    }
-    if !status.is_empty() && status != "committed" {
+        if let Some(state_id) = tt_domain::models::chat_state::extract_message_state_id(message) {
+            return Ok(Some(state_id));
+        }
+
         return Err(ApplicationError::ValidationError(format!(
-            "agent.persist_state_status_invalid: Agent result at chat message {index} has invalid persistStateStatus"
+            "agent.persist_state_missing: Agent result at chat message {index} has no persistStateId"
         )));
     }
 
-    let state_id = metadata
-        .get("persistStateId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            ApplicationError::ValidationError(format!(
-                "agent.persist_state_missing: Agent result at chat message {index} has no persistStateId"
-            ))
-        })?;
-
-    Ok(Some(state_id.to_string()))
+    Ok(tt_domain::models::chat_state::extract_message_state_id(
+        message,
+    ))
 }
 
 fn is_user_message(message: &Value) -> bool {

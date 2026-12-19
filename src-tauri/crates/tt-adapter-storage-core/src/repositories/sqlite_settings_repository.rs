@@ -840,7 +840,7 @@ impl SettingsRepository for SqliteSettingsRepository {
                     "SELECT section, sha256, updated_at_ms FROM settings_sections ORDER BY section",
                     "SELECT name, LENGTH(raw_json), updated_at_ms FROM themes ORDER BY name",
                     "SELECT name, LENGTH(raw_json), updated_at_ms FROM quick_replies ORDER BY name",
-                    "SELECT name, LENGTH(raw_json), updated_at_ms FROM world_infos ORDER BY name",
+                    "SELECT name, revision, updated_at_ms FROM world_books ORDER BY name",
                 ] {
                     let mut stmt = conn
                         .prepare_cached(sql)
@@ -945,6 +945,27 @@ impl SettingsRepository for SqliteSettingsRepository {
             })
             .await
     }
+
+    async fn load_native_json(&self, key: &str) -> Result<Option<String>, DomainError> {
+        self.library
+            .read_raw_json_async(
+                "SELECT raw_json FROM native_settings WHERE key = ?1",
+                key,
+                "Failed to load native setting",
+            )
+            .await
+    }
+
+    async fn save_native_json(&self, key: &str, raw_json: &str) -> Result<(), DomainError> {
+        self.library
+            .upsert_raw_json_async(
+                "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                key.to_owned(),
+                raw_json.to_owned(),
+                "Failed to save native setting",
+            )
+            .await
+    }
 }
 
 pub fn list_sorted_world_names(
@@ -953,7 +974,7 @@ pub fn list_sorted_world_names(
 ) -> Result<Vec<String>, DomainError> {
     let mut names = query_vec(
         conn,
-        "SELECT name FROM world_infos",
+        "SELECT name FROM world_books",
         [],
         |row| row.get(0),
         contexts,

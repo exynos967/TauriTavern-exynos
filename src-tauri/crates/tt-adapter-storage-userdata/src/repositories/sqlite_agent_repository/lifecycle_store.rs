@@ -9,6 +9,7 @@ use tt_ports::repositories::agent_workspace_lifecycle_repository::{
     AgentChatWorkspaceDeletion, AgentPersistentStatePrune, AgentPersistentStatePruneRequest,
     AgentWorkspaceLifecycleRepository,
 };
+use tt_ports::repositories::chat_state_repository::ChatStateRepository;
 
 use super::SqliteAgentRepository;
 use super::fs_tree::{copy_directory_contents, inspect_optional_dir, remove_optional_dir};
@@ -37,13 +38,17 @@ impl AgentWorkspaceLifecycleRepository for SqliteAgentRepository {
             .tx_async(move |tx| {
                 exec(
                     tx,
-                    "INSERT OR REPLACE INTO agent_persistent_state_manifests
-                        (workspace_key, state_id, raw_json, updated_at_ms)
-                     SELECT ?1, state_id, raw_json, ?2
-                     FROM agent_persistent_state_manifests
+                    "INSERT OR REPLACE INTO chat_state_versions
+                        (workspace_key, state_id, parent_state_id, run_id,
+                         variables_json, scene_working_set_json, persist_manifest_json,
+                         content_digest, created_at_ms)
+                     SELECT ?1, state_id, parent_state_id, run_id,
+                            variables_json, scene_working_set_json, persist_manifest_json,
+                            content_digest, ?2
+                     FROM chat_state_versions
                      WHERE workspace_key = ?3",
                     params![dst_key, now, src_key],
-                    "Copy agent_persistent_state_manifests",
+                    "Copy chat_state_versions",
                 )?;
                 Ok(())
             })
@@ -81,14 +86,14 @@ impl AgentWorkspaceLifecycleRepository for SqliteAgentRepository {
                     [&wid],
                     "Delete chat workspace agent_runs",
                 )?;
-                let deleted_manifests = exec(
+                let deleted_states = exec(
                     tx,
-                    "DELETE FROM agent_persistent_state_manifests WHERE workspace_key = ?1",
+                    "DELETE FROM chat_state_versions WHERE workspace_key = ?1",
                     [&wid],
-                    "Delete chat workspace persistent manifests",
+                    "Delete chat workspace chat_state_versions",
                 )?;
 
-                Ok((run_ids, deleted_runs > 0 || deleted_manifests > 0))
+                Ok((run_ids, deleted_runs > 0 || deleted_states > 0))
             })
             .await?;
 
@@ -124,6 +129,15 @@ impl AgentWorkspaceLifecycleRepository for SqliteAgentRepository {
             });
         }
 
+        // Compute physical disk directories still referenced by any retained chat state version.
+        let retained_disk_dirs: BTreeSet<String> = self
+            .list_states(workspace_id)
+            .await?
+            .into_iter()
+            .filter(|s| retained.contains(s.state_id.as_str()))
+            .filter_map(|s| s.persist_disk_state_id())
+            .collect();
+
         let states_dir = self.chat_dir(workspace_id)?.join("persistent-states");
         let states_dir_exists =
             inspect_optional_dir(&states_dir, "Persistent states directory").await?;
@@ -133,7 +147,7 @@ impl AgentWorkspaceLifecycleRepository for SqliteAgentRepository {
             if retained.contains(state_id) {
                 continue;
             }
-            let removed_any = if states_dir_exists {
+            let removed_any = if states_dir_exists && !retained_disk_dirs.contains(state_id) {
                 let state_dir = self.persistent_state_dir(workspace_id, state_id)?;
                 remove_optional_dir(&state_dir, "Persistent state").await?
             } else {
@@ -147,10 +161,10 @@ impl AgentWorkspaceLifecycleRepository for SqliteAgentRepository {
                 .write_async(move |conn| {
                     exec(
                         conn,
-                        "DELETE FROM agent_persistent_state_manifests
+                        "DELETE FROM chat_state_versions
                          WHERE workspace_key = ?1 AND state_id = ?2",
                         params![wid, sid],
-                        "Delete pruned persistent state manifest",
+                        "Delete pruned chat_state_version",
                     )
                 })
                 .await?;

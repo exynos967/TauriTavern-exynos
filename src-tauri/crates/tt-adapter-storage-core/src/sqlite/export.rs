@@ -222,17 +222,15 @@ pub fn export_user_structured_files(
             }
         }
 
-        // 3. World infos (`worlds/<name>.json`, preserving exact UTF-8 raw_json)
+        // 3. World infos (`worlds/<name>.json`, losslessly reconstructed from `world_books` + `world_entries`)
         {
-            let mut stmt = conn
-                .prepare("SELECT name, raw_json FROM world_infos ORDER BY name ASC")
-                .map_err(|e| map_sqlite_error("Prepare export world_infos", e))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| map_sqlite_error("Query export world_infos", e))?;
-            for row in rows {
-                let (name, raw) = row.map_err(|e| map_sqlite_error("Read export world_info", e))?;
-                files.push((format!("worlds/{name}.json"), raw.into_bytes()));
+            let books = super::world_info_sql::list_world_books_meta_conn(conn)?;
+            for meta in books {
+                let entries = super::world_info_sql::read_world_entries_for_book(conn, &meta.name)?;
+                let raw = tt_domain::models::world_info::codec::serialize_world_book_json(
+                    &meta, &entries,
+                )?;
+                files.push((format!("worlds/{}.json", meta.name), raw));
             }
         }
 

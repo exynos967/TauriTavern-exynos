@@ -4,10 +4,12 @@ use crate::errors::ApplicationError;
 use tt_contracts::llm_ir::filter_openai_messages_extensions;
 use tt_ports::repositories::chat_completion_repository::ChatCompletionSource;
 
-use super::STABLE_CHAT_ID_FIELD;
 use super::custom_api_format::CustomApiFormat;
 use super::exchange::ChatCompletionProviderFormat;
 use super::opencode::{self, OpenCodeApiFormat};
+use super::{
+    CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, STABLE_CHAT_ID_FIELD,
+};
 
 mod aws_bedrock;
 mod claude;
@@ -65,6 +67,9 @@ pub(super) fn build_payload(
         .then(|| opencode::format_from_payload(&payload))
         .transpose()?;
     payload.remove(STABLE_CHAT_ID_FIELD);
+    payload.remove(CACHE_SCOPE_FIELD);
+    payload.remove(CACHE_STATIC_PREFIX_END_FIELD);
+    payload.remove(CACHE_HISTORY_END_FIELD);
     if opencode_format.is_some() {
         payload.remove("opencode_endpoint");
         payload.remove("opencode_api_format");

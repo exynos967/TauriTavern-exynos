@@ -68,6 +68,8 @@ pub struct LlmApiLogViewDto {
     pub stream: bool,
     pub response_raw_kind: Option<LlmApiRawKindDto>,
     pub view: ExchangeViewDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<PromptProvenanceDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,6 +81,8 @@ pub struct ChatCompletionRequestPreviewDto {
     pub request_raw: String,
     pub request_readable: String,
     pub view: ExchangeViewDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<PromptProvenanceDto>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,4 +269,130 @@ pub enum PartViewDto {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvenanceSegmentKind {
+    StaticPrefix,
+    History,
+    EphemeralTail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvenanceSourceKind {
+    Preset,
+    Character,
+    Persona,
+    WorldinfoL0,
+    WorldinfoL1,
+    WorldinfoL2,
+    TemplateInject,
+    SceneState,
+    Chat,
+    ToolCatalog,
+    SkillCatalog,
+    AgentSystem,
+    AgentTask,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvenancePieceDto {
+    pub segment: ProvenanceSegmentKind,
+    pub source_kind: ProvenanceSourceKind,
+    pub identifier: String,
+    pub label: String,
+    pub tokens: usize,
+    pub cache_pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldInfoRecallSource {
+    Constant,
+    Sticky,
+    Decorator,
+    GreenLight,
+    Fts5,
+    Vector,
+    Graph,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldInfoInjectedLevel {
+    L0,
+    L1,
+    L2,
+    Dropped,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldInfoRetrievalEntryTraceDto {
+    pub book: String,
+    pub uid: i64,
+    pub comment: String,
+    pub tier: String,
+    pub sources: Vec<WorldInfoRecallSource>,
+    pub raw_score: f32,
+    pub fused_score: f32,
+    pub injected_level: WorldInfoInjectedLevel,
+    pub tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldInfoRetrievalTraceDto {
+    pub effective_token_budget: usize,
+    pub used_tokens: usize,
+    pub l0_tokens: usize,
+    pub entries: Vec<WorldInfoRetrievalEntryTraceDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VariableMutationPreviewDto {
+    pub scope: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_value: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_value: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateExecutionTraceDto {
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub mutations: Vec<VariableMutationPreviewDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptProvenanceDto {
+    pub static_prefix_end_index: usize,
+    pub history_end_index: usize,
+    pub total_tokens: usize,
+    pub static_prefix_tokens: usize,
+    pub history_tokens: usize,
+    pub ephemeral_tail_tokens: usize,
+    pub pieces: Vec<ProvenancePieceDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_info_trace: Option<WorldInfoRetrievalTraceDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_trace: Option<TemplateExecutionTraceDto>,
 }

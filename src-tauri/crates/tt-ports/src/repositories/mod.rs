@@ -10,6 +10,7 @@ pub mod character_repository;
 pub mod chat_commit_repository;
 pub mod chat_completion_repository;
 pub mod chat_repository;
+pub mod chat_state_repository;
 pub mod chat_types;
 pub mod content_repository;
 pub mod cors_proxy_repository;

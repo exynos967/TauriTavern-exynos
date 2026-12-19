@@ -10,8 +10,10 @@ use super::continuation::{InvocationFrame, InvocationStep, RunExecutionState};
 use super::error_payload::{run_failure_payload, run_partial_success_payload};
 use super::invocation::model_session_id;
 use super::loop_runner::AgentLoopExit;
-use super::prompt_snapshot::AgentPromptRequest;
-use super::prompt_snapshot::{request_summary, runtime_context_from_snapshot};
+use super::prompt_snapshot::{
+    AgentPromptRequest, request_summary, runtime_context_from_snapshot,
+    world_info_scope_from_snapshot,
+};
 use super::session_context::CompactionTrigger;
 use super::tool_snapshot::tool_snapshot_summary;
 use super::{AgentCancelReceiver, AgentRuntimeService, PreparedInvocation, RootInvocationInput};
@@ -384,6 +386,8 @@ impl AgentRuntimeService {
         .await?;
         self.ensure_not_cancelled(cancel)?;
 
+        let (active_world_books, activated_worldinfo_refs) =
+            world_info_scope_from_snapshot(&prompt_snapshot);
         let frame = state
             .foreground
             .insert(InvocationFrame::new(PreparedInvocation {
@@ -396,6 +400,8 @@ impl AgentRuntimeService {
                 request,
                 accepts_images,
                 effective_skills,
+                active_world_books,
+                activated_worldinfo_refs,
                 session,
             }));
         if let Some(session) = &frame.prepared.session

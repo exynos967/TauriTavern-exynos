@@ -478,7 +478,7 @@ async fn tool_images_are_normalized_stored_as_references_and_hydrated_only_for_t
             user_input("Inspect the page."),
         )
         .await;
-        input.prompt_snapshot["acceptsImages"] = json!(accepts_images);
+        input.accepts_images = Some(accepts_images);
         let handle = fixture.service.start_session_run(input).await.unwrap();
         let event = next_event(&mut events).await;
         let mut png = std::io::Cursor::new(Vec::new());

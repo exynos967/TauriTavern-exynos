@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::prompt_snapshot::admit_prompt_snapshot;
+use super::prompt_snapshot::{
+    admit_prompt_snapshot, attach_frozen_run_input_snapshot, request_from_compiled,
+};
 use super::skill_scope::{
     resolve_run_skill_scope_refs, skill_event_summary, skill_scope_order_for_profile,
 };
@@ -22,9 +24,10 @@ use crate::services::agent_profile_service::{
     AgentProfileResolveInput, ensure_profile_model_configured, validate_chat_profile,
 };
 use crate::services::agent_workspace_lifecycle_service::AgentRunActivity;
-use crate::services::prompt_assembly_service::attach_frozen_run_input_snapshot;
+use crate::services::context_compiler_service::CompileAgentInvocationRequest;
 use tt_domain::models::agent::{
-    AgentChatRunTarget, AgentRun, AgentRunEventLevel, AgentRunStatus, AgentRunTarget, WorkspacePath,
+    AgentChatRunTarget, AgentInvocationExitPolicy, AgentRun, AgentRunEventLevel, AgentRunStatus,
+    AgentRunTarget, WorkspacePath,
 };
 use tt_domain::text_metrics::TextMetrics;
 use tt_ports::repositories::agent_run_repository::AgentRunEventReadQuery;
@@ -37,12 +40,6 @@ impl AgentRuntimeService {
     ) -> Result<AgentRunHandleDto, ApplicationError> {
         let _admission = self.run_lifecycle_lock.lock().await;
         let stream_override = dto.options.stream;
-        let Some(prompt_snapshot) = dto.prompt_snapshot.take() else {
-            return Err(ApplicationError::ValidationError(
-                "agent.prompt_snapshot_required: Agent tool loop requires a concrete prompt snapshot"
-                    .to_string(),
-            ));
-        };
         let generation_type = dto.generation_type.trim().to_string();
         if generation_type.is_empty() {
             return Err(ApplicationError::ValidationError(
@@ -64,31 +61,17 @@ impl AgentRuntimeService {
             )));
         }
         ensure_profile_model_configured(&resolved_profile)?;
-        let request = admit_prompt_snapshot(&prompt_snapshot, &resolved_profile.context)?;
-        let prompt_snapshot = attach_frozen_run_input_snapshot(
-            prompt_snapshot,
-            dto.frozen_run_input_snapshot.take(),
-        )?;
         let presentation = dto
             .options
             .presentation
             .unwrap_or(resolved_profile.run.presentation);
         validate_chat_profile(
             &resolved_profile,
-            tt_domain::models::agent::AgentInvocationExitPolicy::RunFinishAllowed,
+            AgentInvocationExitPolicy::RunFinishAllowed,
             presentation,
         )?;
         resolved_profile.run.presentation = presentation;
-        let skill_scope_refs =
-            resolve_run_skill_scope_refs(&dto, &resolved_profile, &prompt_snapshot)?;
-        let skill_scope_order =
-            skill_scope_order_for_profile(&resolved_profile, &skill_scope_refs)?;
-        let effective_skills = self
-            .skill_service
-            .resolve_effective_skills(&skill_scope_order, &resolved_profile.skills)
-            .await?;
         let stable_chat_id = validate_stable_chat_id(&dto.stable_chat_id)?;
-        let run_id = format!("run_{}", Uuid::new_v4().simple());
         let workspace_id = workspace_id_for_stable_chat_id(&dto.chat_ref, &stable_chat_id)?;
         let input_context = self
             .resolve_agent_run_input_context(
@@ -117,6 +100,51 @@ impl AgentRuntimeService {
                 .validate_persistent_state(&workspace_id, state_id)
                 .await?;
         }
+
+        let (prompt_snapshot, request) = match dto.prompt_snapshot.take() {
+            Some(prompt_snapshot) => {
+                let request = admit_prompt_snapshot(&prompt_snapshot, &resolved_profile.context)?;
+                let prompt_snapshot = attach_frozen_run_input_snapshot(
+                    prompt_snapshot,
+                    dto.frozen_run_input_snapshot.take(),
+                )?;
+                (prompt_snapshot, request)
+            }
+            None => {
+                let visible_tools = self.visible_model_tools(&resolved_profile).await?;
+                let compiled = self
+                    .context_compiler
+                    .compile_agent_invocation(CompileAgentInvocationRequest {
+                        profile: resolved_profile.clone(),
+                        chat_ref: Some(dto.chat_ref.clone()),
+                        stable_chat_id: stable_chat_id.clone(),
+                        invocation_id: "inv_root".to_string(),
+                        generation_type: generation_type.clone(),
+                        visible_tools,
+                        exit_policy: AgentInvocationExitPolicy::RunFinishAllowed,
+                        agent_task_prompt: None,
+                        root_prompt_snapshot: None,
+                        up_to_message_count: Some(input_context.input_message_count),
+                    })
+                    .await?;
+                let snapshot = attach_frozen_run_input_snapshot(
+                    compiled.to_agent_prompt_snapshot(&resolved_profile.context),
+                    dto.frozen_run_input_snapshot.take(),
+                )?;
+                let request = request_from_compiled(&compiled);
+                (snapshot, request)
+            }
+        };
+
+        let skill_scope_refs =
+            resolve_run_skill_scope_refs(&dto, &resolved_profile, &prompt_snapshot)?;
+        let skill_scope_order =
+            skill_scope_order_for_profile(&resolved_profile, &skill_scope_refs)?;
+        let effective_skills = self
+            .skill_service
+            .resolve_effective_skills(&skill_scope_order, &resolved_profile.skills)
+            .await?;
+        let run_id = format!("run_{}", Uuid::new_v4().simple());
         let now = Utc::now();
         let run = AgentRun {
             id: run_id.clone(),

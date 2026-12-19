@@ -36,6 +36,9 @@ impl InvocationFrame {
     pub fn new(prepared: PreparedInvocation) -> Self {
         let mut session = AgentToolSession::new(prepared.effective_skills.clone());
         session.runtime_context = prepared.runtime_context.clone();
+        session.active_world_books = prepared.active_world_books.clone();
+        session.activated_worldinfo_refs =
+            prepared.activated_worldinfo_refs.iter().cloned().collect();
         Self {
             prepared,
             progress: InvocationProgress {

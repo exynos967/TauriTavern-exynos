@@ -847,7 +847,7 @@ async fn archive_import_consumes_staged_input_only_and_protects_retained_legacy_
     let world_exists: i64 = library
         .with_read(|conn| {
             conn.query_row(
-                "SELECT COUNT(*) FROM world_infos WHERE name = 'NewLore'",
+                "SELECT COUNT(*) FROM world_books WHERE name = 'NewLore'",
                 [],
                 |r| r.get(0),
             )
@@ -914,7 +914,7 @@ async fn archive_import_consumes_staged_input_only_and_protects_retained_legacy_
     let blocked_world: i64 = library
         .with_read(|conn| {
             conn.query_row(
-                "SELECT COUNT(*) FROM world_infos WHERE name = 'ShouldNotImport'",
+                "SELECT COUNT(*) FROM world_books WHERE name = 'ShouldNotImport'",
                 [],
                 |r| r.get(0),
             )

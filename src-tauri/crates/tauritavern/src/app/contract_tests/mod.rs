@@ -19,7 +19,7 @@ use tt_adapter_http::HttpClientPool;
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_core::{
     SqliteChatRepository, SqliteLlmConnectionRepository, SqliteMcpServerRepository,
-    SqliteSettingsRepository,
+    SqliteSecretRepository, SqliteSettingsRepository,
 };
 use tt_adapter_storage_userdata::png_card_metadata::{
     read_character_data_from_png, read_text_chunks_from_png, write_character_data_to_png,
@@ -29,6 +29,8 @@ use tt_adapter_storage_userdata::{
     SqliteCharacterRepository, SqliteWorldInfoRepository,
 };
 use tt_adapter_tokenization::MiktikTokenizerRepository;
+use tt_adapter_triviumdb::TriviumDatabaseBackend;
+use tt_adapter_vector::RedbVectorRepository;
 use tt_adapter_workspace_shell::WorkspaceShellEngine;
 use tt_application::dto::agent_dto::{
     AgentResolveChatCommitDto, AgentResolvePersistentStateMetadataUpdateDto, AgentRunHandleDto,
@@ -55,11 +57,15 @@ use tt_application::services::agent_workspace_lifecycle_service::{
 };
 use tt_application::services::character_service::CharacterService;
 use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
+use tt_application::services::chat_state_service::ChatStateService;
+use tt_application::services::context_compiler_service::ContextCompilerService;
+use tt_application::services::database_service::DatabaseService;
+use tt_application::services::embedding_service::EmbeddingService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
-use tt_application::services::prompt_assembly_service::PromptAssemblyService;
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::tokenization_service::TokenizationService;
+use tt_application::services::world_info_engine_service::WorldInfoEngineService;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::agent::profile::{
@@ -82,8 +88,13 @@ use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
 use tt_ports::repositories::agent_run_repository::{AgentRunEventReadQuery, AgentRunRepository};
 use tt_ports::repositories::agent_workspace_lifecycle_repository::AgentWorkspaceLifecycleRepository;
 use tt_ports::repositories::chat_repository::ChatRepository;
+use tt_ports::repositories::chat_state_repository::ChatStateRepository;
 use tt_ports::repositories::group_chat_repository::GroupChatRepository;
 use tt_ports::repositories::preset_repository::PresetRepository;
+use tt_ports::repositories::vector_repository::{
+    LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingBatch, RemoteEmbeddingCatalog,
+    RemoteEmbeddingRepository, RemoteEmbeddingRequest, VectorRepository,
+};
 use tt_ports::repositories::workspace_repository::WorkspaceRepository;
 use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
@@ -93,6 +104,7 @@ mod agent_runtime;
 mod character;
 mod data_archive;
 mod host_resources;
+mod native_engine;
 mod profile_migration;
 mod safe_mode;
 mod settings;
@@ -250,12 +262,82 @@ struct AgentRuntimeFixture {
     service: Arc<AgentRuntimeService>,
     agent_repository: Arc<NotifyingAgentRunRepository>,
     chat_repository: Arc<SqliteChatRepository>,
+    world_info_engine: Arc<WorldInfoEngineService>,
+    chat_state_service: Arc<ChatStateService>,
+    context_compiler: Arc<ContextCompilerService>,
+    database_service: Arc<DatabaseService>,
     profile_service: Arc<AgentProfileService>,
     preset_repository: Arc<TestPresetRepository>,
     model_gateway: Arc<MockAgentModelGateway>,
     mcp_service: Arc<McpService>,
     mcp_gateway: Arc<ContractMcpGateway>,
     extension_tools: Arc<crate::infrastructure::agent_extension_tools::AgentExtensionTools>,
+}
+
+/// Deterministic offline embedding repository for contract tests (fixed 8-dim trigram hash vectors).
+struct DeterministicTestEmbeddingRepository;
+
+fn deterministic_embed(text: &str) -> Vec<f32> {
+    let mut vec = vec![0.0_f32; 8];
+    let lower = text.to_lowercase();
+    let chars: Vec<char> = lower.chars().collect();
+    if chars.is_empty() {
+        vec[0] = 1.0;
+        return vec;
+    }
+    let len = vec.len();
+    for window in chars.windows(2) {
+        let mut h = 2166136261u32;
+        for &c in window {
+            h ^= c as u32;
+            h = h.wrapping_mul(16777619);
+        }
+        vec[(h as usize) % len] += 1.0;
+    }
+    let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for v in &mut vec {
+            *v /= norm;
+        }
+    } else {
+        vec[0] = 1.0;
+    }
+    vec
+}
+
+#[async_trait]
+impl LocalEmbeddingRepository for DeterministicTestEmbeddingRepository {
+    async fn embed(&self, request: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+        Ok(request
+            .texts
+            .iter()
+            .map(|t| deterministic_embed(t))
+            .collect())
+    }
+}
+
+#[async_trait]
+impl RemoteEmbeddingRepository for DeterministicTestEmbeddingRepository {
+    async fn embed(
+        &self,
+        request: RemoteEmbeddingRequest,
+    ) -> Result<RemoteEmbeddingBatch, DomainError> {
+        Ok(RemoteEmbeddingBatch {
+            embeddings: request
+                .texts
+                .iter()
+                .map(|t| deterministic_embed(t))
+                .collect(),
+            reported_model: Some("test-remote-embed".to_string()),
+        })
+    }
+
+    async fn list_models(
+        &self,
+        _catalog: RemoteEmbeddingCatalog,
+    ) -> Result<Vec<Value>, DomainError> {
+        Ok(Vec::new())
+    }
 }
 
 async fn character_service(root: &Path) -> CharacterService {
@@ -390,20 +472,84 @@ fn agent_runtime_fixture_with_shell(
         root.join("_tauritavern/skills"),
         root.join("builtin-skills"),
     ))));
+    let settings_repository = Arc::new(SqliteSettingsRepository::new(
+        Arc::clone(&library),
+        default_user.clone(),
+        JsonDocument::default(),
+        Default::default(),
+        Arc::default(),
+        4 * 1024 * 1024,
+    ));
     let llm_connection_service = Arc::new(LlmConnectionService::new(
         Arc::new(SqliteLlmConnectionRepository::new(Arc::clone(&library))),
-        Arc::new(SqliteSettingsRepository::new(
-            Arc::clone(&library),
-            default_user.clone(),
-            JsonDocument::default(),
-            Default::default(),
-            Arc::default(),
-            4 * 1024 * 1024,
-        )),
+        settings_repository.clone(),
     ));
-    let prompt_assembly_service = Arc::new(PromptAssemblyService::new(
-        profile_service.clone(),
+    let tokenization_service = Arc::new(TokenizationService::new(Arc::new(
+        MiktikTokenizerRepository::new(
+            root.join("tokenizers"),
+            Arc::new(HttpClientPool::new("TauriTavern contract tests")),
+        ),
+    )));
+    let world_info_repository = Arc::new(SqliteWorldInfoRepository::new(
+        Arc::clone(&library),
+        Arc::default(),
+        4 * 1024 * 1024,
+    ));
+    let default_avatar = default_user.join("default.png");
+    std::fs::create_dir_all(default_user.join("characters")).unwrap();
+    if !default_avatar.exists() {
+        std::fs::write(&default_avatar, minimal_png()).unwrap();
+    }
+    let character_repository: Arc<
+        dyn tt_ports::repositories::character_repository::CharacterRepository,
+    > = Arc::new(SqliteCharacterRepository::new(
+        Arc::clone(&library),
+        default_user.join("characters"),
+        default_avatar,
+        Arc::new(tt_adapter_media::MediaAvatarImageProcessor),
+    ));
+    let vector_dir = default_user.join("vectors");
+    std::fs::create_dir_all(&vector_dir).unwrap();
+    let worldinfo_vector_repository: Arc<dyn VectorRepository> =
+        Arc::new(RedbVectorRepository::with_cache_size(
+            vector_dir.join("worldinfo-v1.redb"),
+            4 * 1024 * 1024,
+        ));
+    let embedding_repo = Arc::new(DeterministicTestEmbeddingRepository);
+    let embedding_service = Arc::new(EmbeddingService::new(
+        embedding_repo.clone(),
+        embedding_repo,
+        Arc::new(SqliteSecretRepository::new(Arc::clone(&library))),
+        tt_domain::ios_policy::resolve_ios_policy_activation_report(
+            tt_domain::ios_policy::IosPolicyScope::Ignored,
+            None,
+            None,
+        )
+        .expect("ignored ios policy report"),
+    ));
+    let database_service = Arc::new(DatabaseService::new(Arc::new(TriviumDatabaseBackend::new(
+        root.join("_tauritavern/databases"),
+    ))));
+    let chat_state_service = Arc::new(ChatStateService::new(
+        sqlite_agent_repository.clone() as Arc<dyn ChatStateRepository>,
+        settings_repository.clone(),
+    ));
+    let world_info_engine = Arc::new(WorldInfoEngineService::new(
+        world_info_repository.clone(),
+        worldinfo_vector_repository,
+        embedding_service,
+        database_service.clone(),
+        tokenization_service.clone(),
+    ));
+    let context_compiler = Arc::new(ContextCompilerService::new(
+        world_info_engine.clone(),
+        chat_state_service.clone(),
+        character_repository,
+        chat_sqlite_repository.clone(),
+        chat_sqlite_repository.clone(),
         preset_repository.clone(),
+        settings_repository,
+        tokenization_service.clone(),
         llm_connection_service.clone(),
     ));
     let model_gateway = Arc::new(MockAgentModelGateway::with_results(responses));
@@ -426,16 +572,13 @@ fn agent_runtime_fixture_with_shell(
         model_gateway.clone(),
         profile_service.clone(),
         llm_connection_service,
-        prompt_assembly_service,
+        context_compiler.clone(),
+        world_info_engine.clone(),
+        chat_state_service.clone(),
         mcp_service.clone(),
         shell,
         extension_tools.clone(),
-        Arc::new(TokenizationService::new(Arc::new(
-            MiktikTokenizerRepository::new(
-                root.join("tokenizers"),
-                Arc::new(HttpClientPool::new("TauriTavern contract tests")),
-            ),
-        ))),
+        tokenization_service,
         Arc::new(tt_adapter_media::MediaToolImageNormalizer),
     ));
 
@@ -444,6 +587,10 @@ fn agent_runtime_fixture_with_shell(
         service,
         agent_repository,
         chat_repository: chat_sqlite_repository,
+        world_info_engine,
+        chat_state_service,
+        context_compiler,
+        database_service,
         profile_service,
         preset_repository,
         model_gateway,

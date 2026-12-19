@@ -8,8 +8,8 @@ use crate::app::AppState;
 use crate::presentation::commands::helpers::run_json_command;
 use crate::presentation::errors::CommandError;
 use tt_application::dto::agent_dto::{
-    AgentDeleteSessionDto, AgentPrepareSessionRunDto, AgentReadSessionDto, AgentRenameSessionDto,
-    AgentSaveProfileDto, AgentStartSessionRunDto,
+    AgentDeleteSessionDto, AgentReadSessionDto, AgentRenameSessionDto, AgentSaveProfileDto,
+    AgentStartSessionRunDto,
 };
 
 #[derive(Deserialize)]
@@ -22,7 +22,6 @@ pub enum AgentSessionRequest {
     Rename { dto: AgentRenameSessionDto },
     Delete { dto: AgentDeleteSessionDto },
     Read { dto: AgentReadSessionDto },
-    PrepareRun { dto: Box<AgentPrepareSessionRunDto> },
     StartRun { dto: Box<AgentStartSessionRunDto> },
 }
 
@@ -86,14 +85,6 @@ pub async fn agent_session_handle(
                 "agent_session_handle:read",
                 "Failed to read Agent Session",
                 service.read_session(dto),
-            )
-            .await
-        }
-        AgentSessionRequest::PrepareRun { dto } => {
-            run_json_command(
-                "agent_session_handle:prepare_run",
-                "Failed to prepare Agent Session run",
-                service.prepare_session_run(*dto),
             )
             .await
         }

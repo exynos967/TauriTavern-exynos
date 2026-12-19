@@ -127,7 +127,8 @@ async fn prepare(root: &Path, trace: &Trace, repo: &Path) -> Result<(), String> 
         .await
         .map_err(|error| format!("previous launch: {error}"))?;
     app.state::<std::sync::Arc<crate::app::AppState>>()
-        .shutdown_storage();
+        .shutdown_storage_async()
+        .await;
     Ok(())
 }
 

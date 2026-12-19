@@ -4,17 +4,24 @@ use sha2::{Digest, Sha256};
 use crate::errors::ApplicationError;
 use crate::services::hashing::hex_lower;
 use tt_ports::repositories::chat_completion_repository::{
-    AnthropicBetaHeaderMode, ChatCompletionApiConfig, ChatCompletionSource,
+    AnthropicBetaHeaderMode, CHAT_COMPLETION_PROVIDER_STATE_FIELD, ChatCompletionApiConfig,
+    ChatCompletionSource,
 };
 use tt_ports::repositories::prompt_cache_repository::PromptCacheKey;
 
 use super::model_capabilities::is_openrouter_claude_model_name;
+use super::{
+    CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, STABLE_CHAT_ID_FIELD,
+};
 
 const CUSTOM_CLAUDE_PROMPT_CACHING_FIELD: &str = "custom_claude_prompt_caching";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct PromptCachingRequestHints {
     pub custom_claude_prompt_caching: bool,
+    pub session_scope: String,
+    pub static_prefix_end_index: Option<usize>,
+    pub history_end_index: Option<usize>,
 }
 
 impl PromptCachingRequestHints {
@@ -32,9 +39,75 @@ impl PromptCachingRequestHints {
             .transpose()?
             .unwrap_or(false);
 
+        let session_scope = resolve_session_scope(payload);
+        let static_prefix_end_index = payload
+            .get(CACHE_STATIC_PREFIX_END_FIELD)
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let history_end_index = payload
+            .get(CACHE_HISTORY_END_FIELD)
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+
         Ok(Self {
             custom_claude_prompt_caching,
+            session_scope,
+            static_prefix_end_index,
+            history_end_index,
         })
+    }
+}
+
+fn resolve_session_scope(payload: &Map<String, Value>) -> String {
+    if let Some(explicit) = payload
+        .get(CACHE_SCOPE_FIELD)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return hash_scope(explicit);
+    }
+    let mut parts = Vec::<String>::new();
+    if let Some(chat_id) = payload
+        .get(STABLE_CHAT_ID_FIELD)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("chat:{chat_id}"));
+    }
+    if let Some(ps) = payload
+        .get(CHAT_COMPLETION_PROVIDER_STATE_FIELD)
+        .and_then(Value::as_object)
+    {
+        for field in ["sessionId", "runId", "invocationId"] {
+            if let Some(v) = ps
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("{field}:{v}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        "default".to_string()
+    } else {
+        hash_scope(&parts.join("|"))
+    }
+}
+
+fn hash_scope(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    hex_lower(&digest[..12])
+}
+
+fn combine_scope(base_scope: &str, session_scope: &str) -> String {
+    if session_scope.is_empty() || session_scope == "default" {
+        base_scope.to_owned()
+    } else {
+        format!("{base_scope}:{session_scope}")
     }
 }
 
@@ -59,26 +132,38 @@ pub(super) fn resolve_prompt_caching_plan(
     endpoint_path: &str,
     config: &ChatCompletionApiConfig,
     upstream_payload: &Value,
-    hints: PromptCachingRequestHints,
+    hints: &PromptCachingRequestHints,
 ) -> Result<Option<PromptCachingPlan>, ApplicationError> {
+    let session_scope = if hints.session_scope.is_empty() {
+        "default".to_string()
+    } else {
+        hints.session_scope.clone()
+    };
     match source {
         ChatCompletionSource::Claude => Ok(Some(PromptCachingPlan::Claude {
-            key: PromptCacheKey::Claude,
+            key: PromptCacheKey::Claude {
+                scope: session_scope,
+            },
             anthropic_beta_header_mode: AnthropicBetaHeaderMode::ClaudeDefaults,
         })),
         ChatCompletionSource::OpenRouter => Ok(is_openrouter_claude_model(upstream_payload)
             .then_some(PromptCachingPlan::OpenAiCompatibleClaude {
-                key: PromptCacheKey::OpenRouterClaude,
+                key: PromptCacheKey::OpenRouterClaude {
+                    scope: session_scope,
+                },
             })),
         ChatCompletionSource::ElectronHub => Ok(is_electronhub_claude_model(upstream_payload)
             .then_some(PromptCachingPlan::OpenAiCompatibleClaude {
-                key: PromptCacheKey::ElectronHubClaude,
+                key: PromptCacheKey::ElectronHubClaude {
+                    scope: session_scope,
+                },
             })),
         ChatCompletionSource::VertexAi => {
             Ok(vertexai_claude_model_id(endpoint_path).map(|model| {
+                let base_scope = vertexai_claude_prompt_cache_scope(config, endpoint_path);
                 PromptCachingPlan::VertexClaude {
                     key: PromptCacheKey::VertexAiClaude {
-                        scope: vertexai_claude_prompt_cache_scope(config, endpoint_path),
+                        scope: combine_scope(&base_scope, &session_scope),
                     },
                     model: model.to_string(),
                 }
@@ -106,7 +191,7 @@ pub(super) fn is_nanogpt_claude_model_name(model: &str) -> bool {
 fn resolve_custom_claude_prompt_caching_plan(
     endpoint_path: &str,
     config: &ChatCompletionApiConfig,
-    hints: PromptCachingRequestHints,
+    hints: &PromptCachingRequestHints,
 ) -> Result<Option<PromptCachingPlan>, ApplicationError> {
     if !hints.custom_claude_prompt_caching {
         return Ok(None);
@@ -118,7 +203,8 @@ fn resolve_custom_claude_prompt_caching_plan(
         ));
     }
 
-    let scope = custom_prompt_cache_scope(&config.base_url);
+    let base_scope = custom_prompt_cache_scope(&config.base_url);
+    let scope = combine_scope(&base_scope, &hints.session_scope);
     Ok(Some(PromptCachingPlan::Claude {
         key: PromptCacheKey::CustomClaudeMessages { scope },
         anthropic_beta_header_mode: AnthropicBetaHeaderMode::PromptCachingOnly,
@@ -212,6 +298,7 @@ mod tests {
         let config = custom_config("https://example.com/v1");
         let hints = PromptCachingRequestHints {
             custom_claude_prompt_caching: true,
+            ..Default::default()
         };
 
         let error = resolve_prompt_caching_plan(
@@ -219,7 +306,7 @@ mod tests {
             "/chat/completions",
             &config,
             &json!({}),
-            hints,
+            &hints,
         )
         .expect_err("non-Claude custom endpoint should fail");
 
@@ -236,6 +323,7 @@ mod tests {
         let config = custom_config(base_url);
         let hints = PromptCachingRequestHints {
             custom_claude_prompt_caching: true,
+            ..Default::default()
         };
 
         let plan = resolve_prompt_caching_plan(
@@ -243,7 +331,7 @@ mod tests {
             "/messages",
             &config,
             &json!({}),
-            hints,
+            &hints,
         )
         .expect("resolution should succeed")
         .expect("plan should exist");
@@ -270,7 +358,7 @@ mod tests {
             "/publishers/anthropic/models/claude-sonnet-4-5@20250929:rawPredict",
             &config,
             &json!({}),
-            PromptCachingRequestHints::default(),
+            &PromptCachingRequestHints::default(),
         )
         .expect("resolution should succeed")
         .expect("plan should exist");
@@ -298,7 +386,7 @@ mod tests {
             &json!({
                 "model": "gemini-2.5-pro"
             }),
-            PromptCachingRequestHints::default(),
+            &PromptCachingRequestHints::default(),
         )
         .expect("resolution should succeed");
 
@@ -311,12 +399,16 @@ mod tests {
             (
                 ChatCompletionSource::OpenRouter,
                 "anthropic/claude-sonnet-4-5",
-                PromptCacheKey::OpenRouterClaude,
+                PromptCacheKey::OpenRouterClaude {
+                    scope: "default".to_string(),
+                },
             ),
             (
                 ChatCompletionSource::ElectronHub,
                 "claude-sonnet-4-5",
-                PromptCacheKey::ElectronHubClaude,
+                PromptCacheKey::ElectronHubClaude {
+                    scope: "default".to_string(),
+                },
             ),
         ] {
             let plan = resolve_prompt_caching_plan(
@@ -324,7 +416,7 @@ mod tests {
                 "/chat/completions",
                 &custom_config("https://example.test/v1"),
                 &json!({ "model": model }),
-                PromptCachingRequestHints::default(),
+                &PromptCachingRequestHints::default(),
             )
             .expect("resolution should succeed");
 

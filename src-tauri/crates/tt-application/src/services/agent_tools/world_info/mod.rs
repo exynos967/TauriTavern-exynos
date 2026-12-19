@@ -1,13 +1,11 @@
 mod descriptors;
-mod read_activated;
+mod handlers;
 
-pub(super) use descriptors::worldinfo_read_activated_descriptor;
-pub(in crate::services::agent_tools) use read_activated::normalize_entry_json;
-pub(super) use read_activated::read_activated;
+pub(super) use descriptors::{
+    worldinfo_list_catalog_descriptor, worldinfo_read_entry_descriptor, worldinfo_search_descriptor,
+};
+pub(super) use handlers::{list_catalog, read_entry, search};
 
-pub(super) const WORLDINFO_READ_ACTIVATED: &str = "worldinfo.read_activated";
-
-const MAX_WORLDINFO_ENTRIES_PER_READ: usize = 20;
-const MAX_WORLDINFO_ENTRY_READ_LINES: usize = 1_200;
-const MAX_WORLDINFO_ENTRY_READ_CHARS: usize = 8_000;
-const MAX_WORLDINFO_TOTAL_READ_CHARS: usize = 20_000;
+pub(super) const WORLDINFO_LIST_CATALOG: &str = "worldinfo.list_catalog";
+pub(super) const WORLDINFO_SEARCH: &str = "worldinfo.search";
+pub(super) const WORLDINFO_READ_ENTRY: &str = "worldinfo.read_entry";

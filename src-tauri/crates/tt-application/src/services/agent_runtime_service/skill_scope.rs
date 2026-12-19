@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::dto::agent_dto::AgentStartRunDto;
 use crate::errors::ApplicationError;
-use crate::services::prompt_assembly_service::current_preset_ref;
+use crate::services::context_compiler_service::current_preset_ref;
 use tt_domain::models::agent::profile::{
     AgentPresetBindingMode, AgentPresetRef, ResolvedAgentProfile,
 };

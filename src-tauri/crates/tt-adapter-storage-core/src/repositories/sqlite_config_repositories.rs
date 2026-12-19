@@ -156,9 +156,9 @@ impl SqlitePromptCacheRepository {
 
     fn cache_key(key: PromptCacheKey) -> String {
         match key {
-            PromptCacheKey::Claude => "claude".to_string(),
-            PromptCacheKey::OpenRouterClaude => "openrouter-claude".to_string(),
-            PromptCacheKey::ElectronHubClaude => "electronhub-claude".to_string(),
+            PromptCacheKey::Claude { scope } => format!("claude-{scope}"),
+            PromptCacheKey::OpenRouterClaude { scope } => format!("openrouter-claude-{scope}"),
+            PromptCacheKey::ElectronHubClaude { scope } => format!("electronhub-claude-{scope}"),
             PromptCacheKey::VertexAiClaude { scope } => format!("vertexai-claude-{scope}"),
             PromptCacheKey::CustomClaudeMessages { scope } => {
                 format!("custom-claude-messages-{scope}")

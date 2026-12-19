@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use tt_domain::models::agent::{
     AgentRun, WorkspaceManifest, WorkspacePersistentChange, WorkspacePersistentChangeSet,
     WorkspaceRootCommit, WorkspaceRootMount, WorkspaceRootScope,
 };
+use tt_domain::models::chat_state::compute_chat_state_digest;
 use tt_ports::repositories::agent_run_repository::AgentRunRepository;
 use tt_ports::repositories::workspace_repository::WorkspaceRepository;
 
@@ -69,11 +70,8 @@ impl SqliteAgentRepository {
         let chat = run.chat_target()?;
         let base_state = match chat.persist_base_state_id.as_deref() {
             Some(state_id) => {
-                let dir = self.persistent_state_dir(&run.workspace_id, state_id)?;
-                let state = self
-                    .read_persistent_state_manifest(&run.workspace_id, &dir, state_id)
-                    .await?;
-                Some((dir, state))
+                self.resolve_persistent_state_disk_and_manifest(&run.workspace_id, state_id)
+                    .await?
             }
             None => None,
         };
@@ -124,13 +122,13 @@ impl SqliteAgentRepository {
         let directories = match snapshot.directories {
             Some(directories) => directories,
             None => match snapshot.base_state_id.as_deref() {
-                Some(id) => {
-                    let dir = self.persistent_state_dir(&run.workspace_id, id)?;
-                    let state = self
-                        .read_persistent_state_manifest(&run.workspace_id, &dir, id)
-                        .await?;
-                    state_directories(&dir, &state, &roots).await?
-                }
+                Some(id) => match self
+                    .resolve_persistent_state_disk_and_manifest(&run.workspace_id, id)
+                    .await?
+                {
+                    Some((dir, state)) => state_directories(&dir, &state, &roots).await?,
+                    None => Vec::new(),
+                },
                 None => Vec::new(),
             },
         };
@@ -139,21 +137,19 @@ impl SqliteAgentRepository {
             directories,
         };
         let current = scan_tree(&run_dir, &roots).await?;
-        if let Some(id) = previous_state_id {
-            let dir = self.persistent_state_dir(&run.workspace_id, id)?;
-            let previous = self
-                .read_persistent_state_manifest(&run.workspace_id, &dir, id)
-                .await?;
-            if snapshot.base_state_id == previous.base_state_id
-                && current.files == previous.files
-                && current.directories == state_directories(&dir, &previous, &roots).await?
-            {
-                return Ok(WorkspacePersistentChangeSet {
-                    state_id: previous.state_id,
-                    base_state_id: previous.base_state_id,
-                    changes: previous.changes,
-                });
-            }
+        if let Some(id) = previous_state_id
+            && let Some((dir, previous)) = self
+                .resolve_persistent_state_disk_and_manifest(&run.workspace_id, id)
+                .await?
+            && snapshot.base_state_id == previous.base_state_id
+            && current.files == previous.files
+            && current.directories == state_directories(&dir, &previous, &roots).await?
+        {
+            return Ok(WorkspacePersistentChangeSet {
+                state_id: previous.state_id,
+                base_state_id: previous.base_state_id,
+                changes: previous.changes,
+            });
         }
 
         let result = WorkspacePersistentChangeSet {
@@ -203,17 +199,53 @@ impl SqliteAgentRepository {
 
         let ws_key = run.workspace_id.clone();
         let st_id = result.state_id.clone();
+        let parent_id = result.base_state_id.clone();
+        let run_id_owned = run.id.clone();
         let now = now_epoch_ms();
         let db_res = self
             .library
-            .write_async(move |conn| {
+            .tx_async(move |tx| {
+                // Inherit branch variables and scene working set from parent state version so
+                // Agent `persist/` publications never reset branch state.
+                let (variables_json, scene_working_set_json) =
+                    if let Some(pid) = parent_id.as_deref() {
+                        query_optional(
+                            tx,
+                            "SELECT variables_json, scene_working_set_json
+                         FROM chat_state_versions
+                         WHERE workspace_key = ?1 AND state_id = ?2",
+                            params![&ws_key, pid],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                            "Read parent chat_state_version for persist commit",
+                        )?
+                        .unwrap_or_else(|| ("{}".to_string(), "{}".to_string()))
+                    } else {
+                        ("{}".to_string(), "{}".to_string())
+                    };
+                let digest = compute_chat_state_digest(
+                    &variables_json,
+                    &scene_working_set_json,
+                    Some(&manifest_json),
+                );
                 exec(
-                    conn,
-                    "INSERT OR REPLACE INTO agent_persistent_state_manifests
-                        (workspace_key, state_id, raw_json, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![ws_key, st_id, manifest_json, now],
-                    "Insert agent_persistent_state_manifest",
+                    tx,
+                    "INSERT OR REPLACE INTO chat_state_versions
+                        (workspace_key, state_id, parent_state_id, run_id,
+                         variables_json, scene_working_set_json, persist_manifest_json,
+                         content_digest, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        ws_key,
+                        st_id,
+                        parent_id,
+                        run_id_owned,
+                        variables_json,
+                        scene_working_set_json,
+                        manifest_json,
+                        digest,
+                        now
+                    ],
+                    "Insert chat_state_version with persist manifest",
                 )?;
                 Ok(())
             })
@@ -227,58 +259,57 @@ impl SqliteAgentRepository {
         Ok(result)
     }
 
-    pub(super) async fn read_persistent_state_manifest(
+    /// Resolves `(disk_state_dir, PersistentStateManifest)` for `state_id` in `chat_state_versions`.
+    /// Returns `Ok(None)` when `state_id` exists in `chat_state_versions` with no `persist/` tree yet.
+    /// Supports shared disk directories when a later non-Agent state version carries an earlier
+    /// Agent state's `persist_manifest_json`.
+    pub(super) async fn resolve_persistent_state_disk_and_manifest(
         &self,
         workspace_id: &str,
-        dir: &Path,
         state_id: &str,
-    ) -> Result<PersistentStateManifest, DomainError> {
-        let dir_exists = match fs::symlink_metadata(dir).await {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
-            Ok(_) => {
-                return Err(DomainError::InvalidData(format!(
-                    "agent.persistent_state_invalid: {}",
-                    dir.display()
-                )));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => {
-                return Err(DomainError::file_io(
-                    "read persistent state",
-                    state_id,
-                    error,
-                ));
-            }
-        };
-
+    ) -> Result<Option<(PathBuf, PersistentStateManifest)>, DomainError> {
+        let dir = self.persistent_state_dir(workspace_id, state_id)?;
         let ws_key = workspace_id.to_owned();
         let st_id = state_id.to_owned();
-        let raw_opt: Option<String> = self
+        let db_row: Option<Option<String>> = self
             .library
             .read_async(move |conn| {
                 query_optional(
                     conn,
-                    "SELECT raw_json FROM agent_persistent_state_manifests
+                    "SELECT persist_manifest_json FROM chat_state_versions
                      WHERE workspace_key = ?1 AND state_id = ?2",
                     params![ws_key, st_id],
-                    |r| r.get(0),
-                    "Load agent_persistent_state_manifest",
+                    |r| r.get::<_, Option<String>>(0),
+                    "Load chat_state_version persist manifest",
                 )
             })
             .await?;
 
-        let raw = match raw_opt {
-            Some(raw) => raw,
-            None if !dir_exists => {
-                return Err(DomainError::NotFound(format!(
-                    "agent.persistent_state_not_found: {}",
-                    dir.display()
-                )));
+        match db_row {
+            Some(Some(raw)) => {
+                let manifest = parse_and_validate_manifest(state_id, &raw, true)?;
+                let disk_dir = self.persistent_state_dir(workspace_id, &manifest.state_id)?;
+                let dir_exists = inspect_state_dir(&disk_dir, &manifest.state_id).await?;
+                if !dir_exists && !manifest.files.is_empty() {
+                    return Err(DomainError::NotFound(format!(
+                        "agent.persistent_state_not_found: {}",
+                        disk_dir.display()
+                    )));
+                }
+                Ok(Some((disk_dir, manifest)))
             }
+            Some(None) => Ok(None),
             None => {
                 // Fallback to legacy on-disk manifest.json if a state directory was placed externally.
+                let dir_exists = inspect_state_dir(&dir, state_id).await?;
+                if !dir_exists {
+                    return Err(DomainError::NotFound(format!(
+                        "agent.persistent_state_not_found: {}",
+                        dir.display()
+                    )));
+                }
                 let fallback_path = dir.join("manifest.json");
-                fs::read_to_string(&fallback_path).await.map_err(|error| {
+                let raw = fs::read_to_string(&fallback_path).await.map_err(|error| {
                     if error.kind() == std::io::ErrorKind::NotFound {
                         DomainError::NotFound(format!(
                             "agent.persistent_state_not_found: {}",
@@ -287,41 +318,70 @@ impl SqliteAgentRepository {
                     } else {
                         DomainError::file_io("read persistent state manifest", state_id, error)
                     }
-                })?
+                })?;
+                let manifest = parse_and_validate_manifest(state_id, &raw, false)?;
+                Ok(Some((dir, manifest)))
             }
-        };
-
-        let manifest: PersistentStateManifest = serde_json::from_str(&raw).map_err(|error| {
-            DomainError::InvalidData(format!(
-                "Invalid persistent state manifest {state_id}: {error}"
-            ))
-        })?;
-        if !matches!(manifest.version, 1 | 2) {
-            return Err(DomainError::InvalidData(format!(
-                "agent.persistent_state_version_unsupported: {}",
-                manifest.version
-            )));
         }
-        if manifest.state_id != state_id {
-            return Err(DomainError::InvalidData(format!(
-                "agent.persistent_state_manifest_mismatch: {} != {state_id}",
-                manifest.state_id
-            )));
-        }
-        if manifest.version == 2 && manifest.directories.is_none() {
-            return Err(DomainError::InvalidData(format!(
-                "Persistent state {state_id} is missing directories"
-            )));
-        }
-        // Empty persistent states synced through SQLite have no payload files to create `dir`.
-        if !dir_exists && !manifest.files.is_empty() {
-            return Err(DomainError::NotFound(format!(
-                "agent.persistent_state_not_found: {}",
-                dir.display()
-            )));
-        }
-        Ok(manifest)
     }
+
+    pub(super) async fn read_persistent_state_manifest(
+        &self,
+        workspace_id: &str,
+        _dir: &Path,
+        state_id: &str,
+    ) -> Result<Option<PersistentStateManifest>, DomainError> {
+        Ok(self
+            .resolve_persistent_state_disk_and_manifest(workspace_id, state_id)
+            .await?
+            .map(|(_, manifest)| manifest))
+    }
+}
+
+async fn inspect_state_dir(dir: &Path, state_id: &str) -> Result<bool, DomainError> {
+    match fs::symlink_metadata(dir).await {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(DomainError::InvalidData(format!(
+            "agent.persistent_state_invalid: {}",
+            dir.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(DomainError::file_io(
+            "read persistent state",
+            state_id,
+            error,
+        )),
+    }
+}
+
+fn parse_and_validate_manifest(
+    expected_state_id: &str,
+    raw: &str,
+    allow_shared_ancestor_manifest: bool,
+) -> Result<PersistentStateManifest, DomainError> {
+    let manifest: PersistentStateManifest = serde_json::from_str(raw).map_err(|error| {
+        DomainError::InvalidData(format!(
+            "Invalid persistent state manifest {expected_state_id}: {error}"
+        ))
+    })?;
+    if !matches!(manifest.version, 1 | 2) {
+        return Err(DomainError::InvalidData(format!(
+            "agent.persistent_state_version_unsupported: {}",
+            manifest.version
+        )));
+    }
+    if !allow_shared_ancestor_manifest && manifest.state_id != expected_state_id {
+        return Err(DomainError::InvalidData(format!(
+            "agent.persistent_state_manifest_mismatch: {} != {expected_state_id}",
+            manifest.state_id
+        )));
+    }
+    if manifest.version == 2 && manifest.directories.is_none() {
+        return Err(DomainError::InvalidData(format!(
+            "Persistent state {expected_state_id} is missing directories"
+        )));
+    }
+    Ok(manifest)
 }
 
 async fn scan_tree(dir: &Path, roots: &[String]) -> Result<PersistentTree, DomainError> {

@@ -52,23 +52,15 @@ async fn agent_runtime_delegate_await_runs_return_mode_child() {
     )
     .await;
 
-    let assembly =
-        resolve_contract_prompt_assembly(&fixture, &handle.run_id, delegated_prompt_snapshot).await;
-    assert_eq!(assembly.preset_ref.name, "Captured A");
-    assert_eq!(
-        assembly.agent_context_policy.initial_chat_history_messages,
-        -1
-    );
-    assert!(assembly.agent_context_policy.include_activated_world_info);
-    assert!(
-        assembly
-            .agent_task_prompt
-            .as_ref()
-            .unwrap()
-            .contains("Return one concrete revision note.")
-    );
     let run = wait_for_terminal_agent_run(&fixture.agent_repository, &handle.run_id).await;
     assert_eq!(run.status, AgentRunStatus::Completed);
+    let events = read_agent_events(&fixture.agent_repository, &handle.run_id).await;
+    assert!(
+        events
+            .iter()
+            .all(|e| e.event_type != "prompt_assembly_requested"),
+        "delegated invocation must compile in-process without prompt_assembly_requested"
+    );
     let tasks = fixture
         .agent_repository
         .list_tasks(&handle.run_id)
@@ -254,18 +246,15 @@ async fn agent_runtime_handoff_preserves_prior_commit_and_switches_invocation() 
         Some(false),
     )
     .await;
-    let (commits, assembly) = tokio::join!(
-        resolve_chat_commits_and_persistent_state_update(
-            fixture.service.clone(),
-            fixture.agent_repository.clone(),
-            handle.run_id.clone(),
-            "message_handoff",
-            &[],
-        ),
-        resolve_contract_prompt_assembly(&fixture, &handle.run_id, delegated_prompt_snapshot)
-    );
-    commits.expect("resolve host commit");
-    assert_eq!(assembly.preset_ref.name, "Captured A");
+    resolve_chat_commits_and_persistent_state_update(
+        fixture.service.clone(),
+        fixture.agent_repository.clone(),
+        handle.run_id.clone(),
+        "message_handoff",
+        &[],
+    )
+    .await
+    .expect("resolve host commit");
 
     let run = wait_for_terminal_agent_run(&fixture.agent_repository, &handle.run_id).await;
     assert_eq!(run.status, AgentRunStatus::Completed);
@@ -433,8 +422,6 @@ async fn agent_runtime_handoff_target_failure_keeps_root_transferred() {
         Some(false),
     )
     .await;
-    resolve_contract_prompt_assembly(&fixture, &handle.run_id, delegated_prompt_snapshot).await;
-
     let run = wait_for_terminal_agent_run(&fixture.agent_repository, &handle.run_id).await;
     assert_eq!(run.status, AgentRunStatus::Failed);
     let tasks = fixture
@@ -528,8 +515,6 @@ async fn agent_runtime_recovers_handoff_before_trailing_tool() {
         Some(false),
     )
     .await;
-    resolve_contract_prompt_assembly(&fixture, &handle.run_id, delegated_prompt_snapshot).await;
-
     let run = wait_for_terminal_agent_run(&fixture.agent_repository, &handle.run_id).await;
     assert_eq!(run.status, AgentRunStatus::Completed);
     let tasks = fixture

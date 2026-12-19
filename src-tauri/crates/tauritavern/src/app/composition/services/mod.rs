@@ -23,9 +23,12 @@ use tt_application::services::chat_commit_service::ChatCommitService;
 use tt_application::services::chat_completion_service::ChatCompletionService;
 use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
 use tt_application::services::chat_service::ChatService;
+use tt_application::services::chat_state_service::ChatStateService;
 use tt_application::services::content_service::ContentService;
+use tt_application::services::context_compiler_service::ContextCompilerService;
 use tt_application::services::cors_proxy_service::CorsProxyService;
 use tt_application::services::database_service::DatabaseService;
+use tt_application::services::embedding_service::EmbeddingService;
 use tt_application::services::extension_service::ExtensionService;
 use tt_application::services::extension_store_service::ExtensionStoreService;
 use tt_application::services::external_import_service::ExternalImportDownloader;
@@ -54,6 +57,7 @@ use tt_application::services::tts_service::TtsService;
 use tt_application::services::update_service::UpdateService;
 use tt_application::services::user_endpoint_access_service::UserEndpointAccessService;
 use tt_application::services::vector_service::VectorService;
+use tt_application::services::world_info_engine_service::WorldInfoEngineService;
 use tt_application::services::world_info_service::WorldInfoService;
 use tt_domain::errors::DomainError;
 use tt_ports::database::PrimaryStorageMaintenance;
@@ -172,15 +176,69 @@ pub(super) async fn build(
     let cors_proxy_service = Arc::new(CorsProxyService::new(
         repositories.cors_proxy_repository.clone(),
     ));
-    let vector_service = Arc::new(VectorService::new(
-        repositories.vector_repository.clone(),
+    let embedding_service = Arc::new(EmbeddingService::new(
         repositories.remote_embedding_repository.clone(),
         repositories.local_embedding_repository.clone(),
         repositories.secret_repository.clone(),
         ios_policy.clone(),
     ));
+    let vector_service = Arc::new(VectorService::new(
+        repositories.vector_repository.clone(),
+        embedding_service.clone(),
+    ));
     let tokenization_service = Arc::new(TokenizationService::new(
         repositories.tokenizer_repository.clone(),
+    ));
+    struct SqlitePrimaryStorageMaintenance {
+        library: Arc<SqliteLibrary>,
+    }
+    #[async_trait::async_trait]
+    impl PrimaryStorageMaintenance for SqlitePrimaryStorageMaintenance {
+        async fn prepare_maintenance(
+            &self,
+            close_connections: bool,
+            non_blocking: bool,
+        ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError> {
+            if non_blocking {
+                self.library
+                    .try_prepare_maintenance_async(close_connections, true)
+                    .await
+            } else {
+                self.library
+                    .prepare_maintenance_async(close_connections, true)
+                    .await
+            }
+        }
+    }
+    let database_service = Arc::new(DatabaseService::with_primary_storage(
+        Arc::new(TriviumDatabaseBackend::new(
+            data_directory.root().join("_tauritavern").join("databases"),
+        )),
+        Arc::new(SqlitePrimaryStorageMaintenance {
+            library: Arc::clone(&repositories.sqlite_library),
+        }),
+    ));
+    let chat_state_service = Arc::new(ChatStateService::new(
+        repositories.chat_state_repository.clone(),
+        repositories.settings_repository.clone(),
+    ));
+    let world_info_engine_service = Arc::new(WorldInfoEngineService::new(
+        repositories.world_info_repository.clone(),
+        repositories.worldinfo_vector_repository.clone(),
+        embedding_service.clone(),
+        database_service.clone(),
+        tokenization_service.clone(),
+    ));
+    let context_compiler_service = Arc::new(ContextCompilerService::new(
+        world_info_engine_service.clone(),
+        chat_state_service.clone(),
+        repositories.character_repository.clone(),
+        repositories.chat_repository.clone(),
+        repositories.group_chat_repository.clone(),
+        repositories.preset_repository.clone(),
+        repositories.settings_repository.clone(),
+        tokenization_service.clone(),
+        llm_connection_service.clone(),
     ));
     let agent_services = agent::build(
         &repositories,
@@ -189,6 +247,9 @@ pub(super) async fn build(
             skill_service: skill_service.clone(),
             chat_completion_service: chat_completion_service.clone(),
             llm_connection_service: llm_connection_service.clone(),
+            context_compiler_service: context_compiler_service.clone(),
+            world_info_engine_service: world_info_engine_service.clone(),
+            chat_state_service: chat_state_service.clone(),
             mcp_service: mcp_service.clone(),
             tokenization_service: tokenization_service.clone(),
             workspace_shell: Arc::new(WorkspaceShellEngine),
@@ -265,35 +326,6 @@ pub(super) async fn build(
         mcp_service: mcp_service.clone(),
         chat_history_coordinator: chat_history_coordinator.clone(),
     });
-    struct SqlitePrimaryStorageMaintenance {
-        library: Arc<SqliteLibrary>,
-    }
-    #[async_trait::async_trait]
-    impl PrimaryStorageMaintenance for SqlitePrimaryStorageMaintenance {
-        async fn prepare_maintenance(
-            &self,
-            close_connections: bool,
-            non_blocking: bool,
-        ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError> {
-            if non_blocking {
-                self.library
-                    .try_prepare_maintenance_async(close_connections, true)
-                    .await
-            } else {
-                self.library
-                    .prepare_maintenance_async(close_connections, true)
-                    .await
-            }
-        }
-    }
-    let database_service = Arc::new(DatabaseService::with_primary_storage(
-        Arc::new(TriviumDatabaseBackend::new(
-            data_directory.root().join("_tauritavern").join("databases"),
-        )),
-        Arc::new(SqlitePrimaryStorageMaintenance {
-            library: Arc::clone(&repositories.sqlite_library),
-        }),
-    ));
     let data_archive_service = archive::build(
         environment,
         Arc::clone(&repositories.sqlite_library),
@@ -333,11 +365,14 @@ pub(super) async fn build(
         quick_reply_service,
         agent_profile_service: agent_services.agent_profile_service,
         agent_profile_diagnostic_service: agent_services.agent_profile_diagnostic_service,
-        prompt_assembly_service: agent_services.prompt_assembly_service,
         agent_run_history_service: agent_services.agent_run_history_service,
         agent_run_retention_automation_service: agent_services
             .agent_run_retention_automation_service,
         agent_runtime_service: agent_services.agent_runtime_service,
+        chat_state_service,
+        context_compiler_service,
+        embedding_service,
+        world_info_engine_service,
         generation_runtime,
         chat_completion_service,
         text_completion_service,

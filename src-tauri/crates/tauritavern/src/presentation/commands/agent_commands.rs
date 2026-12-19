@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -11,19 +10,16 @@ use crate::presentation::commands::helpers::{
 };
 use crate::presentation::errors::CommandError;
 use tt_application::dto::agent_dto::{
-    AgentApplyCurrentModelConnectionSnapshotDto, AgentApplyCurrentModelConnectionSnapshotResultDto,
-    AgentApplyRunPruneDto, AgentBuildCurrentModelConnectionSnapshotDto,
-    AgentBuildCurrentModelConnectionSnapshotResultDto, AgentCancelRunDto,
-    AgentCopyChatPersistentStatesDto, AgentFinishRunPresentationDto, AgentListProfilesResultDto,
-    AgentListRunsDto, AgentListToolsDto, AgentLoadProfileResultDto, AgentPlanRunPruneDto,
-    AgentPreparePromptAssemblyDto, AgentProfileIdDto, AgentPruneChatPersistentStatesDto,
-    AgentPruneChatPersistentStatesResultDto, AgentReadEventsDto, AgentReadModelTurnDto,
-    AgentReadPromptAssemblyRequestDto, AgentReadRunCheckpointDto, AgentReadTaskDetailDto,
+    AgentApplyRunPruneDto, AgentCancelRunDto, AgentCopyChatPersistentStatesDto,
+    AgentFinishRunPresentationDto, AgentListProfilesResultDto, AgentListRunsDto, AgentListToolsDto,
+    AgentLoadProfileResultDto, AgentPlanRunPruneDto, AgentProfileIdDto,
+    AgentPruneChatPersistentStatesDto, AgentPruneChatPersistentStatesResultDto, AgentReadEventsDto,
+    AgentReadModelTurnDto, AgentReadRunCheckpointDto, AgentReadTaskDetailDto,
     AgentReadWorkspaceFileDto, AgentRepairProfileFileDto, AgentResolveChatCommitDto,
-    AgentResolvePersistentStateMetadataUpdateDto, AgentResolvePromptAssemblyDto,
-    AgentResolveSystemPromptDto, AgentResolveSystemPromptResultDto, AgentResumeRunDto,
-    AgentRetargetPresetRefsDto, AgentRetargetPresetRefsResultDto, AgentSaveProfileDto,
-    AgentStartRunDto, AgentSubmitGuidanceDto,
+    AgentResolvePersistentStateMetadataUpdateDto, AgentResolveSystemPromptDto,
+    AgentResolveSystemPromptResultDto, AgentResumeRunDto, AgentRetargetPresetRefsDto,
+    AgentRetargetPresetRefsResultDto, AgentSaveProfileDto, AgentStartRunDto,
+    AgentSubmitGuidanceDto,
 };
 use tt_application::errors::ApplicationError;
 use tt_application::services::agent_workspace_lifecycle_service::AgentChatWorkspaceTarget;
@@ -34,39 +30,14 @@ use tt_ports::repositories::agent_workspace_lifecycle_repository::AgentPersisten
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum AgentProfileRequest {
     ListProfiles,
-    ListTools {
-        dto: Option<AgentListToolsDto>,
-    },
-    ResolveSystemPrompt {
-        dto: AgentResolveSystemPromptDto,
-    },
-    LoadProfile {
-        dto: AgentProfileIdDto,
-    },
-    DiagnoseProfile {
-        dto: AgentProfileIdDto,
-    },
-    SaveProfile {
-        dto: Box<AgentSaveProfileDto>,
-    },
-    DeleteProfile {
-        dto: AgentProfileIdDto,
-    },
-    RepairProfileFile {
-        dto: AgentRepairProfileFileDto,
-    },
-    RetargetPresetRefs {
-        dto: AgentRetargetPresetRefsDto,
-    },
-    PreparePromptAssembly {
-        dto: Box<AgentPreparePromptAssemblyDto>,
-    },
-    BuildCurrentModelConnectionSnapshot {
-        dto: Box<AgentBuildCurrentModelConnectionSnapshotDto>,
-    },
-    ApplyCurrentModelConnectionSnapshot {
-        dto: Box<AgentApplyCurrentModelConnectionSnapshotDto>,
-    },
+    ListTools { dto: Option<AgentListToolsDto> },
+    ResolveSystemPrompt { dto: AgentResolveSystemPromptDto },
+    LoadProfile { dto: AgentProfileIdDto },
+    DiagnoseProfile { dto: AgentProfileIdDto },
+    SaveProfile { dto: Box<AgentSaveProfileDto> },
+    DeleteProfile { dto: AgentProfileIdDto },
+    RepairProfileFile { dto: AgentRepairProfileFileDto },
+    RetargetPresetRefs { dto: AgentRetargetPresetRefsDto },
 }
 
 #[derive(Deserialize)]
@@ -112,14 +83,8 @@ pub enum AgentRunRequest {
     ReadModelTurn {
         dto: AgentReadModelTurnDto,
     },
-    ReadPromptAssemblyRequest {
-        dto: AgentReadPromptAssemblyRequestDto,
-    },
     ResolveChatCommit {
         dto: AgentResolveChatCommitDto,
-    },
-    ResolvePromptAssembly {
-        dto: Box<AgentResolvePromptAssemblyDto>,
     },
     ResolvePersistentStateMetadataUpdate {
         dto: AgentResolvePersistentStateMetadataUpdateDto,
@@ -244,66 +209,6 @@ pub async fn agent_profile_handle(
                 session_profile_updated: result.session_profile_updated,
             })
         }
-        AgentProfileRequest::PreparePromptAssembly { dto } => {
-            log_command("agent_profile_handle:prepare_prompt_assembly");
-            let profile = services
-                .prompt_assembly_service
-                .resolve_profile(
-                    dto.profile_id.as_deref(),
-                    services.agent_runtime_service.tool_catalog(),
-                )
-                .await
-                .map_err(map_command_error(
-                    "Failed to resolve agent profile for prompt assembly",
-                ))?;
-            let visible_tools = services
-                .agent_runtime_service
-                .visible_model_tools(&profile)
-                .await
-                .map_err(map_command_error(
-                    "Failed to resolve agent prompt assembly tool surface",
-                ))?;
-            let result = services
-                .prompt_assembly_service
-                .prepare_frontend_prompt_assembly(
-                    *dto,
-                    profile,
-                    &visible_tools,
-                    tt_domain::models::agent::AgentInvocationExitPolicy::RunFinishAllowed,
-                )
-                .await
-                .map_err(map_command_error("Failed to prepare agent prompt assembly"))?;
-            to_json_value(result)
-        }
-        AgentProfileRequest::BuildCurrentModelConnectionSnapshot { dto } => {
-            log_command("agent_profile_handle:build_current_model_connection_snapshot");
-            let current_model_connection = services
-                .prompt_assembly_service
-                .build_current_model_connection_snapshot(
-                    &dto.settings,
-                    &dto.model,
-                    dto.secret_id.as_deref(),
-                )
-                .map_err(map_command_error(
-                    "Failed to build current model connection snapshot",
-                ))?;
-            to_json_value(AgentBuildCurrentModelConnectionSnapshotResultDto {
-                current_model_connection,
-            })
-        }
-        AgentProfileRequest::ApplyCurrentModelConnectionSnapshot { dto } => {
-            log_command("agent_profile_handle:apply_current_model_connection_snapshot");
-            let settings = services
-                .prompt_assembly_service
-                .apply_current_model_connection_snapshot(
-                    dto.settings,
-                    &dto.current_model_connection,
-                )
-                .map_err(map_command_error(
-                    "Failed to apply current model connection snapshot",
-                ))?;
-            to_json_value(AgentApplyCurrentModelConnectionSnapshotResultDto { settings })
-        }
     }
 }
 
@@ -422,29 +327,11 @@ pub async fn agent_run_handle(
             )
             .await
         }
-        AgentRunRequest::ReadPromptAssemblyRequest { dto } => {
-            run_json_command(
-                "agent_run_handle:read_prompt_assembly_request",
-                "Failed to read agent prompt assembly request",
-                services
-                    .agent_runtime_service
-                    .read_prompt_assembly_request(dto),
-            )
-            .await
-        }
         AgentRunRequest::ResolveChatCommit { dto } => {
             run_json_command(
                 "agent_run_handle:resolve_chat_commit",
                 "Failed to resolve agent chat commit",
                 services.agent_runtime_service.resolve_chat_commit(dto),
-            )
-            .await
-        }
-        AgentRunRequest::ResolvePromptAssembly { dto } => {
-            run_json_command(
-                "agent_run_handle:resolve_prompt_assembly",
-                "Failed to resolve agent prompt assembly",
-                services.agent_runtime_service.resolve_prompt_assembly(*dto),
             )
             .await
         }
@@ -558,31 +445,7 @@ async fn prune_chat_persistent_states(
 }
 
 fn collect_agent_persistent_state_ids(payload: &[Value]) -> Vec<String> {
-    let mut retained = BTreeSet::new();
-    for item in payload {
-        collect_agent_persistent_state_id_from_extra(item.get("extra"), &mut retained);
-        if let Some(swipe_info) = item.get("swipe_info").and_then(Value::as_array) {
-            for swipe in swipe_info {
-                collect_agent_persistent_state_id_from_extra(swipe.get("extra"), &mut retained);
-            }
-        }
-    }
-    retained.into_iter().collect()
-}
-
-fn collect_agent_persistent_state_id_from_extra(
-    extra: Option<&Value>,
-    retained: &mut BTreeSet<String>,
-) {
-    let Some(state_id) = extra
-        .and_then(|value| value.get("tauritavern"))
-        .and_then(|value| value.get("agent"))
-        .and_then(|value| value.get("persistStateId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return;
-    };
-    retained.insert(state_id.to_string());
+    tt_domain::models::chat_state::collect_reachable_state_ids(payload)
+        .into_iter()
+        .collect()
 }

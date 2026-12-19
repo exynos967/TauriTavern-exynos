@@ -97,10 +97,32 @@ pub fn materialize_agent_system_prompt(
             model_alias(tools, "chat.read_messages")
         ));
     }
-    if has_tool(tools, "worldinfo.read_activated") {
+    if has_tool(tools, "worldinfo.list_catalog")
+        || has_tool(tools, "worldinfo.search")
+        || has_tool(tools, "worldinfo.read_entry")
+    {
+        let mut wi_tools = Vec::new();
+        if has_tool(tools, "worldinfo.list_catalog") {
+            wi_tools.push(format!(
+                "{} (browse L0 catalog)",
+                model_alias(tools, "worldinfo.list_catalog")
+            ));
+        }
+        if has_tool(tools, "worldinfo.search") {
+            wi_tools.push(format!(
+                "{} (hybrid search returning L1 cards)",
+                model_alias(tools, "worldinfo.search")
+            ));
+        }
+        if has_tool(tools, "worldinfo.read_entry") {
+            wi_tools.push(format!(
+                "{} (read exact L2 lines by worldinfo:{{book}}#{{uid}} ref)",
+                model_alias(tools, "worldinfo.read_entry")
+            ));
+        }
         lines.push(format!(
-            "- When activated world information is relevant to this run, use {}.",
-            model_alias(tools, "worldinfo.read_activated")
+            "- For lorebook lookup beyond the prompt context, use {}.",
+            wi_tools.join(", ")
         ));
     }
     if has_tool(tools, "dice.roll") {
@@ -301,10 +323,10 @@ pub fn materialize_agent_system_prompt(
                 model_alias(tools, "workspace.read_file")
             ));
         }
-        if has_tool(tools, "worldinfo.read_activated") {
+        if has_tool(tools, "worldinfo.read_entry") {
             lines.push(format!(
                 "    ({})",
-                model_alias(tools, "worldinfo.read_activated")
+                model_alias(tools, "worldinfo.read_entry")
             ));
         }
         lines.extend([

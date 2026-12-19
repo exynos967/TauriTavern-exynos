@@ -46,6 +46,9 @@ use self::exchange::{
 
 const OPENAI_SOURCE: &str = ChatCompletionSource::OpenAi.key();
 pub(crate) const STABLE_CHAT_ID_FIELD: &str = "_tauritavern_stable_chat_id";
+pub(crate) const CACHE_SCOPE_FIELD: &str = "_tauritavern_cache_scope";
+pub(crate) const CACHE_STATIC_PREFIX_END_FIELD: &str = "_tauritavern_cache_static_prefix_end";
+pub(crate) const CACHE_HISTORY_END_FIELD: &str = "_tauritavern_cache_history_end";
 const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 const FIREWORKS_SESSION_HEADER: &str = "x-session-affinity";
 const VERTEXAI_PROMPT_CACHE_SESSION_HEADER: &str = "X-Vertex-Ai-Session-Id";
@@ -649,7 +652,7 @@ impl ChatCompletionService {
             &prepared.endpoint_path,
             &prepared.config,
             &prepared.upstream_payload,
-            hints,
+            &hints,
         )?;
         let Some(plan) = plan else {
             return Ok(());
@@ -663,6 +666,11 @@ impl ChatCompletionService {
             return Ok(());
         }
 
+        let anchors = prompt_caching::PromptCacheAnchors {
+            static_prefix_end_index: hints.static_prefix_end_index,
+            history_end_index: hints.history_end_index,
+        };
+
         match plan {
             prompt_caching_plan::PromptCachingPlan::Claude {
                 key,
@@ -673,10 +681,11 @@ impl ChatCompletionService {
                     .load_prompt_digests(key.clone())
                     .await
                     .map_err(ApplicationError::from)?;
-                let snapshot = prompt_caching::apply_claude_prompt_caching(
+                let snapshot = prompt_caching::apply_claude_prompt_caching_with_anchors(
                     &mut prepared.upstream_payload,
                     previous.as_ref(),
                     ttl,
+                    anchors,
                 );
                 prepared.prompt_digests = Some((key, snapshot));
                 prepared.config.anthropic_beta_header_mode = anthropic_beta_header_mode;
@@ -687,11 +696,13 @@ impl ChatCompletionService {
                     .load_prompt_digests(key.clone())
                     .await
                     .map_err(ApplicationError::from)?;
-                let snapshot = prompt_caching::apply_openai_compatible_claude_prompt_caching(
-                    &mut prepared.upstream_payload,
-                    previous.as_ref(),
-                    ttl,
-                );
+                let snapshot =
+                    prompt_caching::apply_openai_compatible_claude_prompt_caching_with_anchors(
+                        &mut prepared.upstream_payload,
+                        previous.as_ref(),
+                        ttl,
+                        anchors,
+                    );
                 prepared.prompt_digests = Some((key, snapshot));
             }
             prompt_caching_plan::PromptCachingPlan::VertexClaude { key, model } => {
@@ -701,10 +712,11 @@ impl ChatCompletionService {
                     .load_prompt_digests(key.clone())
                     .await
                     .map_err(ApplicationError::from)?;
-                let snapshot = prompt_caching::apply_claude_explicit_prompt_caching(
+                let snapshot = prompt_caching::apply_claude_explicit_prompt_caching_with_anchors(
                     &mut prepared.upstream_payload,
                     previous.as_ref(),
                     ttl,
+                    anchors,
                 );
                 apply_vertexai_prompt_cache_session_header(&mut prepared.config, &key);
                 prepared.prompt_digests = Some((key, snapshot));

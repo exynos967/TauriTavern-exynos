@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tt_domain::errors::DomainError;
-use tt_domain::frozen_macros::FrozenMacros;
+use tt_domain::macro_engine::MacroEngine;
 use tt_domain::models::agent::WorkspacePath;
 use tt_domain::models::agent::profile::ResolvedAgentProfile;
 use tt_domain::models::skill::SkillIndexEntry;
@@ -149,7 +149,7 @@ pub(crate) struct ScopedWorkspaceFs {
     pub(crate) policy: WorkspaceAccessPolicy,
     skill_repository: Option<Arc<dyn SkillRepository>>,
     skill_bindings: Arc<[SkillIndexEntry]>,
-    frozen_macros: Arc<FrozenMacros>,
+    macro_engine: Arc<MacroEngine>,
     text_mutation: Option<Mutex<WorkspaceTextMutation>>,
 }
 
@@ -167,7 +167,7 @@ impl ScopedWorkspaceFs {
             policy,
             skill_repository: None,
             skill_bindings: Arc::default(),
-            frozen_macros: Arc::default(),
+            macro_engine: Arc::default(),
             text_mutation: None,
         }
     }
@@ -176,11 +176,11 @@ impl ScopedWorkspaceFs {
         mut self,
         repository: Arc<dyn SkillRepository>,
         bindings: Arc<[SkillIndexEntry]>,
-        frozen_macros: Arc<FrozenMacros>,
+        macro_engine: Arc<MacroEngine>,
     ) -> Self {
         self.skill_repository = Some(repository);
         self.skill_bindings = bindings;
-        self.frozen_macros = frozen_macros;
+        self.macro_engine = macro_engine;
         self
     }
 

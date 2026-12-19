@@ -5,17 +5,19 @@ use tt_ports::workspace_fs::WorkspaceFs;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, oneshot, watch};
 
-use crate::dto::agent_dto::{AgentPromptAssemblyBrokerRequestDto, AgentToolCatalogDiagnosticDto};
+use crate::dto::agent_dto::AgentToolCatalogDiagnosticDto;
 use crate::errors::ApplicationError;
 use crate::services::agent_model_gateway::AgentModelGateway;
 use crate::services::agent_profile_service::{
     AgentProfileResolveInput, AgentProfileService, materialize_agent_system_prompt,
 };
 use crate::services::agent_tools::{AgentToolDispatcher, BuiltinAgentToolRegistry};
+use crate::services::chat_state_service::ChatStateService;
+use crate::services::context_compiler_service::ContextCompilerService;
 use crate::services::llm_connection_service::LlmConnectionService;
 use crate::services::mcp_service::McpService;
-use crate::services::prompt_assembly_service::PromptAssemblyService;
 use crate::services::skill_service::SkillService;
+use crate::services::world_info_engine_service::WorldInfoEngineService;
 use tt_domain::models::agent::profile::ResolvedAgentProfile;
 use tt_domain::models::agent::{
     AgentInvocation, AgentInvocationExitPolicy, AgentModelRequest, AgentModelTool,
@@ -48,7 +50,6 @@ mod model_response_store;
 mod model_retry;
 mod model_stream_projection;
 mod model_turn_display;
-mod prompt_assembly;
 mod prompt_snapshot;
 mod revision;
 mod scheduler;
@@ -80,18 +81,17 @@ pub(super) struct PendingHostRequestLabels {
     pub(super) item_noun: &'static str,
 }
 
-pub(super) struct PendingHostRequest<T, P = ()> {
+pub(super) struct PendingHostRequest<T> {
     run_id: String,
-    payload: P,
     sender: oneshot::Sender<Result<T, String>>,
 }
 
-pub(super) struct PendingHostRequestMap<T, P = ()> {
+pub(super) struct PendingHostRequestMap<T> {
     labels: PendingHostRequestLabels,
-    entries: RwLock<HashMap<String, PendingHostRequest<T, P>>>,
+    entries: RwLock<HashMap<String, PendingHostRequest<T>>>,
 }
 
-impl<T, P> PendingHostRequestMap<T, P> {
+impl<T> PendingHostRequestMap<T> {
     fn new(labels: PendingHostRequestLabels) -> Self {
         Self {
             labels,
@@ -103,17 +103,13 @@ impl<T, P> PendingHostRequestMap<T, P> {
         &self,
         id: &str,
         run_id: String,
-        payload: P,
     ) -> Result<oneshot::Receiver<Result<T, String>>, ApplicationError> {
         let (sender, receiver) = oneshot::channel();
-        let previous = self.entries.write().await.insert(
-            id.to_string(),
-            PendingHostRequest {
-                run_id,
-                payload,
-                sender,
-            },
-        );
+        let previous = self
+            .entries
+            .write()
+            .await
+            .insert(id.to_string(), PendingHostRequest { run_id, sender });
         if previous.is_some() {
             return Err(ApplicationError::InternalError(format!(
                 "agent.{}_id_collision: duplicate {} id `{id}`",
@@ -188,40 +184,8 @@ impl<T, P> PendingHostRequestMap<T, P> {
     }
 }
 
-impl<T, P: Clone> PendingHostRequestMap<T, P> {
-    pub(super) async fn read_payload(
-        &self,
-        run_id: &str,
-        id: &str,
-    ) -> Result<Option<P>, ApplicationError> {
-        let run_id = run_id.trim();
-        let id = id.trim();
-        if run_id.is_empty() || id.is_empty() {
-            return Err(ApplicationError::ValidationError(format!(
-                "agent.{}_request_read_invalid: runId and {} are required",
-                self.labels.error_prefix, self.labels.id_field
-            )));
-        }
-        let entries = self.entries.read().await;
-        let Some(pending) = entries.get(id) else {
-            return Ok(None);
-        };
-        if pending.run_id != run_id {
-            return Err(self.run_mismatch_error(id));
-        }
-        Ok(Some(pending.payload.clone()))
-    }
-}
-
 pub(super) struct HostChatCommitResult {
     pub(super) message_id: Option<String>,
-}
-
-pub(super) struct HostPromptAssemblyResult {
-    pub(super) prompt_snapshot: serde_json::Value,
-    pub(super) frozen_run_input_snapshot: Option<serde_json::Value>,
-    pub(super) generation_intent: Option<serde_json::Value>,
-    pub(super) assembly: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -239,6 +203,10 @@ struct PreparedInvocation {
     #[serde(default)]
     accepts_images: bool,
     effective_skills: Vec<SkillIndexEntry>,
+    #[serde(default)]
+    active_world_books: Vec<String>,
+    #[serde(default)]
+    activated_worldinfo_refs: Vec<String>,
     #[serde(skip)]
     session: Option<session_context::SessionInvocation>,
 }
@@ -268,7 +236,9 @@ pub struct AgentRuntimeService {
     model_gateway: Arc<dyn AgentModelGateway>,
     profile_service: Arc<AgentProfileService>,
     llm_connection_service: Arc<LlmConnectionService>,
-    prompt_assembly_service: Arc<PromptAssemblyService>,
+    context_compiler: Arc<ContextCompilerService>,
+    #[allow(dead_code)]
+    chat_state_service: Arc<ChatStateService>,
     skill_service: Arc<SkillService>,
     mcp_service: Arc<McpService>,
     extension_tools: Arc<dyn tt_ports::extension_tools::ExtensionTools>,
@@ -279,8 +249,6 @@ pub struct AgentRuntimeService {
     active_runs: RwLock<HashMap<String, Arc<ActiveRunHandle>>>,
     run_lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     active_chat_commits: PendingHostRequestMap<HostChatCommitResult>,
-    active_prompt_assemblies:
-        PendingHostRequestMap<HostPromptAssemblyResult, AgentPromptAssemblyBrokerRequestDto>,
     active_persistent_state_metadata_updates: PendingHostRequestMap<()>,
 }
 
@@ -299,7 +267,9 @@ impl AgentRuntimeService {
         model_gateway: Arc<dyn AgentModelGateway>,
         profile_service: Arc<AgentProfileService>,
         llm_connection_service: Arc<LlmConnectionService>,
-        prompt_assembly_service: Arc<PromptAssemblyService>,
+        context_compiler: Arc<ContextCompilerService>,
+        world_info_engine: Arc<WorldInfoEngineService>,
+        chat_state_service: Arc<ChatStateService>,
         mcp_service: Arc<McpService>,
         workspace_shell: Arc<dyn WorkspaceShell>,
         extension_tools: Arc<dyn tt_ports::extension_tools::ExtensionTools>,
@@ -312,6 +282,7 @@ impl AgentRuntimeService {
             chat_repository.clone(),
             group_chat_repository.clone(),
             skill_service.clone(),
+            world_info_engine,
             workspace_shell,
         );
         Self {
@@ -323,7 +294,8 @@ impl AgentRuntimeService {
             model_gateway,
             profile_service,
             llm_connection_service,
-            prompt_assembly_service,
+            context_compiler,
+            chat_state_service,
             skill_service,
             mcp_service,
             extension_tools,
@@ -337,11 +309,6 @@ impl AgentRuntimeService {
                 error_prefix: "chat_commit",
                 id_field: "commitId",
                 item_noun: "commit",
-            }),
-            active_prompt_assemblies: PendingHostRequestMap::new(PendingHostRequestLabels {
-                error_prefix: "prompt_assembly",
-                id_field: "assemblyId",
-                item_noun: "assembly",
             }),
             active_persistent_state_metadata_updates: PendingHostRequestMap::new(
                 PendingHostRequestLabels {

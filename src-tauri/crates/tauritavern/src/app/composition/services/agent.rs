@@ -10,11 +10,13 @@ use tt_application::services::agent_workspace_lifecycle_service::{
     AgentRunActivity, AgentWorkspaceLifecycleService,
 };
 use tt_application::services::chat_completion_service::ChatCompletionService;
+use tt_application::services::chat_state_service::ChatStateService;
+use tt_application::services::context_compiler_service::ContextCompilerService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
-use tt_application::services::prompt_assembly_service::PromptAssemblyService;
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::tokenization_service::TokenizationService;
+use tt_application::services::world_info_engine_service::WorldInfoEngineService;
 use tt_ports::extension_tools::ExtensionTools;
 use tt_ports::workspace_shell::WorkspaceShell;
 
@@ -23,7 +25,6 @@ use super::super::repositories::AppRepositories;
 pub(super) struct AgentServices {
     pub(super) agent_profile_service: Arc<AgentProfileService>,
     pub(super) agent_profile_diagnostic_service: Arc<AgentProfileDiagnosticService>,
-    pub(super) prompt_assembly_service: Arc<PromptAssemblyService>,
     pub(super) agent_run_history_service: Arc<AgentRunHistoryService>,
     pub(super) agent_run_retention_automation_service: Arc<AgentRunRetentionAutomationService>,
     pub(super) agent_runtime_service: Arc<AgentRuntimeService>,
@@ -34,6 +35,9 @@ pub(super) struct AgentDependencies {
     pub(super) skill_service: Arc<SkillService>,
     pub(super) chat_completion_service: Arc<ChatCompletionService>,
     pub(super) llm_connection_service: Arc<LlmConnectionService>,
+    pub(super) context_compiler_service: Arc<ContextCompilerService>,
+    pub(super) world_info_engine_service: Arc<WorldInfoEngineService>,
+    pub(super) chat_state_service: Arc<ChatStateService>,
     pub(super) mcp_service: Arc<McpService>,
     pub(super) tokenization_service: Arc<TokenizationService>,
     pub(super) workspace_shell: Arc<dyn WorkspaceShell>,
@@ -49,6 +53,9 @@ pub(super) fn build(
         skill_service,
         chat_completion_service,
         llm_connection_service,
+        context_compiler_service,
+        world_info_engine_service,
+        chat_state_service,
         mcp_service,
         tokenization_service,
         workspace_shell,
@@ -65,11 +72,6 @@ pub(super) fn build(
         repositories.preset_repository.clone(),
         llm_connection_service.clone(),
     ));
-    let prompt_assembly_service = Arc::new(PromptAssemblyService::new(
-        agent_profile_service.clone(),
-        repositories.preset_repository.clone(),
-        llm_connection_service.clone(),
-    ));
     let agent_runtime_service = Arc::new(AgentRuntimeService::new(
         repositories.agent_run_repository.clone(),
         repositories.agent_session_repository.clone(),
@@ -82,7 +84,9 @@ pub(super) fn build(
         )),
         agent_profile_service.clone(),
         llm_connection_service,
-        prompt_assembly_service.clone(),
+        context_compiler_service,
+        world_info_engine_service,
+        chat_state_service,
         mcp_service,
         workspace_shell,
         extension_tools,
@@ -108,7 +112,6 @@ pub(super) fn build(
     AgentServices {
         agent_profile_service,
         agent_profile_diagnostic_service,
-        prompt_assembly_service,
         agent_run_history_service,
         agent_run_retention_automation_service,
         agent_runtime_service,

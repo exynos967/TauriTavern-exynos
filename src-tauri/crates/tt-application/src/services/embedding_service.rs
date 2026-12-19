@@ -1,0 +1,709 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::Value;
+use url::Url;
+
+use crate::dto::vector_dto::VectorRouteRequestDto;
+use crate::errors::ApplicationError;
+use crate::services::openrouter;
+use tt_domain::ios_policy::{
+    AllowlistMode, AllowlistSetting, IosPolicyActivationReport, IosPolicyScope,
+};
+use tt_domain::models::chat_completion_source::ChatCompletionSource;
+use tt_domain::models::endpoint_url::HostLabel;
+use tt_domain::models::secret::SecretKeys;
+use tt_domain::models::siliconflow::SiliconFlowEndpoint;
+use tt_domain::models::vertex_ai::VertexAiSettings;
+use tt_domain::models::workers_ai::WorkersAiAccount;
+use tt_ports::repositories::secret_repository::SecretRepository;
+use tt_ports::repositories::vector_repository::{
+    LocalEmbeddingModel, LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingCatalog,
+    RemoteEmbeddingProtocol, RemoteEmbeddingRepository, RemoteEmbeddingRequest, VectorScope,
+};
+
+const EMBEDDING_BATCH_SIZE: usize = 10;
+
+/// Shared multi-source embedding service used by both ST Vector Storage (`VectorService`)
+/// and the Rust WorldInfo Hybrid Engine (`WorldInfoEngineService`).
+///
+/// Holds a single `LocalEmbeddingRepository` singleton (preventing duplicate Candle model
+/// weights in RAM), performs multi-source routing, batching, iOS allowlist checks, and L2
+/// normalization so dot-product similarity in redb equals exact cosine similarity.
+pub struct EmbeddingService {
+    remote_embedding_repository: Arc<dyn RemoteEmbeddingRepository>,
+    local_embedding_repository: Arc<dyn LocalEmbeddingRepository>,
+    secret_repository: Arc<dyn SecretRepository>,
+    ios_policy: IosPolicyActivationReport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorSource {
+    Transformers,
+    Mistral,
+    OpenAi,
+    Extras,
+    Palm,
+    TogetherAi,
+    NomicAi,
+    Cohere,
+    Ollama,
+    LlamaCpp,
+    Vllm,
+    WebLlm,
+    KoboldCpp,
+    VertexAi,
+    ElectronHub,
+    OpenRouter,
+    Chutes,
+    NanoGpt,
+    SiliconFlow,
+    WorkersAi,
+}
+
+impl VectorSource {
+    pub fn parse(value: &str) -> Result<Self, ApplicationError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "transformers" => Ok(Self::Transformers),
+            "mistral" => Ok(Self::Mistral),
+            "openai" => Ok(Self::OpenAi),
+            "extras" => Ok(Self::Extras),
+            "palm" => Ok(Self::Palm),
+            "togetherai" => Ok(Self::TogetherAi),
+            "nomicai" => Ok(Self::NomicAi),
+            "cohere" => Ok(Self::Cohere),
+            "ollama" => Ok(Self::Ollama),
+            "llamacpp" => Ok(Self::LlamaCpp),
+            "vllm" => Ok(Self::Vllm),
+            "webllm" => Ok(Self::WebLlm),
+            "koboldcpp" => Ok(Self::KoboldCpp),
+            "vertexai" => Ok(Self::VertexAi),
+            "electronhub" => Ok(Self::ElectronHub),
+            "openrouter" => Ok(Self::OpenRouter),
+            "chutes" => Ok(Self::Chutes),
+            "nanogpt" => Ok(Self::NanoGpt),
+            "siliconflow" => Ok(Self::SiliconFlow),
+            "workers_ai" => Ok(Self::WorkersAi),
+            other => Err(ApplicationError::ValidationError(format!(
+                "Unknown vector source: {other}"
+            ))),
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Transformers => "transformers",
+            Self::Mistral => "mistral",
+            Self::OpenAi => "openai",
+            Self::Extras => "extras",
+            Self::Palm => "palm",
+            Self::TogetherAi => "togetherai",
+            Self::NomicAi => "nomicai",
+            Self::Cohere => "cohere",
+            Self::Ollama => "ollama",
+            Self::LlamaCpp => "llamacpp",
+            Self::Vllm => "vllm",
+            Self::WebLlm => "webllm",
+            Self::KoboldCpp => "koboldcpp",
+            Self::VertexAi => "vertexai",
+            Self::ElectronHub => "electronhub",
+            Self::OpenRouter => "openrouter",
+            Self::Chutes => "chutes",
+            Self::NanoGpt => "nanogpt",
+            Self::SiliconFlow => "siliconflow",
+            Self::WorkersAi => "workers_ai",
+        }
+    }
+
+    pub const fn policy_source(self) -> Option<ChatCompletionSource> {
+        match self {
+            Self::OpenAi => Some(ChatCompletionSource::OpenAi),
+            Self::Palm => Some(ChatCompletionSource::Makersuite),
+            Self::VertexAi => Some(ChatCompletionSource::VertexAi),
+            Self::Cohere => Some(ChatCompletionSource::Cohere),
+            Self::OpenRouter => Some(ChatCompletionSource::OpenRouter),
+            Self::Chutes => Some(ChatCompletionSource::Chutes),
+            Self::NanoGpt => Some(ChatCompletionSource::NanoGpt),
+            Self::SiliconFlow => Some(ChatCompletionSource::SiliconFlow),
+            Self::WorkersAi => Some(ChatCompletionSource::WorkersAi),
+            Self::ElectronHub => Some(ChatCompletionSource::ElectronHub),
+            Self::Mistral => Some(ChatCompletionSource::MistralAi),
+            Self::Extras | Self::Ollama | Self::LlamaCpp | Self::Vllm | Self::KoboldCpp => {
+                Some(ChatCompletionSource::Custom)
+            }
+            Self::Transformers | Self::TogetherAi | Self::NomicAi | Self::WebLlm => None,
+        }
+    }
+
+    pub const fn uses_custom_endpoint(self) -> bool {
+        matches!(
+            self,
+            Self::Extras | Self::Ollama | Self::LlamaCpp | Self::Vllm | Self::KoboldCpp
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EmbeddingSourceContext {
+    pub source: VectorSource,
+    pub model: String,
+    pub profile: String,
+    pub local_model: Option<LocalEmbeddingModel>,
+}
+
+impl EmbeddingSourceContext {
+    pub fn local_default(model: LocalEmbeddingModel) -> Self {
+        Self {
+            source: VectorSource::Transformers,
+            model: model.id().to_string(),
+            profile: format!("model={}\nendpoint=", model.profile()),
+            local_model: Some(model),
+        }
+    }
+
+    pub fn from_request(request: &VectorRouteRequestDto) -> Result<Self, ApplicationError> {
+        let source = VectorSource::parse(&request.source)?;
+        let local_model = if source == VectorSource::Transformers {
+            let requested = request.model.trim();
+            Some(if requested.is_empty() {
+                LocalEmbeddingModel::default()
+            } else {
+                LocalEmbeddingModel::from_id(requested).ok_or_else(|| {
+                    let supported = LocalEmbeddingModel::SUPPORTED
+                        .map(LocalEmbeddingModel::id)
+                        .join(", ");
+                    ApplicationError::ValidationError(format!(
+                        "Unsupported local embedding model: {requested}. Supported models: {supported}"
+                    ))
+                })?
+            })
+        } else {
+            None
+        };
+        let model = local_model
+            .map(|model| model.id().to_string())
+            .unwrap_or_else(|| source_model(source, &request.model));
+        if source == VectorSource::KoboldCpp {
+            required_value(&model, "model")?;
+        }
+        let endpoint = if source.uses_custom_endpoint() {
+            custom_endpoint(source, request)?
+                .trim()
+                .trim_end_matches('/')
+        } else {
+            ""
+        };
+        let embedding_profile = local_model
+            .map(LocalEmbeddingModel::profile)
+            .unwrap_or(&model);
+        let profile = format!("model={embedding_profile}\nendpoint={endpoint}");
+        Ok(Self {
+            source,
+            model,
+            profile,
+            local_model,
+        })
+    }
+
+    pub fn scope(&self, collection_id: &str) -> VectorScope {
+        VectorScope {
+            collection_id: collection_id.to_string(),
+            source: self.source.key().to_string(),
+            profile: self.profile.clone(),
+        }
+    }
+}
+
+impl EmbeddingService {
+    pub fn new(
+        remote_embedding_repository: Arc<dyn RemoteEmbeddingRepository>,
+        local_embedding_repository: Arc<dyn LocalEmbeddingRepository>,
+        secret_repository: Arc<dyn SecretRepository>,
+        ios_policy: IosPolicyActivationReport,
+    ) -> Self {
+        Self {
+            remote_embedding_repository,
+            local_embedding_repository,
+            secret_repository,
+            ios_policy,
+        }
+    }
+
+    pub fn resolve_user_endpoint(
+        &self,
+        source: VectorSource,
+        request: &VectorRouteRequestDto,
+    ) -> Result<Option<Url>, ApplicationError> {
+        if !source.uses_custom_endpoint() {
+            return Ok(None);
+        }
+        self.ensure_remote_source_allowed(source)?;
+        let endpoint = custom_endpoint(source, request)?;
+        Url::parse(endpoint).map(Some).map_err(|error| {
+            ApplicationError::ValidationError(format!("Invalid server URL {endpoint:?}: {error}"))
+        })
+    }
+
+    /// Embeds texts using the local Candle embedding model and applies L2 normalization.
+    pub async fn embed_local(
+        &self,
+        model: LocalEmbeddingModel,
+        texts: Vec<String>,
+        is_query: bool,
+    ) -> Result<Vec<Vec<f32>>, ApplicationError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let expected_count = texts.len();
+        let raw = self
+            .local_embedding_repository
+            .embed(LocalEmbeddingRequest {
+                model,
+                texts,
+                is_query,
+            })
+            .await?;
+        normalize_embeddings(raw, expected_count)
+    }
+
+    /// Embeds texts for any configured vector source (local, precomputed, or remote) with
+    /// batching and L2 normalization.
+    pub async fn embed_for_request(
+        &self,
+        context: &EmbeddingSourceContext,
+        request: &VectorRouteRequestDto,
+        texts: Vec<String>,
+        is_query: bool,
+    ) -> Result<Vec<Vec<f32>>, ApplicationError> {
+        let expected_count = texts.len();
+        let embeddings = match context.source {
+            VectorSource::Transformers => {
+                self.local_embedding_repository
+                    .embed(LocalEmbeddingRequest {
+                        model: context
+                            .local_model
+                            .expect("transformers source has a local embedding model"),
+                        texts,
+                        is_query,
+                    })
+                    .await?
+            }
+            VectorSource::WebLlm => precomputed_embeddings(&request.embeddings, &texts)?,
+            VectorSource::KoboldCpp if !request.embeddings.is_empty() => {
+                precomputed_embeddings(&request.embeddings, &texts)?
+            }
+            VectorSource::KoboldCpp => {
+                return Err(ApplicationError::ValidationError(
+                    "KoboldCpp embeddings and reported model are required".to_string(),
+                ));
+            }
+            _ => {
+                self.ensure_remote_source_allowed(context.source)?;
+                let protocol = self.remote_protocol(context, request).await?;
+                let mut embeddings = Vec::with_capacity(texts.len());
+                for batch in texts.chunks(EMBEDDING_BATCH_SIZE) {
+                    embeddings.extend(
+                        self.remote_embedding_repository
+                            .embed(RemoteEmbeddingRequest {
+                                protocol: protocol.clone(),
+                                texts: batch.to_vec(),
+                                is_query,
+                            })
+                            .await?
+                            .embeddings,
+                    );
+                }
+                embeddings
+            }
+        };
+
+        normalize_embeddings(embeddings, expected_count)
+    }
+
+    pub async fn koboldcpp_embed_raw(
+        &self,
+        request: &VectorRouteRequestDto,
+        texts: Vec<String>,
+    ) -> Result<(Vec<Vec<f32>>, String), ApplicationError> {
+        let context = EmbeddingSourceContext {
+            source: VectorSource::KoboldCpp,
+            model: String::new(),
+            profile: String::new(),
+            local_model: None,
+        };
+        self.ensure_remote_source_allowed(context.source)?;
+        let batch = self
+            .remote_embedding_repository
+            .embed(RemoteEmbeddingRequest {
+                protocol: self.remote_protocol(&context, request).await?,
+                texts,
+                is_query: request.is_query,
+            })
+            .await?;
+        let model = batch.reported_model.ok_or_else(|| {
+            ApplicationError::InternalError(
+                "KoboldCpp embedding response omitted its model".to_string(),
+            )
+        })?;
+        Ok((batch.embeddings, model))
+    }
+
+    pub async fn list_remote_models(
+        &self,
+        request: &VectorRouteRequestDto,
+    ) -> Result<Vec<Value>, ApplicationError> {
+        let source = VectorSource::parse(&request.source)?;
+        self.ensure_remote_source_allowed(source)?;
+        let catalog = match source {
+            VectorSource::OpenRouter => RemoteEmbeddingCatalog::OpenRouter,
+            VectorSource::NanoGpt => RemoteEmbeddingCatalog::NanoGpt {
+                api_key: self.required_secret(SecretKeys::NANOGPT, "NanoGPT").await?,
+            },
+            VectorSource::Chutes => RemoteEmbeddingCatalog::Chutes {
+                api_key: self.required_secret(SecretKeys::CHUTES, "Chutes").await?,
+            },
+            VectorSource::SiliconFlow => RemoteEmbeddingCatalog::SiliconFlow {
+                api_key: self
+                    .required_secret(SecretKeys::SILICONFLOW, "SiliconFlow")
+                    .await?,
+                endpoint: SiliconFlowEndpoint::parse(&request.siliconflow_endpoint)?,
+            },
+            VectorSource::WorkersAi => RemoteEmbeddingCatalog::WorkersAi {
+                api_key: self
+                    .required_secret(SecretKeys::WORKERS_AI, "Cloudflare Workers AI")
+                    .await?,
+                account: WorkersAiAccount::parse(&request.workers_ai_account_id)?,
+            },
+            other => {
+                return Err(ApplicationError::ValidationError(format!(
+                    "Vector source {} does not list embedding models",
+                    other.key()
+                )));
+            }
+        };
+        Ok(self
+            .remote_embedding_repository
+            .list_models(catalog)
+            .await?)
+    }
+
+    async fn remote_protocol(
+        &self,
+        context: &EmbeddingSourceContext,
+        request: &VectorRouteRequestDto,
+    ) -> Result<RemoteEmbeddingProtocol, ApplicationError> {
+        let protocol = match context.source {
+            VectorSource::TogetherAi => openai_protocol(
+                "Together AI",
+                "https://api.together.xyz/v1",
+                self.required_secret(SecretKeys::TOGETHERAI, "Together AI")
+                    .await?,
+                &context.model,
+            ),
+            VectorSource::Mistral => openai_protocol(
+                "Mistral AI",
+                "https://api.mistral.ai/v1",
+                self.required_secret(SecretKeys::MISTRALAI, "Mistral AI")
+                    .await?,
+                &context.model,
+            ),
+            VectorSource::OpenAi => openai_protocol(
+                "OpenAI",
+                "https://api.openai.com/v1",
+                self.required_secret(SecretKeys::OPENAI, "OpenAI").await?,
+                &context.model,
+            ),
+            VectorSource::ElectronHub => openai_protocol(
+                "ElectronHub",
+                "https://api.electronhub.ai/v1",
+                self.required_secret(SecretKeys::ELECTRONHUB, "ElectronHub")
+                    .await?,
+                &context.model,
+            ),
+            VectorSource::OpenRouter => RemoteEmbeddingProtocol::OpenAi {
+                provider: "OpenRouter".to_string(),
+                base_url: "https://openrouter.ai/api/v1".to_string(),
+                api_key: self
+                    .required_secret(SecretKeys::OPENROUTER, "OpenRouter")
+                    .await?,
+                model: context.model.clone(),
+                omit_model: false,
+                headers: openrouter::attribution_headers(),
+            },
+            VectorSource::Chutes => RemoteEmbeddingProtocol::OpenAi {
+                provider: "Chutes".to_string(),
+                base_url: format!(
+                    "https://{}.chutes.ai/v1",
+                    HostLabel::parse("Chutes model", &context.model)?
+                ),
+                api_key: self.required_secret(SecretKeys::CHUTES, "Chutes").await?,
+                model: context.model.clone(),
+                omit_model: true,
+                headers: HashMap::new(),
+            },
+            VectorSource::NanoGpt => openai_protocol(
+                "NanoGPT",
+                "https://nano-gpt.com/api/v1",
+                self.required_secret(SecretKeys::NANOGPT, "NanoGPT").await?,
+                &context.model,
+            ),
+            VectorSource::SiliconFlow => openai_protocol(
+                "SiliconFlow",
+                SiliconFlowEndpoint::parse(&request.siliconflow_endpoint)?.base_url(),
+                self.required_secret(SecretKeys::SILICONFLOW, "SiliconFlow")
+                    .await?,
+                &context.model,
+            ),
+            VectorSource::WorkersAi => openai_protocol(
+                "Cloudflare Workers AI",
+                WorkersAiAccount::parse(&request.workers_ai_account_id)?
+                    .openai_base_url()?
+                    .as_str(),
+                self.required_secret(SecretKeys::WORKERS_AI, "Cloudflare Workers AI")
+                    .await?,
+                &context.model,
+            ),
+            VectorSource::NomicAi => RemoteEmbeddingProtocol::Nomic {
+                api_key: self
+                    .required_secret(SecretKeys::NOMICAI, "Nomic AI")
+                    .await?,
+            },
+            VectorSource::Cohere => RemoteEmbeddingProtocol::Cohere {
+                api_key: self.required_secret(SecretKeys::COHERE, "Cohere").await?,
+                model: context.model.clone(),
+            },
+            VectorSource::Extras => RemoteEmbeddingProtocol::Extras {
+                base_url: custom_endpoint(context.source, request)?.to_string(),
+                api_key: non_empty(&request.extras_key),
+            },
+            VectorSource::Palm => RemoteEmbeddingProtocol::GoogleAiStudio {
+                api_key: self
+                    .required_secret(SecretKeys::MAKERSUITE, "Google AI Studio")
+                    .await?,
+                model: context.model.clone(),
+            },
+            VectorSource::VertexAi => {
+                let settings = VertexAiSettings::parse(
+                    &request.vertexai_auth_mode,
+                    &request.vertexai_region,
+                    &request.vertexai_express_project_id,
+                )?;
+                let credential = self
+                    .required_secret(settings.auth_mode().secret_key(), "Google Vertex AI")
+                    .await?;
+                RemoteEmbeddingProtocol::VertexAi {
+                    model: context.model.clone(),
+                    connection: settings.connect(credential)?,
+                }
+            }
+            VectorSource::Ollama => RemoteEmbeddingProtocol::Ollama {
+                base_url: custom_endpoint(context.source, request)?.to_string(),
+                model: required_value(&context.model, "model")?.to_string(),
+                keep: request.keep,
+            },
+            VectorSource::LlamaCpp => RemoteEmbeddingProtocol::LlamaCpp {
+                base_url: custom_endpoint(context.source, request)?.to_string(),
+                api_key: self.optional_secret(SecretKeys::LLAMACPP).await?,
+            },
+            VectorSource::Vllm => RemoteEmbeddingProtocol::Vllm {
+                base_url: custom_endpoint(context.source, request)?.to_string(),
+                api_key: self.optional_secret(SecretKeys::VLLM).await?,
+                model: required_value(&context.model, "model")?.to_string(),
+            },
+            VectorSource::KoboldCpp => RemoteEmbeddingProtocol::KoboldCpp {
+                base_url: custom_endpoint(context.source, request)?.to_string(),
+                api_key: self.optional_secret(SecretKeys::KOBOLDCPP).await?,
+            },
+            VectorSource::Transformers | VectorSource::WebLlm => {
+                return Err(ApplicationError::InternalError(
+                    "Local embedding source reached remote transport".to_string(),
+                ));
+            }
+        };
+        Ok(protocol)
+    }
+
+    pub fn ensure_remote_source_allowed(
+        &self,
+        source: VectorSource,
+    ) -> Result<(), ApplicationError> {
+        if self.ios_policy.scope != IosPolicyScope::Ios {
+            return Ok(());
+        }
+
+        let llm = &self.ios_policy.capabilities.llm;
+        let allowed = match source.policy_source() {
+            Some(chat_source) => llm.allows_chat_completion_source(chat_source),
+            None => matches!(
+                llm.chat_completion_sources.allowlist,
+                AllowlistSetting::Mode(AllowlistMode::All)
+            ),
+        };
+        if allowed {
+            return Ok(());
+        }
+
+        Err(ApplicationError::PermissionDenied(format!(
+            "iOS policy disabled vector source: {}",
+            source.key()
+        )))
+    }
+
+    async fn required_secret(&self, key: &str, provider: &str) -> Result<String, ApplicationError> {
+        self.optional_secret(key).await?.ok_or_else(|| {
+            ApplicationError::ValidationError(format!(
+                "{provider} API key is missing. Please configure {key}."
+            ))
+        })
+    }
+
+    async fn optional_secret(&self, key: &str) -> Result<Option<String>, ApplicationError> {
+        Ok(self
+            .secret_repository
+            .read_secret(key, None)
+            .await?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()))
+    }
+}
+
+pub fn normalize_embeddings(
+    mut embeddings: Vec<Vec<f32>>,
+    expected_count: usize,
+) -> Result<Vec<Vec<f32>>, ApplicationError> {
+    if embeddings.len() != expected_count {
+        return Err(ApplicationError::InternalError(format!(
+            "Embedding provider returned {} vectors for {expected_count} inputs",
+            embeddings.len()
+        )));
+    }
+
+    let mut dimension = None;
+    for embedding in &mut embeddings {
+        if embedding.is_empty() {
+            return Err(ApplicationError::ValidationError(
+                "Embedding must not be empty".to_string(),
+            ));
+        }
+        if embedding.iter().any(|value| !value.is_finite()) {
+            return Err(ApplicationError::ValidationError(
+                "Embedding contains a non-finite value".to_string(),
+            ));
+        }
+        if let Some(dimension) = dimension {
+            if embedding.len() != dimension {
+                return Err(ApplicationError::ValidationError(
+                    "Embedding batch contains mixed dimensions".to_string(),
+                ));
+            }
+        } else {
+            dimension = Some(embedding.len());
+        }
+
+        let norm = embedding
+            .iter()
+            .map(|value| f64::from(*value).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if norm <= f64::EPSILON {
+            return Err(ApplicationError::ValidationError(
+                "Embedding must not be a zero vector".to_string(),
+            ));
+        }
+        for value in embedding {
+            *value = (f64::from(*value) / norm) as f32;
+        }
+    }
+    Ok(embeddings)
+}
+
+fn openai_protocol(
+    provider: &str,
+    base_url: &str,
+    api_key: String,
+    model: &str,
+) -> RemoteEmbeddingProtocol {
+    RemoteEmbeddingProtocol::OpenAi {
+        provider: provider.to_string(),
+        base_url: base_url.to_string(),
+        api_key,
+        model: model.to_string(),
+        omit_model: false,
+        headers: HashMap::new(),
+    }
+}
+
+fn source_model(source: VectorSource, requested: &str) -> String {
+    match source {
+        VectorSource::Mistral => return "mistral-embed".to_string(),
+        VectorSource::NomicAi => return "nomic-embed-text-v1.5".to_string(),
+        _ => {}
+    }
+    let requested = requested.trim();
+    if !requested.is_empty() {
+        return requested.to_string();
+    }
+    match source {
+        VectorSource::OpenAi => "text-embedding-ada-002",
+        VectorSource::Palm | VectorSource::VertexAi => "text-embedding-005",
+        VectorSource::TogetherAi => "togethercomputer/m2-bert-80M-32k-retrieval",
+        VectorSource::Cohere => "embed-english-v3.0",
+        VectorSource::Ollama => "mxbai-embed-large",
+        VectorSource::ElectronHub => "text-embedding-3-small",
+        VectorSource::OpenRouter => "openai/text-embedding-3-large",
+        VectorSource::Chutes => "chutes-qwen-qwen3-embedding-8b",
+        VectorSource::NanoGpt => "text-embedding-3-small",
+        VectorSource::SiliconFlow => "Qwen/Qwen3-Embedding-0.6B",
+        VectorSource::WorkersAi => "@cf/baai/bge-m3",
+        VectorSource::Extras
+        | VectorSource::KoboldCpp
+        | VectorSource::Transformers
+        | VectorSource::Mistral
+        | VectorSource::NomicAi
+        | VectorSource::LlamaCpp
+        | VectorSource::Vllm
+        | VectorSource::WebLlm => "",
+    }
+    .to_string()
+}
+
+fn precomputed_embeddings(
+    embeddings: &HashMap<String, Vec<f32>>,
+    texts: &[String],
+) -> Result<Vec<Vec<f32>>, ApplicationError> {
+    texts
+        .iter()
+        .map(|text| {
+            embeddings.get(text).cloned().ok_or_else(|| {
+                ApplicationError::ValidationError(
+                    "Precomputed embedding is missing for a requested text".to_string(),
+                )
+            })
+        })
+        .collect()
+}
+
+fn custom_endpoint(
+    source: VectorSource,
+    request: &VectorRouteRequestDto,
+) -> Result<&str, ApplicationError> {
+    match source {
+        VectorSource::Extras => required_value(&request.extras_url, "extrasUrl"),
+        _ => required_value(&request.api_url, "apiUrl"),
+    }
+}
+
+fn required_value<'a>(value: &'a str, field: &str) -> Result<&'a str, ApplicationError> {
+    if value.trim().is_empty() {
+        Err(ApplicationError::ValidationError(format!(
+            "{field} is required"
+        )))
+    } else {
+        Ok(value)
+    }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}

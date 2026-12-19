@@ -11,7 +11,7 @@ use super::{
 use crate::services::agent_tools::common::{ToolStepError, ensure_only_args};
 use crate::services::agent_tools::dispatcher::AgentToolEffect;
 use tt_domain::errors::DomainError;
-use tt_domain::frozen_macros::{FrozenMacros, MAX_EXPANDED_TEXT_BYTES};
+use tt_domain::macro_engine::{MAX_EXPANDED_TEXT_BYTES, MacroEngine};
 use tt_domain::models::agent::{AgentChatRef, AgentToolResult};
 use tt_domain::models::tool::ToolInvocation;
 use tt_domain::text_lines::TextLineSelection;
@@ -68,7 +68,7 @@ pub(in crate::services::agent_tools) async fn read_messages(
     run_id: &str,
     call: &ToolInvocation,
     args: &Map<String, Value>,
-    macros: &FrozenMacros,
+    macros: &MacroEngine,
 ) -> Result<(AgentToolResult, AgentToolEffect), ToolStepError> {
     ensure_only_args(args, &["messages"]).map_err(ToolStepError::invalid_args)?;
     let requests = parse_message_requests(args).map_err(ToolStepError::invalid_args)?;

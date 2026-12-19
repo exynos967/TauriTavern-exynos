@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use tt_domain::models::skill::SkillIndexEntry;
 use tt_ports::workspace_fs::WorkspaceFile;
@@ -44,6 +44,10 @@ pub struct AgentToolSession {
     read_state: HashMap<String, WorkspaceReadState>,
     #[serde(skip)]
     pub(crate) effective_skills: std::sync::Arc<[SkillIndexEntry]>,
+    #[serde(skip)]
+    pub(crate) active_world_books: Vec<String>,
+    #[serde(skip)]
+    pub(crate) activated_worldinfo_refs: HashSet<String>,
 }
 
 impl AgentToolSession {

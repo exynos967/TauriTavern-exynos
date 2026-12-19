@@ -17,10 +17,13 @@ use tt_application::services::chat_commit_service::ChatCommitService;
 use tt_application::services::chat_completion_service::ChatCompletionService;
 use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
 use tt_application::services::chat_service::ChatService;
+use tt_application::services::chat_state_service::ChatStateService;
 use tt_application::services::content_service::ContentService;
+use tt_application::services::context_compiler_service::ContextCompilerService;
 use tt_application::services::cors_proxy_service::CorsProxyService;
 use tt_application::services::data_archive_service::DataArchiveService;
 use tt_application::services::database_service::DatabaseService;
+use tt_application::services::embedding_service::EmbeddingService;
 use tt_application::services::extension_service::ExtensionService;
 use tt_application::services::extension_store_service::ExtensionStoreService;
 use tt_application::services::external_import_service::ImportSourceAccessService;
@@ -33,7 +36,6 @@ use tt_application::services::lan_sync_service::LanSyncService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
 use tt_application::services::preset_service::PresetService;
-use tt_application::services::prompt_assembly_service::PromptAssemblyService;
 use tt_application::services::provider_metadata_service::ProviderMetadataService;
 use tt_application::services::quick_reply_service::QuickReplyService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
@@ -52,7 +54,9 @@ use tt_application::services::tts_service::TtsService;
 use tt_application::services::update_service::UpdateService;
 use tt_application::services::user_endpoint_access_service::UserEndpointAccessService;
 use tt_application::services::vector_service::VectorService;
+use tt_application::services::world_info_engine_service::WorldInfoEngineService;
 use tt_application::services::world_info_service::WorldInfoService;
+use tt_contracts::database::DatabaseRequest;
 use tt_domain::errors::DomainError;
 use tt_domain::ios_policy::IosPolicyActivationReport;
 
@@ -103,10 +107,14 @@ pub(crate) struct AppServices {
     pub(crate) quick_reply_service: Arc<QuickReplyService>,
     pub(crate) agent_profile_service: Arc<AgentProfileService>,
     pub(crate) agent_profile_diagnostic_service: Arc<AgentProfileDiagnosticService>,
-    pub(crate) prompt_assembly_service: Arc<PromptAssemblyService>,
     pub(crate) agent_run_history_service: Arc<AgentRunHistoryService>,
     pub(crate) agent_run_retention_automation_service: Arc<AgentRunRetentionAutomationService>,
     pub(crate) agent_runtime_service: Arc<AgentRuntimeService>,
+    pub(crate) chat_state_service: Arc<ChatStateService>,
+    pub(crate) context_compiler_service: Arc<ContextCompilerService>,
+    #[allow(dead_code)]
+    pub(crate) embedding_service: Arc<EmbeddingService>,
+    pub(crate) world_info_engine_service: Arc<WorldInfoEngineService>,
     pub(crate) generation_runtime: Arc<GenerationRuntime>,
     pub(crate) chat_completion_service: Arc<ChatCompletionService>,
     pub(crate) text_completion_service: Arc<TextCompletionService>,
@@ -134,10 +142,22 @@ pub(crate) struct AppServices {
 }
 
 impl AppState {
-    pub(crate) fn shutdown_storage(&self) {
+    pub(crate) async fn shutdown_storage_async(&self) {
+        if let Err(error) = self
+            .services
+            .database_service
+            .execute(DatabaseRequest::FlushAll)
+            .await
+        {
+            tracing::warn!("Failed to flush TriviumDB namespaces on shutdown: {error}");
+        }
         if let Err(error) = self.services.sqlite_library.checkpoint_truncate(false) {
             tracing::warn!("Failed to checkpoint SQLite WAL on shutdown: {error}");
         }
+    }
+
+    pub(crate) fn shutdown_storage(&self) {
+        tauri::async_runtime::block_on(self.shutdown_storage_async());
     }
     pub(crate) async fn new(
         environment: HostEnvironment,

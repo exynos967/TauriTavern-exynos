@@ -1,10 +1,8 @@
 use super::*;
 use tt_application::dto::agent_dto::{
-    AgentCancelRunDto, AgentCancelRunResultDto, AgentDeleteSessionDto, AgentPrepareSessionRunDto,
-    AgentPromptAssemblyBrokerRequestDto, AgentReadSessionDto, AgentSaveProfileDto,
-    AgentSessionRunInput, AgentStartSessionRunDto,
+    AgentCancelRunDto, AgentCancelRunResultDto, AgentDeleteSessionDto, AgentReadSessionDto,
+    AgentSaveProfileDto, AgentSessionRunInput, AgentStartSessionRunDto,
 };
-use tt_domain::models::agent::AgentModelMessage;
 use tt_domain::models::agent::profile::{
     AgentModelBindingMode, AgentPresetBindingMode, AgentPresetRef, AgentProfileDefinition,
 };
@@ -77,8 +75,15 @@ async fn session_keeps_files_and_canonical_history_across_runs_and_restart() {
     assert_eq!(requests[0].payload["model"], "test-model");
     assert!(requests[0].tools.iter().all(|tool| !matches!(
         tool.tool_id.native_name(),
-        "chat.search" | "worldinfo.read_activated" | "workspace.commit" | "workspace.finish"
+        "chat.search" | "workspace.commit" | "workspace.finish"
     )));
+    assert!(
+        requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.tool_id.native_name() == "worldinfo.search"),
+        "full-book worldinfo tools must be available in Session mode"
+    );
     let history = fixture
         .service
         .read_session(AgentReadSessionDto {
@@ -428,15 +433,21 @@ async fn preset_rename_updates_shared_session_profile_without_listing_it_as_chat
             .all(|candidate| candidate.id != stored.id)
     );
     let session = fixture.service.create_session().await.unwrap().session;
-    fixture
+    let handle = fixture
         .service
-        .prepare_session_run(AgentPrepareSessionRunDto {
+        .start_session_run(AgentStartSessionRunDto {
             session_id: session.id,
             input: user_input("Use the renamed preset."),
             profile: stored,
+            expected_history_seq: Some(0),
+            prompt_snapshot: None,
+            generation_intent: serde_json::Map::new(),
+            stream: Some(false),
+            accepts_images: None,
         })
         .await
         .unwrap();
+    wait_until_session_idle(&fixture, &handle.run_id).await;
 }
 
 #[tokio::test]
@@ -479,11 +490,6 @@ async fn session_compacts_at_the_point_and_rebuilds_before_continuing() {
     )
     .await;
     let handle = fixture.service.start_session_run(input).await.unwrap();
-    let assembly =
-        resolve_contract_prompt_assembly(&fixture, &handle.run_id, session_prompt_snapshot).await;
-    let history_groups = &assembly.frozen_run_input_snapshot["promptInputs"]["sessionHistory"];
-    assert_eq!(history_groups[0][0]["role"], "user");
-    assert_eq!(history_groups[0][0]["parts"][1]["text"], summary);
     wait_until_session_idle(&fixture, &handle.run_id).await;
     assert_eq!(
         fixture
@@ -548,25 +554,13 @@ async fn session_compacts_at_the_point_and_rebuilds_before_continuing() {
             .await
             .is_err()
     );
-    let next = fixture
-        .service
-        .prepare_session_run(AgentPrepareSessionRunDto {
-            session_id: session.id.clone(),
-            input: user_input("Continue."),
-            profile,
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        next.macro_messages.message_count,
-        history.messages.len() as u64 + 1
-    );
-    let prompt_inputs = &next.request.frozen_run_input_snapshot["promptInputs"];
-    assert_eq!(
-        prompt_inputs["sessionHistory"][0][0],
-        serde_json::to_value(&compacted.message).unwrap()
-    );
     let events = read_agent_events(&fixture.agent_repository, &handle.run_id).await;
+    assert!(
+        events
+            .iter()
+            .all(|event| event.event_type != "prompt_assembly_requested"),
+        "session compaction must rebuild in-process without prompt_assembly_requested"
+    );
     assert!(
         events
             .iter()
@@ -644,7 +638,6 @@ async fn session_recovers_an_overflow_and_retries_the_original_round() {
     )
     .await;
     let second = fixture.service.start_session_run(input).await.unwrap();
-    resolve_contract_prompt_assembly(&fixture, &second.run_id, session_prompt_snapshot).await;
     wait_until_session_idle(&fixture, &second.run_id).await;
     assert_eq!(
         fixture
@@ -717,7 +710,6 @@ async fn session_compacts_on_request_without_a_new_message() {
     )
     .await;
     let compaction = fixture.service.start_session_run(input).await.unwrap();
-    resolve_contract_prompt_assembly(&fixture, &compaction.run_id, session_prompt_snapshot).await;
     wait_until_session_idle(&fixture, &compaction.run_id).await;
     assert_eq!(
         fixture
@@ -807,6 +799,7 @@ async fn session_resolves_builtin_skills_before_profile_skills_verbatim() {
         .unwrap();
     }
     let mut profile = configure_session_profile(&fixture, root).await;
+    profile.display_name = "Frozen name".into();
     profile.skills.visible = vec!["*".into()];
     FileSkillRepository::new(root.join("_tauritavern/skills"), root.join("builtin-skills"))
         .install_import(SkillInstallRequest {
@@ -829,15 +822,13 @@ async fn session_resolves_builtin_skills_before_profile_skills_verbatim() {
         .await
         .unwrap();
     let session = fixture.service.create_session().await.unwrap().session;
-    let mut input = prepare_input(
+    let input = prepare_input(
         &fixture,
         &session.id,
         &profile,
         user_input("Read the skills."),
     )
     .await;
-    input.prompt_assembly_request.frozen_run_input_snapshot["macroContext"] =
-        json!({"names":{"char":"Frozen name"}});
     let run = fixture.service.start_session_run(input).await.unwrap();
     wait_until_session_idle(&fixture, &run.run_id).await;
     let requests = fixture.model_gateway.requests().await;
@@ -913,7 +904,9 @@ pub(super) async fn configure_session_profile(
         "workspace.commit",
         "workspace.finish",
         "chat.search",
-        "worldinfo.read_activated",
+        "worldinfo.list_catalog",
+        "worldinfo.search",
+        "worldinfo.read_entry",
     ]
     .map(|name| format!("builtin:{name}"))
     .into();
@@ -937,67 +930,25 @@ pub(super) async fn prepare_input(
     profile: &AgentProfileDefinition,
     input: AgentSessionRunInput,
 ) -> AgentStartSessionRunDto {
-    let prepared = fixture
+    let page = fixture
         .service
-        .prepare_session_run(AgentPrepareSessionRunDto {
+        .read_session(AgentReadSessionDto {
             session_id: session_id.into(),
-            input: input.clone(),
-            profile: profile.clone(),
+            before_seq: None,
+            limit: Some(1),
         })
         .await
         .unwrap();
-    let mut request = prepared.request;
-    let (prompt_snapshot, frozen_run_input_snapshot) = session_prompt_snapshot(&request);
-    request.frozen_run_input_snapshot = frozen_run_input_snapshot;
     AgentStartSessionRunDto {
         session_id: session_id.into(),
         input,
         profile: profile.clone(),
-        expected_history_seq: prepared.expected_history_seq,
-        prompt_assembly_request: request,
-        prompt_snapshot,
+        expected_history_seq: Some(page.last_seq),
+        prompt_snapshot: None,
         generation_intent: serde_json::Map::new(),
         stream: Some(false),
+        accepts_images: None,
     }
-}
-
-fn session_prompt_snapshot(request: &AgentPromptAssemblyBrokerRequestDto) -> (Value, Value) {
-    let mut frozen = request.frozen_run_input_snapshot.clone();
-    let mut messages = vec![AgentModelMessage {
-        role: AgentModelRole::System,
-        parts: vec![AgentModelContentPart::Text {
-            text: request.agent_system_prompt.clone(),
-        }],
-        provider_metadata: json!({"promptComponent":"agentSystemPrompt"}),
-    }];
-    messages.extend(
-        serde_json::from_value::<Vec<Vec<AgentModelMessage>>>(
-            frozen["promptInputs"]
-                .as_object_mut()
-                .unwrap()
-                .remove("sessionHistory")
-                .unwrap(),
-        )
-        .unwrap()
-        .into_iter()
-        .flatten(),
-    );
-    (
-        json!({
-            "contextPolicy":request.agent_context_policy,
-            "contextLimits":{
-                "context":request.settings["openai_max_context"],
-                "response":request.settings["openai_max_tokens"],
-                "tokenizerModel":"gpt-4o",
-            },
-            "messages":messages,
-            "generationParameters":{
-                "chat_completion_source":"openai", "model":"test-model",
-                "max_tokens":request.settings["openai_max_tokens"],
-            },
-        }),
-        frozen,
-    )
 }
 
 pub(super) async fn wait_until_session_idle(fixture: &AgentRuntimeFixture, run_id: &str) {

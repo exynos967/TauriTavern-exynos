@@ -254,7 +254,7 @@ impl AgentRuntimeService {
 
         let receiver = self
             .active_chat_commits
-            .register(&commit_id, run_id.to_string(), ())
+            .register(&commit_id, run_id.to_string())
             .await?;
 
         self.transition_status(run_id, AgentRunStatus::AwaitingHostCommit)
@@ -463,7 +463,7 @@ impl AgentRuntimeService {
         let update_id = format!("persist_update_{}", Uuid::new_v4().simple());
         let receiver = self
             .active_persistent_state_metadata_updates
-            .register(&update_id, run.id.clone(), ())
+            .register(&update_id, run.id.clone())
             .await?;
 
         self.event(
@@ -542,7 +542,6 @@ impl AgentRuntimeService {
 
     pub(super) async fn clear_pending_host_requests_for_run(&self, run_id: &str) {
         self.active_chat_commits.clear_for_run(run_id).await;
-        self.active_prompt_assemblies.clear_for_run(run_id).await;
         self.active_persistent_state_metadata_updates
             .clear_for_run(run_id)
             .await;

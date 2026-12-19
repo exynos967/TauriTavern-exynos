@@ -4,11 +4,16 @@ use tt_adapter_storage_core::sqlite::migration::{
     import_chat_backup_bytes_in_tx, parse_chat_jsonl_records, sha256_hex, upsert_parsed_chat_in_tx,
 };
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Params, Transaction, params};
+use tt_adapter_storage_core::sqlite::world_info_sql::{
+    list_world_books_meta_conn, read_world_entries_for_book,
+};
 use tt_adapter_storage_core::sqlite::{SqliteLibrary, exec, map_sqlite_error, query_optional};
 use tt_contracts::settings::{
     APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
 };
 use tt_domain::errors::DomainError;
+use tt_domain::models::chat_state::compute_chat_state_digest;
+use tt_domain::models::world_info::codec::serialize_world_book_json;
 use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation};
 
 use crate::sqlite_migration::{
@@ -52,12 +57,7 @@ struct NamedJsonTable {
     label: &'static str,
 }
 
-const WORLD_INFO_TABLE: NamedJsonTable = NamedJsonTable {
-    dir: "default-user/worlds",
-    table: "world_infos",
-    key_col: "name",
-    label: "world_info",
-};
+const WORLD_INFO_SYNC_DIR: &str = "default-user/worlds";
 
 const NAMED_JSON_TABLES: [NamedJsonTable; 5] = [
     NamedJsonTable {
@@ -617,8 +617,10 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                 }
             }
 
-            // 5. Worlds, Groups, Themes, QuickReplies, Agent Profiles, LLM Connections
-            for table in std::iter::once(&WORLD_INFO_TABLE).chain(&NAMED_JSON_TABLES) {
+            // 5. Worlds (losslessly reconstructed from `world_books` + `world_entries`),
+            // Groups, Themes, QuickReplies, Agent Profiles, LLM Connections
+            project_world_books(conn, include_path, &mut files)?;
+            for table in &NAMED_JSON_TABLES {
                 project_named_json_table(conn, table, include_path, &mut files)?;
             }
 
@@ -1068,6 +1070,31 @@ fn project_chat_agent_runs(
     Ok(())
 }
 
+fn project_world_books(
+    conn: &Connection,
+    include_path: &(dyn Fn(&str) -> bool + Sync),
+    files: &mut Vec<SyncProjectedFile>,
+) -> Result<(), DomainError> {
+    if !include_path(&format!("{WORLD_INFO_SYNC_DIR}/_probe.json")) {
+        return Ok(());
+    }
+    let books = list_world_books_meta_conn(conn)?;
+    for meta in books {
+        let rel_path = format!("{WORLD_INFO_SYNC_DIR}/{}.json", meta.name);
+        if !include_path(&rel_path) {
+            continue;
+        }
+        let entries = read_world_entries_for_book(conn, &meta.name)?;
+        let bytes = serialize_world_book_json(&meta, &entries)?;
+        files.push(SyncProjectedFile {
+            relative_path: rel_path,
+            bytes,
+            modified_ms: meta.updated_at_ms.max(0) as u64,
+        });
+    }
+    Ok(())
+}
+
 fn project_agent_persistent_state_manifests(
     conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
@@ -1075,11 +1102,12 @@ fn project_agent_persistent_state_manifests(
 ) -> Result<(), DomainError> {
     let mut stmt = conn
         .prepare(
-            "SELECT workspace_key, state_id, raw_json, updated_at_ms
-             FROM agent_persistent_state_manifests
+            "SELECT workspace_key, state_id, persist_manifest_json, created_at_ms
+             FROM chat_state_versions
+             WHERE persist_manifest_json IS NOT NULL
              ORDER BY workspace_key ASC, state_id ASC",
         )
-        .map_err(|e| map_sqlite_error("Prepare project agent_persistent_state_manifests", e))?;
+        .map_err(|e| map_sqlite_error("Prepare project chat_state_versions manifests", e))?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -1089,10 +1117,10 @@ fn project_agent_persistent_state_manifests(
                 r.get::<_, i64>(3)?,
             ))
         })
-        .map_err(|e| map_sqlite_error("Query project agent_persistent_state_manifests", e))?;
+        .map_err(|e| map_sqlite_error("Query project chat_state_versions manifests", e))?;
     for row in rows {
-        let (workspace_key, state_id, raw_json, updated_at_ms) =
-            row.map_err(|e| map_sqlite_error("Read project agent_persistent_state_manifest", e))?;
+        let (workspace_key, state_id, raw_json, created_at_ms) =
+            row.map_err(|e| map_sqlite_error("Read project chat_state_version manifest", e))?;
         push_if_included(
             files,
             include_path,
@@ -1100,7 +1128,7 @@ fn project_agent_persistent_state_manifests(
                 "_tauritavern/agent-workspaces/chats/{workspace_key}/persistent-states/{state_id}/manifest.json"
             ),
             raw_json.into_bytes(),
-            updated_at_ms,
+            created_at_ms,
         );
     }
     Ok(())
@@ -1256,13 +1284,51 @@ fn apply_upsert_in_tx(
             state_id,
         } => {
             let raw = validate_utf8_json(relative_path, bytes)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                DomainError::InvalidData(format!("Invalid sync persistent manifest: {e}"))
+            })?;
+            let parent_state_id = parsed
+                .get("baseStateId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let run_id = parsed
+                .get("runId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let existing: Option<(String, String)> = query_optional(
+                tx,
+                "SELECT variables_json, scene_working_set_json FROM chat_state_versions
+                 WHERE workspace_key = ?1 AND state_id = ?2",
+                params![workspace_key, state_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+                "Read existing chat_state_version during sync",
+            )?;
+            let (vars_json, scene_json) =
+                existing.unwrap_or_else(|| ("{}".to_string(), "{}".to_string()));
+            let digest = compute_chat_state_digest(&vars_json, &scene_json, Some(&raw));
             exec(
                 tx,
-                "INSERT OR REPLACE INTO agent_persistent_state_manifests
-                    (workspace_key, state_id, raw_json, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![workspace_key, state_id, raw, mtime_ms],
-                "Apply sync agent_persistent_state_manifest",
+                "INSERT OR REPLACE INTO chat_state_versions
+                    (workspace_key, state_id, parent_state_id, run_id,
+                     variables_json, scene_working_set_json, persist_manifest_json,
+                     content_digest, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    workspace_key,
+                    state_id,
+                    parent_state_id,
+                    run_id,
+                    vars_json,
+                    scene_json,
+                    raw,
+                    digest,
+                    mtime_ms
+                ],
+                "Apply sync chat_state_version manifest",
             )?;
         }
     }
@@ -1431,9 +1497,9 @@ fn apply_delete_in_tx(tx: &Transaction<'_>, relative_path: &str) -> Result<(), D
         SyncTarget::WorldInfo { name } => {
             exec(
                 tx,
-                "DELETE FROM world_infos WHERE name = ?1",
+                "DELETE FROM world_books WHERE name = ?1",
                 [name],
-                "Delete sync world_info",
+                "Delete sync world_book",
             )?;
         }
         SyncTarget::NamedJson(table, key) => {
@@ -1529,10 +1595,10 @@ fn apply_delete_in_tx(tx: &Transaction<'_>, relative_path: &str) -> Result<(), D
         } => {
             exec(
                 tx,
-                "DELETE FROM agent_persistent_state_manifests
+                "DELETE FROM chat_state_versions
                  WHERE workspace_key = ?1 AND state_id = ?2",
                 params![workspace_key, state_id],
-                "Delete sync agent_persistent_state_manifest",
+                "Delete sync chat_state_version",
             )?;
         }
     }

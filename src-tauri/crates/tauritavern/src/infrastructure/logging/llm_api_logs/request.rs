@@ -86,5 +86,6 @@ pub fn preview_chat_completion_request(
             request: view,
             response: None,
         },
+        provenance: None,
     }
 }

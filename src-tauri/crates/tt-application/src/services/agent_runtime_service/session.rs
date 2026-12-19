@@ -5,8 +5,10 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::prompt_snapshot::admit_prompt_snapshot;
-use super::session_context::SessionInvocation;
+use super::prompt_snapshot::{admit_prompt_snapshot, request_from_compiled};
+use super::session_context::{
+    SessionInvocation, holds_context, session_context, session_history_groups,
+};
 use super::{ActiveRunHandle, AgentRuntimeService};
 use crate::dto::agent_dto::{
     AgentDeleteSessionDto, AgentListSessionsResultDto, AgentReadSessionDto,
@@ -16,14 +18,15 @@ use crate::dto::agent_dto::{
 };
 use crate::errors::ApplicationError;
 use crate::services::agent_workspace_lifecycle_service::AgentRunActivity;
-use crate::services::prompt_assembly_service::{attach_frozen_run_input_snapshot, sha256_value};
+use crate::services::context_compiler_service::CompileSessionContextRequest;
 use tt_domain::models::agent::session::{
     AgentSession, AgentSessionMessage, AgentSessionMessageOrigin, NewAgentSessionMessage,
 };
 use tt_domain::models::agent::{
-    AgentModelContentPart, AgentModelMessage, AgentModelRole, AgentRun, AgentRunEventLevel,
-    AgentRunStatus, AgentRunTarget,
+    AgentInvocationExitPolicy, AgentModelContentPart, AgentModelMessage, AgentModelRole, AgentRun,
+    AgentRunEventLevel, AgentRunStatus, AgentRunTarget,
 };
+use tt_domain::models::tool::AgentToolScope;
 use tt_ports::repositories::agent_session_repository::AgentSessionMessageReadQuery;
 
 impl AgentRuntimeService {
@@ -186,26 +189,6 @@ impl AgentRuntimeService {
             .resolve_session_profile(dto.profile, self.tool_registry.catalog())
             .await?;
         let effective_skills = self.resolve_session_skills(&profile).await?;
-        let request = admit_prompt_snapshot(&dto.prompt_snapshot, &profile.context)?;
-        let mut assembly_request = dto.prompt_assembly_request;
-        let prompt_snapshot = attach_frozen_run_input_snapshot(
-            dto.prompt_snapshot,
-            Some(std::mem::take(
-                &mut assembly_request.frozen_run_input_snapshot,
-            )),
-        )?;
-        assembly_request.frozen_run_input_snapshot =
-            prompt_snapshot["frozenRunInputSnapshot"].clone();
-        assembly_request
-            .fingerprint
-            .frozen_run_input_snapshot_sha256 =
-            sha256_value(&assembly_request.frozen_run_input_snapshot)?;
-        let assembly_metadata = assembly_request.metadata();
-        let session_invocation = SessionInvocation::new(
-            assembly_request,
-            &prompt_snapshot,
-            matches!(dto.input, AgentSessionRunInput::Compaction),
-        )?;
         let _admission = self.run_lifecycle_lock.lock().await;
         self.session_repository
             .load_session(&dto.session_id)
@@ -221,14 +204,78 @@ impl AgentRuntimeService {
                 "agent.session_busy: this Session is already running".into(),
             ));
         }
-        if self
-            .session_repository
-            .session_last_seq(&dto.session_id)
-            .await?
-            != dto.expected_history_seq
+        if let Some(expected_seq) = dto.expected_history_seq
+            && self
+                .session_repository
+                .session_last_seq(&dto.session_id)
+                .await?
+                != expected_seq
         {
-            return Err(ApplicationError::ValidationError("agent.session_history_changed: prepare the prompt again using the current Session history".into()));
+            return Err(ApplicationError::ValidationError(
+                "agent.session_history_changed: Session history changed since the request was prepared"
+                    .into(),
+            ));
         }
+
+        let manual_compaction = matches!(dto.input, AgentSessionRunInput::Compaction);
+        let (prompt_snapshot, request, session_invocation) = match dto.prompt_snapshot {
+            Some(prompt_snapshot) => {
+                let request = admit_prompt_snapshot(&prompt_snapshot, &profile.context)?;
+                let preset_name = profile
+                    .preset
+                    .ref_
+                    .as_ref()
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| "Default".to_string());
+                let session_invocation = SessionInvocation::from_snapshot(
+                    dto.session_id.clone(),
+                    preset_name,
+                    &prompt_snapshot,
+                    manual_compaction,
+                )?;
+                (prompt_snapshot, request, session_invocation)
+            }
+            None => {
+                let history = self
+                    .read_session_tail(&dto.session_id, holds_context)
+                    .await?;
+                let current = session_context(&history)?;
+                let mut groups = session_history_groups(&current)?;
+                if let Some(msg) = &user_message {
+                    groups.push(vec![msg.clone()]);
+                }
+                let prepared_tools = self
+                    .prepare_invocation_tools(
+                        &profile,
+                        AgentToolScope::Session,
+                        AgentInvocationExitPolicy::ReplyAllowed,
+                        "inv_root",
+                        false,
+                    )
+                    .await?;
+                let compiled = self
+                    .context_compiler
+                    .compile_session_context(CompileSessionContextRequest {
+                        session_id: dto.session_id.clone(),
+                        invocation_id: "inv_root".to_string(),
+                        profile: profile.clone(),
+                        visible_tools: prepared_tools.model_tools,
+                        session_groups: groups,
+                        accepts_images: dto.accepts_images.unwrap_or(false),
+                    })
+                    .await?;
+                let prompt_snapshot = compiled.to_agent_prompt_snapshot(&profile.context);
+                let request = request_from_compiled(&compiled);
+                let session_invocation = SessionInvocation::from_context_limits(
+                    dto.session_id.clone(),
+                    compiled.preset_name,
+                    &compiled.context_limits,
+                    manual_compaction,
+                )?;
+                (prompt_snapshot, request, session_invocation)
+            }
+        };
+
         let now = Utc::now();
         let run = AgentRun {
             id: format!("run_{}", Uuid::new_v4().simple()),
@@ -264,13 +311,11 @@ impl AgentRuntimeService {
             )
             .await?;
         }
-        let mut intent = dto.generation_intent;
-        intent.insert("promptAssembly".into(), json!(assembly_metadata));
         self.event(
             &run.id,
             AgentRunEventLevel::Info,
             "generation_intent_recorded",
-            Value::Object(intent),
+            Value::Object(dto.generation_intent),
         )
         .await?;
         let (cancel_sender, cancel_receiver) = watch::channel(false);

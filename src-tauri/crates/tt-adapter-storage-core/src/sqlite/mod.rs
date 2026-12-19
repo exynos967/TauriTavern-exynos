@@ -1,6 +1,7 @@
 pub mod export;
 pub mod migration;
 pub mod schema;
+pub mod world_info_sql;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -351,15 +352,30 @@ pub fn verify_sqlite_file_integrity(db_path: &Path) -> Result<(), DomainError> {
             status
         )));
     }
-    for required_table in [
-        "schema_meta",
-        "chats",
-        "chat_messages",
-        "chat_store_kv",
-        "settings_sections",
-        "world_infos",
-        "characters",
-    ] {
+    let required_tables: &[&str] = if user_version >= 5 {
+        &[
+            "schema_meta",
+            "chats",
+            "chat_messages",
+            "chat_store_kv",
+            "settings_sections",
+            "world_books",
+            "world_entries",
+            "chat_state_versions",
+            "characters",
+        ]
+    } else {
+        &[
+            "schema_meta",
+            "chats",
+            "chat_messages",
+            "chat_store_kv",
+            "settings_sections",
+            "world_infos",
+            "characters",
+        ]
+    };
+    for required_table in required_tables {
         let exists: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -1404,20 +1420,106 @@ mod tests {
                         |r| r.get(0),
                     )
                     .map_err(|e| map_sqlite_error("count leftover", e))?;
-                let raw: String = conn
+                let legacy_world_infos: i64 = conn
                     .query_row(
-                        "SELECT raw_json FROM world_infos WHERE name = 'Lore'",
+                        "SELECT COUNT(*) FROM sqlite_master WHERE name = 'world_infos'",
                         [],
                         |r| r.get(0),
                     )
-                    .map_err(|e| map_sqlite_error("read world_infos", e))?;
+                    .map_err(|e| map_sqlite_error("count legacy world_infos", e))?;
+                let content: String = conn
+                    .query_row(
+                        "SELECT content FROM world_entries WHERE book_name = 'Lore' AND entry_key = '0'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read migrated world_entries", e))?;
+                let fts_hits: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_entries_fts WHERE world_entries_fts MATCH '\"keep\"'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("query world_entries_fts", e))?;
                 assert_eq!(version, schema::SCHEMA_VERSION);
                 assert_eq!(cache_size, DEFAULT_CACHE_SIZE_KIB);
                 assert_eq!(leftover, 0);
-                assert_eq!(raw, r#"{"entries":{"0":{"content":"keep"}}}"#);
+                assert_eq!(legacy_world_infos, 0);
+                assert_eq!(content, "keep");
+                assert_eq!(fts_hits, 1);
                 Ok(())
             })
-            .expect("verify v4");
+            .expect("verify v5");
+    }
+
+    #[test]
+    fn upgrades_v4_database_to_v5_losslessly_and_migrates_persistent_manifests() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        let original_book = r#"{"name":"Grand Lore","extensions":{"vendor":"x"},"entries":{"k1":{"uid":7,"key":["dragon"],"comment":"Dragon","content":"Ancient wyrm of fire.","order":50,"customField":9007199254740993}}}"#;
+        let manifest_json = r#"{"version":2,"stateId":"s1","runId":"r1","baseStateId":"s0","createdAt":"2026-01-01T00:00:00Z","files":[],"changes":[]}"#;
+
+        {
+            let conn = Connection::open(&db_path).expect("open seed");
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE world_infos (
+                     name TEXT PRIMARY KEY,
+                     display_name TEXT NOT NULL DEFAULT '',
+                     extensions_raw TEXT NOT NULL DEFAULT '{}',
+                     raw_json TEXT NOT NULL,
+                     entry_count INTEGER NOT NULL DEFAULT 0,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE agent_persistent_state_manifests (
+                     workspace_key TEXT NOT NULL,
+                     state_id TEXT NOT NULL,
+                     raw_json TEXT NOT NULL,
+                     updated_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (workspace_key, state_id)
+                 );
+                 PRAGMA user_version = 4;",
+            )
+            .expect("seed v4 schema");
+            conn.execute(
+                "INSERT INTO world_infos (name, display_name, extensions_raw, raw_json, entry_count, updated_at_ms)
+                 VALUES ('Grand Lore', 'Grand Lore', '{\"vendor\":\"x\"}', ?1, 1, 100)",
+                [original_book],
+            )
+            .expect("seed world_infos");
+            conn.execute(
+                "INSERT INTO agent_persistent_state_manifests (workspace_key, state_id, raw_json, updated_at_ms)
+                 VALUES ('chat_abc', 's1', ?1, 200)",
+                [manifest_json],
+            )
+            .expect("seed manifest");
+        }
+
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v4 to v5");
+        library
+            .with_read(|conn| {
+                let rebuilt = world_info_sql::reconstruct_world_book_json_from_conn(conn, "Grand Lore")?
+                    .expect("world book present");
+                let rebuilt_str = String::from_utf8(rebuilt).unwrap();
+                assert!(rebuilt_str.contains(r#""vendor":"x""#));
+                assert!(rebuilt_str.contains(r#""customField":9007199254740993"#));
+                assert!(rebuilt_str.contains(r#""Ancient wyrm of fire.""#));
+
+                let (parent, run_id, manifest): (Option<String>, Option<String>, Option<String>) = conn
+                    .query_row(
+                        "SELECT parent_state_id, run_id, persist_manifest_json FROM chat_state_versions WHERE workspace_key = 'chat_abc' AND state_id = 's1'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read migrated chat_state_version", e))?;
+                assert_eq!(parent.as_deref(), Some("s0"));
+                assert_eq!(run_id.as_deref(), Some("r1"));
+                assert_eq!(manifest.as_deref(), Some(manifest_json));
+                Ok(())
+            })
+            .expect("verify v5 upgrade");
     }
 
     #[test]

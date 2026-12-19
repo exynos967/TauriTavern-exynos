@@ -96,14 +96,6 @@ const SOURCE_SPECIFIC_FIELD_SPECS: &[SourceSpecificFieldSpec] = {
     ]
 };
 
-pub(crate) fn connection_payload_keys() -> impl Iterator<Item = &'static str> {
-    CONNECTION_PAYLOAD_KEYS.iter().copied()
-}
-
-pub(crate) fn source_specific_payload_keys() -> impl Iterator<Item = &'static str> {
-    SOURCE_SPECIFIC_FIELD_SPECS.iter().map(|spec| spec.key)
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedLlmModelBinding {

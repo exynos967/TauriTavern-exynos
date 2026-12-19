@@ -12,7 +12,9 @@ use super::workspace::{
     workspace_list_files_descriptor, workspace_read_file_descriptor,
     workspace_search_files_descriptor, workspace_shell_descriptor, workspace_write_file_descriptor,
 };
-use super::world_info::worldinfo_read_activated_descriptor;
+use super::world_info::{
+    worldinfo_list_catalog_descriptor, worldinfo_read_entry_descriptor, worldinfo_search_descriptor,
+};
 use crate::errors::ApplicationError;
 use crate::services::agent_workspace_scope::{
     format_model_visible_workspace_roots, format_model_workspace_roots,
@@ -34,7 +36,9 @@ impl BuiltinAgentToolRegistry {
             task_return_descriptor(),
             chat_search_descriptor(),
             chat_read_messages_descriptor(),
-            worldinfo_read_activated_descriptor(),
+            worldinfo_list_catalog_descriptor(),
+            worldinfo_search_descriptor(),
+            worldinfo_read_entry_descriptor(),
             dice_roll_descriptor(),
             workspace_list_files_descriptor(),
             workspace_search_files_descriptor(),

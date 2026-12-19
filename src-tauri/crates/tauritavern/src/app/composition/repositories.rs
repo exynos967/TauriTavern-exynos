@@ -48,6 +48,7 @@ use tt_ports::repositories::character_repository::CharacterRepository;
 use tt_ports::repositories::chat_commit_repository::ChatCommitRepository;
 use tt_ports::repositories::chat_completion_repository::ChatCompletionRepository;
 use tt_ports::repositories::chat_repository::ChatRepository;
+use tt_ports::repositories::chat_state_repository::ChatStateRepository;
 use tt_ports::repositories::content_repository::ContentRepository;
 use tt_ports::repositories::cors_proxy_repository::CorsProxyRepository;
 use tt_ports::repositories::extension_repository::ExtensionRepository;
@@ -112,6 +113,7 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) agent_session_repository: Arc<dyn AgentSessionRepository>,
     pub(in crate::app::composition) agent_workspace_lifecycle_repository:
         Arc<dyn AgentWorkspaceLifecycleRepository>,
+    pub(in crate::app::composition) chat_state_repository: Arc<dyn ChatStateRepository>,
     pub(in crate::app::composition) llm_connection_repository: Arc<dyn LlmConnectionRepository>,
     pub(in crate::app::composition) user_endpoint_grant_repository: Arc<dyn GrantRepository>,
     pub(in crate::app::composition) import_source_grant_repository: Arc<dyn GrantRepository>,
@@ -131,6 +133,7 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) world_info_repository: Arc<dyn WorldInfoRepository>,
     pub(in crate::app::composition) update_repository: Arc<dyn UpdateRepository>,
     pub(in crate::app::composition) vector_repository: Arc<dyn VectorRepository>,
+    pub(in crate::app::composition) worldinfo_vector_repository: Arc<dyn VectorRepository>,
     pub(in crate::app::composition) remote_embedding_repository: Arc<dyn RemoteEmbeddingRepository>,
     pub(in crate::app::composition) local_embedding_repository: Arc<dyn LocalEmbeddingRepository>,
 }
@@ -369,6 +372,7 @@ pub(super) async fn build(
     let agent_run_repository: Arc<dyn AgentRunRepository> = sqlite_agent_repository.clone();
     let agent_session_repository: Arc<dyn AgentSessionRepository> = sqlite_agent_repository.clone();
     let workspace_repository: Arc<dyn WorkspaceRepository> = sqlite_agent_repository.clone();
+    let chat_state_repository: Arc<dyn ChatStateRepository> = sqlite_agent_repository.clone();
     let agent_workspace_lifecycle_repository: Arc<dyn AgentWorkspaceLifecycleRepository> =
         sqlite_agent_repository;
 
@@ -432,6 +436,11 @@ pub(super) async fn build(
             vector_root.join("tauritavern-v1.redb"),
             REDB_CACHE_BYTES,
         ));
+    let worldinfo_vector_repository: Arc<dyn VectorRepository> =
+        Arc::new(RedbVectorRepository::with_cache_size(
+            vector_root.join("worldinfo-v1.redb"),
+            REDB_CACHE_BYTES,
+        ));
     let remote_embedding_repository: Arc<dyn RemoteEmbeddingRepository> =
         Arc::new(HttpEmbeddingRepository::new(http_client_pool.clone()));
     #[cfg(desktop)]
@@ -473,6 +482,7 @@ pub(super) async fn build(
         agent_run_repository,
         agent_session_repository,
         agent_workspace_lifecycle_repository,
+        chat_state_repository,
         llm_connection_repository,
         user_endpoint_grant_repository,
         import_source_grant_repository,
@@ -491,6 +501,7 @@ pub(super) async fn build(
         world_info_repository,
         update_repository,
         vector_repository,
+        worldinfo_vector_repository,
         remote_embedding_repository,
         local_embedding_repository,
     })
@@ -764,7 +775,7 @@ mod tests {
                     .query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0))
                     .map_err(|e| map_sqlite_error("count chats", e))?;
                 let w = conn
-                    .query_row("SELECT COUNT(*) FROM world_infos", [], |r| r.get(0))
+                    .query_row("SELECT COUNT(*) FROM world_books", [], |r| r.get(0))
                     .map_err(|e| map_sqlite_error("count worlds", e))?;
                 Ok((c, w))
             })
@@ -821,7 +832,7 @@ mod tests {
                     .query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0))
                     .map_err(|e| map_sqlite_error("count chats", e))?;
                 let w = conn
-                    .query_row("SELECT COUNT(*) FROM world_infos", [], |r| r.get(0))
+                    .query_row("SELECT COUNT(*) FROM world_books", [], |r| r.get(0))
                     .map_err(|e| map_sqlite_error("count worlds", e))?;
                 let n = conn
                     .query_row("SELECT COUNT(*) FROM native_settings", [], |r| r.get(0))

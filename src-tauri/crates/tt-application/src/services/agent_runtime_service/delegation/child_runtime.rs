@@ -1,10 +1,11 @@
-use serde_json::{Map, Value, json};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
 use tt_ports::workspace_fs::WorkspaceWriteGuard;
 
 use super::super::loop_runner::AgentLoopExit;
 use super::rendering::{render_child_task_prompt, render_handoff_task_prompt};
 use super::task_status::task_is_terminal;
-use crate::dto::agent_dto::AgentPreparePromptAssemblyDto;
 use crate::errors::ApplicationError;
 use crate::services::agent_profile_service::{
     AgentProfileResolveInput, ensure_profile_model_configured, validate_chat_profile,
@@ -13,7 +14,7 @@ use crate::services::agent_runtime_service::commit_ledger::RunCommitLedger;
 use crate::services::agent_runtime_service::continuation::InvocationFrame;
 use crate::services::agent_runtime_service::model_stream_projection::clear_live_invocation;
 use crate::services::agent_runtime_service::prompt_snapshot::{
-    request_summary, runtime_context_from_snapshot,
+    attach_frozen_run_input_snapshot, request_from_compiled, request_summary,
 };
 use crate::services::agent_runtime_service::skill_scope::{
     skill_event_summary, skill_scope_order_for_profile,
@@ -22,7 +23,7 @@ use crate::services::agent_runtime_service::tool_snapshot::tool_snapshot_summary
 use crate::services::agent_runtime_service::{
     AgentCancelReceiver, AgentRuntimeService, PreparedInvocation,
 };
-use crate::services::prompt_assembly_service::AgentInvocationPromptAssemblyContext;
+use crate::services::context_compiler_service::CompileAgentInvocationRequest;
 use tt_domain::models::agent::profile::ResolvedAgentProfile;
 use tt_domain::models::agent::{
     AgentDelegationContinuation, AgentInvocation, AgentInvocationStatus, AgentRunEventLevel,
@@ -239,6 +240,7 @@ impl AgentRuntimeService {
             ))
         })?;
         let run = self.run_repository.load_run(run_id).await?;
+        let chat_target = run.chat_target()?;
         let prepared_tools = self
             .prepare_invocation_tools(
                 &profile,
@@ -248,32 +250,50 @@ impl AgentRuntimeService {
                 false,
             )
             .await?;
-        let request = self
-            .prompt_assembly_service
-            .build_prompt_assembly_request(
-                AgentPreparePromptAssemblyDto {
-                    profile_id: Some(profile.id.as_str().to_owned()),
-                    generation_type: run.chat_target()?.generation_type.clone(),
-                    frozen_run_input_snapshot: frozen_run_input_snapshot_from_prompt_snapshot(
-                        &prompt_snapshot,
-                    )?,
-                    json_schema: None,
-                },
-                profile.clone(),
-                &prepared_tools.model_tools,
-                invocation.exit_policy,
-                AgentInvocationPromptAssemblyContext {
-                    agent_task_prompt: Some(task_prompt),
-                    required_agent_prompt_components: vec![
-                        "agentSystemPrompt".into(),
-                        "agentTask".into(),
-                    ],
-                },
+
+        // Compile delegated/handoff invocation natively in-process in Rust (zero WebView roundtrip).
+        let compiled = self
+            .context_compiler
+            .compile_agent_invocation(CompileAgentInvocationRequest {
+                profile: profile.clone(),
+                chat_ref: Some(chat_target.chat_ref.clone()),
+                stable_chat_id: chat_target.stable_chat_id.clone(),
+                invocation_id: invocation_id.to_owned(),
+                generation_type: chat_target.generation_type.clone(),
+                visible_tools: prepared_tools.model_tools.clone(),
+                exit_policy: invocation.exit_policy,
+                agent_task_prompt: Some(task_prompt),
+                root_prompt_snapshot: Some(prompt_snapshot.clone()),
+                up_to_message_count: chat_target.input_message_count,
+            })
+            .await?;
+
+        let inherited_frozen = prompt_snapshot
+            .get("frozenRunInputSnapshot")
+            .or_else(|| prompt_snapshot.get("frozen_run_input_snapshot"))
+            .cloned();
+        let child_snapshot = attach_frozen_run_input_snapshot(
+            compiled.to_agent_prompt_snapshot(&profile.context),
+            inherited_frozen,
+        )?;
+        let child_snapshot_text =
+            serde_json::to_string_pretty(&child_snapshot).map_err(|error| {
+                ApplicationError::ValidationError(format!(
+                    "agent.invocation_prompt_snapshot_serialize_failed: {error}"
+                ))
+            })?;
+        self.workspace_files(run_id)
+            .await?
+            .write_text(
+                &WorkspacePath::parse(format!(
+                    "input/invocations/{invocation_id}/prompt_snapshot.json"
+                ))?,
+                &child_snapshot_text,
+                WorkspaceWriteGuard::Unchecked,
             )
             .await?;
-        let mut request = self
-            .request_host_prompt_assembly(&invocation, Some(task.id.clone()), request, cancel)
-            .await?;
+
+        let mut request = request_from_compiled(&compiled);
         let prepared_tools = prepared_tools.with_prompt_tools(&request.tools)?;
         let tool_snapshot = prepared_tools.snapshot;
         let tool_turn = prepared_tools.turn;
@@ -284,7 +304,7 @@ impl AgentRuntimeService {
             .await?;
         let accepts_images = request.accepts_images;
         let (skill_scope_order, effective_skills) = self
-            .resolve_child_effective_skills(&profile, &run.chat_target()?.skill_scope_refs)
+            .resolve_child_effective_skills(&profile, &chat_target.skill_scope_refs)
             .await?;
         let request = self
             .prepare_invocation_model_request(
@@ -336,14 +356,23 @@ impl AgentRuntimeService {
                 "invocationId": invocation_id,
                 "profileId": profile.id.as_str(),
                 "scopes": skill_scope_order,
-                "refs": &run.chat_target()?.skill_scope_refs,
+                "refs": &chat_target.skill_scope_refs,
                 "effectiveSkills": skill_event_summary(&effective_skills),
             }),
         )
         .await?;
 
+        let runtime_context = Arc::new(tt_ports::workspace_shell::WorkspaceShellContext {
+            macro_engine: compiled.macro_engine,
+            host: crate::services::agent_tools::build_script_context_json(&child_snapshot)
+                .inspect_err(|error| {
+                    tracing::debug!(%error, "JavaScript chat context is unavailable");
+                })
+                .map_err(|error| error.to_string()),
+        });
+
         Ok(PreparedInvocation {
-            runtime_context: runtime_context_from_snapshot(&prompt_snapshot)?,
+            runtime_context,
             invocation,
             delegation_task_id: Some(task.id.clone()),
             profile,
@@ -352,6 +381,8 @@ impl AgentRuntimeService {
             request,
             accepts_images,
             effective_skills,
+            active_world_books: compiled.active_world_books,
+            activated_worldinfo_refs: compiled.world_info.activated_refs.into_iter().collect(),
             session: None,
         })
     }
@@ -368,30 +399,4 @@ impl AgentRuntimeService {
             .await?;
         Ok((scope_order, effective_skills))
     }
-}
-
-fn frozen_run_input_snapshot_from_prompt_snapshot(
-    prompt_snapshot: &Value,
-) -> Result<Value, ApplicationError> {
-    let object = prompt_snapshot_object(prompt_snapshot)?;
-    object
-        .get("frozenRunInputSnapshot")
-        .or_else(|| object.get("frozen_run_input_snapshot"))
-        .cloned()
-        .ok_or_else(|| {
-            ApplicationError::ValidationError(
-                "agent.invocation_frozen_input_required: delegated invocation assembly requires frozenRunInputSnapshot in input/prompt_snapshot.json"
-                    .to_string(),
-            )
-        })
-}
-
-fn prompt_snapshot_object(
-    prompt_snapshot: &Value,
-) -> Result<&Map<String, Value>, ApplicationError> {
-    prompt_snapshot.as_object().ok_or_else(|| {
-        ApplicationError::ValidationError(
-            "agent.invalid_prompt_snapshot: prompt snapshot must be an object".to_string(),
-        )
-    })
 }

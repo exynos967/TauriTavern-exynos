@@ -1,3 +1,4 @@
+mod chat_state_store;
 mod fs_tree;
 mod lifecycle_store;
 mod persistent_store;

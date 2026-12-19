@@ -165,7 +165,7 @@ pub struct ChatMessageSearchFilters {
 pub struct ChatMessageSearchQuery {
     /// Internal text view; never accepted from serialized requests.
     #[serde(skip)]
-    pub frozen_macros: Option<std::sync::Arc<tt_domain::frozen_macros::FrozenMacros>>,
+    pub macro_engine: Option<std::sync::Arc<tt_domain::macro_engine::MacroEngine>>,
     pub query: String,
     pub limit: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]

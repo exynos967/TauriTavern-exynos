@@ -32,6 +32,30 @@ impl JsonDocument {
         self.members.is_empty()
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.members.keys().map(String::as_str)
+    }
+
+    /// Returns the raw serialized JSON slice of a direct member without normalizing
+    /// number spellings, key order, or surrogate escapes.
+    pub fn get_raw(&self, key: &str) -> Option<Box<RawValue>> {
+        self.members.get(key).map(Node::to_raw_value)
+    }
+
+    pub fn iter_raw(&self) -> Vec<(String, Box<RawValue>)> {
+        self.members
+            .iter()
+            .map(|(k, node)| (k.clone(), node.to_raw_value()))
+            .collect()
+    }
+
+    pub fn into_raw_entries(self) -> Vec<(String, Box<RawValue>)> {
+        self.members
+            .into_iter()
+            .map(|(k, node)| (k, node.into_raw_value()))
+            .collect()
+    }
+
     /// Reads without changing the stored text, including along array-index paths.
     pub fn get<T: DeserializeOwned>(&self, path: &[&str]) -> serde_json::Result<Option<T>> {
         let Some((key, rest)) = path.split_first() else {
@@ -160,6 +184,24 @@ enum Node {
 }
 
 impl Node {
+    fn to_raw_value(&self) -> Box<RawValue> {
+        match self {
+            Node::Text(text) => text.clone(),
+            Node::Object(object) => {
+                RawValue::from_string(object.to_string()).expect("JsonDocument serializes to JSON")
+            }
+        }
+    }
+
+    fn into_raw_value(self) -> Box<RawValue> {
+        match self {
+            Node::Text(text) => text,
+            Node::Object(object) => {
+                RawValue::from_string(object.to_string()).expect("JsonDocument serializes to JSON")
+            }
+        }
+    }
+
     fn is_object(&self) -> bool {
         match self {
             Node::Text(text) => is_object(text),

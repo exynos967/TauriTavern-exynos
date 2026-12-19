@@ -130,6 +130,7 @@ impl LlmApiLogStore {
             stream: meta.stream,
             response_raw_kind: meta.response_raw_kind,
             view,
+            provenance: None,
         })
     }
 

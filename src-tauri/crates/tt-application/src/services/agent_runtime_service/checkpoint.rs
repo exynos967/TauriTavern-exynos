@@ -487,6 +487,9 @@ fn hydrate_frame(
     prepared.runtime_context = Arc::clone(context);
     frame.progress.session.runtime_context = Arc::clone(context);
     frame.progress.session.effective_skills = prepared.effective_skills.clone().into();
+    frame.progress.session.active_world_books = prepared.active_world_books.clone();
+    frame.progress.session.activated_worldinfo_refs =
+        prepared.activated_worldinfo_refs.iter().cloned().collect();
     reset_transport_for_resume(&mut prepared.request);
     Ok(())
 }

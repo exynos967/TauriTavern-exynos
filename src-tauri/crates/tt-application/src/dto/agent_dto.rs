@@ -3,8 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use tt_domain::models::agent::profile::{
-    AgentContextPolicy, AgentPresetRef, AgentProfileDefinition, AgentProfileSummary,
-    AgentReasoningEffort,
+    AgentPresetRef, AgentProfileDefinition, AgentProfileSummary,
 };
 use tt_domain::models::agent::{
     AgentChatRef, AgentDelegationContinuation, AgentInvocationExitPolicy, AgentInvocationKind,
@@ -18,36 +17,10 @@ use tt_ports::repositories::agent_profile_repository::{
 };
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPrepareSessionRunDto {
-    pub session_id: String,
-    pub input: AgentSessionRunInput,
-    pub profile: AgentProfileDefinition,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum AgentSessionRunInput {
     Message { text: String },
     Compaction,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPrepareSessionRunResultDto {
-    pub expected_history_seq: u64,
-    pub macro_messages: AgentSessionMacroMessagesDto,
-    pub request: AgentPromptAssemblyBrokerRequestDto,
-}
-
-/// What the Session macros read from the whole history, the new user message included.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentSessionMacroMessagesDto {
-    pub message_count: u64,
-    pub last_message: Option<tt_domain::models::agent::AgentModelMessage>,
-    pub last_user_message: Option<tt_domain::models::agent::AgentModelMessage>,
-    pub last_assistant_message: Option<tt_domain::models::agent::AgentModelMessage>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -56,12 +29,16 @@ pub struct AgentStartSessionRunDto {
     pub session_id: String,
     pub input: AgentSessionRunInput,
     pub profile: AgentProfileDefinition,
-    pub expected_history_seq: u64,
-    pub prompt_snapshot: Value,
-    pub prompt_assembly_request: AgentPromptAssemblyBrokerRequestDto,
+    #[serde(default)]
+    pub expected_history_seq: Option<u64>,
+    #[serde(default)]
+    pub prompt_snapshot: Option<Value>,
+    #[serde(default)]
     pub generation_intent: serde_json::Map<String, Value>,
     #[serde(default)]
     pub stream: Option<bool>,
+    #[serde(default)]
+    pub accepts_images: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -178,149 +155,6 @@ pub struct AgentResolveSystemPromptDto {
 #[serde(rename_all = "camelCase")]
 pub struct AgentResolveSystemPromptResultDto {
     pub agent_system_prompt: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPreparePromptAssemblyDto {
-    #[serde(default)]
-    pub profile_id: Option<String>,
-    #[serde(default = "default_generation_type")]
-    pub generation_type: String,
-    pub frozen_run_input_snapshot: Value,
-    #[serde(default)]
-    pub json_schema: Option<Value>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentBuildCurrentModelConnectionSnapshotDto {
-    pub settings: Value,
-    pub model: String,
-    #[serde(default)]
-    pub secret_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentBuildCurrentModelConnectionSnapshotResultDto {
-    pub current_model_connection: Value,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentApplyCurrentModelConnectionSnapshotDto {
-    pub settings: Value,
-    pub current_model_connection: Value,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentApplyCurrentModelConnectionSnapshotResultDto {
-    pub settings: Value,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPreparePromptAssemblyResultDto {
-    pub mode: AgentPromptAssemblyModeDto,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request: Option<AgentPromptAssemblyBrokerRequestDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assembly: Option<AgentPromptAssemblyRequestMetadataDto>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentPromptAssemblyModeDto {
-    CurrentPromptSnapshot,
-    FrontendPromptAssembly,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPromptAssemblyBrokerRequestDto {
-    pub schema_version: u32,
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assembly_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<AgentPromptAssemblyScopeDto>,
-    pub profile_id: String,
-    pub generation_type: String,
-    pub frozen_run_input_snapshot: Value,
-    pub settings: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    pub preset_ref: AgentPresetRef,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<AgentReasoningEffort>,
-    pub agent_context_policy: AgentContextPolicy,
-    pub agent_system_prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_task_prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_agent_prompt_components: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub json_schema: Option<Value>,
-    pub fingerprint: AgentPromptAssemblyFingerprintDto,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPromptAssemblyFingerprintDto {
-    pub preset_sha256: String,
-    pub frozen_run_input_snapshot_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_task_prompt_sha256: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPromptAssemblyScopeDto {
-    pub run_id: String,
-    pub invocation_id: String,
-    pub invocation_kind: AgentInvocationKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_invocation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
-    pub exit_policy: AgentInvocationExitPolicy,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPromptAssemblyRequestMetadataDto {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assembly_id: Option<String>,
-    pub schema_version: u32,
-    pub engine: String,
-    pub profile_id: String,
-    pub preset_ref: AgentPresetRef,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<AgentPromptAssemblyScopeDto>,
-    pub fingerprint: AgentPromptAssemblyFingerprintDto,
-}
-
-impl AgentPromptAssemblyBrokerRequestDto {
-    pub fn metadata(&self) -> AgentPromptAssemblyRequestMetadataDto {
-        AgentPromptAssemblyRequestMetadataDto {
-            assembly_id: self.assembly_id.clone(),
-            schema_version: self.schema_version,
-            engine: "frontend-prompt-assembly-broker".into(),
-            profile_id: self.profile_id.clone(),
-            preset_ref: self.preset_ref.clone(),
-            scope: self.scope.clone(),
-            fingerprint: self.fingerprint.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentReadPromptAssemblyRequestDto {
-    pub run_id: String,
-    pub assembly_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1031,23 +865,6 @@ pub struct AgentResolveChatCommitDto {
 pub struct AgentResolvePersistentStateMetadataUpdateDto {
     pub run_id: String,
     pub update_id: String,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentResolvePromptAssemblyDto {
-    pub run_id: String,
-    pub assembly_id: String,
-    #[serde(default)]
-    pub prompt_snapshot: Option<Value>,
-    #[serde(default)]
-    pub frozen_run_input_snapshot: Option<Value>,
-    #[serde(default)]
-    pub generation_intent: Option<Value>,
-    #[serde(default)]
-    pub assembly: Option<Value>,
-    #[serde(default)]
     pub error: Option<String>,
 }
 

@@ -6,7 +6,7 @@ use rquickjs::function::{Opt, Rest};
 use rquickjs::module::{Declarations, Exports, ModuleDef};
 use rquickjs::object::Accessor;
 use rquickjs::{Coerced, Ctx, Exception, FromJs, Function, JsLifetime, Object, Result, Value};
-use tt_domain::frozen_macros::MAX_EXPANDED_TEXT_BYTES;
+use tt_domain::macro_engine::MAX_EXPANDED_TEXT_BYTES;
 use tt_ports::workspace_shell::WorkspaceShellContext;
 
 use super::files::{Files, workspace_path};
@@ -137,7 +137,7 @@ impl ModuleDef for RuntimeModule {
             "render",
             Function::new(ctx.clone(), move |ctx: Ctx<'_>, text: String| {
                 context
-                    .frozen_macros
+                    .macro_engine
                     .render(&text, MAX_EXPANDED_TEXT_BYTES)
                     .map(std::borrow::Cow::into_owned)
                     .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))

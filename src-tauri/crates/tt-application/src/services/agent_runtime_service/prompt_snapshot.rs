@@ -2,7 +2,10 @@ use serde_json::{Map, Value, json};
 
 use crate::errors::ApplicationError;
 use crate::services::agent_model_gateway::{canonical_request_messages, canonical_request_tools};
-use crate::services::chat_completion_service::STABLE_CHAT_ID_FIELD;
+use crate::services::chat_completion_service::{
+    CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, STABLE_CHAT_ID_FIELD,
+};
+use crate::services::context_compiler_service::CompiledContext;
 use tt_domain::models::agent::profile::{AgentContextPolicy, ResolvedAgentProfile};
 use tt_domain::models::agent::{
     AgentModelContentPart, AgentModelMessage, AgentModelRequest, AgentModelTool,
@@ -383,6 +386,76 @@ fn reject_agent_prompt_marker(value: &Value) -> Result<(), ApplicationError> {
     ))
 }
 
+pub(super) fn request_from_compiled(compiled: &CompiledContext) -> AgentPromptRequest {
+    let mut payload = compiled.generation_parameters.clone();
+    payload.remove("messages");
+    payload.remove("prompt");
+    payload.remove("tools");
+    payload.remove("tool_choice");
+    payload.insert("stream".to_string(), Value::Bool(false));
+    payload
+        .entry("chat_completion_source".to_string())
+        .or_insert_with(|| Value::String("openai".to_string()));
+    payload.insert(
+        CACHE_SCOPE_FIELD.to_string(),
+        Value::String(compiled.cache_scope.clone()),
+    );
+    payload.insert(
+        CACHE_STATIC_PREFIX_END_FIELD.to_string(),
+        Value::from(compiled.static_prefix_end_index as u64),
+    );
+    payload.insert(
+        CACHE_HISTORY_END_FIELD.to_string(),
+        Value::from(compiled.history_end_index as u64),
+    );
+    AgentPromptRequest {
+        payload,
+        messages: compiled.messages.clone(),
+        tools: Vec::new(),
+        accepts_images: compiled.accepts_images,
+    }
+}
+
+pub(super) fn attach_frozen_run_input_snapshot(
+    mut prompt_snapshot: Value,
+    frozen_run_input_snapshot: Option<Value>,
+) -> Result<Value, ApplicationError> {
+    let Some(frozen) = frozen_run_input_snapshot else {
+        return Ok(prompt_snapshot);
+    };
+    let object = prompt_snapshot.as_object_mut().ok_or_else(|| {
+        ApplicationError::ValidationError(
+            "agent.invalid_prompt_snapshot: prompt snapshot must be an object".to_string(),
+        )
+    })?;
+    object.insert("frozenRunInputSnapshot".to_string(), frozen);
+    Ok(prompt_snapshot)
+}
+
+pub(super) fn world_info_scope_from_snapshot(snapshot: &Value) -> (Vec<String>, Vec<String>) {
+    let books = snapshot
+        .get("activeWorldBooks")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let refs = snapshot
+        .get("activatedWorldInfoRefs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    (books, refs)
+}
+
 /// Compile captured values once per invocation; readers share the immutable table.
 pub(super) fn runtime_context_from_snapshot(
     snapshot: &Value,
@@ -390,7 +463,7 @@ pub(super) fn runtime_context_from_snapshot(
     let macros = snapshot
         .pointer("/frozenRunInputSnapshot/macroContext")
         .map(|context| {
-            tt_domain::frozen_macros::FrozenMacros::from_context(
+            tt_domain::macro_engine::MacroEngine::from_context(
                 context,
                 snapshot.pointer("/frozenRunInputSnapshot/promptInputs/extensionPrompts"),
             )
@@ -399,7 +472,7 @@ pub(super) fn runtime_context_from_snapshot(
         .unwrap_or_default();
     Ok(std::sync::Arc::new(
         tt_ports::workspace_shell::WorkspaceShellContext {
-            frozen_macros: std::sync::Arc::new(macros),
+            macro_engine: std::sync::Arc::new(macros),
             host: crate::services::agent_tools::build_script_context_json(snapshot)
                 .inspect_err(|error| {
                     tracing::debug!(%error, "JavaScript chat context is unavailable");

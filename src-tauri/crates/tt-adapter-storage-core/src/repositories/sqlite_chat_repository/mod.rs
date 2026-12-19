@@ -27,8 +27,8 @@ use tt_contracts::chat::{
     PinnedCharacterChat, PinnedGroupChat,
 };
 use tt_domain::errors::DomainError;
-use tt_domain::frozen_macros::MAX_EXPANDED_TEXT_BYTES;
 use tt_domain::json_document::JsonDocument;
+use tt_domain::macro_engine::MAX_EXPANDED_TEXT_BYTES;
 use tt_domain::models::chat::{
     Chat, normalize_chat_file_name, normalize_chat_file_stem, strip_jsonl_extension,
 };
@@ -943,7 +943,7 @@ impl SqliteChatRepository {
             .iter()
             .any(|t| t.chars().any(|ch| ch.is_ascii_alphabetic()));
         let filters = query.filters.clone();
-        let frozen_macros = query.frozen_macros.clone();
+        let macro_engine = query.macro_engine.clone();
         let limit = query.limit;
 
         self.library
@@ -1022,7 +1022,7 @@ impl SqliteChatRepository {
                     {
                         continue;
                     }
-                    let text_to_search = if let Some(ref macros) = frozen_macros {
+                    let text_to_search = if let Some(ref macros) = macro_engine {
                         macros
                             .render(&mes, MAX_EXPANDED_TEXT_BYTES)
                             .map(|cow| cow.into_owned())

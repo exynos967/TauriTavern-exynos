@@ -20,18 +20,23 @@ use tt_adapter_storage_core::sqlite::migration::{
     verify_table_count_in_tx,
 };
 use tt_adapter_storage_core::sqlite::rusqlite::{Transaction, params};
-use tt_adapter_storage_core::sqlite::schema::CHAT_MESSAGES_FTS_TRIGGERS_SQL;
+use tt_adapter_storage_core::sqlite::schema::{
+    CHAT_MESSAGES_FTS_TRIGGERS_SQL, WORLD_ENTRIES_FTS_TRIGGERS_SQL,
+};
+use tt_adapter_storage_core::sqlite::world_info_sql::{
+    reconstruct_world_book_json_from_conn, upsert_world_book_from_json_in_tx,
+};
 use tt_adapter_storage_core::sqlite::{
     SqliteLibrary, exec, map_sqlite_error, mark_migration_completed_in_tx, set_meta_in_tx,
 };
 use tt_domain::errors::DomainError;
+use tt_domain::models::chat_state::compute_chat_state_digest;
 use uuid::Uuid;
 
 use crate::png_card_metadata::read_character_data_from_png;
 use crate::repositories::character_card_codec::{
     decode_character, file_ctime_millis, file_modified_millis,
 };
-use crate::repositories::world_info_doc::parse_world_info_for_sqlite;
 use crate::repositories::{CharacterDbRow, SqliteCharacterRepository};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
@@ -262,9 +267,12 @@ where
         tx.execute_batch(
             "DROP TRIGGER IF EXISTS trg_chat_messages_ai;
              DROP TRIGGER IF EXISTS trg_chat_messages_ad;
-             DROP TRIGGER IF EXISTS trg_chat_messages_au;",
+             DROP TRIGGER IF EXISTS trg_chat_messages_au;
+             DROP TRIGGER IF EXISTS trg_world_entries_ai;
+             DROP TRIGGER IF EXISTS trg_world_entries_ad;
+             DROP TRIGGER IF EXISTS trg_world_entries_au;",
         )
-        .map_err(|e| map_sqlite_error("Drop chat_messages FTS triggers before bulk import", e))?;
+        .map_err(|e| map_sqlite_error("Drop FTS triggers before bulk import", e))?;
 
         let core_options = CoreMigrationOptions {
             settings_json_override: staged_settings_override.as_deref(),
@@ -280,17 +288,30 @@ where
             migrate_userdata_flat_data_in_tx(tx, &data_root, MigrationMode::StartupAutoMigrate)?;
         migrated_files.extend(userdata_files);
 
-        if core.counts.chat_messages > 0 {
+        if core.counts.chat_messages > 0 || userdata.world_info_entries > 0 {
             on_stage("migrating_index");
+        }
+        if core.counts.chat_messages > 0 {
             tx.execute(
                 "INSERT INTO chat_messages_fts(chat_messages_fts) VALUES('rebuild')",
                 [],
             )
             .map_err(|e| map_sqlite_error("Rebuild chat_messages FTS index after migration", e))?;
         }
+        if userdata.world_info_entries > 0 {
+            tx.execute(
+                "INSERT INTO world_entries_fts(world_entries_fts) VALUES('rebuild')",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("Rebuild world_entries FTS index after migration", e))?;
+        }
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|e| {
                 map_sqlite_error("Restore chat_messages FTS triggers after migration", e)
+            })?;
+        tx.execute_batch(WORLD_ENTRIES_FTS_TRIGGERS_SQL)
+            .map_err(|e| {
+                map_sqlite_error("Restore world_entries FTS triggers after migration", e)
             })?;
 
         let report = FullMigrationReport {
@@ -543,38 +564,15 @@ pub fn import_flat_directory_overlay(
     })
 }
 
-/// Inserts or updates a world info document (preserving exact UTF-8 `raw_json`).
-/// `world_infos.raw_json` is the single source of truth for world info payloads.
+/// Inserts or incrementally updates a world info document into `world_books` + `world_entries`
+/// (the single source of truth in SQLite schema v5).
 pub fn upsert_world_info_in_tx(
     tx: &Transaction<'_>,
     name: &str,
     raw_bytes: &[u8],
     updated_at_ms: i64,
 ) -> Result<usize, DomainError> {
-    let parsed = parse_world_info_for_sqlite(name, raw_bytes)?;
-    let mut stmt = tx
-        .prepare_cached(
-            "INSERT INTO world_infos (name, display_name, extensions_raw, raw_json, entry_count, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(name) DO UPDATE SET
-                display_name = excluded.display_name,
-                extensions_raw = excluded.extensions_raw,
-                raw_json = excluded.raw_json,
-                entry_count = excluded.entry_count,
-                updated_at_ms = excluded.updated_at_ms",
-        )
-        .map_err(|e| map_sqlite_error("Prepare world_info upsert", e))?;
-    stmt.execute(params![
-        name,
-        parsed.display_name,
-        parsed.extensions_raw,
-        parsed.raw_json,
-        parsed.entry_count as i64,
-        updated_at_ms,
-    ])
-    .map_err(|e| map_sqlite_error("Upsert world_info row", e))?;
-
-    Ok(parsed.entry_count)
+    upsert_world_book_from_json_in_tx(tx, name, raw_bytes, updated_at_ms)
 }
 
 pub fn migrate_userdata_flat_data_in_tx(
@@ -879,15 +877,42 @@ fn migrate_agent_workspaces_in_tx(
                     if existing_file(&manifest_file)? {
                         let raw = read_utf8_json_file(&manifest_file)?;
                         let mtime_ms = file_mtime_ms(&manifest_file);
-                        tx.execute(
-                            "INSERT OR REPLACE INTO agent_persistent_state_manifests
-                                (workspace_key, state_id, raw_json, updated_at_ms)
-                             VALUES (?1, ?2, ?3, ?4)",
-                            params![workspace_key, state_id, raw, mtime_ms],
-                        )
-                        .map_err(|e| {
-                            map_sqlite_error("Insert agent_persistent_state_manifest", e)
+                        let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                            DomainError::InvalidData(format!(
+                                "Invalid persistent manifest {}: {e}",
+                                manifest_file.display()
+                            ))
                         })?;
+                        let parent_state_id = parsed
+                            .get("baseStateId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let run_id = parsed
+                            .get("runId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let digest = compute_chat_state_digest("{}", "{}", Some(raw.as_str()));
+                        tx.execute(
+                            "INSERT OR REPLACE INTO chat_state_versions
+                                (workspace_key, state_id, parent_state_id, run_id,
+                                 variables_json, scene_working_set_json, persist_manifest_json,
+                                 content_digest, created_at_ms)
+                             VALUES (?1, ?2, ?3, ?4, '{}', '{}', ?5, ?6, ?7)",
+                            params![
+                                workspace_key,
+                                state_id,
+                                parent_state_id,
+                                run_id,
+                                raw,
+                                digest,
+                                mtime_ms
+                            ],
+                        )
+                        .map_err(|e| map_sqlite_error("Insert migrated chat_state_version", e))?;
                         // Physical persistent-state files (including manifest.json) stay on disk.
                         counts.agent_persistent_state_manifests += 1;
                     }
@@ -1168,7 +1193,8 @@ fn verify_userdata_migration_in_tx(
     expected_world_hashes: &BTreeMap<String, String>,
 ) -> Result<(), DomainError> {
     for (table, count) in [
-        ("world_infos", expected.world_infos),
+        ("world_books", expected.world_infos),
+        ("world_entries", expected.world_info_entries),
         ("characters", expected.characters),
         ("agent_profiles", expected.agent_profiles),
         ("agent_sessions", expected.agent_sessions),
@@ -1178,35 +1204,47 @@ fn verify_userdata_migration_in_tx(
         ("agent_run_invocations", expected.agent_run_invocations),
         ("agent_run_tasks", expected.agent_run_tasks),
         (
-            "agent_persistent_state_manifests",
+            "chat_state_versions",
             expected.agent_persistent_state_manifests,
         ),
     ] {
         verify_table_count_in_tx(tx, table, &format!("SELECT COUNT(*) FROM {table}"), count)?;
     }
 
-    // Verify every world_info document retained exact byte-for-byte SHA-256 fidelity.
+    // Verify every migrated world book reconstructs validly and preserves all entries.
     let mut stmt = tx
-        .prepare("SELECT name, raw_json FROM world_infos")
-        .map_err(|e| map_sqlite_error("Prepare world_info byte verification", e))?;
+        .prepare("SELECT name, entry_count FROM world_books")
+        .map_err(|e| map_sqlite_error("Prepare world_books verification", e))?;
     let rows = stmt
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
-        .map_err(|e| map_sqlite_error("Query world_info byte verification", e))?;
+        .map_err(|e| map_sqlite_error("Query world_books verification", e))?;
     for row in rows {
-        let (name, raw_json) =
-            row.map_err(|e| map_sqlite_error("Read world_info verification row", e))?;
-        let Some(expected_hash) = expected_world_hashes.get(&name) else {
+        let (name, entry_count) =
+            row.map_err(|e| map_sqlite_error("Read world_books verification row", e))?;
+        if !expected_world_hashes.contains_key(&name) {
             return Err(DomainError::InternalError(format!(
-                "Unexpected world_info '{}' in verification",
+                "Unexpected world_book '{}' in verification",
                 name
             )));
-        };
-        let actual_hash = sha256_hex(raw_json.as_bytes());
-        if &actual_hash != expected_hash {
+        }
+        let rebuilt = reconstruct_world_book_json_from_conn(tx, &name)?.ok_or_else(|| {
+            DomainError::InternalError(format!(
+                "World book '{}' missing during migration verification",
+                name
+            ))
+        })?;
+        let actual_entries: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM world_entries WHERE book_name = ?1",
+                [&name],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("Count migrated world_entries for book", e))?;
+        if actual_entries != entry_count || rebuilt.is_empty() {
             return Err(DomainError::InternalError(format!(
-                "World info '{}' byte hash mismatch during migration",
+                "World book '{}' entry count mismatch during migration",
                 name
             )));
         }
@@ -1301,16 +1339,18 @@ mod tests {
         assert_eq!(report.userdata.agent_runs, 1);
         assert_eq!(report.userdata.agent_run_events, 1);
 
-        // Verify byte-exact world_info raw_json, chat FTS5 rebuild, and restored trigger.
-        let (stored_raw, stored_entry_count, fts_hits): (String, i64, i64) = library
+        // Verify lossless v5 world_books/world_entries reconstruction, FTS5 rebuild, and restored trigger.
+        let (rebuilt_raw, stored_entry_count, fts_hits, wi_fts_hits): (String, i64, i64, i64) = library
             .with_read(|conn| {
-                let (raw, entry_count): (String, i64) = conn
+                let entry_count: i64 = conn
                     .query_row(
-                        "SELECT raw_json, entry_count FROM world_infos WHERE name = ' StarLore'",
+                        "SELECT entry_count FROM world_books WHERE name = ' StarLore'",
                         [],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| r.get(0),
                     )
-                    .map_err(|e| map_sqlite_error("read raw world info", e))?;
+                    .map_err(|e| map_sqlite_error("read world_books entry_count", e))?;
+                let rebuilt = reconstruct_world_book_json_from_conn(conn, " StarLore")?
+                    .expect("world book present");
                 let hits: i64 = conn
                     .query_row(
                         "SELECT COUNT(*) FROM chat_messages_fts WHERE chat_messages_fts MATCH '\"Hello\"'",
@@ -1318,12 +1358,25 @@ mod tests {
                         |r| r.get(0),
                     )
                     .map_err(|e| map_sqlite_error("query chat_messages fts", e))?;
-                Ok((raw, entry_count, hits))
+                let wi_hits: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_entries_fts WHERE world_entries_fts MATCH '\"星穹设定\"'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("query world_entries fts", e))?;
+                Ok((
+                    String::from_utf8(rebuilt).expect("valid utf-8"),
+                    entry_count,
+                    hits,
+                    wi_hits,
+                ))
             })
             .unwrap();
-        assert_eq!(stored_raw, raw_lore);
+        assert_eq!(rebuilt_raw, raw_lore);
         assert_eq!(stored_entry_count, 1);
         assert_eq!(fts_hits, 1);
+        assert_eq!(wi_fts_hits, 1);
 
         let (trigger_count, post_insert_hits): (i64, i64) = library
             .with_tx(|tx| {

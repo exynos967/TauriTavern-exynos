@@ -5,12 +5,132 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use tt_domain::errors::DomainError;
+use tt_domain::models::chat_state::compute_chat_state_digest;
 
 use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 
+use super::world_info_sql::upsert_world_book_from_json_in_tx;
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
+
+pub const WORLD_ENTRIES_FTS_TRIGGERS_SQL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS trg_world_entries_ai AFTER INSERT ON world_entries BEGIN
+    INSERT INTO world_entries_fts(rowid, comment, keys_text, l1_card, content)
+    VALUES (new.id, new.comment, new.keys_text, new.l1_card, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_world_entries_ad AFTER DELETE ON world_entries BEGIN
+    INSERT INTO world_entries_fts(world_entries_fts, rowid, comment, keys_text, l1_card, content)
+    VALUES ('delete', old.id, old.comment, old.keys_text, old.l1_card, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_world_entries_au AFTER UPDATE ON world_entries
+WHEN old.comment IS NOT new.comment
+  OR old.keys_text IS NOT new.keys_text
+  OR old.l1_card IS NOT new.l1_card
+  OR old.content IS NOT new.content BEGIN
+    INSERT INTO world_entries_fts(world_entries_fts, rowid, comment, keys_text, l1_card, content)
+    VALUES ('delete', old.id, old.comment, old.keys_text, old.l1_card, old.content);
+    INSERT INTO world_entries_fts(rowid, comment, keys_text, l1_card, content)
+    VALUES (new.id, new.comment, new.keys_text, new.l1_card, new.content);
+END;
+"#;
+
+const WORLD_INFO_AND_CHAT_STATE_V5_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS world_books (
+    name                TEXT PRIMARY KEY,
+    display_name        TEXT NOT NULL,
+    book_meta_raw       TEXT NOT NULL,
+    entry_key_order_json TEXT NOT NULL,
+    entry_count         INTEGER NOT NULL DEFAULT 0,
+    revision            INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS world_entries (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_name               TEXT NOT NULL REFERENCES world_books(name) ON DELETE CASCADE,
+    entry_key               TEXT NOT NULL,
+    uid                     INTEGER NOT NULL,
+    display_order           INTEGER NOT NULL DEFAULT 100,
+    comment                 TEXT NOT NULL DEFAULT '',
+    content                 TEXT NOT NULL DEFAULT '',
+    content_sha256          TEXT NOT NULL,
+    token_count             INTEGER NOT NULL DEFAULT 0,
+    l0_line                 TEXT NOT NULL DEFAULT '',
+    l1_card                 TEXT NOT NULL DEFAULT '',
+    l1_source               TEXT NOT NULL DEFAULT 'auto'
+                            CHECK(l1_source IN ('auto', 'manual', 'llm')),
+    l1_content_sha256       TEXT NOT NULL DEFAULT '',
+    disabled                INTEGER NOT NULL DEFAULT 0,
+    constant                INTEGER NOT NULL DEFAULT 0,
+    vectorized              INTEGER NOT NULL DEFAULT 0,
+    selective               INTEGER NOT NULL DEFAULT 1,
+    selective_logic         INTEGER NOT NULL DEFAULT 0,
+    keys_json               TEXT NOT NULL DEFAULT '[]',
+    keys_text               TEXT NOT NULL DEFAULT '',
+    secondary_keys_json     TEXT NOT NULL DEFAULT '[]',
+    position                INTEGER NOT NULL DEFAULT 0,
+    depth                   INTEGER NOT NULL DEFAULT 4,
+    role                    INTEGER NOT NULL DEFAULT 0,
+    outlet_name             TEXT NOT NULL DEFAULT '',
+    probability             INTEGER NOT NULL DEFAULT 100,
+    use_probability         INTEGER NOT NULL DEFAULT 1,
+    ignore_budget           INTEGER NOT NULL DEFAULT 0,
+    scan_depth              INTEGER,
+    case_sensitive          INTEGER,
+    match_whole_words       INTEGER,
+    exclude_recursion       INTEGER NOT NULL DEFAULT 0,
+    prevent_recursion       INTEGER NOT NULL DEFAULT 0,
+    delay_until_recursion   INTEGER NOT NULL DEFAULT 0,
+    sticky                  INTEGER,
+    cooldown                INTEGER,
+    delay                   INTEGER,
+    inclusion_group         TEXT NOT NULL DEFAULT '',
+    group_override          INTEGER NOT NULL DEFAULT 0,
+    group_weight            INTEGER NOT NULL DEFAULT 100,
+    use_group_scoring       INTEGER,
+    triggers_json           TEXT NOT NULL DEFAULT '[]',
+    character_filter_json   TEXT,
+    decorators_json         TEXT NOT NULL DEFAULT '[]',
+    match_sources_mask      INTEGER NOT NULL DEFAULT 0,
+    extra_raw_json          TEXT NOT NULL DEFAULT '{}',
+    updated_at_ms           INTEGER NOT NULL,
+    UNIQUE(book_name, entry_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_world_entries_book_uid
+    ON world_entries(book_name, uid);
+CREATE INDEX IF NOT EXISTS idx_world_entries_book_order
+    ON world_entries(book_name, disabled, constant, display_order DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS world_entries_fts USING fts5(
+    comment,
+    keys_text,
+    l1_card,
+    content,
+    content='world_entries',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TABLE IF NOT EXISTS chat_state_versions (
+    workspace_key           TEXT NOT NULL,
+    state_id                TEXT NOT NULL,
+    parent_state_id         TEXT,
+    run_id                  TEXT,
+    variables_json          TEXT NOT NULL DEFAULT '{}',
+    scene_working_set_json  TEXT NOT NULL DEFAULT '{}',
+    persist_manifest_json   TEXT,
+    content_digest          TEXT NOT NULL,
+    created_at_ms           INTEGER NOT NULL,
+    PRIMARY KEY (workspace_key, state_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_state_versions_parent
+    ON chat_state_versions(workspace_key, parent_state_id);
+"#;
 
 pub const CHAT_MESSAGES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_chat_messages_ai AFTER INSERT ON chat_messages BEGIN
@@ -246,15 +366,6 @@ CREATE TABLE IF NOT EXISTS characters (
     updated_at_ms INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS world_infos (
-    name TEXT PRIMARY KEY,
-    display_name TEXT NOT NULL DEFAULT '',
-    extensions_raw TEXT NOT NULL DEFAULT '{}',
-    raw_json TEXT NOT NULL,
-    entry_count INTEGER NOT NULL DEFAULT 0,
-    updated_at_ms INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS agent_profiles (
     id TEXT PRIMARY KEY,
     raw_json TEXT NOT NULL,
@@ -326,14 +437,6 @@ CREATE TABLE IF NOT EXISTS agent_run_tasks (
     raw_json TEXT NOT NULL,
     PRIMARY KEY (run_id, task_id)
 );
-
-CREATE TABLE IF NOT EXISTS agent_persistent_state_manifests (
-    workspace_key TEXT NOT NULL,
-    state_id TEXT NOT NULL,
-    raw_json TEXT NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (workspace_key, state_id)
-);
 "#;
 
 /// Applies schema creation or upgrades. Returns `Ok(true)` when legacy tables were
@@ -369,9 +472,17 @@ pub(super) fn apply_migrations(
     if current_version < 1 {
         tx.execute_batch(SCHEMA_V1_SQL)
             .map_err(|error| map_sqlite_error("Failed to apply SQLite schema", error))?;
+        tx.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+            .map_err(|error| {
+                map_sqlite_error("Failed to apply v5 world_books/chat_state schema", error)
+            })?;
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|error| {
                 map_sqlite_error("Failed to create chat_messages FTS triggers", error)
+            })?;
+        tx.execute_batch(WORLD_ENTRIES_FTS_TRIGGERS_SQL)
+            .map_err(|error| {
+                map_sqlite_error("Failed to create world_entries FTS triggers", error)
             })?;
     } else if current_version < 2 {
         migrate_v1_to_v2_in_tx(&tx, db_path)?;
@@ -399,10 +510,8 @@ pub(super) fn apply_migrations(
         })?;
     }
 
-    let mut dropped_redundant_world_info = false;
+    let mut dropped_legacy_tables = false;
     if (1..4).contains(&current_version) {
-        // v4 drops the unconsumed `world_info_entries` duplicate table and its trigram FTS5
-        // shadow index; `world_infos.raw_json` remains the single source of truth.
         let had_table: bool = tx
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('world_info_entries', 'world_info_entries_fts') LIMIT 1",
@@ -422,7 +531,12 @@ pub(super) fn apply_migrations(
         .map_err(|error| {
             map_sqlite_error("Failed to drop redundant world_info_entries tables", error)
         })?;
-        dropped_redundant_world_info = had_table;
+        dropped_legacy_tables |= had_table;
+    }
+
+    if (1..5).contains(&current_version) {
+        let dropped_v4 = migrate_v4_to_v5_in_tx(&tx)?;
+        dropped_legacy_tables |= dropped_v4;
     }
 
     tx.execute(
@@ -436,7 +550,170 @@ pub(super) fn apply_migrations(
     tx.commit()
         .map_err(|error| map_sqlite_error("Failed to commit SQLite schema migration", error))?;
 
-    Ok(dropped_redundant_world_info)
+    Ok(dropped_legacy_tables)
+}
+
+/// Upgrades a v4 (or earlier) database to v5 atomically inside a single transaction:
+/// 1. Migrates `world_infos` into `world_books` + `world_entries` + `world_entries_fts`,
+///    verifying counts before dropping `world_infos`.
+/// 2. Migrates `agent_persistent_state_manifests` into `chat_state_versions`,
+///    verifying counts before dropping `agent_persistent_state_manifests`.
+fn migrate_v4_to_v5_in_tx(tx: &Transaction<'_>) -> Result<bool, DomainError> {
+    tx.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+        .map_err(|error| {
+            map_sqlite_error("Failed to create v5 world_books/chat_state tables", error)
+        })?;
+
+    let mut dropped_any = false;
+
+    let has_world_infos: bool = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'world_infos' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Check legacy world_infos table", e))?
+        .unwrap_or(false);
+
+    if has_world_infos {
+        let legacy_rows: Vec<(String, String, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT name, raw_json, updated_at_ms FROM world_infos ORDER BY name ASC")
+                .map_err(|e| map_sqlite_error("Prepare read legacy world_infos", e))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| map_sqlite_error("Query legacy world_infos", e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| map_sqlite_error("Decode legacy world_infos row", e))?);
+            }
+            out
+        };
+
+        let mut total_expected_entries = 0usize;
+        for (name, raw_json, updated_at_ms) in &legacy_rows {
+            let count =
+                upsert_world_book_from_json_in_tx(tx, name, raw_json.as_bytes(), *updated_at_ms)?;
+            total_expected_entries += count;
+        }
+
+        let migrated_books: i64 = tx
+            .query_row("SELECT COUNT(*) FROM world_books", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_error("Count migrated world_books", e))?;
+        let migrated_entries: i64 = tx
+            .query_row("SELECT COUNT(*) FROM world_entries", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_error("Count migrated world_entries", e))?;
+        if migrated_books as usize != legacy_rows.len()
+            || migrated_entries as usize != total_expected_entries
+        {
+            return Err(DomainError::InvalidData(format!(
+                "v4->v5 world info migration verification failed: expected {} books / {} entries, got {} / {}",
+                legacy_rows.len(),
+                total_expected_entries,
+                migrated_books,
+                migrated_entries
+            )));
+        }
+
+        tx.execute_batch("DROP TABLE world_infos;")
+            .map_err(|e| map_sqlite_error("Drop legacy world_infos table", e))?;
+        dropped_any = true;
+    }
+
+    // Rebuild FTS5 index once in bulk, then attach sync triggers.
+    tx.execute_batch("INSERT INTO world_entries_fts(world_entries_fts) VALUES('rebuild');")
+        .map_err(|e| map_sqlite_error("Rebuild world_entries_fts", e))?;
+    tx.execute_batch(WORLD_ENTRIES_FTS_TRIGGERS_SQL)
+        .map_err(|e| map_sqlite_error("Create world_entries_fts triggers", e))?;
+
+    let has_manifests: bool = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_persistent_state_manifests' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Check legacy agent_persistent_state_manifests table", e))?
+        .unwrap_or(false);
+
+    if has_manifests {
+        let legacy_manifests: Vec<(String, String, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT workspace_key, state_id, raw_json, updated_at_ms
+                     FROM agent_persistent_state_manifests
+                     ORDER BY workspace_key ASC, updated_at_ms ASC, state_id ASC",
+                )
+                .map_err(|e| map_sqlite_error("Prepare read legacy persistent manifests", e))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| map_sqlite_error("Query legacy persistent manifests", e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(
+                    row.map_err(|e| map_sqlite_error("Decode legacy persistent manifest row", e))?,
+                );
+            }
+            out
+        };
+
+        for (workspace_key, state_id, raw_json, updated_at_ms) in &legacy_manifests {
+            let parsed: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
+                DomainError::InvalidData(format!(
+                    "v4->v5 migration failed: invalid persistent manifest JSON for {workspace_key}/{state_id}: {e}"
+                ))
+            })?;
+            let parent_state_id = parsed
+                .get("baseStateId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let run_id = parsed
+                .get("runId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let digest = compute_chat_state_digest("{}", "{}", Some(raw_json.as_str()));
+
+            tx.execute(
+                "INSERT OR REPLACE INTO chat_state_versions (
+                    workspace_key, state_id, parent_state_id, run_id,
+                    variables_json, scene_working_set_json, persist_manifest_json,
+                    content_digest, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, '{}', '{}', ?5, ?6, ?7)",
+                params![
+                    workspace_key,
+                    state_id,
+                    parent_state_id,
+                    run_id,
+                    raw_json,
+                    digest,
+                    updated_at_ms,
+                ],
+            )
+            .map_err(|e| map_sqlite_error("Insert migrated chat_state_version", e))?;
+        }
+
+        let migrated_states: i64 = tx
+            .query_row("SELECT COUNT(*) FROM chat_state_versions", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_error("Count migrated chat_state_versions", e))?;
+        if migrated_states as usize != legacy_manifests.len() {
+            return Err(DomainError::InvalidData(format!(
+                "v4->v5 chat_state_versions migration verification failed: expected {}, got {}",
+                legacy_manifests.len(),
+                migrated_states
+            )));
+        }
+
+        tx.execute_batch("DROP TABLE agent_persistent_state_manifests;")
+            .map_err(|e| map_sqlite_error("Drop legacy agent_persistent_state_manifests", e))?;
+        dropped_any = true;
+    }
+
+    Ok(dropped_any)
 }
 
 struct LegacyV1KvRow {

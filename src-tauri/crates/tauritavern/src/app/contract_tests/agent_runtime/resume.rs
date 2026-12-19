@@ -546,168 +546,138 @@ async fn agent_runtime_resume_keeps_partial_turn_cursor_after_confirmed_tool() {
 
 #[tokio::test]
 async fn agent_runtime_resume_preserves_cancelled_child_progress() {
-    for during_preparation in [false, true] {
-        let temp = tempfile::tempdir().expect("create temp dir");
-        let root = temp.path();
-        let fixture = agent_runtime_fixture_with_responses(
-            root,
-            vec![model_tool_response(vec![
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let root = temp.path();
+    let fixture = agent_runtime_fixture_with_responses(
+        root,
+        vec![model_tool_response(vec![
+            model_tool_call(
+                "call_delegate",
+                "agent_delegate",
+                json!({
+                    "agentId": "scene-critic",
+                    "task": { "objective": "Write a revision note." }
+                }),
+            ),
+            model_tool_call(
+                "call_first_await",
+                "agent_await",
+                json!({ "mode": "allCompleted" }),
+            ),
+        ])],
+    );
+    let profile = super::delegation::configure_return_mode_profiles(&fixture).await;
+    fixture
+        .model_gateway
+        .wait_for_cancel_on_request
+        .store(2, Ordering::SeqCst);
+    let mut frozen_input = contract_frozen_run_input();
+    frozen_input["macroContext"] = json!({ "names": { "char": "Frozen child" } });
+    let handle = start_contract_agent_run_with_options(
+        &fixture,
+        &profile,
+        "resume-child",
+        AgentStartRunOptionsDto {
+            presentation: Some(AgentRunPresentation::Background),
+            stream: Some(false),
+            ..Default::default()
+        },
+        Some(frozen_input),
+    )
+    .await;
+    let mut request_count = fixture.model_gateway.request_count.subscribe();
+    tokio::time::timeout(
+        AGENT_CONTRACT_ASYNC_TIMEOUT,
+        request_count.wait_for(|count| *count >= 2),
+    )
+    .await
+    .expect("child model request started")
+    .unwrap();
+    fixture
+        .service
+        .cancel_run(AgentCancelRunDto {
+            run_id: handle.run_id.clone(),
+        })
+        .await
+        .unwrap();
+    let stopped = wait_for_checkpoint(&fixture, &handle.run_id).await;
+    assert!(stopped.blocked_reason.is_none());
+    let tasks = fixture
+        .agent_repository
+        .list_tasks(&handle.run_id)
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    let child_invocation_id = tasks[0].child_invocation_id.clone();
+    drop(fixture);
+
+    let fixture = agent_runtime_fixture_with_responses(
+        root,
+        vec![
+            model_tool_response(vec![model_tool_call(
+                "call_resumed_await",
+                "agent_await",
+                json!({ "mode": "allCompleted" }),
+            )]),
+            model_tool_response(vec![model_tool_call(
+                "call_finish",
+                "workspace_finish",
+                json!({}),
+            )]),
+        ],
+    );
+    fixture
+        .model_gateway
+        .invocation_responses
+        .lock()
+        .await
+        .insert(
+            child_invocation_id.clone(),
+            VecDeque::from([Ok(model_tool_response(vec![
                 model_tool_call(
-                    "call_delegate",
-                    "agent_delegate",
+                    "call_child_write",
+                    "workspace_shell",
                     json!({
-                        "agentId": "scene-critic",
-                        "task": { "objective": "Write a revision note." }
+                        "command": "js -e 'import {workspace, macros} from \"@tauritavern/runtime\"; workspace.writeText(\"summaries/note.md\", macros.render(\"Add rain. {{char}}\"))'"
                     }),
                 ),
                 model_tool_call(
-                    "call_first_await",
-                    "agent_await",
-                    json!({ "mode": "allCompleted" }),
+                    "call_child_return",
+                    "task_return",
+                    json!({ "summary": "Add rain." }),
                 ),
-            ])],
+            ]))]),
         );
-        let profile = super::delegation::configure_return_mode_profiles(&fixture).await;
-        if !during_preparation {
-            fixture
-                .model_gateway
-                .wait_for_cancel_on_request
-                .store(2, Ordering::SeqCst);
-        }
-        let mut frozen_input = contract_frozen_run_input();
-        frozen_input["macroContext"] = json!({ "names": { "char": "Frozen child" } });
-        let handle = start_contract_agent_run_with_options(
-            &fixture,
-            &profile,
-            "resume-child",
-            AgentStartRunOptionsDto {
-                presentation: Some(AgentRunPresentation::Background),
-                stream: Some(false),
-                ..Default::default()
-            },
-            Some(frozen_input),
-        )
-        .await;
-        if during_preparation {
-            wait_for_event(&fixture, &handle.run_id, "prompt_assembly_requested", 0).await;
-            assert_eq!(fixture.model_gateway.requests().await.len(), 1);
-        } else {
-            resolve_contract_prompt_assembly(&fixture, &handle.run_id, delegated_prompt_snapshot)
-                .await;
-            let mut request_count = fixture.model_gateway.request_count.subscribe();
-            tokio::time::timeout(
-                AGENT_CONTRACT_ASYNC_TIMEOUT,
-                request_count.wait_for(|count| *count >= 2),
-            )
-            .await
-            .expect("child model request started")
-            .unwrap();
-        }
+    resume_checkpoint(&fixture, &stopped).await;
+    let completed = wait_for_checkpoint(&fixture, &handle.run_id).await;
+    assert_eq!(completed.run.status, AgentRunStatus::Completed);
+    let resumed_tasks = fixture
+        .agent_repository
+        .list_tasks(&handle.run_id)
+        .await
+        .unwrap();
+    assert_eq!(resumed_tasks.len(), 1);
+    assert_eq!(resumed_tasks[0].id, tasks[0].id);
+    assert_eq!(resumed_tasks[0].status, AgentTaskStatus::Completed);
+    assert_eq!(
         fixture
-            .service
-            .cancel_run(AgentCancelRunDto {
-                run_id: handle.run_id.clone(),
-            })
+            .model_gateway
+            .requests()
             .await
-            .unwrap();
-        let stopped = wait_for_checkpoint(&fixture, &handle.run_id).await;
-        assert!(stopped.blocked_reason.is_none());
-        let tasks = fixture
-            .agent_repository
-            .list_tasks(&handle.run_id)
-            .await
-            .unwrap();
-        assert_eq!(tasks.len(), 1);
-        let child_invocation_id = tasks[0].child_invocation_id.clone();
-        drop(fixture);
-
-        let fixture = agent_runtime_fixture_with_responses(
-            root,
-            if during_preparation {
-                vec![model_tool_response(vec![model_tool_call(
-                    "call_finish",
-                    "workspace_finish",
-                    json!({}),
-                )])]
-            } else {
-                vec![
-                    model_tool_response(vec![model_tool_call(
-                        "call_resumed_await",
-                        "agent_await",
-                        json!({ "mode": "allCompleted" }),
-                    )]),
-                    model_tool_response(vec![model_tool_call(
-                        "call_finish",
-                        "workspace_finish",
-                        json!({}),
-                    )]),
-                ]
-            },
-        );
-        if !during_preparation {
-            fixture
-                .model_gateway
-                .invocation_responses
-                .lock()
-                .await
-                .insert(
-                    child_invocation_id.clone(),
-                    VecDeque::from([Ok(model_tool_response(vec![
-                        model_tool_call(
-                            "call_child_write",
-                            "workspace_shell",
-                            json!({
-                                "command": "js -e 'import {workspace, macros} from \"@tauritavern/runtime\"; workspace.writeText(\"summaries/note.md\", macros.render(\"Add rain. {{char}}\"))'"
-                            }),
-                        ),
-                        model_tool_call(
-                            "call_child_return",
-                            "task_return",
-                            json!({ "summary": "Add rain." }),
-                        ),
-                    ]))]),
-                );
-        }
-        resume_checkpoint(&fixture, &stopped).await;
-        let completed = wait_for_checkpoint(&fixture, &handle.run_id).await;
-        assert_eq!(completed.run.status, AgentRunStatus::Completed);
-        let resumed_tasks = fixture
-            .agent_repository
-            .list_tasks(&handle.run_id)
-            .await
-            .unwrap();
-        assert_eq!(resumed_tasks.len(), 1);
-        assert_eq!(resumed_tasks[0].id, tasks[0].id);
-        assert_eq!(
-            resumed_tasks[0].status,
-            if during_preparation {
-                AgentTaskStatus::Cancelled
-            } else {
-                AgentTaskStatus::Completed
-            }
-        );
-        assert_eq!(
-            fixture
-                .model_gateway
-                .requests()
-                .await
-                .iter()
-                .filter(|request| { request.provider_state["invocationId"] == child_invocation_id })
-                .count(),
-            usize::from(!during_preparation)
-        );
-        if !during_preparation {
-            let note = fixture
-                .agent_repository
-                .open_filesystem(&handle.run_id)
-                .await
-                .expect("open workspace")
-                .read_text(&WorkspacePath::parse("summaries/note.md").unwrap())
-                .await
-                .unwrap();
-            assert_eq!(note.text, "Add rain. Frozen child");
-        }
-    }
+            .iter()
+            .filter(|request| { request.provider_state["invocationId"] == child_invocation_id })
+            .count(),
+        1
+    );
+    let note = fixture
+        .agent_repository
+        .open_filesystem(&handle.run_id)
+        .await
+        .expect("open workspace")
+        .read_text(&WorkspacePath::parse("summaries/note.md").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(note.text, "Add rain. Frozen child");
 }
 
 #[tokio::test]

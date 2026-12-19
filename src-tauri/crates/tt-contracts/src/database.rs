@@ -154,10 +154,14 @@ pub enum DatabaseOperation {
         dst: NodeId,
         label: String,
         weight: f32,
+        #[serde(default)]
+        metadata: Option<Value>,
     },
     Unlink {
         src: NodeId,
         dst: NodeId,
+        #[serde(default)]
+        label: Option<String>,
     },
     ShortestPath {
         source: NodeId,

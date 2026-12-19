@@ -56,6 +56,8 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::group_chat_commands::restore_group_chat_backup,
         // Chat API commands (unified target-addressed character/group APIs)
         super::chat_api_commands::chat_api_handle,
+        // Unified branch/swipe ChatState commands
+        super::chat_state_commands::chat_state_handle,
         // Extension store commands (global extension persistence)
         super::extension_store_commands::open_extension_store_entry,
         super::extension_store_commands::begin_extension_store_commit,
@@ -106,6 +108,8 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::world_info_commands::abort_world_info_commit,
         super::world_info_commands::delete_world_info,
         super::world_info_commands::import_world_info,
+        super::world_info_commands::world_info_engine_handle,
+        super::world_info_commands::export_world_info_png,
         // Secret commands
         super::secret_commands::secret_handle,
         // Provider metadata commands
@@ -227,6 +231,9 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::chat_completion_commands::generate_chat_completion,
         super::chat_completion_commands::start_chat_completion_stream,
         super::chat_completion_commands::preview_chat_completion_request,
+        super::chat_completion_commands::compile_chat_context_preview,
+        super::chat_completion_commands::compile_and_generate_chat_completion,
+        super::chat_completion_commands::compile_and_start_chat_completion_stream,
         // Text completion commands
         super::text_completion_commands::get_text_completions_status,
         super::text_completion_commands::get_text_completions_props,

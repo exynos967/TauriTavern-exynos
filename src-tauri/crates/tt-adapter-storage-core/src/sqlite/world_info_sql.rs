@@ -1,0 +1,509 @@
+//! Single-truth SQL helpers for `world_books`, `world_entries`, and `world_entries_fts`.
+//! Shared by schema migration, archive export, `SqliteWorldInfoRepository`, flat migration,
+//! and sync projection to avoid duplicating the 35-column mapping across adapters.
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use tt_domain::errors::DomainError;
+use tt_domain::models::world_info::codec::{
+    parse_world_book_json, serialize_world_book_json, sync_entry_fields_into_extra_raw,
+};
+use tt_domain::models::world_info::distill::refresh_entry_derived_fields;
+use tt_domain::models::world_info::{
+    SelectiveLogic, WorldBookMeta, WorldEntry, WorldEntryCharacterFilter, WorldEntryL1Source,
+};
+
+use super::{map_sqlite_error, query_optional, query_vec};
+
+pub const WORLD_ENTRY_SELECT_COLUMNS: &str = "
+    id, book_name, entry_key, uid, display_order, comment, content, content_sha256,
+    token_count, l0_line, l1_card, l1_source, l1_content_sha256,
+    disabled, constant, vectorized, selective, selective_logic,
+    keys_json, keys_text, secondary_keys_json, position, depth, role, outlet_name,
+    probability, use_probability, ignore_budget, scan_depth, case_sensitive, match_whole_words,
+    exclude_recursion, prevent_recursion, delay_until_recursion, sticky, cooldown, delay,
+    inclusion_group, group_override, group_weight, use_group_scoring,
+    triggers_json, character_filter_json, decorators_json, match_sources_mask,
+    extra_raw_json, updated_at_ms
+";
+
+pub fn decode_world_book_meta_row(row: &Row<'_>) -> rusqlite::Result<WorldBookMeta> {
+    let order_json: String = row.get(3)?;
+    let entry_key_order: Vec<String> = serde_json::from_str(&order_json).unwrap_or_default();
+    let entry_count = row.get::<_, i64>(4)?.max(0) as usize;
+    Ok(WorldBookMeta {
+        name: row.get(0)?,
+        display_name: row.get(1)?,
+        book_meta_raw: row.get(2)?,
+        entry_key_order,
+        entry_count,
+        revision: row.get(5)?,
+        updated_at_ms: row.get(6)?,
+    })
+}
+
+pub fn decode_world_entry_row(row: &Row<'_>) -> rusqlite::Result<WorldEntry> {
+    let keys_json: String = row.get(18)?;
+    let secondary_keys_json: String = row.get(20)?;
+    let triggers_json: String = row.get(41)?;
+    let char_filter_json: Option<String> = row.get(42)?;
+    let decorators_json: String = row.get(43)?;
+
+    Ok(WorldEntry {
+        id: Some(row.get(0)?),
+        book_name: row.get(1)?,
+        entry_key: row.get(2)?,
+        uid: row.get(3)?,
+        display_order: row.get(4)?,
+        comment: row.get(5)?,
+        content: row.get(6)?,
+        content_sha256: row.get(7)?,
+        token_count: row.get::<_, i64>(8)?.max(0) as usize,
+        l0_line: row.get(9)?,
+        l1_card: row.get(10)?,
+        l1_source: WorldEntryL1Source::parse_str(&row.get::<_, String>(11)?),
+        l1_content_sha256: row.get(12)?,
+        disabled: row.get::<_, i64>(13)? != 0,
+        constant: row.get::<_, i64>(14)? != 0,
+        vectorized: row.get::<_, i64>(15)? != 0,
+        selective: row.get::<_, i64>(16)? != 0,
+        selective_logic: SelectiveLogic::from_i32(row.get(17)?),
+        keys: serde_json::from_str(&keys_json).unwrap_or_default(),
+        keys_text: row.get(19)?,
+        secondary_keys: serde_json::from_str(&secondary_keys_json).unwrap_or_default(),
+        position: row.get(21)?,
+        depth: row.get(22)?,
+        role: row.get(23)?,
+        outlet_name: row.get(24)?,
+        probability: row.get(25)?,
+        use_probability: row.get::<_, i64>(26)? != 0,
+        ignore_budget: row.get::<_, i64>(27)? != 0,
+        scan_depth: row.get(28)?,
+        case_sensitive: row.get::<_, Option<i64>>(29)?.map(|v| v != 0),
+        match_whole_words: row.get::<_, Option<i64>>(30)?.map(|v| v != 0),
+        exclude_recursion: row.get::<_, i64>(31)? != 0,
+        prevent_recursion: row.get::<_, i64>(32)? != 0,
+        delay_until_recursion: row.get(33)?,
+        sticky: row.get(34)?,
+        cooldown: row.get(35)?,
+        delay: row.get(36)?,
+        inclusion_group: row.get(37)?,
+        group_override: row.get::<_, i64>(38)? != 0,
+        group_weight: row.get(39)?,
+        use_group_scoring: row.get::<_, Option<i64>>(40)?.map(|v| v != 0),
+        triggers: serde_json::from_str(&triggers_json).unwrap_or_default(),
+        character_filter: char_filter_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<WorldEntryCharacterFilter>(raw).ok()),
+        decorators: serde_json::from_str(&decorators_json).unwrap_or_default(),
+        match_sources_mask: row.get::<_, i64>(44)?.max(0) as u32,
+        extra_raw_json: row.get(45)?,
+        updated_at_ms: row.get(46)?,
+    })
+}
+
+pub fn read_world_book_meta(
+    conn: &Connection,
+    book_name: &str,
+) -> Result<Option<WorldBookMeta>, DomainError> {
+    query_optional(
+        conn,
+        "SELECT name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms
+         FROM world_books WHERE name = ?1",
+        [book_name],
+        decode_world_book_meta_row,
+        "Read world_book metadata",
+    )
+}
+
+pub fn list_world_books_meta_conn(conn: &Connection) -> Result<Vec<WorldBookMeta>, DomainError> {
+    query_vec(
+        conn,
+        "SELECT name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms
+         FROM world_books ORDER BY name ASC",
+        [],
+        decode_world_book_meta_row,
+        [
+            "Prepare list world_books",
+            "Query list world_books",
+            "Read world_book row",
+        ],
+    )
+}
+
+pub fn read_world_entries_for_book(
+    conn: &Connection,
+    book_name: &str,
+) -> Result<Vec<WorldEntry>, DomainError> {
+    let sql = format!(
+        "SELECT {WORLD_ENTRY_SELECT_COLUMNS} FROM world_entries WHERE book_name = ?1 ORDER BY id ASC"
+    );
+    query_vec(
+        conn,
+        &sql,
+        [book_name],
+        decode_world_entry_row,
+        [
+            "Prepare read world_entries",
+            "Query read world_entries",
+            "Read world_entry row",
+        ],
+    )
+}
+
+pub fn read_world_entry_by_uid(
+    conn: &Connection,
+    book_name: &str,
+    uid: i64,
+) -> Result<Option<WorldEntry>, DomainError> {
+    let sql = format!(
+        "SELECT {WORLD_ENTRY_SELECT_COLUMNS} FROM world_entries WHERE book_name = ?1 AND uid = ?2 LIMIT 1"
+    );
+    query_optional(
+        conn,
+        &sql,
+        params![book_name, uid],
+        decode_world_entry_row,
+        "Read world_entry by uid",
+    )
+}
+
+/// Reconstructs a full lossless SillyTavern WorldInfo JSON document directly from
+/// `world_books` + `world_entries`.
+pub fn reconstruct_world_book_json_from_conn(
+    conn: &Connection,
+    book_name: &str,
+) -> Result<Option<Vec<u8>>, DomainError> {
+    let Some(meta) = read_world_book_meta(conn, book_name)? else {
+        return Ok(None);
+    };
+    let entries = read_world_entries_for_book(conn, book_name)?;
+    let bytes = serialize_world_book_json(&meta, &entries)?;
+    Ok(Some(bytes))
+}
+
+/// Inserts or incrementally diffs a whole WorldInfo JSON document into `world_books` + `world_entries`.
+///
+/// Unchanged entries (matching `entry_key` and identical `extra_raw_json`) are skipped so
+/// FTS5 triggers do zero redundant work, and user/LLM-authored L1 summaries survive edits
+/// when an entry's `content_sha256` did not change.
+pub fn upsert_world_book_from_json_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    raw_bytes: &[u8],
+    updated_at_ms: i64,
+) -> Result<usize, DomainError> {
+    let parsed = parse_world_book_json(book_name, raw_bytes, updated_at_ms)?;
+    let existing_revision: Option<i64> = tx
+        .query_row(
+            "SELECT revision FROM world_books WHERE name = ?1",
+            [book_name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Read existing world_book revision", e))?;
+    let next_revision = existing_revision.unwrap_or(0) + 1;
+
+    let entry_key_order_json =
+        serde_json::to_string(&parsed.meta.entry_key_order).map_err(|e| {
+            DomainError::InternalError(format!("Failed to serialize entry_key_order: {e}"))
+        })?;
+
+    tx.execute(
+        "INSERT INTO world_books
+            (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(name) DO UPDATE SET
+            display_name = excluded.display_name,
+            book_meta_raw = excluded.book_meta_raw,
+            entry_key_order_json = excluded.entry_key_order_json,
+            entry_count = excluded.entry_count,
+            revision = excluded.revision,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            parsed.meta.name,
+            parsed.meta.display_name,
+            parsed.meta.book_meta_raw,
+            entry_key_order_json,
+            parsed.entries.len() as i64,
+            next_revision,
+            updated_at_ms,
+        ],
+    )
+    .map_err(|e| map_sqlite_error("Upsert world_books row", e))?;
+
+    // Load existing entries keyed by `entry_key` for O(diff) incremental update and L1 preservation.
+    let mut existing_by_key = HashMap::<String, (String, String, String, String, String)>::new();
+    if existing_revision.is_some() {
+        let mut stmt = tx
+            .prepare(
+                "SELECT entry_key, extra_raw_json, content_sha256, l1_card, l1_source, l1_content_sha256
+                 FROM world_entries WHERE book_name = ?1",
+            )
+            .map_err(|e| map_sqlite_error("Prepare existing world_entries diff", e))?;
+        let rows = stmt
+            .query_map([book_name], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|e| map_sqlite_error("Query existing world_entries diff", e))?;
+        for row in rows {
+            let (ek, raw, sha, l1, src, l1_sha) =
+                row.map_err(|e| map_sqlite_error("Read existing world_entries diff", e))?;
+            existing_by_key.insert(ek, (raw, sha, l1, src, l1_sha));
+        }
+    }
+
+    let mut incoming_keys = HashSet::<String>::with_capacity(parsed.entries.len());
+    for mut entry in parsed.entries {
+        incoming_keys.insert(entry.entry_key.clone());
+        if let Some((old_raw, old_sha, old_l1, old_src, old_l1_sha)) =
+            existing_by_key.get(&entry.entry_key)
+        {
+            if old_raw == &entry.extra_raw_json {
+                continue;
+            }
+            // Preserve user/LLM-authored L1 card when L2 content hash is unchanged.
+            if old_sha == &entry.content_sha256 && old_src != "auto" && !entry.is_short() {
+                entry.l1_card = old_l1.clone();
+                entry.l1_source = WorldEntryL1Source::parse_str(old_src);
+                entry.l1_content_sha256 = old_l1_sha.clone();
+            }
+        }
+        upsert_world_entry_row_in_tx(tx, &entry)?;
+    }
+
+    for stale_key in existing_by_key.keys() {
+        if !incoming_keys.contains(stale_key) {
+            tx.execute(
+                "DELETE FROM world_entries WHERE book_name = ?1 AND entry_key = ?2",
+                params![book_name, stale_key],
+            )
+            .map_err(|e| map_sqlite_error("Delete removed world_entry", e))?;
+        }
+    }
+
+    Ok(incoming_keys.len())
+}
+
+/// Inserts or updates a single `WorldEntry` row inside an active transaction.
+pub fn upsert_world_entry_row_in_tx(
+    tx: &Transaction<'_>,
+    entry: &WorldEntry,
+) -> Result<(), DomainError> {
+    let keys_json = serde_json::to_string(&entry.keys)
+        .map_err(|e| DomainError::InternalError(format!("Serialize world entry keys: {e}")))?;
+    let secondary_keys_json = serde_json::to_string(&entry.secondary_keys).map_err(|e| {
+        DomainError::InternalError(format!("Serialize world entry secondary_keys: {e}"))
+    })?;
+    let triggers_json = serde_json::to_string(&entry.triggers)
+        .map_err(|e| DomainError::InternalError(format!("Serialize world entry triggers: {e}")))?;
+    let char_filter_json = entry
+        .character_filter
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| {
+            DomainError::InternalError(format!("Serialize world entry character_filter: {e}"))
+        })?;
+    let decorators_json = serde_json::to_string(&entry.decorators).map_err(|e| {
+        DomainError::InternalError(format!("Serialize world entry decorators: {e}"))
+    })?;
+
+    tx.execute(
+        "INSERT INTO world_entries (
+            book_name, entry_key, uid, display_order, comment, content, content_sha256,
+            token_count, l0_line, l1_card, l1_source, l1_content_sha256,
+            disabled, constant, vectorized, selective, selective_logic,
+            keys_json, keys_text, secondary_keys_json, position, depth, role, outlet_name,
+            probability, use_probability, ignore_budget, scan_depth, case_sensitive, match_whole_words,
+            exclude_recursion, prevent_recursion, delay_until_recursion, sticky, cooldown, delay,
+            inclusion_group, group_override, group_weight, use_group_scoring,
+            triggers_json, character_filter_json, decorators_json, match_sources_mask,
+            extra_raw_json, updated_at_ms
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11, ?12,
+            ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+            ?25, ?26, ?27, ?28, ?29, ?30,
+            ?31, ?32, ?33, ?34, ?35, ?36,
+            ?37, ?38, ?39, ?40,
+            ?41, ?42, ?43, ?44,
+            ?45, ?46
+         )
+         ON CONFLICT(book_name, entry_key) DO UPDATE SET
+            uid = excluded.uid,
+            display_order = excluded.display_order,
+            comment = excluded.comment,
+            content = excluded.content,
+            content_sha256 = excluded.content_sha256,
+            token_count = excluded.token_count,
+            l0_line = excluded.l0_line,
+            l1_card = excluded.l1_card,
+            l1_source = excluded.l1_source,
+            l1_content_sha256 = excluded.l1_content_sha256,
+            disabled = excluded.disabled,
+            constant = excluded.constant,
+            vectorized = excluded.vectorized,
+            selective = excluded.selective,
+            selective_logic = excluded.selective_logic,
+            keys_json = excluded.keys_json,
+            keys_text = excluded.keys_text,
+            secondary_keys_json = excluded.secondary_keys_json,
+            position = excluded.position,
+            depth = excluded.depth,
+            role = excluded.role,
+            outlet_name = excluded.outlet_name,
+            probability = excluded.probability,
+            use_probability = excluded.use_probability,
+            ignore_budget = excluded.ignore_budget,
+            scan_depth = excluded.scan_depth,
+            case_sensitive = excluded.case_sensitive,
+            match_whole_words = excluded.match_whole_words,
+            exclude_recursion = excluded.exclude_recursion,
+            prevent_recursion = excluded.prevent_recursion,
+            delay_until_recursion = excluded.delay_until_recursion,
+            sticky = excluded.sticky,
+            cooldown = excluded.cooldown,
+            delay = excluded.delay,
+            inclusion_group = excluded.inclusion_group,
+            group_override = excluded.group_override,
+            group_weight = excluded.group_weight,
+            use_group_scoring = excluded.use_group_scoring,
+            triggers_json = excluded.triggers_json,
+            character_filter_json = excluded.character_filter_json,
+            decorators_json = excluded.decorators_json,
+            match_sources_mask = excluded.match_sources_mask,
+            extra_raw_json = excluded.extra_raw_json,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            entry.book_name,
+            entry.entry_key,
+            entry.uid,
+            entry.display_order,
+            entry.comment,
+            entry.content,
+            entry.content_sha256,
+            entry.token_count as i64,
+            entry.l0_line,
+            entry.l1_card,
+            entry.l1_source.as_str(),
+            entry.l1_content_sha256,
+            i64::from(entry.disabled),
+            i64::from(entry.constant),
+            i64::from(entry.vectorized),
+            i64::from(entry.selective),
+            entry.selective_logic.as_i32(),
+            keys_json,
+            entry.keys_text,
+            secondary_keys_json,
+            entry.position,
+            entry.depth,
+            entry.role,
+            entry.outlet_name,
+            entry.probability,
+            i64::from(entry.use_probability),
+            i64::from(entry.ignore_budget),
+            entry.scan_depth,
+            entry.case_sensitive.map(i64::from),
+            entry.match_whole_words.map(i64::from),
+            i64::from(entry.exclude_recursion),
+            i64::from(entry.prevent_recursion),
+            entry.delay_until_recursion,
+            entry.sticky,
+            entry.cooldown,
+            entry.delay,
+            entry.inclusion_group,
+            i64::from(entry.group_override),
+            entry.group_weight,
+            entry.use_group_scoring.map(i64::from),
+            triggers_json,
+            char_filter_json,
+            decorators_json,
+            i64::from(entry.match_sources_mask),
+            entry.extra_raw_json,
+            entry.updated_at_ms,
+        ],
+    )
+    .map_err(|e| map_sqlite_error("Upsert world_entries row", e))?;
+    Ok(())
+}
+
+/// Upserts one or more single entries into an existing (or newly created) world book,
+/// refreshing derived L0/L1 fields, syncing `extra_raw_json` losslessly, and updating
+/// `world_books.entry_key_order_json`, `entry_count`, and `revision`.
+pub fn upsert_single_entries_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    entries: Vec<WorldEntry>,
+    updated_at_ms: i64,
+) -> Result<Vec<WorldEntry>, DomainError> {
+    let meta = match read_world_book_meta(tx, book_name)? {
+        Some(meta) => meta,
+        None => {
+            tx.execute(
+                "INSERT INTO world_books
+                    (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
+                 VALUES (?1, ?2, '{}', '[]', 0, 1, ?3)",
+                params![book_name, book_name, updated_at_ms],
+            )
+            .map_err(|e| map_sqlite_error("Create world_books shell for entry upsert", e))?;
+            WorldBookMeta {
+                name: book_name.to_owned(),
+                display_name: book_name.to_owned(),
+                book_meta_raw: "{}".to_owned(),
+                entry_key_order: Vec::new(),
+                entry_count: 0,
+                revision: 1,
+                updated_at_ms,
+            }
+        }
+    };
+
+    let mut key_order = meta.entry_key_order;
+    let mut key_set: HashSet<String> = key_order.iter().cloned().collect();
+    let mut saved = Vec::with_capacity(entries.len());
+
+    for mut entry in entries {
+        entry.book_name = book_name.to_owned();
+        if entry.entry_key.trim().is_empty() {
+            entry.entry_key = entry.uid.to_string();
+        }
+        entry.updated_at_ms = updated_at_ms;
+        refresh_entry_derived_fields(&mut entry, true);
+        sync_entry_fields_into_extra_raw(&mut entry)?;
+        upsert_world_entry_row_in_tx(tx, &entry)?;
+        if key_set.insert(entry.entry_key.clone()) {
+            key_order.push(entry.entry_key.clone());
+        }
+        let reloaded = read_world_entry_by_uid(tx, book_name, entry.uid)?.unwrap_or(entry);
+        saved.push(reloaded);
+    }
+
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM world_entries WHERE book_name = ?1",
+            [book_name],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_sqlite_error("Count world_entries after upsert", e))?;
+    let order_json = serde_json::to_string(&key_order)
+        .map_err(|e| DomainError::InternalError(format!("Serialize entry_key_order_json: {e}")))?;
+    tx.execute(
+        "UPDATE world_books
+         SET entry_key_order_json = ?1, entry_count = ?2, revision = revision + 1, updated_at_ms = ?3
+         WHERE name = ?4",
+        params![order_json, count, updated_at_ms, book_name],
+    )
+    .map_err(|e| map_sqlite_error("Update world_books after entry upsert", e))?;
+
+    Ok(saved)
+}

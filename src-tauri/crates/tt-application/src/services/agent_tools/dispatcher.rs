@@ -13,6 +13,7 @@ use super::world_info;
 use crate::errors::ApplicationError;
 use crate::services::agent_workspace_scope::{ScopedWorkspaceFs, WorkspaceAccessPolicy};
 use crate::services::skill_service::SkillService;
+use crate::services::world_info_engine_service::WorldInfoEngineService;
 use tt_domain::models::agent::profile::ResolvedAgentProfile;
 use tt_domain::models::agent::{
     AgentChatCommitMode, AgentToolResult, WorkspaceFileWriteMode, WorkspacePath,
@@ -24,8 +25,6 @@ use tt_ports::repositories::group_chat_repository::GroupChatRepository;
 use tt_ports::tool_images::ToolImageRejection;
 use tt_ports::workspace_fs::{WorkspaceFile, WorkspaceFs};
 use tt_ports::workspace_shell::WorkspaceShell;
-
-const RUN_PROMPT_SNAPSHOT_PATH: &str = "input/prompt_snapshot.json";
 
 pub(crate) type IncomingToolImage = Result<Vec<u8>, ToolImageRejection>;
 
@@ -104,6 +103,7 @@ pub(crate) struct AgentToolDispatcher {
     chat_repository: Arc<dyn ChatRepository>,
     group_chat_repository: Arc<dyn GroupChatRepository>,
     skill_service: Arc<SkillService>,
+    world_info_engine: Arc<WorldInfoEngineService>,
     workspace_shell: Arc<dyn WorkspaceShell>,
 }
 
@@ -113,6 +113,7 @@ impl AgentToolDispatcher {
         chat_repository: Arc<dyn ChatRepository>,
         group_chat_repository: Arc<dyn GroupChatRepository>,
         skill_service: Arc<SkillService>,
+        world_info_engine: Arc<WorldInfoEngineService>,
         workspace_shell: Arc<dyn WorkspaceShell>,
     ) -> Self {
         Self {
@@ -120,6 +121,7 @@ impl AgentToolDispatcher {
             chat_repository,
             group_chat_repository,
             skill_service,
+            world_info_engine,
             workspace_shell,
         }
     }
@@ -147,7 +149,7 @@ impl AgentToolDispatcher {
         .with_skills(
             self.skill_service.file_repository(),
             session.effective_skills.clone(),
-            session.runtime_context.frozen_macros.clone(),
+            session.runtime_context.macro_engine.clone(),
         );
         let outcome = match builtin_tool_name(&call.tool_id)? {
             chat::CHAT_SEARCH => {
@@ -158,7 +160,7 @@ impl AgentToolDispatcher {
                     run_id,
                     call,
                     args,
-                    &session.runtime_context.frozen_macros,
+                    &session.runtime_context.macro_engine,
                 )
                 .await
             }
@@ -170,15 +172,18 @@ impl AgentToolDispatcher {
                     run_id,
                     call,
                     args,
-                    &session.runtime_context.frozen_macros,
+                    &session.runtime_context.macro_engine,
                 )
                 .await
             }
-            world_info::WORLDINFO_READ_ACTIVATED => {
-                // WorldInfo activation is a hidden run input fact, not a model-visible
-                // workspace file; invocation workspace policy must not gate this read.
-                let prompt_snapshot = Self::read_run_prompt_snapshot(raw_files.as_ref()).await?;
-                world_info::read_activated(&prompt_snapshot, call, args)
+            world_info::WORLDINFO_LIST_CATALOG => {
+                world_info::list_catalog(self.world_info_engine.as_ref(), session, call, args).await
+            }
+            world_info::WORLDINFO_SEARCH => {
+                world_info::search(self.world_info_engine.as_ref(), session, call, args).await
+            }
+            world_info::WORLDINFO_READ_ENTRY => {
+                world_info::read_entry(self.world_info_engine.as_ref(), call, args).await
             }
             dice::DICE_ROLL => dice::roll(call, args).await,
             workspace::WORKSPACE_LIST_FILES => workspace::list_files(&workspace, call, args).await,
@@ -224,21 +229,6 @@ impl AgentToolDispatcher {
             )),
             Err(ToolStepError::Fatal(error)) => Err(error),
         }
-    }
-
-    async fn read_run_prompt_snapshot(
-        files: &dyn WorkspaceFs,
-    ) -> Result<serde_json::Value, ApplicationError> {
-        let snapshot_path = WorkspacePath::parse(RUN_PROMPT_SNAPSHOT_PATH)?;
-        let snapshot_file = files
-            .read_text(&snapshot_path)
-            .await
-            .map_err(ApplicationError::from)?;
-        serde_json::from_str(&snapshot_file.text).map_err(|error| {
-            ApplicationError::ValidationError(format!(
-                "agent.invalid_prompt_snapshot_file: failed to parse prompt snapshot JSON: {error}"
-            ))
-        })
     }
 }
 

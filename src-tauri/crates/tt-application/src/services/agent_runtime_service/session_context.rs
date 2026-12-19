@@ -12,12 +12,12 @@ use tt_domain::models::agent::{
 };
 use tt_domain::models::tool::ToolChoice;
 
-use crate::dto::agent_dto::AgentPromptAssemblyBrokerRequestDto;
 use crate::dto::tokenization_dto::{OpenAiTokenCountBatchItemDto, OpenAiTokenCountBatchRequestDto};
 use crate::errors::ApplicationError;
 use crate::services::agent_model_gateway::{call_model_alias, reset_transport_for_resume};
-use crate::services::prompt_assembly_service::sha256_value;
+use crate::services::context_compiler_service::{CompileSessionContextRequest, ContextLimits};
 
+use super::prompt_snapshot::request_from_compiled;
 use super::{AgentCancelReceiver, AgentRuntimeService, PreparedInvocation};
 
 const COMPACT_SHARE: f64 = 0.9;
@@ -47,7 +47,8 @@ const COMPACTION_PREFIX: &str = "The earlier part of this conversation was compa
 
 #[derive(Debug)]
 pub(super) struct SessionInvocation {
-    pub assembly_request: AgentPromptAssemblyBrokerRequestDto,
+    pub session_id: String,
+    pub preset_name: String,
     pub point: usize,
     pub tokenizer_model: String,
     /// Replaced after every model response, so a request rebuilt by compaction is never counted against a stale anchor.
@@ -70,16 +71,43 @@ pub(super) enum CompactionTrigger {
 }
 
 impl SessionInvocation {
-    pub fn new(
-        assembly_request: AgentPromptAssemblyBrokerRequestDto,
+    pub fn from_context_limits(
+        session_id: String,
+        preset_name: String,
+        limits: &ContextLimits,
+        manual_compaction: bool,
+    ) -> Result<Self, ApplicationError> {
+        if limits.context == 0 || limits.response == 0 || limits.tokenizer_model.is_empty() {
+            return Err(ApplicationError::ValidationError(
+                "agent.session_context_limits_missing: Session requires positive context and response sizes and a tokenizerModel".into(),
+            ));
+        }
+        if limits.context <= limits.response {
+            return Err(ApplicationError::ValidationError(
+                "agent.session_context_limits_invalid: contextLimits.context must exceed contextLimits.response".into(),
+            ));
+        }
+        Ok(Self {
+            session_id,
+            preset_name,
+            point: compaction_point(limits.context, limits.response),
+            tokenizer_model: limits.tokenizer_model.clone(),
+            usage_anchor: None,
+            manual_compaction,
+        })
+    }
+
+    pub fn from_snapshot(
+        session_id: String,
+        preset_name: String,
         snapshot: &Value,
         manual_compaction: bool,
     ) -> Result<Self, ApplicationError> {
         let limits = &snapshot["contextLimits"];
         let missing = || {
             ApplicationError::ValidationError(
-            "agent.session_context_limits_missing: Session prompt snapshot requires contextLimits with positive context and response sizes and a tokenizerModel".into()
-        )
+                "agent.session_context_limits_missing: Session prompt snapshot requires contextLimits with positive context and response sizes and a tokenizerModel".into(),
+            )
         };
         let context = limits["context"]
             .as_u64()
@@ -94,16 +122,16 @@ impl SessionInvocation {
             .filter(|model| !model.is_empty())
             .ok_or_else(missing)?
             .to_owned();
-        if context <= response {
-            return Err(ApplicationError::ValidationError("agent.session_context_limits_invalid: contextLimits.context must exceed contextLimits.response".into()));
-        }
-        Ok(Self {
-            assembly_request,
-            point: compaction_point(context, response),
-            tokenizer_model,
-            usage_anchor: None,
+        Self::from_context_limits(
+            session_id,
+            preset_name,
+            &ContextLimits {
+                context,
+                response,
+                tokenizer_model,
+            },
             manual_compaction,
-        })
+        )
     }
 
     pub fn observe_usage(&mut self, metadata: &Value, messages: usize) {
@@ -316,7 +344,7 @@ fn is_output_truncated_error(error: &ApplicationError) -> bool {
 fn context_full(session: &SessionInvocation, tokens: usize) -> ApplicationError {
     ApplicationError::ValidationError(format!(
         "agent.context_full: The context is {tokens} tokens even with its history compacted, at or above the compaction point of {}. Raise the context size of the preset \"{}\", or choose a preset with a larger one.",
-        session.point, session.assembly_request.preset_ref.name,
+        session.point, session.preset_name,
     ))
 }
 
@@ -365,20 +393,20 @@ impl AgentRuntimeService {
         prepared: &PreparedInvocation,
         session: &SessionInvocation,
         groups: Vec<Vec<AgentModelMessage>>,
-        cancel: &mut AgentCancelReceiver,
+        _cancel: &mut AgentCancelReceiver,
     ) -> Result<AgentModelRequest, ApplicationError> {
-        let mut assembly = session.assembly_request.clone();
-        assembly.frozen_run_input_snapshot["promptInputs"]["sessionHistory"] = json!(groups);
-        assembly.fingerprint.frozen_run_input_snapshot_sha256 =
-            sha256_value(&assembly.frozen_run_input_snapshot)?;
-        let mut request = self
-            .request_host_prompt_assembly(
-                &prepared.invocation,
-                prepared.delegation_task_id.clone(),
-                assembly,
-                cancel,
-            )
+        let compiled = self
+            .context_compiler
+            .compile_session_context(CompileSessionContextRequest {
+                session_id: session.session_id.clone(),
+                invocation_id: prepared.invocation.id.clone(),
+                profile: prepared.profile.clone(),
+                visible_tools: prepared.request.tools.clone(),
+                session_groups: groups,
+                accepts_images: prepared.accepts_images,
+            })
             .await?;
+        let mut request = request_from_compiled(&compiled);
         request.payload = prepared.request.payload.clone();
         self.prepare_invocation_model_request(
             request,
@@ -492,7 +520,7 @@ impl AgentRuntimeService {
                 Err(error) if is_output_truncated_error(&error) => {
                     return Err(ApplicationError::ValidationError(format!(
                         "agent.compaction_failed: The summary stopped at the response limit of the preset \"{}\". Raise its max response length.",
-                        session.assembly_request.preset_ref.name,
+                        session.preset_name,
                     )));
                 }
                 Err(error) => return Err(error),

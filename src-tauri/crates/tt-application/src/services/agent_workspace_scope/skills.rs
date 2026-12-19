@@ -1,4 +1,4 @@
-use tt_domain::frozen_macros::MAX_EXPANDED_TEXT_BYTES;
+use tt_domain::macro_engine::MAX_EXPANDED_TEXT_BYTES;
 
 use super::*;
 
@@ -70,7 +70,7 @@ impl ScopedWorkspaceFs {
         if renders_frozen_macros(binding, path)
             && let Ok(text) = std::str::from_utf8(&bytes)
             && let std::borrow::Cow::Owned(text) =
-                self.frozen_macros.render(text, MAX_EXPANDED_TEXT_BYTES)?
+                self.macro_engine.render(text, MAX_EXPANDED_TEXT_BYTES)?
         {
             return Ok(text.into_bytes());
         }

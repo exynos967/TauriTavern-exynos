@@ -20,29 +20,62 @@ enum DigestLocation {
     },
 }
 
-pub(super) fn apply_claude_prompt_caching(
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PromptCacheAnchors {
+    pub static_prefix_end_index: Option<usize>,
+    pub history_end_index: Option<usize>,
+}
+
+#[cfg(test)]
+fn apply_claude_prompt_caching(
     payload: &mut Value,
     previous: Option<&PromptDigestSnapshot>,
     ttl: &str,
+) -> PromptDigestSnapshot {
+    apply_claude_prompt_caching_with_anchors(payload, previous, ttl, PromptCacheAnchors::default())
+}
+
+pub(super) fn apply_claude_prompt_caching_with_anchors(
+    payload: &mut Value,
+    previous: Option<&PromptDigestSnapshot>,
+    ttl: &str,
+    anchors: PromptCacheAnchors,
 ) -> PromptDigestSnapshot {
     apply_claude_prompt_caching_with_options(
         payload,
         previous,
         ttl,
         ClaudePromptCachingMode::AutomaticPlusExplicit,
+        anchors,
     )
 }
 
-pub(super) fn apply_claude_explicit_prompt_caching(
+#[cfg(test)]
+fn apply_claude_explicit_prompt_caching(
     payload: &mut Value,
     previous: Option<&PromptDigestSnapshot>,
     ttl: &str,
+) -> PromptDigestSnapshot {
+    apply_claude_explicit_prompt_caching_with_anchors(
+        payload,
+        previous,
+        ttl,
+        PromptCacheAnchors::default(),
+    )
+}
+
+pub(super) fn apply_claude_explicit_prompt_caching_with_anchors(
+    payload: &mut Value,
+    previous: Option<&PromptDigestSnapshot>,
+    ttl: &str,
+    anchors: PromptCacheAnchors,
 ) -> PromptDigestSnapshot {
     apply_claude_prompt_caching_with_options(
         payload,
         previous,
         ttl,
         ClaudePromptCachingMode::ExplicitOnly,
+        anchors,
     )
 }
 
@@ -57,6 +90,7 @@ fn apply_claude_prompt_caching_with_options(
     previous: Option<&PromptDigestSnapshot>,
     ttl: &str,
     mode: ClaudePromptCachingMode,
+    anchors: PromptCacheAnchors,
 ) -> PromptDigestSnapshot {
     let (locations, snapshot) = collect_digests(payload, true, false);
     if snapshot.digests.is_empty() {
@@ -108,6 +142,29 @@ fn apply_claude_prompt_caching_with_options(
             ttl,
             max_explicit_breakpoints,
         );
+    }
+
+    // When `ContextCompilerService` provides explicit `History` end anchor, align a breakpoint
+    // directly on the stable tail of Append-only History (adjusted for extracted `system` blocks).
+    let extracted_system_count = payload
+        .as_object()
+        .and_then(|o| o.get("system"))
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if let Some(history_end) = anchors.history_end_index {
+        let adjusted_msg_end = history_end.saturating_sub(extracted_system_count);
+        if let Some(loc) = find_message_tail_location(payload, adjusted_msg_end)
+            && !(automatic_root && Some(loc) == last_message_location)
+        {
+            insert_unique_breakpoint(
+                payload,
+                &mut explicit_breakpoints,
+                loc,
+                ttl,
+                max_explicit_breakpoints,
+            );
+        }
     }
 
     if let Some(candidate) = lcp_message_candidate(previous, &locations, &snapshot.digests)
@@ -163,10 +220,25 @@ fn lcp_message_candidate(
     matches!(candidate, DigestLocation::Message { .. }).then_some(candidate)
 }
 
-pub(super) fn apply_openai_compatible_claude_prompt_caching(
+#[cfg(test)]
+fn apply_openai_compatible_claude_prompt_caching(
     payload: &mut Value,
     previous: Option<&PromptDigestSnapshot>,
     ttl: &str,
+) -> PromptDigestSnapshot {
+    apply_openai_compatible_claude_prompt_caching_with_anchors(
+        payload,
+        previous,
+        ttl,
+        PromptCacheAnchors::default(),
+    )
+}
+
+pub(super) fn apply_openai_compatible_claude_prompt_caching_with_anchors(
+    payload: &mut Value,
+    previous: Option<&PromptDigestSnapshot>,
+    ttl: &str,
+    anchors: PromptCacheAnchors,
 ) -> PromptDigestSnapshot {
     let (locations, snapshot) = collect_digests(payload, false, true);
     if snapshot.digests.is_empty() {
@@ -183,9 +255,16 @@ pub(super) fn apply_openai_compatible_claude_prompt_caching(
         return snapshot;
     };
 
-    let system_location = find_openai_compatible_system_break_location(messages);
-    let pre_history_location =
-        find_openai_compatible_pre_history_break_location(messages, system_location);
+    let static_anchor = anchors
+        .static_prefix_end_index
+        .and_then(|end| find_message_tail_in_slice(messages, end));
+    let history_anchor = anchors
+        .history_end_index
+        .and_then(|end| find_message_tail_in_slice(messages, end));
+    let system_location =
+        static_anchor.or_else(|| find_openai_compatible_system_break_location(messages));
+    let pre_history_location = history_anchor
+        .or_else(|| find_openai_compatible_pre_history_break_location(messages, system_location));
     let last_location = last_message_location(&locations);
     let lcp_location = lcp_message_candidate(previous, &locations, &snapshot.digests);
     let mut explicit_breakpoints = Vec::new();
@@ -199,6 +278,23 @@ pub(super) fn apply_openai_compatible_claude_prompt_caching(
     }
 
     snapshot
+}
+
+fn find_message_tail_location(payload: &Value, end_exclusive: usize) -> Option<DigestLocation> {
+    let messages = payload.as_object()?.get("messages")?.as_array()?;
+    find_message_tail_in_slice(messages, end_exclusive)
+}
+
+fn find_message_tail_in_slice(messages: &[Value], end_exclusive: usize) -> Option<DigestLocation> {
+    if end_exclusive == 0 || messages.is_empty() {
+        return None;
+    }
+    let idx = end_exclusive.min(messages.len()) - 1;
+    let content = messages.get(idx)?.as_object()?.get("content")?.as_array()?;
+    last_eligible_block_index(content).map(|block_index| DigestLocation::Message {
+        message_index: idx,
+        block_index,
+    })
 }
 
 fn collect_digests(
