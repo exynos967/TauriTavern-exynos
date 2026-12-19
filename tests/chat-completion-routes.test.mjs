@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { jsonResponse } from '../src/tauri/main/http-utils.js';
+import { jsonResponse, readRequestBody } from '../src/tauri/main/http-utils.js';
 import { createRouteRegistry } from '../src/tauri/main/router.js';
+import { fetchChatCompletion } from '../src/tauri/main/services/ai/fetch-rewrite-observer.js';
 
 async function createAiRouter(safeInvoke) {
     globalThis.window ??= {};
@@ -63,6 +64,45 @@ test('chat completion status exposes structured network failures', async () => {
         endpoint: 'https://api.example.test/v1/chat/completions',
     });
     assert.match(body.message, /Could not connect through the configured proxy/);
+});
+
+test('only rewritten fetch bodies carry a value-free diff to chat completion', async t => {
+    const sent = [];
+    const router = await createAiRouter(async (command, args) => {
+        if (command === 'generate_chat_completion') sent.push(args.dto);
+        return {};
+    });
+    const original = {
+        model: 'old', api_key: 'secret-before', type: 'quiet',
+        messages: ['remove', 'keep', 'edit', 'end'].map(content => ({ role: 'user', content })),
+    };
+    const rewritten = {
+        ...original, model: 'new', api_key: 'secret-after', temperature: 0.1,
+        messages: ['keep', '修改', 'end', 'add', 'add'].map(content => ({ role: 'user', content })),
+    };
+    const before = JSON.stringify(original);
+    const after = JSON.stringify(rewritten);
+    const init = () => ({ method: 'POST', headers: { 'X-CSRF-Token': 'private' }, body: before });
+    t.mock.method(globalThis, 'fetch', async (path, options) => {
+        const request = new Request('https://example.test' + path, options);
+        const body = await readRequestBody(request, undefined, router.bodyMode('POST', path));
+        return router.handle({ method: 'POST', path, body, input: request });
+    });
+    await fetchChatCompletion(init());
+    assert.deepEqual(sent[0], original);
+    const forward = globalThis.fetch;
+    t.mock.method(globalThis, 'fetch', (path, options) => forward(path, { ...options, body: after }));
+    await fetchChatCompletion(init());
+    assert.deepEqual(sent[1], {
+        ...rewritten,
+        _tauritavern_fetch_rewrite: {
+            beforeBytes: Buffer.byteLength(before), afterBytes: Buffer.byteLength(after),
+            beforeMessageCount: 4, afterMessageCount: 5,
+            messagesAdded: 2, messagesRemoved: 1, messagesModified: 1,
+            changedFields: ['model', 'api_key', 'messages', 'temperature'],
+            modelBefore: 'old', modelAfter: 'new',
+        },
+    });
 });
 
 test('OpenCode generation carries the current stable chat id', async () => {

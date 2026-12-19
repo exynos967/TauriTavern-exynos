@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
-use tt_contracts::observability::{LlmApiRawKindDto, PromptProvenanceDto};
+use tt_contracts::observability::{FetchRewriteTraceDto, LlmApiRawKindDto, PromptProvenanceDto};
 use tt_domain::errors::DomainError;
 use tt_ports::generation_stream::GenerationStreamSender;
 
@@ -24,6 +24,7 @@ pub(super) struct GenerationLog<'a> {
     request: LoggedRequest<'a>,
     stream: bool,
     provenance: Option<PromptProvenanceDto>,
+    fetch_rewrite: Option<FetchRewriteTraceDto>,
     started: Instant,
     started_at_ms: i64,
 }
@@ -34,12 +35,14 @@ impl<'a> GenerationLog<'a> {
         request: LoggedRequest<'a>,
         stream: bool,
         provenance: Option<PromptProvenanceDto>,
+        fetch_rewrite: Option<FetchRewriteTraceDto>,
     ) -> Self {
         Self {
             store,
             request,
             stream,
             provenance,
+            fetch_rewrite,
             started: Instant::now(),
             started_at_ms: chrono::Utc::now().timestamp_millis(),
         }
@@ -162,6 +165,7 @@ impl<'a> GenerationLog<'a> {
             response_raw_kind,
             http: self.request.http.clone(),
             provenance: self.provenance.clone(),
+            fetch_rewrite: self.fetch_rewrite.clone(),
         }
     }
 }

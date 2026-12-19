@@ -54,6 +54,23 @@ pub struct LlmApiLogRawDto {
     pub response_raw_kind: Option<LlmApiRawKindDto>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FetchRewriteTraceDto {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub before_message_count: u32,
+    pub after_message_count: u32,
+    pub messages_added: u32,
+    pub messages_removed: u32,
+    pub messages_modified: u32,
+    pub changed_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_after: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmApiLogViewDto {
@@ -70,6 +87,8 @@ pub struct LlmApiLogViewDto {
     pub view: ExchangeViewDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<PromptProvenanceDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_rewrite: Option<FetchRewriteTraceDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,4 +1,5 @@
 import { getPresetManager } from './preset-manager.js';
+import { fetchChatCompletion } from '../tauri/main/services/ai/fetch-rewrite-observer.js';
 import { extractJsonFromData, extractMessageFromData, getGenerateUrl, getRequestHeaders, name1, name2 } from '../script.js';
 import { getTextGenServer, createTextGenGenerationData, setting_names, textgenerationwebui_settings } from './textgen-settings.js';
 import { extractReasoningFromData } from './reasoning.js';
@@ -473,7 +474,7 @@ export class ChatCompletionService {
      */
     static async sendRequest(data, extractData = true, signal = null) {
         const requestContext = getChatCompletionRequestContext(data);
-        const response = await fetch('/api/backends/chat-completions/generate', {
+        const response = await fetchChatCompletion({
             method: 'POST',
             headers: getRequestHeaders(),
             cache: 'no-cache',

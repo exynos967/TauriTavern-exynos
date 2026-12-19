@@ -1,6 +1,8 @@
 // @ts-check
 
 import { getSillyTavernLocale } from '../adapters/st/sillytavern-i18n.js';
+import { parseMaybeJson } from '../http-utils.js';
+import { takeFetchRewrite } from '../services/ai/fetch-rewrite-observer.js';
 import {
     getUpstreamFailureDetails,
     getUserFacingErrorMessage,
@@ -223,9 +225,12 @@ export function registerAiRoutes(router, context, { jsonResponse }, generation) 
     });
 
     router.post('/api/backends/chat-completions/generate', (
-        /** @type {{ body: unknown; init?: RequestInit }} */ { body, init },
+        /** @type {{ body: unknown; input?: Request; init?: RequestInit }} */ { body, input, init },
     ) => {
-        const payload = copyGenerationPayload(body);
+        const payload = copyGenerationPayload(typeof body === 'string' ? parseMaybeJson(body) : body);
+        delete payload._tauritavern_fetch_rewrite;
+        const rewrite = takeFetchRewrite(init?.headers ?? input?.headers, body, payload);
+        if (rewrite) payload._tauritavern_fetch_rewrite = rewrite;
 
         return generation.generate({
             payload,
@@ -243,5 +248,5 @@ export function registerAiRoutes(router, context, { jsonResponse }, generation) 
             },
             label: 'Chat completion',
         });
-    });
+    }, { body: 'text' });
 }

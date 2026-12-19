@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tt_contracts::observability::{
-    LlmApiLogIndexEntryDto, LlmApiRawKindDto, PromptProvenanceDto, RequestDescriptionDto,
-    RequestKindDto,
+    FetchRewriteTraceDto, LlmApiLogIndexEntryDto, LlmApiRawKindDto, PromptProvenanceDto,
+    RequestDescriptionDto, RequestKindDto,
 };
 
 pub(super) const TEXT_COMPLETION_SOURCE_PREFIX: &str = "text_completion:";
@@ -24,6 +24,8 @@ pub(super) struct LlmApiLogMeta {
     pub http: Option<RequestDescriptionDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<PromptProvenanceDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_rewrite: Option<FetchRewriteTraceDto>,
 }
 
 impl LlmApiLogMeta {

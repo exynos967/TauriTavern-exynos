@@ -1650,6 +1650,19 @@ type TauriTavernPromptProvenance = {
     templateTrace?: TauriTavernTemplateExecutionTrace | null;
 };
 
+type TauriTavernFetchRewriteTrace = {
+    beforeBytes: number;
+    afterBytes: number;
+    beforeMessageCount: number;
+    afterMessageCount: number;
+    messagesAdded: number;
+    messagesRemoved: number;
+    messagesModified: number;
+    changedFields: string[];
+    modelBefore?: string | null;
+    modelAfter?: string | null;
+};
+
 type TauriTavernLlmApiLogView = {
     id: number;
     timestampMs: number;
@@ -1663,6 +1676,7 @@ type TauriTavernLlmApiLogView = {
     responseRawKind: TauriTavernLlmApiRawKind | null;
     view: TauriTavernExchangeView;
     provenance?: TauriTavernPromptProvenance | null;
+    fetchRewrite?: TauriTavernFetchRewriteTrace | null;
 };
 
 type TauriTavernRequestPreview = {

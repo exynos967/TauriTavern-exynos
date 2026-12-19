@@ -30,6 +30,7 @@ fn repository(base_url: String) -> (HttpChatCompletionRepository, ChatCompletion
         aws_bedrock_custom_response_path: None,
         aws_bedrock_custom_stream_path: None,
         provenance: None,
+        fetch_rewrite: None,
     };
     (HttpChatCompletionRepository::new(pool), config)
 }

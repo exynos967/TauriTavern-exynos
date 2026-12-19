@@ -851,11 +851,18 @@ async function activateExtensions({ parallelism = 1, includeExtension = () => tr
     };
 
     const activateSingleExtension = async ({ name, manifest }) => {
+        const perf = globalThis.__TAURITAVERN_PERF__;
+        const trackPerf = Boolean(perf?.enabled && typeof perf.recordExtensionActivation === 'function');
+        const startedAt = trackPerf ? performance.now() : 0;
+        let error = null;
+        let skipped = false;
         const displayName = manifest.display_name || name;
 
         try {
             const decision = shouldActivateExtension({ name, manifest });
             if (!decision.activate) {
+                skipped = decision.reason === 'already-active' || decision.reason === 'disabled';
+                error = decision.reason;
                 if (decision.reason === 'missing-modules') {
                     console.warn(t`Extension "${name}" did not load. Missing required Extras module(s): "${decision.missingModules.join(', ')}"`);
                     extensionLoadErrors.add(t`Extension "${displayName}" did not load. Missing required Extras module(s): "${decision.missingModules.join(', ')}"`);
@@ -885,10 +892,20 @@ async function activateExtensions({ parallelism = 1, includeExtension = () => tr
             await callExtensionHook(name, 'activate');
             activeExtensions.add(name);
         } catch (err) {
+            if (trackPerf && perf.enabled) {
+                error = String(err);
+            }
             console.log('Could not activate extension', name, err);
             extensionLoadErrors.add(t`Extension "${displayName}" failed to load: ${err}`);
             if (throwOnError) {
                 throw err;
+            }
+        } finally {
+            if (trackPerf && perf.enabled && !skipped) {
+                perf.recordExtensionActivation({
+                    name, durationMs: performance.now() - startedAt,
+                    thirdParty: isThirdPartyExtension(name), ok: error === null, error,
+                });
             }
         }
     };

@@ -23,7 +23,6 @@ use tt_application::services::context_compiler_service::ContextCompilerService;
 use tt_application::services::cors_proxy_service::CorsProxyService;
 use tt_application::services::data_archive_service::DataArchiveService;
 use tt_application::services::database_service::DatabaseService;
-use tt_application::services::embedding_service::EmbeddingService;
 use tt_application::services::extension_service::ExtensionService;
 use tt_application::services::extension_store_service::ExtensionStoreService;
 use tt_application::services::external_import_service::ImportSourceAccessService;
@@ -39,7 +38,6 @@ use tt_application::services::preset_service::PresetService;
 use tt_application::services::prompt_template_service::PromptTemplateService;
 use tt_application::services::provider_metadata_service::ProviderMetadataService;
 use tt_application::services::quick_reply_service::QuickReplyService;
-use tt_application::services::regex_service::RegexService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::SettingsService;
@@ -116,11 +114,7 @@ pub(crate) struct AppServices {
     pub(crate) chat_state_service: Arc<ChatStateService>,
     pub(crate) context_compiler_service: Arc<ContextCompilerService>,
     pub(crate) prompt_template_service: Arc<PromptTemplateService>,
-    #[allow(dead_code)]
-    pub(crate) regex_service: Arc<RegexService>,
     pub(crate) tavern_helper_service: Arc<TavernHelperService>,
-    #[allow(dead_code)]
-    pub(crate) embedding_service: Arc<EmbeddingService>,
     pub(crate) world_info_engine_service: Arc<WorldInfoEngineService>,
     pub(crate) generation_runtime: Arc<GenerationRuntime>,
     pub(crate) chat_completion_service: Arc<ChatCompletionService>,

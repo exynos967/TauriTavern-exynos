@@ -8,8 +8,8 @@ use super::custom_api_format::CustomApiFormat;
 use super::exchange::ChatCompletionProviderFormat;
 use super::opencode::{self, OpenCodeApiFormat};
 use super::{
-    CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, PROVENANCE_FIELD,
-    STABLE_CHAT_ID_FIELD,
+    CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, FETCH_REWRITE_FIELD,
+    PROVENANCE_FIELD, STABLE_CHAT_ID_FIELD,
 };
 
 mod aws_bedrock;
@@ -72,6 +72,7 @@ pub(super) fn build_payload(
     payload.remove(CACHE_STATIC_PREFIX_END_FIELD);
     payload.remove(CACHE_HISTORY_END_FIELD);
     payload.remove(PROVENANCE_FIELD);
+    payload.remove(FETCH_REWRITE_FIELD);
     if opencode_format.is_some() {
         payload.remove("opencode_endpoint");
         payload.remove("opencode_api_format");

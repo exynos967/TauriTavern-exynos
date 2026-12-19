@@ -2,7 +2,7 @@ import { type ReactNode, useMemo, useState } from 'react';
 
 import { OutlineView } from './OutlineView';
 import { MatchCount, PayloadView, type RawPayload, type Reveal } from './PayloadView';
-import type { LogView, PromptProvenance, RequestPreview, TextViewerOptions, Translate } from './RequestInspectorContract';
+import type { FetchRewriteTrace, LogView, PromptProvenance, RequestPreview, TextViewerOptions, Translate } from './RequestInspectorContract';
 import { IconButton, type Mode } from './Toolbar';
 import { type Comparable, type Comparison, compareRequests } from './compare';
 import { fill, formatCount } from './format';
@@ -58,6 +58,19 @@ function Differences({ comparison, tr }: { comparison: Comparison; tr: Translate
                 <span>{fill(tr('about {count} tokens'), { count: `${tokens > 0 ? '+' : '−'}${formatCount(Math.abs(tokens))}` })}</span>
             )}
         </span>
+    );
+}
+
+function FetchRewriteNotice({ trace, tr }: { trace: FetchRewriteTrace; tr: Translate }) {
+    return (
+        <details className="tt-ri-notice">
+            <summary>{tr('Plugin fetch rewrite')} · {formatCount(trace.beforeBytes)} → {formatCount(trace.afterBytes)} {tr('bytes')}</summary>
+            <ul>
+                <li>{tr('Messages')}: {trace.beforeMessageCount} → {trace.afterMessageCount} · {tr('Added')} {trace.messagesAdded} · {tr('Removed')} {trace.messagesRemoved} · {tr('Changed')} {trace.messagesModified}</li>
+                {trace.changedFields.length > 0 && <li>{tr('Changed fields')}: {trace.changedFields.join(', ')}</li>}
+                {trace.changedFields.includes('model') && <li>{tr('Model')}: {trace.modelBefore ?? '—'} → {trace.modelAfter ?? '—'}</li>}
+            </ul>
+        </details>
     );
 }
 
@@ -171,6 +184,9 @@ export function SubjectView({ subject, base, raw, mode, reveal, onReveal, needle
                 )}
             </div>
             {error !== null && <p className="tt-ri-error">{error}</p>}
+            {subject.kind === 'log' && subject.log.fetchRewrite && (
+                <FetchRewriteNotice trace={subject.log.fetchRewrite} tr={tr} />
+            )}
             <Notices provenance={provenance} tr={tr} />
             {content}
         </>

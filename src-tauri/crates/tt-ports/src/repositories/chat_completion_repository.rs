@@ -3,7 +3,9 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use tt_contracts::observability::{PromptProvenanceDto, RequestDescriptionDto};
+use tt_contracts::observability::{
+    FetchRewriteTraceDto, PromptProvenanceDto, RequestDescriptionDto,
+};
 use tt_domain::errors::DomainError;
 
 use crate::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
@@ -42,6 +44,7 @@ pub struct ChatCompletionApiConfig {
     /// Native Rust context compilation provenance persisted alongside LLM API logs;
     /// never transmitted to upstream model providers.
     pub provenance: Option<PromptProvenanceDto>,
+    pub fetch_rewrite: Option<FetchRewriteTraceDto>,
 }
 
 pub const CHAT_COMPLETION_PROVIDER_STATE_FIELD: &str = "_tauritavern_provider_state";

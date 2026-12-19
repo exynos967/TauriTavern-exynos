@@ -11,6 +11,7 @@ export type Unsubscribe = () => void | Promise<void>;
 
 export type LogIndexEntry = TauriTavernLlmApiLogIndexEntry;
 export type LogView = TauriTavernLlmApiLogView;
+export type FetchRewriteTrace = TauriTavernFetchRewriteTrace;
 export type LogRaw = TauriTavernLlmApiLogRaw;
 export type RequestPreview = TauriTavernRequestPreview;
 export type ExchangeView = TauriTavernExchangeView;

@@ -236,7 +236,7 @@ pub(super) async fn build(
     let world_info_engine_service = Arc::new(WorldInfoEngineService::new(
         repositories.world_info_repository.clone(),
         repositories.worldinfo_vector_repository.clone(),
-        embedding_service.clone(),
+        embedding_service,
         database_service.clone(),
         tokenization_service.clone(),
     ));
@@ -321,7 +321,7 @@ pub(super) async fn build(
         chat_commit_service.clone(),
         repositories.character_repository.clone(),
         repositories.preset_repository.clone(),
-        regex_service.clone(),
+        regex_service,
         context_compiler_service.clone(),
         chat_completion_service.clone(),
         generation_runtime.clone(),
@@ -414,9 +414,7 @@ pub(super) async fn build(
         chat_state_service,
         context_compiler_service,
         prompt_template_service,
-        regex_service,
         tavern_helper_service,
-        embedding_service,
         world_info_engine_service,
         generation_runtime,
         chat_completion_service,

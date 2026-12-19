@@ -13,7 +13,7 @@ use crate::services::generation_runtime::{
     GenerationRuntime, RegisteredRequest, is_quiet, until_cancelled,
 };
 use crate::services::hashing::hex_lower;
-use tt_contracts::observability::PromptProvenanceDto;
+use tt_contracts::observability::{FetchRewriteTraceDto, PromptProvenanceDto};
 use tt_domain::ios_policy::{IosPolicyActivationReport, IosPolicyScope};
 use tt_domain::models::claude_model::supports_one_hour_prompt_cache;
 use tt_domain::models::settings::{PromptCacheTtl, TauriTavernSettings};
@@ -51,6 +51,32 @@ pub(crate) const CACHE_SCOPE_FIELD: &str = "_tauritavern_cache_scope";
 pub(crate) const CACHE_STATIC_PREFIX_END_FIELD: &str = "_tauritavern_cache_static_prefix_end";
 pub(crate) const CACHE_HISTORY_END_FIELD: &str = "_tauritavern_cache_history_end";
 pub(crate) const PROVENANCE_FIELD: &str = "_tauritavern_provenance";
+const FETCH_REWRITE_FIELD: &str = "_tauritavern_fetch_rewrite";
+
+fn parse_fetch_rewrite(
+    raw: Option<&Value>,
+) -> Result<Option<FetchRewriteTraceDto>, ApplicationError> {
+    let Some(value) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let invalid = || {
+        ApplicationError::ValidationError(format!(
+            "chat_completion.invalid_fetch_rewrite: malformed `{FETCH_REWRITE_FIELD}` payload"
+        ))
+    };
+    let trace: FetchRewriteTraceDto =
+        serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    let retained = trace
+        .before_message_count
+        .checked_sub(trace.messages_removed);
+    if retained.is_none_or(|n| {
+        n < trace.messages_modified
+            || n.checked_add(trace.messages_added) != Some(trace.after_message_count)
+    }) {
+        return Err(invalid());
+    }
+    Ok(Some(trace))
+}
 
 /// Parses an optional provenance payload once across chat completion and Agent snapshot paths.
 /// Explicit absence (`None` or `Value::Null`) is allowed; malformed payloads fail fast.
@@ -532,6 +558,7 @@ impl ChatCompletionService {
         )
         .await?;
         config.provenance = provenance;
+        config.fetch_rewrite = parse_fetch_rewrite(dto.payload.get(FETCH_REWRITE_FIELD))?;
         apply_chat_session_header(source, &dto.payload, &mut config)?;
         let (endpoint_path, mut upstream_payload) = payload::build_payload(source, dto.payload)?;
         additional_parameters.apply_body_overrides(&mut upstream_payload)?;
@@ -948,6 +975,7 @@ mod tests {
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
             provenance: None,
+            fetch_rewrite: None,
         };
         let key = PromptCacheKey::VertexAiClaude {
             scope: "scope".to_string(),
@@ -972,6 +1000,7 @@ mod tests {
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
             provenance: None,
+            fetch_rewrite: None,
         };
         let missing_id = json!({});
         let payload = json!({ "_tauritavern_stable_chat_id": " stable-空% \n" });
@@ -1099,6 +1128,7 @@ mod tests {
         #[derive(Debug, Clone, PartialEq)]
         struct RecordedCall {
             source: ChatCompletionSource,
+            fetch_rewrite: Option<super::FetchRewriteTraceDto>,
             base_url: String,
             endpoint_path: String,
             payload: Value,
@@ -1128,6 +1158,7 @@ mod tests {
             ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
                 self.calls.lock().await.push(RecordedCall {
                     source,
+                    fetch_rewrite: config.fetch_rewrite.clone(),
                     base_url: config.base_url.clone(),
                     endpoint_path: endpoint_path.to_string(),
                     payload: payload.clone(),
@@ -1255,11 +1286,18 @@ mod tests {
         assert_eq!(chat_repo.calls.lock().await.len(), 1);
         assert_eq!(cache_repo.saves.load(Ordering::SeqCst), 1);
 
+        let rewrite = json!({
+            "beforeBytes": 204, "afterBytes": 260,
+            "beforeMessageCount": 5, "afterMessageCount": 6,
+            "messagesAdded": 1, "messagesRemoved": 0, "messagesModified": 0,
+            "changedFields": ["messages"]
+        });
         let turn2_json = json!({
             "chat_completion_source": "claude",
+            "_tauritavern_fetch_rewrite": rewrite,
             "model": "claude-sonnet-4-5",
             "top_k": 40,
-            "custom_include_body": "{\"metadata\":{\"user_id\":\"u_42\"}}",
+            "custom_include_body": r#"{"metadata":{"user_id":"u_42"},"_tauritavern_fetch_rewrite":"override"}"#,
             "custom_exclude_body": "[\"top_k\"]",
             "messages": [
                 { "role": "system", "content": "System rules" },
@@ -1293,6 +1331,8 @@ mod tests {
         assert_eq!(cache_repo.saves.load(Ordering::SeqCst), 2);
 
         let sent = chat_repo.calls.lock().await[1].clone();
+        assert_eq!(serde_json::to_value(sent.fetch_rewrite).unwrap(), rewrite);
+        assert!(sent.payload.get(super::FETCH_REWRITE_FIELD).is_none());
         assert_eq!(sent.source, preview.source);
         assert_eq!(sent.base_url, preview.base_url);
         assert_eq!(sent.endpoint_path, preview.endpoint_path);

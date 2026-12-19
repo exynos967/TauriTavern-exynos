@@ -250,6 +250,7 @@ async fn resolve_api_config(
                 aws_bedrock_custom_response_path: None,
                 aws_bedrock_custom_stream_path: None,
                 provenance: None,
+                fetch_rewrite: None,
             })
         }
         _ => {
@@ -300,6 +301,7 @@ async fn resolve_api_config(
                 aws_bedrock_custom_response_path,
                 aws_bedrock_custom_stream_path,
                 provenance: None,
+                fetch_rewrite: None,
             })
         }
     }
@@ -568,6 +570,7 @@ async fn resolve_vertexai_generate_api_config(
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
             provenance: None,
+            fetch_rewrite: None,
         });
     }
 
@@ -612,6 +615,7 @@ async fn resolve_vertexai_generate_api_config(
         aws_bedrock_custom_response_path: None,
         aws_bedrock_custom_stream_path: None,
         provenance: None,
+        fetch_rewrite: None,
     })
 }
 

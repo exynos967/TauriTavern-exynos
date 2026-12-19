@@ -955,6 +955,7 @@ mod tests {
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
             provenance: None,
+            fetch_rewrite: None,
         };
 
         let request = ws_upgrade_request(&config, "/responses").unwrap();

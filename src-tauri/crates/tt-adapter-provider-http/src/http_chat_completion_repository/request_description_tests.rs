@@ -35,6 +35,7 @@ fn config(base_url: String) -> ChatCompletionApiConfig {
         aws_bedrock_custom_response_path: None,
         aws_bedrock_custom_stream_path: None,
         provenance: None,
+        fetch_rewrite: None,
     }
 }
 

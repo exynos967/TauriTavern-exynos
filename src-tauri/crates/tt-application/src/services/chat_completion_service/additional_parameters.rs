@@ -78,7 +78,12 @@ impl AdditionalParameters {
         if !self.include_body.trim().is_empty() {
             let include_map = custom_parameters::parse_object(&self.include_body)?;
             for (key, value) in include_map {
-                body.insert(key, value);
+                if !matches!(
+                    key.as_str(),
+                    super::FETCH_REWRITE_FIELD | super::PROVENANCE_FIELD
+                ) {
+                    body.insert(key, value);
+                }
             }
         }
 

@@ -125,6 +125,31 @@ function logIds(container: HTMLElement): number[] {
     return Array.from(logSelect(container).options, option => Number(option.value)).filter(Boolean);
 }
 
+test('a fetch rewrite is informational even without compiler provenance', async () => {
+    const harness = createHarness();
+    harness.client.getLogView = id => Promise.resolve({
+        ...logView(id),
+        fetchRewrite: id === 1 ? null : {
+            beforeBytes: 120, afterBytes: 175, beforeMessageCount: 3, afterMessageCount: 4,
+            messagesAdded: 2, messagesRemoved: 1, messagesModified: 1,
+            changedFields: ['model', 'messages'], modelBefore: 'old', modelAfter: 'new',
+        },
+    });
+    const container = mountApp(harness, [1, 2]);
+    await flushAct();
+    const summary = within(container).getByText(/Plugin fetch rewrite/);
+    expect(summary.textContent).toContain('120 → 175 bytes');
+    fireEvent.click(summary);
+    const notice = summary.closest('details');
+    expect(notice?.classList.contains('tt-ri-error')).toBe(false);
+    expect(notice?.textContent).toContain('Messages: 3 → 4 · Added 2 · Removed 1 · Changed 1');
+    expect(notice?.textContent).toContain('model, messages');
+    expect(notice?.textContent).toContain('old → new');
+    fireEvent.change(logSelect(container), { target: { value: '1' } });
+    await flushAct();
+    expect(container.textContent).not.toContain('Plugin fetch rewrite');
+});
+
 test('the log selection follows the latest, stays on a pinned entry, and falls back when it is trimmed', async () => {
     const harness = createHarness();
     const container = mountApp(harness, [1, 2, 3, 4, 5]);

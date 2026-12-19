@@ -131,6 +131,7 @@ impl LlmApiLogStore {
             response_raw_kind: meta.response_raw_kind,
             view,
             provenance: meta.provenance,
+            fetch_rewrite: meta.fetch_rewrite,
         })
     }
 
@@ -413,6 +414,7 @@ mod tests {
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
             provenance: None,
+            fetch_rewrite: None,
         }
     }
 
@@ -432,7 +434,7 @@ mod tests {
             Arc::new(FakeChatCompletionRepository::default()),
             Arc::clone(&store),
         );
-        let config = test_config();
+        let mut config = test_config();
         let payload = json!({
             "model": "gpt-5",
             "messages": [{ "role": "user", "content": "Ping" }]
@@ -449,6 +451,13 @@ mod tests {
 
         let json_entry = published_rx.recv().await.expect("JSON entry published");
         let json_view = store.get_view(json_entry.id).await.unwrap();
+        assert!(json_view.fetch_rewrite.is_none());
+        assert!(
+            serde_json::to_value(&json_view)
+                .unwrap()
+                .get("fetchRewrite")
+                .is_none()
+        );
         assert_eq!(
             json_view.view.request.http,
             Some(described(GenerationCall::Generate))
@@ -456,6 +465,13 @@ mod tests {
         assert!(store.get_preview(json_entry.id).await.is_ok());
         assert!(store.get_raw(json_entry.id).await.is_ok());
 
+        let rewrite = json!({
+            "beforeBytes": 71, "afterBytes": 73,
+            "beforeMessageCount": 1, "afterMessageCount": 1,
+            "messagesAdded": 0, "messagesRemoved": 0, "messagesModified": 0,
+            "changedFields": ["model"], "modelBefore": "gpt-4", "modelAfter": "gpt-5"
+        });
+        config.fetch_rewrite = Some(serde_json::from_value(rewrite.clone()).unwrap());
         let (stream_tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         repo.generate_stream(
@@ -472,6 +488,11 @@ mod tests {
 
         let sse_entry = published_rx.recv().await.expect("SSE entry published");
         let sse_view = store.get_view(sse_entry.id).await.unwrap();
+        assert!(sse_view.provenance.is_none());
+        assert_eq!(
+            serde_json::to_value(&sse_view).unwrap()["fetchRewrite"],
+            rewrite
+        );
         assert_eq!(
             sse_view.view.request.http,
             Some(described(GenerationCall::GenerateStream))

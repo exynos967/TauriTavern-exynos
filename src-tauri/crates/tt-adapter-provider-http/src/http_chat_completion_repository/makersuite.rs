@@ -227,6 +227,7 @@ mod tests {
             aws_bedrock_custom_response_path: None,
             aws_bedrock_custom_stream_path: None,
             provenance: None,
+            fetch_rewrite: None,
         };
 
         let mut request = ProviderRequest::get(Url::parse("https://example.com").unwrap());

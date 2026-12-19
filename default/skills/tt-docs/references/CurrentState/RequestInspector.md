@@ -7,7 +7,7 @@
 | 段 | 输入与输出 | 位置 | 规则 |
 | --- | --- | --- | --- |
 | 编译与出处 | 聊天、预设、世界书与 EJS 模板 → 生成 payload + 原生 `PromptProvenanceDto` | 应用层（`ContextCompilerService`） | 预览（只读事务）与真实发送共用 |
-| 准备 | 生成 payload → 原生 payload（剥离内部 `_tauritavern_provenance`） | 应用层（`ChatCompletionService`） | 不写状态，发送与预览共用 |
+| 准备 | 生成 payload → 原生 payload（剥离内部 `_tauritavern_provenance`、`_tauritavern_fetch_rewrite`） | 应用层（`ChatCompletionService`） | 不写状态，发送与预览共用 |
 | 构造 | 原生 payload → 线路请求 | 适配器 | 不联网，发送与描述共用 |
 | 记录 | 线路请求、响应与 `provenance` → 文件 | 日志装饰器 | 一条记录要么文件齐全且可见，要么不存在 |
 | 合并 | 事件流 → 响应文档 | 读取时 | 只重组收到的内容 |
@@ -38,6 +38,15 @@
 
 - 只有真实发送才做的事不在预览中：将用户输入写入聊天历史、提交 EJS/宏变量变更到分支状态树、以及推进世界书 sticky/cooldown 定时状态。
 - 依赖随机性的宏与世界书概率掷骰在每次编译时重新取值。
+- 真实发送时，插件可以改写 `window.fetch` 收到的请求体。预览不经过这一环节。
+
+### 3.1 插件 fetch 改写
+
+`openai.js` 与 `custom-request.js` 通过 `tauri/main/services/ai/fetch-rewrite-observer.js` 暂存序列化正文，以内部头 `X-TauriTavern-Fetch-Id` 关联宿主路由。路由取走记录，未命中路由时由 fetch 结束或失败后的清理释放。缺失关联头或正文完全相同时不生成摘要。只能观察这两个边界之间的净变化，无法据此确定具体插件。
+
+正文不同时，日志的 `meta.json` 和日志视图将 `fetchRewrite` 与 `provenance` 并列保存。折叠提示展示 UTF-8 字节数、消息总数与增删改计数、变化的顶层字段名和可展示的模型名。摘要不保存正文、请求头或凭据值。仅序列化格式变化也可能产生摘要。此提示不影响大纲和对比使用的编译出处判断。
+
+消息计数按内容估算：去掉相同首尾后，按最长公共子序列对齐未变消息，间隙内先配对为修改，剩余计为增删。若对齐表超过 100 万格，改为从末尾逐条比较差异区，限制内存使用。
 
 ## 4. 线路请求
 

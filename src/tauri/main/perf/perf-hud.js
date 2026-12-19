@@ -225,6 +225,7 @@ function createPerfController(options = {}) {
         invokeInFlightByCommand: new Map(),
         invokeStatsByCommand: new Map(),
         recentInvokes: [],
+        extensionActivations: null,
         contextRef: null,
         invokeFnKey: null,
         safeInvokeBase: null,
@@ -639,6 +640,19 @@ function createPerfController(options = {}) {
         } catch {
             return null;
         }
+    }
+
+    function recordExtensionActivation(entry) {
+        if (!isEnabled()) return;
+        state.extensionActivations ??= new Map();
+        state.extensionActivations.set(entry.name, { ...entry });
+    }
+
+    function getSlowestExtensions(limit = 5) {
+        if (!state.extensionActivations) return [];
+        return [...state.extensionActivations.values()]
+            .sort((a, b) => b.durationMs - a.durationMs)
+            .slice(0, Math.max(0, limit));
     }
 
     function getTopInvokes(limit = 5) {
@@ -1073,6 +1087,20 @@ function createPerfController(options = {}) {
             lines.push(`Import tauri-main: ${importTauriMain === null ? '-' : formatMs(importTauriMain)}`);
             lines.push(`Import app: ${importApp === null ? '-' : formatMs(importApp)}`);
 
+            if (state.extensionActivations?.size) {
+                lines.push('', 'Top extensions (activation):');
+                for (const item of getSlowestExtensions()) {
+                    lines.push(`- ${item.name}: ${formatMs(item.durationMs)}${item.ok ? '' : ' (failed)'}`);
+                }
+                const failed = [...state.extensionActivations.values()].filter(item => !item.ok);
+                if (failed.length) {
+                    lines.push(`Failed (${failed.length}):`);
+                    for (const item of failed.slice(0, 3)) {
+                        lines.push(`- ${item.name}: ${item.error?.slice(0, 80)}`);
+                    }
+                }
+            }
+
             const top = getTopInvokes(6);
             if (top.length) {
                 lines.push('');
@@ -1341,6 +1369,7 @@ function createPerfController(options = {}) {
                 importAppMs: readMeasureDuration('tt:init:import:app'),
             },
             topInvokes: getTopInvokes(10),
+            topExtensions: getSlowestExtensions(10),
         };
     }
 
@@ -1450,6 +1479,7 @@ function createPerfController(options = {}) {
             },
             env,
             snapshot: snapshotData,
+            extensionActivations: state.extensionActivations ? [...state.extensionActivations.values()] : [],
             invokes: {
                 inFlight: {
                     count: state.invokeInFlight,
@@ -1550,6 +1580,8 @@ function createPerfController(options = {}) {
         enable,
         disable,
         toggle,
+        recordExtensionActivation,
+        getSlowestExtensions,
         snapshot,
         report,
         exportJson,
