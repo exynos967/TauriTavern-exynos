@@ -172,7 +172,7 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
                 request: { action: 'apply_output_side_effects', request },
             });
             if (res?.applied) {
-                emitEvent(TAVERN_HELPER_EVENTS.VARIABLES_UPDATED, res.nextVariables ?? {});
+                emitEvent(TAVERN_HELPER_EVENTS.VARIABLES_UPDATED, res.nextVariables ?? {}, 'chat');
             }
             return res;
         },
@@ -335,7 +335,24 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
                 request: { action: 'trigger_slash', context: chatContext ?? {}, command, locale },
             });
             if (res?.mutatedVariables) {
-                emitEvent(TAVERN_HELPER_EVENTS.VARIABLES_UPDATED, {});
+                let freshVars = null;
+                if (chatContext?.chatRef) {
+                    try {
+                        const varsRes = await safeInvoke('tavern_helper_handle', {
+                            request: {
+                                action: 'get_variables',
+                                context: chatContext,
+                                option: { scope: 'chat' },
+                            },
+                        });
+                        if (varsRes?.variables && typeof varsRes.variables === 'object') {
+                            freshVars = varsRes.variables;
+                        }
+                    } catch {
+                        // Fall through without overwriting cached chat variables when lookup fails.
+                    }
+                }
+                emitEvent(TAVERN_HELPER_EVENTS.VARIABLES_UPDATED, freshVars, 'chat');
             }
             if (res?.mutatedWorldInfo) {
                 emitEvent(TAVERN_HELPER_EVENTS.WORLDINFO_UPDATED);

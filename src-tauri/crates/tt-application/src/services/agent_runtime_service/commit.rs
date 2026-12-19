@@ -323,7 +323,10 @@ impl AgentRuntimeService {
                             (None, Some(chat_id.clone()), Some(chat_id.clone()))
                         }
                     };
-                    let _ = self
+                    let swipe_id = self
+                        .resolve_committed_message_swipe_id(&chat_target.chat_ref, msg_idx)
+                        .await;
+                    match self
                         .prompt_template_service
                         .apply_output_side_effects(
                             tt_contracts::prompt_template::OutputSideEffectRequestDto {
@@ -332,7 +335,7 @@ impl AgentRuntimeService {
                                 group_id,
                                 stable_chat_id: chat_target.stable_chat_id.clone(),
                                 message_index: msg_idx,
-                                swipe_id: 0,
+                                swipe_id,
                                 content: file.text.clone(),
                                 parent_state_id: chat_target.persist_base_state_id.clone(),
                                 run_id: Some(run.id.clone()),
@@ -340,7 +343,46 @@ impl AgentRuntimeService {
                                 active_world_books: Vec::new(),
                             },
                         )
-                        .await;
+                        .await
+                    {
+                        Ok(outcome) if outcome.applied => {
+                            let _ = self
+                                .event(
+                                    run_id,
+                                    AgentRunEventLevel::Info,
+                                    "output_side_effects_applied",
+                                    json!({
+                                        "messageIndex": msg_idx,
+                                        "swipeId": swipe_id,
+                                        "stateId": outcome.state_id,
+                                        "idempotencyKey": outcome.idempotency_key,
+                                        "mutationCount": outcome.mutations.len(),
+                                    }),
+                                )
+                                .await;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                run_id,
+                                message_index = msg_idx,
+                                swipe_id,
+                                "Output template side effects failed: {error}"
+                            );
+                            let _ = self
+                                .event(
+                                    run_id,
+                                    AgentRunEventLevel::Warn,
+                                    "output_side_effects_failed",
+                                    json!({
+                                        "messageIndex": msg_idx,
+                                        "swipeId": swipe_id,
+                                        "message": error.to_string(),
+                                    }),
+                                )
+                                .await;
+                        }
+                    }
                 }
                 commit_ledger.record(
                     &file.path,
@@ -601,6 +643,54 @@ impl AgentRuntimeService {
         self.active_persistent_state_metadata_updates
             .clear_for_run(run_id)
             .await;
+    }
+
+    async fn resolve_committed_message_swipe_id(
+        &self,
+        chat_ref: &tt_domain::models::agent::AgentChatRef,
+        message_index: usize,
+    ) -> usize {
+        let messages = match chat_ref {
+            tt_domain::models::agent::AgentChatRef::Character {
+                character_id,
+                file_name,
+            } => match self
+                .chat_repository
+                .get_chat_payload(character_id, file_name)
+                .await
+            {
+                Ok(records) => {
+                    let has_header = records.first().is_some_and(|r| {
+                        r.get("chat_metadata").is_some()
+                            || (r.get("mes").is_none() && r.get("is_user").is_none())
+                    });
+                    if has_header {
+                        records.into_iter().skip(1).collect::<Vec<_>>()
+                    } else {
+                        records
+                    }
+                }
+                Err(_) => return 0,
+            },
+            tt_domain::models::agent::AgentChatRef::Group { chat_id } => match self
+                .group_chat_repository
+                .get_group_chat_payload_tail_lines(chat_id, 50_000)
+                .await
+            {
+                Ok(tail) => tail
+                    .lines
+                    .into_iter()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+                    .collect(),
+                Err(_) => return 0,
+            },
+        };
+        messages
+            .get(message_index)
+            .and_then(|msg| msg.get("swipe_id"))
+            .and_then(serde_json::Value::as_u64)
+            .map(|id| id as usize)
+            .unwrap_or(0)
     }
 }
 

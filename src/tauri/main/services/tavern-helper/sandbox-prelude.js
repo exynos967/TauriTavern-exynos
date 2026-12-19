@@ -164,7 +164,12 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
         return;
       }
       if (msg.type === 'event') {
-        if (msg.eventType === CFG.events.VARIABLES_UPDATED && msg.args && msg.args[0] && typeof msg.args[0] === 'object') {
+        const varScope = msg.args && msg.args[1];
+        if (
+          msg.eventType === CFG.events.VARIABLES_UPDATED
+          && msg.args && msg.args[0] && typeof msg.args[0] === 'object'
+          && (!varScope || varScope === 'chat')
+        ) {
           ctxState.variables = freezeReadonlySnapshot(msg.args[0], 'SillyTavern.getContext().variables');
         }
         dispatchLocalEvent(msg.eventType, Array.isArray(msg.args) ? msg.args : []);
@@ -375,6 +380,16 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
     },
   };
 
+  Object.freeze(supportedContext);
+  const rejectContextMutation = (op, prop) => {
+    const targetPath = prop === undefined ? 'SillyTavern.getContext()' : 'SillyTavern.getContext().' + String(prop);
+    const err = new TavernHelperSandboxViolationError(
+      'Cannot mutate read-only SillyTavern.getContext() at "' + targetPath + '" (' + op + '). Use TavernHelper RPCs instead.',
+      targetPath,
+    );
+    reportViolation(err.code, err.message, targetPath);
+    throw err;
+  };
   const contextProxy = new Proxy(supportedContext, {
     get(target, prop, receiver) {
       if (typeof prop === 'symbol' || prop === 'then' || prop === 'toJSON') {
@@ -387,6 +402,10 @@ function buildPreludeScript({ sessionNonce, initialContext }) {
       reportViolation(err.code, err.message, 'SillyTavern.getContext().' + String(prop));
       throw err;
     },
+    set(_t, prop) { rejectContextMutation('set', prop); return false; },
+    deleteProperty(_t, prop) { rejectContextMutation('deleteProperty', prop); return false; },
+    defineProperty(_t, prop) { rejectContextMutation('defineProperty', prop); return false; },
+    setPrototypeOf() { rejectContextMutation('setPrototypeOf'); return false; },
   });
 
   window.TavernHelper = TavernHelper;

@@ -544,6 +544,39 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
         .await
         .expect("read global vars after swipe 1");
     assert_eq!(global_after_swipe1.get("world_day"), Some(&json!(9)));
+
+    // Atomic compiled-context commit persists both branch state and globals in one transaction.
+    let mut compiled_vars = Map::new();
+    compiled_vars.insert("turn_flag".to_string(), json!("committed"));
+    let mut compiled_globals = global_after_swipe1.clone();
+    compiled_globals.insert("world_day".to_string(), json!(10));
+    let committed = fixture
+        .chat_state_service
+        .commit_compiled_context_state(
+            &tt_domain::models::chat_state::ChatStateVersion::empty_root(
+                rollback_ws,
+                chrono::Utc::now().timestamp_millis(),
+            ),
+            compiled_vars,
+            tt_domain::models::chat_state::SceneWorkingSet::default(),
+            Some(compiled_globals),
+        )
+        .await
+        .expect("atomic compiled context state commit")
+        .expect("branch state version created");
+    assert_eq!(
+        committed.variables.get("turn_flag"),
+        Some(&json!("committed"))
+    );
+    assert_eq!(
+        fixture
+            .chat_state_service
+            .get_global_variables()
+            .await
+            .unwrap()
+            .get("world_day"),
+        Some(&json!(10))
+    );
 }
 
 #[tokio::test]

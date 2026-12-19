@@ -95,80 +95,14 @@ impl ChatStateRepository for SqliteAgentRepository {
             .await
     }
 
-    async fn commit_state(
+    async fn commit_state_with_globals(
         &self,
-        mut version: ChatStateVersion,
+        version: ChatStateVersion,
+        global_variables_update: Option<(String, String)>,
     ) -> Result<ChatStateVersion, DomainError> {
-        validate_segment(&version.workspace_key, "workspace_key")?;
-        validate_segment(&version.state_id, "state_id")?;
-        if let Some(parent) = &version.parent_state_id {
-            validate_segment(parent, "parent_state_id")?;
-        }
-
-        let variables_json = serde_json::to_string(&version.variables).map_err(|e| {
-            DomainError::InvalidData(format!("Serialize chat_state variables_json: {e}"))
-        })?;
-        let scene_working_set_json =
-            serde_json::to_string(&version.scene_working_set).map_err(|e| {
-                DomainError::InvalidData(format!(
-                    "Serialize chat_state scene_working_set_json: {e}"
-                ))
-            })?;
-        let digest = compute_chat_state_digest(
-            &variables_json,
-            &scene_working_set_json,
-            version.persist_manifest_json.as_deref(),
-        );
-        version.content_digest = digest.clone();
-        if version.created_at_ms <= 0 {
-            version.created_at_ms = now_epoch_ms();
-        }
-
+        let prepared = prepare_version_for_commit(version)?;
         self.library
-            .tx_async(move |tx| {
-                // Idempotent reuse: when parent exists with identical content_digest, return parent.
-                if let Some(parent_id) = version.parent_state_id.as_deref() {
-                    let parent_sql = format!(
-                        "SELECT {SELECT_CHAT_STATE_COLUMNS} FROM chat_state_versions
-                         WHERE workspace_key = ?1 AND state_id = ?2"
-                    );
-                    let parent: Option<ChatStateVersion> = tx
-                        .query_row(
-                            &parent_sql,
-                            params![&version.workspace_key, parent_id],
-                            decode_chat_state_row,
-                        )
-                        .optional()
-                        .map_err(|e| map_sqlite_error("Check parent chat_state_version", e))?;
-                    if let Some(parent_row) = parent
-                        && parent_row.content_digest == digest
-                    {
-                        return Ok(parent_row);
-                    }
-                }
-
-                tx.execute(
-                    "INSERT OR REPLACE INTO chat_state_versions (
-                        workspace_key, state_id, parent_state_id, run_id,
-                        variables_json, scene_working_set_json, persist_manifest_json,
-                        content_digest, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        &version.workspace_key,
-                        &version.state_id,
-                        &version.parent_state_id,
-                        &version.run_id,
-                        &variables_json,
-                        &scene_working_set_json,
-                        &version.persist_manifest_json,
-                        &version.content_digest,
-                        version.created_at_ms,
-                    ],
-                )
-                .map_err(|e| map_sqlite_error("Insert chat_state_version", e))?;
-
-                Ok(version)
-            })
+            .tx_async(move |tx| commit_version_in_tx(tx, prepared, global_variables_update, false))
             .await
     }
 
@@ -219,35 +153,12 @@ impl ChatStateRepository for SqliteAgentRepository {
                 "idempotency_key cannot be empty".to_string(),
             ));
         }
-        let mut version = commit.version;
-        if version.workspace_key != commit.workspace_key {
+        if commit.version.workspace_key != commit.workspace_key {
             return Err(DomainError::InvalidData(
                 "commit workspace_key does not match version.workspace_key".to_string(),
             ));
         }
-        validate_segment(&version.state_id, "state_id")?;
-        if let Some(parent) = &version.parent_state_id {
-            validate_segment(parent, "parent_state_id")?;
-        }
-
-        let variables_json = serde_json::to_string(&version.variables).map_err(|e| {
-            DomainError::InvalidData(format!("Serialize chat_state variables_json: {e}"))
-        })?;
-        let scene_working_set_json =
-            serde_json::to_string(&version.scene_working_set).map_err(|e| {
-                DomainError::InvalidData(format!(
-                    "Serialize chat_state scene_working_set_json: {e}"
-                ))
-            })?;
-        let digest = compute_chat_state_digest(
-            &variables_json,
-            &scene_working_set_json,
-            version.persist_manifest_json.as_deref(),
-        );
-        version.content_digest = digest.clone();
-        if version.created_at_ms <= 0 {
-            version.created_at_ms = now_epoch_ms();
-        }
+        let prepared = prepare_version_for_commit(commit.version)?;
         let workspace_key = commit.workspace_key;
         let idempotency_key = commit.idempotency_key;
         let global_variables_update = commit.global_variables_update;
@@ -282,66 +193,8 @@ impl ChatStateRepository for SqliteAgentRepository {
                     return Ok(AtomicOutputSideEffectOutcome::AlreadyApplied { existing_state });
                 }
 
-                // 2. Write global variables inside the SAME transaction so any subsequent failure
-                //    rolls back both `native_settings` and branch state together.
-                if let Some((native_key, raw_json)) = global_variables_update {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
-                         VALUES (?1, ?2, ?3)",
-                        params![&native_key, &raw_json, version.created_at_ms],
-                    )
-                    .map_err(|e| map_sqlite_error("Update native_settings global vars in tx", e))?;
-                }
-
-                // 3. Commit (or idempotently reuse unchanged parent) `ChatStateVersion`.
-                //    Use strict `INSERT INTO` so an unexpected state_id collision fails and rolls back.
-                let mut committed = version;
-                let mut reused_parent = None;
-                if let Some(parent_id) = committed.parent_state_id.as_deref() {
-                    let parent_sql = format!(
-                        "SELECT {SELECT_CHAT_STATE_COLUMNS} FROM chat_state_versions
-                         WHERE workspace_key = ?1 AND state_id = ?2"
-                    );
-                    let parent: Option<ChatStateVersion> = tx
-                        .query_row(
-                            &parent_sql,
-                            params![&workspace_key, parent_id],
-                            decode_chat_state_row,
-                        )
-                        .optional()
-                        .map_err(|e| map_sqlite_error("Check parent chat_state_version", e))?;
-                    if let Some(parent_row) = parent
-                        && parent_row.content_digest == digest
-                    {
-                        reused_parent = Some(parent_row);
-                    }
-                }
-
-                if let Some(parent_row) = reused_parent {
-                    committed = parent_row;
-                } else {
-                    tx.execute(
-                        "INSERT INTO chat_state_versions (
-                            workspace_key, state_id, parent_state_id, run_id,
-                            variables_json, scene_working_set_json, persist_manifest_json,
-                            content_digest, created_at_ms
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                        params![
-                            &committed.workspace_key,
-                            &committed.state_id,
-                            &committed.parent_state_id,
-                            &committed.run_id,
-                            &variables_json,
-                            &scene_working_set_json,
-                            &committed.persist_manifest_json,
-                            &committed.content_digest,
-                            committed.created_at_ms,
-                        ],
-                    )
-                    .map_err(|e| {
-                        map_sqlite_error("Insert chat_state_version in atomic commit", e)
-                    })?;
-                }
+                // 2-3. Write global vars (if any) and branch state version atomically with strict INSERT.
+                let committed = commit_version_in_tx(tx, prepared, global_variables_update, true)?;
 
                 // 4. Register the unique `(workspace_key, idempotency_key)` guard in the same tx.
                 tx.execute(
@@ -597,4 +450,119 @@ impl ChatStateRepository for SqliteAgentRepository {
         let _ = remove_optional_dir(&states_dir, "Workspace persistent-states").await?;
         Ok(deleted)
     }
+}
+
+struct PreparedVersionCommit {
+    version: ChatStateVersion,
+    variables_json: String,
+    scene_working_set_json: String,
+    digest: String,
+}
+
+fn prepare_version_for_commit(
+    mut version: ChatStateVersion,
+) -> Result<PreparedVersionCommit, DomainError> {
+    validate_segment(&version.workspace_key, "workspace_key")?;
+    validate_segment(&version.state_id, "state_id")?;
+    if let Some(parent) = &version.parent_state_id {
+        validate_segment(parent, "parent_state_id")?;
+    }
+
+    let variables_json = serde_json::to_string(&version.variables).map_err(|e| {
+        DomainError::InvalidData(format!("Serialize chat_state variables_json: {e}"))
+    })?;
+    let scene_working_set_json =
+        serde_json::to_string(&version.scene_working_set).map_err(|e| {
+            DomainError::InvalidData(format!("Serialize chat_state scene_working_set_json: {e}"))
+        })?;
+    let digest = compute_chat_state_digest(
+        &variables_json,
+        &scene_working_set_json,
+        version.persist_manifest_json.as_deref(),
+    );
+    version.content_digest = digest.clone();
+    if version.created_at_ms <= 0 {
+        version.created_at_ms = now_epoch_ms();
+    }
+
+    Ok(PreparedVersionCommit {
+        version,
+        variables_json,
+        scene_working_set_json,
+        digest,
+    })
+}
+
+fn commit_version_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    prepared: PreparedVersionCommit,
+    global_variables_update: Option<(String, String)>,
+    strict_insert: bool,
+) -> Result<ChatStateVersion, DomainError> {
+    let PreparedVersionCommit {
+        version,
+        variables_json,
+        scene_working_set_json,
+        digest,
+    } = prepared;
+
+    if let Some((native_key, raw_json)) = global_variables_update {
+        tx.execute(
+            "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![&native_key, &raw_json, version.created_at_ms],
+        )
+        .map_err(|e| map_sqlite_error("Update native_settings global vars in tx", e))?;
+    }
+
+    if let Some(parent_id) = version.parent_state_id.as_deref() {
+        let parent_sql = format!(
+            "SELECT {SELECT_CHAT_STATE_COLUMNS} FROM chat_state_versions
+             WHERE workspace_key = ?1 AND state_id = ?2"
+        );
+        let parent: Option<ChatStateVersion> = tx
+            .query_row(
+                &parent_sql,
+                params![&version.workspace_key, parent_id],
+                decode_chat_state_row,
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Check parent chat_state_version", e))?;
+        if let Some(parent_row) = parent
+            && parent_row.content_digest == digest
+        {
+            return Ok(parent_row);
+        }
+    }
+
+    let insert_sql = if strict_insert {
+        "INSERT INTO chat_state_versions (
+            workspace_key, state_id, parent_state_id, run_id,
+            variables_json, scene_working_set_json, persist_manifest_json,
+            content_digest, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+    } else {
+        "INSERT OR REPLACE INTO chat_state_versions (
+            workspace_key, state_id, parent_state_id, run_id,
+            variables_json, scene_working_set_json, persist_manifest_json,
+            content_digest, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+    };
+    tx.execute(
+        insert_sql,
+        params![
+            &version.workspace_key,
+            &version.state_id,
+            &version.parent_state_id,
+            &version.run_id,
+            &variables_json,
+            &scene_working_set_json,
+            &version.persist_manifest_json,
+            &version.content_digest,
+            version.created_at_ms,
+        ],
+    )
+    .map_err(|e| map_sqlite_error("Insert chat_state_version", e))?;
+
+    Ok(version)
 }

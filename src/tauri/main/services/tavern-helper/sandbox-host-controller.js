@@ -151,12 +151,21 @@ export function mountTavernHelperSandbox(options) {
                 return bridge.deleteLorebookEntries(params.book, params.uids ?? []);
             case 'getChatMessages':
                 return bridge.getChatMessages(context, params.range, params.options);
-            case 'setChatMessages':
-                return bridge.setChatMessages(context, params.messages ?? []);
-            case 'createChatMessages':
-                return bridge.createChatMessages(context, params.messages ?? []);
-            case 'deleteChatMessages':
-                return bridge.deleteChatMessages(context, params.ids ?? []);
+            case 'setChatMessages': {
+                const res = await bridge.setChatMessages(context, params.messages ?? []);
+                pushContextSnapshot();
+                return res;
+            }
+            case 'createChatMessages': {
+                const res = await bridge.createChatMessages(context, params.messages ?? []);
+                pushContextSnapshot();
+                return res;
+            }
+            case 'deleteChatMessages': {
+                const res = await bridge.deleteChatMessages(context, params.ids ?? []);
+                pushContextSnapshot();
+                return res;
+            }
             case 'getLastMessageId':
                 return bridge.getLastMessageId(context);
             case 'getTavernRegexes':
@@ -228,8 +237,13 @@ export function mountTavernHelperSandbox(options) {
                     { operation: 'saveMetadata' },
                 );
             }
-            case 'triggerSlash':
-                return bridge.triggerSlash(context, params.command);
+            case 'triggerSlash': {
+                const res = await bridge.triggerSlash(context, params.command);
+                if (res?.mutatedChat) {
+                    pushContextSnapshot();
+                }
+                return res;
+            }
             default:
                 throw new Error(`Unsupported TavernHelper RPC method: ${method}`);
         }
@@ -291,6 +305,17 @@ export function mountTavernHelperSandbox(options) {
         }
     }
 
+    function pushContextSnapshot() {
+        if (disposed || !hostPort || !bridge || typeof bridge.getContextSnapshot !== 'function' || !context.chatRef) {
+            return;
+        }
+        void bridge.getContextSnapshot(context).then((snapshot) => {
+            if (!disposed && hostPort) {
+                hostPort.postMessage({ type: 'context_sync', snapshot });
+            }
+        }).catch(() => {});
+    }
+
     /** @param {MessageEvent} event */
     function onWindowMessage(event) {
         if (disposed || nonceConsumed) return;
@@ -312,13 +337,7 @@ export function mountTavernHelperSandbox(options) {
         );
 
         // Push fresh read-only context snapshot from Rust once port is connected.
-        if (bridge && typeof bridge.getContextSnapshot === 'function' && context.chatRef) {
-            void bridge.getContextSnapshot(context).then((snapshot) => {
-                if (!disposed && hostPort) {
-                    hostPort.postMessage({ type: 'context_sync', snapshot });
-                }
-            }).catch(() => {});
-        }
+        pushContextSnapshot();
     }
 
     window.addEventListener('message', onWindowMessage);

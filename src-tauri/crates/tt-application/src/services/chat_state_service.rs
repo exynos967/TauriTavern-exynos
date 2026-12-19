@@ -87,13 +87,7 @@ impl ChatStateService {
         Ok(root)
     }
 
-    /// Commits a new immutable `ChatStateVersion` derived from `parent_state_id`.
-    ///
-    /// When `persist_manifest_json` is `None`, automatically preserves the parent's
-    /// `persist_manifest_json` so normal turns never lose Agent `persist/` file ownership.
-    /// If the resulting triple `(variables, scene_working_set, persist_manifest_json)` has
-    /// the same `content_digest` as `parent_state_id`, idempotently returns the parent version.
-    pub async fn commit_next_state(
+    async fn build_next_state_version(
         &self,
         workspace_key: &str,
         parent_state_id: Option<&str>,
@@ -126,7 +120,7 @@ impl ChatStateService {
         let digest =
             compute_chat_state_digest(&vars_json, &scene_json, inherited_manifest.as_deref());
 
-        let version = ChatStateVersion {
+        Ok(ChatStateVersion {
             workspace_key: workspace_key.to_owned(),
             state_id: Uuid::new_v4().to_string(),
             parent_state_id: normalized_parent,
@@ -136,9 +130,89 @@ impl ChatStateService {
             persist_manifest_json: inherited_manifest,
             content_digest: digest,
             created_at_ms: chrono::Utc::now().timestamp_millis(),
-        };
+        })
+    }
 
+    fn serialize_global_variables_update(
+        global_variables_update: Option<Map<String, Value>>,
+    ) -> Result<Option<(String, String)>, ApplicationError> {
+        match global_variables_update {
+            Some(vars) => {
+                let raw = serde_json::to_string(&Value::Object(vars)).map_err(|e| {
+                    ApplicationError::ValidationError(format!(
+                        "Serialize template_global_vars: {e}"
+                    ))
+                })?;
+                Ok(Some((TEMPLATE_GLOBAL_VARS_NATIVE_KEY.to_string(), raw)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Commits a new immutable `ChatStateVersion` derived from `parent_state_id`.
+    ///
+    /// When `persist_manifest_json` is `None`, automatically preserves the parent's
+    /// `persist_manifest_json` so normal turns never lose Agent `persist/` file ownership.
+    /// If the resulting triple `(variables, scene_working_set, persist_manifest_json)` has
+    /// the same `content_digest` as `parent_state_id`, idempotently returns the parent version.
+    pub async fn commit_next_state(
+        &self,
+        workspace_key: &str,
+        parent_state_id: Option<&str>,
+        run_id: Option<&str>,
+        variables: Map<String, Value>,
+        scene_working_set: SceneWorkingSet,
+        persist_manifest_json: Option<String>,
+    ) -> Result<ChatStateVersion, ApplicationError> {
+        let version = self
+            .build_next_state_version(
+                workspace_key,
+                parent_state_id,
+                run_id,
+                variables,
+                scene_working_set,
+                persist_manifest_json,
+            )
+            .await?;
         Ok(self.state_repository.commit_state(version).await?)
+    }
+
+    /// Atomically persists any variable/scene-working-set mutations produced during real
+    /// context compilation (global + branch state inside one SQLite write transaction).
+    pub async fn commit_compiled_context_state(
+        &self,
+        effective_state: &ChatStateVersion,
+        next_variables: Map<String, Value>,
+        next_scene_working_set: SceneWorkingSet,
+        next_global_variables: Option<Map<String, Value>>,
+    ) -> Result<Option<ChatStateVersion>, ApplicationError> {
+        let branch_changed = next_variables != effective_state.variables
+            || next_scene_working_set != effective_state.scene_working_set;
+        if !branch_changed {
+            if let Some(globals) = next_global_variables {
+                self.set_global_variables(globals).await?;
+            }
+            return Ok(None);
+        }
+
+        let parent_id =
+            (!effective_state.state_id.is_empty()).then_some(effective_state.state_id.as_str());
+        let version = self
+            .build_next_state_version(
+                &effective_state.workspace_key,
+                parent_id,
+                None,
+                next_variables,
+                next_scene_working_set,
+                None,
+            )
+            .await?;
+        let global_update = Self::serialize_global_variables_update(next_global_variables)?;
+        let committed = self
+            .state_repository
+            .commit_state_with_globals(version, global_update)
+            .await?;
+        Ok(Some(committed))
     }
 
     pub async fn get_output_side_effect_state(
@@ -167,53 +241,17 @@ impl ChatStateService {
         persist_manifest_json: Option<String>,
         global_variables_update: Option<Map<String, Value>>,
     ) -> Result<AtomicOutputSideEffectOutcome, ApplicationError> {
-        let inherited_manifest = match (persist_manifest_json, parent_state_id) {
-            (Some(explicit), _) => Some(explicit),
-            (None, Some(pid)) if !pid.is_empty() => self
-                .state_repository
-                .get_state(workspace_key, pid)
-                .await?
-                .and_then(|parent| parent.persist_manifest_json),
-            (None, _) => None,
-        };
-
-        let normalized_parent = parent_state_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-
-        let vars_json = serde_json::to_string(&variables).map_err(|e| {
-            ApplicationError::ValidationError(format!("Failed to serialize chat variables: {e}"))
-        })?;
-        let scene_json = serde_json::to_string(&scene_working_set).map_err(|e| {
-            ApplicationError::ValidationError(format!("Failed to serialize scene working set: {e}"))
-        })?;
-        let digest =
-            compute_chat_state_digest(&vars_json, &scene_json, inherited_manifest.as_deref());
-
-        let global_update = match global_variables_update {
-            Some(vars) => {
-                let raw = serde_json::to_string(&Value::Object(vars)).map_err(|e| {
-                    ApplicationError::ValidationError(format!(
-                        "Serialize template_global_vars: {e}"
-                    ))
-                })?;
-                Some((TEMPLATE_GLOBAL_VARS_NATIVE_KEY.to_string(), raw))
-            }
-            None => None,
-        };
-
-        let version = ChatStateVersion {
-            workspace_key: workspace_key.to_owned(),
-            state_id: Uuid::new_v4().to_string(),
-            parent_state_id: normalized_parent,
-            run_id: run_id.map(ToOwned::to_owned),
-            variables,
-            scene_working_set,
-            persist_manifest_json: inherited_manifest,
-            content_digest: digest,
-            created_at_ms: chrono::Utc::now().timestamp_millis(),
-        };
+        let version = self
+            .build_next_state_version(
+                workspace_key,
+                parent_state_id,
+                run_id,
+                variables,
+                scene_working_set,
+                persist_manifest_json,
+            )
+            .await?;
+        let global_update = Self::serialize_global_variables_update(global_variables_update)?;
 
         Ok(self
             .state_repository

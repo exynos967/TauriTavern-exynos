@@ -43,6 +43,16 @@ pub trait ChatStateRepository: Send + Sync {
     async fn commit_state(
         &self,
         version: ChatStateVersion,
+    ) -> Result<ChatStateVersion, DomainError> {
+        self.commit_state_with_globals(version, None).await
+    }
+
+    /// Atomically commits `version` together with an optional `native_settings` global-variable
+    /// update inside a single write transaction. Any failure rolls back both writes together.
+    async fn commit_state_with_globals(
+        &self,
+        version: ChatStateVersion,
+        global_variables_update: Option<(String, String)>,
     ) -> Result<ChatStateVersion, DomainError>;
 
     /// Looks up whether `idempotency_key` has already been committed in `workspace_key`,

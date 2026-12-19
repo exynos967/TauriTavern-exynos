@@ -28,10 +28,15 @@ function createMockTavernHelperBridge() {
             Object.assign(vars, next);
             return Promise.resolve({ scope: 'chat', variables: { ...vars }, stateId: 'st-2' });
         },
-        insertOrAssignVariables: (_ctx, patch) => {
-            Object.assign(vars, patch);
-            emitEvent('VARIABLES_UPDATED', { ...vars }, 'chat');
-            return Promise.resolve({ scope: 'chat', variables: { ...vars }, stateId: 'st-3' });
+        insertOrAssignVariables: (_ctx, patch, option) => {
+            const scope = option?.scope ?? 'chat';
+            if (scope === 'chat') {
+                Object.assign(vars, patch);
+                emitEvent('VARIABLES_UPDATED', { ...vars }, 'chat');
+                return Promise.resolve({ scope: 'chat', variables: { ...vars }, stateId: 'st-3' });
+            }
+            emitEvent('VARIABLES_UPDATED', { ...patch }, scope);
+            return Promise.resolve({ scope, variables: { ...patch } });
         },
         deleteVariable: (_ctx, path) => {
             delete vars[path];
@@ -319,6 +324,13 @@ test('freezes thin SillyTavern.getContext() snapshot against nested mutation and
             tryMutate('varNested', () => { ctx.variables.stats.level = 99; });
             tryMutate('metaNested', () => { ctx.chatMetadata.nested.flag = 'dirty'; });
             tryMutate('chatItem', () => { ctx.chat[0].mes = 'tampered'; });
+            tryMutate('ctxRootSet', () => { ctx.extensionSettings = {}; });
+            tryMutate('ctxRootName', () => { ctx.name1 = 'Hacked'; });
+            tryMutate('ctxRootDelete', () => { delete ctx.saveChat; });
+            tryMutate('ctxUnsupportedAfterSet', () => { void ctx.extensionSettings; });
+
+            // Global-scoped VARIABLES_UPDATED must NOT overwrite chat-scoped ctx.variables.
+            await TavernHelper.insertOrAssignVariables({ theme: 'dark' }, { type: 'global' });
 
             // Wired saveChat succeeds; wired saveMetadata failure propagates.
             const saveChatOk = await ctx.saveChat();
@@ -385,6 +397,10 @@ test('freezes thin SillyTavern.getContext() snapshot against nested mutation and
         'varNested:TavernHelperSandboxViolationError',
         'metaNested:TavernHelperSandboxViolationError',
         'chatItem:TavernHelperSandboxViolationError',
+        'ctxRootSet:TavernHelperSandboxViolationError',
+        'ctxRootName:TavernHelperSandboxViolationError',
+        'ctxRootDelete:TavernHelperSandboxViolationError',
+        'ctxUnsupportedAfterSet:UnsupportedContextMemberError',
     ]);
     expect(parsed.hpAfter).toBe(100);
     expect(parsed.levelAfter).toBe(3);
