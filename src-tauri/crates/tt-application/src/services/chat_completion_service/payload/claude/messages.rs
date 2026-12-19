@@ -563,78 +563,130 @@ pub(super) fn merge_consecutive_messages(messages: &mut Vec<Value>) {
 
 /// Encodes canonical `role == "tool"` extended metadata (`error_code`, `structured`,
 /// `resource_refs`) into stable, readable text inside Claude's `tool_result.content`
-/// so the Anthropic `tool_result` block stays strictly schema-compliant while matching
-/// the observable semantics carried on the OpenAI canonical wire.
+/// so the Anthropic `tool_result` block stays strictly schema-compliant while enforcing
+/// the exact same normalization, canonical deduplication, and size bounds as OpenAI wire.
 fn format_tool_result_metadata_suffix(
     message: &serde_json::Map<String, Value>,
     existing_text: &str,
 ) -> Result<Option<String>, ApplicationError> {
-    let mut lines = Vec::<String>::new();
+    use std::collections::BTreeSet;
+    use tt_contracts::llm_ir::CanonicalToolResultMeta;
 
-    match message.get("error_code") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(raw)) => {
-            let code = raw.trim();
-            if !code.is_empty()
-                && !existing_text.contains(&format!("## Tool error ({code})"))
-                && !existing_text.contains(&format!("Error code: {code}"))
-            {
-                lines.push(format!("Error code: {code}"));
-            }
-        }
+    let raw_error_code = match message.get("error_code") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(raw.clone()),
         Some(other) => {
             return Err(ApplicationError::ValidationError(format!(
                 "claude.invalid_tool_result_metadata: `error_code` must be a string, got {other}"
             )));
         }
-    }
+    };
 
-    if let Some(structured) = message.get("structured").filter(|value| !value.is_null()) {
-        let serialized = serde_json::to_string(structured).map_err(|err| {
-            ApplicationError::InternalError(format!(
-                "claude.tool_result_structured_serialize_failed: {err}"
-            ))
-        })?;
-        let trimmed_existing = existing_text.trim();
-        let body_after_error_banner = trimmed_existing
-            .strip_prefix("## Tool error")
-            .and_then(|rest| rest.split_once("\n\n"))
-            .map(|(_, body)| body.trim());
-        let already_present = trimmed_existing == serialized
-            || body_after_error_banner == Some(serialized.as_str())
-            || existing_text.contains(&format!("Structured result: {serialized}"));
-        if !already_present {
-            lines.push(format!("Structured result: {serialized}"));
-        }
-    }
+    let raw_structured = message
+        .get("structured")
+        .filter(|value| !value.is_null())
+        .cloned();
 
-    match message.get("resource_refs") {
-        None | Some(Value::Null) => {}
+    let raw_resource_refs = match message.get("resource_refs") {
+        None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => {
             let mut refs = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
-                let text = item
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        ApplicationError::ValidationError(format!(
-                            "claude.invalid_tool_result_metadata: `resource_refs[{idx}]` must be a non-empty string"
-                        ))
-                    })?;
-                refs.push(text);
+                let text = item.as_str().ok_or_else(|| {
+                    ApplicationError::ValidationError(format!(
+                        "claude.invalid_tool_result_metadata: `resource_refs[{idx}]` must be a non-empty string"
+                    ))
+                })?;
+                refs.push(text.to_owned());
             }
-            if !refs.is_empty() {
-                let joined = refs.join(", ");
-                if !existing_text.contains(&format!("Resource refs: {joined}")) {
-                    lines.push(format!("Resource refs: {joined}"));
-                }
-            }
+            refs
         }
         Some(other) => {
             return Err(ApplicationError::ValidationError(format!(
                 "claude.invalid_tool_result_metadata: `resource_refs` must be an array of strings, got {other}"
             )));
+        }
+    };
+
+    let meta = CanonicalToolResultMeta {
+        is_error: message.get("is_error").and_then(Value::as_bool) == Some(true),
+        error_code: raw_error_code,
+        structured: raw_structured,
+        resource_refs: raw_resource_refs,
+    }
+    .normalize_and_validate()
+    .map_err(|msg| {
+        ApplicationError::ValidationError(format!("claude.invalid_tool_result_metadata: {msg}"))
+    })?;
+
+    // Parse existing structured markers in `existing_text` so deduplication compares
+    // structured values and canonical reference sets instead of brittle raw substrings.
+    let mut existing_error_codes = BTreeSet::<&str>::new();
+    let mut existing_structured_values = Vec::<Value>::new();
+    let mut existing_resource_refs = BTreeSet::<&str>::new();
+
+    let trimmed_existing = existing_text.trim();
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed_existing) {
+        existing_structured_values.push(parsed);
+    }
+    if let Some(rest) = trimmed_existing.strip_prefix("## Tool error")
+        && let Some((_, body)) = rest.split_once("\n\n")
+        && let Ok(parsed) = serde_json::from_str::<Value>(body.trim())
+    {
+        existing_structured_values.push(parsed);
+    }
+    for line in existing_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## Tool error (")
+            && let Some(code) = rest.strip_suffix(')').map(str::trim)
+            && !code.is_empty()
+        {
+            existing_error_codes.insert(code);
+        } else if let Some(code) = trimmed.strip_prefix("Error code:").map(str::trim)
+            && !code.is_empty()
+        {
+            existing_error_codes.insert(code);
+        } else if let Some(raw_json) = trimmed.strip_prefix("Structured result:").map(str::trim)
+            && let Ok(parsed) = serde_json::from_str::<Value>(raw_json)
+        {
+            existing_structured_values.push(parsed);
+        } else if let Some(raw_refs) = trimmed.strip_prefix("Resource refs:").map(str::trim) {
+            for item in raw_refs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                existing_resource_refs.insert(item);
+            }
+        }
+    }
+
+    let mut lines = Vec::<String>::new();
+
+    if let Some(code) = meta.error_code.as_deref()
+        && !existing_error_codes.contains(code)
+    {
+        lines.push(format!("Error code: {code}"));
+    }
+
+    if let Some(structured) = meta.structured.as_ref()
+        && !existing_structured_values
+            .iter()
+            .any(|existing| existing == structured)
+    {
+        let serialized = serde_json::to_string(structured).map_err(|err| {
+            ApplicationError::InternalError(format!(
+                "claude.tool_result_structured_serialize_failed: {err}"
+            ))
+        })?;
+        lines.push(format!("Structured result: {serialized}"));
+    }
+
+    if !meta.resource_refs.is_empty() {
+        let missing_refs: Vec<&str> = meta
+            .resource_refs
+            .iter()
+            .map(String::as_str)
+            .filter(|r| !existing_resource_refs.contains(r))
+            .collect();
+        if !missing_refs.is_empty() {
+            lines.push(format!("Resource refs: {}", missing_refs.join(", ")));
         }
     }
 

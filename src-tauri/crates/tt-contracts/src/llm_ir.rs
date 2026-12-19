@@ -5,6 +5,8 @@
 //! across `agent_model_gateway`, `chat_completion_service`, `tt-adapter-provider-http`,
 //! and `llm_api_logs::readable`.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Number, Value, json};
 use tt_domain::models::agent::AgentModelRole;
 use tt_domain::models::tool::ToolArguments;
@@ -226,6 +228,45 @@ pub fn extract_openai_tool_calls(value: Option<&Value>) -> Vec<CanonicalToolCall
         .collect()
 }
 
+/// Shared hard bounds for `role == "tool"` canonical metadata across OpenAI and Claude wires.
+pub const MAX_TOOL_RESULT_ERROR_CODE_BYTES: usize = 256;
+pub const MAX_TOOL_RESULT_STRUCTURED_BYTES: usize = 64 * 1024;
+pub const MAX_TOOL_RESULT_RESOURCE_REFS: usize = 64;
+pub const MAX_TOOL_RESULT_RESOURCE_REF_BYTES: usize = 512;
+pub const MAX_TOOL_RESULT_RESOURCE_REFS_TOTAL_BYTES: usize = 8 * 1024;
+
+/// Validates and deduplicates `resource_refs` into a deterministic canonical sorted order,
+/// enforcing shared count and UTF-8 byte bounds across all provider wire formats.
+pub fn normalize_tool_result_resource_refs(refs: Vec<String>) -> Result<Vec<String>, String> {
+    let mut deduped = BTreeSet::new();
+    for (idx, raw) in refs.into_iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("`resource_refs[{idx}]` must be a non-empty string"));
+        }
+        if trimmed.len() > MAX_TOOL_RESULT_RESOURCE_REF_BYTES {
+            return Err(format!(
+                "`resource_refs[{idx}]` exceeds maximum length of {MAX_TOOL_RESULT_RESOURCE_REF_BYTES} bytes (got {} bytes)",
+                trimmed.len()
+            ));
+        }
+        deduped.insert(trimmed.to_owned());
+    }
+    if deduped.len() > MAX_TOOL_RESULT_RESOURCE_REFS {
+        return Err(format!(
+            "`resource_refs` exceeds maximum count of {MAX_TOOL_RESULT_RESOURCE_REFS} unique entries (got {})",
+            deduped.len()
+        ));
+    }
+    let total_bytes: usize = deduped.iter().map(String::len).sum();
+    if total_bytes > MAX_TOOL_RESULT_RESOURCE_REFS_TOTAL_BYTES {
+        return Err(format!(
+            "`resource_refs` exceeds maximum total size of {MAX_TOOL_RESULT_RESOURCE_REFS_TOTAL_BYTES} bytes (got {total_bytes} bytes)"
+        ));
+    }
+    Ok(deduped.into_iter().collect())
+}
+
 /// Structured error & audit metadata carried on a canonical `role == "tool"` message.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CanonicalToolResultMeta {
@@ -244,6 +285,50 @@ impl CanonicalToolResultMeta {
                 .is_none_or(|code| code.trim().is_empty())
             && self.structured.as_ref().is_none_or(Value::is_null)
             && self.resource_refs.is_empty()
+    }
+
+    /// Normalizes and validates tool result metadata against shared wire size/count bounds.
+    pub fn normalize_and_validate(self) -> Result<Self, String> {
+        let error_code = match self.error_code {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > MAX_TOOL_RESULT_ERROR_CODE_BYTES {
+                    return Err(format!(
+                        "`error_code` exceeds maximum length of {MAX_TOOL_RESULT_ERROR_CODE_BYTES} bytes (got {} bytes)",
+                        trimmed.len()
+                    ));
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+        };
+
+        let structured = match self.structured {
+            None | Some(Value::Null) => None,
+            Some(val) => {
+                let serialized = serde_json::to_string(&val)
+                    .map_err(|err| format!("failed to serialize `structured`: {err}"))?;
+                if serialized.len() > MAX_TOOL_RESULT_STRUCTURED_BYTES {
+                    return Err(format!(
+                        "`structured` exceeds maximum serialized size of {MAX_TOOL_RESULT_STRUCTURED_BYTES} bytes (got {} bytes)",
+                        serialized.len()
+                    ));
+                }
+                Some(val)
+            }
+        };
+
+        let resource_refs = normalize_tool_result_resource_refs(self.resource_refs)?;
+
+        Ok(Self {
+            is_error: self.is_error,
+            error_code,
+            structured,
+            resource_refs,
+        })
     }
 }
 

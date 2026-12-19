@@ -2647,9 +2647,10 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
         "structured".to_string(),
         json!({ "book": "Lore", "retryable": false }),
     );
-    err_tool_msg
-        .additional
-        .insert("resource_refs".to_string(), json!(["worldinfo:Lore#7"]));
+    err_tool_msg.additional.insert(
+        "resource_refs".to_string(),
+        json!(["worldinfo:Lore#7", "doc:alpha", "worldinfo:Lore#7"]),
+    );
 
     let mut ok_structured_msg = ChatMessage::character(char_name, "");
     ok_structured_msg
@@ -2731,7 +2732,10 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
         err_wire["structured"],
         json!({ "book": "Lore", "retryable": false })
     );
-    assert_eq!(err_wire["resource_refs"], json!(["worldinfo:Lore#7"]));
+    assert_eq!(
+        err_wire["resource_refs"],
+        json!(["doc:alpha", "worldinfo:Lore#7"])
+    );
     let err_content = err_wire["content"].as_str().expect("error content string");
     assert!(
         err_content.contains("## Tool error (worldinfo.book_locked)")
@@ -2787,6 +2791,38 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
         bad_meta_err.to_string().contains("is_error")
             && bad_meta_err.to_string().contains(bad_meta_file),
         "expected is_error locator, got: {bad_meta_err}"
+    );
+
+    // Oversized structured payload fails fast identically on the OpenAI compile path.
+    let huge_meta_file = "huge_tool_meta.jsonl";
+    let mut huge_meta_msg = ChatMessage::character(char_name, "ok");
+    huge_meta_msg
+        .additional
+        .insert("role".to_string(), json!("tool"));
+    huge_meta_msg.is_system = true;
+    huge_meta_msg
+        .additional
+        .insert("tool_call_id".to_string(), json!("call_huge_meta"));
+    huge_meta_msg.additional.insert(
+        "structured".to_string(),
+        json!({ "blob": "x".repeat(tt_contracts::llm_ir::MAX_TOOL_RESULT_STRUCTURED_BYTES + 32) }),
+    );
+    save_test_chat(
+        &fixture.chat_repository,
+        char_name,
+        huge_meta_file,
+        vec![huge_meta_msg],
+    )
+    .await;
+    let huge_meta_err = fixture
+        .context_compiler
+        .compile_chat_context(compile_req(huge_meta_file))
+        .await
+        .expect_err("oversized structured payload must fail fast on OpenAI path");
+    assert!(
+        huge_meta_err.to_string().contains("structured")
+            && huge_meta_err.to_string().contains("exceeds"),
+        "expected structured size limit error, got: {huge_meta_err}"
     );
 
     // -------------------------------------------------------------------------
@@ -2882,7 +2918,7 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
             && claude_err_text.contains("Book is locked")
             && claude_err_text
                 .contains("Structured result: {\"book\":\"Lore\",\"retryable\":false}")
-            && claude_err_text.contains("Resource refs: worldinfo:Lore#7"),
+            && claude_err_text.contains("Resource refs: doc:alpha, worldinfo:Lore#7"),
         "Claude call_err tool_result must preserve full metadata without duplicating banner: {claude_err_text}"
     );
     let claude_ok_block = claude_tool_blocks
@@ -2949,6 +2985,17 @@ async fn tool_result_wire_fidelity_downstream_provenance_and_worldinfo_graph_syn
             match request {
                 DatabaseRequest::Open { .. } => Ok(DatabaseResponse::Unit),
                 DatabaseRequest::Execute { operation, .. } => match *operation {
+                    DatabaseOperation::Get { id } => {
+                        let node = self.nodes.lock().unwrap().get(&id).map(|(_, payload)| {
+                            tt_contracts::database::DatabaseNode {
+                                id,
+                                vector: Vec::new(),
+                                payload: payload.clone(),
+                                edges: Vec::new(),
+                            }
+                        });
+                        Ok(DatabaseResponse::Node(node))
+                    }
                     DatabaseOperation::Upsert { id, payload, .. } => {
                         if self.fail_writes.load(Ordering::SeqCst) {
                             Err(DomainError::InternalError(
@@ -3500,8 +3547,8 @@ async fn worldinfo_sync_book_graph_purges_disabled_and_emptied_book_nodes_and_ed
         "all-disabled book must leave zero edges in tt_worldinfo_graph"
     );
     assert_eq!(
-        nodes_after_disable, 1,
-        "only survivor book node should remain"
+        nodes_after_disable, 2,
+        "only survivor book entry node + deterministic book_index node should remain"
     );
     let post_disable_act = fixture
         .world_info_engine
@@ -3523,15 +3570,112 @@ async fn worldinfo_sync_book_graph_purges_disabled_and_emptied_book_nodes_and_ed
         .expect("activation on all-disabled book succeeds cleanly");
     assert!(post_disable_act.ephemeral_dynamic_entries.is_empty());
 
-    // 3. Re-populate graph then empty the SQLite book completely -> sync_book_graph purges every node & edge.
+    // 3. Cross-book incoming edges + missing/corrupted `payload.book` + emptied SQLite book:
+    // Re-populate `purge_book`, inject cross-book incoming edges from `survivor_book` to
+    // `purge_book` entries 2 & 3, then corrupt/strip `payload.book` on those nodes so TQL
+    // `MATCH (n) WHERE n.book == $book` can no longer find them, then empty SQLite and sync.
     fixture
         .world_info_engine
-        .upsert_entries_batch(purge_book, vec![e1, e2])
+        .upsert_entries_batch(purge_book, vec![e1, e2, e3])
         .await
-        .expect("re-enable entries 1 and 2");
-    assert_eq!(count_book_graph_nodes(purge_book.to_string()).await, 2);
-    assert!(graph_edge_count().await.1 >= 1);
+        .expect("re-enable entries 1, 2, 3");
+    assert_eq!(count_book_graph_nodes(purge_book.to_string()).await, 3);
 
+    let list_node_ids_by_uid = |book: String| {
+        let db = Arc::clone(&fixture.database_service);
+        async move {
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("book".to_string(), Value::String(book));
+            let resp = db
+                .execute(DatabaseRequest::Execute {
+                    namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+                    operation: Box::new(DatabaseOperation::Query {
+                        query: "MATCH (n) WHERE n.book == $book RETURN n".to_string(),
+                        params,
+                    }),
+                })
+                .await
+                .expect("query nodes for id lookup");
+            let DatabaseResponse::Query(QueryResult::Query { rows }) = resp else {
+                panic!("expected QueryResult::Query");
+            };
+            let mut by_uid = std::collections::HashMap::<i64, u64>::new();
+            for mut row in rows {
+                if let Some(tt_contracts::database::QueryValue::Node(node)) = row.remove("n")
+                    && let Some(uid) = node.payload.get("uid").and_then(Value::as_i64)
+                {
+                    by_uid.insert(uid, node.id);
+                }
+            }
+            by_uid
+        }
+    };
+
+    let survivor_ids = list_node_ids_by_uid(survivor_book.to_string()).await;
+    let purge_ids = list_node_ids_by_uid(purge_book.to_string()).await;
+    let survivor_nid = survivor_ids[&1];
+    let purge_nid_2 = purge_ids[&2];
+    let purge_nid_3 = purge_ids[&3];
+
+    // Add cross-book incoming edges of both custom & standard labels pointing into `purge_book`.
+    fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::Link {
+                src: survivor_nid,
+                dst: purge_nid_2,
+                label: "cross_book_ref".to_string(),
+                weight: 1.0,
+                metadata: None,
+            }),
+        })
+        .await
+        .expect("link survivor -> purge#2");
+    fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::Link {
+                src: survivor_nid,
+                dst: purge_nid_3,
+                label: "mentions".to_string(),
+                weight: 1.0,
+                metadata: None,
+            }),
+        })
+        .await
+        .expect("link survivor -> purge#3");
+
+    // Corrupt payloads on purge#2 (missing `book`) and purge#3 (non-string `book`).
+    fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::UpdatePayload {
+                id: purge_nid_2,
+                payload: json!({ "corrupted": true }),
+            }),
+        })
+        .await
+        .expect("strip book payload on purge#2");
+    fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::UpdatePayload {
+                id: purge_nid_3,
+                payload: json!({ "book": 12345 }),
+            }),
+        })
+        .await
+        .expect("corrupt book payload type on purge#3");
+
+    // Confirm TQL payload scan alone now misses the two corrupted nodes (only uid=1 remains visible).
+    assert_eq!(count_book_graph_nodes(purge_book.to_string()).await, 1);
+
+    // Empty the SQLite book completely and sync -> deterministic book_index + bidirectional unlink
+    // must still delete ALL nodes (including corrupted-payload nodes) and ALL cross-book incoming edges.
     fixture
         .world_info_repository
         .delete_entries(purge_book, &[1, 2, 3])
@@ -3542,7 +3686,7 @@ async fn worldinfo_sync_book_graph_purges_disabled_and_emptied_book_nodes_and_ed
             .world_info_engine
             .sync_book_graph(purge_book)
             .await
-            .expect("sync emptied book purges graph"),
+            .expect("sync emptied book purges corrupted nodes and cross-book incoming edges"),
         0
     );
     assert_eq!(
@@ -3550,8 +3694,86 @@ async fn worldinfo_sync_book_graph_purges_disabled_and_emptied_book_nodes_and_ed
         0,
         "emptied book must leave zero nodes in tt_worldinfo_graph"
     );
+    for deleted_nid in [purge_nid_2, purge_nid_3] {
+        let resp = fixture
+            .database_service
+            .execute(DatabaseRequest::Execute {
+                namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+                operation: Box::new(DatabaseOperation::Get { id: deleted_nid }),
+            })
+            .await
+            .expect("get purged corrupted node");
+        assert!(
+            matches!(resp, DatabaseResponse::Node(None)),
+            "corrupted-payload node {deleted_nid} must be completely deleted: {resp:?}"
+        );
+    }
+
+    // Verify `survivor_nid` has ZERO dangling edges in both `Get` and bidirectional `Subgraph`.
+    let survivor_node_resp = fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::Get { id: survivor_nid }),
+        })
+        .await
+        .expect("get survivor node after purge");
+    let DatabaseResponse::Node(Some(survivor_node)) = survivor_node_resp else {
+        panic!("expected surviving SurvivorBook#1 node");
+    };
+    assert!(
+        survivor_node.edges.is_empty(),
+        "cross-book incoming edges on survivor node must be removed: {:?}",
+        survivor_node.edges
+    );
+    let survivor_sub_resp = fixture
+        .database_service
+        .execute(DatabaseRequest::Execute {
+            namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+            operation: Box::new(DatabaseOperation::Subgraph {
+                id: survivor_nid,
+                max_depth: Some(2),
+                labels: None,
+                direction: Some(tt_contracts::database::Direction::Both),
+            }),
+        })
+        .await
+        .expect("subgraph on survivor node after purge");
+    let DatabaseResponse::Subgraph(survivor_sub) = survivor_sub_resp else {
+        panic!("expected Subgraph response");
+    };
+    assert!(
+        survivor_sub.edges.is_empty(),
+        "Subgraph from survivor book must have zero edges to deleted book: {:?}",
+        survivor_sub.edges
+    );
+    assert!(
+        !survivor_sub
+            .nodes
+            .iter()
+            .any(|n| n.id == purge_nid_2 || n.id == purge_nid_3),
+        "Subgraph must not reference any purged node: {:?}",
+        survivor_sub.nodes
+    );
+
     let (nodes_after_empty, edges_after_empty) = graph_edge_count().await;
     assert_eq!(edges_after_empty, 0);
-    assert_eq!(nodes_after_empty, 1);
+    assert_eq!(nodes_after_empty, 2);
     assert_eq!(count_book_graph_nodes(survivor_book.to_string()).await, 1);
+
+    // End-to-end Graph recall from survivor book sees ONLY survivor entry, never stale purged nodes.
+    let survivor_search = fixture
+        .world_info_engine
+        .search(
+            "harbor",
+            Some(&[survivor_book.to_string(), purge_book.to_string()]),
+            Some(&[WorldInfoSearchMode::Keyword, WorldInfoSearchMode::Graph]),
+            10,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect("cross-book graph search succeeds after purge");
+    assert_eq!(survivor_search.hits.len(), 1);
+    assert_eq!(survivor_search.hits[0].book, survivor_book);
+    assert_eq!(survivor_search.hits[0].uid, 1);
 }

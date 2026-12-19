@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -459,6 +459,43 @@ impl WorldInfoEngineService {
         }
     }
 
+    async fn read_book_graph_index(
+        &self,
+        book_name: &str,
+    ) -> Result<(bool, Vec<NodeId>), ApplicationError> {
+        let index_id = book_index_graph_node_id(book_name);
+        let response = self
+            .execute_graph_op(DatabaseOperation::Get { id: index_id })
+            .await?;
+        let DatabaseResponse::Node(node_opt) = response else {
+            return Err(ApplicationError::InternalError(format!(
+                "WorldInfo graph index lookup for book `{book_name}` in `{WORLDINFO_GRAPH_NAMESPACE}` returned unexpected response: {response:?}"
+            )));
+        };
+        let Some(node) = node_opt else {
+            return Ok((false, Vec::new()));
+        };
+        let ids = node
+            .payload
+            .get("nodeIds")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                ApplicationError::InternalError(format!(
+                    "WorldInfo graph index node {index_id} for book `{book_name}` has corrupt `nodeIds` payload"
+                ))
+            })?;
+        let mut parsed = Vec::with_capacity(ids.len());
+        for (idx, item) in ids.iter().enumerate() {
+            let nid = item.as_u64().ok_or_else(|| {
+                ApplicationError::InternalError(format!(
+                    "WorldInfo graph index node {index_id} for book `{book_name}` has non-u64 `nodeIds[{idx}]`: {item}"
+                ))
+            })?;
+            parsed.push(nid);
+        }
+        Ok((true, parsed))
+    }
+
     async fn list_book_graph_nodes(
         &self,
         book_name: &str,
@@ -490,54 +527,128 @@ impl WorldInfoEngineService {
         Ok(nodes)
     }
 
-    async fn purge_book_graph_nodes(&self, book_name: &str) -> Result<(), ApplicationError> {
-        let existing_nodes = self.list_book_graph_nodes(book_name).await?;
-        if existing_nodes.is_empty() {
-            return Ok(());
+    /// Reconciles and purges every existing graph node for `book_name` from three authoritative
+    /// sources — deterministic book index node, SQLite entries (including disabled), and payload
+    /// query — explicitly unlinking ALL incident edges (both outgoing and cross-book incoming)
+    /// before deleting each node. Returns whether a book index node currently exists.
+    async fn purge_book_graph_nodes(
+        &self,
+        book_name: &str,
+        entries: &[WorldEntry],
+    ) -> Result<bool, ApplicationError> {
+        let index_id = book_index_graph_node_id(book_name);
+        let (has_book_index, indexed_ids) = self.read_book_graph_index(book_name).await?;
+        let tql_nodes = self.list_book_graph_nodes(book_name).await?;
+
+        let mut candidate_ids = BTreeSet::<NodeId>::new();
+        for nid in indexed_ids {
+            candidate_ids.insert(nid);
         }
-        for node in &existing_nodes {
-            for edge in &node.edges {
-                match self
-                    .execute_graph_op(DatabaseOperation::Unlink {
-                        src: node.id,
-                        dst: edge.target_id,
-                        label: Some(edge.label.clone()),
-                    })
-                    .await
-                {
-                    Ok(_) | Err(ApplicationError::NotFound(_)) => {}
-                    Err(err) => return Err(err),
+        for entry in entries {
+            candidate_ids.insert(entry_graph_node_id(&entry.book_name, entry.uid));
+        }
+        for node in &tql_nodes {
+            candidate_ids.insert(node.id);
+        }
+        // Keep the deterministic book index node alive until every entry node is deleted
+        // so mid-purge failures retain full node-id visibility for subsequent retries.
+        candidate_ids.remove(&index_id);
+
+        if candidate_ids.is_empty() {
+            return Ok(has_book_index);
+        }
+
+        let mut edges_to_unlink = BTreeSet::<(NodeId, NodeId, String)>::new();
+        for node in &tql_nodes {
+            if candidate_ids.contains(&node.id) {
+                for edge in &node.edges {
+                    edges_to_unlink.insert((node.id, edge.target_id, edge.label.clone()));
                 }
             }
         }
-        for node in &existing_nodes {
+
+        // Explicitly inspect bidirectional 1-hop neighborhoods (all labels) for every candidate
+        // node so cross-book incoming edges are unlinked even on backends without cascading delete.
+        for &nid in &candidate_ids {
+            let op = DatabaseOperation::Subgraph {
+                id: nid,
+                max_depth: Some(1),
+                labels: None,
+                direction: Some(Direction::Both),
+            };
+            match self.execute_graph_op(op).await {
+                Ok(DatabaseResponse::Subgraph(sub)) => {
+                    for edge in sub.edges {
+                        if edge.source_id == nid || edge.target_id == nid {
+                            edges_to_unlink.insert((edge.source_id, edge.target_id, edge.label));
+                        }
+                    }
+                }
+                Err(ApplicationError::NotFound(_)) => {}
+                Ok(other) => {
+                    return Err(ApplicationError::InternalError(format!(
+                        "WorldInfo graph purge subgraph returned unexpected response for `{WORLDINFO_GRAPH_NAMESPACE}` node {nid} (book `{book_name}`): {other:?}"
+                    )));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        for (src, dst, label) in edges_to_unlink {
             match self
-                .execute_graph_op(DatabaseOperation::Delete { id: node.id })
+                .execute_graph_op(DatabaseOperation::Unlink {
+                    src,
+                    dst,
+                    label: Some(label),
+                })
                 .await
             {
                 Ok(_) | Err(ApplicationError::NotFound(_)) => {}
                 Err(err) => return Err(err),
             }
         }
-        Ok(())
+
+        for nid in candidate_ids {
+            match self
+                .execute_graph_op(DatabaseOperation::Delete { id: nid })
+                .await
+            {
+                Ok(_) | Err(ApplicationError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(has_book_index)
     }
 
     async fn sync_book_graph_inner(&self, book_name: &str) -> Result<usize, ApplicationError> {
         self.ensure_worldinfo_graph_open().await?;
         let entries = self.world_info_repository.list_entries(book_name).await?;
         let active: Vec<&WorldEntry> = entries.iter().filter(|e| !e.disabled).collect();
+        let index_id = book_index_graph_node_id(book_name);
 
-        // Always reconcile existing nodes and edges for `book_name` first so deleted,
-        // disabled, empty, or edited entries never leave ghost nodes or stale edges.
-        self.purge_book_graph_nodes(book_name).await?;
+        // Always reconcile existing nodes and incident edges for `book_name` first so deleted,
+        // disabled, empty, corrupted-payload, or edited entries never leave ghost nodes or edges.
+        let has_book_index = self.purge_book_graph_nodes(book_name, &entries).await?;
         if active.is_empty() {
+            if has_book_index {
+                match self
+                    .execute_graph_op(DatabaseOperation::Delete { id: index_id })
+                    .await
+                {
+                    Ok(_) | Err(ApplicationError::NotFound(_)) => {}
+                    Err(err) => return Err(err),
+                }
+            }
             return Ok(0);
         }
 
         // Upsert entry nodes with deterministic node IDs.
         let unit_vec = vec![1.0_f32; GRAPH_FIXED_DIM];
+        let mut active_node_ids = Vec::with_capacity(active.len());
         for entry in &active {
             let nid = entry_graph_node_id(&entry.book_name, entry.uid);
+            active_node_ids.push(nid);
             self.execute_graph_op(DatabaseOperation::Upsert {
                 id: nid,
                 vector: unit_vec.clone(),
@@ -550,6 +661,18 @@ impl WorldInfoEngineService {
             })
             .await?;
         }
+        // Persist deterministic book-level node-id index immediately after node upserts so
+        // future purges remain authoritative even if entry payloads are corrupted or SQLite rows vanish.
+        self.execute_graph_op(DatabaseOperation::Upsert {
+            id: index_id,
+            vector: unit_vec,
+            payload: json!({
+                "kind": "book_index",
+                "indexBook": book_name,
+                "nodeIds": active_node_ids,
+            }),
+        })
+        .await?;
 
         // Index normalized primary keys & inclusion groups for O(N) deterministic linking.
         let mut by_key = HashMap::<String, Vec<usize>>::new();
@@ -2014,6 +2137,14 @@ fn entry_graph_node_id(book_name: &str, uid: i64) -> NodeId {
     u64::from_le_bytes(digest[..8].try_into().expect("sha256 >= 8 bytes")) & ((1u64 << 53) - 1)
 }
 
+fn book_index_graph_node_id(book_name: &str) -> NodeId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"wi-graph-book-index-v1:");
+    hasher.update(book_name.as_bytes());
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("sha256 >= 8 bytes")) & ((1u64 << 53) - 1)
+}
+
 fn entry_embedding_text(entry: &WorldEntry) -> String {
     let mut parts = Vec::new();
     if !entry.comment.trim().is_empty() {
@@ -2096,6 +2227,7 @@ fn clone_graph_op(op: &DatabaseOperation) -> DatabaseOperation {
             labels: labels.clone(),
             direction: *direction,
         },
+        DatabaseOperation::Get { id } => DatabaseOperation::Get { id: *id },
         DatabaseOperation::Delete { id } => DatabaseOperation::Delete { id: *id },
         DatabaseOperation::Query { query, params } => DatabaseOperation::Query {
             query: query.clone(),

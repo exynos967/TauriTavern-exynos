@@ -177,7 +177,7 @@ impl CompiledContext {
         payload.insert("stream".to_string(), Value::Bool(stream));
         payload.insert(
             "messages".to_string(),
-            Value::Array(self.to_openai_messages()),
+            Value::Array(self.to_openai_messages_checked()?),
         );
         payload.insert(
             CACHE_SCOPE_FIELD.to_string(),
@@ -202,6 +202,14 @@ impl CompiledContext {
         self.messages
             .iter()
             .map(agent_message_to_openai_value)
+            .collect()
+    }
+
+    fn to_openai_messages_checked(&self) -> Result<Vec<Value>, ApplicationError> {
+        self.messages
+            .iter()
+            .enumerate()
+            .map(|(idx, msg)| agent_message_to_openai_value_checked(msg, idx))
             .collect()
     }
 
@@ -1947,6 +1955,18 @@ fn convert_chat_record_to_model_message(
                 )));
             }
         };
+        let normalized_meta = CanonicalToolResultMeta {
+            is_error,
+            error_code,
+            structured: (!structured.is_null()).then_some(structured),
+            resource_refs,
+        }
+        .normalize_and_validate()
+        .map_err(|msg| {
+            ApplicationError::ValidationError(format!(
+                "context_compiler.invalid_tool_result: {locator}: {msg}"
+            ))
+        })?;
         return Ok(Some(AgentModelMessage {
             role: AgentModelRole::Tool,
             parts: vec![AgentModelContentPart::ToolResult {
@@ -1954,10 +1974,10 @@ fn convert_chat_record_to_model_message(
                     call_id,
                     tool_id,
                     content: rendered_mes,
-                    structured,
-                    is_error,
-                    error_code,
-                    resource_refs,
+                    structured: normalized_meta.structured.unwrap_or(Value::Null),
+                    is_error: normalized_meta.is_error,
+                    error_code: normalized_meta.error_code,
+                    resource_refs: normalized_meta.resource_refs,
                     images: Vec::new(),
                 },
             }],
@@ -2095,6 +2115,20 @@ fn tool_result_wire_content(result: &AgentToolResult) -> String {
 }
 
 fn agent_message_to_openai_value(message: &AgentModelMessage) -> Value {
+    agent_message_to_openai_value_inner(message, None).expect("unchecked conversion cannot fail")
+}
+
+fn agent_message_to_openai_value_checked(
+    message: &AgentModelMessage,
+    message_index: usize,
+) -> Result<Value, ApplicationError> {
+    agent_message_to_openai_value_inner(message, Some(message_index))
+}
+
+fn agent_message_to_openai_value_inner(
+    message: &AgentModelMessage,
+    validate_index: Option<usize>,
+) -> Result<Value, ApplicationError> {
     let role = CanonicalRole::from(message.role);
     let mut canonical = CanonicalMessage::new(role);
     let mut texts = Vec::new();
@@ -2132,11 +2166,20 @@ fn agent_message_to_openai_value(message: &AgentModelMessage) -> Value {
                 canonical.name = explicit_name.or_else(|| {
                     (!omit_name).then(|| tool_id_wire_name(&result.tool_id).to_owned())
                 });
-                let meta = CanonicalToolResultMeta {
+                let raw_meta = CanonicalToolResultMeta {
                     is_error: result.is_error,
                     error_code: result.error_code.clone(),
                     structured: (!result.structured.is_null()).then(|| result.structured.clone()),
                     resource_refs: result.resource_refs.clone(),
+                };
+                let meta = match validate_index {
+                    Some(idx) => raw_meta.normalize_and_validate().map_err(|err| {
+                        ApplicationError::ValidationError(format!(
+                            "context_compiler.invalid_tool_result: compiled message index {idx} (tool_call_id `{}`): {err}",
+                            result.call_id
+                        ))
+                    })?,
+                    None => raw_meta,
                 };
                 if !meta.is_empty() {
                     canonical.tool_result = Some(meta);
@@ -2149,7 +2192,7 @@ fn agent_message_to_openai_value(message: &AgentModelMessage) -> Value {
     if !texts.is_empty() {
         canonical.explicit_content = Some(Value::String(texts.join("\n")));
     }
-    canonical.into_openai_value()
+    Ok(canonical.into_openai_value())
 }
 
 fn message_plain_text(message: &AgentModelMessage) -> String {

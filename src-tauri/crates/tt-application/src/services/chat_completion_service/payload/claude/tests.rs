@@ -845,7 +845,7 @@ fn tool_result_preserves_error_code_structured_and_resource_refs_within_claude_s
     assert!(raw_text.contains("Timed out"));
     assert!(raw_text.contains("Error code: tool.timeout"));
     assert!(raw_text.contains("Structured result: {\"elapsed_ms\":5000,\"retryable\":true}"));
-    assert!(raw_text.contains("Resource refs: log:run-1, doc:spec"));
+    assert!(raw_text.contains("Resource refs: doc:spec, log:run-1"));
 
     // 2. Pre-formatted error banner does not duplicate error_code, while still encoding structured & resource_refs.
     let compiled_err = tool_blocks[1];
@@ -889,4 +889,144 @@ fn tool_result_preserves_error_code_structured_and_resource_refs_within_claude_s
     assert!(appended.contains("Error code: capture.truncated"));
     assert!(appended.contains("Structured result: {\"clipped\":true}"));
     assert!(appended.contains("Resource refs: media:frame-1"));
+}
+
+#[test]
+fn tool_result_deduplicates_unordered_refs_structured_values_and_enforces_size_bounds() {
+    use tt_contracts::llm_ir::{
+        MAX_TOOL_RESULT_ERROR_CODE_BYTES, MAX_TOOL_RESULT_RESOURCE_REF_BYTES,
+        MAX_TOOL_RESULT_RESOURCE_REFS, MAX_TOOL_RESULT_STRUCTURED_BYTES,
+    };
+
+    // 1. Duplicate + out-of-order resource_refs collapse to one deterministic sorted list;
+    // existing unordered refs and whitespace/key-order-different structured JSON are deduplicated
+    // by structured equality rather than brittle substring matching.
+    let payload = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [
+            {"role": "user", "content": "dedup check"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_dedup_new", "type": "function", "function": {"name": "search", "arguments": "{}"}},
+                    {"id": "call_dedup_existing_unordered", "type": "function", "function": {"name": "search", "arguments": "{}"}},
+                    {"id": "call_dedup_partial", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_dedup_new",
+                "name": "search",
+                "resource_refs": ["z:1", "a:2", "z:1", "m:3", " a:2 "],
+                "content": "ok"
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_dedup_existing_unordered",
+                "name": "search",
+                "structured": {"hp": 88, "zone": "citadel"},
+                "resource_refs": ["z:1", "a:2", "z:1"],
+                "content": "Summary\n\nStructured result: { \"zone\": \"citadel\", \"hp\": 88 }\nResource refs: z:1, a:2"
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_dedup_partial",
+                "name": "search",
+                "resource_refs": ["z:1", "m:3", "a:2", "m:3"],
+                "content": "Partial\n\nResource refs: z:1, a:2"
+            }
+        ]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
+    let (_, upstream) = build(payload).expect("dedup payload builds cleanly");
+    let tool_blocks: Vec<&serde_json::Map<String, Value>> = upstream["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .collect();
+    assert_eq!(tool_blocks.len(), 3);
+
+    assert_eq!(
+        tool_blocks[0]["content"],
+        json!("ok\n\nResource refs: a:2, m:3, z:1")
+    );
+    assert_eq!(
+        tool_blocks[1]["content"],
+        json!(
+            "Summary\n\nStructured result: { \"zone\": \"citadel\", \"hp\": 88 }\nResource refs: z:1, a:2"
+        ),
+        "equivalent unordered refs & whitespace-different JSON must not be re-emitted"
+    );
+    assert_eq!(
+        tool_blocks[2]["content"],
+        json!("Partial\n\nResource refs: z:1, a:2\n\nResource refs: m:3"),
+        "only refs absent from the existing set should be appended"
+    );
+
+    // 2. Oversized error_code, structured payload, ref count, and single ref fail fast.
+    let run_with_tool_msg = |tool_msg: Value| {
+        let payload = json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                {"role": "user", "content": "check limits"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_lim", "type": "function", "function": {"name": "search", "arguments": "{}"}}]},
+                tool_msg
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        build(payload)
+    };
+
+    let long_code = "e".repeat(MAX_TOOL_RESULT_ERROR_CODE_BYTES + 1);
+    let err = run_with_tool_msg(json!({
+        "role": "tool",
+        "tool_call_id": "call_lim",
+        "is_error": true,
+        "error_code": long_code,
+        "content": "fail"
+    }))
+    .expect_err("oversized error_code must fail fast");
+    assert!(err.to_string().contains("error_code") && err.to_string().contains("exceeds"));
+
+    let huge_structured = "x".repeat(MAX_TOOL_RESULT_STRUCTURED_BYTES + 16);
+    let err = run_with_tool_msg(json!({
+        "role": "tool",
+        "tool_call_id": "call_lim",
+        "structured": {"blob": huge_structured},
+        "content": "ok"
+    }))
+    .expect_err("oversized structured payload must fail fast");
+    assert!(err.to_string().contains("structured") && err.to_string().contains("exceeds"));
+
+    let too_many_refs: Vec<String> = (0..=MAX_TOOL_RESULT_RESOURCE_REFS)
+        .map(|i| format!("ref:{i}"))
+        .collect();
+    let err = run_with_tool_msg(json!({
+        "role": "tool",
+        "tool_call_id": "call_lim",
+        "resource_refs": too_many_refs,
+        "content": "ok"
+    }))
+    .expect_err("excessive unique resource_refs count must fail fast");
+    assert!(err.to_string().contains("resource_refs") && err.to_string().contains("exceeds"));
+
+    let huge_ref = "r".repeat(MAX_TOOL_RESULT_RESOURCE_REF_BYTES + 1);
+    let err = run_with_tool_msg(json!({
+        "role": "tool",
+        "tool_call_id": "call_lim",
+        "resource_refs": [huge_ref],
+        "content": "ok"
+    }))
+    .expect_err("oversized single resource_ref must fail fast");
+    assert!(err.to_string().contains("resource_refs") && err.to_string().contains("exceeds"));
 }
