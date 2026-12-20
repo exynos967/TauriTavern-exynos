@@ -108,7 +108,7 @@ pub async fn agent_profile_handle(
             let list = run_command(
                 "agent_profile_handle:list_profiles",
                 "Failed to list agent profiles",
-                services.agent_profile_service.list_profiles(),
+                services.runtime.agent_profile_service.list_profiles(),
             )
             .await?;
             to_json_value(AgentListProfilesResultDto {
@@ -121,6 +121,7 @@ pub async fn agent_profile_handle(
                 "agent_profile_handle:list_tools",
                 "Failed to list agent tools",
                 services
+                    .runtime
                     .agent_runtime_service
                     .tool_catalog_items(dto.unwrap_or_default().context),
             )
@@ -131,6 +132,7 @@ pub async fn agent_profile_handle(
                 "agent_profile_handle:resolve_system_prompt",
                 "Failed to resolve agent system prompt",
                 services
+                    .runtime
                     .agent_runtime_service
                     .resolve_agent_system_prompt(dto.profile_id.as_deref()),
             )
@@ -143,7 +145,10 @@ pub async fn agent_profile_handle(
             let profile = run_command(
                 "agent_profile_handle:load_profile",
                 "Failed to load agent profile",
-                services.agent_profile_service.load_profile(&dto.profile_id),
+                services
+                    .runtime
+                    .agent_profile_service
+                    .load_profile(&dto.profile_id),
             )
             .await?;
             to_json_value(AgentLoadProfileResultDto { profile })
@@ -152,10 +157,13 @@ pub async fn agent_profile_handle(
             run_json_command(
                 "agent_profile_handle:diagnose_profile",
                 "Failed to diagnose agent profile",
-                services.agent_profile_diagnostic_service.diagnose_profile(
-                    &dto.profile_id,
-                    services.agent_runtime_service.tool_catalog(),
-                ),
+                services
+                    .runtime
+                    .agent_profile_diagnostic_service
+                    .diagnose_profile(
+                        &dto.profile_id,
+                        services.runtime.agent_runtime_service.tool_catalog(),
+                    ),
             )
             .await
         }
@@ -163,7 +171,10 @@ pub async fn agent_profile_handle(
             run_json_command(
                 "agent_profile_handle:save_profile",
                 "Failed to save agent profile",
-                services.agent_runtime_service.save_profile(dto.profile),
+                services
+                    .runtime
+                    .agent_runtime_service
+                    .save_profile(dto.profile),
             )
             .await
         }
@@ -172,6 +183,7 @@ pub async fn agent_profile_handle(
                 "agent_profile_handle:delete_profile",
                 "Failed to delete agent profile",
                 services
+                    .runtime
                     .agent_profile_service
                     .delete_profile(&dto.profile_id),
             )
@@ -182,6 +194,7 @@ pub async fn agent_profile_handle(
                 "agent_profile_handle:repair_profile_file",
                 "Failed to repair agent profile file",
                 services
+                    .runtime
                     .agent_profile_service
                     .repair_profile_file(&dto.profile_id, dto.action),
             )
@@ -195,6 +208,7 @@ pub async fn agent_profile_handle(
                 ),
                 "Failed to retarget agent profile preset refs",
                 services
+                    .runtime
                     .agent_profile_service
                     .retarget_preset_refs(dto.from, dto.to),
             )
@@ -223,7 +237,7 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:start_run",
                 "Failed to start agent run",
-                services.agent_runtime_service.start_run(*dto),
+                services.runtime.agent_runtime_service.start_run(*dto),
             )
             .await
         }
@@ -231,7 +245,10 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:read_run_checkpoint",
                 "Failed to read agent run checkpoint",
-                services.agent_runtime_service.read_run_checkpoint(dto),
+                services
+                    .runtime
+                    .agent_runtime_service
+                    .read_run_checkpoint(dto),
             )
             .await
         }
@@ -239,7 +256,7 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:resume_run",
                 "Failed to resume agent run",
-                services.agent_runtime_service.resume_run(*dto),
+                services.runtime.agent_runtime_service.resume_run(*dto),
             )
             .await
         }
@@ -247,7 +264,10 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:finish_run_presentation",
                 "Failed to finish agent run presentation",
-                services.agent_runtime_service.finish_run_presentation(*dto),
+                services
+                    .runtime
+                    .agent_runtime_service
+                    .finish_run_presentation(*dto),
             )
             .await
         }
@@ -255,7 +275,7 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:cancel_run",
                 "Failed to cancel agent run",
-                services.agent_runtime_service.cancel_run(dto),
+                services.runtime.agent_runtime_service.cancel_run(dto),
             )
             .await
         }
@@ -263,19 +283,25 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:submit_guidance",
                 "Failed to submit agent run guidance",
-                services.agent_runtime_service.submit_guidance(dto),
+                services.runtime.agent_runtime_service.submit_guidance(dto),
             )
             .await
         }
         AgentRunRequest::ListActiveRuns => {
             log_command("agent_run_handle:list_active_runs");
-            to_json_value(services.agent_runtime_service.list_active_runs().await)
+            to_json_value(
+                services
+                    .runtime
+                    .agent_runtime_service
+                    .list_active_runs()
+                    .await,
+            )
         }
         AgentRunRequest::ListRuns { dto } => {
             run_json_command(
                 "agent_run_handle:list_runs",
                 "Failed to list agent runs",
-                services.agent_run_history_service.list_runs(*dto),
+                services.runtime.agent_run_history_service.list_runs(*dto),
             )
             .await
         }
@@ -283,7 +309,10 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:plan_run_prune",
                 "Failed to plan agent run prune",
-                services.agent_run_history_service.plan_run_prune(dto),
+                services
+                    .runtime
+                    .agent_run_history_service
+                    .plan_run_prune(dto),
             )
             .await
         }
@@ -291,7 +320,10 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:apply_run_prune",
                 "Failed to apply agent run prune",
-                services.agent_run_history_service.apply_run_prune(dto),
+                services
+                    .runtime
+                    .agent_run_history_service
+                    .apply_run_prune(dto),
             )
             .await
         }
@@ -299,7 +331,7 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:read_events",
                 "Failed to read agent run events",
-                services.agent_runtime_service.read_events(dto),
+                services.runtime.agent_runtime_service.read_events(dto),
             )
             .await
         }
@@ -307,7 +339,10 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:read_workspace_file",
                 "Failed to read agent workspace file",
-                services.agent_runtime_service.read_workspace_file(dto),
+                services
+                    .runtime
+                    .agent_runtime_service
+                    .read_workspace_file(dto),
             )
             .await
         }
@@ -315,7 +350,7 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:read_task_detail",
                 "Failed to read agent task detail",
-                services.agent_runtime_service.read_task_detail(dto),
+                services.runtime.agent_runtime_service.read_task_detail(dto),
             )
             .await
         }
@@ -323,7 +358,7 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:read_model_turn",
                 "Failed to read agent model turn",
-                services.agent_runtime_service.read_model_turn(dto),
+                services.runtime.agent_runtime_service.read_model_turn(dto),
             )
             .await
         }
@@ -331,7 +366,10 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:resolve_chat_commit",
                 "Failed to resolve agent chat commit",
-                services.agent_runtime_service.resolve_chat_commit(dto),
+                services
+                    .runtime
+                    .agent_runtime_service
+                    .resolve_chat_commit(dto),
             )
             .await
         }
@@ -340,6 +378,7 @@ pub async fn agent_run_handle(
                 "agent_run_handle:resolve_persistent_state_metadata_update",
                 "Failed to resolve agent persistent state metadata update",
                 services
+                    .runtime
                     .agent_runtime_service
                     .resolve_persistent_state_metadata_update(dto),
             )
@@ -354,7 +393,7 @@ pub async fn agent_run_handle(
             run_json_command(
                 "agent_run_handle:copy_chat_persistent_states",
                 "Failed to copy agent chat persistent states",
-                services.chat_service.copy_agent_persistent_states(
+                services.library.chat_service.copy_agent_persistent_states(
                     &AgentChatWorkspaceTarget {
                         chat_ref: dto.source_chat_ref,
                         stable_chat_id: dto.source_stable_chat_id,
@@ -378,6 +417,7 @@ pub async fn read_agent_workspace_bytes(
     log_command("read_agent_workspace_bytes");
     let bytes = app_state
         .services
+        .runtime
         .agent_runtime_service
         .read_workspace_bytes(dto)
         .await
@@ -414,6 +454,7 @@ async fn prune_chat_persistent_states(
     })?;
     let payload = app_state
         .services
+        .library
         .chat_service
         .get_chat_payload(character_id, file_name)
         .await
@@ -428,6 +469,7 @@ async fn prune_chat_persistent_states(
 
     app_state
         .services
+        .library
         .chat_service
         .prune_agent_persistent_states(
             &target,

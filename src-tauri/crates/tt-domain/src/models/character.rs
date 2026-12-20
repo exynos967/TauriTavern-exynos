@@ -110,6 +110,10 @@ impl CharacterExtensions {
         self.values.get(key)
     }
 
+    pub fn as_map(&self) -> &Map<String, Value> {
+        &self.values
+    }
+
     pub fn insert(&mut self, key: impl Into<String>, value: Value) {
         self.values.insert(key.into(), value);
     }

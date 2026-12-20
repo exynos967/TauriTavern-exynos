@@ -22,6 +22,7 @@ struct Registration {
 
 struct PendingCall {
     owner: String,
+    tool_id: ToolId,
     sender: oneshot::Sender<ExtensionToolReply>,
 }
 
@@ -80,6 +81,29 @@ impl AgentExtensionTools {
             })?;
         registration.tool.enabled = enabled;
         Ok(())
+    }
+
+    pub(crate) fn unregister(&self, owner: &str, tool_id: &ToolId) -> Result<bool, DomainError> {
+        let removed = {
+            let mut state = self.state.lock().expect("extension tool bridge poisoned");
+            match state.tools.get(tool_id) {
+                None => return Ok(false),
+                Some(reg) if reg.owner != owner => {
+                    return Err(DomainError::InvalidData(format!(
+                        "extension.tool_not_owned: `{tool_id}` is owned by another page"
+                    )));
+                }
+                Some(_) => {
+                    state
+                        .pending
+                        .retain(|_, p| p.owner != owner || &p.tool_id != tool_id);
+                    state.tools.remove(tool_id)
+                }
+            }
+        };
+        // Dropping a Channel can also dispatch to the WebView.
+        drop(removed);
+        Ok(true)
     }
 
     pub(crate) fn resolve(
@@ -155,9 +179,14 @@ impl ExtensionTools for AgentExtensionTools {
             };
             let channel = registration.channel.clone();
             let owner = registration.owner.clone();
-            state
-                .pending
-                .insert(request_id.clone(), PendingCall { owner, sender });
+            state.pending.insert(
+                request_id.clone(),
+                PendingCall {
+                    owner,
+                    tool_id: call.tool_id.clone(),
+                    sender,
+                },
+            );
             channel
         };
 
@@ -213,12 +242,11 @@ mod tests {
 
     use super::*;
 
-    fn registered_bridge() -> (
-        Arc<AgentExtensionTools>,
-        ToolId,
-        mpsc::UnboundedReceiver<Value>,
-    ) {
-        let bridge = Arc::new(AgentExtensionTools::default());
+    fn register_tool(
+        bridge: &AgentExtensionTools,
+        owner: &str,
+        name: &str,
+    ) -> (ToolId, mpsc::UnboundedReceiver<Value>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let channel = Channel::new(move |body| {
             let InvokeResponseBody::Json(body) = body else {
@@ -227,13 +255,13 @@ mod tests {
             sender.send(serde_json::from_str(&body).unwrap()).unwrap();
             Ok(())
         });
-        let tool_id = bridge
+        let id = bridge
             .register(
-                "main",
+                owner,
                 ExtensionToolDefinition {
                     returns_images: false,
                     extension_id: "example".into(),
-                    name: "inspect".into(),
+                    name: name.into(),
                     description: "Inspect application state".into(),
                     input_schema: json!({"type": "object"}),
                     contexts: vec![AgentToolScope::Session],
@@ -242,7 +270,7 @@ mod tests {
                 channel,
             )
             .unwrap();
-        (bridge, tool_id, receiver)
+        (id, receiver)
     }
 
     fn tool_call(tool_id: ToolId) -> ExtensionToolCall {
@@ -258,21 +286,34 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn receipts_are_page_owned_and_reload_disconnects_pending_calls() {
-        let (bridge, tool_id, mut events) = registered_bridge();
-        let (_cancel, receiver) = watch::channel(false);
-        let task = tokio::spawn({
-            let bridge = bridge.clone();
-            let call = tool_call(tool_id.clone());
-            async move { bridge.call(call, receiver).await }
-        });
-        let event = events.recv().await.unwrap();
-        let request_id = event["requestId"].as_str().unwrap();
-        let reply = ExtensionToolReply::Value {
+    fn spawn_call(
+        bridge: &Arc<AgentExtensionTools>,
+        tool_id: ToolId,
+    ) -> (
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<Result<ExtensionToolReply, DomainError>>,
+    ) {
+        let (cancel, rx) = watch::channel(false);
+        let bridge = bridge.clone();
+        let task = tokio::spawn(async move { bridge.call(tool_call(tool_id), rx).await });
+        (cancel, task)
+    }
+
+    fn null_reply() -> ExtensionToolReply {
+        ExtensionToolReply::Value {
             value: Value::Null,
             images: vec![],
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn receipts_are_page_owned_and_reload_disconnects_pending_calls() {
+        let bridge = Arc::new(AgentExtensionTools::default());
+        let (tool_id, mut events) = register_tool(&bridge, "main", "inspect");
+        let (_cancel, task) = spawn_call(&bridge, tool_id.clone());
+        let event = events.recv().await.unwrap();
+        let request_id = event["requestId"].as_str().unwrap();
+        let reply = null_reply();
         assert!(!bridge.resolve("other", request_id, reply.clone()));
         assert!(bridge.resolve("main", request_id, reply.clone()));
         task.await
@@ -280,24 +321,54 @@ mod tests {
             .expect("accepted receipt should complete the call");
         assert!(!bridge.resolve("main", request_id, reply));
 
-        let (_cancel, receiver) = watch::channel(false);
-        let task = tokio::spawn({
-            let bridge = bridge.clone();
-            async move { bridge.call(tool_call(tool_id), receiver).await }
-        });
+        let (_cancel, task) = spawn_call(&bridge, tool_id);
         let event = events.recv().await.unwrap();
         bridge.clear_page("main");
         assert!(
             matches!(task.await.unwrap(), Err(DomainError::InternalError(message)) if message.contains("extension.tool_disconnected"))
         );
         assert!(bridge.list().unwrap().is_empty());
-        assert!(!bridge.resolve(
-            "main",
-            event["requestId"].as_str().unwrap(),
-            ExtensionToolReply::Value {
-                value: Value::Null,
-                images: vec![]
-            }
+        assert!(!bridge.resolve("main", event["requestId"].as_str().unwrap(), null_reply()));
+    }
+
+    #[tokio::test]
+    async fn unregister_frees_tool_id_for_same_owner_remount_and_rejects_foreign_owner() {
+        let bridge = Arc::new(AgentExtensionTools::default());
+        let (tool_id, mut events) = register_tool(&bridge, "main", "inspect");
+        let (keep_id, mut keep_events) = register_tool(&bridge, "main", "keep");
+
+        assert!(matches!(
+            bridge.unregister("other", &tool_id),
+            Err(DomainError::InvalidData(msg)) if msg.contains("extension.tool_not_owned")
         ));
+        assert_eq!(bridge.list().unwrap().len(), 2);
+
+        let (_c1, inspect_task) = spawn_call(&bridge, tool_id.clone());
+        let (_c2, keep_task) = spawn_call(&bridge, keep_id.clone());
+        let _inspect_evt = events.recv().await.unwrap();
+        let keep_evt = keep_events.recv().await.unwrap();
+
+        assert!(bridge.unregister("main", &tool_id).unwrap());
+        assert!(matches!(
+            inspect_task.await.unwrap(),
+            Err(DomainError::InternalError(msg)) if msg.contains("extension.tool_disconnected")
+        ));
+        assert_eq!(
+            bridge
+                .list()
+                .unwrap()
+                .iter()
+                .map(|t| &t.descriptor.id)
+                .collect::<Vec<_>>(),
+            vec![&keep_id]
+        );
+        let req_id = keep_evt["requestId"].as_str().unwrap();
+        assert!(bridge.resolve("main", req_id, null_reply()));
+        keep_task.await.unwrap().expect("sibling call succeeds");
+        assert!(!bridge.unregister("main", &tool_id).unwrap());
+
+        let (remounted, _fresh_events) = register_tool(&bridge, "main", "inspect");
+        assert_eq!(remounted, tool_id);
+        assert_eq!(bridge.list().unwrap().len(), 2);
     }
 }

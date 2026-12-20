@@ -7,9 +7,12 @@ use tt_contracts::tavern_helper::{
     TavernChatContextDto, TavernChatMessagePatchDto, TavernChatMessagesOptionsDto,
     TavernCreateChatMessageDto, TavernFormatRegexRequestDto, TavernGenerateConfigDto,
     TavernGenerateRawConfigDto, TavernLorebookEntryFilterDto, TavernLorebookEntryInputDto,
-    TavernRegexQueryDto, TavernVariableOptionDto,
+    TavernRegexQueryDto, TavernScriptUpsertDto, TavernVariableOptionDto,
 };
 use tt_domain::models::regex_script::{RegexScript, RegexScriptScope};
+use tt_domain::models::script::{
+    ScriptButton, ScriptKey, ScriptScopeKind, apply_exported_scripts_to_extensions,
+};
 
 use crate::app::AppState;
 use crate::presentation::commands::helpers::{log_command, map_command_error};
@@ -44,6 +47,13 @@ pub enum TavernHelperRequest {
         #[serde(default)]
         option: TavernVariableOptionDto,
     },
+    InsertVariables {
+        #[serde(default)]
+        context: TavernChatContextDto,
+        variables: Map<String, Value>,
+        #[serde(default)]
+        option: TavernVariableOptionDto,
+    },
     DeleteVariable {
         #[serde(default)]
         context: TavernChatContextDto,
@@ -52,10 +62,55 @@ pub enum TavernHelperRequest {
         option: TavernVariableOptionDto,
     },
 
-    // --- WorldInfo / Lorebook ---
+    // --- WorldInfo / Lorebook (v3 & v4) ---
     GetLorebookNames,
+    GetGlobalWorldbookNames,
+    RebindGlobalWorldbooks {
+        names: Vec<String>,
+    },
     GetCharLorebooks {
         character_name: String,
+    },
+    RebindCharWorldbooks {
+        character_name: String,
+        #[serde(default)]
+        primary: Option<String>,
+        #[serde(default)]
+        additional: Vec<String>,
+    },
+    GetChatWorldbookName {
+        #[serde(default)]
+        context: TavernChatContextDto,
+    },
+    RebindChatWorldbook {
+        #[serde(default)]
+        context: TavernChatContextDto,
+        #[serde(default)]
+        worldbook_name: Option<String>,
+    },
+    GetOrCreateChatWorldbook {
+        #[serde(default)]
+        context: TavernChatContextDto,
+        #[serde(default)]
+        worldbook_name: Option<String>,
+    },
+    CreateWorldbook {
+        book: String,
+        #[serde(default)]
+        entries: Vec<TavernLorebookEntryInputDto>,
+    },
+    CreateOrReplaceWorldbook {
+        book: String,
+        #[serde(default)]
+        entries: Vec<TavernLorebookEntryInputDto>,
+    },
+    DeleteWorldbook {
+        book: String,
+    },
+    ReplaceWorldbook {
+        book: String,
+        #[serde(default)]
+        entries: Vec<TavernLorebookEntryInputDto>,
     },
     GetLorebookEntries {
         book: String,
@@ -73,6 +128,34 @@ pub enum TavernHelperRequest {
     DeleteLorebookEntries {
         book: String,
         uids: Vec<i64>,
+    },
+
+    // --- Preset & Character ---
+    GetPreset {
+        #[serde(default)]
+        context: TavernChatContextDto,
+        #[serde(default)]
+        preset_name: Option<String>,
+    },
+    ReplacePreset {
+        #[serde(default)]
+        context: TavernChatContextDto,
+        #[serde(default)]
+        preset_name: Option<String>,
+        preset: Value,
+    },
+    GetCharacter {
+        #[serde(default)]
+        context: TavernChatContextDto,
+        #[serde(default)]
+        character_name: Option<String>,
+    },
+    ReplaceCharacter {
+        #[serde(default)]
+        context: TavernChatContextDto,
+        #[serde(default)]
+        character_name: Option<String>,
+        character: Value,
     },
 
     // --- Chat Messages ---
@@ -162,6 +245,66 @@ pub enum TavernHelperRequest {
         #[serde(default)]
         locale: String,
     },
+
+    // --- Scoped Background Scripts & Action Buttons (SQLite v7) ---
+    ListActiveScripts {
+        #[serde(default)]
+        context: TavernChatContextDto,
+    },
+    ListScopeScripts {
+        scope: ScriptScopeKind,
+        #[serde(default)]
+        owner_id: String,
+    },
+    UpsertScript {
+        script: TavernScriptUpsertDto,
+    },
+    ReplaceScopeScripts {
+        scope: ScriptScopeKind,
+        #[serde(default)]
+        owner_id: String,
+        scripts: Vec<TavernScriptUpsertDto>,
+        /// When set (unprivileged sandbox writeback of sanitized trees), preserves existing
+        /// persisted `data_json` for every script in `(scope, owner_id)` except this caller ID
+        /// inside the single SQLite transaction (P1-R5-03).
+        #[serde(default)]
+        preserve_foreign_data_except_script_id: Option<String>,
+    },
+    DeleteScript {
+        scope: ScriptScopeKind,
+        #[serde(default)]
+        owner_id: String,
+        id: String,
+    },
+    ApproveScript {
+        scope: ScriptScopeKind,
+        #[serde(default)]
+        owner_id: String,
+        id: String,
+        expected_sha256: String,
+    },
+    RevokeScriptApproval {
+        scope: ScriptScopeKind,
+        #[serde(default)]
+        owner_id: String,
+        id: String,
+    },
+    UpdateScriptButtons {
+        scope: ScriptScopeKind,
+        #[serde(default)]
+        owner_id: String,
+        id: String,
+        buttons: Vec<ScriptButton>,
+    },
+    ExportScopeScripts {
+        scope: ScriptScopeKind,
+        #[serde(default)]
+        owner_id: String,
+    },
+    SanitizePresetForExport {
+        preset_name: String,
+        preset: Value,
+    },
 }
 
 #[tauri::command]
@@ -170,7 +313,7 @@ pub async fn tavern_helper_handle(
     window: WebviewWindow,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let service = &app_state.services.tavern_helper_service;
+    let service = &app_state.services.runtime.tavern_helper_service;
     fn to_val<T: serde::Serialize>(v: T) -> Result<Value, CommandError> {
         serde_json::to_value(v).map_err(|e| CommandError::InternalServerError(e.to_string()))
     }
@@ -215,6 +358,19 @@ pub async fn tavern_helper_handle(
                     ))?,
             )
         }
+        TavernHelperRequest::InsertVariables {
+            context,
+            variables,
+            option,
+        } => {
+            log_command("tavern_helper_handle insert_variables");
+            to_val(
+                service
+                    .insert_variables(&context, variables, &option)
+                    .await
+                    .map_err(map_command_error("Failed to insert TavernHelper variables"))?,
+            )
+        }
         TavernHelperRequest::DeleteVariable {
             context,
             path,
@@ -237,6 +393,24 @@ pub async fn tavern_helper_handle(
                     .map_err(map_command_error("Failed to list lorebooks"))?,
             )
         }
+        TavernHelperRequest::GetGlobalWorldbookNames => {
+            log_command("tavern_helper_handle get_global_worldbook_names");
+            to_val(
+                service
+                    .get_global_worldbook_names()
+                    .await
+                    .map_err(map_command_error("Failed to read global worldbooks"))?,
+            )
+        }
+        TavernHelperRequest::RebindGlobalWorldbooks { names } => {
+            log_command("tavern_helper_handle rebind_global_worldbooks");
+            to_val(
+                service
+                    .rebind_global_worldbooks(names)
+                    .await
+                    .map_err(map_command_error("Failed to rebind global worldbooks"))?,
+            )
+        }
         TavernHelperRequest::GetCharLorebooks { character_name } => {
             log_command("tavern_helper_handle get_char_lorebooks");
             to_val(
@@ -244,6 +418,87 @@ pub async fn tavern_helper_handle(
                     .get_char_lorebooks(&character_name)
                     .await
                     .map_err(map_command_error("Failed to read character lorebooks"))?,
+            )
+        }
+        TavernHelperRequest::RebindCharWorldbooks {
+            character_name,
+            primary,
+            additional,
+        } => {
+            log_command("tavern_helper_handle rebind_char_worldbooks");
+            to_val(
+                service
+                    .rebind_char_worldbooks(&character_name, primary, additional)
+                    .await
+                    .map_err(map_command_error("Failed to rebind character worldbooks"))?,
+            )
+        }
+        TavernHelperRequest::GetChatWorldbookName { context } => {
+            log_command("tavern_helper_handle get_chat_worldbook_name");
+            to_val(
+                service
+                    .get_chat_worldbook_name(&context)
+                    .await
+                    .map_err(map_command_error("Failed to read chat worldbook"))?,
+            )
+        }
+        TavernHelperRequest::RebindChatWorldbook {
+            context,
+            worldbook_name,
+        } => {
+            log_command("tavern_helper_handle rebind_chat_worldbook");
+            to_val(
+                service
+                    .rebind_chat_worldbook(&context, worldbook_name)
+                    .await
+                    .map_err(map_command_error("Failed to rebind chat worldbook"))?,
+            )
+        }
+        TavernHelperRequest::GetOrCreateChatWorldbook {
+            context,
+            worldbook_name,
+        } => {
+            log_command("tavern_helper_handle get_or_create_chat_worldbook");
+            to_val(
+                service
+                    .get_or_create_chat_worldbook(&context, worldbook_name)
+                    .await
+                    .map_err(map_command_error("Failed to get or create chat worldbook"))?,
+            )
+        }
+        TavernHelperRequest::CreateWorldbook { book, entries } => {
+            log_command("tavern_helper_handle create_worldbook");
+            to_val(
+                service
+                    .create_worldbook(&book, entries)
+                    .await
+                    .map_err(map_command_error("Failed to create worldbook"))?,
+            )
+        }
+        TavernHelperRequest::CreateOrReplaceWorldbook { book, entries } => {
+            log_command("tavern_helper_handle create_or_replace_worldbook");
+            to_val(
+                service
+                    .create_or_replace_worldbook(&book, entries)
+                    .await
+                    .map_err(map_command_error("Failed to create or replace worldbook"))?,
+            )
+        }
+        TavernHelperRequest::DeleteWorldbook { book } => {
+            log_command("tavern_helper_handle delete_worldbook");
+            let deleted = service
+                .delete_worldbook(&book)
+                .await
+                .map_err(map_command_error("Failed to delete worldbook"))?;
+            Ok(json!({ "deleted": deleted }))
+        }
+        TavernHelperRequest::ReplaceWorldbook { book, entries } => {
+            log_command("tavern_helper_handle replace_worldbook");
+            to_val(
+                service
+                    .replace_worldbook(&book, entries)
+                    .await
+                    .map_err(map_command_error("Failed to replace worldbook"))?,
             )
         }
         TavernHelperRequest::GetLorebookEntries { book, filter } => {
@@ -280,6 +535,56 @@ pub async fn tavern_helper_handle(
                 .await
                 .map_err(map_command_error("Failed to delete lorebook entries"))?;
             Ok(json!({ "deleted": deleted }))
+        }
+        TavernHelperRequest::GetPreset {
+            context,
+            preset_name,
+        } => {
+            log_command("tavern_helper_handle get_preset");
+            to_val(
+                service
+                    .get_preset(&context, preset_name.as_deref())
+                    .await
+                    .map_err(map_command_error("Failed to get preset"))?,
+            )
+        }
+        TavernHelperRequest::ReplacePreset {
+            context,
+            preset_name,
+            preset,
+        } => {
+            log_command("tavern_helper_handle replace_preset");
+            to_val(
+                service
+                    .replace_preset(&context, preset_name.as_deref(), preset)
+                    .await
+                    .map_err(map_command_error("Failed to replace preset"))?,
+            )
+        }
+        TavernHelperRequest::GetCharacter {
+            context,
+            character_name,
+        } => {
+            log_command("tavern_helper_handle get_character");
+            to_val(
+                service
+                    .get_character(&context, character_name.as_deref())
+                    .await
+                    .map_err(map_command_error("Failed to get character"))?,
+            )
+        }
+        TavernHelperRequest::ReplaceCharacter {
+            context,
+            character_name,
+            character,
+        } => {
+            log_command("tavern_helper_handle replace_character");
+            to_val(
+                service
+                    .replace_character(&context, character_name.as_deref(), character)
+                    .await
+                    .map_err(map_command_error("Failed to replace character"))?,
+            )
         }
         TavernHelperRequest::GetChatMessages {
             context,
@@ -364,26 +669,30 @@ pub async fn tavern_helper_handle(
             locale,
         } => {
             log_command("tavern_helper_handle generate");
-            let (gen_id, should_stream, dto) = service
-                .prepare_generate(&context, config)
-                .await
-                .map_err(map_command_error(
-                    "Failed to prepare TavernHelper generation",
-                ))?;
+            // Compile without committing side effects first so provider endpoint authorization
+            // ALWAYS completes before any variable/state mutation is persisted (P1-R3-11).
+            let prepared =
+                service
+                    .prepare_generate(&context, config)
+                    .await
+                    .map_err(map_command_error(
+                        "Failed to prepare TavernHelper generation",
+                    ))?;
             let endpoint = app_state
                 .services
+                .providers
                 .chat_completion_service
-                .resolve_generate_user_endpoint(&dto)?;
+                .resolve_generate_user_endpoint(&prepared.request_dto)?;
             ensure_user_endpoint_access(
                 endpoint.as_ref(),
                 &locale,
                 &window,
-                &app_state.services.user_endpoint_access_service,
+                &app_state.services.platform.user_endpoint_access_service,
             )
             .await?;
             to_val(
                 service
-                    .execute_prepared_generation(gen_id, should_stream, dto)
+                    .commit_and_execute_prepared_generation(prepared)
                     .await
                     .map_err(map_command_error("Failed to run TavernHelper generation"))?,
             )
@@ -402,13 +711,14 @@ pub async fn tavern_helper_handle(
                 ))?;
             let endpoint = app_state
                 .services
+                .providers
                 .chat_completion_service
                 .resolve_generate_user_endpoint(&dto)?;
             ensure_user_endpoint_access(
                 endpoint.as_ref(),
                 &locale,
                 &window,
-                &app_state.services.user_endpoint_access_service,
+                &app_state.services.platform.user_endpoint_access_service,
             )
             .await?;
             to_val(
@@ -424,6 +734,7 @@ pub async fn tavern_helper_handle(
             log_command(format!(
                 "tavern_helper_handle stop_generation_by_id {generation_id}"
             ));
+            let _ = super::native_shell::cancel_pending_or_inflight_compiled_stream(&generation_id);
             to_val(
                 service
                     .stop_generation_by_id(&generation_id)
@@ -433,14 +744,22 @@ pub async fn tavern_helper_handle(
         }
         TavernHelperRequest::StopAllGeneration => {
             log_command("tavern_helper_handle stop_all_generation");
-            to_val(
-                service
-                    .stop_all_generation()
-                    .await
-                    .map_err(map_command_error(
-                        "Failed to stop all TavernHelper generations",
-                    ))?,
-            )
+            let mut stopped = service
+                .stop_all_generation()
+                .await
+                .map_err(map_command_error(
+                    "Failed to stop all TavernHelper generations",
+                ))?;
+            for id in &stopped.stopped_ids {
+                let _ = super::native_shell::cancel_pending_or_inflight_compiled_stream(id);
+            }
+            let extra = super::native_shell::cancel_all_pending_and_inflight_compiled_streams();
+            for id in extra {
+                if !stopped.stopped_ids.contains(&id) {
+                    stopped.stopped_ids.push(id);
+                }
+            }
+            to_val(stopped)
         }
         TavernHelperRequest::GetContextSnapshot { context } => {
             log_command("tavern_helper_handle get_context_snapshot");
@@ -470,44 +789,231 @@ pub async fn tavern_helper_handle(
             locale,
         } => {
             log_command("tavern_helper_handle trigger_slash");
-            // Enforce endpoint authorization up-front when the slash pipeline includes `/gen` or `/genraw`.
-            let parsed = tt_domain::slash_command::parse_slash_pipeline(&command)
-                .map_err(CommandError::from)?;
-            if parsed.stages.iter().any(|s| {
-                matches!(
-                    s.kind,
-                    tt_domain::slash_command::SlashCommandKind::Gen
-                        | tt_domain::slash_command::SlashCommandKind::GenRaw
-                )
-            }) {
-                let (_, _, probe_dto) = service
-                    .prepare_generate_raw(
-                        &context,
-                        TavernGenerateRawConfigDto {
-                            user_input: Some("probe".to_string()),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(map_command_error("Failed to validate generation endpoint"))?;
-                let endpoint = app_state
-                    .services
-                    .chat_completion_service
-                    .resolve_generate_user_endpoint(&probe_dto)?;
-                ensure_user_endpoint_access(
-                    endpoint.as_ref(),
-                    &locale,
-                    &window,
-                    &app_state.services.user_endpoint_access_service,
-                )
-                .await?;
-            }
+            // Authorize the EXACT prepared generation DTO for each `/gen` or `/genraw` stage
+            // BEFORE committing variable side effects or executing the provider call (P1-R4-11).
+            let chat_completion_service =
+                app_state.services.providers.chat_completion_service.clone();
+            let endpoint_access_service = app_state
+                .services
+                .platform
+                .user_endpoint_access_service
+                .clone();
+            let window_ref = window.clone();
+            let locale_ref = locale.clone();
             to_val(
                 service
-                    .trigger_slash(&context, &command)
+                    .trigger_slash_with_authorizer(&context, &command, move |dto| {
+                        let chat_completion_service = chat_completion_service.clone();
+                        let endpoint_access_service = endpoint_access_service.clone();
+                        let window_ref = window_ref.clone();
+                        let locale_ref = locale_ref.clone();
+                        async move {
+                            let endpoint =
+                                chat_completion_service.resolve_generate_user_endpoint(&dto)?;
+                            ensure_user_endpoint_access(
+                                endpoint.as_ref(),
+                                &locale_ref,
+                                &window_ref,
+                                &endpoint_access_service,
+                            )
+                            .await
+                            .map_err(|err| {
+                                tt_application::errors::ApplicationError::ValidationError(
+                                    err.to_string(),
+                                )
+                            })
+                        }
+                    })
                     .await
                     .map_err(map_command_error("Failed to execute slash command"))?,
             )
+        }
+        TavernHelperRequest::ListActiveScripts { context } => {
+            log_command("tavern_helper_handle list_active_scripts");
+            let char_ref = context
+                .character_id
+                .as_deref()
+                .or(context.character_name.as_deref());
+            to_val(
+                app_state
+                    .services
+                    .library
+                    .script_service
+                    .list_active_scripts(context.preset_name.as_deref(), char_ref)
+                    .await
+                    .map_err(map_command_error(
+                        "Failed to list active TavernHelper scripts",
+                    ))?,
+            )
+        }
+        TavernHelperRequest::ListScopeScripts { scope, owner_id } => {
+            log_command("tavern_helper_handle list_scope_scripts");
+            to_val(
+                app_state
+                    .services
+                    .library
+                    .script_service
+                    .list_scope_scripts(scope, &owner_id)
+                    .await
+                    .map_err(map_command_error(
+                        "Failed to list scoped TavernHelper scripts",
+                    ))?,
+            )
+        }
+        TavernHelperRequest::UpsertScript { script } => {
+            log_command("tavern_helper_handle upsert_script");
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            to_val(
+                app_state
+                    .services
+                    .library
+                    .script_service
+                    .upsert_script(script.into_record(now_ms))
+                    .await
+                    .map_err(map_command_error("Failed to save TavernHelper script"))?,
+            )
+        }
+        TavernHelperRequest::ReplaceScopeScripts {
+            scope,
+            owner_id,
+            scripts,
+            preserve_foreign_data_except_script_id,
+        } => {
+            log_command("tavern_helper_handle replace_scope_scripts");
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let records = scripts.into_iter().map(|s| s.into_record(now_ms)).collect();
+            to_val(
+                app_state
+                    .services
+                    .library
+                    .script_service
+                    .replace_scope_scripts_with_data_guard(
+                        scope,
+                        &owner_id,
+                        records,
+                        preserve_foreign_data_except_script_id.as_deref(),
+                    )
+                    .await
+                    .map_err(map_command_error(
+                        "Failed to replace scoped TavernHelper scripts",
+                    ))?,
+            )
+        }
+        TavernHelperRequest::DeleteScript {
+            scope,
+            owner_id,
+            id,
+        } => {
+            log_command("tavern_helper_handle delete_script");
+            let key = ScriptKey::new(scope, owner_id, id)
+                .map_err(map_command_error("Invalid script key for delete"))?;
+            let deleted_count = app_state
+                .services
+                .library
+                .script_service
+                .delete_script(&key)
+                .await
+                .map_err(map_command_error("Failed to delete TavernHelper script"))?;
+            Ok(json!({ "deleted": deleted_count > 0, "deletedCount": deleted_count }))
+        }
+        TavernHelperRequest::ApproveScript {
+            scope,
+            owner_id,
+            id,
+            expected_sha256,
+        } => {
+            log_command("tavern_helper_handle approve_script");
+            let key = ScriptKey::new(scope, owner_id, id)
+                .map_err(map_command_error("Invalid script key for approve"))?;
+            to_val(
+                app_state
+                    .services
+                    .library
+                    .script_service
+                    .approve_script(&key, &expected_sha256)
+                    .await
+                    .map_err(map_command_error("Failed to approve TavernHelper script"))?,
+            )
+        }
+        TavernHelperRequest::RevokeScriptApproval {
+            scope,
+            owner_id,
+            id,
+        } => {
+            log_command("tavern_helper_handle revoke_script_approval");
+            let key = ScriptKey::new(scope, owner_id, id)
+                .map_err(map_command_error("Invalid script key for revoke"))?;
+            to_val(
+                app_state
+                    .services
+                    .library
+                    .script_service
+                    .revoke_script_approval(&key)
+                    .await
+                    .map_err(map_command_error(
+                        "Failed to revoke TavernHelper script approval",
+                    ))?,
+            )
+        }
+        TavernHelperRequest::UpdateScriptButtons {
+            scope,
+            owner_id,
+            id,
+            buttons,
+        } => {
+            log_command("tavern_helper_handle update_script_buttons");
+            let key = ScriptKey::new(scope, owner_id, id)
+                .map_err(map_command_error("Invalid script key for update buttons"))?;
+            to_val(
+                app_state
+                    .services
+                    .library
+                    .script_service
+                    .update_script_buttons(&key, buttons)
+                    .await
+                    .map_err(map_command_error(
+                        "Failed to update TavernHelper script buttons",
+                    ))?,
+            )
+        }
+        TavernHelperRequest::ExportScopeScripts { scope, owner_id } => {
+            log_command("tavern_helper_handle export_scope_scripts");
+            app_state
+                .services
+                .library
+                .script_service
+                .export_scope_scripts(scope, &owner_id)
+                .await
+                .map_err(map_command_error("Failed to export TavernHelper scripts"))
+        }
+        TavernHelperRequest::SanitizePresetForExport {
+            preset_name,
+            mut preset,
+        } => {
+            log_command("tavern_helper_handle sanitize_preset_for_export");
+            let exported_scripts = app_state
+                .services
+                .library
+                .script_service
+                .export_scope_scripts(ScriptScopeKind::Preset, &preset_name)
+                .await
+                .map_err(map_command_error(
+                    "Failed to export privacy-filtered preset scripts",
+                ))?;
+            if let Some(obj) = preset.as_object_mut() {
+                let mut ext_map = obj
+                    .get("extensions")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                apply_exported_scripts_to_extensions(&mut ext_map, &exported_scripts);
+                if ext_map.is_empty() {
+                    obj.remove("extensions");
+                } else {
+                    obj.insert("extensions".to_string(), Value::Object(ext_map));
+                }
+            }
+            Ok(preset)
         }
     }
 }

@@ -136,6 +136,124 @@ pub async fn load_named_preset_files(dir: &Path) -> Result<Vec<NamedPresetFile>,
         })?
 }
 
+/// Strictly loads legacy preset files from `dir` for first-time SQLite migration.
+///
+/// Unlike [`load_named_preset_files`], only `ErrorKind::NotFound` on `dir` is treated as empty;
+/// any non-directory path, directory scan I/O error, or file read I/O error fails fast with
+/// [`DomainError::InternalError`]. Only permanently malformed file contents (invalid UTF-8,
+/// malformed JSON, or unresolvable duplicate logical names) are collected as skip diagnostics.
+pub(crate) async fn load_named_preset_files_strict_io(
+    dir: &Path,
+) -> Result<(Vec<NamedPresetFile>, Vec<String>), DomainError> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || load_named_preset_files_strict_io_blocking(&dir))
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Preset loading task failed: {error}"))
+        })?
+}
+
+fn load_named_preset_files_strict_io_blocking(
+    dir: &Path,
+) -> Result<(Vec<NamedPresetFile>, Vec<String>), DomainError> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(DomainError::InternalError(format!(
+                "Preset directory path '{}' exists but is not a directory",
+                dir.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Err(error) => {
+            return Err(DomainError::InternalError(format!(
+                "Failed to inspect preset directory '{}': {error}",
+                dir.display()
+            )));
+        }
+    }
+
+    let dir_entries = std::fs::read_dir(dir).map_err(|error| {
+        DomainError::InternalError(format!(
+            "Failed to read preset directory '{}': {error}",
+            dir.display()
+        ))
+    })?;
+
+    let mut files = Vec::new();
+    for entry in dir_entries {
+        let entry = entry.map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to read entry in preset directory '{}': {error}",
+                dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext == "json") {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|error| {
+            DomainError::InternalError(format!(
+                "Failed to inspect entry type for '{}': {error}",
+                path.display()
+            ))
+        })?;
+        let is_file = if file_type.is_file() {
+            true
+        } else if file_type.is_symlink() {
+            std::fs::metadata(&path)
+                .map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to resolve symlink preset '{}': {error}",
+                        path.display()
+                    ))
+                })?
+                .is_file()
+        } else {
+            false
+        };
+        if is_file {
+            files.push(path);
+        }
+    }
+
+    sort_paths_by_file_name_sillytavern_name(&mut files)?;
+
+    let mut entries: Vec<NamedPresetFile> = Vec::new();
+    let mut indices = HashMap::<String, usize>::new();
+    let mut skipped: Vec<String> = Vec::new();
+
+    for path in files {
+        let entry = match read_named_preset_file_blocking(&path) {
+            Ok(entry) => entry,
+            Err(DomainError::InvalidData(reason)) => {
+                skipped.push(reason);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+
+        if let Some(existing_index) = indices.get(&entry.name).copied() {
+            match (entries[existing_index].is_canonical, entry.is_canonical) {
+                (true, false) => {}
+                (false, true) => entries[existing_index] = entry,
+                _ => skipped.push(format!(
+                    "name '{}' is already used by another file: {}",
+                    entry.name,
+                    path.display()
+                )),
+            }
+        } else {
+            indices.insert(entry.name.clone(), entries.len());
+            entries.push(entry);
+        }
+    }
+
+    Ok((entries, skipped))
+}
+
 fn load_named_preset_files_blocking(dir: &Path) -> Result<Vec<NamedPresetFile>, DomainError> {
     let mut files = list_files_with_extension_blocking(dir, "json")?;
     sort_paths_by_file_name_sillytavern_name(&mut files)?;
@@ -245,14 +363,23 @@ struct PresetNameOnly {
     name: OptionalStringField,
 }
 
-fn read_named_preset_file_blocking(path: &Path) -> Result<NamedPresetFile, DomainError> {
-    let file_stem = path
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .expect("sorting rejects file names that are not UTF-8");
-    let raw_content = std::fs::read_to_string(path).map_err(|error| {
+pub(crate) fn read_named_preset_file_blocking(path: &Path) -> Result<NamedPresetFile, DomainError> {
+    let file_stem = path.file_stem().and_then(OsStr::to_str).ok_or_else(|| {
+        DomainError::InvalidData(format!(
+            "Preset file name is not valid UTF-8: '{}'",
+            path.display()
+        ))
+    })?;
+    let bytes = std::fs::read(path).map_err(|error| {
         DomainError::InternalError(format!(
             "Failed to read preset file '{}': {}",
+            path.display(),
+            error
+        ))
+    })?;
+    let raw_content = String::from_utf8(bytes).map_err(|error| {
+        DomainError::InvalidData(format!(
+            "Preset file '{}' is not valid UTF-8: {}",
             path.display(),
             error
         ))
@@ -265,7 +392,7 @@ fn read_named_preset_file_blocking(path: &Path) -> Result<NamedPresetFile, Domai
         ))
     })?;
     let name = preset_name(file_stem, header.name.0.as_deref());
-    let is_canonical = canonical_preset_file_stem(&name)? == file_stem;
+    let is_canonical = canonical_preset_file_stem(&name).is_ok_and(|stem| stem == file_stem);
 
     Ok(NamedPresetFile {
         #[cfg(test)]
@@ -284,8 +411,7 @@ fn report_skipped_preset(reason: impl std::fmt::Display) {
 }
 
 fn preset_name(file_stem: &str, name: Option<&str>) -> String {
-    name.map(str::trim)
-        .filter(|name| !name.is_empty())
+    name.filter(|name| !name.trim().is_empty())
         .unwrap_or(file_stem)
         .to_string()
 }

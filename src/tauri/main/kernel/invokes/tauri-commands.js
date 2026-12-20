@@ -112,6 +112,7 @@ export {};
  *   | 'register_agent_extension_tool'
  *   | 'set_agent_extension_tool_enabled'
  *   | 'resolve_agent_extension_tool_call'
+ *   | 'unregister_agent_extension_tool'
  *   | 'list_chat_backups'
  *   | 'list_chat_backup_catalog'
  *   | 'list_recent_chat_summaries'

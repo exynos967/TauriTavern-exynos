@@ -10,8 +10,6 @@ use tt_ports::repositories::translate_repository::{
     DeeplApiEndpoint, TranslateProvider, TranslateRepository, TranslateRequest,
 };
 
-const LINGVA_DEFAULT_BASE_URL: &str = "https://lingva.ml/api/v1/";
-const ONERING_DEFAULT_URL: &str = "http://127.0.0.1:4990/translate";
 const DEEPLX_DEFAULT_URL: &str = "http://127.0.0.1:1188/translate";
 
 pub struct TranslateService {
@@ -34,18 +32,16 @@ impl TranslateService {
         &self,
         provider: &str,
     ) -> Result<Option<Url>, ApplicationError> {
-        self.configured_url(parse_provider(provider)?).await
+        let provider = parse_provider(provider)?;
+        ensure_provider_active(provider)?;
+        self.configured_url(provider).await
     }
 
     pub async fn translate(&self, provider: &str, body: Value) -> Result<String, ApplicationError> {
         let provider = parse_provider(provider)?;
+        ensure_provider_active(provider)?;
 
         let request = match provider {
-            TranslateProvider::Google => {
-                let text = require_string(&body, "text")?;
-                let lang = normalize_google_lang(require_string(&body, "lang")?);
-                TranslateRequest::Google { text, lang }
-            }
             TranslateProvider::Libre => {
                 let text = require_string(&body, "text")?;
                 let lang = normalize_libre_lang(require_string(&body, "lang")?);
@@ -58,17 +54,6 @@ impl TranslateService {
                 TranslateRequest::Libre {
                     url,
                     api_key,
-                    text,
-                    lang,
-                }
-            }
-            TranslateProvider::Lingva => {
-                let text = require_string(&body, "text")?;
-                let lang = normalize_lingva_lang(require_string(&body, "lang")?);
-                let configured = self.configured_url(provider).await?;
-                TranslateRequest::Lingva {
-                    user_configured_endpoint: configured.is_some(),
-                    base_url: configured.unwrap_or_else(|| builtin_url(LINGVA_DEFAULT_BASE_URL)),
                     text,
                     lang,
                 }
@@ -98,18 +83,8 @@ impl TranslateService {
                     lang,
                 }
             }
-            TranslateProvider::OneRing => {
-                let text = require_string(&body, "text")?;
-                let from_lang = require_string(&body, "from_lang")?;
-                let to_lang = require_string(&body, "to_lang")?;
-                let configured = self.configured_url(provider).await?;
-                TranslateRequest::OneRing {
-                    user_configured_endpoint: configured.is_some(),
-                    url: configured.unwrap_or_else(|| builtin_url(ONERING_DEFAULT_URL)),
-                    text,
-                    from_lang,
-                    to_lang,
-                }
+            TranslateProvider::Google | TranslateProvider::Lingva | TranslateProvider::OneRing => {
+                unreachable!("retired translate providers are rejected before request assembly")
             }
         };
 
@@ -122,10 +97,11 @@ impl TranslateService {
     ) -> Result<Option<Url>, ApplicationError> {
         let (key, label) = match provider {
             TranslateProvider::Libre => (SecretKeys::LIBRE_URL, "LibreTranslate"),
-            TranslateProvider::Lingva => (SecretKeys::LINGVA_URL, "Lingva"),
             TranslateProvider::Deeplx => (SecretKeys::DEEPLX_URL, "DeepLX"),
-            TranslateProvider::OneRing => (SecretKeys::ONERING_URL, "OneRing"),
-            TranslateProvider::Google | TranslateProvider::Deepl => return Ok(None),
+            TranslateProvider::Deepl
+            | TranslateProvider::Google
+            | TranslateProvider::Lingva
+            | TranslateProvider::OneRing => return Ok(None),
         };
         let Some(raw) = self
             .read_optional_secret(key)
@@ -134,12 +110,7 @@ impl TranslateService {
         else {
             return Ok(None);
         };
-        let url = if provider == TranslateProvider::Lingva {
-            parse_url_with_required_trailing_slash(&raw, label)?
-        } else {
-            parse_url_with_optional_trailing_slash(&raw, label)?
-        };
-        Ok(Some(url))
+        Ok(Some(parse_url(&raw, label)?))
     }
 
     async fn read_optional_secret(&self, key: &str) -> Result<Option<String>, ApplicationError> {
@@ -162,6 +133,20 @@ impl TranslateService {
 
         Ok(secret)
     }
+}
+
+fn ensure_provider_active(provider: TranslateProvider) -> Result<(), ApplicationError> {
+    let retired = match provider {
+        TranslateProvider::Google => "Google Translate scraper",
+        TranslateProvider::Lingva => "Lingva scraper",
+        TranslateProvider::OneRing => "OneRing legacy translation",
+        TranslateProvider::Libre | TranslateProvider::Deepl | TranslateProvider::Deeplx => {
+            return Ok(());
+        }
+    };
+    Err(ApplicationError::ValidationError(format!(
+        "{retired} backend has been retired; use DeepL, LibreTranslate, or DeepLX."
+    )))
 }
 
 fn parse_provider(raw: &str) -> Result<TranslateProvider, ApplicationError> {
@@ -208,44 +193,15 @@ fn optional_string(body: &Value, key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn parse_url_with_optional_trailing_slash(raw: &str, label: &str) -> Result<Url, ApplicationError> {
-    let value = raw.trim();
-    Url::parse(value)
+fn parse_url(raw: &str, label: &str) -> Result<Url, ApplicationError> {
+    Url::parse(raw.trim())
         .map_err(|error| ApplicationError::ValidationError(format!("Invalid {label} URL: {error}")))
-}
-
-fn parse_url_with_required_trailing_slash(raw: &str, label: &str) -> Result<Url, ApplicationError> {
-    let value = raw.trim();
-    let normalized = if value.ends_with('/') {
-        value.to_string()
-    } else {
-        format!("{value}/")
-    };
-
-    Url::parse(&normalized)
-        .map_err(|error| ApplicationError::ValidationError(format!("Invalid {label} URL: {error}")))
-}
-
-fn normalize_google_lang(lang: String) -> String {
-    if lang == "pt-BR" {
-        return "pt".to_string();
-    }
-
-    lang
 }
 
 fn normalize_libre_lang(lang: String) -> String {
     match lang.as_str() {
         "zh-CN" => "zh".to_string(),
         "zh-TW" => "zt".to_string(),
-        "pt-BR" | "pt-PT" => "pt".to_string(),
-        _ => lang,
-    }
-}
-
-fn normalize_lingva_lang(lang: String) -> String {
-    match lang.as_str() {
-        "zh-CN" | "zh-TW" => "zh".to_string(),
         "pt-BR" | "pt-PT" => "pt".to_string(),
         _ => lang,
     }
@@ -288,5 +244,27 @@ mod tests {
             result,
             Err(ApplicationError::ValidationError(message)) if message.contains("Invalid DeepL endpoint:")
         ));
+    }
+
+    #[test]
+    fn scraper_and_legacy_translate_providers_are_rejected() {
+        for provider in [
+            TranslateProvider::Google,
+            TranslateProvider::Lingva,
+            TranslateProvider::OneRing,
+        ] {
+            let err = ensure_provider_active(provider).unwrap_err();
+            assert!(
+                err.to_string().contains("has been retired"),
+                "{provider:?}: {err}"
+            );
+        }
+        for provider in [
+            TranslateProvider::Deepl,
+            TranslateProvider::Libre,
+            TranslateProvider::Deeplx,
+        ] {
+            ensure_provider_active(provider).expect("official/self-hosted provider stays active");
+        }
     }
 }

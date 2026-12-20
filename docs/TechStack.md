@@ -43,10 +43,14 @@ TauriTavern 将 SillyTavern 前端移植到 Tauri v2 原生应用中，当前已
 | `tt-adapter-mcp` | RMCP Streamable HTTP discovery、协议版本策略、分页与 schema validation |
 | `tt-adapter-provider-http` | LLM、SD、Translate、TTS、provider metadata 的 HTTP repository |
 | `tt-adapter-tokenization` | tokenizer concrete repository |
-| `tt-adapter-storage-core` | `DataDirectory`、基础文件系统 helper、chat/settings/user/theme/secret 等基础存储 |
-| `tt-adapter-storage-userdata` | character、world info、agent workspace/profile、skill local package store、PNG card metadata |
+| `tt-adapter-storage-core` | `DataDirectory`、SQLite WAL + FTS5 主存储引擎（`data_root/_tauritavern/library.db`）、核心结构化 SQLite 仓储与薄 JSONL 导入导出编解码器 |
+| `tt-adapter-storage-userdata` | 基于 `SqliteLibrary` 的 character 元数据索引、单条目世界书（FTS5）、Agent 记录与物理 PNG/立绘/Skill/工作区文件树 |
 | `tt-adapter-media` | avatar/background/user media/image metadata、browser-visible host resource file store |
 | `tt-adapter-extension` | third-party extension 发现、安装、版本检查、更新、分支查询/切换、删除与移动；Gitoxide smart HTTP 与 embedded worktree |
+| `tt-adapter-quickjs` | 共享 QuickJS 沙箱边界（堆/栈上限、中断池与异常格式化） |
+| `tt-adapter-prompt-template` | 原生 ST-Prompt-Template 兼容 EJS 模板编译器与 QuickJS 求值器 |
+| `tt-adapter-workspace-shell` | Bashkit（含 jq/Python）与受限工作区 JS 执行 |
+| `tt-adapter-triviumdb` / `tt-adapter-vector` | 本地 TriviumDB 多命名空间库与 `redb`/Candle 向量索引 |
 | `tt-adapter-sync` | LAN Sync、TT-Sync v2 runtime、client/server、sync jobs |
 | `tt-adapter-archive` | data archive import/export executor、archive path safety |
 
@@ -71,7 +75,7 @@ TauriTavern 将 SillyTavern 前端移植到 Tauri v2 原生应用中，当前已
 | `axum` / `axum-server` / `ttsync-*` | LAN Sync / TT-Sync v2 |
 | `uuid` / `chrono` / `rand` | 标识、时间、随机值 |
 
-当前主存储不是 SQLite。用户数据以 SillyTavern 兼容文件布局为主，必要的 TauriTavern 私有状态放在 `_tauritavern` 下。
+当前结构化主存储为 SQLite WAL + FTS5（`data_root/_tauritavern/library.db`），物理 PNG 角色卡、媒体资产、Skill 包与 Agent 工作区保留独立文件存储；完整存储边界见 `docs/BackendStructure.md`。
 
 ## 5. 前端技术栈
 

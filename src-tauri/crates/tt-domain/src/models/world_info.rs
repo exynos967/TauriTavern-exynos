@@ -7,7 +7,11 @@ use crate::models::filename::sanitize_filename;
 
 pub mod codec;
 pub mod distill;
+pub mod graph;
+pub mod inject;
 pub mod matcher;
+
+pub use graph::{WorldEdge, build_book_graph_edges};
 
 pub const WORLD_INFO_EXTENSION: &str = "json";
 

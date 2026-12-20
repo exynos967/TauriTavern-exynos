@@ -64,6 +64,7 @@ pub async fn stream_agent_run_live_projection(
         ))?;
     let projection = app_state
         .services
+        .runtime
         .agent_runtime_service
         .subscribe_live_projection(&resource.run_id)
         .await

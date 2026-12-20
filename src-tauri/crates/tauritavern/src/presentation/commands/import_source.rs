@@ -26,7 +26,7 @@ impl<'a> ImportSources<'a> {
         Self {
             window,
             locale,
-            access: &app_state.services.import_source_access_service,
+            access: &app_state.services.platform.import_source_access_service,
         }
     }
 

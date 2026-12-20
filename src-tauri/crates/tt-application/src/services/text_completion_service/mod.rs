@@ -20,9 +20,7 @@ use crate::dto::text_completion_dto::{
     TextCompletionStatusRequestDto, TextCompletionTabbyDownloadRequestDto, TextCompletionTokensDto,
 };
 use crate::errors::ApplicationError;
-use crate::services::generation_runtime::{
-    GenerationRuntime, InterruptCleanup, RegisteredRequest, is_quiet,
-};
+use crate::services::generation_runtime::{GenerationRuntime, RegisteredRequest, is_quiet};
 use crate::services::hashing::hex_lower;
 use crate::services::selected_secret::{read_selected_secret, requested_secret_id};
 
@@ -212,52 +210,16 @@ impl TextCompletionService {
             .get(&endpoint, backend::models_path(api_type))
             .await?;
         let data = backend::models(api_type, response)?;
-        let mut result = data
+        let result = data
             .first()
             .and_then(|model| non_empty_str(model, "id"))
             .unwrap_or("Valid")
             .to_string();
-        let mut supports_tokenization = false;
-
-        match api_type {
-            TextCompletionType::Ooba => {
-                // Model info is optional; a server without it does not tokenize.
-                if let Ok(info) = self
-                    .repository
-                    .get(&endpoint, "/v1/internal/model/info")
-                    .await
-                {
-                    if let Some(name) = non_empty_str(&info, "model_name") {
-                        result = name.to_string();
-                    }
-                    supports_tokenization = true;
-                }
-            }
-            TextCompletionType::Tabby => {
-                // An error means TabbyAPI has no model loaded.
-                result = match self.repository.get(&endpoint, "/v1/model").await {
-                    Ok(model) => non_empty_str(&model, "id").unwrap_or(&result).to_string(),
-                    Err(_) => "None".to_string(),
-                };
-            }
-            TextCompletionType::Vllm
-            | TextCompletionType::Aphrodite
-            | TextCompletionType::KoboldCpp
-            | TextCompletionType::LlamaCpp
-            | TextCompletionType::Ollama
-            | TextCompletionType::HuggingFace
-            | TextCompletionType::Generic
-            | TextCompletionType::Featherless
-            | TextCompletionType::OpenRouter
-            | TextCompletionType::InfermaticAi
-            | TextCompletionType::DreamGen
-            | TextCompletionType::TogetherAi => {}
-        }
 
         Ok(TextCompletionStatusDto {
             result,
             data,
-            supports_tokenization,
+            supports_tokenization: false,
         })
     }
 
@@ -317,18 +279,6 @@ impl TextCompletionService {
         prepared: PreparedTextCompletionDownload,
     ) -> Result<(), ApplicationError> {
         let endpoint = self.endpoint_with_auth(prepared.server, None).await?;
-        if endpoint.api_type == TextCompletionType::Tabby {
-            let permission = self
-                .repository
-                .get(&endpoint, "/v1/auth/permission")
-                .await?;
-            if permission.get("permission").and_then(Value::as_str) != Some("admin") {
-                return Err(ApplicationError::PermissionDenied(
-                    "TabbyAPI downloads models only with an admin key".to_string(),
-                ));
-            }
-        }
-
         self.repository
             .download(&endpoint, prepared.path, &prepared.body)
             .await?;
@@ -343,10 +293,9 @@ impl TextCompletionService {
         let endpoint = self
             .endpoint_with_auth(prepared.server, prepared.secret_id.as_deref())
             .await?;
-        let on_interrupt = self.interrupt_cleanup(&endpoint);
 
         self.generation_runtime
-            .run_request(request, prepared.quiet, on_interrupt, async {
+            .run_request(request, prepared.quiet, None, async {
                 Ok(self
                     .repository
                     .generate(
@@ -367,7 +316,6 @@ impl TextCompletionService {
         let endpoint = self
             .endpoint_with_auth(prepared.server, prepared.secret_id.as_deref())
             .await?;
-        let on_interrupt = self.interrupt_cleanup(&endpoint);
         let repository = self.repository.clone();
         let body = prepared.body;
 
@@ -375,7 +323,7 @@ impl TextCompletionService {
             .start_stream(
                 stream_id,
                 prepared.quiet,
-                on_interrupt,
+                None,
                 move |sender, cancel| async move {
                     let api_type = endpoint.api_type;
                     Ok(repository
@@ -391,20 +339,6 @@ impl TextCompletionService {
                 },
             )
             .await
-    }
-
-    fn interrupt_cleanup(&self, endpoint: &TextCompletionEndpoint) -> Option<InterruptCleanup> {
-        let path = backend::abort_path(endpoint.api_type)?;
-        let repository = self.repository.clone();
-        let endpoint = endpoint.clone();
-        Some(Box::pin(async move {
-            if let Err(error) = repository.post(&endpoint, path, &json!({})).await {
-                tracing::warn!(
-                    api_type = endpoint.api_type.key(),
-                    "Failed to stop the interrupted generation: {error}"
-                );
-            }
-        }))
     }
 
     async fn endpoint_with_auth(
@@ -439,6 +373,7 @@ impl TextCompletionService {
         api_server: &str,
     ) -> Result<TextCompletionServer, ApplicationError> {
         self.ensure_text_completions_allowed()?;
+        backend::ensure_supported(api_type)?;
         if let Some(base_url) = backend::built_in_base_url(api_type) {
             return Ok(TextCompletionServer {
                 api_type,

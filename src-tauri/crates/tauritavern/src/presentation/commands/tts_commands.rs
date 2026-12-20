@@ -19,12 +19,12 @@ pub async fn tts_handle(
 ) -> Result<TtsRouteResponseDto, CommandError> {
     log_command(format!("tts_handle {}", path));
 
-    let service = &app_state.services.tts_service;
+    let service = &app_state.services.providers.tts_service;
     ensure_user_endpoint_access(
         service.resolve_user_endpoint(&path, &body).as_ref(),
         &locale,
         &window,
-        &app_state.services.user_endpoint_access_service,
+        &app_state.services.platform.user_endpoint_access_service,
     )
     .await?;
 

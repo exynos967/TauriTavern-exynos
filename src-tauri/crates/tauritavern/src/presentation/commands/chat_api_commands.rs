@@ -90,13 +90,13 @@ macro_rules! dispatch_chat_target {
                 character_id,
                 file_name,
             } => {
-                $services
+                $services.library
                     .chat_service
                     .$character_method(character_id, file_name)
                     .await
             }
             ::tt_contracts::chat::ChatTarget::Group { chat_id } => {
-                $services.group_chat_service.$group_method(chat_id).await
+                $services.library.group_chat_service.$group_method(chat_id).await
             }
         }
     };
@@ -112,13 +112,13 @@ macro_rules! dispatch_chat_target {
                 character_id,
                 file_name,
             } => {
-                $services
+                $services.library
                     .chat_service
                     .$character_method(character_id, file_name, $($arg),+)
                     .await
             }
             ::tt_contracts::chat::ChatTarget::Group { chat_id } => {
-                $services
+                $services.library
                     .group_chat_service
                     .$group_method(chat_id, $($arg),+)
                     .await
@@ -176,6 +176,7 @@ pub async fn chat_api_handle(
                 format!("chat_api_handle:get_character_integrity {character_name}/{file_name}"),
                 format!("Failed to get chat identity {character_name}/{file_name}"),
                 services
+                    .library
                     .chat_service
                     .get_character_chat_integrity(&character_name, &file_name),
             )

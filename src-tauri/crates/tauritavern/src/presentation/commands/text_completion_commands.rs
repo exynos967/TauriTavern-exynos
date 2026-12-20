@@ -25,7 +25,7 @@ async fn authorize_endpoint(
         endpoint,
         locale,
         window,
-        &app_state.services.user_endpoint_access_service,
+        &app_state.services.platform.user_endpoint_access_service,
     )
     .await
 }
@@ -39,7 +39,7 @@ pub async fn get_text_completions_status(
 ) -> Result<TextCompletionStatusDto, CommandError> {
     log_command("get_text_completions_status");
 
-    let service = &app_state.services.text_completion_service;
+    let service = &app_state.services.providers.text_completion_service;
     let server = service.prepare_status(dto)?;
     authorize_endpoint(server.user_endpoint(), &locale, &window, &app_state).await?;
 
@@ -58,7 +58,7 @@ pub async fn get_text_completions_props(
 ) -> Result<Value, CommandError> {
     log_command("get_text_completions_props");
 
-    let service = &app_state.services.text_completion_service;
+    let service = &app_state.services.providers.text_completion_service;
     let prepared = service.prepare_props(dto)?;
     authorize_endpoint(prepared.user_endpoint(), &locale, &window, &app_state).await?;
 
@@ -81,9 +81,10 @@ pub async fn generate_text_completion(
 
     let request = app_state
         .services
+        .runtime
         .generation_runtime
         .register_request(&request_id)?;
-    let service = &app_state.services.text_completion_service;
+    let service = &app_state.services.providers.text_completion_service;
     let prepared = service.prepare_generation(dto)?;
     authorize_endpoint(prepared.user_endpoint(), &locale, &window, &app_state).await?;
 
@@ -104,7 +105,7 @@ pub async fn start_text_completion_stream(
     let stream_id = normalize_request_id(&stream_id)?;
     log_command(format!("start_text_completion_stream {}", stream_id));
 
-    let service = &app_state.services.text_completion_service;
+    let service = &app_state.services.providers.text_completion_service;
     let prepared = service.prepare_generation(dto)?;
     authorize_endpoint(prepared.user_endpoint(), &locale, &window, &app_state).await?;
 
@@ -123,7 +124,7 @@ pub async fn encode_text_completion_tokens(
 ) -> Result<TextCompletionTokensDto, CommandError> {
     log_command("encode_text_completion_tokens");
 
-    let service = &app_state.services.text_completion_service;
+    let service = &app_state.services.providers.text_completion_service;
     let prepared = service.prepare_encode(dto)?;
     authorize_endpoint(prepared.user_endpoint(), &locale, &window, &app_state).await?;
 
@@ -141,7 +142,7 @@ pub async fn download_ollama_model(
 ) -> Result<(), CommandError> {
     log_command("download_ollama_model");
 
-    let service = &app_state.services.text_completion_service;
+    let service = &app_state.services.providers.text_completion_service;
     let prepared = service.prepare_ollama_download(dto)?;
     authorize_endpoint(prepared.user_endpoint(), &locale, &window, &app_state).await?;
 
@@ -160,7 +161,7 @@ pub async fn download_tabby_model(
 ) -> Result<(), CommandError> {
     log_command("download_tabby_model");
 
-    let service = &app_state.services.text_completion_service;
+    let service = &app_state.services.providers.text_completion_service;
     let prepared = service.prepare_tabby_download(dto)?;
     authorize_endpoint(prepared.user_endpoint(), &locale, &window, &app_state).await?;
 

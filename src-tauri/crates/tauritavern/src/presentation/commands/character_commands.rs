@@ -29,6 +29,7 @@ pub async fn get_all_characters(
 
     app_state
         .services
+        .library
         .character_service
         .get_all_characters(shallow)
         .await
@@ -44,6 +45,7 @@ pub async fn get_character(
 
     let json = app_state
         .services
+        .library
         .character_service
         .get_character_json(&name)
         .await
@@ -65,6 +67,7 @@ pub async fn create_character(
 
     app_state
         .services
+        .library
         .character_service
         .create_character(dto)
         .await
@@ -84,6 +87,7 @@ pub async fn create_character_with_avatar(
 
     app_state
         .services
+        .library
         .character_service
         .create_with_avatar(dto)
         .await
@@ -104,6 +108,7 @@ pub async fn update_character_card_data(
 
     app_state
         .services
+        .library
         .character_service
         .update_character_card_data(&name, dto)
         .await
@@ -118,6 +123,7 @@ pub async fn adopt_character_lorebook(
     log_command(format!("adopt_character_lorebook {}", dto.name));
     app_state
         .services
+        .library
         .character_service
         .adopt_character_lorebook(&dto.name)
         .await
@@ -132,6 +138,7 @@ pub async fn resolve_character_lorebook_adoption(
     log_command(format!("resolve_character_lorebook_adoption {}", dto.name));
     app_state
         .services
+        .library
         .character_service
         .resolve_lorebook_adoption(dto)
         .await
@@ -150,6 +157,7 @@ pub async fn merge_character_card_data(
 
     app_state
         .services
+        .library
         .character_service
         .merge_character_card_data(&name, dto)
         .await
@@ -165,6 +173,7 @@ pub async fn bulk_merge_character_card_data(
 
     app_state
         .services
+        .library
         .character_service
         .bulk_merge_character_card_data(dto)
         .await
@@ -183,6 +192,7 @@ pub async fn delete_character(
     let name = dto.name.clone();
     app_state
         .services
+        .library
         .character_service
         .delete_character(dto)
         .await
@@ -190,6 +200,7 @@ pub async fn delete_character(
 
     if let Err(error) = app_state
         .services
+        .library
         .skill_service
         .delete_skills_for_source(
             SKILL_SOURCE_KIND_CHARACTER,
@@ -219,6 +230,7 @@ pub async fn rename_character(
     let old_character_id = dto.old_name.clone();
     let renamed = app_state
         .services
+        .library
         .character_service
         .rename_character(dto)
         .await
@@ -235,6 +247,7 @@ pub async fn rename_character(
     if old_character_id != new_character_id
         && let Err(error) = app_state
             .services
+            .library
             .skill_service
             .retarget_scope(SkillScopeRetargetRequest {
                 from_scope: SkillScope::Character {
@@ -264,6 +277,7 @@ pub async fn duplicate_character(
 
     app_state
         .services
+        .library
         .character_service
         .duplicate_character(dto)
         .await
@@ -281,6 +295,7 @@ pub async fn import_character(
 
     app_state
         .services
+        .library
         .character_service
         .import_character(dto)
         .await
@@ -301,6 +316,7 @@ pub async fn replace_character(
 
     app_state
         .services
+        .library
         .character_service
         .replace_character(dto)
         .await
@@ -319,6 +335,7 @@ pub async fn export_character_content(
 
     app_state
         .services
+        .library
         .character_service
         .export_character_content(dto)
         .await
@@ -337,6 +354,7 @@ pub async fn update_avatar(
 
     app_state
         .services
+        .library
         .character_service
         .update_avatar(dto)
         .await
@@ -352,6 +370,7 @@ pub async fn get_character_chats_by_id(
 
     app_state
         .services
+        .library
         .character_service
         .get_character_chats(dto)
         .await

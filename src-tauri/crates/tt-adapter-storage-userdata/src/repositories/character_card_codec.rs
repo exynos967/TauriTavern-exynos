@@ -537,7 +537,9 @@ pub(crate) fn normalize_preserved_file_stem(raw_name: &str) -> Result<String, Do
             "Preserved file name is invalid".to_string(),
         ));
     };
-    if stem.is_empty() || !validate_path_segment(raw_name) {
+    // Reject leading/trailing whitespace so preserved character stems always match the
+    // canonical trimmed `ScriptScopeKind::Character` owner identity (P1-R10-08 / G).
+    if stem.is_empty() || stem.trim() != stem || !validate_path_segment(raw_name) {
         return Err(DomainError::InvalidData(
             "Preserved file name is invalid".to_string(),
         ));

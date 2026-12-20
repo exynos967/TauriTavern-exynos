@@ -30,7 +30,7 @@ pub async fn agent_session_handle(
     request: AgentSessionRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let service = &app_state.services.agent_runtime_service;
+    let service = &app_state.services.runtime.agent_runtime_service;
     match request {
         AgentSessionRequest::LoadProfile => {
             run_json_command(

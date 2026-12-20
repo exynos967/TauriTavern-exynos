@@ -9,8 +9,12 @@ use serde_json::value::RawValue;
 pub struct ChatVariableProjection {
     pub state_id: String,
     pub variables: serde_json::Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_world_info: Option<Value>,
     pub message_index: usize,
     pub swipe_id: usize,
+    #[serde(default)]
+    pub pointer_written: bool,
 }
 
 /// Unified locator for character and group chat payloads across ports, application, and IPC.

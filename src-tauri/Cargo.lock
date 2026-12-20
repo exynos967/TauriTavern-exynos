@@ -9526,6 +9526,7 @@ dependencies = [
  "ttsync-contract",
  "url",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]

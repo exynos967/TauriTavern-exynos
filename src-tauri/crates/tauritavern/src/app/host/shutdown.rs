@@ -65,7 +65,7 @@ pub(super) fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunE
     ) && let Some(state) = app_handle.try_state::<Arc<AppState>>()
         && state.ios_policy.capabilities.sync.lan
     {
-        let service = state.services.lan_sync_service.clone();
+        let service = state.services.sync.lan_sync_service.clone();
         tauri::async_runtime::spawn(async move {
             if let Err(error) = service.refresh_discovery_if_started().await {
                 tracing::warn!("Failed to refresh LAN discovery after resume: {error}");
@@ -88,7 +88,7 @@ pub(super) fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunE
             .agent_run_retention_automation_cancel
             .cancel();
         state.lifecycle.chat_history_cancel.cancel();
-        let lan_sync_service = state.services.lan_sync_service.clone();
+        let lan_sync_service = state.services.sync.lan_sync_service.clone();
         tauri::async_runtime::spawn(async move {
             if let Err(error) = lan_sync_service.shutdown().await {
                 tracing::warn!("Failed to shut down LAN Sync cleanly: {}", error);

@@ -83,7 +83,7 @@ pub async fn mcp_handle(
     request: McpRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let service = &app_state.services.mcp_service;
+    let service = &app_state.services.runtime.mcp_service;
     match request {
         McpRequest::ListServers => {
             run_json_command(
@@ -211,6 +211,7 @@ pub async fn mcp_network_handle(
             log_command("mcp_network_handle:discover_tools");
             ensure_registration_access(&dto.registration_id, &locale, &window, &app_state).await?;
             let result = services
+                .runtime
                 .mcp_service
                 .discover_tools(&dto.registration_id)
                 .await
@@ -221,6 +222,7 @@ pub async fn mcp_network_handle(
             log_command("mcp_network_handle:refresh_tools");
             ensure_registration_access(&dto.registration_id, &locale, &window, &app_state).await?;
             let result = services
+                .runtime
                 .mcp_service
                 .refresh_tools(&dto.registration_id)
                 .await
@@ -231,6 +233,7 @@ pub async fn mcp_network_handle(
             log_command("mcp_network_handle:test_tool_call");
             ensure_registration_access(&dto.registration_id, &locale, &window, &app_state).await?;
             let outcome = services
+                .runtime
                 .mcp_service
                 .test_call(
                     &dto.call_id,
@@ -246,16 +249,18 @@ pub async fn mcp_network_handle(
             log_command("mcp_network_handle:call_legacy_tool");
             ensure_user_endpoint_access(
                 services
+                    .runtime
                     .mcp_service
                     .resolve_tool_user_endpoint(&dto.tool_id)
                     .await
                     .as_ref(),
                 &locale,
                 &window,
-                &services.user_endpoint_access_service,
+                &services.platform.user_endpoint_access_service,
             )
             .await?;
             let outcome = services
+                .runtime
                 .mcp_service
                 .call_legacy_tool(&dto.execution_call_id, &dto.tool_id, dto.arguments_json)
                 .await
@@ -274,13 +279,14 @@ async fn ensure_registration_access(
     let services = &app_state.services;
     ensure_user_endpoint_access(
         services
+            .runtime
             .mcp_service
             .resolve_user_endpoint(registration_id)
             .await
             .as_ref(),
         locale,
         window,
-        &services.user_endpoint_access_service,
+        &services.platform.user_endpoint_access_service,
     )
     .await
 }

@@ -30,7 +30,7 @@ use tt_adapter_storage_userdata::{
 };
 use tt_adapter_tokenization::MiktikTokenizerRepository;
 use tt_adapter_triviumdb::TriviumDatabaseBackend;
-use tt_adapter_vector::RedbVectorRepository;
+use tt_adapter_vector::RedbVectorStore;
 use tt_adapter_workspace_shell::WorkspaceShellEngine;
 use tt_application::dto::agent_dto::{
     AgentResolveChatCommitDto, AgentResolvePersistentStateMetadataUpdateDto, AgentRunHandleDto,
@@ -106,6 +106,7 @@ mod compat_runtime;
 mod data_archive;
 mod host_resources;
 mod native_engine;
+mod native_shell_commit;
 mod profile_migration;
 mod safe_mode;
 mod settings;
@@ -278,6 +279,7 @@ struct AgentRuntimeFixture {
     character_repository:
         Arc<dyn tt_ports::repositories::character_repository::CharacterRepository>,
     world_info_repository: Arc<SqliteWorldInfoRepository>,
+    vector_store: Arc<RedbVectorStore>,
     settings_repository: Arc<SqliteSettingsRepository>,
     llm_connection_service: Arc<LlmConnectionService>,
     world_info_engine: Arc<WorldInfoEngineService>,
@@ -531,11 +533,12 @@ fn agent_runtime_fixture_with_shell(
     ));
     let vector_dir = default_user.join("vectors");
     std::fs::create_dir_all(&vector_dir).unwrap();
+    let vector_store = Arc::new(RedbVectorStore::with_cache_size(
+        vector_dir.join("vectors-v2.redb"),
+        4 * 1024 * 1024,
+    ));
     let worldinfo_vector_repository: Arc<dyn VectorRepository> =
-        Arc::new(RedbVectorRepository::with_cache_size(
-            vector_dir.join("worldinfo-v1.redb"),
-            4 * 1024 * 1024,
-        ));
+        Arc::new(vector_store.namespaced("worldinfo"));
     let embedding_repo = Arc::new(DeterministicTestEmbeddingRepository);
     let embedding_service = Arc::new(EmbeddingService::new(
         embedding_repo.clone(),
@@ -559,7 +562,6 @@ fn agent_runtime_fixture_with_shell(
         world_info_repository.clone(),
         worldinfo_vector_repository,
         embedding_service,
-        database_service.clone(),
         tokenization_service.clone(),
     ));
     let regex_service = Arc::new(tt_application::services::regex_service::RegexService::new(
@@ -628,6 +630,7 @@ fn agent_runtime_fixture_with_shell(
         chat_repository: chat_sqlite_repository,
         character_repository,
         world_info_repository,
+        vector_store,
         settings_repository,
         llm_connection_service,
         world_info_engine,
@@ -1088,8 +1091,8 @@ async fn wait_for_closed_sessions(gateway: &MockAgentModelGateway, expected: Vec
 }
 
 fn chat_request(user_content: &str) -> ChatCompletionGenerateRequestDto {
-    ChatCompletionGenerateRequestDto {
-        payload: json!({
+    ChatCompletionGenerateRequestDto::from_payload(
+        json!({
             "chat_completion_source": "openai",
             "model": "test-model",
             "messages": [{
@@ -1104,7 +1107,7 @@ fn chat_request(user_content: &str) -> ChatCompletionGenerateRequestDto {
         .as_object()
         .cloned()
         .unwrap(),
-    }
+    )
 }
 
 fn minimal_png() -> Vec<u8> {

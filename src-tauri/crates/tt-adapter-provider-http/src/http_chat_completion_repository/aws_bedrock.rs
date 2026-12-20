@@ -5,7 +5,7 @@
 //! catalog endpoints (`/foundation-models`, `/inference-profiles`).
 //!
 //! Each provider's request body construction lives in
-//! `application::services::chat_completion_service::payload::aws_bedrock::*`;
+//! `crate::payload::aws_bedrock::*`;
 //! their response / stream-chunk projections live in the sibling submodules
 //! (`anthropic`, `nova`, `llama`, `mistral`, `deepseek`, `cohere`,
 //! `ai21_jamba`). Everything here is the routing glue: pick the right

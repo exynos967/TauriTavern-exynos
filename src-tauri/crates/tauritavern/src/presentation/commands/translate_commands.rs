@@ -18,7 +18,7 @@ pub async fn translate_text(
 ) -> Result<String, CommandError> {
     log_command(format!("translate_text {}", provider));
 
-    let service = &app_state.services.translate_service;
+    let service = &app_state.services.providers.translate_service;
     let endpoint = service
         .resolve_user_endpoint(&provider)
         .await
@@ -27,7 +27,7 @@ pub async fn translate_text(
         endpoint.as_ref(),
         &locale,
         &window,
-        &app_state.services.user_endpoint_access_service,
+        &app_state.services.platform.user_endpoint_access_service,
     )
     .await?;
 

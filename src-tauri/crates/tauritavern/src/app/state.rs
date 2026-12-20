@@ -9,6 +9,7 @@ use tt_application::services::agent_profile_service::AgentProfileService;
 use tt_application::services::agent_run_history_service::AgentRunHistoryService;
 use tt_application::services::agent_run_retention_automation_service::AgentRunRetentionAutomationService;
 use tt_application::services::agent_runtime_service::AgentRuntimeService;
+use tt_application::services::agent_workspace_lifecycle_service::AgentWorkspaceLifecycleService;
 use tt_application::services::asset_service::AssetService;
 use tt_application::services::avatar_service::AvatarService;
 use tt_application::services::background_service::BackgroundService;
@@ -29,7 +30,6 @@ use tt_application::services::external_import_service::ImportSourceAccessService
 use tt_application::services::generation_runtime::GenerationRuntime;
 use tt_application::services::group_chat_service::GroupChatService;
 use tt_application::services::group_service::GroupService;
-use tt_application::services::horde_service::HordeService;
 use tt_application::services::image_metadata_service::ImageMetadataService;
 use tt_application::services::lan_sync_service::LanSyncService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
@@ -38,12 +38,12 @@ use tt_application::services::preset_service::PresetService;
 use tt_application::services::prompt_template_service::PromptTemplateService;
 use tt_application::services::provider_metadata_service::ProviderMetadataService;
 use tt_application::services::quick_reply_service::QuickReplyService;
+use tt_application::services::script_service::ScriptService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::SettingsService;
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
-use tt_application::services::stable_diffusion_service::StableDiffusionService;
 use tt_application::services::sync_automation_service::SyncAutomationService;
 use tt_application::services::tavern_helper_service::TavernHelperService;
 use tt_application::services::text_completion_service::TextCompletionService;
@@ -85,7 +85,17 @@ impl AppLifecycle {
     }
 }
 
+/// Domain-grouped service registry replacing the legacy flat 57-field `AppServices` bag.
 pub(crate) struct AppServices {
+    pub(crate) library: LibraryServices,
+    pub(crate) runtime: RuntimeServices,
+    pub(crate) providers: ProviderServices,
+    pub(crate) sync: SyncServices,
+    pub(crate) platform: PlatformServices,
+}
+
+/// Core user library, assets, settings, scripts, presets, chats, and worlds.
+pub(crate) struct LibraryServices {
     pub(crate) character_service: Arc<CharacterService>,
     pub(crate) chat_service: Arc<ChatService>,
     pub(crate) group_chat_service: Arc<GroupChatService>,
@@ -106,37 +116,53 @@ pub(crate) struct AppServices {
     pub(crate) theme_service: Arc<ThemeService>,
     pub(crate) preset_service: Arc<PresetService>,
     pub(crate) quick_reply_service: Arc<QuickReplyService>,
+    pub(crate) world_info_service: Arc<WorldInfoService>,
+    pub(crate) script_service: Arc<ScriptService>,
+}
+
+/// Native Agent runtime, Context Compiler, Prompt Template, TavernHelper, MCP, and Vector/Token engines.
+pub(crate) struct RuntimeServices {
     pub(crate) agent_profile_service: Arc<AgentProfileService>,
     pub(crate) agent_profile_diagnostic_service: Arc<AgentProfileDiagnosticService>,
     pub(crate) agent_run_history_service: Arc<AgentRunHistoryService>,
     pub(crate) agent_run_retention_automation_service: Arc<AgentRunRetentionAutomationService>,
     pub(crate) agent_runtime_service: Arc<AgentRuntimeService>,
+    pub(crate) agent_workspace_lifecycle_service: Arc<AgentWorkspaceLifecycleService>,
     pub(crate) chat_state_service: Arc<ChatStateService>,
     pub(crate) context_compiler_service: Arc<ContextCompilerService>,
     pub(crate) prompt_template_service: Arc<PromptTemplateService>,
     pub(crate) tavern_helper_service: Arc<TavernHelperService>,
     pub(crate) world_info_engine_service: Arc<WorldInfoEngineService>,
     pub(crate) generation_runtime: Arc<GenerationRuntime>,
+    pub(crate) mcp_service: Arc<McpService>,
+    pub(crate) vector_service: Arc<VectorService>,
+    pub(crate) tokenization_service: Arc<TokenizationService>,
+}
+
+/// Outbound LLM, completion, metadata, search, proxy, TTS, and translate provider services.
+pub(crate) struct ProviderServices {
     pub(crate) chat_completion_service: Arc<ChatCompletionService>,
     pub(crate) text_completion_service: Arc<TextCompletionService>,
-    pub(crate) horde_service: Arc<HordeService>,
     pub(crate) llm_connection_service: Arc<LlmConnectionService>,
-    pub(crate) user_endpoint_access_service: Arc<UserEndpointAccessService>,
-    pub(crate) import_source_access_service: Arc<ImportSourceAccessService>,
-    pub(crate) mcp_service: Arc<McpService>,
     pub(crate) provider_metadata_service: Arc<ProviderMetadataService>,
     pub(crate) searxng_search_service: Arc<SearxngSearchService>,
     pub(crate) cors_proxy_service: Arc<CorsProxyService>,
-    pub(crate) vector_service: Arc<VectorService>,
-    pub(crate) tokenization_service: Arc<TokenizationService>,
-    pub(crate) stable_diffusion_service: Arc<StableDiffusionService>,
     pub(crate) translate_service: Arc<TranslateService>,
     pub(crate) tts_service: Arc<TtsService>,
-    pub(crate) world_info_service: Arc<WorldInfoService>,
+}
+
+/// Synchronization (LAN Sync, TT-Sync, automation) and backup archive services.
+pub(crate) struct SyncServices {
     pub(crate) lan_sync_service: Arc<LanSyncService>,
     pub(crate) tt_sync_service: Arc<TtSyncService>,
     pub(crate) sync_automation_service: Arc<SyncAutomationService>,
     pub(crate) data_archive_service: Arc<DataArchiveService>,
+}
+
+/// Host security grants, storage engines, and application update services.
+pub(crate) struct PlatformServices {
+    pub(crate) user_endpoint_access_service: Arc<UserEndpointAccessService>,
+    pub(crate) import_source_access_service: Arc<ImportSourceAccessService>,
     pub(crate) database_service: Arc<DatabaseService>,
     pub(crate) update_service: Arc<UpdateService>,
     pub(crate) sqlite_library: Arc<SqliteLibrary>,
@@ -146,13 +172,19 @@ impl AppState {
     pub(crate) async fn shutdown_storage_async(&self) {
         if let Err(error) = self
             .services
+            .platform
             .database_service
             .execute(DatabaseRequest::FlushAll)
             .await
         {
             tracing::warn!("Failed to flush TriviumDB namespaces on shutdown: {error}");
         }
-        if let Err(error) = self.services.sqlite_library.checkpoint_truncate(false) {
+        if let Err(error) = self
+            .services
+            .platform
+            .sqlite_library
+            .checkpoint_truncate(false)
+        {
             tracing::warn!("Failed to checkpoint SQLite WAL on shutdown: {error}");
         }
     }
@@ -160,6 +192,7 @@ impl AppState {
     pub(crate) fn shutdown_storage(&self) {
         tauri::async_runtime::block_on(self.shutdown_storage_async());
     }
+
     pub(crate) async fn new(
         environment: HostEnvironment,
         runtime_paths: RuntimePaths,

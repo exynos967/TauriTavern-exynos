@@ -1,12 +1,119 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::OptionalExtension;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::persona::{Personas, insert_personas};
+use tt_domain::models::preset::PresetType;
 use tt_domain::models::settings::repair::repair_prompt_manager_settings;
 
+use crate::preset_file_naming::canonical_preset_file_stem;
+use crate::repositories::{ALL_PRESET_TYPES, preset_type_db_key, validate_preset_name};
+
+use super::migration::sha256_hex;
 use super::{SqliteLibrary, map_sqlite_error};
+
+const MAX_ARCHIVE_FILENAME_BYTES: usize = 255;
+
+fn resolve_preset_type(raw: &str) -> Option<PresetType> {
+    ALL_PRESET_TYPES
+        .iter()
+        .find(|pt| preset_type_db_key(pt) == raw)
+        .cloned()
+        .or_else(|| PresetType::from_api_id(raw))
+}
+
+fn truncate_utf8_prefix(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = 0usize;
+    for (index, ch) in value.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &value[..end]
+}
+
+fn allocate_preset_archive_path(
+    dir: &str,
+    ext: &str,
+    name: &str,
+    base_stem: Option<&str>,
+    base_stem_collides: bool,
+    used_lower_paths: &mut HashSet<String>,
+) -> String {
+    let try_claim = |stem: &str, used: &mut HashSet<String>| -> Option<String> {
+        if stem.is_empty()
+            || stem.len() + ext.len() > MAX_ARCHIVE_FILENAME_BYTES
+            || canonical_preset_file_stem(stem).is_err()
+        {
+            return None;
+        }
+        let rel_path = format!("{dir}/{stem}{ext}");
+        if used.insert(rel_path.to_lowercase()) {
+            Some(rel_path)
+        } else {
+            None
+        }
+    };
+
+    if let Some(stem) = base_stem {
+        if (!base_stem_collides || stem == name)
+            && let Some(path) = try_claim(stem, used_lower_paths)
+        {
+            return path;
+        }
+
+        let full_hash = sha256_hex(name.as_bytes());
+        for prefix_len in [8usize, 16, full_hash.len()] {
+            let hash_part = &full_hash[..prefix_len];
+            let max_prefix =
+                MAX_ARCHIVE_FILENAME_BYTES.saturating_sub(ext.len() + 2 + hash_part.len());
+            let prefix = truncate_utf8_prefix(stem, max_prefix).trim_end_matches(['.', ' ']);
+            let candidate = if prefix.is_empty() {
+                format!("preset--{hash_part}")
+            } else {
+                format!("{prefix}--{hash_part}")
+            };
+            if let Some(path) = try_claim(&candidate, used_lower_paths) {
+                return path;
+            }
+        }
+        for suffix in 2u64.. {
+            let tail = format!("--{full_hash}-{suffix}");
+            let max_prefix = MAX_ARCHIVE_FILENAME_BYTES.saturating_sub(ext.len() + tail.len());
+            let prefix = truncate_utf8_prefix(stem, max_prefix).trim_end_matches(['.', ' ']);
+            let candidate = if prefix.is_empty() {
+                format!("preset{tail}")
+            } else {
+                format!("{prefix}{tail}")
+            };
+            if let Some(path) = try_claim(&candidate, used_lower_paths) {
+                return path;
+            }
+        }
+    }
+
+    let full_hash = sha256_hex(name.as_bytes());
+    for prefix_len in [16usize, full_hash.len()] {
+        let candidate = format!("preset--{}", &full_hash[..prefix_len]);
+        if let Some(path) = try_claim(&candidate, used_lower_paths) {
+            return path;
+        }
+    }
+    for suffix in 2u64.. {
+        let candidate = format!("preset--{full_hash}-{suffix}");
+        if let Some(path) = try_claim(&candidate, used_lower_paths) {
+            return path;
+        }
+    }
+    unreachable!("unbounded suffix loop always terminates")
+}
 
 const SECTION_KEYS: [&str; 5] = ["appearance", "presets", "layout", "persona_state", "core"];
 
@@ -25,6 +132,7 @@ const SECTION_KEYS: [&str; 5] = ["appearance", "presets", "layout", "persona_sta
 /// - `groups/<id>.json`
 /// - `themes/<name>.json`
 /// - `QuickReplies/<name>.json`
+/// - `<PresetType::directory_name()>/<canonical_stem>.json` (from `presets`)
 /// - `secrets.json` (only when `include_secrets == true`)
 pub fn export_user_structured_files(
     library: &SqliteLibrary,
@@ -277,7 +385,120 @@ pub fn export_user_structured_files(
             }
         }
 
-        // 7. Secrets (`secrets.json`, only if explicitly requested)
+        // 7. Presets (`<PresetType::directory_name()>/<unique_stem>.json`)
+        {
+            struct StagedExportPreset {
+                preset_type: PresetType,
+                name: String,
+                bytes: Vec<u8>,
+                base_stem: Option<String>,
+            }
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT preset_type, name, raw_json
+                     FROM presets
+                     ORDER BY preset_type ASC, name ASC",
+                )
+                .map_err(|e| map_sqlite_error("Prepare export presets", e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| map_sqlite_error("Query export presets", e))?;
+
+            let mut staged = Vec::<StagedExportPreset>::new();
+            let mut seen_logical_identities = HashSet::<(PresetType, String)>::new();
+            for row in rows {
+                let (raw_preset_type, name, raw) =
+                    row.map_err(|e| map_sqlite_error("Read export preset", e))?;
+                let preset_type = resolve_preset_type(&raw_preset_type).ok_or_else(|| {
+                    DomainError::InvalidData(format!(
+                        "Cannot export preset '{name}' with unknown preset_type '{raw_preset_type}'"
+                    ))
+                })?;
+                validate_preset_name(&name)?;
+                if !seen_logical_identities.insert((preset_type.clone(), name.clone())) {
+                    return Err(DomainError::InvalidData(format!(
+                        "Cannot export duplicate logical preset identity '{}/{}' (raw preset_type '{raw_preset_type}')",
+                        preset_type.directory_name(),
+                        name
+                    )));
+                }
+                let mut doc = JsonDocument::parse(raw.as_bytes()).map_err(|error| {
+                    DomainError::InvalidData(format!(
+                        "Invalid preset JSON for '{raw_preset_type}/{name}': {error}"
+                    ))
+                })?;
+                let has_matching_name =
+                    doc.get::<String>(&["name"]).ok().flatten().as_deref() == Some(name.as_str());
+                let bytes = if has_matching_name {
+                    raw.into_bytes()
+                } else {
+                    doc.set("name", &serde_json::Value::from(name.as_str()));
+                    doc.to_pretty_vec()
+                };
+                let base_stem = canonical_preset_file_stem(&name).ok();
+                staged.push(StagedExportPreset {
+                    preset_type,
+                    name,
+                    bytes,
+                    base_stem,
+                });
+            }
+
+            let mut base_stem_counts = HashMap::<(&'static str, String), usize>::new();
+            for item in &staged {
+                if let Some(stem) = &item.base_stem {
+                    *base_stem_counts
+                        .entry((item.preset_type.directory_name(), stem.to_lowercase()))
+                        .or_insert(0) += 1;
+                }
+            }
+
+            // Reserve exact-match canonical stems before sanitized/hashed fallbacks so a clean
+            // preset like "AB" keeps "AB.json" while colliding variants like "A:B" get disambiguated.
+            staged.sort_by(|a, b| {
+                let a_non_exact = a.base_stem.as_deref() != Some(a.name.as_str());
+                let b_non_exact = b.base_stem.as_deref() != Some(b.name.as_str());
+                a.preset_type
+                    .directory_name()
+                    .cmp(b.preset_type.directory_name())
+                    .then_with(|| a_non_exact.cmp(&b_non_exact))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+
+            let mut used_lower_paths = HashSet::<String>::new();
+            let mut preset_files = Vec::<(String, Vec<u8>)>::with_capacity(staged.len());
+            for item in staged {
+                let dir = item.preset_type.directory_name();
+                let ext = item.preset_type.extension();
+                let base_stem_collides = item.base_stem.as_deref().is_some_and(|stem| {
+                    base_stem_counts
+                        .get(&(dir, stem.to_lowercase()))
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+                });
+                let rel_path = allocate_preset_archive_path(
+                    dir,
+                    ext,
+                    &item.name,
+                    item.base_stem.as_deref(),
+                    base_stem_collides,
+                    &mut used_lower_paths,
+                );
+                preset_files.push((rel_path, item.bytes));
+            }
+            preset_files.sort_by(|a, b| a.0.cmp(&b.0));
+            files.extend(preset_files);
+        }
+
+        // 8. Secrets (`secrets.json`, only if explicitly requested)
         if include_secrets {
             let raw: Option<String> = conn
                 .query_row("SELECT raw_json FROM secrets WHERE id = 1", [], |r| r.get(0))
@@ -290,4 +511,308 @@ pub fn export_user_structured_files(
 
         Ok(files)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::fs;
+    use std::sync::Arc;
+
+    use rusqlite::params;
+    use tt_domain::errors::DomainError;
+    use tt_domain::json_document::JsonDocument;
+    use tt_domain::models::persona::Personas;
+    use tt_domain::models::preset::PresetType;
+    use tt_ports::repositories::preset_repository::PresetRepository;
+
+    use super::export_user_structured_files;
+    use crate::repositories::SqlitePresetRepository;
+    use crate::sqlite::{SqliteLibrary, map_sqlite_error};
+
+    fn empty_personas(_: &std::path::Path) -> Result<Personas, DomainError> {
+        Ok(Personas::default())
+    }
+
+    #[tokio::test]
+    async fn exports_sqlite_presets_losslessly_with_collision_disambiguation_and_round_trip() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = SqlitePresetRepository::new(Arc::clone(&library));
+
+        repo.save_preset(
+            "Creative",
+            &PresetType::OpenAI,
+            JsonDocument::parse(br#"{"temperature":0.85}"#).unwrap(),
+        )
+        .await
+        .unwrap();
+        repo.save_preset(
+            "【明月青秋】",
+            &PresetType::OpenAI,
+            JsonDocument::parse(br#"{"temperature":0.6}"#).unwrap(),
+        )
+        .await
+        .unwrap();
+        repo.save_preset(
+            "Alpaca",
+            &PresetType::Instruct,
+            JsonDocument::parse(b"{\"input_sequence\":\"### Instruction:\"}").unwrap(),
+        )
+        .await
+        .unwrap();
+        repo.save_preset(
+            "StoryCtx",
+            &PresetType::Context,
+            JsonDocument::parse(br#"{"story_string":"{{description}}"}"#).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // Seed colliding sanitized stems ("AB", "A:B", "A?B"), unencodable names ("???", "CON"),
+        // case-insensitive colliding names ("Alpha", "alpha"), legacy API id ("kobold"), and a
+        // row whose stored JSON is missing/mismatching `"name"`.
+        for (name, temp_val) in [
+            ("AB", 0.1),
+            ("A:B", 0.2),
+            ("A?B", 0.3),
+            ("???", 0.4),
+            ("CON", 0.5),
+            ("Alpha", 0.65),
+            (" Alpha ", 0.68),
+            ("alpha", 0.75),
+        ] {
+            repo.save_preset(
+                name,
+                &PresetType::OpenAI,
+                JsonDocument::parse(format!(r#"{{"temperature":{temp_val}}}"#).as_bytes()).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        library
+            .with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+                     VALUES ('kobold', 'LegacyApiId', '{\"temp\":0.9}', 'aaa', 1, 100),
+                            ('OpenAI Settings', 'BodyFixed', '{\"name\":\"Wrong\",\"temperature\":1.2}', 'bbb', 1, 100)",
+                    params![],
+                )
+                .map_err(|e| map_sqlite_error("seed extra preset rows", e))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let exported_vec =
+            export_user_structured_files(&library, temp.path(), false, empty_personas)
+                .expect("export structured files");
+
+        // Every exported path must be case-insensitively unique.
+        let mut lower_paths = HashSet::new();
+        for (rel_path, _) in &exported_vec {
+            assert!(
+                lower_paths.insert(rel_path.to_lowercase()),
+                "duplicate case-insensitive archive path: {rel_path}"
+            );
+        }
+
+        let exported: BTreeMap<String, Vec<u8>> = exported_vec.into_iter().collect();
+        assert_eq!(exported.len(), 14);
+        assert!(exported.contains_key("OpenAI Settings/Creative.json"));
+        assert!(exported.contains_key("OpenAI Settings/【明月青秋】.json"));
+        assert!(exported.contains_key("OpenAI Settings/AB.json"));
+        assert!(exported.contains_key("instruct/Alpaca.json"));
+        assert!(exported.contains_key("context/StoryCtx.json"));
+        assert!(exported.contains_key("KoboldAI Settings/LegacyApiId.json"));
+
+        // Verify legacy row without `"name"` and row with mismatched `"name"` both carry exact logical name.
+        let legacy_kobold: serde_json::Value =
+            serde_json::from_slice(&exported["KoboldAI Settings/LegacyApiId.json"]).unwrap();
+        assert_eq!(legacy_kobold["name"], "LegacyApiId");
+        assert_eq!(legacy_kobold["temp"], 0.9);
+
+        let body_fixed: serde_json::Value =
+            serde_json::from_slice(&exported["OpenAI Settings/BodyFixed.json"]).unwrap();
+        assert_eq!(body_fixed["name"], "BodyFixed");
+        assert_eq!(body_fixed["temperature"], 1.2);
+
+        // Full end-to-end ArchiveOverlayImport round-trip into a brand-new SQLite database:
+        // verifies exact row counts, exact distinct primary keys (including `"Alpha"` vs `" Alpha "`),
+        // and exact restored JSON content across all exported preset types.
+        let extract_dir = tempfile::tempdir().expect("extract dir");
+        let staged_user_dir = extract_dir.path().join("default-user");
+        for (rel_path, bytes) in &exported {
+            let target = staged_user_dir.join(rel_path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, bytes).unwrap();
+        }
+
+        let restore_dir = tempfile::tempdir().expect("restore dir");
+        let restored_library =
+            SqliteLibrary::open(restore_dir.path()).expect("open restored sqlite");
+        restored_library
+            .with_tx(|tx| {
+                let (_report, _migrated) = crate::sqlite::migration::migrate_core_flat_data_in_tx(
+                    tx,
+                    extract_dir.path(),
+                    crate::sqlite::migration::MigrationMode::ArchiveOverlayImport,
+                )?;
+                Ok(())
+            })
+            .expect("ArchiveOverlayImport succeeds losslessly");
+
+        let restored_rows: Vec<(String, String, String)> = restored_library
+            .with_read(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT preset_type, name, raw_json FROM presets ORDER BY preset_type, name",
+                    )
+                    .map_err(|e| map_sqlite_error("prepare restored presets", e))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(|e| map_sqlite_error("query restored presets", e))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| map_sqlite_error("collect restored presets", e))
+            })
+            .unwrap();
+        assert_eq!(
+            restored_rows.len(),
+            exported.len(),
+            "every exported preset must restore to a distinct SQLite row without overwrite"
+        );
+
+        let mut recovered_openai = BTreeMap::<String, f64>::new();
+        for (preset_type, name, raw_json) in &restored_rows {
+            if preset_type != "OpenAI Settings" {
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_str(raw_json).unwrap();
+            assert_eq!(value["name"], name.as_str());
+            let temperature = value["temperature"].as_f64().unwrap();
+            assert!(
+                recovered_openai.insert(name.clone(), temperature).is_none(),
+                "duplicate recovered logical preset name: {name}"
+            );
+        }
+
+        let expected_names: BTreeSet<String> = [
+            "Creative",
+            "【明月青秋】",
+            "AB",
+            "A:B",
+            "A?B",
+            "???",
+            "CON",
+            "Alpha",
+            " Alpha ",
+            "alpha",
+            "BodyFixed",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(
+            recovered_openai.keys().cloned().collect::<BTreeSet<_>>(),
+            expected_names
+        );
+        assert_eq!(recovered_openai["AB"], 0.1);
+        assert_eq!(recovered_openai["A:B"], 0.2);
+        assert_eq!(recovered_openai["A?B"], 0.3);
+        assert_eq!(recovered_openai["???"], 0.4);
+        assert_eq!(recovered_openai["CON"], 0.5);
+        assert_eq!(recovered_openai["Alpha"], 0.65);
+        assert_eq!(recovered_openai[" Alpha "], 0.68);
+        assert_eq!(recovered_openai["alpha"], 0.75);
+
+        let restored_by_key: BTreeMap<(String, String), serde_json::Value> = restored_rows
+            .into_iter()
+            .map(|(pt, name, raw)| ((pt, name), serde_json::from_str(&raw).unwrap()))
+            .collect();
+        assert_eq!(
+            restored_by_key[&("KoboldAI Settings".to_string(), "LegacyApiId".to_string())]["temp"],
+            0.9
+        );
+        assert_eq!(
+            restored_by_key[&("instruct".to_string(), "Alpaca".to_string())]["input_sequence"],
+            "### Instruction:"
+        );
+        assert_eq!(
+            restored_by_key[&("context".to_string(), "StoryCtx".to_string())]["story_string"],
+            "{{description}}"
+        );
+    }
+
+    #[test]
+    fn structured_export_rejects_duplicate_logical_identity_across_legacy_and_canonical_type_keys()
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        library
+            .with_write(|conn| {
+                for (preset_type, temp_val) in [("kobold", 0.5), ("KoboldAI Settings", 0.9)] {
+                    conn.execute(
+                        "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+                         VALUES (?1, 'Shared', ?2, 'deadbeef', 1, 100)",
+                        params![
+                            preset_type,
+                            format!(r#"{{"name":"Shared","temp":{temp_val}}}"#)
+                        ],
+                    )
+                    .map_err(|e| map_sqlite_error("seed colliding preset_type rows", e))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let err = export_user_structured_files(&library, temp.path(), false, empty_personas)
+            .expect_err("legacy api_id + canonical directory_name collision must fail fast");
+        assert!(
+            matches!(err, DomainError::InvalidData(_))
+                && err
+                    .to_string()
+                    .contains("duplicate logical preset identity"),
+            "expected duplicate logical preset identity error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn structured_export_fails_fast_on_invalid_preset_rows() {
+        for (label, preset_type, name, raw_json) in [
+            (
+                "unknown_type",
+                "unknown_type",
+                "Ignored",
+                r#"{"name":"Ignored"}"#,
+            ),
+            (
+                "traversal_name",
+                "OpenAI Settings",
+                "../escape",
+                r#"{"name":"../escape"}"#,
+            ),
+            ("corrupt_json", "OpenAI Settings", "Broken", "{not-json"),
+            ("non_object_json", "OpenAI Settings", "ArrayDoc", "[1,2,3]"),
+        ] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+            library
+                .with_write(|conn| {
+                    conn.execute(
+                        "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+                         VALUES (?1, ?2, ?3, 'deadbeef', 1, 100)",
+                        params![preset_type, name, raw_json],
+                    )
+                    .map_err(|e| map_sqlite_error("seed invalid preset row", e))?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let err = export_user_structured_files(&library, temp.path(), false, empty_personas)
+                .expect_err(&format!("expected InvalidData for case {label}"));
+            assert!(
+                matches!(err, DomainError::InvalidData(_)),
+                "expected InvalidData for case {label}, got {err:?}"
+            );
+        }
+    }
 }

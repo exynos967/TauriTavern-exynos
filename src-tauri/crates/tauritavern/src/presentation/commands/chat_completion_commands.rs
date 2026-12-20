@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::{State, WebviewWindow};
 
 use crate::app::AppState;
 use crate::app::dev_observability;
+pub use crate::presentation::commands::chat_completion_compile::CompileChatContextDto;
+use crate::presentation::commands::chat_completion_compile::{
+    commit_compiled_context_state_and_scopes, into_compile_request,
+    resolve_compile_identities_and_locks,
+};
 use crate::presentation::commands::helpers::{
     log_command, map_command_error, normalize_request_id,
 };
@@ -15,12 +19,7 @@ use tt_application::dto::chat_completion_dto::{
     ChatCompletionGenerateRequestDto, ChatCompletionStatusRequestDto,
 };
 use tt_application::dto::dev_observability_dto::ChatCompletionRequestPreviewDto;
-use tt_application::services::context_compiler_service::CompileChatContextRequest;
-use tt_contracts::context_compiler::{
-    CompilationMode, CompileChatContextResultDto, ExtensionPromptDto,
-};
-use tt_domain::models::agent::AgentChatRef;
-use tt_domain::models::world_info::WorldBookScope;
+use tt_contracts::context_compiler::CompileChatContextResultDto;
 
 #[tauri::command]
 pub async fn get_chat_completions_status(
@@ -33,18 +32,20 @@ pub async fn get_chat_completions_status(
 
     let endpoint = app_state
         .services
+        .providers
         .chat_completion_service
         .resolve_status_user_endpoint(&dto)?;
     ensure_user_endpoint_access(
         endpoint.as_ref(),
         &locale,
         &window,
-        &app_state.services.user_endpoint_access_service,
+        &app_state.services.platform.user_endpoint_access_service,
     )
     .await?;
 
     app_state
         .services
+        .providers
         .chat_completion_service
         .get_status(dto)
         .await
@@ -64,22 +65,25 @@ pub async fn generate_chat_completion(
 
     let request = app_state
         .services
+        .runtime
         .generation_runtime
         .register_request(&request_id)?;
     let endpoint = app_state
         .services
+        .providers
         .chat_completion_service
         .resolve_generate_user_endpoint(&dto)?;
     ensure_user_endpoint_access(
         endpoint.as_ref(),
         &locale,
         &window,
-        &app_state.services.user_endpoint_access_service,
+        &app_state.services.platform.user_endpoint_access_service,
     )
     .await?;
 
     app_state
         .services
+        .providers
         .chat_completion_service
         .generate_request(request, dto)
         .await
@@ -99,18 +103,20 @@ pub async fn start_chat_completion_stream(
 
     let endpoint = app_state
         .services
+        .providers
         .chat_completion_service
         .resolve_generate_user_endpoint(&dto)?;
     ensure_user_endpoint_access(
         endpoint.as_ref(),
         &locale,
         &window,
-        &app_state.services.user_endpoint_access_service,
+        &app_state.services.platform.user_endpoint_access_service,
     )
     .await?;
 
     app_state
         .services
+        .providers
         .chat_completion_service
         .start_stream(stream_id, dto)
         .await
@@ -126,91 +132,12 @@ pub async fn preview_chat_completion_request(
 
     let request = app_state
         .services
+        .providers
         .chat_completion_service
         .preview_request(dto)
         .await?;
 
     Ok(dev_observability::preview_chat_completion_request(request))
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompileChatContextDto {
-    pub chat_ref: AgentChatRef,
-    pub stable_chat_id: String,
-    #[serde(default = "default_generation_type")]
-    pub generation_type: String,
-    #[serde(default)]
-    pub preset_name: Option<String>,
-    #[serde(default)]
-    pub inline_preset: Option<Value>,
-    #[serde(default)]
-    pub connection_ref: Option<String>,
-    #[serde(default)]
-    pub model_id: Option<String>,
-    #[serde(default)]
-    pub user_name: Option<String>,
-    #[serde(default)]
-    pub persona_description: Option<String>,
-    #[serde(default)]
-    pub extra_world_books: Vec<String>,
-    #[serde(default)]
-    pub compilation_mode: CompilationMode,
-    #[serde(default)]
-    pub up_to_message_count: Option<usize>,
-    #[serde(default)]
-    pub world_info_budget_pct: Option<f64>,
-    #[serde(default)]
-    pub world_info_hard_token_cap: Option<usize>,
-    #[serde(default = "default_true")]
-    pub include_world_info: bool,
-    #[serde(default = "default_true")]
-    pub evaluate_ejs: bool,
-    #[serde(default)]
-    pub read_only_preview: bool,
-    #[serde(default)]
-    pub extension_prompts: Vec<ExtensionPromptDto>,
-}
-
-fn default_generation_type() -> String {
-    "normal".to_string()
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn into_compile_request(
-    dto: CompileChatContextDto,
-    read_only_preview: bool,
-) -> CompileChatContextRequest {
-    CompileChatContextRequest {
-        chat_ref: dto.chat_ref,
-        stable_chat_id: dto.stable_chat_id,
-        generation_type: dto.generation_type,
-        preset_name: dto.preset_name,
-        inline_preset: dto.inline_preset,
-        connection_ref: dto.connection_ref,
-        model_id: dto.model_id,
-        user_name: dto.user_name,
-        persona_description: dto.persona_description,
-        extra_world_books: dto
-            .extra_world_books
-            .into_iter()
-            .map(|name| (WorldBookScope::Global, name))
-            .collect(),
-        compilation_mode: dto.compilation_mode,
-        read_only_preview,
-        agent_system_prompt: None,
-        agent_task_prompt: None,
-        cache_scope_suffix: None,
-        up_to_message_count: dto.up_to_message_count,
-        world_info_budget_pct: dto.world_info_budget_pct,
-        world_info_hard_token_cap: dto.world_info_hard_token_cap,
-        include_world_info: dto.include_world_info,
-        extension_prompts: dto.extension_prompts,
-        evaluate_ejs: dto.evaluate_ejs,
-    }
 }
 
 #[tauri::command]
@@ -222,6 +149,7 @@ pub async fn compile_chat_context_preview(
 
     let compiled = app_state
         .services
+        .runtime
         .context_compiler_service
         .compile_chat_context(into_compile_request(dto, true))
         .await
@@ -233,6 +161,7 @@ pub async fn compile_chat_context_preview(
         ))?;
     let request = app_state
         .services
+        .providers
         .chat_completion_service
         .preview_request(request_dto)
         .await?;
@@ -244,13 +173,17 @@ pub async fn compile_chat_context_preview(
 
 #[tauri::command]
 pub async fn compile_chat_context(
-    dto: CompileChatContextDto,
+    mut dto: CompileChatContextDto,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<CompileChatContextResultDto, CommandError> {
     log_command("compile_chat_context");
     let preview = dto.read_only_preview;
+    let resolved_scopes =
+        resolve_compile_identities_and_locks(&mut dto, preview, &app_state).await?;
+    let stable_chat_id = resolved_scopes.stable_chat_id;
     let compiled = app_state
         .services
+        .runtime
         .context_compiler_service
         .compile_chat_context(into_compile_request(dto, preview))
         .await?;
@@ -269,22 +202,13 @@ pub async fn compile_chat_context(
             })
         })
         .collect();
-    let committed = if preview {
-        None
-    } else {
-        app_state
-            .services
-            .chat_state_service
-            .commit_compiled_context_state(
-                compiled.state_binding.clone(),
-                &compiled.effective_state,
-                compiled.next_variables.clone(),
-                compiled.next_scene_working_set.clone(),
-                compiled.next_global_variables.clone(),
-            )
-            .await?
-    };
-    let state = committed.as_ref().unwrap_or(&compiled.effective_state);
+    let (committed, committed_scopes) =
+        commit_compiled_context_state_and_scopes(&app_state, &stable_chat_id, preview, &compiled)
+            .await?;
+    let state = committed
+        .state
+        .as_ref()
+        .unwrap_or(&compiled.effective_state);
     Ok(CompileChatContextResultDto {
         messages,
         cache_scope: compiled.cache_scope,
@@ -293,11 +217,16 @@ pub async fn compile_chat_context(
         provenance: compiled.provenance,
         world_info_activation: entries,
         effective_state_id: (!state.state_id.is_empty()).then_some(state.state_id.clone()),
-        state_changed: committed.is_some()
-            || (!preview && compiled.next_global_variables.is_some()),
+        state_changed: committed.state.is_some()
+            || committed.settings_revision_transition.is_some()
+            || !committed_scopes.is_empty(),
         next_variables: compiled.next_variables,
-        next_global_variables: compiled.next_global_variables,
+        next_global_variables: committed
+            .global_variables
+            .or(compiled.next_global_variables),
+        settings_revision_transition: committed.settings_revision_transition,
         next_scene_working_set: serde_json::to_value(compiled.next_scene_working_set)
             .map_err(|e| tt_application::errors::ApplicationError::InternalError(e.to_string()))?,
+        committed_scopes,
     })
 }

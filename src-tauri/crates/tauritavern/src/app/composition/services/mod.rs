@@ -7,10 +7,14 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
-use crate::app::{AppServices, StartupProfile};
+use crate::app::{
+    AppServices, LibraryServices, PlatformServices, ProviderServices, RuntimeServices,
+    StartupProfile, SyncServices,
+};
 use tt_adapter_external_import::{HttpExternalImportDownloader, SiteImportContentResolver};
 use tt_adapter_mcp::RmcpMcpGateway;
 use tt_adapter_prompt_template::QuickJsPromptTemplateEvaluator;
+use tt_adapter_provider_http::ProviderWirePayloadBuilder;
 use tt_adapter_storage_core::file_system::DataDirectory;
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_userdata::PngCharacterCardEmbedder;
@@ -37,7 +41,6 @@ use tt_application::services::external_import_service::ImportSourceAccessService
 use tt_application::services::generation_runtime::GenerationRuntime;
 use tt_application::services::group_chat_service::GroupChatService;
 use tt_application::services::group_service::GroupService;
-use tt_application::services::horde_service::HordeService;
 use tt_application::services::image_metadata_service::ImageMetadataService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
@@ -46,12 +49,12 @@ use tt_application::services::prompt_template_service::PromptTemplateService;
 use tt_application::services::provider_metadata_service::ProviderMetadataService;
 use tt_application::services::quick_reply_service::QuickReplyService;
 use tt_application::services::regex_service::RegexService;
+use tt_application::services::script_service::ScriptService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::{HttpClientPoolRuntime, SettingsService};
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
-use tt_application::services::stable_diffusion_service::StableDiffusionService;
 use tt_application::services::tavern_helper_service::TavernHelperService;
 use tt_application::services::text_completion_service::TextCompletionService;
 use tt_application::services::theme_service::ThemeService;
@@ -122,7 +125,15 @@ pub(super) async fn build(
         repositories.image_metadata_repository.clone(),
     ));
     let theme_service = Arc::new(ThemeService::new(repositories.theme_repository.clone()));
-    let preset_service = Arc::new(PresetService::new(repositories.preset_repository.clone()));
+    let script_service = Arc::new(ScriptService::new(
+        repositories.script_repository.clone(),
+        repositories.character_repository.clone(),
+        repositories.preset_repository.clone(),
+    ));
+    let preset_service = Arc::new(
+        PresetService::new(repositories.preset_repository.clone())
+            .with_script_service(script_service.clone()),
+    );
     let quick_reply_service = Arc::new(QuickReplyService::new(
         repositories.quick_reply_repository.clone(),
     ));
@@ -158,6 +169,7 @@ pub(super) async fn build(
     ));
     let chat_completion_service = Arc::new(ChatCompletionService::new(
         repositories.chat_completion_repository.clone(),
+        Arc::new(ProviderWirePayloadBuilder),
         repositories.secret_repository.clone(),
         repositories.settings_repository.clone(),
         repositories.prompt_cache_repository.clone(),
@@ -166,12 +178,6 @@ pub(super) async fn build(
     ));
     let text_completion_service = Arc::new(TextCompletionService::new(
         repositories.text_completion_repository.clone(),
-        repositories.secret_repository.clone(),
-        generation_runtime.clone(),
-        ios_policy.clone(),
-    ));
-    let horde_service = Arc::new(HordeService::new(
-        repositories.horde_repository.clone(),
         repositories.secret_repository.clone(),
         generation_runtime.clone(),
         ios_policy.clone(),
@@ -237,7 +243,6 @@ pub(super) async fn build(
         repositories.world_info_repository.clone(),
         repositories.worldinfo_vector_repository.clone(),
         embedding_service,
-        database_service.clone(),
         tokenization_service.clone(),
     ));
     let regex_service = Arc::new(RegexService::new(
@@ -245,14 +250,20 @@ pub(super) async fn build(
         repositories.character_repository.clone(),
         repositories.preset_repository.clone(),
     ));
-    let prompt_template_service = Arc::new(PromptTemplateService::new(
-        Arc::new(QuickJsPromptTemplateEvaluator::new()),
-        chat_state_service.clone(),
-        repositories.world_info_repository.clone(),
-        repositories.character_repository.clone(),
-        repositories.chat_repository.clone(),
-        repositories.group_chat_repository.clone(),
-    ));
+    let prompt_template_service = Arc::new(
+        PromptTemplateService::new(
+            Arc::new(QuickJsPromptTemplateEvaluator::new()),
+            chat_state_service.clone(),
+            repositories.world_info_repository.clone(),
+            repositories.character_repository.clone(),
+            repositories.chat_repository.clone(),
+            repositories.group_chat_repository.clone(),
+        )
+        .with_context_repositories(
+            repositories.preset_repository.clone(),
+            repositories.settings_repository.clone(),
+        ),
+    );
     let context_compiler_service = Arc::new(ContextCompilerService::new(
         world_info_engine_service.clone(),
         chat_state_service.clone(),
@@ -283,10 +294,6 @@ pub(super) async fn build(
             extension_tools: environment.agent_extension_tools.clone(),
         },
     );
-    let stable_diffusion_service = Arc::new(StableDiffusionService::new(
-        repositories.stable_diffusion_repository.clone(),
-        repositories.secret_repository.clone(),
-    ));
     let translate_service = Arc::new(TranslateService::new(
         repositories.translate_repository.clone(),
         repositories.secret_repository.clone(),
@@ -321,6 +328,8 @@ pub(super) async fn build(
         chat_commit_service.clone(),
         repositories.character_repository.clone(),
         repositories.preset_repository.clone(),
+        repositories.script_repository.clone(),
+        repositories.settings_repository.clone(),
         regex_service,
         context_compiler_service.clone(),
         chat_completion_service.clone(),
@@ -333,13 +342,16 @@ pub(super) async fn build(
         agent_services.agent_workspace_lifecycle_service.clone(),
         chat_history_coordinator.clone(),
     ));
-    let character_service = Arc::new(CharacterService::new(
-        repositories.character_repository.clone(),
-        repositories.chat_repository.clone(),
-        repositories.world_info_repository.clone(),
-        agent_services.agent_workspace_lifecycle_service.clone(),
-        chat_history_coordinator.clone(),
-    ));
+    let character_service = Arc::new(
+        CharacterService::new(
+            repositories.character_repository.clone(),
+            repositories.chat_repository.clone(),
+            repositories.world_info_repository.clone(),
+            agent_services.agent_workspace_lifecycle_service.clone(),
+            chat_history_coordinator.clone(),
+        )
+        .with_script_service(script_service.clone()),
+    );
     let chat_service = Arc::new(ChatService::new(
         repositories.chat_repository.clone(),
         agent_services.agent_workspace_lifecycle_service.clone(),
@@ -347,7 +359,7 @@ pub(super) async fn build(
     ));
     let group_chat_service = Arc::new(GroupChatService::new(
         repositories.group_chat_repository.clone(),
-        agent_services.agent_workspace_lifecycle_service,
+        agent_services.agent_workspace_lifecycle_service.clone(),
         chat_history_coordinator.clone(),
     ));
     let secret_service = Arc::new(SecretService::new(
@@ -385,60 +397,70 @@ pub(super) async fn build(
     );
 
     Ok(AppServices {
-        character_service,
-        chat_service,
-        group_chat_service,
-        chat_history_coordinator,
-        chat_commit_service,
-        settings_service,
-        secret_service,
-        skill_service,
-        sprite_service,
-        content_service,
-        asset_service,
-        extension_service,
-        extension_store_service,
-        avatar_service,
-        group_service,
-        background_service,
-        image_metadata_service,
-        theme_service,
-        preset_service,
-        quick_reply_service,
-        agent_profile_service: agent_services.agent_profile_service,
-        agent_profile_diagnostic_service: agent_services.agent_profile_diagnostic_service,
-        agent_run_history_service: agent_services.agent_run_history_service,
-        agent_run_retention_automation_service: agent_services
-            .agent_run_retention_automation_service,
-        agent_runtime_service: agent_services.agent_runtime_service,
-        chat_state_service,
-        context_compiler_service,
-        prompt_template_service,
-        tavern_helper_service,
-        world_info_engine_service,
-        generation_runtime,
-        chat_completion_service,
-        text_completion_service,
-        horde_service,
-        llm_connection_service,
-        user_endpoint_access_service,
-        import_source_access_service,
-        mcp_service,
-        provider_metadata_service,
-        searxng_search_service,
-        cors_proxy_service,
-        vector_service,
-        tokenization_service,
-        stable_diffusion_service,
-        translate_service,
-        tts_service,
-        world_info_service,
-        lan_sync_service: sync_services.lan_sync_service,
-        tt_sync_service: sync_services.tt_sync_service,
-        sync_automation_service: sync_services.sync_automation_service,
-        data_archive_service,
-        database_service,
-        update_service,
-        sqlite_library: repositories.sqlite_library,
+        library: LibraryServices {
+            character_service,
+            chat_service,
+            group_chat_service,
+            chat_history_coordinator,
+            chat_commit_service,
+            settings_service,
+            secret_service,
+            skill_service,
+            sprite_service,
+            content_service,
+            asset_service,
+            extension_service,
+            extension_store_service,
+            avatar_service,
+            group_service,
+            background_service,
+            image_metadata_service,
+            theme_service,
+            preset_service,
+            quick_reply_service,
+            world_info_service,
+            script_service,
+        },
+        runtime: RuntimeServices {
+            agent_profile_service: agent_services.agent_profile_service,
+            agent_profile_diagnostic_service: agent_services.agent_profile_diagnostic_service,
+            agent_run_history_service: agent_services.agent_run_history_service,
+            agent_run_retention_automation_service: agent_services
+                .agent_run_retention_automation_service,
+            agent_runtime_service: agent_services.agent_runtime_service,
+            agent_workspace_lifecycle_service: agent_services.agent_workspace_lifecycle_service,
+            chat_state_service,
+            context_compiler_service,
+            prompt_template_service,
+            tavern_helper_service,
+            world_info_engine_service,
+            generation_runtime,
+            mcp_service,
+            vector_service,
+            tokenization_service,
+        },
+        providers: ProviderServices {
+            chat_completion_service,
+            text_completion_service,
+            llm_connection_service,
+            provider_metadata_service,
+            searxng_search_service,
+            cors_proxy_service,
+            translate_service,
+            tts_service,
+        },
+        sync: SyncServices {
+            lan_sync_service: sync_services.lan_sync_service,
+            tt_sync_service: sync_services.tt_sync_service,
+            sync_automation_service: sync_services.sync_automation_service,
+            data_archive_service,
+        },
+        platform: PlatformServices {
+            user_endpoint_access_service,
+            import_source_access_service,
+            database_service,
+            update_service,
+            sqlite_library: repositories.sqlite_library,
+        },
     })
 }

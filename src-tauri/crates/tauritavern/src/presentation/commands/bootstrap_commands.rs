@@ -18,6 +18,7 @@ pub async fn get_bootstrap_metadata(
     let characters_fut = async {
         app_state
             .services
+            .library
             .character_service
             .get_all_characters(true)
             .await
@@ -29,6 +30,7 @@ pub async fn get_bootstrap_metadata(
     let groups_fut = async {
         app_state
             .services
+            .library
             .group_service
             .get_all_groups()
             .await
@@ -40,6 +42,7 @@ pub async fn get_bootstrap_metadata(
     let avatars_fut = async {
         app_state
             .services
+            .library
             .avatar_service
             .get_avatars()
             .await
@@ -51,6 +54,7 @@ pub async fn get_bootstrap_metadata(
     let secret_state_fut = async {
         app_state
             .services
+            .library
             .secret_service
             .read_secret_state()
             .await

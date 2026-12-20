@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::observability::PromptProvenanceDto;
+use crate::prompt_template::CommittedScopeUpdateDto;
 use serde_json::{Map, Value};
+use tt_domain::models::settings::revision::SettingsRevisionTransition;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,5 +51,9 @@ pub struct CompileChatContextResultDto {
     pub state_changed: bool,
     pub next_variables: Map<String, Value>,
     pub next_global_variables: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_revision_transition: Option<SettingsRevisionTransition>,
     pub next_scene_working_set: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_scopes: Vec<CommittedScopeUpdateDto>,
 }

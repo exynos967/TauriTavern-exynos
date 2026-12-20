@@ -1,30 +1,41 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
 use tt_domain::errors::DomainError;
 use tt_ports::repositories::vector_repository::{
-    VectorMatch, VectorRecord, VectorRepository, VectorScope,
+    VectorMatch, VectorMetadata, VectorRecord, VectorRepository, VectorScope,
 };
 
-const METADATA: TableDefinition<&str, &[u8]> = TableDefinition::new("metadata_v1");
-const VECTORS: TableDefinition<&str, &[u8]> = TableDefinition::new("vectors_v1");
-const SCOPES: TableDefinition<&str, u32> = TableDefinition::new("scopes_v1");
-const DEFAULT_REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Default namespace used by standalone [`RedbVectorRepository`] instances.
+pub const DEFAULT_VECTOR_NAMESPACE: &str = "default";
 
-pub struct RedbVectorRepository {
+const LEGACY_METADATA_V1: TableDefinition<&str, &[u8]> = TableDefinition::new("metadata_v1");
+const LEGACY_VECTORS_V1: TableDefinition<&str, &[u8]> = TableDefinition::new("vectors_v1");
+
+const METADATA_V2: TableDefinition<&str, &[u8]> = TableDefinition::new("metadata_v2");
+const VECTORS_V2: TableDefinition<&str, &[u8]> = TableDefinition::new("vectors_v2");
+const META_V2: TableDefinition<&str, &[u8]> = TableDefinition::new("meta_v2");
+
+const IN_PLACE_V1_MIGRATED_KEY: &str = "in_place_v1_migrated";
+const DEFAULT_REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const LEGACY_MIGRATION_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Shared single-file `redb` vector store supporting multiple strictly isolated logical
+/// namespaces (e.g. `"st_vectors"` and `"worldinfo"`) and dimension-partitioned indexes.
+pub struct RedbVectorStore {
     database_path: PathBuf,
     cache_size_bytes: usize,
     database: OnceCell<Arc<Database>>,
 }
 
-impl RedbVectorRepository {
+impl RedbVectorStore {
     pub fn new(database_path: PathBuf) -> Self {
         Self::with_cache_size(database_path, DEFAULT_REDB_CACHE_BYTES)
     }
@@ -35,6 +46,95 @@ impl RedbVectorRepository {
             cache_size_bytes,
             database: OnceCell::new(),
         }
+    }
+
+    pub fn database_path(&self) -> &Path {
+        &self.database_path
+    }
+
+    /// Creates a lightweight namespace-scoped [`VectorRepository`] handle sharing this store's
+    /// single underlying `redb` database file.
+    pub fn namespaced(
+        self: &Arc<Self>,
+        namespace: impl Into<String>,
+    ) -> NamespacedRedbVectorRepository {
+        NamespacedRedbVectorRepository::new(Arc::clone(self), namespace)
+    }
+
+    /// Idempotently imports all valid v1 records (`metadata_v1` + `vectors_v1`) from a legacy
+    /// `.redb` file (e.g. `tauritavern-v1.redb` or `worldinfo-v1.redb`) into `target_namespace`
+    /// inside this unified store.
+    ///
+    /// Existing v2 records under the same partitioned key are never overwritten, a missing
+    /// `legacy_path` cleanly returns `Ok(0)`, and a one-time completion marker is recorded in
+    /// `meta_v2` atomically so later `purge_all` calls never resurrect legacy records on restart.
+    pub async fn migrate_legacy_redb_file(
+        &self,
+        legacy_path: &Path,
+        target_namespace: &str,
+    ) -> Result<usize, DomainError> {
+        let namespace = validate_namespace(target_namespace)?.to_owned();
+        if !legacy_path.is_file() {
+            return Ok(0);
+        }
+
+        let legacy_path = legacy_path.to_path_buf();
+        let store_path = self.database_path.clone();
+        let file_name = legacy_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("legacy")
+            .to_owned();
+        let marker_key = format!("legacy_file_migrated:{namespace}:{file_name}");
+        let suppressed_key = legacy_migration_suppressed_key(&namespace);
+        let database = self.database().await?;
+
+        tokio::task::spawn_blocking(move || {
+            {
+                let read_tx = database
+                    .begin_read()
+                    .map_err(|error| storage_error("read legacy vector migration marker", error))?;
+                let meta = read_tx
+                    .open_table(META_V2)
+                    .map_err(|error| storage_error("open meta_v2 for migration check", error))?;
+                if meta
+                    .get(marker_key.as_str())
+                    .map_err(|error| storage_error("check legacy vector migration marker", error))?
+                    .is_some()
+                    || meta
+                        .get(suppressed_key.as_str())
+                        .map_err(|error| {
+                            storage_error("check legacy vector suppression marker", error)
+                        })?
+                        .is_some()
+                {
+                    return Ok(0);
+                }
+            }
+
+            let entries = if paths_refer_to_same_file(&legacy_path, &store_path) {
+                read_legacy_v1_entries_from_db(database.as_ref(), &namespace)?
+            } else {
+                let legacy_db = Database::builder()
+                    .set_cache_size(LEGACY_MIGRATION_CACHE_BYTES)
+                    .open_read_only(&legacy_path)
+                    .map_err(|error| {
+                        storage_error("open legacy vector database for migration", error)
+                    })?;
+                read_legacy_v1_entries_from_db(&legacy_db, &namespace)?
+            };
+
+            insert_v2_entries_if_absent_with_marker(
+                database.as_ref(),
+                entries,
+                Some(marker_key.as_str()),
+                Some(suppressed_key.as_str()),
+            )
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Legacy vector migration task failed: {error}"))
+        })?
     }
 
     async fn database(&self) -> Result<Arc<Database>, DomainError> {
@@ -53,23 +153,54 @@ impl RedbVectorRepository {
                         .set_cache_size(cache_size_bytes)
                         .create(&database_path)
                         .map_err(|error| storage_error("open vector database", error))?;
-                    let transaction = database
-                        .begin_write()
-                        .map_err(|error| storage_error("initialize vector database", error))?;
-                    {
-                        transaction
-                            .open_table(METADATA)
-                            .map_err(|error| storage_error("initialize metadata table", error))?;
-                        transaction
-                            .open_table(VECTORS)
-                            .map_err(|error| storage_error("initialize vector table", error))?;
-                        transaction
-                            .open_table(SCOPES)
-                            .map_err(|error| storage_error("initialize scope table", error))?;
+
+                    let needs_in_place_migration = {
+                        let write_tx = database
+                            .begin_write()
+                            .map_err(|error| storage_error("initialize vector database", error))?;
+                        let migrated = {
+                            write_tx.open_table(METADATA_V2).map_err(|error| {
+                                storage_error("initialize metadata_v2 table", error)
+                            })?;
+                            write_tx.open_table(VECTORS_V2).map_err(|error| {
+                                storage_error("initialize vectors_v2 table", error)
+                            })?;
+                            let meta = write_tx.open_table(META_V2).map_err(|error| {
+                                storage_error("initialize meta_v2 table", error)
+                            })?;
+                            meta.get(IN_PLACE_V1_MIGRATED_KEY)
+                                .map_err(|error| storage_error("read vector schema meta", error))?
+                                .is_some()
+                        };
+                        write_tx.commit().map_err(|error| {
+                            storage_error("commit vector database schema", error)
+                        })?;
+                        !migrated
+                    };
+
+                    if needs_in_place_migration {
+                        let legacy_entries =
+                            read_legacy_v1_entries_from_db(&database, DEFAULT_VECTOR_NAMESPACE)?;
+                        if !legacy_entries.is_empty() {
+                            insert_v2_entries_if_absent(&database, legacy_entries)?;
+                        }
+                        let write_tx = database.begin_write().map_err(|error| {
+                            storage_error("record in-place vector migration marker", error)
+                        })?;
+                        {
+                            let mut meta = write_tx
+                                .open_table(META_V2)
+                                .map_err(|error| storage_error("open meta_v2 table", error))?;
+                            meta.insert(IN_PLACE_V1_MIGRATED_KEY, b"1".as_slice())
+                                .map_err(|error| {
+                                    storage_error("store in-place vector migration marker", error)
+                                })?;
+                        }
+                        write_tx.commit().map_err(|error| {
+                            storage_error("commit in-place vector migration marker", error)
+                        })?;
                     }
-                    transaction
-                        .commit()
-                        .map_err(|error| storage_error("commit vector database schema", error))?;
+
                     Ok(Arc::new(database))
                 })
                 .await
@@ -97,35 +228,84 @@ impl RedbVectorRepository {
     }
 }
 
-#[async_trait]
-impl VectorRepository for RedbVectorRepository {
-    async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
-        let prefix = scope_prefix(scope);
-        self.run_blocking(move |database| {
-            let transaction = database
-                .begin_read()
-                .map_err(|error| storage_error("read vector hashes", error))?;
-            let table = transaction
-                .open_table(METADATA)
-                .map_err(|error| storage_error("open vector metadata", error))?;
+/// Namespace-scoped [`VectorRepository`] backed by a shared [`RedbVectorStore`].
+///
+/// Keys are partitioned strictly by `(namespace, collection_id, source+profile, dimension, item_id)`
+/// so multiple logical stores (e.g. `"st_vectors"` and `"worldinfo"`) and multiple embedding
+/// dimensions coexist in a single `.redb` file without collision or cross-namespace wipes.
+pub struct NamespacedRedbVectorRepository {
+    store: Arc<RedbVectorStore>,
+    namespace: String,
+}
 
-            let mut hashes = Vec::new();
-            let end = prefix_end(&prefix);
-            for entry in table
-                .range(prefix.as_str()..end.as_str())
-                .map_err(|error| storage_error("scan vector metadata", error))?
-            {
-                let (_, value) =
-                    entry.map_err(|error| storage_error("read vector metadata", error))?;
-                let metadata = serde_json::from_slice::<
-                    tt_ports::repositories::vector_repository::VectorMetadata,
-                >(value.value())
-                .map_err(|error| storage_error("decode vector metadata", error))?;
-                hashes.push(metadata.hash);
-            }
-            Ok(hashes)
-        })
-        .await
+impl NamespacedRedbVectorRepository {
+    pub fn new(store: Arc<RedbVectorStore>, namespace: impl Into<String>) -> Self {
+        Self {
+            store,
+            namespace: namespace.into(),
+        }
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn store(&self) -> &Arc<RedbVectorStore> {
+        &self.store
+    }
+
+    async fn list_hashes_with_prefix(&self, prefix: String) -> Result<Vec<i64>, DomainError> {
+        self.store
+            .run_blocking(move |database| {
+                let transaction = database
+                    .begin_read()
+                    .map_err(|error| storage_error("read vector hashes", error))?;
+                let table = transaction
+                    .open_table(METADATA_V2)
+                    .map_err(|error| storage_error("open vector metadata", error))?;
+
+                let mut hashes = Vec::new();
+                let end = prefix_end(&prefix);
+                for entry in table
+                    .range(prefix.as_str()..end.as_str())
+                    .map_err(|error| storage_error("scan vector metadata", error))?
+                {
+                    let (_, value) =
+                        entry.map_err(|error| storage_error("read vector metadata", error))?;
+                    let metadata = serde_json::from_slice::<VectorMetadata>(value.value())
+                        .map_err(|error| storage_error("decode vector metadata", error))?;
+                    hashes.push(metadata.hash);
+                }
+                Ok(hashes)
+            })
+            .await
+    }
+}
+
+#[async_trait]
+impl VectorRepository for NamespacedRedbVectorRepository {
+    async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+        let namespace = validate_namespace(&self.namespace)?;
+        let prefix = scope_prefix(namespace, scope);
+        self.list_hashes_with_prefix(prefix).await
+    }
+
+    async fn list_hashes_for_dimension(
+        &self,
+        scope: &VectorScope,
+        dimension: usize,
+    ) -> Result<Vec<i64>, DomainError> {
+        let namespace = validate_namespace(&self.namespace)?;
+        if dimension == 0 {
+            return Err(DomainError::InvalidData(
+                "Embedding dimension must not be zero".to_string(),
+            ));
+        }
+        let dimension = u32::try_from(dimension).map_err(|_| {
+            DomainError::InvalidData("Embedding dimension is too large".to_string())
+        })?;
+        let prefix = dimension_prefix(namespace, scope, dimension);
+        self.list_hashes_with_prefix(prefix).await
     }
 
     async fn upsert(
@@ -133,112 +313,95 @@ impl VectorRepository for RedbVectorRepository {
         scope: &VectorScope,
         records: Vec<VectorRecord>,
     ) -> Result<(), DomainError> {
+        let namespace = validate_namespace(&self.namespace)?;
         if records.is_empty() {
             return Ok(());
         }
 
         let dimension = validate_records(&records)?;
-        let prefix = scope_prefix(scope);
-        self.run_blocking(move |database| {
-            let transaction = database
-                .begin_write()
-                .map_err(|error| storage_error("begin vector upsert", error))?;
-            {
-                let mut scopes = transaction
-                    .open_table(SCOPES)
-                    .map_err(|error| storage_error("open vector scopes", error))?;
-                if let Some(stored) = scopes
-                    .get(prefix.as_str())
-                    .map_err(|error| storage_error("read vector dimension", error))?
+        let prefix = dimension_prefix(namespace, scope, dimension);
+        self.store
+            .run_blocking(move |database| {
+                let transaction = database
+                    .begin_write()
+                    .map_err(|error| storage_error("begin vector upsert", error))?;
                 {
-                    if stored.value() != dimension {
-                        return Err(DomainError::Conflict(format!(
-                            "Embedding dimension changed for the selected vector source: stored {}, received {dimension}",
-                            stored.value()
-                        )));
+                    let mut metadata_table = transaction
+                        .open_table(METADATA_V2)
+                        .map_err(|error| storage_error("open vector metadata", error))?;
+                    let mut vector_table = transaction
+                        .open_table(VECTORS_V2)
+                        .map_err(|error| storage_error("open vector values", error))?;
+
+                    for record in records {
+                        let key = format!("{}{}", prefix, item_id(&record));
+                        let metadata = serde_json::to_vec(&record.metadata)
+                            .map_err(|error| storage_error("encode vector metadata", error))?;
+                        let embedding = encode_embedding(&record.embedding);
+                        metadata_table
+                            .insert(key.as_str(), metadata.as_slice())
+                            .map_err(|error| storage_error("store vector metadata", error))?;
+                        vector_table
+                            .insert(key.as_str(), embedding.as_slice())
+                            .map_err(|error| storage_error("store vector value", error))?;
                     }
-                } else {
-                    scopes
-                        .insert(prefix.as_str(), dimension)
-                        .map_err(|error| storage_error("store vector dimension", error))?;
                 }
-
-                let mut metadata_table = transaction
-                    .open_table(METADATA)
-                    .map_err(|error| storage_error("open vector metadata", error))?;
-                let mut vector_table = transaction
-                    .open_table(VECTORS)
-                    .map_err(|error| storage_error("open vector values", error))?;
-
-                for record in records {
-                    let key = format!("{}{}", prefix, item_id(&record));
-                    let metadata = serde_json::to_vec(&record.metadata)
-                        .map_err(|error| storage_error("encode vector metadata", error))?;
-                    let embedding = encode_embedding(&record.embedding);
-                    metadata_table
-                        .insert(key.as_str(), metadata.as_slice())
-                        .map_err(|error| storage_error("store vector metadata", error))?;
-                    vector_table
-                        .insert(key.as_str(), embedding.as_slice())
-                        .map_err(|error| storage_error("store vector value", error))?;
-                }
-            }
-            transaction
-                .commit()
-                .map_err(|error| storage_error("commit vector upsert", error))
-        })
-        .await
+                transaction
+                    .commit()
+                    .map_err(|error| storage_error("commit vector upsert", error))
+            })
+            .await
     }
 
     async fn delete_hashes(&self, scope: &VectorScope, hashes: &[i64]) -> Result<(), DomainError> {
+        let namespace = validate_namespace(&self.namespace)?;
         if hashes.is_empty() {
             return Ok(());
         }
 
-        let prefix = scope_prefix(scope);
+        let prefix = scope_prefix(namespace, scope);
         let hashes = hashes.iter().copied().collect::<HashSet<_>>();
-        self.run_blocking(move |database| {
-            let transaction = database
-                .begin_write()
-                .map_err(|error| storage_error("begin vector delete", error))?;
-            {
-                let mut metadata_table = transaction
-                    .open_table(METADATA)
-                    .map_err(|error| storage_error("open vector metadata", error))?;
-                let end = prefix_end(&prefix);
-                let keys = metadata_table
-                    .range(prefix.as_str()..end.as_str())
-                    .map_err(|error| storage_error("scan vector metadata", error))?
-                    .map(|entry| {
-                        let (key, value) =
-                            entry.map_err(|error| storage_error("read vector metadata", error))?;
-                        let metadata = serde_json::from_slice::<
-                            tt_ports::repositories::vector_repository::VectorMetadata,
-                        >(value.value())
-                        .map_err(|error| storage_error("decode vector metadata", error))?;
-                        Ok((key.value().to_string(), metadata.hash))
-                    })
-                    .collect::<Result<Vec<_>, DomainError>>()?;
+        self.store
+            .run_blocking(move |database| {
+                let transaction = database
+                    .begin_write()
+                    .map_err(|error| storage_error("begin vector delete", error))?;
+                {
+                    let mut metadata_table = transaction
+                        .open_table(METADATA_V2)
+                        .map_err(|error| storage_error("open vector metadata", error))?;
+                    let end = prefix_end(&prefix);
+                    let keys = metadata_table
+                        .range(prefix.as_str()..end.as_str())
+                        .map_err(|error| storage_error("scan vector metadata", error))?
+                        .map(|entry| {
+                            let (key, value) = entry
+                                .map_err(|error| storage_error("read vector metadata", error))?;
+                            let metadata = serde_json::from_slice::<VectorMetadata>(value.value())
+                                .map_err(|error| storage_error("decode vector metadata", error))?;
+                            Ok((key.value().to_string(), metadata.hash))
+                        })
+                        .collect::<Result<Vec<_>, DomainError>>()?;
 
-                let mut vector_table = transaction
-                    .open_table(VECTORS)
-                    .map_err(|error| storage_error("open vector values", error))?;
-                for (key, hash) in keys {
-                    if hashes.contains(&hash) {
-                        metadata_table
-                            .remove(key.as_str())
-                            .map_err(|error| storage_error("delete vector metadata", error))?;
-                        vector_table
-                            .remove(key.as_str())
-                            .map_err(|error| storage_error("delete vector value", error))?;
+                    let mut vector_table = transaction
+                        .open_table(VECTORS_V2)
+                        .map_err(|error| storage_error("open vector values", error))?;
+                    for (key, hash) in keys {
+                        if hashes.contains(&hash) {
+                            metadata_table
+                                .remove(key.as_str())
+                                .map_err(|error| storage_error("delete vector metadata", error))?;
+                            vector_table
+                                .remove(key.as_str())
+                                .map_err(|error| storage_error("delete vector value", error))?;
+                        }
                     }
                 }
-            }
-            transaction
-                .commit()
-                .map_err(|error| storage_error("commit vector delete", error))
-        })
-        .await
+                transaction
+                    .commit()
+                    .map_err(|error| storage_error("commit vector delete", error))
+            })
+            .await
     }
 
     async fn query(
@@ -247,152 +410,388 @@ impl VectorRepository for RedbVectorRepository {
         embedding: Vec<f32>,
         limit: usize,
     ) -> Result<Vec<VectorMatch>, DomainError> {
+        let namespace = validate_namespace(&self.namespace)?;
         validate_embedding(&embedding)?;
-        let prefix = scope_prefix(scope);
-        self.run_blocking(move |database| {
-            let transaction = database
-                .begin_read()
-                .map_err(|error| storage_error("begin vector query", error))?;
-            let scopes = transaction
-                .open_table(SCOPES)
-                .map_err(|error| storage_error("open vector scopes", error))?;
-            let Some(stored_dimension) = scopes
-                .get(prefix.as_str())
-                .map_err(|error| storage_error("read vector dimension", error))?
-            else {
-                return Ok(Vec::new());
-            };
-            if stored_dimension.value() as usize != embedding.len() {
-                return Err(DomainError::Conflict(format!(
-                    "Embedding dimension changed for the selected vector source: stored {}, received {}",
-                    stored_dimension.value(),
-                    embedding.len()
-                )));
-            }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let dimension = u32::try_from(embedding.len()).map_err(|_| {
+            DomainError::InvalidData("Embedding dimension is too large".to_string())
+        })?;
+        let prefix = dimension_prefix(namespace, scope, dimension);
 
-            if limit == 0 {
-                return Ok(Vec::new());
-            }
+        self.store
+            .run_blocking(move |database| {
+                let transaction = database
+                    .begin_read()
+                    .map_err(|error| storage_error("begin vector query", error))?;
+                let vectors = transaction
+                    .open_table(VECTORS_V2)
+                    .map_err(|error| storage_error("open vector values", error))?;
 
-            let vectors = transaction
-                .open_table(VECTORS)
-                .map_err(|error| storage_error("open vector values", error))?;
-            let mut top_k: BinaryHeap<Reverse<ScoredKey>> =
-                BinaryHeap::with_capacity(limit.min(1024) + 1);
-            let end = prefix_end(&prefix);
-            for entry in vectors
-                .range(prefix.as_str()..end.as_str())
-                .map_err(|error| storage_error("scan vector values", error))?
-            {
-                let (key, value) =
-                    entry.map_err(|error| storage_error("read vector value", error))?;
-                let score = dot_product_encoded_embedding(value.value(), &embedding, key.value())?;
-                if top_k.len() < limit {
-                    top_k.push(Reverse(ScoredKey {
-                        score,
-                        key: key.value().to_string(),
-                    }));
-                } else if let Some(Reverse(lowest)) = top_k.peek()
-                    && score.total_cmp(&lowest.score) == Ordering::Greater
+                let mut top_k: BinaryHeap<Reverse<ScoredKey>> =
+                    BinaryHeap::with_capacity(limit.min(1024) + 1);
+                let end = prefix_end(&prefix);
+                for entry in vectors
+                    .range(prefix.as_str()..end.as_str())
+                    .map_err(|error| storage_error("scan vector values", error))?
                 {
-                    top_k.pop();
-                    top_k.push(Reverse(ScoredKey {
-                        score,
-                        key: key.value().to_string(),
-                    }));
+                    let (key, value) =
+                        entry.map_err(|error| storage_error("read vector value", error))?;
+                    let score =
+                        dot_product_encoded_embedding(value.value(), &embedding, key.value())?;
+                    if top_k.len() < limit {
+                        top_k.push(Reverse(ScoredKey {
+                            score,
+                            key: key.value().to_string(),
+                        }));
+                    } else if let Some(Reverse(lowest)) = top_k.peek()
+                        && score.total_cmp(&lowest.score) == Ordering::Greater
+                    {
+                        top_k.pop();
+                        top_k.push(Reverse(ScoredKey {
+                            score,
+                            key: key.value().to_string(),
+                        }));
+                    }
                 }
-            }
 
-            let mut scored: Vec<ScoredKey> = top_k.into_iter().map(|Reverse(item)| item).collect();
-            scored.sort_by(|left, right| right.score.total_cmp(&left.score));
+                let mut scored: Vec<ScoredKey> =
+                    top_k.into_iter().map(|Reverse(item)| item).collect();
+                scored.sort_by(|left, right| right.score.total_cmp(&left.score));
 
-            let metadata = transaction
-                .open_table(METADATA)
-                .map_err(|error| storage_error("open vector metadata", error))?;
-            scored
-                .into_iter()
-                .map(|ScoredKey { key, score }| {
-                    let value = metadata
-                        .get(key.as_str())
-                        .map_err(|error| storage_error("read vector metadata", error))?
-                        .ok_or_else(|| {
-                            DomainError::InternalError(format!(
-                                "Vector index is missing metadata for key {key}"
-                            ))
-                        })?;
-                    let metadata = serde_json::from_slice(value.value())
-                        .map_err(|error| storage_error("decode vector metadata", error))?;
-                    Ok(VectorMatch { metadata, score })
-                })
-                .collect()
-        })
-        .await
+                let metadata = transaction
+                    .open_table(METADATA_V2)
+                    .map_err(|error| storage_error("open vector metadata", error))?;
+                scored
+                    .into_iter()
+                    .map(|ScoredKey { key, score }| {
+                        let value = metadata
+                            .get(key.as_str())
+                            .map_err(|error| storage_error("read vector metadata", error))?
+                            .ok_or_else(|| {
+                                DomainError::InternalError(format!(
+                                    "Vector index is missing metadata for key {key}"
+                                ))
+                            })?;
+                        let metadata = serde_json::from_slice(value.value())
+                            .map_err(|error| storage_error("decode vector metadata", error))?;
+                        Ok(VectorMatch { metadata, score })
+                    })
+                    .collect()
+            })
+            .await
     }
 
     async fn purge_collection(&self, collection_id: &str) -> Result<(), DomainError> {
-        let prefix = collection_prefix(collection_id);
-        self.run_blocking(move |database| {
-            let transaction = database
-                .begin_write()
-                .map_err(|error| storage_error("begin vector collection purge", error))?;
-            {
-                let end = prefix_end(&prefix);
-                let mut metadata = transaction
-                    .open_table(METADATA)
-                    .map_err(|error| storage_error("open vector metadata", error))?;
-                metadata
-                    .retain_in(prefix.as_str()..end.as_str(), |_, _| false)
-                    .map_err(|error| storage_error("purge vector metadata", error))?;
+        let namespace = validate_namespace(&self.namespace)?;
+        let prefix = collection_prefix(namespace, collection_id);
+        self.store
+            .run_blocking(move |database| {
+                let transaction = database
+                    .begin_write()
+                    .map_err(|error| storage_error("begin vector collection purge", error))?;
+                {
+                    let end = prefix_end(&prefix);
+                    let mut metadata = transaction
+                        .open_table(METADATA_V2)
+                        .map_err(|error| storage_error("open vector metadata", error))?;
+                    metadata
+                        .retain_in(prefix.as_str()..end.as_str(), |_, _| false)
+                        .map_err(|error| storage_error("purge vector metadata", error))?;
 
-                let mut vectors = transaction
-                    .open_table(VECTORS)
-                    .map_err(|error| storage_error("open vector values", error))?;
-                vectors
-                    .retain_in(prefix.as_str()..end.as_str(), |_, _| false)
-                    .map_err(|error| storage_error("purge vector values", error))?;
-
-                let mut scopes = transaction
-                    .open_table(SCOPES)
-                    .map_err(|error| storage_error("open vector scopes", error))?;
-                scopes
-                    .retain_in(prefix.as_str()..end.as_str(), |_, _| false)
-                    .map_err(|error| storage_error("purge vector scopes", error))?;
-            }
-            transaction
-                .commit()
-                .map_err(|error| storage_error("commit vector collection purge", error))
-        })
-        .await
+                    let mut vectors = transaction
+                        .open_table(VECTORS_V2)
+                        .map_err(|error| storage_error("open vector values", error))?;
+                    vectors
+                        .retain_in(prefix.as_str()..end.as_str(), |_, _| false)
+                        .map_err(|error| storage_error("purge vector values", error))?;
+                }
+                transaction
+                    .commit()
+                    .map_err(|error| storage_error("commit vector collection purge", error))
+            })
+            .await
     }
 
     async fn purge_all(&self) -> Result<(), DomainError> {
-        self.run_blocking(move |database| {
-            let transaction = database
-                .begin_write()
-                .map_err(|error| storage_error("begin vector purge", error))?;
-            {
+        let namespace = validate_namespace(&self.namespace)?;
+        let prefix = namespace_prefix(namespace);
+        let suppressed_key = legacy_migration_suppressed_key(namespace);
+        self.store
+            .run_blocking(move |database| {
+                let transaction = database
+                    .begin_write()
+                    .map_err(|error| storage_error("begin vector purge", error))?;
+                {
+                    let end = prefix_end(&prefix);
+                    let mut metadata = transaction
+                        .open_table(METADATA_V2)
+                        .map_err(|error| storage_error("open vector metadata", error))?;
+                    metadata
+                        .retain_in(prefix.as_str()..end.as_str(), |_, _| false)
+                        .map_err(|error| storage_error("purge vector metadata", error))?;
+
+                    let mut vectors = transaction
+                        .open_table(VECTORS_V2)
+                        .map_err(|error| storage_error("open vector values", error))?;
+                    vectors
+                        .retain_in(prefix.as_str()..end.as_str(), |_, _| false)
+                        .map_err(|error| storage_error("purge vector values", error))?;
+
+                    let mut meta = transaction
+                        .open_table(META_V2)
+                        .map_err(|error| storage_error("open meta_v2 for purge marker", error))?;
+                    meta.insert(suppressed_key.as_str(), b"1".as_slice())
+                        .map_err(|error| {
+                            storage_error("store legacy vector suppression marker", error)
+                        })?;
+                }
                 transaction
-                    .open_table(METADATA)
-                    .map_err(|error| storage_error("open vector metadata", error))?
-                    .retain(|_, _| false)
-                    .map_err(|error| storage_error("purge vector metadata", error))?;
-                transaction
-                    .open_table(VECTORS)
-                    .map_err(|error| storage_error("open vector values", error))?
-                    .retain(|_, _| false)
-                    .map_err(|error| storage_error("purge vector values", error))?;
-                transaction
-                    .open_table(SCOPES)
-                    .map_err(|error| storage_error("open vector scopes", error))?
-                    .retain(|_, _| false)
-                    .map_err(|error| storage_error("purge vector scopes", error))?;
-            }
-            transaction
-                .commit()
-                .map_err(|error| storage_error("commit vector purge", error))
-        })
-        .await
+                    .commit()
+                    .map_err(|error| storage_error("commit vector purge", error))
+            })
+            .await
     }
+}
+
+/// Backwards-compatible standalone `redb` [`VectorRepository`] delegating to an internal
+/// [`RedbVectorStore`] under [`DEFAULT_VECTOR_NAMESPACE`].
+pub struct RedbVectorRepository {
+    inner: NamespacedRedbVectorRepository,
+}
+
+impl RedbVectorRepository {
+    pub fn new(database_path: PathBuf) -> Self {
+        Self::with_cache_size(database_path, DEFAULT_REDB_CACHE_BYTES)
+    }
+
+    pub fn with_cache_size(database_path: PathBuf, cache_size_bytes: usize) -> Self {
+        let store = Arc::new(RedbVectorStore::with_cache_size(
+            database_path,
+            cache_size_bytes,
+        ));
+        Self {
+            inner: store.namespaced(DEFAULT_VECTOR_NAMESPACE),
+        }
+    }
+}
+
+#[async_trait]
+impl VectorRepository for RedbVectorRepository {
+    async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+        self.inner.list_hashes(scope).await
+    }
+
+    async fn list_hashes_for_dimension(
+        &self,
+        scope: &VectorScope,
+        dimension: usize,
+    ) -> Result<Vec<i64>, DomainError> {
+        self.inner.list_hashes_for_dimension(scope, dimension).await
+    }
+
+    async fn upsert(
+        &self,
+        scope: &VectorScope,
+        records: Vec<VectorRecord>,
+    ) -> Result<(), DomainError> {
+        self.inner.upsert(scope, records).await
+    }
+
+    async fn delete_hashes(&self, scope: &VectorScope, hashes: &[i64]) -> Result<(), DomainError> {
+        self.inner.delete_hashes(scope, hashes).await
+    }
+
+    async fn query(
+        &self,
+        scope: &VectorScope,
+        embedding: Vec<f32>,
+        limit: usize,
+    ) -> Result<Vec<VectorMatch>, DomainError> {
+        self.inner.query(scope, embedding, limit).await
+    }
+
+    async fn purge_collection(&self, collection_id: &str) -> Result<(), DomainError> {
+        self.inner.purge_collection(collection_id).await
+    }
+
+    async fn purge_all(&self) -> Result<(), DomainError> {
+        self.inner.purge_all().await
+    }
+}
+
+type MigratedV2Entry = (String, Vec<u8>, Vec<u8>);
+
+fn read_legacy_v1_entries_from_db(
+    db: &impl ReadableDatabase,
+    target_namespace: &str,
+) -> Result<Vec<MigratedV2Entry>, DomainError> {
+    let read_tx = db
+        .begin_read()
+        .map_err(|error| storage_error("begin read on legacy vector database", error))?;
+
+    let metadata_table = match read_tx.open_table(LEGACY_METADATA_V1) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(storage_error("open legacy metadata_v1 table", error)),
+    };
+    let vectors_table = match read_tx.open_table(LEGACY_VECTORS_V1) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(storage_error("open legacy vectors_v1 table", error)),
+    };
+
+    let ns_prefix = namespace_prefix(target_namespace);
+    let mut entries = Vec::new();
+    for row in metadata_table
+        .iter()
+        .map_err(|error| storage_error("scan legacy metadata_v1 table", error))?
+    {
+        let (legacy_key, meta_bytes) =
+            row.map_err(|error| storage_error("read legacy metadata_v1 row", error))?;
+        let key_str = legacy_key.value();
+        let Some((col_hash, scope_hash, item_hash)) = parse_legacy_v1_key(key_str) else {
+            tracing::warn!(
+                legacy_key = key_str,
+                "Skipped unrecognized legacy v1 vector key during migration"
+            );
+            continue;
+        };
+        let Some(vec_guard) = vectors_table
+            .get(key_str)
+            .map_err(|error| storage_error("read legacy vectors_v1 value", error))?
+        else {
+            continue;
+        };
+        let vec_bytes = vec_guard.value();
+        if vec_bytes.is_empty() || !vec_bytes.len().is_multiple_of(4) {
+            tracing::warn!(
+                legacy_key = key_str,
+                byte_len = vec_bytes.len(),
+                "Skipped malformed legacy v1 embedding bytes during migration"
+            );
+            continue;
+        }
+        let Ok(dimension) = u32::try_from(vec_bytes.len() / 4) else {
+            continue;
+        };
+        let v2_key =
+            format!("{ns_prefix}c/{col_hash}/s/{scope_hash}/d/{dimension:010}/{item_hash}");
+        entries.push((v2_key, meta_bytes.value().to_vec(), vec_bytes.to_vec()));
+    }
+    Ok(entries)
+}
+
+fn insert_v2_entries_if_absent(
+    db: &Database,
+    entries: Vec<MigratedV2Entry>,
+) -> Result<usize, DomainError> {
+    insert_v2_entries_if_absent_with_marker(db, entries, None, None)
+}
+
+fn insert_v2_entries_if_absent_with_marker(
+    db: &Database,
+    entries: Vec<MigratedV2Entry>,
+    marker_key: Option<&str>,
+    suppressed_key: Option<&str>,
+) -> Result<usize, DomainError> {
+    let write_tx = db
+        .begin_write()
+        .map_err(|error| storage_error("begin legacy vector import transaction", error))?;
+    let mut imported = 0usize;
+    {
+        if let Some(suppressed) = suppressed_key {
+            let meta = write_tx
+                .open_table(META_V2)
+                .map_err(|error| storage_error("open meta_v2 for suppression check", error))?;
+            if meta
+                .get(suppressed)
+                .map_err(|error| storage_error("check legacy vector suppression marker", error))?
+                .is_some()
+            {
+                return Ok(0);
+            }
+        }
+
+        let mut metadata_table = write_tx
+            .open_table(METADATA_V2)
+            .map_err(|error| storage_error("open metadata_v2 for migration", error))?;
+        let mut vectors_table = write_tx
+            .open_table(VECTORS_V2)
+            .map_err(|error| storage_error("open vectors_v2 for migration", error))?;
+
+        for (v2_key, meta_bytes, vec_bytes) in entries {
+            let exists = metadata_table
+                .get(v2_key.as_str())
+                .map_err(|error| storage_error("check existing metadata_v2 key", error))?
+                .is_some();
+            if exists {
+                continue;
+            }
+            metadata_table
+                .insert(v2_key.as_str(), meta_bytes.as_slice())
+                .map_err(|error| storage_error("import migrated vector metadata", error))?;
+            vectors_table
+                .insert(v2_key.as_str(), vec_bytes.as_slice())
+                .map_err(|error| storage_error("import migrated vector embedding", error))?;
+            imported += 1;
+        }
+        if let Some(key) = marker_key {
+            let mut meta = write_tx
+                .open_table(META_V2)
+                .map_err(|error| storage_error("open meta_v2 for migration marker", error))?;
+            meta.insert(key, b"1".as_slice())
+                .map_err(|error| storage_error("store legacy vector migration marker", error))?;
+        }
+    }
+    write_tx
+        .commit()
+        .map_err(|error| storage_error("commit legacy vector migration", error))?;
+    Ok(imported)
+}
+
+fn legacy_migration_suppressed_key(namespace: &str) -> String {
+    format!("namespace_purged_legacy:{namespace}")
+}
+
+fn parse_legacy_v1_key(key: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = key.split('/');
+    let p0 = parts.next()?;
+    let col_hash = parts.next()?;
+    let p2 = parts.next()?;
+    let scope_hash = parts.next()?;
+    let item_hash = parts.next()?;
+    if parts.next().is_some()
+        || p0 != "c"
+        || p2 != "s"
+        || col_hash.is_empty()
+        || scope_hash.is_empty()
+        || item_hash.is_empty()
+    {
+        return None;
+    }
+    Some((col_hash, scope_hash, item_hash))
+}
+
+fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn validate_namespace(namespace: &str) -> Result<&str, DomainError> {
+    let trimmed = namespace.trim();
+    if trimmed.is_empty() {
+        return Err(DomainError::InvalidData(
+            "Vector namespace must not be empty".to_string(),
+        ));
+    }
+    Ok(trimmed)
 }
 
 fn validate_records(records: &[VectorRecord]) -> Result<u32, DomainError> {
@@ -437,21 +836,37 @@ fn validate_embedding(embedding: &[f32]) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn collection_prefix(collection_id: &str) -> String {
-    format!("c/{}/", sha256_hex(collection_id.as_bytes()))
+fn namespace_prefix(namespace: &str) -> String {
+    format!("n/{}/", sha256_hex(namespace.as_bytes()))
 }
 
-fn scope_prefix(scope: &VectorScope) -> String {
+fn collection_prefix(namespace: &str, collection_id: &str) -> String {
+    format!(
+        "{}c/{}/",
+        namespace_prefix(namespace),
+        sha256_hex(collection_id.as_bytes())
+    )
+}
+
+fn scope_identity_hash(scope: &VectorScope) -> String {
     let mut identity = Sha256::new();
     identity.update((scope.source.len() as u64).to_le_bytes());
     identity.update(scope.source.as_bytes());
     identity.update((scope.profile.len() as u64).to_le_bytes());
     identity.update(scope.profile.as_bytes());
+    hex_digest(identity.finalize())
+}
+
+fn scope_prefix(namespace: &str, scope: &VectorScope) -> String {
     format!(
         "{}s/{}/",
-        collection_prefix(&scope.collection_id),
-        hex_digest(identity.finalize())
+        collection_prefix(namespace, &scope.collection_id),
+        scope_identity_hash(scope)
     )
+}
+
+fn dimension_prefix(namespace: &str, scope: &VectorScope, dimension: u32) -> String {
+    format!("{}d/{dimension:010}/", scope_prefix(namespace, scope))
 }
 
 fn item_id(record: &VectorRecord) -> String {
@@ -565,7 +980,6 @@ fn storage_error(action: &str, error: impl std::fmt::Display) -> DomainError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tt_ports::repositories::vector_repository::VectorMetadata;
 
     fn record(hash: i64, text: &str, embedding: Vec<f32>) -> VectorRecord {
         VectorRecord {
@@ -576,6 +990,37 @@ mod tests {
             },
             embedding,
         }
+    }
+
+    fn seed_legacy_v1_redb(path: &Path, scope: &VectorScope, records: &[VectorRecord]) {
+        const LEGACY_SCOPES_V1: TableDefinition<&str, u32> = TableDefinition::new("scopes_v1");
+        let db = Database::create(path).expect("create legacy v1 redb");
+        let tx = db.begin_write().expect("begin legacy v1 write");
+        {
+            let mut scopes = tx.open_table(LEGACY_SCOPES_V1).expect("open scopes_v1");
+            let mut meta = tx.open_table(LEGACY_METADATA_V1).expect("open metadata_v1");
+            let mut vecs = tx.open_table(LEGACY_VECTORS_V1).expect("open vectors_v1");
+            let v1_prefix = format!(
+                "c/{}/s/{}/",
+                sha256_hex(scope.collection_id.as_bytes()),
+                scope_identity_hash(scope)
+            );
+            if let Some(first) = records.first() {
+                scopes
+                    .insert(v1_prefix.as_str(), first.embedding.len() as u32)
+                    .expect("insert scope dim");
+            }
+            for rec in records {
+                let key = format!("{v1_prefix}{}", item_id(rec));
+                let encoded_meta = serde_json::to_vec(&rec.metadata).expect("encode meta");
+                let encoded_vec = encode_embedding(&rec.embedding);
+                meta.insert(key.as_str(), encoded_meta.as_slice())
+                    .expect("insert legacy meta");
+                vecs.insert(key.as_str(), encoded_vec.as_slice())
+                    .expect("insert legacy vec");
+            }
+        }
+        tx.commit().expect("commit legacy v1 redb");
     }
 
     #[tokio::test]
@@ -616,14 +1061,6 @@ mod tests {
         assert_eq!(matches[0].metadata.hash, 1);
         assert_eq!(matches[0].score, 1.0);
 
-        assert!(matches!(
-            repository
-                .upsert(&scope, vec![record(4, "wrong", vec![1.0, 0.0, 0.0])])
-                .await,
-            Err(DomainError::Conflict(_))
-        ));
-        assert_eq!(repository.list_hashes(&scope).await.unwrap().len(), 2);
-
         repository.delete_hashes(&scope, &[1]).await.unwrap();
         assert_eq!(repository.list_hashes(&scope).await.unwrap(), vec![2]);
 
@@ -658,5 +1095,411 @@ mod tests {
 
         assert_eq!(repository.list_hashes(&first).await.unwrap(), vec![1]);
         assert_eq!(repository.list_hashes(&second).await.unwrap(), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn namespaces_on_single_redb_file_are_strictly_isolated_under_purge_all_and_purge_collection()
+     {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let store = Arc::new(RedbVectorStore::new(temp.path().join("vectors-v2.redb")));
+        let st_repo = store.namespaced("st_vectors");
+        let wi_repo = store.namespaced("worldinfo");
+
+        // Deliberately use the EXACT SAME collection_id/source/profile across both namespaces.
+        let shared_scope = VectorScope {
+            collection_id: "shared-collection".to_string(),
+            source: "local".to_string(),
+            profile: "qwen3".to_string(),
+        };
+
+        st_repo
+            .upsert(&shared_scope, vec![record(10, "st-chunk", vec![1.0, 0.0])])
+            .await
+            .unwrap();
+        wi_repo
+            .upsert(
+                &shared_scope,
+                vec![
+                    record(20, "wi-entry-1", vec![0.0, 1.0]),
+                    record(21, "wi-entry-2", vec![1.0, 0.0]),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Purging the same collection_id in `st_vectors` must NOT touch `worldinfo`.
+        st_repo.purge_collection("shared-collection").await.unwrap();
+        assert!(st_repo.list_hashes(&shared_scope).await.unwrap().is_empty());
+        assert_eq!(wi_repo.list_hashes(&shared_scope).await.unwrap().len(), 2);
+
+        // Re-seed `st_vectors` and invoke `purge_all()` on `st_vectors`: `worldinfo` stays 100% intact.
+        st_repo
+            .upsert(&shared_scope, vec![record(11, "st-again", vec![1.0, 0.0])])
+            .await
+            .unwrap();
+        st_repo.purge_all().await.unwrap();
+        assert!(st_repo.list_hashes(&shared_scope).await.unwrap().is_empty());
+
+        let mut wi_hashes = wi_repo.list_hashes(&shared_scope).await.unwrap();
+        wi_hashes.sort();
+        assert_eq!(wi_hashes, vec![20, 21]);
+        let wi_hits = wi_repo
+            .query(&shared_scope, vec![0.0, 1.0], 2)
+            .await
+            .unwrap();
+        assert_eq!(wi_hits.len(), 2);
+        assert_eq!(wi_hits[0].metadata.hash, 20);
+    }
+
+    #[tokio::test]
+    async fn dimension_partitioning_prevents_cross_dimension_conflict_and_bleed() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let store = Arc::new(RedbVectorStore::new(temp.path().join("vectors-v2.redb")));
+        let wi_repo = store.namespaced("worldinfo");
+
+        let scope = VectorScope {
+            collection_id: "lorebook-main".to_string(),
+            source: "openai".to_string(),
+            profile: "custom-endpoint".to_string(),
+        };
+
+        // Insert 384-dim and 1024-dim vectors under the EXACT SAME collection + source + profile.
+        let mut emb_384 = vec![0.0f32; 384];
+        emb_384[0] = 1.0;
+        let mut emb_1024 = vec![0.0f32; 1024];
+        emb_1024[0] = 1.0;
+
+        wi_repo
+            .upsert(&scope, vec![record(384, "small-model", emb_384.clone())])
+            .await
+            .expect("upsert 384-dim");
+        wi_repo
+            .upsert(&scope, vec![record(1024, "large-model", emb_1024.clone())])
+            .await
+            .expect("upsert 1024-dim on same scope without conflict");
+
+        // Queries strictly partition by dimension: zero errors, zero cross-dimension bleed.
+        let hits_384 = wi_repo.query(&scope, emb_384, 5).await.unwrap();
+        assert_eq!(hits_384.len(), 1);
+        assert_eq!(hits_384[0].metadata.hash, 384);
+
+        let hits_1024 = wi_repo.query(&scope, emb_1024, 5).await.unwrap();
+        assert_eq!(hits_1024.len(), 1);
+        assert_eq!(hits_1024[0].metadata.hash, 1024);
+
+        // Unindexed dimension returns empty cleanly instead of failing.
+        let mut emb_512 = vec![0.0f32; 512];
+        emb_512[0] = 1.0;
+        let hits_512 = wi_repo.query(&scope, emb_512, 5).await.unwrap();
+        assert!(hits_512.is_empty());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_redb_file_imports_v1_stores_cleanly_and_idempotently() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let legacy_st_path = temp.path().join("tauritavern-v1.redb");
+        let legacy_wi_path = temp.path().join("worldinfo-v1.redb");
+        let unified_v2_path = temp.path().join("vectors-v2.redb");
+
+        let st_scope = VectorScope {
+            collection_id: "chat-legacy".to_string(),
+            source: "local".to_string(),
+            profile: "qwen3".to_string(),
+        };
+        let wi_scope = VectorScope {
+            collection_id: "worldbook-legacy".to_string(),
+            source: "local".to_string(),
+            profile: "qwen3".to_string(),
+        };
+
+        seed_legacy_v1_redb(
+            &legacy_st_path,
+            &st_scope,
+            &[
+                record(100, "legacy-chat-1", vec![1.0, 0.0]),
+                record(101, "legacy-chat-2", vec![0.0, 1.0]),
+            ],
+        );
+        seed_legacy_v1_redb(
+            &legacy_wi_path,
+            &wi_scope,
+            &[record(200, "legacy-lore-1", vec![0.0, 0.0, 1.0])],
+        );
+
+        let store = Arc::new(RedbVectorStore::new(unified_v2_path));
+
+        // Missing legacy path is a clean no-op.
+        let missing = store
+            .migrate_legacy_redb_file(&temp.path().join("nonexistent.redb"), "st_vectors")
+            .await
+            .unwrap();
+        assert_eq!(missing, 0);
+
+        let st_migrated = store
+            .migrate_legacy_redb_file(&legacy_st_path, "st_vectors")
+            .await
+            .expect("migrate legacy st_vectors");
+        assert_eq!(st_migrated, 2);
+
+        let wi_migrated = store
+            .migrate_legacy_redb_file(&legacy_wi_path, "worldinfo")
+            .await
+            .expect("migrate legacy worldinfo");
+        assert_eq!(wi_migrated, 1);
+
+        // Re-running migration is strictly idempotent (0 newly imported records).
+        assert_eq!(
+            store
+                .migrate_legacy_redb_file(&legacy_st_path, "st_vectors")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .migrate_legacy_redb_file(&legacy_wi_path, "worldinfo")
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Both migrated namespaces are queryable and strictly isolated inside `vectors-v2.redb`.
+        let st_repo = store.namespaced("st_vectors");
+        let wi_repo = store.namespaced("worldinfo");
+
+        let st_hits = st_repo.query(&st_scope, vec![1.0, 0.0], 2).await.unwrap();
+        assert_eq!(st_hits.len(), 2);
+        assert_eq!(st_hits[0].metadata.hash, 100);
+
+        let wi_hits = wi_repo
+            .query(&wi_scope, vec![0.0, 0.0, 1.0], 2)
+            .await
+            .unwrap();
+        assert_eq!(wi_hits.len(), 1);
+        assert_eq!(wi_hits[0].metadata.hash, 200);
+
+        // Purging migrated `st_vectors` preserves migrated `worldinfo`.
+        st_repo.purge_all().await.unwrap();
+        assert!(st_repo.list_hashes(&st_scope).await.unwrap().is_empty());
+        assert_eq!(wi_repo.list_hashes(&wi_scope).await.unwrap(), vec![200]);
+
+        // Re-running migration after purge must NOT resurrect purged legacy records.
+        assert_eq!(
+            store
+                .migrate_legacy_redb_file(&legacy_st_path, "st_vectors")
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(st_repo.list_hashes(&st_scope).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn purge_all_after_failed_legacy_migration_suppresses_resurrection_on_retry() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let legacy_st_path = temp.path().join("tauritavern-v1.redb");
+        let legacy_wi_path = temp.path().join("worldinfo-v1.redb");
+        let unified_v2_path = temp.path().join("vectors-v2.redb");
+
+        let st_scope = VectorScope {
+            collection_id: "chat-corrupt-then-fixed".to_string(),
+            source: "local".to_string(),
+            profile: "qwen3".to_string(),
+        };
+        let wi_scope = VectorScope {
+            collection_id: "worldinfo-unaffected".to_string(),
+            source: "local".to_string(),
+            profile: "qwen3".to_string(),
+        };
+
+        // 1. Corrupt/non-redb legacy file causes initial migration to fail without setting per-file marker.
+        std::fs::write(&legacy_st_path, b"not-a-valid-redb-file").expect("write corrupt legacy");
+        let store = Arc::new(RedbVectorStore::new(unified_v2_path.clone()));
+        assert!(
+            store
+                .migrate_legacy_redb_file(&legacy_st_path, "st_vectors")
+                .await
+                .is_err()
+        );
+
+        // 2. User purges the namespace; suppression marker must be persisted atomically.
+        let st_repo = store.namespaced("st_vectors");
+        st_repo.purge_all().await.expect("purge_all succeeds");
+
+        // 3. Legacy file later becomes readable (valid v1 redb with records).
+        std::fs::remove_file(&legacy_st_path).expect("remove corrupt file");
+        seed_legacy_v1_redb(
+            &legacy_st_path,
+            &st_scope,
+            &[
+                record(501, "resurrected-1", vec![1.0, 0.0]),
+                record(502, "resurrected-2", vec![0.0, 1.0]),
+            ],
+        );
+
+        // 4. Subsequent migration attempt (both live store and fresh reopened store simulating restart)
+        // must return Ok(0) and leave `"st_vectors"` completely empty.
+        assert_eq!(
+            store
+                .migrate_legacy_redb_file(&legacy_st_path, "st_vectors")
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(st_repo.list_hashes(&st_scope).await.unwrap().is_empty());
+
+        drop(st_repo);
+        drop(store);
+
+        let restarted_store = Arc::new(RedbVectorStore::new(unified_v2_path));
+        assert_eq!(
+            restarted_store
+                .migrate_legacy_redb_file(&legacy_st_path, "st_vectors")
+                .await
+                .unwrap(),
+            0
+        );
+        let restarted_st_repo = restarted_store.namespaced("st_vectors");
+        assert!(
+            restarted_st_repo
+                .list_hashes(&st_scope)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 5. Suppression is strictly namespace-scoped: `"worldinfo"` still migrates normally.
+        seed_legacy_v1_redb(
+            &legacy_wi_path,
+            &wi_scope,
+            &[record(601, "worldinfo-entry", vec![0.0, 1.0])],
+        );
+        assert_eq!(
+            restarted_store
+                .migrate_legacy_redb_file(&legacy_wi_path, "worldinfo")
+                .await
+                .unwrap(),
+            1
+        );
+        let wi_repo = restarted_store.namespaced("worldinfo");
+        assert_eq!(wi_repo.list_hashes(&wi_scope).await.unwrap(), vec![601]);
+    }
+
+    #[tokio::test]
+    async fn list_hashes_for_dimension_isolates_hashes_per_embedding_dimension() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let store = Arc::new(RedbVectorStore::new(temp.path().join("vectors-v2.redb")));
+        let wi_repo = store.namespaced("worldinfo");
+
+        let scope = VectorScope {
+            collection_id: "lorebook-dim-check".to_string(),
+            source: "openai".to_string(),
+            profile: "custom-endpoint".to_string(),
+        };
+
+        let mut emb_384_a = vec![0.0f32; 384];
+        emb_384_a[0] = 1.0;
+        let mut emb_384_b = vec![0.0f32; 384];
+        emb_384_b[1] = 1.0;
+        let mut emb_1024 = vec![0.0f32; 1024];
+        emb_1024[0] = 1.0;
+
+        // Invalid dimensions fail fast with DomainError::InvalidData.
+        assert!(matches!(
+            wi_repo.list_hashes_for_dimension(&scope, 0).await,
+            Err(DomainError::InvalidData(_))
+        ));
+        #[cfg(target_pointer_width = "64")]
+        assert!(matches!(
+            wi_repo
+                .list_hashes_for_dimension(&scope, (u32::MAX as usize) + 1)
+                .await,
+            Err(DomainError::InvalidData(_))
+        ));
+
+        // Insert 384-dim vectors only.
+        wi_repo
+            .upsert(
+                &scope,
+                vec![
+                    record(10, "small-a", emb_384_a.clone()),
+                    record(11, "small-b", emb_384_b),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let mut hashes_384 = wi_repo
+            .list_hashes_for_dimension(&scope, 384)
+            .await
+            .unwrap();
+        hashes_384.sort();
+        assert_eq!(hashes_384, vec![10, 11]);
+        assert!(
+            wi_repo
+                .list_hashes_for_dimension(&scope, 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Insert 1024-dim vector under the same scope; each dimension returns strictly its own hashes.
+        wi_repo
+            .upsert(&scope, vec![record(20, "large-a", emb_1024.clone())])
+            .await
+            .unwrap();
+
+        let mut hashes_384 = wi_repo
+            .list_hashes_for_dimension(&scope, 384)
+            .await
+            .unwrap();
+        hashes_384.sort();
+        assert_eq!(hashes_384, vec![10, 11]);
+        assert_eq!(
+            wi_repo
+                .list_hashes_for_dimension(&scope, 1024)
+                .await
+                .unwrap(),
+            vec![20]
+        );
+
+        // Standalone RedbVectorRepository delegates dimension-scoped hash listing too.
+        let standalone = RedbVectorRepository::new(temp.path().join("standalone.redb"));
+        standalone
+            .upsert(&scope, vec![record(30, "standalone-384", emb_384_a)])
+            .await
+            .unwrap();
+        assert_eq!(
+            standalone
+                .list_hashes_for_dimension(&scope, 384)
+                .await
+                .unwrap(),
+            vec![30]
+        );
+        assert!(
+            standalone
+                .list_hashes_for_dimension(&scope, 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        standalone
+            .upsert(&scope, vec![record(31, "standalone-1024", emb_1024)])
+            .await
+            .unwrap();
+        assert_eq!(
+            standalone
+                .list_hashes_for_dimension(&scope, 384)
+                .await
+                .unwrap(),
+            vec![30]
+        );
+        assert_eq!(
+            standalone
+                .list_hashes_for_dimension(&scope, 1024)
+                .await
+                .unwrap(),
+            vec![31]
+        );
     }
 }

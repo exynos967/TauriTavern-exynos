@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::observability::VariableMutationPreviewDto;
+use tt_domain::models::settings::revision::SettingsRevisionTransition;
 
 /// Explicit transaction mode preventing dry-run / preview evaluations from mutating persisted state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -52,6 +53,8 @@ pub struct PromptTemplatePreviewRequestDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_world_books: Vec<String>,
@@ -71,12 +74,33 @@ pub struct PromptTemplatePreviewResponseDto {
     pub errors: Vec<String>,
 }
 
+/// One authoritative committed variable scope emitted back to frontend/sandbox mirrors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommittedScopeUpdateDto {
+    pub scope: String,
+    pub scope_key: String,
+    pub revision: u64,
+    pub variables: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_message_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_swipe_id: Option<usize>,
+}
+
 /// Request to apply AI-output template side effects once per `(chat_id, msg_idx, swipe_id, sha256)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputSideEffectRequestDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_name: Option<String>,
+    /// Optional speaking character storage stem (avatar stem without `.png`) for group chats or
+    /// disambiguated characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_character_id: Option<String>,
+    /// Optional speaking character display name for group chats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_character_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +115,8 @@ pub struct OutputSideEffectRequestDto {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_world_books: Vec<String>,
     /// Optional in-flight message-scope variable baseline (e.g. from an earlier commit in the
@@ -117,6 +143,10 @@ pub struct OutputSideEffectResultDto {
     pub next_variables: Map<String, Value>,
     #[serde(default)]
     pub next_message_vars: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_scopes: Vec<CommittedScopeUpdateDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_global_variables: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_revision_transition: Option<SettingsRevisionTransition>,
 }

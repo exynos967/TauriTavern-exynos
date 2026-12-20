@@ -4,7 +4,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use serde_json::{Map, Value as JsonValue};
 use tokio::sync::watch;
-use tt_adapter_quickjs::rquickjs::{self, Ctx, Exception, Function, JsLifetime, Value};
+use tt_adapter_quickjs::rquickjs::{self, Ctx, Exception, Function, JsLifetime, Promise, Value};
 use tt_adapter_quickjs::{
     InterruptReason, QuickJsConcurrencyPool, QuickJsSandbox, SandboxInterrupt, SandboxLimits,
     format_exception,
@@ -22,6 +22,9 @@ use crate::compiler::{
 };
 
 static TEMPLATE_EVAL_JOBS: QuickJsConcurrencyPool = QuickJsConcurrencyPool::new(4);
+
+/// Maximum nested recursion depth across `evalTemplate()` and recursive EJS `getwi()`.
+pub const MAX_TEMPLATE_RECURSION_DEPTH: usize = 8;
 
 const PRELUDE_JS: &str = r#"
 function __tt_escape(v) {
@@ -42,28 +45,268 @@ function __tt_parse_opts(opts) {
     if (opts && typeof opts === 'object') return opts;
     return {};
 }
+function __tt_is_plain_object(v) {
+    return Boolean(v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof RegExp) && !(v instanceof Date));
+}
+function __tt_to_path(path) {
+    if (Array.isArray(path)) return path.map(String);
+    if (path === null || path === undefined) return [];
+    const str = String(path);
+    if (str === '') return [];
+    const out = [];
+    const re = /[^.[\]]+|\[(?:(-?\d+(?:\.\d+)?)|(["'])((?:(?!\2)[^\\]|\\.)*?)\2)\]/g;
+    let m;
+    while ((m = re.exec(str)) !== null) {
+        if (m[3] !== undefined) out.push(m[3].replace(/\\(.)/g, '$1'));
+        else if (m[1] !== undefined) out.push(m[1]);
+        else out.push(m[0]);
+    }
+    return out;
+}
+function __tt_clone_deep(v) {
+    if (v === null || typeof v !== 'object') return v;
+    if (v instanceof Date) return new Date(v.getTime());
+    if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+    if (Array.isArray(v)) return v.map(__tt_clone_deep);
+    const out = {};
+    for (const k of Object.keys(v)) out[k] = __tt_clone_deep(v[k]);
+    return out;
+}
+function __tt_deep_equal(a, b) {
+    if (Object.is(a, b)) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    if (Array.isArray(a)) {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) if (!__tt_deep_equal(a[i], b[i])) return false;
+        return true;
+    }
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (const k of ka) {
+        if (!Object.prototype.hasOwnProperty.call(b, k) || !__tt_deep_equal(a[k], b[k])) return false;
+    }
+    return true;
+}
+function __tt_deep_merge(target, ...sources) {
+    if (!__tt_is_plain_object(target)) target = {};
+    for (const src of sources) {
+        if (!__tt_is_plain_object(src)) continue;
+        for (const k of Object.keys(src)) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+            const sv = src[k];
+            const tv = target[k];
+            if (__tt_is_plain_object(tv) && __tt_is_plain_object(sv)) {
+                target[k] = __tt_deep_merge(tv, sv);
+            } else {
+                target[k] = __tt_clone_deep(sv);
+            }
+        }
+    }
+    return target;
+}
+
+const _ = {
+    get(obj, path, defaultValue) {
+        if (obj === null || obj === undefined) return defaultValue;
+        const keyStr = typeof path === 'string' ? path : null;
+        if (keyStr !== null && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, keyStr)) {
+            const direct = obj[keyStr];
+            return direct === undefined ? defaultValue : direct;
+        }
+        const parts = __tt_to_path(path);
+        let cur = obj;
+        for (let i = 0; i < parts.length; i++) {
+            if (cur === null || cur === undefined) return defaultValue;
+            cur = cur[parts[i]];
+        }
+        return cur === undefined ? defaultValue : cur;
+    },
+    set(obj, path, value) {
+        if (obj === null || typeof obj !== 'object') return obj;
+        const parts = __tt_to_path(path);
+        if (!parts.length) return obj;
+        let cur = obj;
+        for (let i = 0; i < parts.length - 1; i++) {
+            const k = parts[i];
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') return obj;
+            const nextKey = parts[i + 1];
+            const nextIsIndex = /^\d+$/.test(nextKey);
+            if (cur[k] === null || typeof cur[k] !== 'object') {
+                cur[k] = nextIsIndex ? [] : {};
+            }
+            cur = cur[k];
+        }
+        const last = parts[parts.length - 1];
+        if (last !== '__proto__' && last !== 'constructor' && last !== 'prototype') {
+            cur[last] = value;
+        }
+        return obj;
+    },
+    unset(obj, path) {
+        if (obj === null || typeof obj !== 'object') return false;
+        const parts = __tt_to_path(path);
+        if (!parts.length) return false;
+        let cur = obj;
+        for (let i = 0; i < parts.length - 1; i++) {
+            if (cur === null || typeof cur !== 'object') return false;
+            cur = cur[parts[i]];
+        }
+        if (cur === null || typeof cur !== 'object') return false;
+        const last = parts[parts.length - 1];
+        if (!Object.prototype.hasOwnProperty.call(cur, last)) return false;
+        delete cur[last];
+        return true;
+    },
+    has(obj, path) {
+        if (obj === null || typeof obj !== 'object') return false;
+        const parts = __tt_to_path(path);
+        if (!parts.length) return false;
+        let cur = obj;
+        for (let i = 0; i < parts.length; i++) {
+            if (cur === null || typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, parts[i])) {
+                return false;
+            }
+            cur = cur[parts[i]];
+        }
+        return true;
+    },
+    merge(target, ...sources) {
+        return __tt_deep_merge(target, ...sources);
+    },
+    cloneDeep: __tt_clone_deep,
+    isEqual: __tt_deep_equal,
+    isEmpty(v) {
+        if (v === null || v === undefined) return true;
+        if (typeof v === 'string' || Array.isArray(v)) return v.length === 0;
+        if (v instanceof Map || v instanceof Set) return v.size === 0;
+        if (typeof v === 'object') return Object.keys(v).length === 0;
+        return true;
+    },
+    uniq(arr) {
+        if (!Array.isArray(arr)) return [];
+        const out = [];
+        for (const item of arr) {
+            if (!out.includes(item)) out.push(item);
+        }
+        return out;
+    },
+    pick(obj, keys) {
+        const out = {};
+        if (!obj || typeof obj !== 'object') return out;
+        for (const k of (Array.isArray(keys) ? keys : [])) {
+            if (Object.prototype.hasOwnProperty.call(obj, k)) out[k] = obj[k];
+        }
+        return out;
+    },
+    omit(obj, keys) {
+        const out = {};
+        if (!obj || typeof obj !== 'object') return out;
+        const drop = new Set(Array.isArray(keys) ? keys : []);
+        for (const k of Object.keys(obj)) {
+            if (!drop.has(k)) out[k] = obj[k];
+        }
+        return out;
+    },
+    defaults(target, ...sources) {
+        if (!__tt_is_plain_object(target)) target = {};
+        for (const src of sources) {
+            if (!__tt_is_plain_object(src)) continue;
+            for (const k of Object.keys(src)) {
+                if (target[k] === undefined) target[k] = __tt_clone_deep(src[k]);
+            }
+        }
+        return target;
+    },
+    clamp(n, lower, upper) {
+        const num = Number(n);
+        if (Number.isNaN(num)) return lower;
+        if (num < lower) return lower;
+        if (num > upper) return upper;
+        return num;
+    },
+    flatten(arr) {
+        return Array.isArray(arr) ? arr.flat(1) : [];
+    },
+    chunk(arr, size = 1) {
+        if (!Array.isArray(arr) || size < 1) return [];
+        const out = [];
+        const step = Math.floor(size);
+        for (let i = 0; i < arr.length; i += step) out.push(arr.slice(i, i + step));
+        return out;
+    },
+};
+
+function __tt_normalize_var_key(key) {
+    const parts = __tt_to_path(key);
+    return parts.length ? parts.join('.') : String(key);
+}
+function __tt_get_all_vars(scope) {
+    const raw = __tt_host_getallvars(typeof scope === 'string' ? scope : '');
+    return raw === undefined ? {} : JSON.parse(raw);
+}
+function __tt_resolve_default(o) {
+    if (Object.prototype.hasOwnProperty.call(o, 'defaults')) return o.defaults;
+    if (Object.prototype.hasOwnProperty.call(o, 'default')) return o.default;
+    return undefined;
+}
 function getvar(key, opts) {
     const o = __tt_parse_opts(opts);
     const scope = typeof o.scope === 'string' ? o.scope : '';
-    const raw = __tt_host_getvar(scope, String(key));
-    if (raw === undefined) {
-        return Object.prototype.hasOwnProperty.call(o, 'defaults')
-            ? o.defaults
-            : (Object.prototype.hasOwnProperty.call(o, 'default') ? o.default : undefined);
+    const noCache = Boolean(o.noCache || o.no_cache);
+
+    // `getvar(null)` or `getvar()` returns the full scope object tree.
+    if (key === null || key === undefined || key === '') {
+        if (!scope && !noCache) {
+            return Object.assign({}, __tt_get_all_vars('local'), __tt_get_all_vars('cache'));
+        }
+        return __tt_get_all_vars(scope);
     }
-    return JSON.parse(raw);
+
+    const rawKey = String(key);
+    const normKey = __tt_normalize_var_key(rawKey);
+    const lookupIn = (targetScope) => {
+        let raw = __tt_host_getvar(targetScope, rawKey);
+        if (raw === undefined && normKey !== rawKey) {
+            raw = __tt_host_getvar(targetScope, normKey);
+        }
+        if (raw !== undefined) return { found: true, value: JSON.parse(raw) };
+        // Fallback to lodash bracket/dot traversal over full scope tree for complex paths like `items[0].name`.
+        if (rawKey.includes('[') || rawKey.includes('.')) {
+            const tree = __tt_get_all_vars(targetScope);
+            if (_.has(tree, rawKey)) {
+                return { found: true, value: _.get(tree, rawKey) };
+            }
+        }
+        return { found: false, value: undefined };
+    };
+
+    if (!scope && !noCache) {
+        const cached = lookupIn('cache');
+        if (cached.found) return cached.value;
+    }
+    const found = lookupIn(scope);
+    if (found.found) return found.value;
+    return __tt_resolve_default(o);
+}
+function hasvar(key, opts) {
+    const sentinel = Symbol('missing');
+    const o = Object.assign({}, __tt_parse_opts(opts), { defaults: sentinel });
+    return getvar(key, o) !== sentinel;
 }
 function setvar(key, val, opts) {
     const o = __tt_parse_opts(opts);
     const scope = typeof o.scope === 'string' ? o.scope : '';
+    const normKey = __tt_normalize_var_key(key);
     const encoded = val === undefined ? 'null' : JSON.stringify(val);
-    __tt_host_setvar(scope, String(key), encoded);
+    __tt_host_setvar(scope, normKey, encoded);
     return val;
 }
 function delvar(key, opts) {
     const o = __tt_parse_opts(opts);
     const scope = typeof o.scope === 'string' ? o.scope : '';
-    return __tt_host_delvar(scope, String(key));
+    const normKey = __tt_normalize_var_key(key);
+    return __tt_host_delvar(scope, normKey);
 }
 function addvar(key, delta, opts) {
     const cur = getvar(key, opts);
@@ -95,31 +338,126 @@ function decvar(key, opts) {
     const num = (cur === undefined || cur === null || cur === '') ? 0 : Number(cur);
     return setvar(key, (Number.isNaN(num) ? 0 : num) - 1, opts);
 }
-function getmessagevar(key, opts) {
+function getLocalVar(key, opts) {
+    return getvar(key, Object.assign({}, __tt_parse_opts(opts), { scope: 'local', noCache: true }));
+}
+function setLocalVar(key, val, opts) {
+    return setvar(key, val, Object.assign({}, __tt_parse_opts(opts), { scope: 'local' }));
+}
+function getMessageVar(key, opts) {
     return getvar(key, Object.assign({}, __tt_parse_opts(opts), { scope: 'message' }));
 }
-function setmessagevar(key, val, opts) {
+function setMessageVar(key, val, opts) {
     return setvar(key, val, Object.assign({}, __tt_parse_opts(opts), { scope: 'message' }));
 }
 function getGlobalVar(key, opts) {
     return getvar(key, Object.assign({}, __tt_parse_opts(opts), { scope: 'global' }));
 }
-function setGlobalVar(key, val) {
-    return setvar(key, val, { scope: 'global' });
+function setGlobalVar(key, val, opts) {
+    return setvar(key, val, Object.assign({}, __tt_parse_opts(opts), { scope: 'global' }));
 }
-function define(key, val) {
-    return setvar(key, val, { scope: 'cache' });
+function getChatVar(key, opts) {
+    return getLocalVar(key, opts);
 }
-function getwi(bookOrKey, maybeKey) {
-    let raw;
-    if (maybeKey === undefined) {
-        raw = __tt_host_getwi('', String(bookOrKey));
-    } else {
-        raw = __tt_host_getwi(String(bookOrKey ?? ''), String(maybeKey));
+function setChatVar(key, val, opts) {
+    return setLocalVar(key, val, opts);
+}
+const getmessagevar = getMessageVar;
+const setmessagevar = setMessageVar;
+const get_var = getvar;
+const set_var = setvar;
+const deletevar = delvar;
+
+function parseJSON(text, fallback) {
+    if (text === null || text === undefined) return fallback;
+    if (typeof text === 'object') return text;
+    const str = String(text).trim();
+    if (!str) return fallback;
+    try {
+        return JSON.parse(str);
+    } catch (_) {
+        const fenced = str.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+        if (fenced) {
+            try {
+                return JSON.parse(fenced[1]);
+            } catch (_) {
+                return fallback;
+            }
+        }
+        return fallback;
     }
-    if (raw === undefined) return '';
-    return JSON.parse(raw);
 }
+
+function getpreset(field) {
+    const raw = __tt_host_getpreset(field === undefined || field === null ? '' : String(field));
+    if (raw === undefined) return undefined;
+    const parsed = JSON.parse(raw);
+    return parsed === null ? undefined : parsed;
+}
+function getqr(setName, label) {
+    const raw = __tt_host_getqr(
+        setName === undefined || setName === null ? '' : String(setName),
+        label === undefined || label === null ? '' : String(label),
+    );
+    if (raw === undefined) return undefined;
+    const parsed = JSON.parse(raw);
+    return parsed === null ? undefined : parsed;
+}
+
+function evalTemplate(template, extraData) {
+    if (template === null || template === undefined) return '';
+    const tplStr = String(template);
+    if (!tplStr.includes('<%')) return tplStr;
+    const locals = __tt_is_plain_object(extraData) ? extraData : {};
+    return __tt_host_eval_nested(tplStr, '', locals);
+}
+
+function getwi(bookOrKey, maybeKey, opts) {
+    let book = '';
+    let query;
+    let options = {};
+    if (maybeKey === undefined) {
+        query = bookOrKey;
+    } else if (__tt_is_plain_object(maybeKey) && opts === undefined) {
+        query = bookOrKey;
+        options = maybeKey;
+    } else {
+        book = bookOrKey === null || bookOrKey === undefined ? '' : String(bookOrKey);
+        query = maybeKey;
+        options = __tt_parse_opts(opts);
+    }
+    if (query === undefined || query === null) return '';
+
+    let isRegex = false;
+    let flags = '';
+    let needle = '';
+    if (query instanceof RegExp) {
+        isRegex = true;
+        needle = query.source;
+        flags = query.flags || '';
+    } else {
+        needle = String(query);
+        const reLit = needle.match(/^\/(.+)\/([a-z]*)$/i);
+        if (reLit) {
+            isRegex = true;
+            needle = reLit[1];
+            flags = reLit[2] || '';
+        }
+    }
+
+    const raw = __tt_host_getwi_resolved(book, needle, isRegex, flags);
+    if (raw === undefined) return '';
+    const entry = JSON.parse(raw);
+    const content = entry && typeof entry.content === 'string' ? entry.content : '';
+    const resolvedBook = entry && typeof entry.bookName === 'string' ? entry.bookName : book;
+    if (!content) return '';
+    if (!options.raw && content.includes('<%')) {
+        return __tt_host_eval_nested(content, resolvedBook, {});
+    }
+    return content;
+}
+const getWorldInfo = getwi;
+
 function getchar(field) {
     const raw = __tt_host_getchar(field === undefined || field === null ? '' : String(field));
     return raw === undefined ? undefined : JSON.parse(raw);
@@ -144,15 +482,98 @@ function inject(content, opts) {
     };
     __tt_host_inject(JSON.stringify(payload));
 }
-const get_var = getvar;
-const set_var = setvar;
+
+const variables = new Proxy({}, {
+    get(_target, prop) {
+        if (typeof prop === 'symbol') return undefined;
+        return getvar(String(prop));
+    },
+    set(_target, prop, value) {
+        if (typeof prop === 'symbol') return false;
+        setvar(String(prop), value, { scope: 'local' });
+        return true;
+    },
+    deleteProperty(_target, prop) {
+        if (typeof prop === 'symbol') return false;
+        return delvar(String(prop), { scope: 'local' });
+    },
+    has(_target, prop) {
+        if (typeof prop === 'symbol') return false;
+        return hasvar(String(prop));
+    },
+    ownKeys() {
+        return Object.keys(getvar(null));
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+        if (typeof prop === 'symbol') return undefined;
+        const val = getvar(String(prop));
+        if (val === undefined && !hasvar(String(prop))) return undefined;
+        return { configurable: true, enumerable: true, writable: true, value: val };
+    },
+});
+
+const __tt_template_ctx = {
+    getvar, setvar, delvar, deletevar, hasvar, addvar, incvar, decvar,
+    getLocalVar, setLocalVar, getMessageVar, setMessageVar, getGlobalVar, setGlobalVar, getChatVar, setChatVar,
+    getwi, getWorldInfo, getchar, getchat, getpreset, getqr, parseJSON, subst, inject, evalTemplate,
+    variables, _,
+};
+
+function define(name, value, merge = false) {
+    const key = String(name);
+    if (typeof value === 'function') {
+        const bound = function(...args) {
+            return value.apply(__tt_template_ctx, args);
+        };
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) && !['eval', 'Function', 'Object', 'Array', 'Promise'].includes(key)) {
+            globalThis[key] = bound;
+        }
+        __tt_template_ctx[key] = bound;
+        return bound;
+    }
+    let nextVal = value;
+    if (merge && __tt_is_plain_object(value)) {
+        const existing = getvar(key, { scope: 'cache' });
+        if (__tt_is_plain_object(existing)) {
+            nextVal = _.merge(__tt_clone_deep(existing), value);
+        }
+    }
+    return setvar(key, nextVal, { scope: 'cache' });
+}
+
+const __TT_ASYNC_FN = Object.getPrototypeOf(async function () {}).constructor;
+const __TT_RESERVED_KEYS = new Set([
+    'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do',
+    'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import',
+    'in', 'instanceof', 'new', 'null', 'return', 'super', 'switch', 'this', 'throw', 'true',
+    'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'let', 'static', 'await',
+    'implements', 'interface', 'package', 'private', 'protected', 'public', 'arguments', 'eval',
+]);
+function __tt_invoke_compiled(body, locals) {
+    if (!__tt_is_plain_object(locals)) {
+        return new __TT_ASYNC_FN(body)();
+    }
+    const keys = [];
+    const vals = [];
+    for (const k of Object.keys(locals)) {
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && !__TT_RESERVED_KEYS.has(k)) {
+            keys.push(k);
+            vals.push(locals[k]);
+        }
+    }
+    const fn = new __TT_ASYNC_FN(...keys, body);
+    return fn(...vals);
+}
 "#;
 
 struct HostBridgeState {
     host: Arc<dyn PromptTemplateHost>,
+    cache: Arc<CompiledTemplateCache>,
     source_label: String,
     injects: Arc<Mutex<Vec<TemplateInjectDirectiveDto>>>,
     auto_inject_counter: Arc<Mutex<usize>>,
+    world_book_stack: Arc<Mutex<Vec<String>>>,
+    recursion_depth: Arc<Mutex<usize>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for HostBridgeState {
@@ -217,11 +638,12 @@ impl PromptTemplateEvaluator for QuickJsPromptTemplateEvaluator {
         }
 
         let compiled = self.cache.get_or_compile(&request.template)?;
+        let cache = Arc::clone(&self.cache);
         let permit = TEMPLATE_EVAL_JOBS.acquire().await?;
 
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            execute_compiled_ejs(&compiled, &request, host, cancel)
+            execute_compiled_ejs(&compiled, &request, host, cache, cancel)
         })
         .await
         .map_err(|err| {
@@ -236,11 +658,16 @@ fn execute_compiled_ejs(
     compiled_js: &str,
     request: &PromptTemplateEvalRequest,
     host: Arc<dyn PromptTemplateHost>,
+    cache: Arc<CompiledTemplateCache>,
     cancel: watch::Receiver<bool>,
 ) -> Result<PromptTemplateEvalOutput, DomainError> {
     let started = Instant::now();
     let sandbox = QuickJsSandbox::new(
-        SandboxLimits::default(),
+        SandboxLimits {
+            // Allow up to `MAX_TEMPLATE_RECURSION_DEPTH` (8) nested Rust<->QuickJS `evalTemplate` / `getwi` frames.
+            max_stack_size: 1024 * 1024,
+            ..SandboxLimits::default()
+        },
         SandboxInterrupt::new()
             .with_timeout(request.timeout)
             .with_cancel(cancel),
@@ -248,19 +675,32 @@ fn execute_compiled_ejs(
     let context = sandbox.new_full_context()?;
     let js_injects = Arc::new(Mutex::new(Vec::<TemplateInjectDirectiveDto>::new()));
     let auto_inject_counter = Arc::new(Mutex::new(0usize));
+    let initial_books = request
+        .current_world_book
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+        .map(|b| vec![b.to_string()])
+        .unwrap_or_default();
+    let world_book_stack = Arc::new(Mutex::new(initial_books));
+    let recursion_depth = Arc::new(Mutex::new(0usize));
 
     let eval_result: Result<String, rquickjs::Error> = context.with(|ctx| {
         ctx.store_userdata(HostBridgeState {
             host: Arc::clone(&host),
+            cache,
             source_label: request.source_label.clone(),
             injects: Arc::clone(&js_injects),
             auto_inject_counter: Arc::clone(&auto_inject_counter),
+            world_book_stack,
+            recursion_depth,
         })
         .map_err(|_| rquickjs::Error::Unknown)?;
 
         register_host_functions(&ctx)?;
         ctx.eval::<(), _>(PRELUDE_JS)?;
-        ctx.eval::<String, _>(compiled_js)
+        let invoker: Function = ctx.globals().get("__tt_invoke_compiled")?;
+        let promise: Promise = invoker.call((compiled_js, Value::new_undefined(ctx.clone())))?;
+        promise.finish::<String>()
     });
 
     let rendered_raw = match eval_result {
@@ -334,6 +774,26 @@ fn register_host_functions<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
 
     globals.set(
+        "__tt_host_getallvars",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, scope: String| -> rquickjs::Result<Value<'js>> {
+                let state = ctx
+                    .userdata::<HostBridgeState>()
+                    .ok_or_else(|| Exception::throw_internal(&ctx, "missing host state"))?;
+                let scope_opt = (!scope.is_empty()).then_some(scope.as_str());
+                let map = state
+                    .host
+                    .get_all_vars(scope_opt)
+                    .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+                let encoded = serde_json::to_string(&JsonValue::Object(map))
+                    .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+                rquickjs::String::from_str(ctx.clone(), &encoded).map(Value::from)
+            },
+        )?,
+    )?;
+
+    globals.set(
         "__tt_host_setvar",
         Function::new(
             ctx.clone(),
@@ -371,26 +831,136 @@ fn register_host_functions<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
 
     globals.set(
-        "__tt_host_getwi",
+        "__tt_host_getwi_resolved",
         Function::new(
             ctx.clone(),
-            |ctx: Ctx<'js>, book: String, key: String| -> rquickjs::Result<Value<'js>> {
+            |ctx: Ctx<'js>,
+             book: String,
+             key: String,
+             is_regex: bool,
+             flags: String|
+             -> rquickjs::Result<Value<'js>> {
                 let state = ctx
                     .userdata::<HostBridgeState>()
                     .ok_or_else(|| Exception::throw_internal(&ctx, "missing host state"))?;
-                let book_opt = (!book.is_empty()).then_some(book.as_str());
-                let value = state
-                    .host
-                    .get_wi(book_opt, &key)
-                    .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
-                match value {
-                    Some(json_val) => {
-                        let encoded = serde_json::to_string(&json_val)
-                            .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+                let inherited_book = if book.trim().is_empty() {
+                    state
+                        .world_book_stack
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .last()
+                        .cloned()
+                } else {
+                    None
+                };
+
+                // When first argument is omitted, search the inherited current world book first
+                // before falling back to the full active world book list.
+                let found = if !book.trim().is_empty() {
+                    state
+                        .host
+                        .get_wi_resolved(Some(&book), &key, is_regex, &flags)
+                        .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?
+                } else if let Some(cur_book) = inherited_book.as_deref() {
+                    match state
+                        .host
+                        .get_wi_resolved(Some(cur_book), &key, is_regex, &flags)
+                        .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?
+                    {
+                        Some(hit) => Some(hit),
+                        None => state
+                            .host
+                            .get_wi_resolved(None, &key, is_regex, &flags)
+                            .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?,
+                    }
+                } else {
+                    state
+                        .host
+                        .get_wi_resolved(None, &key, is_regex, &flags)
+                        .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?
+                };
+
+                match found {
+                    Some(hit) => {
+                        let encoded = serde_json::to_string(&serde_json::json!({
+                            "bookName": hit.book_name,
+                            "content": hit.content,
+                        }))
+                        .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
                         rquickjs::String::from_str(ctx.clone(), &encoded).map(Value::from)
                     }
                     None => Ok(Value::new_undefined(ctx.clone())),
                 }
+            },
+        )?,
+    )?;
+
+    globals.set(
+        "__tt_host_eval_nested",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             template: String,
+             book_name: String,
+             locals: Value<'js>|
+             -> rquickjs::Result<String> {
+                let (cache, depth_arc, book_stack_arc) = {
+                    let state = ctx
+                        .userdata::<HostBridgeState>()
+                        .ok_or_else(|| Exception::throw_internal(&ctx, "missing host state"))?;
+                    (
+                        Arc::clone(&state.cache),
+                        Arc::clone(&state.recursion_depth),
+                        Arc::clone(&state.world_book_stack),
+                    )
+                };
+
+                {
+                    let mut depth = depth_arc
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if *depth >= MAX_TEMPLATE_RECURSION_DEPTH {
+                        return Err(Exception::throw_message(
+                            &ctx,
+                            &format!(
+                                "evalTemplate exceeded maximum recursion depth ({MAX_TEMPLATE_RECURSION_DEPTH})"
+                            ),
+                        ));
+                    }
+                    *depth += 1;
+                }
+
+                let pushed_book = !book_name.trim().is_empty();
+                if pushed_book {
+                    book_stack_arc
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(book_name);
+                }
+
+                let eval_outcome = (|| -> rquickjs::Result<String> {
+                    let compiled = cache
+                        .get_or_compile(&template)
+                        .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+                    let invoker: Function = ctx.globals().get("__tt_invoke_compiled")?;
+                    let promise: Promise = invoker.call((compiled.as_str(), locals))?;
+                    promise.finish::<String>()
+                })();
+
+                if pushed_book {
+                    book_stack_arc
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pop();
+                }
+                {
+                    let mut depth = depth_arc
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *depth = depth.saturating_sub(1);
+                }
+
+                eval_outcome
             },
         )?,
     )?;
@@ -431,6 +1001,53 @@ fn register_host_functions<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
                     .host
                     .get_chat(idx_opt)
                     .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+                let encoded = serde_json::to_string(&value)
+                    .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+                rquickjs::String::from_str(ctx.clone(), &encoded).map(Value::from)
+            },
+        )?,
+    )?;
+
+    globals.set(
+        "__tt_host_getpreset",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, field: String| -> rquickjs::Result<Value<'js>> {
+                let state = ctx
+                    .userdata::<HostBridgeState>()
+                    .ok_or_else(|| Exception::throw_internal(&ctx, "missing host state"))?;
+                let field_opt = (!field.is_empty()).then_some(field.as_str());
+                let value = state
+                    .host
+                    .get_preset(field_opt)
+                    .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+                if value.is_null() {
+                    return Ok(Value::new_undefined(ctx.clone()));
+                }
+                let encoded = serde_json::to_string(&value)
+                    .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+                rquickjs::String::from_str(ctx.clone(), &encoded).map(Value::from)
+            },
+        )?,
+    )?;
+
+    globals.set(
+        "__tt_host_getqr",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, set_name: String, label: String| -> rquickjs::Result<Value<'js>> {
+                let state = ctx
+                    .userdata::<HostBridgeState>()
+                    .ok_or_else(|| Exception::throw_internal(&ctx, "missing host state"))?;
+                let set_opt = (!set_name.is_empty()).then_some(set_name.as_str());
+                let label_opt = (!label.is_empty()).then_some(label.as_str());
+                let value = state
+                    .host
+                    .get_qr(set_opt, label_opt)
+                    .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+                if value.is_null() {
+                    return Ok(Value::new_undefined(ctx.clone()));
+                }
                 let encoded = serde_json::to_string(&value)
                     .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
                 rquickjs::String::from_str(ctx.clone(), &encoded).map(Value::from)
@@ -530,6 +1147,7 @@ mod tests {
 
     use serde_json::json;
     use tt_contracts::prompt_template::TemplateEvalMode;
+    use tt_ports::prompt_template::WorldInfoLookupResult;
 
     use super::*;
 
@@ -552,6 +1170,17 @@ mod tests {
                 .unwrap()
                 .get(&(scope, key.to_string()))
                 .cloned())
+        }
+
+        fn get_all_vars(&self, scope: Option<&str>) -> Result<Map<String, JsonValue>, DomainError> {
+            let target = scope.unwrap_or("local");
+            let mut out = Map::new();
+            for ((s, k), v) in self.vars.lock().unwrap().iter() {
+                if s == target {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            Ok(out)
         }
 
         fn set_var(
@@ -599,6 +1228,40 @@ mod tests {
             }
         }
 
+        fn get_wi_resolved(
+            &self,
+            book_name: Option<&str>,
+            key_or_comment: &str,
+            is_regex: bool,
+            _regex_flags: &str,
+        ) -> Result<Option<WorldInfoLookupResult>, DomainError> {
+            if is_regex && key_or_comment == "boss.*" {
+                return Ok(Some(WorldInfoLookupResult {
+                    book_name: "Dungeon".to_string(),
+                    content: "Boss HP=<%= getvar('hp') %> via <%= getwi('SubRule') %>".to_string(),
+                }));
+            }
+            if key_or_comment == "SubRule" && book_name == Some("Dungeon") {
+                return Ok(Some(WorldInfoLookupResult {
+                    book_name: "Dungeon".to_string(),
+                    content: "InheritedBookRule".to_string(),
+                }));
+            }
+            if key_or_comment == "Spire" {
+                return Ok(Some(WorldInfoLookupResult {
+                    book_name: book_name.unwrap_or("active").to_string(),
+                    content: format!("Glass Spire ({})", book_name.unwrap_or("active")),
+                }));
+            }
+            if key_or_comment == "RecursiveLoop" {
+                return Ok(Some(WorldInfoLookupResult {
+                    book_name: "Loop".to_string(),
+                    content: "<%= getwi('RecursiveLoop') %>".to_string(),
+                }));
+            }
+            Ok(None)
+        }
+
         fn get_char(&self, field: Option<&str>) -> Result<JsonValue, DomainError> {
             match field {
                 Some("name") => Ok(json!("Seraphina")),
@@ -611,6 +1274,21 @@ mod tests {
                 Some(-1) => Ok(json!({ "mes": "Latest line" })),
                 _ => Ok(json!([{ "mes": "First" }, { "mes": "Latest line" }])),
             }
+        }
+
+        fn get_preset(&self, field: Option<&str>) -> Result<JsonValue, DomainError> {
+            match field {
+                Some("temperature") => Ok(json!(0.85)),
+                _ => Ok(json!({ "name": "Main", "temperature": 0.85 })),
+            }
+        }
+
+        fn get_qr(
+            &self,
+            set_name: Option<&str>,
+            label: Option<&str>,
+        ) -> Result<JsonValue, DomainError> {
+            Ok(json!({ "set": set_name, "label": label, "message": "/echo hi" }))
         }
 
         fn subst(&self, text: &str) -> Result<String, DomainError> {
@@ -648,6 +1326,7 @@ inject('Boss phase active', { id: 'boss', priority: 300, persistent: true });
                     source_label: "preset:main".to_string(),
                     mode: TemplateEvalMode::Commit,
                     timeout: Duration::from_millis(500),
+                    current_world_book: None,
                 },
                 host.clone(),
                 rx,
@@ -669,6 +1348,76 @@ inject('Boss phase active', { id: 'boss', priority: 300, persistent: true });
     }
 
     #[tokio::test]
+    async fn supports_async_await_print_eval_template_define_fn_variables_proxy_lodash_and_recursive_getwi()
+     {
+        let evaluator = QuickJsPromptTemplateEvaluator::new();
+        let host = Arc::new(StubHost::default());
+        let (_tx, rx) = watch::channel(false);
+
+        let template = r#"<%
+variables.hp = 77;
+setvar('hero', { stats: { mp: 30 } });
+define('cfg', { a: 1, nested: { x: 1 } });
+define('cfg', { nested: { y: 2 } }, true);
+define('doubleHp', function(bonus) {
+    return this.getvar('hp') * 2 + bonus;
+});
+const asyncVal = await Promise.resolve('ASYNC_OK');
+const sub = await evalTemplate('Sub(<%= who %>,<%= variables.hp %>)', { who: 'Luna' });
+const wi = await getwi(/boss.*/i);
+const parsed = parseJSON('```json\n{"k":42}\n```');
+print(asyncVal, '|', doubleHp(6), '|', sub, '|', wi, '|', _.get(getvar(null), 'hero.stats.mp'), '|', getvar('cfg', 'cache').nested.x, ',', getvar('cfg', 'cache').nested.y, '|', getpreset('temperature'), '|', getqr('Base', 'Greet').message, '|', parsed.k);
+%>"#;
+
+        let out = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template: template.to_string(),
+                    source_label: "preset:async".to_string(),
+                    mode: TemplateEvalMode::Commit,
+                    timeout: Duration::from_millis(500),
+                    current_world_book: None,
+                },
+                host,
+                rx,
+            )
+            .await
+            .expect("async eval");
+
+        assert_eq!(
+            out.rendered,
+            "ASYNC_OK|160|Sub(Luna,77)|Boss HP=77 via InheritedBookRule|30|1,2|0.85|/echo hi|42"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforces_max_eval_template_recursion_depth() {
+        let evaluator = QuickJsPromptTemplateEvaluator::new();
+        let host = Arc::new(StubHost::default());
+        let (_tx, rx) = watch::channel(false);
+
+        let err = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template: "<%= getwi('RecursiveLoop') %>".to_string(),
+                    source_label: "worldinfo:Loop#1".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(500),
+                    current_world_book: None,
+                },
+                host,
+                rx,
+            )
+            .await
+            .expect_err("must reject unbounded recursion");
+
+        assert!(
+            err.to_string().contains("maximum recursion depth"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn enforces_timeout_and_reports_source_label() {
         let evaluator = QuickJsPromptTemplateEvaluator::new();
         let host = Arc::new(StubHost::default());
@@ -681,6 +1430,7 @@ inject('Boss phase active', { id: 'boss', priority: 300, persistent: true });
                     source_label: "worldinfo:Lore#42".to_string(),
                     mode: TemplateEvalMode::ReadOnlyPreview,
                     timeout: Duration::from_millis(30),
+                    current_world_book: None,
                 },
                 host,
                 rx,

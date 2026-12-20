@@ -215,6 +215,7 @@ async fn stage_content(
     let result = async {
         let content = app_state
             .services
+            .library
             .content_service
             .download_content(url, &download, &sources)
             .await?;

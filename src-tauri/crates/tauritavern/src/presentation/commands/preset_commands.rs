@@ -35,6 +35,7 @@ pub async fn save_preset(
     // Save preset
     app_state
         .services
+        .library
         .preset_service
         .save_preset(&dto.name, &preset_type, &dto.preset_json)
         .await
@@ -66,6 +67,7 @@ pub async fn delete_preset(
     // Delete preset
     app_state
         .services
+        .library
         .preset_service
         .delete_preset(&dto.name, &preset_type)
         .await
@@ -74,6 +76,7 @@ pub async fn delete_preset(
     let source_id = preset_skill_source_id(preset_type.to_api_id(), &dto.name);
     let deleted_skills = app_state
         .services
+        .library
         .skill_service
         .delete_skills_for_source(SKILL_SOURCE_KIND_PRESET, &source_id)
         .await
@@ -116,6 +119,7 @@ pub async fn restore_preset(
     // Try to restore default preset
     match app_state
         .services
+        .library
         .preset_service
         .restore_default_preset(&dto.name, &preset_type)
         .await

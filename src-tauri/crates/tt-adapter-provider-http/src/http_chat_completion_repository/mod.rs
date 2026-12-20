@@ -14,9 +14,12 @@ use tt_domain::models::endpoint_url::append_endpoint_path;
 use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
 use tt_ports::repositories::chat_completion_repository::{
     ChatCompletionApiConfig, ChatCompletionRepository, ChatCompletionRepositoryGenerateResponse,
-    ChatCompletionSource, ChatCompletionStreamDelta, GenerationCall, WireRequest,
+    ChatCompletionSource, ChatCompletionStreamDelta, ChatCompletionWireCodec,
+    ChatCompletionWirePayloadRequest, EncodedWirePayload, GenerationCall, WireRequest,
 };
 
+use crate::payload::ProviderWirePayloadBuilder;
+use crate::provider_profile::{ModelCatalogKind, openai_compat_provider_profile};
 use crate::provider_request::{EVENT_STREAM, JSON, ProviderRequest};
 use crate::provider_response;
 
@@ -475,56 +478,40 @@ fn provider_api(
     endpoint_path: &str,
 ) -> Result<(ProviderApi, &'static str), DomainError> {
     let source_name = source.display_name();
+    let transport_source = provider_transport_source(source, endpoint_path)?;
 
-    Ok(
-        match (
-            provider_transport_source(source, endpoint_path)?,
-            endpoint_path,
-        ) {
-            (ChatCompletionSource::OpenAi, "/responses") => {
-                (ProviderApi::OpenAiResponses, "OpenAI Responses")
-            }
-            (ChatCompletionSource::Custom, "/responses") => {
-                (ProviderApi::OpenAiResponses, "Custom OpenAI Responses")
-            }
-            (ChatCompletionSource::Custom, "/interactions") => (
-                ProviderApi::GeminiInteractions,
-                "Custom Gemini Interactions",
-            ),
-            (ChatCompletionSource::Custom, "/messages") => {
-                (ProviderApi::Claude, "Custom Claude Messages")
-            }
-            (
-                ChatCompletionSource::OpenAi
-                | ChatCompletionSource::OpenRouter
-                | ChatCompletionSource::Custom
-                | ChatCompletionSource::DeepSeek
-                | ChatCompletionSource::Groq
-                | ChatCompletionSource::Moonshot
-                | ChatCompletionSource::NanoGpt
-                | ChatCompletionSource::Chutes
-                | ChatCompletionSource::SiliconFlow
-                | ChatCompletionSource::WorkersAi
-                | ChatCompletionSource::Zai
-                | ChatCompletionSource::MiniMax
-                | ChatCompletionSource::Xai
-                | ChatCompletionSource::Pollinations
-                | ChatCompletionSource::ElectronHub
-                | ChatCompletionSource::Fireworks
-                | ChatCompletionSource::Perplexity
-                | ChatCompletionSource::MistralAi,
-                _,
-            ) => (ProviderApi::OpenAi, source_name),
-            (ChatCompletionSource::Cohere, _) => (ProviderApi::Cohere, source_name),
-            (ChatCompletionSource::Claude, _) => (ProviderApi::Claude, source_name),
-            (ChatCompletionSource::AwsBedrock, _) => (ProviderApi::AwsBedrock, source_name),
-            (ChatCompletionSource::Makersuite, _) => (ProviderApi::Makersuite, source_name),
-            (ChatCompletionSource::VertexAi, _) => (ProviderApi::VertexAi, source_name),
-            (ChatCompletionSource::OpenCode, _) => {
-                unreachable!("OpenCode source is resolved to its wire transport before dispatch")
-            }
-        },
-    )
+    Ok(match (transport_source, endpoint_path) {
+        (ChatCompletionSource::OpenAi, "/responses") => {
+            (ProviderApi::OpenAiResponses, "OpenAI Responses")
+        }
+        (ChatCompletionSource::Custom, "/responses") => {
+            (ProviderApi::OpenAiResponses, "Custom OpenAI Responses")
+        }
+        (ChatCompletionSource::Custom, "/interactions") => (
+            ProviderApi::GeminiInteractions,
+            "Custom Gemini Interactions",
+        ),
+        (ChatCompletionSource::Custom, "/messages") => {
+            (ProviderApi::Claude, "Custom Claude Messages")
+        }
+        (ChatCompletionSource::Cohere, _) => (ProviderApi::Cohere, source_name),
+        (ChatCompletionSource::Claude, _) => (ProviderApi::Claude, source_name),
+        (ChatCompletionSource::AwsBedrock, _) => (ProviderApi::AwsBedrock, source_name),
+        (ChatCompletionSource::Makersuite, _) => (ProviderApi::Makersuite, source_name),
+        (ChatCompletionSource::VertexAi, _) => (ProviderApi::VertexAi, source_name),
+        (ChatCompletionSource::OpenCode, _) => {
+            unreachable!("OpenCode source is resolved to its wire transport before dispatch")
+        }
+        (other, _) if openai_compat_provider_profile(other).is_some() => {
+            (ProviderApi::OpenAi, source_name)
+        }
+        (other, _) => {
+            return Err(DomainError::InvalidData(format!(
+                "Unsupported chat completion transport source: {}",
+                other.key()
+            )));
+        }
+    })
 }
 
 fn response_format(stream: bool) -> &'static str {
@@ -555,6 +542,15 @@ fn provider_transport_source(
     }
 }
 
+impl ChatCompletionWireCodec for HttpChatCompletionRepository {
+    fn encode_request(
+        &self,
+        request: ChatCompletionWirePayloadRequest,
+    ) -> Result<EncodedWirePayload, DomainError> {
+        ProviderWirePayloadBuilder.encode_request(request)
+    }
+}
+
 #[async_trait]
 impl ChatCompletionRepository for HttpChatCompletionRepository {
     async fn list_models(
@@ -564,53 +560,38 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
     ) -> Result<Value, DomainError> {
         let source_name = source.display_name();
 
-        match source {
-            ChatCompletionSource::OpenAi
-            | ChatCompletionSource::OpenCode
-            | ChatCompletionSource::OpenRouter
-            | ChatCompletionSource::Custom
-            | ChatCompletionSource::DeepSeek
-            | ChatCompletionSource::Groq
-            | ChatCompletionSource::Moonshot
-            | ChatCompletionSource::Chutes
-            | ChatCompletionSource::Zai
-            | ChatCompletionSource::ElectronHub
-            | ChatCompletionSource::MistralAi => {
-                openai::list_models(self, config, source_name).await
-            }
-            ChatCompletionSource::SiliconFlow => {
-                openai::list_models_with_path(
-                    self,
-                    config,
-                    source_name,
-                    "/models?type=text&sub_type=chat",
-                )
-                .await
-            }
-            ChatCompletionSource::WorkersAi => {
-                openai_catalog::list_workers_ai_models(self, config).await
-            }
-            ChatCompletionSource::Pollinations => {
-                openai_catalog::list_pollinations_models(self, config).await
-            }
-            ChatCompletionSource::Xai => openai_catalog::list_xai_models(self, config).await,
-            ChatCompletionSource::Fireworks => {
-                openai_catalog::list_fireworks_models(self, config).await
-            }
-            ChatCompletionSource::Cohere => cohere::list_models(self, config).await,
-            ChatCompletionSource::NanoGpt => {
-                openai::list_models_with_path(self, config, source_name, "/models?detailed=true")
-                    .await
-            }
-            ChatCompletionSource::MiniMax | ChatCompletionSource::Perplexity => {
-                Err(DomainError::InvalidData(format!(
+        if let Some(profile) = openai_compat_provider_profile(source) {
+            return match profile.catalog {
+                ModelCatalogKind::StandardModelsPath(path) => {
+                    openai::list_models_with_path(self, config, source_name, path).await
+                }
+                ModelCatalogKind::WorkersAi => {
+                    openai_catalog::list_workers_ai_models(self, config).await
+                }
+                ModelCatalogKind::Pollinations => {
+                    openai_catalog::list_pollinations_models(self, config).await
+                }
+                ModelCatalogKind::Xai => openai_catalog::list_xai_models(self, config).await,
+                ModelCatalogKind::Fireworks => {
+                    openai_catalog::list_fireworks_models(self, config).await
+                }
+                ModelCatalogKind::Unsupported => Err(DomainError::InvalidData(format!(
                     "{source_name} does not expose dynamic model listing; status bypass belongs to the application service"
-                )))
-            }
+                ))),
+            };
+        }
+
+        match source {
+            ChatCompletionSource::OpenCode => openai::list_models(self, config, source_name).await,
+            ChatCompletionSource::Cohere => cohere::list_models(self, config).await,
             ChatCompletionSource::AwsBedrock => aws_bedrock::list_models(self, config).await,
             ChatCompletionSource::Claude => claude::list_models(self, config).await,
             ChatCompletionSource::Makersuite => makersuite::list_models(self, config).await,
             ChatCompletionSource::VertexAi => vertexai::list_models(self, config).await,
+            other => Err(DomainError::InvalidData(format!(
+                "Unsupported model catalog source: {}",
+                other.key()
+            ))),
         }
     }
 

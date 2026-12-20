@@ -1,6 +1,6 @@
 # Agent
 
-TauriTavern 的 Agent 通过模型与工具循环处理任务。Chat 将工作文件提交到聊天，Session 在持续会话中直接答复；两者共用前端 PromptManager 和 Rust 内核。
+TauriTavern 的 Agent 通过模型与工具循环处理任务。Chat 将工作文件提交到聊天，Session 在持续会话中直接答复；两者与普通聊天共享 Rust 进程内的 `ContextCompilerService` 提示词编译内核（详见 [PromptAssembly](PromptAssembly.md)）。
 
 Chat 把创作过程与聊天展示分开：草稿可以反复修改，辅助资料按需读取，聊天中呈现提交的内容。
 

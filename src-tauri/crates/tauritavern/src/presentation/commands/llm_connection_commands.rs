@@ -26,7 +26,7 @@ pub async fn llm_connection_handle(
     request: LlmConnectionRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let service = &app_state.services.llm_connection_service;
+    let service = &app_state.services.providers.llm_connection_service;
     match request {
         LlmConnectionRequest::List => {
             let connections = run_command(

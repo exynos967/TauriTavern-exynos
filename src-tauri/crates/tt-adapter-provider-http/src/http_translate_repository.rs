@@ -30,19 +30,24 @@ impl TranslateRepository for HttpTranslateRepository {
             None => self.http_clients.client(HttpClientProfile::Translation)?,
         };
         match request {
-            TranslateRequest::Google { text, lang } => translate_google(client, text, lang).await,
+            TranslateRequest::Google { .. } => Err(DomainError::InvalidData(
+                "Google Translate scraper backend has been retired; use DeepL, LibreTranslate, or DeepLX."
+                    .to_string(),
+            )),
+            TranslateRequest::Lingva { .. } => Err(DomainError::InvalidData(
+                "Lingva scraper backend has been retired; use DeepL, LibreTranslate, or DeepLX."
+                    .to_string(),
+            )),
+            TranslateRequest::OneRing { .. } => Err(DomainError::InvalidData(
+                "OneRing legacy translation backend has been retired; use DeepL, LibreTranslate, or DeepLX."
+                    .to_string(),
+            )),
             TranslateRequest::Libre {
                 url,
                 api_key,
                 text,
                 lang,
             } => translate_libre(client, url, api_key, text, lang).await,
-            TranslateRequest::Lingva {
-                base_url,
-                text,
-                lang,
-                ..
-            } => translate_lingva(client, base_url, text, lang).await,
             TranslateRequest::Deepl {
                 endpoint,
                 auth_key,
@@ -52,13 +57,6 @@ impl TranslateRepository for HttpTranslateRepository {
             TranslateRequest::Deeplx {
                 url, text, lang, ..
             } => translate_deeplx(client, url, text, lang).await,
-            TranslateRequest::OneRing {
-                url,
-                text,
-                from_lang,
-                to_lang,
-                ..
-            } => translate_onering(client, url, text, from_lang, to_lang).await,
         }
     }
 }
@@ -70,17 +68,7 @@ fn user_endpoint(request: &TranslateRequest) -> Option<&Url> {
             url,
             user_configured_endpoint: true,
             ..
-        }
-        | TranslateRequest::OneRing {
-            url,
-            user_configured_endpoint: true,
-            ..
         } => Some(url),
-        TranslateRequest::Lingva {
-            base_url,
-            user_configured_endpoint: true,
-            ..
-        } => Some(base_url),
         _ => None,
     }
 }
@@ -118,54 +106,6 @@ async fn send_json_field(
         .ok_or_else(|| DomainError::InternalError(format!("{provider} response missing {field}")))
 }
 
-async fn translate_google(
-    client: reqwest::Client,
-    text: String,
-    lang: String,
-) -> Result<String, DomainError> {
-    let request = client
-        .get("https://translate.googleapis.com/translate_a/single")
-        .query(&[
-            ("client", "gtx"),
-            ("sl", "auto"),
-            ("tl", lang.as_str()),
-            ("dt", "t"),
-            ("q", text.as_str()),
-        ]);
-
-    parse_google_translation(send_json(request, "Google Translate").await?)
-}
-
-fn parse_google_translation(json: Value) -> Result<String, DomainError> {
-    let Some(root) = json.as_array() else {
-        return Err(DomainError::InternalError(
-            "Google Translate response is not an array".to_string(),
-        ));
-    };
-
-    let Some(segments) = root.first().and_then(|value| value.as_array()) else {
-        return Err(DomainError::InternalError(
-            "Google Translate response missing segments".to_string(),
-        ));
-    };
-
-    let mut result = String::new();
-    for segment in segments {
-        let Some(translated) = segment.get(0).and_then(|value| value.as_str()) else {
-            continue;
-        };
-        result.push_str(translated);
-    }
-
-    if result.is_empty() {
-        return Err(DomainError::InternalError(
-            "Google Translate response missing translation text".to_string(),
-        ));
-    }
-
-    Ok(result)
-}
-
 async fn translate_libre(
     client: reqwest::Client,
     url: Url,
@@ -195,28 +135,6 @@ async fn translate_libre(
 
     send_json_field(request, "LibreTranslate", "translatedText", |json| {
         json.get("translatedText").and_then(Value::as_str)
-    })
-    .await
-}
-
-async fn translate_lingva(
-    client: reqwest::Client,
-    base_url: Url,
-    text: String,
-    lang: String,
-) -> Result<String, DomainError> {
-    let mut url = base_url;
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|_| DomainError::InvalidData("Lingva URL cannot be a base".to_string()))?;
-        segments.push("auto");
-        segments.push(lang.as_str());
-        segments.push(text.as_str());
-    }
-
-    send_json_field(client.get(url), "Lingva", "translation", |json| {
-        json.get("translation").and_then(Value::as_str)
     })
     .await
 }
@@ -270,25 +188,6 @@ async fn translate_deeplx(
     .await
 }
 
-async fn translate_onering(
-    client: reqwest::Client,
-    url: Url,
-    text: String,
-    from_lang: String,
-    to_lang: String,
-) -> Result<String, DomainError> {
-    let request = client.get(url).query(&[
-        ("text", text.as_str()),
-        ("from_lang", from_lang.as_str()),
-        ("to_lang", to_lang.as_str()),
-    ]);
-
-    send_json_field(request, "OneRing", "result", |json| {
-        json.get("result").and_then(Value::as_str)
-    })
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,24 +204,11 @@ mod tests {
                 text: "hello".into(),
                 lang: "en".into(),
             },
-            TranslateRequest::Lingva {
-                base_url: url(),
-                user_configured_endpoint: true,
-                text: "hello".into(),
-                lang: "en".into(),
-            },
             TranslateRequest::Deeplx {
                 url: url(),
                 user_configured_endpoint: true,
                 text: "hello".into(),
                 lang: "en".into(),
-            },
-            TranslateRequest::OneRing {
-                url: url(),
-                user_configured_endpoint: true,
-                text: "hello".into(),
-                from_lang: "zh".into(),
-                to_lang: "en".into(),
             },
         ] {
             let error = repository.translate(request).await.unwrap_err();
@@ -330,18 +216,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn google_translation_parser_collects_segments() {
-        let json = serde_json::json!([
-            [
-                ["Hello ", "你好", null, null, 1],
-                ["world", "世界", null, null, 1]
-            ],
-            null,
-            "zh-CN"
-        ]);
-
-        let translated = parse_google_translation(json).unwrap();
-        assert_eq!(translated, "Hello world");
+    #[tokio::test]
+    async fn scraper_and_legacy_translate_backends_are_retired() {
+        let repository =
+            HttpTranslateRepository::new(Arc::new(HttpClientPool::new("TauriTavern/test")));
+        let url = || Url::parse("http://127.0.0.1:9/translate").unwrap();
+        for request in [
+            TranslateRequest::Google {
+                text: "hello".into(),
+                lang: "en".into(),
+            },
+            TranslateRequest::Lingva {
+                base_url: url(),
+                user_configured_endpoint: false,
+                text: "hello".into(),
+                lang: "en".into(),
+            },
+            TranslateRequest::OneRing {
+                url: url(),
+                user_configured_endpoint: false,
+                text: "hello".into(),
+                from_lang: "zh".into(),
+                to_lang: "en".into(),
+            },
+        ] {
+            let error = repository.translate(request).await.unwrap_err();
+            assert!(error.to_string().contains("has been retired"), "{error}");
+        }
     }
 }

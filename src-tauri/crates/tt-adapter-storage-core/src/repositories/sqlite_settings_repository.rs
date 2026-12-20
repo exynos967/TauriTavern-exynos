@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -17,8 +17,12 @@ use crate::preset_file_naming::load_named_preset_files;
 use crate::repositories::settings_fields::{
     UserSettingsSections, read_legacy_flat_tauritavern_settings,
 };
+use crate::repositories::sqlite_preset_repository::{
+    META_LEGACY_PRESETS_MIGRATED, preset_type_db_key,
+};
 use crate::sillytavern_sorting::{
-    compare_js_default, sort_paths_by_file_name_js_default, sort_strings_sillytavern_name,
+    compare_js_default, compare_sillytavern_name, sort_paths_by_file_name_js_default,
+    sort_strings_sillytavern_name,
 };
 use crate::sqlite::migration::{finalize_sha256_hex, sha256_hex};
 use crate::sqlite::{SqliteLibrary, exec, map_sqlite_error, now_epoch_ms, query_vec};
@@ -26,8 +30,12 @@ use tt_contracts::byte_commit::CommitBegin;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::persona::{Personas, take_personas};
+use tt_domain::models::preset::PresetType;
 use tt_domain::models::settings::repair::repair_prompt_manager_settings;
-use tt_domain::models::settings::revision::UserSettingsRevision;
+use tt_domain::models::settings::revision::{
+    GlobalVariablesUpdate, GlobalVariablesWriteResult, SettingsRevisionTransition,
+    UserSettingsRevision, try_apply_global_variable_ops,
+};
 use tt_domain::models::settings::{
     ChatBackupSettings, DynamicThemeSettings, SettingsSnapshot, TauriTavernSettings,
 };
@@ -167,7 +175,8 @@ impl SqliteSettingsRepository {
 
     fn compute_revision(texts: &[Vec<u8>; 5]) -> UserSettingsRevision {
         let mut digests = [0u8; 32 * 5];
-        for (slot, text) in digests.chunks_exact_mut(32).zip(texts) {
+        let (slots, _) = digests.as_chunks_mut::<32>();
+        for (slot, text) in slots.iter_mut().zip(texts) {
             slot.copy_from_slice(&Sha256::digest(text));
         }
         UserSettingsRevision {
@@ -221,24 +230,45 @@ impl SqliteSettingsRepository {
 
     pub fn write_global_variables_in_tx(
         tx: &rusqlite::Transaction<'_>,
-        vars: serde_json::Map<String, Value>,
+        update: GlobalVariablesUpdate,
         now: i64,
-    ) -> Result<(), DomainError> {
-        let raw: Option<String> = tx
-            .query_row(
-                "SELECT raw_json FROM settings_sections WHERE section = 'core'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| map_sqlite_error("Load core settings", e))?;
-        let mut core = JsonDocument::parse(raw.as_deref().unwrap_or("{}").as_bytes())
+    ) -> Result<GlobalVariablesWriteResult, DomainError> {
+        let mut texts = Self::read_stored_texts(tx)?;
+        let previous = Self::compute_revision(&texts);
+        let raw_core = if texts[CORE_INDEX].is_empty() {
+            b"{}".as_slice()
+        } else {
+            &texts[CORE_INDEX]
+        };
+        let mut core = JsonDocument::parse(raw_core)
             .map_err(|e| DomainError::InvalidData(format!("Invalid core settings: {e}")))?;
+        let merged_globals = match update {
+            GlobalVariablesUpdate::ReplaceAll(vars) => vars,
+            GlobalVariablesUpdate::Patch(ops) => {
+                let mut live: serde_json::Map<String, Value> = core
+                    .get(&["extension_settings", "variables", "global"])
+                    .map_err(|e| {
+                        DomainError::InvalidData(format!("Invalid global variables: {e}"))
+                    })?
+                    .unwrap_or_default();
+                try_apply_global_variable_ops(&mut live, &ops)?;
+                live
+            }
+        };
         core.object_entry(&["extension_settings", "variables"])
             .map_err(|e| DomainError::InvalidData(format!("Invalid variable settings: {e}")))?
-            .set("global", &Value::Object(vars));
-        Self::persist_section_in_tx(tx, SECTION_KEYS[CORE_INDEX], &core.to_vec(), now)?;
-        Self::clear_legacy_globals(tx)
+            .set("global", &Value::Object(merged_globals.clone()));
+        let next_bytes = core.to_vec();
+        if next_bytes != texts[CORE_INDEX] {
+            Self::persist_section_in_tx(tx, SECTION_KEYS[CORE_INDEX], &next_bytes, now)?;
+            texts[CORE_INDEX] = next_bytes;
+        }
+        Self::clear_legacy_globals(tx)?;
+        let current = Self::compute_revision(&texts);
+        Ok(GlobalVariablesWriteResult {
+            transition: SettingsRevisionTransition { previous, current },
+            merged_globals,
+        })
     }
 
     fn clear_legacy_globals(tx: &rusqlite::Transaction<'_>) -> Result<(), DomainError> {
@@ -329,17 +359,79 @@ impl SqliteSettingsRepository {
         .map_err(|e| DomainError::InternalError(format!("Preset read task failed: {e}")))?
     }
 
+    async fn read_merged_presets(
+        &self,
+        preset_type: &PresetType,
+    ) -> Result<Vec<(String, String)>, DomainError> {
+        let type_key = preset_type_db_key(preset_type).to_owned();
+        let (mut items, legacy_migrated): (Vec<(String, String)>, bool) = self
+            .library
+            .read_async(move |conn| {
+                let rows = query_vec(
+                    conn,
+                    "SELECT name, raw_json FROM presets WHERE preset_type = ?1",
+                    [type_key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    ["Prepare read presets", "Query presets", "Collect presets"],
+                )?;
+                let migrated: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM schema_meta WHERE key = ?1",
+                        [META_LEGACY_PRESETS_MIGRATED],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Check legacy preset migration marker", e))?;
+                Ok((rows, migrated.as_deref() == Some("1")))
+            })
+            .await?;
+
+        if legacy_migrated {
+            // Once startup migration has completed, SQLite `presets` is strictly authoritative:
+            // never resurrect deleted presets from leftover legacy flat files on disk.
+            return Ok(items);
+        }
+
+        let mut seen_names: HashSet<String> = items.iter().map(|(name, _)| name.clone()).collect();
+        let legacy_dir = self.user_dir.join(preset_type.directory_name());
+        let legacy_files = load_named_preset_files(&legacy_dir).await?;
+        for file in legacy_files {
+            if seen_names.insert(file.name.clone()) {
+                items.push((file.name, file.raw_content));
+            }
+        }
+        Ok(items)
+    }
+
+    async fn read_presets_raw_objects(
+        &self,
+        preset_type: &PresetType,
+    ) -> Result<Vec<Box<RawValue>>, DomainError> {
+        let mut items = self.read_merged_presets(preset_type).await?;
+        items
+            .sort_by(|a, b| compare_js_default(&format!("{}.json", a.0), &format!("{}.json", b.0)));
+        let mut out = Vec::with_capacity(items.len());
+        for (_, text) in items {
+            if let Ok(raw) = RawValue::from_string(text)
+                && raw.get().trim_start().starts_with('{')
+            {
+                out.push(raw);
+            }
+        }
+        Ok(out)
+    }
+
     async fn read_ai_settings(
         &self,
-        dir_name: &str,
+        preset_type: &PresetType,
     ) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        let dir = self.user_dir.join(dir_name);
-        let named_files = load_named_preset_files(&dir).await?;
-        let mut settings = Vec::with_capacity(named_files.len());
-        let mut names = Vec::with_capacity(named_files.len());
-        for file in named_files {
-            settings.push(file.raw_content);
-            names.push(file.name);
+        let mut items = self.read_merged_presets(preset_type).await?;
+        items.sort_by(|a, b| compare_sillytavern_name(&a.0, &b.0));
+        let mut settings = Vec::with_capacity(items.len());
+        let mut names = Vec::with_capacity(items.len());
+        for (name, raw_content) in items {
+            settings.push(raw_content);
+            names.push(name);
         }
         Ok((settings, names))
     }
@@ -945,10 +1037,61 @@ impl SettingsRepository for SqliteSettingsRepository {
                     hasher.update([0xffu8]);
                 }
 
-                // 2. Remaining filesystem preset directories & physical User Avatars
+                // 1b. SQLite-backed v8 `presets` table
+                {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT preset_type, name, sha256, revision, updated_at_ms
+                             FROM presets
+                             ORDER BY preset_type, name",
+                        )
+                        .map_err(|e| map_sqlite_error("Prepare presets signature query", e))?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, i64>(3)?,
+                                row.get::<_, i64>(4)?,
+                            ))
+                        })
+                        .map_err(|e| map_sqlite_error("Query presets signature rows", e))?;
+                    for row in rows {
+                        let (preset_type, name, sha256, revision, updated_at_ms) =
+                            row.map_err(|e| map_sqlite_error("Read presets signature row", e))?;
+                        hasher.update(preset_type.as_bytes());
+                        hasher.update([0u8]);
+                        hasher.update(name.as_bytes());
+                        hasher.update([0u8]);
+                        hasher.update(sha256.as_bytes());
+                        hasher.update([0u8]);
+                        hasher.update(revision.to_le_bytes());
+                        hasher.update(updated_at_ms.to_le_bytes());
+                    }
+                    hasher.update([0xffu8]);
+                }
+
+                // 2. Remaining filesystem directories & physical User Avatars
+                // Once legacy flat presets are migrated into SQLite v8, only `movingUI` remains
+                // filesystem-backed so leftover flat preset files cannot skew the aggregate signature.
+                let legacy_migrated = conn
+                    .query_row(
+                        "SELECT value FROM schema_meta WHERE key = ?1",
+                        [META_LEGACY_PRESETS_MIGRATED],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Check legacy preset migration marker", e))?
+                    .as_deref()
+                    == Some("1");
                 let mut fs_entries: Vec<(String, u64, u128)> = Vec::new();
-                for dir_name in FS_PRESET_DIRECTORIES {
-                    collect_fs_sig(&user_dir, dir_name, true, &mut fs_entries)?;
+                if legacy_migrated {
+                    collect_fs_sig(&user_dir, "movingUI", true, &mut fs_entries)?;
+                } else {
+                    for dir_name in FS_PRESET_DIRECTORIES {
+                        collect_fs_sig(&user_dir, dir_name, true, &mut fs_entries)?;
+                    }
                 }
                 collect_fs_sig(&user_dir, "User Avatars", false, &mut fs_entries)?;
                 fs_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -977,35 +1120,35 @@ impl SettingsRepository for SqliteSettingsRepository {
     }
 
     async fn get_instruct_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
-        self.read_fs_presets("instruct").await
+        self.read_presets_raw_objects(&PresetType::Instruct).await
     }
 
     async fn get_context_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
-        self.read_fs_presets("context").await
+        self.read_presets_raw_objects(&PresetType::Context).await
     }
 
     async fn get_sysprompt_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
-        self.read_fs_presets("sysprompt").await
+        self.read_presets_raw_objects(&PresetType::SysPrompt).await
     }
 
     async fn get_reasoning_presets(&self) -> Result<Vec<Box<RawValue>>, DomainError> {
-        self.read_fs_presets("reasoning").await
+        self.read_presets_raw_objects(&PresetType::Reasoning).await
     }
 
     async fn get_koboldai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        self.read_ai_settings("KoboldAI Settings").await
+        self.read_ai_settings(&PresetType::Kobold).await
     }
 
     async fn get_novelai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        self.read_ai_settings("NovelAI Settings").await
+        self.read_ai_settings(&PresetType::Novel).await
     }
 
     async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        self.read_ai_settings("OpenAI Settings").await
+        self.read_ai_settings(&PresetType::OpenAI).await
     }
 
     async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
-        self.read_ai_settings("TextGen Settings").await
+        self.read_ai_settings(&PresetType::TextGen).await
     }
 
     async fn get_world_names(&self) -> Result<Vec<String>, DomainError> {
@@ -1041,6 +1184,53 @@ impl SettingsRepository for SqliteSettingsRepository {
                 raw_json.to_owned(),
                 "Failed to save native setting",
             )
+            .await
+    }
+
+    async fn update_global_worldbooks(
+        &self,
+        names: Vec<String>,
+    ) -> Result<(Vec<String>, SettingsRevisionTransition), DomainError> {
+        let defaults = Arc::clone(&self.default_sections);
+        self.library
+            .tx_async(move |tx| {
+                let mut stored = Self::read_stored_texts(tx)?;
+                let default_files = defaults.files()?;
+                let now = now_epoch_ms();
+                let mut baseline_texts = stored.clone();
+                let (core_bytes, mut core_doc) = Self::load_or_init_section(
+                    tx,
+                    CORE_INDEX,
+                    &stored[CORE_INDEX],
+                    &default_files[CORE_INDEX],
+                    now,
+                )?;
+                if baseline_texts[CORE_INDEX].is_empty() {
+                    baseline_texts[CORE_INDEX] = core_bytes.clone();
+                }
+                let previous = Self::compute_revision(&baseline_texts);
+                let value = Value::Array(names.iter().cloned().map(Value::String).collect());
+                core_doc
+                    .object_entry(&["world_info_settings", "world_info"])
+                    .map_err(|e| {
+                        DomainError::InvalidData(format!("Invalid world_info_settings: {e}"))
+                    })?
+                    .set("globalSelect", &value);
+                // Clean up any legacy flat `world_info.globalSelect` key if present.
+                if let Some(flat_wi) = core_doc
+                    .object_mut(&["world_info"])
+                    .map_err(|e| DomainError::InvalidData(format!("Invalid world_info: {e}")))?
+                {
+                    flat_wi.remove("globalSelect");
+                }
+                let next_bytes = core_doc.to_vec();
+                if next_bytes != core_bytes {
+                    Self::persist_section_in_tx(tx, SECTION_KEYS[CORE_INDEX], &next_bytes, now)?;
+                }
+                stored[CORE_INDEX] = next_bytes;
+                let current = Self::compute_revision(&stored);
+                Ok((names, SettingsRevisionTransition { previous, current }))
+            })
             .await
     }
 }
@@ -1301,5 +1491,157 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rem, 0);
+    }
+
+    #[tokio::test]
+    async fn sqlite_presets_take_precedence_merge_legacy_fs_and_invalidate_signature() {
+        use crate::repositories::SqlitePresetRepository;
+        use tt_ports::repositories::preset_repository::PresetRepository;
+
+        let temp = tempfile::tempdir().unwrap();
+        let user_dir = temp.path().join("default-user");
+        let openai_dir = user_dir.join(PresetType::OpenAI.directory_name());
+        let instruct_dir = user_dir.join(PresetType::Instruct.directory_name());
+        tokio::fs::create_dir_all(&openai_dir).await.unwrap();
+        tokio::fs::create_dir_all(&instruct_dir).await.unwrap();
+
+        // Seed legacy filesystem fixtures: one overlapping name ("Shared") and one legacy-only name.
+        tokio::fs::write(
+            openai_dir.join("Shared.json"),
+            r#"{"name":"Shared","temperature":0.2}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            openai_dir.join("LegacyOnly.json"),
+            r#"{"name":"LegacyOnly","temperature":0.3}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            instruct_dir.join("Alpaca.json"),
+            r#"{"name":"Alpaca","input_sequence":"FS_ALPACA"}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            instruct_dir.join("LegacyInstruct.json"),
+            r#"{"name":"LegacyInstruct","input_sequence":"FS_LEGACY"}"#,
+        )
+        .await
+        .unwrap();
+
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        let preset_repo = SqlitePresetRepository::new(Arc::clone(&library));
+        let settings_repo = SqliteSettingsRepository::new(
+            Arc::clone(&library),
+            user_dir.clone(),
+            JsonDocument::parse(b"{}").unwrap(),
+            TauriTavernSettings::default(),
+            Arc::default(),
+            1024 * 1024,
+        );
+
+        let sig_before = settings_repo
+            .get_sillytavern_settings_signature()
+            .await
+            .unwrap();
+
+        // Write live SQLite presets without touching disk: overrides "Shared" & "Alpaca", adds "SqliteOnly" & "ChatML".
+        preset_repo
+            .save_preset(
+                "Shared",
+                &PresetType::OpenAI,
+                JsonDocument::parse(br#"{"temperature":1.3}"#).unwrap(),
+            )
+            .await
+            .unwrap();
+        preset_repo
+            .save_preset(
+                "SqliteOnly",
+                &PresetType::OpenAI,
+                JsonDocument::parse(br#"{"temperature":0.9}"#).unwrap(),
+            )
+            .await
+            .unwrap();
+        preset_repo
+            .save_preset(
+                "Alpaca",
+                &PresetType::Instruct,
+                JsonDocument::parse(br#"{"input_sequence":"SQLITE_ALPACA"}"#).unwrap(),
+            )
+            .await
+            .unwrap();
+        preset_repo
+            .save_preset(
+                "ChatML",
+                &PresetType::Instruct,
+                JsonDocument::parse(br#"{"input_sequence":"<|im_start|>"}"#).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // 1. Signature immediately invalidates upon SQLite preset insert and upon update/delete.
+        let sig_after_insert = settings_repo
+            .get_sillytavern_settings_signature()
+            .await
+            .unwrap();
+        assert_ne!(sig_before, sig_after_insert);
+
+        // 2. OpenAI settings return SQLite-authoritative values merged with unmigrated FS files in ST name order.
+        let (openai_raws, openai_names) = settings_repo.get_openai_settings().await.unwrap();
+        assert_eq!(openai_names, vec!["LegacyOnly", "Shared", "SqliteOnly"]);
+        let shared_idx = openai_names.iter().position(|n| n == "Shared").unwrap();
+        let shared_val: Value = serde_json::from_str(&openai_raws[shared_idx]).unwrap();
+        assert_eq!(shared_val["temperature"], 1.3);
+        let legacy_idx = openai_names.iter().position(|n| n == "LegacyOnly").unwrap();
+        let legacy_val: Value = serde_json::from_str(&openai_raws[legacy_idx]).unwrap();
+        assert_eq!(legacy_val["temperature"], 0.3);
+        let sqlite_only_idx = openai_names.iter().position(|n| n == "SqliteOnly").unwrap();
+        let sqlite_only_val: Value = serde_json::from_str(&openai_raws[sqlite_only_idx]).unwrap();
+        assert_eq!(sqlite_only_val["temperature"], 0.9);
+
+        // 3. Instruct presets return RawValue objects sorted in JS default order with SQLite precedence.
+        let instruct = settings_repo.get_instruct_presets().await.unwrap();
+        let parsed_instruct: Vec<Value> = instruct
+            .iter()
+            .map(|raw| serde_json::from_str(raw.get()).unwrap())
+            .collect();
+        let instruct_names: Vec<&str> = parsed_instruct
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(instruct_names, vec!["Alpaca", "ChatML", "LegacyInstruct"]);
+        assert_eq!(parsed_instruct[0]["input_sequence"], "SQLITE_ALPACA");
+        assert_eq!(parsed_instruct[1]["input_sequence"], "<|im_start|>");
+        assert_eq!(parsed_instruct[2]["input_sequence"], "FS_LEGACY");
+
+        // 4. Updating an existing SQLite preset invalidates signature again (revision + sha256 change).
+        preset_repo
+            .save_preset(
+                "Shared",
+                &PresetType::OpenAI,
+                JsonDocument::parse(br#"{"temperature":1.5}"#).unwrap(),
+            )
+            .await
+            .unwrap();
+        let sig_after_update = settings_repo
+            .get_sillytavern_settings_signature()
+            .await
+            .unwrap();
+        assert_ne!(sig_after_insert, sig_after_update);
+
+        // 5. Deleting a SQLite-only preset removes it and invalidates signature again.
+        preset_repo
+            .delete_preset("SqliteOnly", &PresetType::OpenAI)
+            .await
+            .unwrap();
+        let sig_after_delete = settings_repo
+            .get_sillytavern_settings_signature()
+            .await
+            .unwrap();
+        assert_ne!(sig_after_update, sig_after_delete);
+        let (_, remaining_openai_names) = settings_repo.get_openai_settings().await.unwrap();
+        assert_eq!(remaining_openai_names, vec!["LegacyOnly", "Shared"]);
     }
 }

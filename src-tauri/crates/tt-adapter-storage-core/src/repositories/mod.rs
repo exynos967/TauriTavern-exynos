@@ -9,6 +9,8 @@ mod file_launch_record_repository;
 mod settings_fields;
 mod sqlite_chat_repository;
 mod sqlite_config_repositories;
+mod sqlite_preset_repository;
+mod sqlite_script_repository;
 mod sqlite_settings_repository;
 
 pub use file_asset_repository::FileAssetRepository;
@@ -21,6 +23,11 @@ pub use sqlite_config_repositories::{
     SqliteMcpServerRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
     SqliteSecretRepository, SqliteThemeRepository,
 };
+pub use sqlite_preset_repository::{
+    ALL_PRESET_TYPES, DefaultPresetAssetReader, SqlitePresetRepository, preset_type_db_key,
+    validate_preset_name,
+};
+pub use sqlite_script_repository::SqliteScriptRepository;
 pub use sqlite_settings_repository::{
     SqliteSettingsRepository, list_sorted_world_names, load_native_settings_from_sqlite,
     load_tauritavern_settings_for_data_root, load_tauritavern_settings_for_data_root_with_progress,

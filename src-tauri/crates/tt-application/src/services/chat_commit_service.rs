@@ -98,6 +98,9 @@ impl ChatCommitService {
     ) -> Result<Option<tt_contracts::chat::ChatVariableProjection>, ApplicationError> {
         // Publication reconciles the active swipe and metadata inside the same transaction.
         let (target, projection) = self.repository.finish(session_id, expected_size).await?;
+        // Advance the host monotonic variable/snapshot clock so structural chat edits, message
+        // deletions, and swipe switches invalidate equal-revision sandbox snapshots (P1-R3-07).
+        let _ = crate::services::prompt_template_service::next_host_variable_revision();
         self.chat_history_coordinator
             .note_current_committed(target, commit_reason)
             .await;

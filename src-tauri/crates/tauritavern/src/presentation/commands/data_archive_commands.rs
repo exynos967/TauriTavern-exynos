@@ -38,7 +38,7 @@ pub async fn import_data_archive_from_picker(
         .into_iter()
         .next()
         .ok_or_else(|| CommandError::BadRequest("No archive was selected".into()))?;
-    let service = app_state.services.data_archive_service.clone();
+    let service = app_state.services.sync.data_archive_service.clone();
 
     #[cfg(desktop)]
     let (archive_path, temporary) = {
@@ -84,7 +84,7 @@ pub async fn start_export_data_archive(
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<String, CommandError> {
     log_command("start_export_data_archive");
-    let service = app_state.services.data_archive_service.clone();
+    let service = app_state.services.sync.data_archive_service.clone();
     tauri::async_runtime::spawn_blocking(move || service.start_export())
         .await
         .map_err(|error| {
@@ -100,6 +100,7 @@ pub fn get_data_archive_job_status(
 ) -> Result<DataArchiveJobStatus, CommandError> {
     app_state
         .services
+        .sync
         .data_archive_service
         .get_status(&job_id)
         .map_err(map_command_error("Failed to get data archive job status"))
@@ -112,6 +113,7 @@ pub fn cancel_data_archive_job(
 ) -> Result<(), CommandError> {
     app_state
         .services
+        .sync
         .data_archive_service
         .cancel(&job_id)
         .map_err(map_command_error("Failed to cancel data archive job"))
@@ -124,7 +126,7 @@ pub async fn save_export_data_archive(
     job_id: String,
 ) -> Result<DeliveryResult, CommandError> {
     log_command(format!("save_export_data_archive {job_id}"));
-    let service = &app_state.services.data_archive_service;
+    let service = &app_state.services.sync.data_archive_service;
     let artifact = service.claim_export_artifact(&job_id)?;
     let delivery =
         file_transfer::deliver(&window, artifact.archive_path, &artifact.file_name).await;
@@ -147,6 +149,7 @@ pub async fn export_user_backup_archive(
 ) -> Result<UserBackupResult, CommandError> {
     let includes_secrets = app_state
         .services
+        .library
         .secret_service
         .read_settings()
         .allow_keys_exposure;
@@ -155,6 +158,7 @@ pub async fn export_user_backup_archive(
     ));
     let archive = app_state
         .services
+        .sync
         .data_archive_service
         .export_user_backup(handle, includes_secrets)
         .await?;

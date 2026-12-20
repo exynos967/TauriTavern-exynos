@@ -20,6 +20,14 @@ use tt_ports::database::{
 };
 
 pub const LIBRARY_DB_RELATIVE_PATH: &str = "_tauritavern/library.db";
+/// Durable `schema_meta` quarantine key prefix written BEFORE disk PNG replacement so a crash
+/// or double failure between disk write and SQLite commit can NEVER activate stale script
+/// approvals on a replaced character card (P1-R7-10).
+pub const CHARACTER_REPLACE_QUARANTINE_PREFIX: &str = "character_replace_in_progress:";
+
+pub fn character_replace_quarantine_key(stem: &str) -> String {
+    format!("{CHARACTER_REPLACE_QUARANTINE_PREFIX}{}", stem.trim())
+}
 const MAX_READ_POOL: usize = 8;
 const BUSY_TIMEOUT_MS: i64 = 5_000;
 const DEFAULT_CACHE_SIZE_KIB: i64 = -4_096;

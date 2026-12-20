@@ -184,21 +184,11 @@ impl RemoteEmbeddingRepository for HttpEmbeddingRepository {
                     "Nomic AI",
                 )
             }
-            RemoteEmbeddingProtocol::Extras { base_url, api_key } => {
-                let url = root_path_url(&base_url, "/api/embeddings/compute", "Extras")?;
-                let mut request = self
-                    .user_endpoint_client(&base_url)?
-                    .post(url)
-                    .json(&json!({ "text": texts }));
-                if let Some(api_key) = api_key.filter(|value| !value.trim().is_empty()) {
-                    request = request.header(AUTHORIZATION, format!("Bearer {api_key}"));
-                }
-                let body = self.send_json(request, "Extras").await?;
-                parse_embedding_array(
-                    body.get("embedding")
-                        .ok_or_else(|| invalid_response("Extras", "missing embedding"))?,
-                    "Extras",
-                )
+            RemoteEmbeddingProtocol::Extras { .. } => {
+                return Err(DomainError::InvalidData(
+                    "ST Extras embedding protocol has been retired; use OpenAI, Cohere, Google, Ollama, SiliconFlow, VertexAI, or local Candle embeddings instead."
+                        .to_string(),
+                ));
             }
             RemoteEmbeddingProtocol::GoogleAiStudio { api_key, model } => {
                 let url = Url::parse(&format!(
@@ -636,10 +626,6 @@ mod tests {
                 base_url: base_url(),
                 api_key: Some("key".into()),
             },
-            RemoteEmbeddingProtocol::Extras {
-                base_url: base_url(),
-                api_key: Some("key".into()),
-            },
         ] {
             let request = RemoteEmbeddingRequest {
                 protocol,
@@ -651,6 +637,27 @@ mod tests {
             };
             assert!(error.to_string().contains("requires approval"), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn st_extras_embedding_protocol_is_retired() {
+        let repository =
+            HttpEmbeddingRepository::new(Arc::new(HttpClientPool::new("TauriTavern/test")));
+        let error = repository
+            .embed(RemoteEmbeddingRequest {
+                protocol: RemoteEmbeddingProtocol::Extras {
+                    base_url: "http://127.0.0.1:5100".to_string(),
+                    api_key: None,
+                },
+                texts: vec!["hello".into()],
+                is_query: false,
+            })
+            .await
+            .err()
+            .expect("retired ST Extras embedding must fail");
+        assert!(
+            matches!(error, DomainError::InvalidData(msg) if msg.contains("ST Extras embedding protocol has been retired"))
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ stable 与 canary 的 GitHub Release 提供 web 发行物：
 - stable：`TauriTavern-<version>-web.zip`。
 - canary：`TauriTavern-<YYYYMMDD>-canary-web.zip`。
 
-内容为 `pnpm web:build` 之后的整个 `src/`，与原生 App 使用的前端目录相同。zip 根目录就是 vendor 根目录，解压后按下文在 `init.js` 之前安装 Web Host。
+内容为 `pnpm web:build` 之后的整个 `src/`（原生 App 打包已改为经 `scripts/stage-frontend-dist.mjs` 剔除测试与未编译 TS 源码后的 `dist-frontend/`，两者共享同一运行时源码树）。zip 根目录就是 vendor 根目录，解压后按下文在 `init.js` 之前安装 Web Host。
 
 嵌入方记录资产名与 GitHub Release 提供的 SHA-256 摘要，下载后校验。长期固定版本使用 stable；canary 随发布替换，旧资产会被清理。
 

@@ -49,6 +49,10 @@ pub enum ChatStateRequest {
         workspace_key: String,
         retained_state_ids: Vec<String>,
     },
+    PrunePersistedChatStates {
+        chat_ref: tt_domain::models::agent::AgentChatRef,
+        stable_chat_id: String,
+    },
     GetGlobalVariables,
     SetGlobalVariables {
         variables: Map<String, Value>,
@@ -60,7 +64,7 @@ pub async fn chat_state_handle(
     request: ChatStateRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let service = &app_state.services.chat_state_service;
+    let service = &app_state.services.runtime.chat_state_service;
     match request {
         ChatStateRequest::GetState {
             workspace_key,
@@ -129,6 +133,27 @@ pub async fn chat_state_handle(
                 .prune_with_retained_ids(&workspace_key, &retained)
                 .await
                 .map_err(map_command_error("Failed to prune chat states"))?;
+            to_json_value(removed)
+        }
+        ChatStateRequest::PrunePersistedChatStates {
+            chat_ref,
+            stable_chat_id,
+        } => {
+            log_command("chat_state_handle:prune_persisted_chat_states");
+            let target =
+                tt_application::services::agent_workspace_lifecycle_service::AgentChatWorkspaceTarget {
+                    chat_ref: chat_ref.clone(),
+                    stable_chat_id: stable_chat_id.clone(),
+                };
+            let removed = app_state
+                .services
+                .runtime
+                .agent_workspace_lifecycle_service
+                .with_inactive_chat_workspace(&target, || {
+                    service.prune_persisted_chat_states(&chat_ref, &stable_chat_id)
+                })
+                .await
+                .map_err(map_command_error("Failed to prune persisted chat states"))?;
             to_json_value(removed)
         }
         ChatStateRequest::GetGlobalVariables => {

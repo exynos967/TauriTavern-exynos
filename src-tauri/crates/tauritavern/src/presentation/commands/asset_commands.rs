@@ -16,6 +16,7 @@ pub async fn get_assets_library(
 
     app_state
         .services
+        .library
         .asset_service
         .list_assets()
         .await
@@ -37,6 +38,7 @@ pub async fn download_asset(
         .map_err(map_command_error("Failed to download asset"))?;
     app_state
         .services
+        .library
         .asset_service
         .download_asset(&url, &category, &filename, &sources)
         .await
@@ -53,6 +55,7 @@ pub async fn delete_asset(
 
     app_state
         .services
+        .library
         .asset_service
         .delete_asset_file(&category, &filename)
         .await
@@ -69,6 +72,7 @@ pub async fn get_character_assets(
 
     app_state
         .services
+        .library
         .asset_service
         .list_character_assets(&name, &category)
         .await

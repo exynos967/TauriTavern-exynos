@@ -39,6 +39,7 @@ pub async fn download_skill_import_url(
     let sources = ImportSources::for_content_import(&window, &app_state, &locale)?;
     app_state
         .services
+        .library
         .skill_service
         .download_import_url(&url, &sources)
         .await
@@ -56,6 +57,7 @@ pub async fn list_skills(
 
     app_state
         .services
+        .library
         .skill_service
         .list_skills(scope.unwrap_or_default())
         .await
@@ -72,6 +74,7 @@ pub async fn list_skill_files(
 
     app_state
         .services
+        .library
         .skill_service
         .list_skill_files(scope.unwrap_or_default(), &name)
         .await
@@ -112,6 +115,7 @@ pub async fn pick_skill_import_directories(
             staged.push(target.clone());
             app_state
                 .services
+                .library
                 .skill_service
                 .copy_import_directory(&directory, &target)
                 .await?;
@@ -150,6 +154,7 @@ pub async fn discover_skill_imports(
 
     app_state
         .services
+        .library
         .skill_service
         .discover_imports(input)
         .await
@@ -165,6 +170,7 @@ pub async fn discard_skill_import_archive(
 
     app_state
         .services
+        .library
         .skill_service
         .discard_import_archive(&path)
         .await
@@ -183,6 +189,7 @@ pub async fn preview_skill_import(
 
     app_state
         .services
+        .library
         .skill_service
         .preview_import(input, target_scope.unwrap_or_default())
         .await
@@ -200,6 +207,7 @@ pub async fn install_skill_import(
 
     app_state
         .services
+        .library
         .skill_service
         .install_import(request)
         .await
@@ -219,6 +227,7 @@ pub async fn read_skill_file(
 
     app_state
         .services
+        .library
         .skill_service
         .read_skill_file(SkillReadRequest {
             scope: scope.unwrap_or_default(),
@@ -245,6 +254,7 @@ pub async fn write_skill_file(
 
     app_state
         .services
+        .library
         .skill_service
         .write_skill_file(SkillWriteRequest {
             scope: scope.unwrap_or_default(),
@@ -267,6 +277,7 @@ pub async fn export_skill(
 
     let exported = app_state
         .services
+        .library
         .skill_service
         .export_skill(scope.unwrap_or_default(), &name)
         .await
@@ -289,6 +300,7 @@ pub async fn delete_skill(
 
     app_state
         .services
+        .library
         .skill_service
         .delete_skill(scope.unwrap_or_default(), &name)
         .await
@@ -304,6 +316,7 @@ pub async fn move_skill(
 
     app_state
         .services
+        .library
         .skill_service
         .move_skill(request)
         .await
@@ -323,6 +336,7 @@ pub async fn retarget_skill_scope(
 
     app_state
         .services
+        .library
         .skill_service
         .retarget_scope(request)
         .await

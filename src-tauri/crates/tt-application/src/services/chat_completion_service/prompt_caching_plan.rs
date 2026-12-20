@@ -9,7 +9,6 @@ use tt_ports::repositories::chat_completion_repository::{
 };
 use tt_ports::repositories::prompt_cache_repository::PromptCacheKey;
 
-use super::model_capabilities::is_openrouter_claude_model_name;
 use super::{
     CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, STABLE_CHAT_ID_FIELD,
 };
@@ -258,6 +257,13 @@ fn vertexai_claude_prompt_cache_scope(
     let endpoint_path = endpoint_path.trim();
     let digest = Sha256::digest(format!("{base_url}|{endpoint_path}").as_bytes());
     hex_lower(&digest)
+}
+
+fn is_openrouter_claude_model_name(model: &str) -> bool {
+    model
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("anthropic/claude")
 }
 
 fn is_openrouter_claude_model(payload: &Value) -> bool {

@@ -64,7 +64,7 @@ export async function commitChatPayload({ target, payload, force, commitReason }
 
 // Callers capture all payload values as JSON text before this first await.
 async function commitChatRecords({ target, operation, records, commitReason }) {
-    await commitBytes({
+    return await commitBytes({
         begin: () => invokeChatCommit('begin_chat_commit', { target, operation }),
         frames: maxChunkBytes => jsonlRecordsToByteChunks(records, { maxChunkBytes }),
         append: (body, options) => invokeChatCommit('append_chat_commit_chunk', body, options),

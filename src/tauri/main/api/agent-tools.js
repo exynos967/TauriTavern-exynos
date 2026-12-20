@@ -21,6 +21,9 @@ export function createAgentToolsApi({ safeInvoke, channelFactory = createChannel
         setEnabled(toolId, enabled) {
             return safeInvoke('set_agent_extension_tool_enabled', { dto: { toolId, enabled } });
         },
+        unregister(toolId) {
+            return safeInvoke('unregister_agent_extension_tool', { toolId });
+        },
         async register(definition, execute) {
             if (typeof execute !== 'function') throw new TypeError('An extension tool execute function is required');
             /** @type {Map<string, AbortController>} */

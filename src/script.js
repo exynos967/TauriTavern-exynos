@@ -94,8 +94,10 @@ import { StagedFile } from './tauri/main/services/files/staged-file.js';
 import { isRemoteSource } from './tauri/main/kernel/remote-source.js';
 import { buildThumbnailUrl } from './tauri/main/context/asset-path-helpers.js';
 import {
+    advanceSettingsRevisionAfterNativeGlobalWrite,
     captureSettingsSaveState,
     isSettingsConflictError,
+    mergeGlobalVariablesThreeWay,
     saveSettingsSnapshot,
 } from './scripts/tauri/setting/settings-persistence.js';
 
@@ -271,7 +273,7 @@ import {
 } from './scripts/utils.js';
 import { debounce_timeout, GENERATION_TYPE_TRIGGERS, IGNORE_SYMBOL, inject_ids, MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, OVERSWIPE_BEHAVIOR, SCROLL_BEHAVIOR, SWIPE_DIRECTION, SWIPE_SOURCE, SWIPE_STATE } from './scripts/constants.js';
 
-import { activateDeferredThirdPartyExtensions, activateRequiredChatSurfaceExtensions, activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, ChatSurfaceRendererConflictError, doDailyExtensionUpdatesCheck, extension_settings, initExtensions, isCodeRenderDelegatedToThirdPartyRenderer, isPromptTemplateDelegatedToThirdParty, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
+import { activateDeferredThirdPartyExtensions, activateRequiredChatSurfaceExtensions, activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, ChatSurfaceRendererConflictError, doDailyExtensionUpdatesCheck, extension_settings, flushPendingMetadataSave, initExtensions, isCodeRenderDelegatedToThirdPartyRenderer, isPromptTemplateDelegatedToThirdParty, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
 import { CONNECT_API_MAP, executeSlashCommandsOnChatInput, initDefaultSlashCommands, initSlashCommandAutoComplete, isExecutingCommandsFromChatInput, pauseScriptExecution, stopScriptExecution, UNIQUE_APIS } from './scripts/slash-commands.js';
 import { initMacroAutoComplete } from './scripts/autocomplete/MacroAutoComplete.js';
 import {
@@ -593,11 +595,37 @@ export let name2 = systemUserName;
 /** @type {ChatMessage[]} */
 export let chat = [];
 
+let activeChatSessionEpoch = 0;
+let chatStateMutationEpoch = 0;
+let globalVariablesMutationEpoch = 0;
+let completedChatSaveSeq = 0;
+let nativeGenerationTurnSeq = 0;
+
+function bumpActiveChatSessionEpoch() {
+    activeChatSessionEpoch += 1;
+    chatStateMutationEpoch += 1;
+}
+
+function bumpChatStateMutationEpoch() {
+    chatStateMutationEpoch += 1;
+}
+
+/** Called by live local variable writers so in-flight commit projections cannot clobber newer edits. */
+export function notifyLocalVariablesMutated() {
+    bumpChatStateMutationEpoch();
+}
+
+/** Called by live global variable writers so in-flight compile/output results cannot clobber newer edits. */
+export function notifyGlobalVariablesMutated() {
+    globalVariablesMutationEpoch += 1;
+}
+
 /**
  * Keeps the canonical array without expanding the history into function arguments.
  * @param {ChatMessage[]} messages
  */
 export function replaceChatContents(messages) {
+    bumpActiveChatSessionEpoch();
     acceptColdChatPayload(messages);
     invalidateMessageDepths();
     for (let index = 0; index < messages.length; index++) {
@@ -632,20 +660,71 @@ function updateChatSaveBusyFlag() {
  * @param {() => Promise<T>} task
  * @returns {Promise<T>}
  */
-export function enqueueChatSave(task) {
+/** @type {Map<string, unknown>} */
+const failedChatSavesByScope = new Map();
+/** @type {Set<Promise<unknown>>} */
+const activeTrackedChatSaves = new Set();
+
+function serializeChatRefKey(chatRef) {
+    if (!chatRef || typeof chatRef !== 'object') {
+        return 'anonymous';
+    }
+    if (chatRef.kind === 'group') {
+        return `group:${String(chatRef.chatId ?? '').replace(/\.jsonl$/i, '')}`;
+    }
+    if (chatRef.kind === 'character') {
+        return `character:${String(chatRef.characterId ?? '')}:${String(chatRef.fileName ?? '').replace(/\.jsonl$/i, '')}`;
+    }
+    return 'anonymous';
+}
+
+function chatSaveFailureKey(chatRef, scope) {
+    return `${serializeChatRefKey(chatRef)}::${scope === 'metadata' ? 'metadata' : 'full'}`;
+}
+
+export function enqueueChatSave(task, { trackFailure = true, scope = 'full', chatRef = undefined } = {}) {
     pendingChatSaveTasks += 1;
     updateChatSaveBusyFlag();
+    const resolvedScope = scope === 'metadata' ? 'metadata' : 'full';
+    const resolvedChatRef = chatRef === undefined ? tryGetActiveChatRef() : chatRef;
+    const failureKey = chatSaveFailureKey(resolvedChatRef, resolvedScope);
 
     const run = chatSaveQueue
         .catch(() => {})
         .then(async () => {
             try {
-                return await task();
+                const result = await task();
+                if (trackFailure) {
+                    if (resolvedScope === 'full') {
+                        completedChatSaveSeq += 1;
+                    }
+                    // A full save covers both message history and metadata for this exact chat;
+                    // a metadata-only save ONLY clears metadata failures for this exact chat and
+                    // must never clear a previously failed full chat save or another chat's failure.
+                    failedChatSavesByScope.delete(failureKey);
+                    if (resolvedScope === 'full') {
+                        failedChatSavesByScope.delete(chatSaveFailureKey(resolvedChatRef, 'metadata'));
+                    }
+                }
+                return result;
+            } catch (error) {
+                if (trackFailure) {
+                    failedChatSavesByScope.set(failureKey, error);
+                }
+                throw error;
             } finally {
                 pendingChatSaveTasks -= 1;
                 updateChatSaveBusyFlag();
             }
         });
+
+    if (trackFailure) {
+        activeTrackedChatSaves.add(run);
+        const cleanup = () => {
+            activeTrackedChatSaves.delete(run);
+        };
+        run.then(cleanup, cleanup);
+    }
 
     chatSaveQueue = run.catch(() => {});
     return run;
@@ -806,6 +885,11 @@ let settingsSavePending = false;
 let pendingSettingsLoopCounter = 0;
 let settingsSavePromise = null;
 let settingsSaveQueued = false;
+let settingsSaveAttemptSeq = 0;
+let activeSettingsSaveSeq = 0;
+let lastFailedSettingsSaveSeq = 0;
+/** @type {WeakSet<Promise<boolean>>} */
+const deferredSettingsSavePromises = new WeakSet();
 const scheduleSettingsSave = debounce((loopCounter = 0) => {
     settingsSavePending = false;
     return saveSettings(loopCounter);
@@ -829,17 +913,70 @@ let sessionStateFlushPromise = null;
 let sessionFlushStartedWithChatSave = false;
 
 function flushPendingSettingsSave(force = false) {
-    if (!settingsSavePending && !force) {
-        return settingsSavePromise;
+    if (!force && !settingsSavePending && !settingsSavePromise) {
+        return null;
     }
 
-    if (TempResponseLength.isCustomized()) {
-        return TempResponseLength.waitForRestore().then(() => flushPendingSettingsSave(force));
-    }
+    const observedSeqStart = activeSettingsSaveSeq > 0
+        ? activeSettingsSaveSeq
+        : (settingsSaveAttemptSeq + 1);
 
-    const loopCounter = pendingSettingsLoopCounter;
-    cancelPendingSettingsSave();
-    return saveSettings(loopCounter);
+    return (async () => {
+        let shouldForce = force;
+        let lastResult = true;
+
+        while (shouldForce || settingsSavePending || settingsSavePromise) {
+            // Always drain an already-running save before waiting on TempResponseLength so
+            // a failure in that in-flight save is never missed while waiting for restore.
+            if (settingsSavePromise) {
+                const inFlight = settingsSavePromise;
+                const saved = await inFlight;
+                if (lastFailedSettingsSaveSeq >= observedSeqStart) {
+                    return false;
+                }
+                if (saved === false) {
+                    // Per-promise deferral marker avoids shared-flag races across concurrent flush waiters.
+                    if (deferredSettingsSavePromises.has(inFlight)) {
+                        continue;
+                    }
+                    return false;
+                }
+                lastResult = saved;
+                continue;
+            }
+
+            if (TempResponseLength.isCustomized()) {
+                await TempResponseLength.waitForRestore();
+                if (lastFailedSettingsSaveSeq >= observedSeqStart) {
+                    return false;
+                }
+                continue;
+            }
+
+            if (shouldForce || settingsSavePending) {
+                const loopCounter = pendingSettingsLoopCounter;
+                cancelPendingSettingsSave();
+                shouldForce = false;
+                const saveTask = saveSettings(loopCounter);
+                const saved = await saveTask;
+                if (lastFailedSettingsSaveSeq >= observedSeqStart) {
+                    return false;
+                }
+                if (saved === false) {
+                    if (deferredSettingsSavePromises.has(saveTask)) {
+                        continue;
+                    }
+                    return false;
+                }
+                lastResult = saved;
+            }
+        }
+
+        if (lastFailedSettingsSaveSeq >= observedSeqStart) {
+            return false;
+        }
+        return lastResult;
+    })();
 }
 
 function flushSessionState() {
@@ -1594,6 +1731,7 @@ export async function selectCharacterById(id, { switchMenu = true, chatFile } = 
             this_edit_mes_id = undefined;
             selected_button = 'character_edit';
             setCharacterId(id);
+            bumpActiveChatSessionEpoch();
             chat_metadata = {};
 
             await unshallowCharacter(id);
@@ -2145,6 +2283,7 @@ export async function replaceCurrentChat(avatar = characters[this_chid]?.avatar,
     const nextName = existingChat ? normalizeChatFileName(existingChat.file_name) : `${character.name} - ${humanizedDateTime()}`;
     const wasOpen = isChatOpen({ avatar }, fileName);
     if (wasOpen) {
+        bumpActiveChatSessionEpoch();
         chat_metadata = {};
         character.chat = nextName;
         $('#selected_chat_pole').val(nextName);
@@ -2328,6 +2467,7 @@ export function cancelDebouncedChatSave() {
  * @param {boolean} [options.clearData=false] Optionally clear the chat array's contents.
  */
 export async function clearChat({ clearData = false } = {}) {
+    bumpActiveChatSessionEpoch();
     cancelDebouncedChatSave();
     cancelDebouncedMetadataSave();
     closeMessageEditor();
@@ -2382,6 +2522,7 @@ export async function deleteMessage(id, swipeDeletionIndex = undefined, askConfi
         }
     }
 
+    const sessionGuard = captureChatSessionGuard(chat[index]);
     let deleteOnlySwipe = canDeleteSwipe;
     if (askConfirmation) {
         const result = await callGenericPopup(t`Are you sure you want to delete this message?`, POPUP_TYPE.CONFIRM, null, {
@@ -2391,25 +2532,53 @@ export async function deleteMessage(id, swipeDeletionIndex = undefined, askConfi
             customButtons: canDeleteSwipe ? [t`Delete Message`] : null,
         });
         if (!result) {
-            return;
+            return false;
+        }
+        if (!isSameActiveChatSession(sessionGuard) || chat[index] !== sessionGuard.targetMessage) {
+            return false;
         }
         deleteOnlySwipe = canDeleteSwipe && result === POPUP_RESULT.AFFIRMATIVE; // Default button, not the custom one
     }
 
     if (deleteOnlySwipe) {
+        const prevSwipeCount = Array.isArray(sessionGuard.targetMessage?.swipes) ? sessionGuard.targetMessage.swipes.length : 0;
         await deleteSwipe(swipeDeletionIndex, index);
-        return;
+        return Array.isArray(sessionGuard.targetMessage?.swipes) && sessionGuard.targetMessage.swipes.length < prevSwipeCount;
     }
 
-    const deletedMessage = chat[index];
-    deleteItemizedPromptForMessage(index);
-    chat.splice(index, 1);
+    const deletedMessage = sessionGuard.targetMessage;
+    const prevMetaVariables = chat_metadata.variables !== undefined ? structuredClone(chat_metadata.variables) : undefined;
+    const prevProjectedStateId = getProjectedChatStateId(chat_metadata);
+    const prevTimedSnake = chat_metadata.timed_world_info !== undefined ? structuredClone(chat_metadata.timed_world_info) : undefined;
+    const prevTimedCamel = chat_metadata.timedWorldInfo !== undefined ? structuredClone(chat_metadata.timedWorldInfo) : undefined;
+    const prevTainted = chat_metadata.tainted;
 
+    chat.splice(index, 1);
+    bumpChatStateMutationEpoch();
+    try {
+        await syncBranchStateProjectionForActiveSwipe(null, { throwOnError: true });
+    } catch (error) {
+        if (isSameActiveChatSession(sessionGuard)) {
+            chat.splice(index, 0, deletedMessage);
+            restoreChatMetadataProjectionSnapshot({ prevMetaVariables, prevProjectedStateId, prevTimedSnake, prevTimedCamel });
+            chat_metadata.tainted = prevTainted;
+            bumpChatStateMutationEpoch();
+            toastr.error(t`Failed to update branch state while deleting message: ${error?.message ?? error}`);
+        } else {
+            console.warn('Skipped rollback for failed message delete after chat switch', error);
+        }
+        return false;
+    }
+    if (!isSameActiveChatSession(sessionGuard)) {
+        return false;
+    }
+
+    deleteItemizedPromptForMessage(index);
     chat_metadata.tainted = true;
 
     updateViewMessageIds();
     saveChatDebounced();
-    void cleanupDeletedMessageStates([deletedMessage]);
+    void cleanupDeletedMessageStates([deletedMessage], undefined, sessionGuard);
 
     if (this_edit_mes_id === index) {
         this_edit_mes_id = undefined;
@@ -2420,6 +2589,7 @@ export async function deleteMessage(id, swipeDeletionIndex = undefined, askConfi
 
     if (ownedFocus && document.activeElement === document.body) focusMessageOrInput(index);
     await eventSource.emit(event_types.MESSAGE_DELETED, chat.length);
+    return true;
 }
 
 function focusMessageOrInput(messageId) {
@@ -4693,8 +4863,12 @@ class StreamingProcessor {
      * @param {string} continueMessage Previous message if the type is 'continue'
      * @param {PromptReasoning} promptReasoning Prompt reasoning instance
      */
-    constructor(type, forceName2, timeStarted, continueMessage, promptReasoning) {
+    constructor(type, forceName2, timeStarted, continueMessage, promptReasoning, compiledTurnState = null, generationSessionGuard = null) {
         this.result = '';
+        this.compiledTurnState = compiledTurnState;
+        this.sessionGuard = generationSessionGuard ?? captureChatSessionGuard();
+        this.abortedBySessionChange = false;
+        this.targetMessage = null;
         this.messageId = -1;
         /** @type {HTMLElement} */
         this.messageDom = null;
@@ -4762,7 +4936,29 @@ class StreamingProcessor {
         unblockGeneration();
     }
 
+    abortIfSessionInvalidated() {
+        if (this.abortedBySessionChange) {
+            return true;
+        }
+        const validSession = isSameActiveChatSession(this.sessionGuard);
+        const validTarget = this.type === 'impersonate'
+            || (this.messageId >= 0 && this.targetMessage !== null && chat[this.messageId] === this.targetMessage);
+        if (!validSession || !validTarget) {
+            this.abortedBySessionChange = true;
+            this.isStopped = true;
+            this.abortController.abort();
+            return true;
+        }
+        return false;
+    }
+
     async onStartStreaming(text) {
+        if (!isSameActiveChatSession(this.sessionGuard)) {
+            this.abortedBySessionChange = true;
+            this.isStopped = true;
+            this.abortController.abort();
+            return -1;
+        }
         const continueOnReasoning = !!(this.type === 'continue' && this.promptReasoning.prefixReasoning);
         if (continueOnReasoning) {
             this.reasoningHandler.initContinue(this.promptReasoning);
@@ -4774,9 +4970,34 @@ class StreamingProcessor {
             this.sendTextarea.value = '';
             this.sendTextarea.dispatchEvent(new Event('input', { bubbles: true }));
         } else {
-            await saveReply({ type: this.type, getMessage: text, fromStreaming: true });
-            messageId = chat.length - 1;
+            const replyRes = await saveReply({
+                type: this.type,
+                getMessage: text,
+                fromStreaming: true,
+                generationSessionGuard: this.sessionGuard,
+            });
+            if (replyRes?.abortedBySessionChange || !isSameActiveChatSession(this.sessionGuard)) {
+                this.abortedBySessionChange = true;
+                this.isStopped = true;
+                this.abortController.abort();
+                return -1;
+            }
+            const resolvedTarget = replyRes?.targetMessage ?? null;
+            messageId = resolvedTarget ? chat.indexOf(resolvedTarget) : -1;
+            if (messageId < 0) {
+                this.abortedBySessionChange = true;
+                this.isStopped = true;
+                this.abortController.abort();
+                return -1;
+            }
+            this.targetMessage = resolvedTarget;
             await this.#checkDomElements(messageId, continueOnReasoning);
+            if (!isSameActiveChatSession(this.sessionGuard) || chat[messageId] !== this.targetMessage) {
+                this.abortedBySessionChange = true;
+                this.isStopped = true;
+                this.abortController.abort();
+                return -1;
+            }
             delete chat[messageId].extra.token_count;
             $(this.messageDom).find('.mes_generation_info, .tokenCounterDisplay').empty();
             this.markUIGenStarted();
@@ -4814,12 +5035,18 @@ class StreamingProcessor {
             processedText = balanceStreamingMarkup(processedText);
         }
 
+        if (this.abortIfSessionInvalidated()) {
+            return;
+        }
         if (isImpersonate) {
             this.sendTextarea.value = processedText;
             this.sendTextarea.dispatchEvent(new Event('input', { bubbles: true }));
         } else {
             const mesChanged = chat[messageId].mes !== processedText;
             await this.#checkDomElements(messageId);
+            if (this.abortIfSessionInvalidated()) {
+                return;
+            }
             const currentTime = new Date();
             chat[messageId].mes = processedText;
             chat[messageId].gen_started = this.timeStarted;
@@ -4832,11 +5059,17 @@ class StreamingProcessor {
 
             // Update reasoning
             await this.reasoningHandler.process(messageId, mesChanged, this.promptReasoning);
+            if (this.abortIfSessionInvalidated()) {
+                return;
+            }
             processedText = chat[messageId].mes;
 
             // Token count update.
             const tokenCountText = this.reasoningHandler.reasoning + processedText;
             const currentTokenCount = isFinal && shouldCountMessageTokens() ? await getTokenCountAsync(tokenCountText, 0) : 0;
+            if (this.abortIfSessionInvalidated()) {
+                return;
+            }
             if (currentTokenCount) {
                 chat[messageId].extra.token_count = currentTokenCount;
                 if (this.messageTokenCounterDom instanceof HTMLElement) {
@@ -4907,15 +5140,34 @@ class StreamingProcessor {
      * @param {boolean} options.hasToolCalls - Whether the message owns tool calls.
      */
     async finalizeIntermediaryMessage(messageId, text, { unlockUI = true, hasToolCalls = false }) {
+        if (this.abortIfSessionInvalidated()) {
+            if (unlockUI) this.markUIGenStopped();
+            return false;
+        }
         await this.onProgressStreaming(messageId, text, true);
+        if (this.abortIfSessionInvalidated()) {
+            if (unlockUI) this.markUIGenStopped();
+            return false;
+        }
         const messageElement = chatElement.find(`.mes[mesid="${messageId}"]`);
-        const message = chat[messageId];
+        const message = this.type === 'impersonate' ? null : (this.targetMessage ?? chat[messageId]);
+        if (this.type !== 'impersonate' && (!message || chat[messageId] !== message)) {
+            this.abortedBySessionChange = true;
+            this.isStopped = true;
+            this.abortController.abort();
+            if (unlockUI) this.markUIGenStopped();
+            return false;
+        }
 
         if (this.type !== 'impersonate') {
             await this.reasoningHandler.finish(messageId);
+            if (this.abortIfSessionInvalidated()) {
+                if (unlockUI) this.markUIGenStopped();
+                return false;
+            }
         }
 
-        if (Array.isArray(this.swipes) && this.swipes.length > 0) {
+        if (message && Array.isArray(this.swipes) && this.swipes.length > 0) {
             const swipeInfoExtra = structuredClone(message.extra ?? {});
             delete swipeInfoExtra.token_count;
             delete swipeInfoExtra.reasoning;
@@ -4932,7 +5184,7 @@ class StreamingProcessor {
             message.swipe_info.push(...swipeInfoArray);
         }
 
-        if (this.type !== 'impersonate') {
+        if (this.type !== 'impersonate' && message) {
             // Store provider metadata before syncing the active swipe.
             if (this.reasoningSignature) {
                 message.extra.reasoning_signature = this.reasoningSignature;
@@ -4952,8 +5204,12 @@ class StreamingProcessor {
         syncMesToSwipe(messageId);
         saveLogprobsForActiveMessage(this.messageLogprobs.filter(Boolean), this.continueMessage);
 
-        if (Array.isArray(this.images) && this.images.length > 0) {
+        if (message && Array.isArray(this.images) && this.images.length > 0) {
             await processImageAttachment(message, { imageUrls: this.images });
+            if (this.abortIfSessionInvalidated()) {
+                if (unlockUI) this.markUIGenStopped();
+                return false;
+            }
             appendMediaToMessage(message, $(this.messageDom));
         }
 
@@ -4965,28 +5221,97 @@ class StreamingProcessor {
             const emitMessageEvents = shouldEmitCharacterMessageEvents(message, hasToolCalls);
             if (emitMessageEvents) {
                 await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
+                if (this.abortIfSessionInvalidated()) {
+                    return false;
+                }
             }
             await finalizeMessageContent(messageId, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, this.type);
+            if (this.abortIfSessionInvalidated()) {
+                return false;
+            }
         } else {
             await eventSource.emit(event_types.IMPERSONATE_READY, text);
+            if (this.abortIfSessionInvalidated()) {
+                return false;
+            }
         }
 
         updateSwipeCounter(messageId, { message, messageElement });
+        return true;
     }
 
     async onFinishStreaming(messageId, text) {
-        await this.finalizeIntermediaryMessage(messageId, text, { unlockUI: true });
+        const capturedMessage = this.targetMessage ?? chat[messageId] ?? null;
+        const sessionGuard = this.sessionGuard ?? captureChatSessionGuard(capturedMessage);
+        const capturedSwipeId = capturedMessage ? Number(capturedMessage.swipe_id ?? 0) : 0;
 
-        const isAborted = this.abortController.signal.aborted;
-        if (!isAborted && this.type !== 'impersonate') await applyNativeOutputSideEffects(messageId, this.type);
-        if (!isAborted && power_user.auto_swipe && generatedTextFiltered(text)) {
-            return await swipe(null, SWIPE_DIRECTION.RIGHT, { source: SWIPE_SOURCE.AUTO_SWIPE, repeated: true, forceMesId: chat.length - 1 });
+        try {
+            if (this.abortedBySessionChange || !isSameActiveChatSession(sessionGuard) || (this.type !== 'impersonate' && chat[messageId] !== capturedMessage)) {
+                return;
+            }
+            const finalized = await this.finalizeIntermediaryMessage(messageId, text, { unlockUI: false });
+
+            if (!finalized || this.abortedBySessionChange || !isSameActiveChatSession(sessionGuard) || (this.type !== 'impersonate' && chat[messageId] !== capturedMessage)) {
+                return;
+            }
+
+            await saveChatConditional(this.type === 'impersonate'
+                ? CHAT_COMMIT_REASON.MUTATION
+                : CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
+
+            const isAborted = this.isStopped || this.abortController.signal.aborted;
+            if (this.abortedBySessionChange || !isSameActiveChatSession(sessionGuard)) {
+                return;
+            }
+
+            const liveIdx = this.type !== 'impersonate' && capturedMessage
+                ? chat.indexOf(capturedMessage)
+                : -1;
+
+            if (!isAborted && this.type !== 'impersonate' && power_user.auto_swipe && generatedTextFiltered(text)
+                && liveIdx >= 0 && liveIdx === chat.length - 1) {
+                this.markUIGenStopped();
+                return await swipe(null, SWIPE_DIRECTION.RIGHT, {
+                    source: SWIPE_SOURCE.AUTO_SWIPE,
+                    repeated: true,
+                    forceMesId: liveIdx,
+                    sessionGuard,
+                });
+            }
+
+            if (!isAborted && this.type !== 'impersonate' && liveIdx >= 0) {
+                const streamContent = Number(capturedMessage.swipe_id ?? 0) === capturedSwipeId
+                    ? capturedMessage.mes
+                    : (capturedMessage.swipes?.[capturedSwipeId] ?? capturedMessage.mes);
+                const resolvedStableChatId = await sessionGuard.stableChatIdPromise;
+                if (this.isStopped || this.abortController.signal.aborted || this.abortedBySessionChange || !isSameActiveChatSession(sessionGuard)) {
+                    return;
+                }
+                const freshIdx = chat.indexOf(capturedMessage);
+                if (freshIdx >= 0) {
+                    await applyNativeOutputSideEffects(freshIdx, this.type, {
+                        capturedChatRef: sessionGuard.chatRef,
+                        capturedStableChatId: resolvedStableChatId,
+                        capturedSessionEpoch: sessionGuard.sessionEpoch,
+                        capturedMessage,
+                        capturedSwipeId,
+                        capturedContent: streamContent,
+                        capturedActiveCharacterId: this.compiledTurnState?.activeCharacterId ?? sessionGuard?.frozenTurnSpeaker?.activeCharacterId ?? null,
+                        capturedActiveCharacterName: this.compiledTurnState?.activeCharacterName ?? sessionGuard?.frozenTurnSpeaker?.activeCharacterName ?? null,
+                        capturedPresetName: this.compiledTurnState?.presetName ?? sessionGuard?.frozenTurnSpeaker?.presetName ?? null,
+                        compiledTurnState: this.compiledTurnState,
+                        alreadySaved: true,
+                        abortSignal: this.abortController.signal,
+                    });
+                }
+            }
+
+            if (!this.isStopped && !this.abortController.signal.aborted) {
+                playMessageSound();
+            }
+        } finally {
+            this.markUIGenStopped();
         }
-        await saveChatConditional(this.type === 'impersonate'
-            ? CHAT_COMMIT_REASON.MUTATION
-            : CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
-
-        playMessageSound();
     }
 
     async onErrorStreaming() {
@@ -4995,9 +5320,16 @@ class StreamingProcessor {
 
         this.markUIGenStopped();
 
+        if (this.abortIfSessionInvalidated()) {
+            return;
+        }
+
         const emitMessageEvents = !['swipe', 'impersonate', 'continue'].includes(this.type);
         if (emitMessageEvents) {
             await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
+            if (this.abortIfSessionInvalidated()) {
+                return;
+            }
         }
         if (this.type !== 'impersonate' && this.messageId >= 0) {
             await finalizeMessageContent(this.messageId, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, this.type);
@@ -5033,6 +5365,12 @@ class StreamingProcessor {
     async generate() {
         if (this.messageId == -1) {
             this.messageId = await this.onStartStreaming(this.firstMessageText);
+            if (this.abortedBySessionChange || (this.type !== 'impersonate' && this.messageId < 0)) {
+                this.isStopped = true;
+                this.abortController.abort();
+                this.markUIGenStopped();
+                return this.result;
+            }
             await delay(1); // delay for message to be rendered
             scrollLock = false;
         }
@@ -5051,6 +5389,10 @@ class StreamingProcessor {
             }));
             const timestamps = [];
             for await (const { text, swipes, logprobs, toolCalls, state } of this.generator()) {
+                if (this.abortIfSessionInvalidated()) {
+                    this.markUIGenStopped();
+                    return this.result;
+                }
                 const now = Date.now();
                 timestamps.push(now);
                 if (!this.timeToFirstToken) {
@@ -5075,23 +5417,39 @@ class StreamingProcessor {
                 this.requestContext = state?.requestContext ?? null;
                 this.promptCache = getPromptCacheUsage(state?.usage);
                 await eventSource.emit(event_types.STREAM_TOKEN_RECEIVED, text);
+                if (this.abortIfSessionInvalidated()) {
+                    this.markUIGenStopped();
+                    return this.result;
+                }
                 sw.interval = getStreamingRenderInterval({
                     configuredFps: streamingFps,
                     hidden: document.hidden,
                 });
                 await sw.tick(async () => await this.onProgressStreaming(this.messageId, this.continueMessage + text));
+                if (this.abortIfSessionInvalidated()) {
+                    this.markUIGenStopped();
+                    return this.result;
+                }
+            }
+            if (this.abortIfSessionInvalidated()) {
+                this.markUIGenStopped();
+                return this.result;
             }
             const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
             console.warn(`Stream stats: ${timestamps.length} tokens, ${seconds.toFixed(2)} seconds, rate: ${Number(timestamps.length / seconds).toFixed(2)} TPS`);
         } catch (err) {
             // in the case of a self-inflicted abort, we have already cleaned up
-            if (!this.isFinished) {
+            if (!this.isFinished && !this.abortedBySessionChange) {
                 console.error(err);
                 await this.onErrorStreaming();
             }
             return this.result;
         }
 
+        if (this.abortIfSessionInvalidated()) {
+            this.markUIGenStopped();
+            return this.result;
+        }
         this.isFinished = true;
         return this.result;
     }
@@ -5550,9 +5908,32 @@ async function exitGeneration() {
  * @returns {Promise<any>} An assembled dry run returns `{ generateData, promptAssembly }`.
  */
 export async function Generate(type, options = {}, dryRun = false) {
+    // Capture session identity and any in-place mutation target (continue/swipe/append) BEFORE
+    // `enterGeneration()` awaits IPC so switching chats or appending an unrelated message during
+    // generation never lets this turn mutate or overwrite the wrong message.
+    const isInPlaceGeneration = ['continue', 'swipe', 'append', 'appendFinal'].includes(type);
+    const inheritedSessionGuard = options?.sessionGuard ?? null;
+    if (!dryRun && inheritedSessionGuard && !isSameActiveChatSession(inheritedSessionGuard)) {
+        unblockGeneration(type);
+        return Promise.resolve();
+    }
+    const pinnedTargetMessage = options.targetMessage
+        ?? (isInPlaceGeneration ? (chat[chat.length - 1] ?? null) : null);
+    if (!dryRun && isInPlaceGeneration && (!pinnedTargetMessage || chat.indexOf(pinnedTargetMessage) !== chat.length - 1)) {
+        unblockGeneration(type);
+        return Promise.resolve();
+    }
+    const generationSessionGuard = inheritedSessionGuard
+        ? { ...inheritedSessionGuard, targetMessage: pinnedTargetMessage }
+        : captureChatSessionGuard(pinnedTargetMessage);
     await enterGeneration(dryRun);
     try {
-        return await GenerateInternal(type, options, dryRun);
+        if (!dryRun && (!isSameActiveChatSession(generationSessionGuard)
+            || (pinnedTargetMessage && chat.indexOf(pinnedTargetMessage) !== chat.length - 1))) {
+            unblockGeneration(type);
+            return Promise.resolve();
+        }
+        return await GenerateInternal(type, options, dryRun, generationSessionGuard);
     } catch (error) {
         cleanupGenerationAfterUnhandledError(type, dryRun);
         throw error;
@@ -5597,21 +5978,41 @@ async function prepareLegacyMcpGenerationContext(dryRun) {
     }
 }
 
-async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0, agentMode = false, agentProfileId = null, quietToolRequest = null, [LEGACY_MCP_GENERATION_CONTEXT]: inheritedLegacyMcpContext = null } = {}, dryRun = false) {
+async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0, agentMode = false, agentProfileId = null, quietToolRequest = null, [LEGACY_MCP_GENERATION_CONTEXT]: inheritedLegacyMcpContext = null } = {}, dryRun = false, outerSessionGuard = null) {
     console.log('Generate entered');
+    // Reuse session identity captured before `enterGeneration()`, or capture before any await here.
+    const generationSessionGuard = outerSessionGuard ?? captureChatSessionGuard();
+    if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+        unblockGeneration(type);
+        return Promise.resolve();
+    }
     setGenerationProgress(0);
     generation_started = new Date();
 
     // Prevent generation from shallow characters
     await unshallowCharacter(this_chid);
+    if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+        unblockGeneration(type);
+        return Promise.resolve();
+    }
 
     // Occurs every time, even if the generation is aborted due to slash commands execution
     await eventSource.emit(event_types.GENERATION_STARTED, type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage }, dryRun);
+    if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+        unblockGeneration(type);
+        return Promise.resolve();
+    }
 
     // Don't recreate abort controller if signal is passed
     if (!(abortController && signal)) {
         abortController = new AbortController();
     }
+    const turnAbortController = abortController;
+    const generationAbortSignal = {
+        get aborted() {
+            return Boolean(turnAbortController?.signal?.aborted || signal?.aborted);
+        },
+    };
 
     // OpenAI doesn't need instruct mode. Use OAI main prompt instead.
     const isInstruct = power_user.instruct.enabled && main_api !== 'openai';
@@ -5625,10 +6026,18 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             unblockGeneration(type);
             return Promise.resolve();
         }
+        if (!isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return Promise.resolve();
+        }
     }
 
     // Occurs only if the generation is not aborted due to slash commands execution
     await eventSource.emit(event_types.GENERATION_AFTER_COMMANDS, type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage }, dryRun);
+    if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+        unblockGeneration(type);
+        return Promise.resolve();
+    }
 
     if (isHordeGenerationNotAllowed()) {
         unblockGeneration(type);
@@ -5643,6 +6052,10 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             unblockGeneration(type);
             toastr.error(t`Verify that the server is running and accessible.`, t`ST Server cannot be reached`);
             throw new Error('Server unreachable');
+        }
+        if (!isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return Promise.resolve();
         }
 
         // Hide swipes if not in a dry run.
@@ -5675,7 +6088,11 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     if (selected_group && !is_group_generating) {
         if (!dryRun) {
             // Returns the promise that generateGroupWrapper returns; resolves when generation is done
-            return generateGroupWrapper(false, type, { quiet_prompt, force_chid, signal: abortController.signal, quietImage, jsonSchema, quietToolRequest });
+            return generateGroupWrapper(false, type, {
+                quiet_prompt, force_chid, signal: abortController.signal, quietImage, jsonSchema, quietToolRequest,
+                targetMessage: generationSessionGuard.targetMessage ?? undefined,
+                sessionGuard: generationSessionGuard,
+            });
         }
 
         const characterIndexMap = new Map(characters.map((char, index) => [char.avatar, index]));
@@ -5701,6 +6118,9 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             return Promise.resolve();
         }
     }
+
+    const frozenTurnSpeaker = resolveFrozenTurnSpeakerAndPreset(generationSessionGuard.chatRef ?? tryGetActiveChatRef(), null, this_chid);
+    const turnSessionGuard = { ...generationSessionGuard, frozenTurnSpeaker };
 
     if (quiet_prompt) {
         quiet_prompt = substituteParams(quiet_prompt);
@@ -5729,7 +6149,22 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             //do nothing? why does this check exist?
         } else if (type !== 'quiet' && type !== 'swipe' && !isImpersonate && !dryRun && !depth && lastMessageId !== null) {
             await hideMessageBeforeRemoval(lastMessageId);
-            await deleteMessage(lastMessageId);
+            if (!isSameActiveChatSession(generationSessionGuard) || chat[lastMessageId] !== lastMessage) {
+                unblockGeneration(type);
+                return Promise.resolve();
+            }
+            const deleted = await deleteMessage(lastMessageId);
+            if (!deleted) {
+                if (isSameActiveChatSession(generationSessionGuard) && chat[lastMessageId] === lastMessage) {
+                    $(chatSurface.getMessageElement(lastMessageId)).show();
+                }
+                unblockGeneration(type);
+                return Promise.resolve();
+            }
+            if (!isSameActiveChatSession(generationSessionGuard)) {
+                unblockGeneration(type);
+                return Promise.resolve();
+            }
         }
     }
 
@@ -5750,6 +6185,10 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     if (!dryRun) {
         deactivateSendButtons();
         await yieldIfNeeded();
+        if (!isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return Promise.resolve();
+        }
     }
 
     let { messageBias, promptBias, isUserPromptBias } = getBiasStrings(textareaText, type);
@@ -5772,11 +6211,19 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         if (messageBias && !removeMacros(textareaText)) {
             sendSystemMessage(system_message_types.GENERIC, ' ', { bias: messageBias });
         } else {
-            await sendMessageAsUserAtProviderBarrier(textareaText, messageBias);
+            const sentMessage = await sendMessageAsUserAtProviderBarrier(textareaText, messageBias, generationSessionGuard);
+            if (!sentMessage || !isSameActiveChatSession(generationSessionGuard)) {
+                unblockGeneration(type);
+                return Promise.resolve();
+            }
         }
     } else if (textareaText == '' && !automatic_trigger && !dryRun && [undefined, 'normal'].includes(type) && main_api == 'openai' && oai_settings.send_if_empty.trim().length > 0 && !depth) {
         // Use send_if_empty if set and the user message is empty. Only when sending messages normally
-        await sendMessageAsUserAtProviderBarrier(oai_settings.send_if_empty.trim(), messageBias);
+        const sentMessage = await sendMessageAsUserAtProviderBarrier(oai_settings.send_if_empty.trim(), messageBias, generationSessionGuard);
+        if (!sentMessage || !isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return Promise.resolve();
+        }
     }
 
     const characterFields = getCharacterCardFields();
@@ -5829,6 +6276,15 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         ? inheritedLegacyMcpContext ?? await prepareLegacyMcpGenerationContext(dryRun)
         : inheritedLegacyMcpContext;
     const legacyMcpToolRound = useLegacyMcpTools ? legacyMcpContext.createRound() : null;
+    // Re-verify any pinned in-place mutation target (e.g. `continue` / `swipe`) immediately before
+    // snapshotting `coreChat` so `continue_mag` and the eventual write target are guaranteed identical.
+    const pinnedGenerationTarget = generationSessionGuard?.targetMessage ?? null;
+    if (!dryRun && ['continue', 'swipe', 'append', 'appendFinal'].includes(type) && pinnedGenerationTarget) {
+        if (!isSameActiveChatSession(generationSessionGuard) || chat.indexOf(pinnedGenerationTarget) !== chat.length - 1) {
+            unblockGeneration(type);
+            return Promise.resolve();
+        }
+    }
     const hiddenToolOwners = new Map();
     let coreChat = chat.filter(message => {
         if (main_api === 'openai') {
@@ -5849,6 +6305,10 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     }
     if (stripOldToolCalls) {
         coreChat = stripOldToolTurns(coreChat);
+    }
+    if (!dryRun && isContinue && (!pinnedGenerationTarget || coreChat.at(-1) !== pinnedGenerationTarget)) {
+        unblockGeneration(type);
+        return Promise.resolve();
     }
 
     const coreChatRegexedMessages = await getRegexedStringBatchAsync(coreChat.map((/** @type {ChatMessage} */ chatItem, index) => ({
@@ -5921,11 +6381,21 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     }
 
     if (!dryRun) {
+        if (!isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return Promise.resolve();
+        }
+        const expectedContinueTail = isContinue ? (coreChat.at(-1) ?? null) : null;
         console.debug('Running extension interceptors');
         const aborted = await runGenerationInterceptors(coreChat, this_max_context, type);
 
-        if (aborted) {
-            console.debug('Generation aborted by extension interceptors');
+        if (aborted
+            || !isSameActiveChatSession(generationSessionGuard)
+            || (pinnedGenerationTarget && chat.indexOf(pinnedGenerationTarget) < 0)
+            || (isContinue && (!expectedContinueTail || coreChat.at(-1) !== expectedContinueTail))) {
+            if (aborted) {
+                console.debug('Generation aborted by extension interceptors');
+            }
             unblockGeneration(type);
             return Promise.resolve();
         }
@@ -5934,45 +6404,11 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     }
 
     const chatApi = window.__TAURITAVERN__?.api?.chat;
-    const useNativeChatCompiler = hostSupportsNativeChatCompiler && main_api === 'openai' && !agentMode && !selected_group && !quiet_prompt
+    const useNativeChatCompiler = hostSupportsNativeChatCompiler && main_api === 'openai' && !agentMode
         && !quietToolRequest && !legacyMcpToolRound && !canAdvertiseToolCalls
-        && ['normal', 'regenerate', 'swipe', undefined].includes(type)
-        && (chat.length > 0 || dryRun) && Boolean(chatApi?.current?.ref && chatApi?.current?.handle);
-
-    const fullContextCoreChat = coreChat;
-
-    // Adjust token limit for Horde
-    let adjustedParams;
-    if (main_api == 'koboldhorde' && (horde_settings.auto_adjust_context_length || horde_settings.auto_adjust_response_length)) {
-        try {
-            adjustedParams = await adjustHordeGenerationParams(max_context, amount_gen);
-        } catch {
-            unblockGeneration(type);
-            return Promise.resolve();
-        }
-        if (horde_settings.auto_adjust_context_length) {
-            this_max_context = (adjustedParams.maxContextLength - adjustedParams.maxLength);
-        }
-    }
-
-    // Fetches the combined prompt for both negative and positive prompts
-    const cfgGuidanceScale = getGuidanceScale();
-    const useCfgPrompt = cfgGuidanceScale && cfgGuidanceScale.value !== 1;
-
-    // Adjust max context based on CFG prompt to prevent overfitting
-    if (useCfgPrompt) {
-        const negativePrompt = getCfgPrompt(cfgGuidanceScale, true, true)?.value || '';
-        const positivePrompt = getCfgPrompt(cfgGuidanceScale, false, true)?.value || '';
-        if (negativePrompt || positivePrompt) {
-            const previousMaxContext = this_max_context;
-            const [negativePromptTokenCount, positivePromptTokenCount] = await Promise.all([getTokenCountAsync(negativePrompt), getTokenCountAsync(positivePrompt)]);
-            const decrement = Math.max(negativePromptTokenCount, positivePromptTokenCount);
-            this_max_context -= decrement;
-            console.log(`Max context reduced by ${decrement} tokens of CFG prompt (${previousMaxContext} -> ${this_max_context})`);
-        }
-    }
-
-    console.log(`Core/all messages: ${coreChat.length}/${chat.length}`);
+        && ['normal', 'regenerate', 'swipe', 'continue', 'impersonate', 'quiet', undefined].includes(type)
+        && (chat.length > 0 || dryRun || type === 'quiet')
+        && Boolean(chatApi?.current?.ref && chatApi?.current?.handle && tryGetActiveChatRef());
 
     if ((promptBias && !isUserPromptBias) || power_user.always_force_name2) {
         force_name2 = true;
@@ -5982,761 +6418,921 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         force_name2 = false;
     }
 
-    let mesExamplesArray = parseMesExamples(mesExamples, isInstruct);
-    const characterExamples = mesExamplesArray.join('');
+    let worldInfoString = '';
+    let storyString = '';
+    let beforeScenarioAnchor = '';
+    let afterScenarioAnchor = '';
+    let examplesString = '';
+    let mesSendString = '';
+    let generatedPromptCache = '';
+    let injectedIndices = [];
+    let arrMes = [];
+    let mesSend = [];
+    let mesExamplesArray = [];
+    let pinExmString;
+    let count_exm_add = 0;
+    let continue_mag = '';
+    let finalPrompt = '';
+    let oaiMessages = [];
+    let oaiMessageExamples = [];
+    let thisPromptBits = [];
+    let generate_data;
+    let promptAssembly = null;
+    let compiledTurnState = null;
+    const originalType = type;
 
-    // Set non-WI AN
-    setFloatingPrompt();
-
-    // Add WI to prompt
-    // Make quiet prompt available for WIAN
-    setExtensionPrompt(inject_ids.QUIET_PROMPT, quiet_prompt || '', extension_prompt_types.IN_PROMPT, 0, true);
-    const chatForWI = fullContextCoreChat.map(x => world_info_include_names ? `${x.name}: ${x.mes}` : x.mes).reverse();
-    /** @type {import('./scripts/world-info.js').WIGlobalScanData} */
-    const globalScanData = {
-        personaDescription: persona,
-        characterDescription: description,
-        characterPersonality: personality,
-        characterDepthPrompt: charDepthPrompt,
-        scenario: scenario,
-        creatorNotes: creatorNotes,
-        trigger: GENERATION_TYPE_TRIGGERS.includes(type) ? type : 'normal',
-    };
-    let worldInfo;
     if (useNativeChatCompiler) {
         flushWIInjections();
-        worldInfo = { worldInfoString: '', worldInfoBefore: '', worldInfoAfter: '', worldInfoExamples: [], worldInfoDepth: [], outletEntries: {}, worldInfoActivation: { entries: [] }, anBefore: [], anAfter: [] };
+        setFloatingPrompt();
+        preparePersonaDescriptionExtensionPrompt();
+        if (!dryRun) {
+            is_send_press = true;
+        }
+        await eventSource.emit(event_types.GENERATE_AFTER_COMBINE_PROMPTS, { prompt: '', dryRun });
+        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return Promise.resolve();
+        }
+
+        const extensionPrompts = [];
+        for (const [identifier, entry] of Object.entries(extension_prompts)) {
+            if (!entry?.value || identifier === inject_ids.QUIET_PROMPT || identifier === inject_ids.STORY_STRING
+                || identifier.startsWith('1_wi_') || identifier.startsWith('outlet_')
+                || identifier.startsWith('custom_wi_')
+                || (typeof entry.filter === 'function' && !await entry.filter())) continue;
+            extensionPrompts.push({ identifier, value: substituteParams(entry.value), position: entry.position, depth: entry.depth ?? 0, role: entry.role ?? 0, scan: Boolean(entry.scan) });
+        }
+
+        // Flush pending settings, metadata, and chat writes AFTER prompt events/macro substitutions
+        // so Rust `compile_chat_context` always reads the latest persisted state and fails fast on write errors.
+        if (!dryRun) {
+            const [settingsSaved] = await Promise.all([
+                flushPendingSettingsSave(flushPendingWorldInfoSettings()),
+                flushPendingMetadataSave(),
+                flushAllPendingChatSaves(),
+            ]);
+            if (settingsSaved === false) {
+                throw new Error('Failed to persist pending settings before native context compilation');
+            }
+            if (!isSameActiveChatSession(generationSessionGuard)) {
+                unblockGeneration(type);
+                return;
+            }
+        }
+
+        const chatRef = generationSessionGuard.chatRef ?? chatApi.current.ref();
+        const stableChatId = await (generationSessionGuard.stableChatIdPromise ?? chatApi.current.handle().stableId());
+        if (!dryRun) {
+            const finalSettingsSaved = await flushPendingSettingsSave(flushPendingWorldInfoSettings());
+            if (finalSettingsSaved === false) {
+                throw new Error('Failed to persist pending settings before native context compilation');
+            }
+            if (!isSameActiveChatSession(generationSessionGuard)) {
+                unblockGeneration(type);
+                return;
+            }
+        }
+        const preCompileMutationEpoch = chatStateMutationEpoch;
+        const preCompileVariablesJson = safeSnapshotVariablesJson();
+        const preCompileGlobalEpoch = globalVariablesMutationEpoch;
+        const preCompileGlobalVarsSnapshot = snapshotGlobalVariablesObject();
+        const activeGroupObj = selected_group ? groups.find(g => g.id === selected_group) : null;
+        const resolvedTurnSpeaker = resolveFrozenTurnSpeakerAndPreset(chatRef, null, this_chid);
+        const frozenActiveCharacterId = frozenTurnSpeaker.activeCharacterId ?? resolvedTurnSpeaker.activeCharacterId;
+        const frozenActiveCharacterName = frozenTurnSpeaker.activeCharacterName ?? resolvedTurnSpeaker.activeCharacterName;
+        const frozenPresetName = frozenTurnSpeaker.presetName ?? resolvedTurnSpeaker.presetName;
+        const activeCharacterName = selected_group ? frozenActiveCharacterName : null;
+        const activeCharacterId = frozenActiveCharacterId;
+        const groupMemberNames = activeGroupObj && Array.isArray(activeGroupObj.members)
+            ? activeGroupObj.members
+                .filter(m => !(activeGroupObj.disabled_members || []).includes(m))
+                .map(avatar => characters.find(c => c.avatar === avatar)?.name)
+                .filter(Boolean)
+            : [];
+        if (isContinue && coreChat.length > 0) {
+            continue_mag = String(coreChat.at(-1)?.mes ?? '');
+            if (oai_settings?.continue_postfix && !continue_mag.endsWith(' ')) {
+                continue_mag += oai_settings.continue_postfix;
+            }
+        }
+        const authoritativeGlobalWorldBooks = await syncAuthoritativeGlobalWorldbooks();
+        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return;
+        }
+        const normalizedQuietImage = typeof quietImage === 'string' && quietImage.trim()
+            ? quietImage.trim()
+            : null;
+        const compiled = await invoke('compile_chat_context', { dto: {
+            chatRef, stableChatId, generationType: type || 'normal', userName: name1,
+            presetName: frozenPresetName,
+            personaDescription: power_user.persona_description_position === persona_description_positions.IN_PROMPT ? power_user.persona_description || '' : '',
+            extraWorldBooks: authoritativeGlobalWorldBooks, extensionPrompts,
+            upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
+            readOnlyPreview: dryRun,
+            evaluateEjs: !isPromptTemplateDelegatedToThirdParty(),
+            characterId: activeCharacterId,
+            activeCharacterName,
+            groupMemberNames,
+            continueMode: type === 'continue',
+            quietPrompt: type === 'quiet' ? (quiet_prompt ? substituteParams(quiet_prompt) : null) : null,
+            quietImage: normalizedQuietImage,
+            impersonatePrompt: type === 'impersonate' && oai_settings?.impersonation_prompt ? substituteParams(oai_settings.impersonation_prompt) : null,
+        } });
+        if (!dryRun && (compiled?.settingsRevisionTransition || compiled?.nextGlobalVariables != null)) {
+            reconcileNativeGlobalVariablesWrite({
+                preIpcGlobalEpoch: preCompileGlobalEpoch,
+                preIpcGlobalVars: preCompileGlobalVarsSnapshot,
+                nextGlobalVariables: compiled.nextGlobalVariables,
+                settingsRevisionTransition: compiled.settingsRevisionTransition,
+            });
+        }
+        if (!dryRun && Array.isArray(compiled?.committedScopes)) {
+            broadcastCommittedScopesToTavernHelper(compiled.committedScopes);
+        }
+        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return;
+        }
+        const entries = compiled.worldInfoActivation || [];
+        worldInfoString = entries.map(entry => entry.content).join('\n');
+        await eventSource.emit(event_types.WORLDINFO_SCAN_DONE, {
+            trigger: type || 'normal', isDryRun: dryRun, isFinal: true,
+            activated: { entries, text: worldInfoString },
+        });
+        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return;
+        }
+        if (!dryRun && entries.length) await eventSource.emit(event_types.WORLD_INFO_ACTIVATED, entries);
+        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return;
+        }
+        if (!dryRun) {
+            compiledTurnState = {
+                turnId: ++nativeGenerationTurnSeq,
+                chatRef,
+                stableChatId: String(stableChatId),
+                generationType: type || 'normal',
+                sessionEpoch: generationSessionGuard.sessionEpoch,
+                effectiveStateId: compiled.effectiveStateId ? String(compiled.effectiveStateId) : '',
+                activeCharacterId: frozenActiveCharacterId,
+                activeCharacterName: frozenActiveCharacterName,
+                presetName: frozenPresetName,
+                consumed: false,
+            };
+        }
+        const compileVarsStillFresh = chatStateMutationEpoch === preCompileMutationEpoch
+            && (preCompileVariablesJson === null || safeSnapshotVariablesJson() === preCompileVariablesJson);
+        if (!dryRun && compiled.stateChanged && compileVarsStillFresh) {
+            chat_metadata.variables = structuredClone(compiled.nextVariables);
+            setProjectedChatStateId(chat_metadata, compiled.effectiveStateId);
+            projectTimedWorldInfoToMetadata(chat_metadata, compiled.nextSceneWorkingSet?.timedWorldInfo);
+            bumpChatStateMutationEpoch();
+        }
+        const promptReady = { chat: compiled.messages, dryRun };
+        await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, promptReady);
+        if (!dryRun && !isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return;
+        }
+        oaiMessages = Array.isArray(promptReady.chat) ? promptReady.chat : [];
+        generate_data = {
+            prompt: promptReady.chat,
+            toolData: null,
+            _tauritavern_context: {
+                _tauritavern_stable_chat_id: stableChatId,
+                _tauritavern_cache_scope: compiled.cacheScope,
+                _tauritavern_cache_static_prefix_end: compiled.staticPrefixEndIndex,
+                _tauritavern_cache_history_end: compiled.historyEndIndex,
+                _tauritavern_provenance: compiled.provenance,
+            },
+        };
+        if (!dryRun) {
+            const hasProvenancePieces = Array.isArray(compiled.provenance?.pieces) && compiled.provenance.pieces.length > 0;
+            const compiledHistoryCount = hasProvenancePieces
+                ? new Set(
+                    compiled.provenance.pieces
+                        .filter(piece => piece?.sourceKind === 'chat' && typeof piece.messageIndex === 'number')
+                        .map(piece => piece.messageIndex),
+                ).size
+                : Math.max(0, (compiled.historyEndIndex ?? 0) - (compiled.staticPrefixEndIndex ?? 0));
+            setInContextMessages(compiledHistoryCount, type);
+        }
     } else {
+        const fullContextCoreChat = coreChat;
+
+        // Adjust token limit for Horde
+        let adjustedParams;
+        if (main_api == 'koboldhorde' && (horde_settings.auto_adjust_context_length || horde_settings.auto_adjust_response_length)) {
+            try {
+                adjustedParams = await adjustHordeGenerationParams(max_context, amount_gen);
+            } catch {
+                unblockGeneration(type);
+                return Promise.resolve();
+            }
+            if (horde_settings.auto_adjust_context_length) {
+                this_max_context = (adjustedParams.maxContextLength - adjustedParams.maxLength);
+            }
+        }
+
+        // Fetches the combined prompt for both negative and positive prompts
+        const cfgGuidanceScale = getGuidanceScale();
+        const useCfgPrompt = cfgGuidanceScale && cfgGuidanceScale.value !== 1;
+
+        // Adjust max context based on CFG prompt to prevent overfitting
+        if (useCfgPrompt) {
+            const negativePrompt = getCfgPrompt(cfgGuidanceScale, true, true)?.value || '';
+            const positivePrompt = getCfgPrompt(cfgGuidanceScale, false, true)?.value || '';
+            if (negativePrompt || positivePrompt) {
+                const previousMaxContext = this_max_context;
+                const [negativePromptTokenCount, positivePromptTokenCount] = await Promise.all([getTokenCountAsync(negativePrompt), getTokenCountAsync(positivePrompt)]);
+                const decrement = Math.max(negativePromptTokenCount, positivePromptTokenCount);
+                this_max_context -= decrement;
+                console.log(`Max context reduced by ${decrement} tokens of CFG prompt (${previousMaxContext} -> ${this_max_context})`);
+            }
+        }
+
+        console.log(`Core/all messages: ${coreChat.length}/${chat.length}`);
+
+        mesExamplesArray = parseMesExamples(mesExamples, isInstruct);
+
+        // Set non-WI AN
+        setFloatingPrompt();
+
+        // Add WI to prompt
+        // Make quiet prompt available for WIAN
+        setExtensionPrompt(inject_ids.QUIET_PROMPT, quiet_prompt || '', extension_prompt_types.IN_PROMPT, 0, true);
+        const chatForWI = fullContextCoreChat.map(x => world_info_include_names ? `${x.name}: ${x.mes}` : x.mes).reverse();
+        /** @type {import('./scripts/world-info.js').WIGlobalScanData} */
+        const globalScanData = {
+            personaDescription: persona,
+            characterDescription: description,
+            characterPersonality: personality,
+            characterDepthPrompt: charDepthPrompt,
+            scenario: scenario,
+            creatorNotes: creatorNotes,
+            trigger: GENERATION_TYPE_TRIGGERS.includes(type) ? type : 'normal',
+        };
+        let worldInfo;
         try {
             worldInfo = await getWorldInfoPrompt(chatForWI, this_max_context, dryRun, globalScanData);
         } finally {
             setExtensionPrompt(inject_ids.QUIET_PROMPT, '', extension_prompt_types.IN_PROMPT, 0, true);
         }
-    }
-    const {
-        worldInfoString, worldInfoBefore, worldInfoAfter, worldInfoExamples,
-        worldInfoDepth, outletEntries, worldInfoActivation,
-    } = worldInfo;
-    let exampleBlocks = { before: [], character: mesExamplesArray, after: [] };
-    for (const example of (useNativeChatCompiler ? [] : worldInfoExamples)) {
-        if (example.content.length === 0) continue;
-        const cleanedExample = parseMesExamples(baseChatReplace(example.content), isInstruct);
-        if (example.position === wi_anchor_position.before) {
-            exampleBlocks.before.unshift(...cleanedExample);
-        } else {
-            exampleBlocks.after.push(...cleanedExample);
-        }
-    }
-    mesExamplesArray = [...exampleBlocks.before, ...exampleBlocks.character, ...exampleBlocks.after];
-
-    // At this point, the raw message examples can be created
-    const mesExamplesRawArray = [...mesExamplesArray];
-
-    if (mesExamplesArray && isInstruct) {
-        mesExamplesArray = formatInstructModeExamples(mesExamplesArray, name1, name2);
-    }
-
-    if (skipWIAN !== true) {
-        console.log('skipWIAN not active, adding WIAN');
-        // Add all depth WI entries to prompt
-        flushWIInjections();
-        if (Array.isArray(worldInfoDepth)) {
-            worldInfoDepth.forEach((e) => {
-                const joinedEntries = e.entries.join('\n');
-                setExtensionPrompt(inject_ids.CUSTOM_WI_DEPTH_ROLE(e.depth, e.role), joinedEntries, extension_prompt_types.IN_CHAT, e.depth, false, e.role);
-            });
-        }
-        if (outletEntries && typeof outletEntries === 'object' && Object.keys(outletEntries).length > 0) {
-            Object.entries(outletEntries).forEach(([key, value]) => {
-                setExtensionPrompt(inject_ids.CUSTOM_WI_OUTLET(key), value.join('\n'), extension_prompt_types.NONE, 0);
-            });
-        }
-    } else {
-        console.log('skipping WIAN');
-    }
-
-    // Add persona description to prompt
-    const personaAuthorsNote = preparePersonaDescriptionExtensionPrompt();
-    const worldInfoAuthorsNote = worldInfo.anBefore.length || worldInfo.anAfter.length
-        ? { before: worldInfo.anBefore.join('\n'), after: worldInfo.anAfter.join('\n') }
-        : null;
-    const authorsNote = extension_prompts[NOTE_MODULE_NAME];
-    const authorsNoteAdditions = shouldWIAddPrompt && (worldInfoAuthorsNote || personaAuthorsNote) ? {
-        position: authorsNote.position,
-        depth: authorsNote.depth,
-        role: authorsNote.role,
-        worldInfo: worldInfoAuthorsNote,
-        persona: personaAuthorsNote,
-    } : null;
-    if (!agentMode && authorsNoteAdditions && !useNativeChatCompiler) {
-        const note = composeAuthorsNote(authorsNote, authorsNoteAdditions);
-        setExtensionPrompt(NOTE_MODULE_NAME, note.value, note.position, note.depth, extension_settings.note.allowWIScan, note.role);
-    }
-
-    // Prepare the system prompt for Text Completion APIs
-    if (main_api !== 'openai') {
-        if (power_user.sysprompt.enabled) {
-            system = power_user.prefer_character_prompt && system
-                ? substituteParams(system, { original: power_user.sysprompt.content ?? '' })
-                : baseChatReplace(power_user.sysprompt.content);
-            system = isInstruct ? substituteParams(system, { original: power_user.sysprompt.content ?? '' }) : system;
-        } else {
-            // Nullify if it's not enabled
-            system = '';
-        }
-    }
-
-    // Collect before / after story string injections
-    const beforeScenarioAnchor = await getExtensionPrompt(extension_prompt_types.BEFORE_PROMPT);
-    const afterScenarioAnchor = await getExtensionPrompt(extension_prompt_types.IN_PROMPT);
-
-    const storyStringParams = {
-        description: description,
-        personality: personality,
-        persona: power_user.persona_description_position == persona_description_positions.IN_PROMPT ? persona : '',
-        scenario: scenario,
-        system: system,
-        char: name2,
-        user: name1,
-        wiBefore: worldInfoBefore,
-        wiAfter: worldInfoAfter,
-        loreBefore: worldInfoBefore,
-        loreAfter: worldInfoAfter,
-        anchorBefore: beforeScenarioAnchor.trim(),
-        anchorAfter: afterScenarioAnchor.trim(),
-        mesExamples: mesExamplesArray.join(''),
-        mesExamplesRaw: mesExamplesRawArray.join(''),
-    };
-
-    // Render the story string and combine with injections
-    const storyString = renderStoryString(storyStringParams);
-    let combinedStoryString = isInstruct ? formatInstructModeStoryString(storyString) : storyString;
-
-    // Inject the story string as in-chat prompt (if needed)
-    const applyStoryStringInject = main_api !== 'openai' && power_user.context.story_string_position === extension_prompt_types.IN_CHAT;
-    if (applyStoryStringInject) {
-        const depth = power_user.context.story_string_depth ?? 1;
-        const role = power_user.context.story_string_role ?? extension_prompt_roles.SYSTEM;
-        setExtensionPrompt(inject_ids.STORY_STRING, combinedStoryString, extension_prompt_types.IN_CHAT, depth, false, role);
-        // Remove to prevent duplication
-        combinedStoryString = '';
-    } else {
-        setExtensionPrompt(inject_ids.STORY_STRING, '', extension_prompt_types.IN_CHAT, 0);
-    }
-
-    // Story string rendered, safe to remove
-    if (power_user.strip_examples) {
-        mesExamplesArray = [];
-        exampleBlocks = { before: [], character: [], after: [] };
-    }
-
-    // Inject all Depth prompts. Chat Completion does it separately
-    let injectedIndices = [];
-    if (main_api !== 'openai') {
-        injectedIndices = await doChatInject(coreChat, isContinue);
-    }
-
-    if (main_api !== 'openai' && power_user.sysprompt.enabled) {
-        jailbreak = power_user.prefer_character_jailbreak && jailbreak
-            ? substituteParams(jailbreak, { original: power_user.sysprompt.post_history ?? '' })
-            : baseChatReplace(power_user.sysprompt.post_history);
-
-        // Only inject the jb if there is one
-        if (jailbreak) {
-            // When continuing generation of previous output, last user message precedes the message to continue
-            if (isContinue) {
-                coreChat.splice(coreChat.length - 1, 0, { mes: jailbreak, is_user: true });
+        const {
+            worldInfoBefore, worldInfoAfter, worldInfoExamples,
+            worldInfoDepth, outletEntries,
+        } = worldInfo;
+        worldInfoString = worldInfo.worldInfoString;
+        let exampleBlocks = { before: [], character: mesExamplesArray, after: [] };
+        for (const example of worldInfoExamples) {
+            if (example.content.length === 0) continue;
+            const cleanedExample = parseMesExamples(baseChatReplace(example.content), isInstruct);
+            if (example.position === wi_anchor_position.before) {
+                exampleBlocks.before.unshift(...cleanedExample);
             } else {
-                // This operation will result in the injectedIndices indexes being off by one
-                coreChat.push({ mes: jailbreak, is_user: true });
-                // Add +1 to the elements to correct for the new PHI/Jailbreak message.
-                injectedIndices.forEach(shiftUpByOne);
+                exampleBlocks.after.push(...cleanedExample);
             }
         }
-    }
+        mesExamplesArray = [...exampleBlocks.before, ...exampleBlocks.character, ...exampleBlocks.after];
 
-    let chat2 = [];
-    let continue_mag = '';
-    let userMessageIndices = [];
-    const lastUserMessageIndex = coreChat.findLastIndex(x => x.is_user);
+        // At this point, the raw message examples can be created
+        const mesExamplesRawArray = [...mesExamplesArray];
 
-    for (let i = coreChat.length - 1, j = 0; i >= 0; i--, j++) {
-        if (main_api == 'openai') {
-            chat2[i] = coreChat[j].mes;
+        if (mesExamplesArray && isInstruct) {
+            mesExamplesArray = formatInstructModeExamples(mesExamplesArray, name1, name2);
+        }
+
+        if (skipWIAN !== true) {
+            console.log('skipWIAN not active, adding WIAN');
+            // Add all depth WI entries to prompt
+            flushWIInjections();
+            if (Array.isArray(worldInfoDepth)) {
+                worldInfoDepth.forEach((e) => {
+                    const joinedEntries = e.entries.join('\n');
+                    setExtensionPrompt(inject_ids.CUSTOM_WI_DEPTH_ROLE(e.depth, e.role), joinedEntries, extension_prompt_types.IN_CHAT, e.depth, false, e.role);
+                });
+            }
+            if (outletEntries && typeof outletEntries === 'object' && Object.keys(outletEntries).length > 0) {
+                Object.entries(outletEntries).forEach(([key, value]) => {
+                    setExtensionPrompt(inject_ids.CUSTOM_WI_OUTLET(key), value.join('\n'), extension_prompt_types.NONE, 0);
+                });
+            }
+        } else {
+            console.log('skipping WIAN');
+        }
+
+        // Add persona description to prompt
+        const personaAuthorsNote = preparePersonaDescriptionExtensionPrompt();
+        const worldInfoAuthorsNote = worldInfo.anBefore.length || worldInfo.anAfter.length
+            ? { before: worldInfo.anBefore.join('\n'), after: worldInfo.anAfter.join('\n') }
+            : null;
+        const authorsNote = extension_prompts[NOTE_MODULE_NAME];
+        const authorsNoteAdditions = shouldWIAddPrompt && (worldInfoAuthorsNote || personaAuthorsNote) ? {
+            position: authorsNote.position,
+            depth: authorsNote.depth,
+            role: authorsNote.role,
+            worldInfo: worldInfoAuthorsNote,
+            persona: personaAuthorsNote,
+        } : null;
+        if (!agentMode && authorsNoteAdditions) {
+            const note = composeAuthorsNote(authorsNote, authorsNoteAdditions);
+            setExtensionPrompt(NOTE_MODULE_NAME, note.value, note.position, note.depth, extension_settings.note.allowWIScan, note.role);
+        }
+
+        // Prepare the system prompt for Text Completion APIs
+        if (main_api !== 'openai') {
+            if (power_user.sysprompt.enabled) {
+                system = power_user.prefer_character_prompt && system
+                    ? substituteParams(system, { original: power_user.sysprompt.content ?? '' })
+                    : baseChatReplace(power_user.sysprompt.content);
+                system = isInstruct ? substituteParams(system, { original: power_user.sysprompt.content ?? '' }) : system;
+            } else {
+                // Nullify if it's not enabled
+                system = '';
+            }
+        }
+
+        // Collect before / after story string injections
+        beforeScenarioAnchor = await getExtensionPrompt(extension_prompt_types.BEFORE_PROMPT);
+        afterScenarioAnchor = await getExtensionPrompt(extension_prompt_types.IN_PROMPT);
+
+        const storyStringParams = {
+            description: description,
+            personality: personality,
+            persona: power_user.persona_description_position == persona_description_positions.IN_PROMPT ? persona : '',
+            scenario: scenario,
+            system: system,
+            char: name2,
+            user: name1,
+            wiBefore: worldInfoBefore,
+            wiAfter: worldInfoAfter,
+            loreBefore: worldInfoBefore,
+            loreAfter: worldInfoAfter,
+            anchorBefore: beforeScenarioAnchor.trim(),
+            anchorAfter: afterScenarioAnchor.trim(),
+            mesExamples: mesExamplesArray.join(''),
+            mesExamplesRaw: mesExamplesRawArray.join(''),
+        };
+
+        // Render the story string and combine with injections
+        storyString = renderStoryString(storyStringParams);
+        let combinedStoryString = isInstruct ? formatInstructModeStoryString(storyString) : storyString;
+
+        // Inject the story string as in-chat prompt (if needed)
+        const applyStoryStringInject = main_api !== 'openai' && power_user.context.story_string_position === extension_prompt_types.IN_CHAT;
+        if (applyStoryStringInject) {
+            const depth = power_user.context.story_string_depth ?? 1;
+            const role = power_user.context.story_string_role ?? extension_prompt_roles.SYSTEM;
+            setExtensionPrompt(inject_ids.STORY_STRING, combinedStoryString, extension_prompt_types.IN_CHAT, depth, false, role);
+            // Remove to prevent duplication
+            combinedStoryString = '';
+        } else {
+            setExtensionPrompt(inject_ids.STORY_STRING, '', extension_prompt_types.IN_CHAT, 0);
+        }
+
+        // Story string rendered, safe to remove
+        if (power_user.strip_examples) {
+            mesExamplesArray = [];
+            exampleBlocks = { before: [], character: [], after: [] };
+        }
+
+        // Inject all Depth prompts. Chat Completion does it separately
+        if (main_api !== 'openai') {
+            injectedIndices = await doChatInject(coreChat, isContinue);
+        }
+
+        if (main_api !== 'openai' && power_user.sysprompt.enabled) {
+            jailbreak = power_user.prefer_character_jailbreak && jailbreak
+                ? substituteParams(jailbreak, { original: power_user.sysprompt.post_history ?? '' })
+                : baseChatReplace(power_user.sysprompt.post_history);
+
+            // Only inject the jb if there is one
+            if (jailbreak) {
+                // When continuing generation of previous output, last user message precedes the message to continue
+                if (isContinue) {
+                    coreChat.splice(coreChat.length - 1, 0, { mes: jailbreak, is_user: true });
+                } else {
+                    // This operation will result in the injectedIndices indexes being off by one
+                    coreChat.push({ mes: jailbreak, is_user: true });
+                    // Add +1 to the elements to correct for the new PHI/Jailbreak message.
+                    injectedIndices.forEach(shiftUpByOne);
+                }
+            }
+        }
+
+        let chat2 = [];
+        let userMessageIndices = [];
+        const lastUserMessageIndex = coreChat.findLastIndex(x => x.is_user);
+
+        for (let i = coreChat.length - 1, j = 0; i >= 0; i--, j++) {
+            if (main_api == 'openai') {
+                chat2[i] = coreChat[j].mes;
+                if (i === 0 && isContinue) {
+                    chat2[i] = chat2[i].slice(0, chat2[i].lastIndexOf(coreChat[j].mes) + coreChat[j].mes.length);
+                    continue_mag = coreChat[j].mes;
+                }
+                continue;
+            }
+
+            chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, false);
+
+            if (j === 0 && isInstruct) {
+                // Reformat with the first output sequence (if any)
+                chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.FIRST);
+            }
+
+            if (lastUserMessageIndex >= 0 && j === lastUserMessageIndex && isInstruct && !isImpersonate) {
+                // Reformat with the last input sequence (if any)
+                chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.LAST);
+            }
+
+            // Do not suffix the message for continuation
             if (i === 0 && isContinue) {
-                chat2[i] = chat2[i].slice(0, chat2[i].lastIndexOf(coreChat[j].mes) + coreChat[j].mes.length);
+                // Pick something that's very unlikely to be in a message
+                const FORMAT_TOKEN = '\u0000\ufffc\u0000\ufffd';
+
+                if (isInstruct) {
+                    const originalMessage = String(coreChat[j].mes ?? '');
+                    coreChat[j].mes = originalMessage.replaceAll(FORMAT_TOKEN, '') + FORMAT_TOKEN;
+                    // Reformat with the last output sequence (if any)
+                    chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.LAST);
+                    coreChat[j].mes = originalMessage;
+                }
+
+                chat2[i] = chat2[i].includes(FORMAT_TOKEN)
+                    ? chat2[i].slice(0, chat2[i].lastIndexOf(FORMAT_TOKEN))
+                    : chat2[i].slice(0, chat2[i].lastIndexOf(coreChat[j].mes) + coreChat[j].mes.length);
                 continue_mag = coreChat[j].mes;
             }
-            continue;
-        }
 
-        chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, false);
-
-        if (j === 0 && isInstruct) {
-            // Reformat with the first output sequence (if any)
-            chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.FIRST);
-        }
-
-        if (lastUserMessageIndex >= 0 && j === lastUserMessageIndex && isInstruct && !isImpersonate) {
-            // Reformat with the last input sequence (if any)
-            chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.LAST);
-        }
-
-        // Do not suffix the message for continuation
-        if (i === 0 && isContinue) {
-            // Pick something that's very unlikely to be in a message
-            const FORMAT_TOKEN = '\u0000\ufffc\u0000\ufffd';
-
-            if (isInstruct) {
-                const originalMessage = String(coreChat[j].mes ?? '');
-                coreChat[j].mes = originalMessage.replaceAll(FORMAT_TOKEN, '') + FORMAT_TOKEN;
-                // Reformat with the last output sequence (if any)
-                chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.LAST);
-                coreChat[j].mes = originalMessage;
-            }
-
-            chat2[i] = chat2[i].includes(FORMAT_TOKEN)
-                ? chat2[i].slice(0, chat2[i].lastIndexOf(FORMAT_TOKEN))
-                : chat2[i].slice(0, chat2[i].lastIndexOf(coreChat[j].mes) + coreChat[j].mes.length);
-            continue_mag = coreChat[j].mes;
-        }
-
-        if (coreChat[j].is_user) {
-            userMessageIndices.push(i);
-        }
-    }
-
-    let addUserAlignment = isInstruct && power_user.instruct.user_alignment_message;
-    let userAlignmentMessage = '';
-
-    if (addUserAlignment) {
-        const alignmentMessage = {
-            name: name1,
-            mes: substituteParams(power_user.instruct.user_alignment_message),
-            is_user: true,
-        };
-        userAlignmentMessage = formatMessageHistoryItem(alignmentMessage, isInstruct, force_output_sequence.FIRST);
-    }
-
-    let oaiMessages = [];
-    let oaiExampleBlocks = null;
-    let oaiMessageExamples = [];
-
-    if (main_api === 'openai') {
-        oaiMessages = setOpenAIMessages(
-            coreChat,
-            stripOldToolCalls,
-        );
-        oaiExampleBlocks = {
-            before: setOpenAIMessageExamples(exampleBlocks.before),
-            character: setOpenAIMessageExamples(exampleBlocks.character),
-            after: setOpenAIMessageExamples(exampleBlocks.after),
-        };
-        oaiMessageExamples = [...oaiExampleBlocks.before, ...oaiExampleBlocks.character, ...oaiExampleBlocks.after];
-    }
-
-    // hack for regeneration of the first message
-    if (chat2.length == 0) {
-        chat2.push('');
-    }
-
-    let examplesString = '';
-    let chatString = addChatsPreamble(addChatsSeparator(''));
-    let cyclePrompt = '';
-
-    async function getMessagesTokenCount() {
-        const encodeString = [
-            combinedStoryString,
-            examplesString,
-            userAlignmentMessage,
-            chatString,
-            modifyLastPromptLine(''),
-            cyclePrompt,
-        ].join('').replace(/\r/gm, '');
-        return getTokenCountAsync(encodeString, power_user.token_padding);
-    }
-
-    // Force pinned examples into the context
-    let pinExmString;
-    if (power_user.pin_examples) {
-        pinExmString = examplesString = mesExamplesArray.join('');
-    }
-
-    // Only add the chat in context if past the greeting message
-    if (isContinue && (chat2.length > 1 || main_api === 'openai')) {
-        cyclePrompt = chat2.shift();
-        // Adjust indices to account for the shift
-        injectedIndices = injectedIndices.map(shiftDownByOne).filter(x => x >= 0);
-        userMessageIndices = userMessageIndices.map(shiftDownByOne).filter(x => x >= 0);
-    }
-
-    // Collect enough messages to fill the context
-    let arrMes = new Array(chat2.length);
-    let tokenCount = await getMessagesTokenCount();
-    let lastAddedIndex = 0;
-
-    // Pre-allocate all injections first.
-    // If it doesn't fit - user shot himself in the foot
-    for (const index of injectedIndices) {
-        // not needed for OAI prompting
-        if (main_api == 'openai') {
-            break;
-        }
-
-        const item = chat2[index];
-
-        if (typeof item !== 'string') {
-            continue;
-        }
-
-        tokenCount += await getTokenCountAsync(item.replace(/\r/gm, ''));
-        if (tokenCount < this_max_context) {
-            chatString = chatString + item;
-            arrMes[index] = item;
-            lastAddedIndex = Math.max(lastAddedIndex, index);
-        } else {
-            break;
-        }
-    }
-
-    for (let i = 0; i < chat2.length; i++) {
-        // not needed for OAI prompting
-        if (main_api == 'openai') {
-            break;
-        }
-
-        // Skip already injected messages
-        if (arrMes[i] !== undefined) {
-            continue;
-        }
-
-        const item = chat2[i];
-
-        if (typeof item !== 'string') {
-            continue;
-        }
-
-        tokenCount += await getTokenCountAsync(item.replace(/\r/gm, ''));
-        if (tokenCount < this_max_context) {
-            chatString = chatString + item;
-            arrMes[i] = item;
-            lastAddedIndex = Math.max(lastAddedIndex, i);
-        } else {
-            break;
-        }
-    }
-
-    // Add user alignment message if last message is not a user message
-    const stoppedAtUser = userMessageIndices.includes(lastAddedIndex);
-    if (addUserAlignment && !stoppedAtUser) {
-        tokenCount += await getTokenCountAsync(userAlignmentMessage.replace(/\r/gm, ''));
-        chatString = userAlignmentMessage + chatString;
-        arrMes.push(userAlignmentMessage);
-        injectedIndices.push(arrMes.length - 1);
-    }
-
-    // Unsparse the array. Adjust injected indices
-    const newArrMes = [];
-    const newInjectedIndices = [];
-    for (let i = 0; i < arrMes.length; i++) {
-        if (arrMes[i] !== undefined) {
-            newArrMes.push(arrMes[i]);
-            if (injectedIndices.includes(i)) {
-                newInjectedIndices.push(newArrMes.length - 1);
+            if (coreChat[j].is_user) {
+                userMessageIndices.push(i);
             }
         }
-    }
 
-    arrMes = newArrMes;
-    injectedIndices = newInjectedIndices;
+        let addUserAlignment = isInstruct && power_user.instruct.user_alignment_message;
+        let userAlignmentMessage = '';
 
-    if (main_api !== 'openai') {
-        setInContextMessages(arrMes.length - injectedIndices.length, type);
-    }
+        if (addUserAlignment) {
+            const alignmentMessage = {
+                name: name1,
+                mes: substituteParams(power_user.instruct.user_alignment_message),
+                is_user: true,
+            };
+            userAlignmentMessage = formatMessageHistoryItem(alignmentMessage, isInstruct, force_output_sequence.FIRST);
+        }
 
-    // Estimate how many unpinned example messages fit in the context
-    tokenCount = await getMessagesTokenCount();
-    let count_exm_add = 0;
-    if (!power_user.pin_examples) {
-        for (let example of mesExamplesArray) {
-            tokenCount += await getTokenCountAsync(example.replace(/\r/gm, ''));
-            examplesString += example;
+        let oaiExampleBlocks = null;
+
+        if (main_api === 'openai') {
+            oaiMessages = setOpenAIMessages(
+                coreChat,
+                stripOldToolCalls,
+            );
+            oaiExampleBlocks = {
+                before: setOpenAIMessageExamples(exampleBlocks.before),
+                character: setOpenAIMessageExamples(exampleBlocks.character),
+                after: setOpenAIMessageExamples(exampleBlocks.after),
+            };
+            oaiMessageExamples = [...oaiExampleBlocks.before, ...oaiExampleBlocks.character, ...oaiExampleBlocks.after];
+        }
+
+        // hack for regeneration of the first message
+        if (chat2.length == 0) {
+            chat2.push('');
+        }
+
+        let chatString = addChatsPreamble(addChatsSeparator(''));
+        let cyclePrompt = '';
+
+        async function getMessagesTokenCount() {
+            const encodeString = [
+                combinedStoryString,
+                examplesString,
+                userAlignmentMessage,
+                chatString,
+                modifyLastPromptLine(''),
+                cyclePrompt,
+            ].join('').replace(/\r/gm, '');
+            return getTokenCountAsync(encodeString, power_user.token_padding);
+        }
+
+        // Force pinned examples into the context
+        if (power_user.pin_examples) {
+            pinExmString = examplesString = mesExamplesArray.join('');
+        }
+
+        // Only add the chat in context if past the greeting message
+        if (isContinue && (chat2.length > 1 || main_api === 'openai')) {
+            cyclePrompt = chat2.shift();
+            // Adjust indices to account for the shift
+            injectedIndices = injectedIndices.map(shiftDownByOne).filter(x => x >= 0);
+            userMessageIndices = userMessageIndices.map(shiftDownByOne).filter(x => x >= 0);
+        }
+
+        // Collect enough messages to fill the context
+        arrMes = new Array(chat2.length);
+        let tokenCount = await getMessagesTokenCount();
+        let lastAddedIndex = 0;
+
+        // Pre-allocate all injections first.
+        // If it doesn't fit - user shot himself in the foot
+        for (const index of injectedIndices) {
+            // not needed for OAI prompting
+            if (main_api == 'openai') {
+                break;
+            }
+
+            const item = chat2[index];
+
+            if (typeof item !== 'string') {
+                continue;
+            }
+
+            tokenCount += await getTokenCountAsync(item.replace(/\r/gm, ''));
             if (tokenCount < this_max_context) {
-                count_exm_add++;
+                chatString = chatString + item;
+                arrMes[index] = item;
+                lastAddedIndex = Math.max(lastAddedIndex, index);
             } else {
                 break;
             }
         }
-    }
 
-    let mesSend = [];
-    console.debug('calling runGenerate');
+        for (let i = 0; i < chat2.length; i++) {
+            // not needed for OAI prompting
+            if (main_api == 'openai') {
+                break;
+            }
 
-    if (isContinue) {
-        // Coping mechanism for OAI spacing
-        if (main_api === 'openai' && !cyclePrompt.endsWith(' ')) {
-            cyclePrompt += oai_settings.continue_postfix;
-            continue_mag += oai_settings.continue_postfix;
+            // Skip already injected messages
+            if (arrMes[i] !== undefined) {
+                continue;
+            }
+
+            const item = chat2[i];
+
+            if (typeof item !== 'string') {
+                continue;
+            }
+
+            tokenCount += await getTokenCountAsync(item.replace(/\r/gm, ''));
+            if (tokenCount < this_max_context) {
+                chatString = chatString + item;
+                arrMes[i] = item;
+                lastAddedIndex = Math.max(lastAddedIndex, i);
+            } else {
+                break;
+            }
         }
-    }
 
-    const originalType = type;
+        // Add user alignment message if last message is not a user message
+        const stoppedAtUser = userMessageIndices.includes(lastAddedIndex);
+        if (addUserAlignment && !stoppedAtUser) {
+            tokenCount += await getTokenCountAsync(userAlignmentMessage.replace(/\r/gm, ''));
+            chatString = userAlignmentMessage + chatString;
+            arrMes.push(userAlignmentMessage);
+            injectedIndices.push(arrMes.length - 1);
+        }
 
-    if (!dryRun) {
-        is_send_press = true;
-    }
+        // Unsparse the array. Adjust injected indices
+        const newArrMes = [];
+        const newInjectedIndices = [];
+        for (let i = 0; i < arrMes.length; i++) {
+            if (arrMes[i] !== undefined) {
+                newArrMes.push(arrMes[i]);
+                if (injectedIndices.includes(i)) {
+                    newInjectedIndices.push(newArrMes.length - 1);
+                }
+            }
+        }
 
-    let generatedPromptCache = cyclePrompt || '';
-    if (generatedPromptCache.length == 0 || type === 'continue') {
-        console.debug('generating prompt');
-        chatString = '';
-        arrMes = arrMes.reverse();
-        arrMes.forEach(function (item, i, arr) {
-            // OAI doesn't need all of this
-            if (main_api === 'openai') {
+        arrMes = newArrMes;
+        injectedIndices = newInjectedIndices;
+
+        if (main_api !== 'openai') {
+            setInContextMessages(arrMes.length - injectedIndices.length, type);
+        }
+
+        // Estimate how many unpinned example messages fit in the context
+        tokenCount = await getMessagesTokenCount();
+        if (!power_user.pin_examples) {
+            for (let example of mesExamplesArray) {
+                tokenCount += await getTokenCountAsync(example.replace(/\r/gm, ''));
+                examplesString += example;
+                if (tokenCount < this_max_context) {
+                    count_exm_add++;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        console.debug('calling runGenerate');
+
+        if (isContinue) {
+            // Coping mechanism for OAI spacing
+            if (main_api === 'openai' && !cyclePrompt.endsWith(' ')) {
+                cyclePrompt += oai_settings.continue_postfix;
+                continue_mag += oai_settings.continue_postfix;
+            }
+        }
+
+        if (!dryRun) {
+            is_send_press = true;
+        }
+
+        generatedPromptCache = cyclePrompt || '';
+        if (generatedPromptCache.length == 0 || type === 'continue') {
+            console.debug('generating prompt');
+            chatString = '';
+            arrMes = arrMes.reverse();
+            arrMes.forEach(function (item, i) {
+                // OAI doesn't need all of this
+                if (main_api === 'openai') {
+                    return;
+                }
+
+                // Cohee: This removes a newline from the end of the last message in the context
+                // Last prompt line will add a newline if it's not a continuation
+                // In instruct mode it only removes it if wrap is enabled and it's not a quiet generation
+                if (i === arrMes.length - 1 && type !== 'continue') {
+                    if (!isInstruct || (power_user.instruct.wrap && type !== 'quiet')) {
+                        item = item.replace(/\n?$/, '');
+                    }
+                }
+
+                mesSend[mesSend.length] = { message: item, extensionPrompts: [] };
+            });
+        }
+
+        let mesExmString = '';
+
+        function setPromptString() {
+            if (main_api == 'openai') {
                 return;
             }
 
-            // Cohee: This removes a newline from the end of the last message in the context
-            // Last prompt line will add a newline if it's not a continuation
-            // In instruct mode it only removes it if wrap is enabled and it's not a quiet generation
-            if (i === arrMes.length - 1 && type !== 'continue') {
-                if (!isInstruct || (power_user.instruct.wrap && type !== 'quiet')) {
-                    item = item.replace(/\n?$/, '');
+            console.debug('--setting Prompt string');
+            mesExmString = pinExmString ?? mesExamplesArray.slice(0, count_exm_add).join('');
+
+            if (mesSend.length) {
+                mesSend[mesSend.length - 1].message = modifyLastPromptLine(mesSend[mesSend.length - 1].message);
+            }
+        }
+
+        function modifyLastPromptLine(lastMesString) {
+            //#########QUIET PROMPT STUFF PT2##############
+
+            // Add quiet generation prompt at depth 0
+            if (quiet_prompt && quiet_prompt.length) {
+                // here name1 is forced for all quiet prompts..why?
+                const name = name1;
+                //checks if we are in instruct, if so, formats the chat as such, otherwise just adds the quiet prompt
+                const quietAppend = isInstruct ? formatInstructModeChat(name, quiet_prompt, false, true, '', name1, name2, false) : `\n${quiet_prompt}`;
+
+                if (isInstruct) {
+                    lastMesString += quietAppend; // + power_user.instruct.output_sequence + '\n';
+                } else {
+                    lastMesString += quietAppend;
+                }
+
+                // Bail out early?
+                if (!isInstruct && !quietToLoud) {
+                    return lastMesString;
                 }
             }
 
-            mesSend[mesSend.length] = { message: item, extensionPrompts: [] };
-        });
-    }
-
-    let mesExmString = '';
-
-    function setPromptString() {
-        if (main_api == 'openai') {
-            return;
-        }
-
-        console.debug('--setting Prompt string');
-        mesExmString = pinExmString ?? mesExamplesArray.slice(0, count_exm_add).join('');
-
-        if (mesSend.length) {
-            mesSend[mesSend.length - 1].message = modifyLastPromptLine(mesSend[mesSend.length - 1].message);
-        }
-    }
-
-    function modifyLastPromptLine(lastMesString) {
-        //#########QUIET PROMPT STUFF PT2##############
-
-        // Add quiet generation prompt at depth 0
-        if (quiet_prompt && quiet_prompt.length) {
-            // here name1 is forced for all quiet prompts..why?
-            const name = name1;
-            //checks if we are in instruct, if so, formats the chat as such, otherwise just adds the quiet prompt
-            const quietAppend = isInstruct ? formatInstructModeChat(name, quiet_prompt, false, true, '', name1, name2, false) : `\n${quiet_prompt}`;
-
-            //This begins to fix quietPrompts (particularly /sysgen) for instruct
-            //previously instruct input sequence was being appended to the last chat message w/o '\n'
-            //and no output sequence was added after the input's content.
-            //TODO: respect output_sequence vs last_output_sequence settings
-            //TODO: decide how to prompt this to clarify who is talking 'Narrator', 'System', etc.
-            if (isInstruct) {
-                lastMesString += quietAppend; // + power_user.instruct.output_sequence + '\n';
-            } else {
-                lastMesString += quietAppend;
+            // Get instruct mode line
+            if (isInstruct && !isContinue) {
+                const name = (quiet_prompt && !quietToLoud && !isImpersonate) ? (quietName ?? 'System') : (isImpersonate ? name1 : name2);
+                const isQuiet = quiet_prompt && type == 'quiet';
+                lastMesString += formatInstructModePrompt(name, isImpersonate, promptBias, name1, name2, isQuiet, quietToLoud);
             }
 
-
-            // Ross: bailing out early prevents quiet prompts from respecting other instruct prompt toggles
-            // for sysgen, SD, and summary this is desireable as it prevents the AI from responding as char..
-            // but for idle prompting, we want the flexibility of the other prompt toggles, and to respect them as per settings in the extension
-            // need a detection for what the quiet prompt is being asked for...
-
-            // Bail out early?
-            if (!isInstruct && !quietToLoud) {
-                return lastMesString;
+            // Get non-instruct impersonation line
+            if (!isInstruct && isImpersonate && !isContinue) {
+                const name = name1;
+                if (!lastMesString.endsWith('\n')) {
+                    lastMesString += '\n';
+                }
+                lastMesString += name + ':';
             }
-        }
 
-
-        // Get instruct mode line
-        if (isInstruct && !isContinue) {
-            const name = (quiet_prompt && !quietToLoud && !isImpersonate) ? (quietName ?? 'System') : (isImpersonate ? name1 : name2);
-            const isQuiet = quiet_prompt && type == 'quiet';
-            lastMesString += formatInstructModePrompt(name, isImpersonate, promptBias, name1, name2, isQuiet, quietToLoud);
-        }
-
-        // Get non-instruct impersonation line
-        if (!isInstruct && isImpersonate && !isContinue) {
-            const name = name1;
-            if (!lastMesString.endsWith('\n')) {
-                lastMesString += '\n';
+            // Add character's name
+            // Force name append on continue (if not continuing on user message or first message)
+            const isContinuingOnFirstMessage = chat.length === 1 && isContinue;
+            if (!isInstruct && force_name2 && !isContinuingOnFirstMessage) {
+                if (!lastMesString.endsWith('\n')) {
+                    lastMesString += '\n';
+                }
+                if (!isContinue || !(chat[chat.length - 1]?.is_user)) {
+                    lastMesString += `${name2}:`;
+                }
             }
-            lastMesString += name + ':';
+
+            return lastMesString;
         }
 
-        // Add character's name
-        // Force name append on continue (if not continuing on user message or first message)
-        const isContinuingOnFirstMessage = chat.length === 1 && isContinue;
-        if (!isInstruct && force_name2 && !isContinuingOnFirstMessage) {
-            if (!lastMesString.endsWith('\n')) {
-                lastMesString += '\n';
-            }
-            if (!isContinue || !(chat[chat.length - 1]?.is_user)) {
-                lastMesString += `${name2}:`;
-            }
-        }
+        async function checkPromptSize() {
+            console.debug('---checking Prompt size');
+            setPromptString();
+            const jointMessages = mesSend.map((e) => `${e.extensionPrompts.join('')}${e.message}`).join('');
+            const prompt = [
+                combinedStoryString,
+                mesExmString,
+                addChatsPreamble(addChatsSeparator(jointMessages)),
+                '\n',
+                modifyLastPromptLine(''),
+                generatedPromptCache,
+            ].join('').replace(/\r/gm, '');
+            let thisPromptContextSize = await getTokenCountAsync(prompt, power_user.token_padding);
 
-        return lastMesString;
-    }
-
-    async function checkPromptSize() {
-        console.debug('---checking Prompt size');
-        setPromptString();
-        const jointMessages = mesSend.map((e) => `${e.extensionPrompts.join('')}${e.message}`).join('');
-        const prompt = [
-            combinedStoryString,
-            mesExmString,
-            addChatsPreamble(addChatsSeparator(jointMessages)),
-            '\n',
-            modifyLastPromptLine(''),
-            generatedPromptCache,
-        ].join('').replace(/\r/gm, '');
-        let thisPromptContextSize = await getTokenCountAsync(prompt, power_user.token_padding);
-
-        if (thisPromptContextSize > this_max_context) {        //if the prepared prompt is larger than the max context size...
-            if (count_exm_add > 0) {                            // ..and we have example messages..
-                count_exm_add--;                            // remove the example messages...
-                await checkPromptSize();                            // and try agin...
-            } else if (mesSend.length > 0) {                    // if the chat history is longer than 0
-                mesSend.shift();                            // remove the first (oldest) chat entry..
-                await checkPromptSize();                            // and check size again..
-            } else {
-                //end
-                console.debug(`---mesSend.length = ${mesSend.length}`);
-            }
-        }
-    }
-
-    if (generatedPromptCache.length > 0 && main_api !== 'openai') {
-        console.debug('---Generated Prompt Cache length: ' + generatedPromptCache.length);
-        await checkPromptSize();
-    } else {
-        console.debug('---calling setPromptString ' + generatedPromptCache.length);
-        setPromptString();
-    }
-
-    // For prompt bit itemization
-    let mesSendString = '';
-
-    async function getCombinedPrompt(isNegative) {
-        // Only return if the guidance scale doesn't exist or the value is 1
-        // Also don't return if constructing the neutral prompt
-        if (isNegative && !useCfgPrompt) {
-            return;
-        }
-
-        // OAI has its own prompt manager. No need to do anything here
-        if (main_api === 'openai') {
-            return '';
-        }
-
-        // Deep clone
-        let finalMesSend = structuredClone(mesSend);
-
-        if (useCfgPrompt) {
-            const cfgPrompt = getCfgPrompt(cfgGuidanceScale, isNegative);
-            if (cfgPrompt.value) {
-                if (cfgPrompt.depth === 0) {
-                    finalMesSend[finalMesSend.length - 1].message +=
-                        /\s/.test(finalMesSend[finalMesSend.length - 1].message.slice(-1))
-                            ? cfgPrompt.value
-                            : ` ${cfgPrompt.value}`;
+            if (thisPromptContextSize > this_max_context) {        //if the prepared prompt is larger than the max context size...
+                if (count_exm_add > 0) {                            // ..and we have example messages..
+                    count_exm_add--;                            // remove the example messages...
+                    await checkPromptSize();                            // and try agin...
+                } else if (mesSend.length > 0) {                    // if the chat history is longer than 0
+                    mesSend.shift();                            // remove the first (oldest) chat entry..
+                    await checkPromptSize();                            // and check size again..
                 } else {
-                    // TODO: Make all extension prompts use an array/splice method
-                    const lengthDiff = mesSend.length - cfgPrompt.depth;
-                    const cfgDepth = lengthDiff >= 0 ? lengthDiff : 0;
-                    const cfgMessage = finalMesSend[cfgDepth];
-                    if (cfgMessage) {
-                        if (!Array.isArray(finalMesSend[cfgDepth].extensionPrompts)) {
-                            finalMesSend[cfgDepth].extensionPrompts = [];
+                    //end
+                    console.debug(`---mesSend.length = ${mesSend.length}`);
+                }
+            }
+        }
+
+        if (generatedPromptCache.length > 0 && main_api !== 'openai') {
+            console.debug('---Generated Prompt Cache length: ' + generatedPromptCache.length);
+            await checkPromptSize();
+        } else {
+            console.debug('---calling setPromptString ' + generatedPromptCache.length);
+            setPromptString();
+        }
+
+        async function getCombinedPrompt(isNegative) {
+            // Only return if the guidance scale doesn't exist or the value is 1
+            // Also don't return if constructing the neutral prompt
+            if (isNegative && !useCfgPrompt) {
+                return;
+            }
+
+            // OAI has its own prompt manager. No need to do anything here
+            if (main_api === 'openai') {
+                return '';
+            }
+
+            // Deep clone
+            let finalMesSend = structuredClone(mesSend);
+
+            if (useCfgPrompt) {
+                const cfgPrompt = getCfgPrompt(cfgGuidanceScale, isNegative);
+                if (cfgPrompt.value) {
+                    if (cfgPrompt.depth === 0) {
+                        finalMesSend[finalMesSend.length - 1].message +=
+                            /\s/.test(finalMesSend[finalMesSend.length - 1].message.slice(-1))
+                                ? cfgPrompt.value
+                                : ` ${cfgPrompt.value}`;
+                    } else {
+                        // TODO: Make all extension prompts use an array/splice method
+                        const lengthDiff = mesSend.length - cfgPrompt.depth;
+                        const cfgDepth = lengthDiff >= 0 ? lengthDiff : 0;
+                        const cfgMessage = finalMesSend[cfgDepth];
+                        if (cfgMessage) {
+                            if (!Array.isArray(finalMesSend[cfgDepth].extensionPrompts)) {
+                                finalMesSend[cfgDepth].extensionPrompts = [];
+                            }
+                            finalMesSend[cfgDepth].extensionPrompts.push(`${cfgPrompt.value}\n`);
                         }
-                        finalMesSend[cfgDepth].extensionPrompts.push(`${cfgPrompt.value}\n`);
                     }
                 }
             }
-        }
 
-        // Add prompt bias after everything else
-        // Always run with continue
-        if (!isInstruct && !isImpersonate) {
-            if (promptBias.trim().length !== 0) {
-                finalMesSend[finalMesSend.length - 1].message +=
-                    /\s/.test(finalMesSend[finalMesSend.length - 1].message.slice(-1))
-                        ? promptBias.trimStart()
-                        : ` ${promptBias.trimStart()}`;
-            }
-        }
-
-        // Flattens the multiple prompt objects to a string.
-        const combine = () => {
-            // Right now, everything is suffixed with a newline
-            mesSendString = finalMesSend.map((e) => `${e.extensionPrompts.join('')}${e.message}`).join('');
-
-            // add a custom dingus (if defined)
-            mesSendString = addChatsSeparator(mesSendString);
-
-            // add chat preamble
-            mesSendString = addChatsPreamble(mesSendString);
-
-            let combinedPrompt = [
-                combinedStoryString,
-                mesExmString,
-                mesSendString,
-                generatedPromptCache,
-            ].join('').replace(/\r/gm, '');
-
-            if (power_user.collapse_newlines) {
-                combinedPrompt = collapseNewlines(combinedPrompt);
+            // Add prompt bias after everything else
+            // Always run with continue
+            if (!isInstruct && !isImpersonate) {
+                if (promptBias.trim().length !== 0) {
+                    finalMesSend[finalMesSend.length - 1].message +=
+                        /\s/.test(finalMesSend[finalMesSend.length - 1].message.slice(-1))
+                            ? promptBias.trimStart()
+                            : ` ${promptBias.trimStart()}`;
+                }
             }
 
-            return combinedPrompt;
-        };
+            // Flattens the multiple prompt objects to a string.
+            const combine = () => {
+                // Right now, everything is suffixed with a newline
+                mesSendString = finalMesSend.map((e) => `${e.extensionPrompts.join('')}${e.message}`).join('');
 
-        finalMesSend.forEach((item, i) => {
-            item.injected = injectedIndices.includes(finalMesSend.length - i - 1);
-        });
+                // add a custom dingus (if defined)
+                mesSendString = addChatsSeparator(mesSendString);
 
-        let data = {
-            api: main_api,
-            combinedPrompt: null,
-            description,
-            personality,
-            persona,
-            scenario,
-            char: name2,
-            user: name1,
-            worldInfoBefore,
-            worldInfoAfter,
-            beforeScenarioAnchor,
-            afterScenarioAnchor,
-            storyString,
-            mesExmString,
-            mesSendString,
-            finalMesSend,
-            generatedPromptCache,
-            main: system,
-            jailbreak,
-        };
+                // add chat preamble
+                mesSendString = addChatsPreamble(mesSendString);
 
-        // Before returning the combined prompt, give available context related information to all subscribers.
-        await eventSource.emit(event_types.GENERATE_BEFORE_COMBINE_PROMPTS, data);
+                let combinedPrompt = [
+                    combinedStoryString,
+                    mesExmString,
+                    mesSendString,
+                    generatedPromptCache,
+                ].join('').replace(/\r/gm, '');
 
-        // If one or multiple subscribers return a value, forfeit the responsibillity of flattening the context.
-        return !data.combinedPrompt ? combine() : data.combinedPrompt;
-    }
+                if (power_user.collapse_newlines) {
+                    combinedPrompt = collapseNewlines(combinedPrompt);
+                }
 
-    let finalPrompt = await getCombinedPrompt(false);
-
-    const eventData = { prompt: finalPrompt, dryRun: dryRun };
-    await eventSource.emit(event_types.GENERATE_AFTER_COMBINE_PROMPTS, eventData);
-    finalPrompt = eventData.prompt;
-
-    let maxLength = Number(amount_gen); // how many tokens the AI will be requested to generate
-    let thisPromptBits = [];
-
-    let generate_data;
-    let promptAssembly = null;
-    switch (main_api) {
-        case 'koboldhorde':
-            if (horde_settings.auto_adjust_response_length) {
-                maxLength = Math.min(maxLength, adjustedParams.maxLength);
-                maxLength = Math.max(maxLength, MIN_LENGTH); // prevent validation errors
-            }
-
-            generate_data = {
-                prompt: finalPrompt,
-                gui_settings: true,
-                max_length: maxLength,
-                max_context_length: max_context,
-                api_server: kai_settings.api_server,
+                return combinedPrompt;
             };
 
-            if (kai_settings.preset_settings != 'gui') {
-                const presetSettings = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
-                const maxContext = (adjustedParams && horde_settings.auto_adjust_context_length) ? adjustedParams.maxContextLength : max_context;
-                generate_data = getKoboldGenerationData(finalPrompt, presetSettings, maxLength, maxContext, true, type);
-            }
-            break;
-        case 'textgenerationwebui': {
-            const cfgValues = useCfgPrompt ? { guidanceScale: cfgGuidanceScale, negativePrompt: await getCombinedPrompt(true) } : null;
-            generate_data = await getTextGenGenerationData(finalPrompt, maxLength, isImpersonate, isContinue, cfgValues, type);
-            break;
-        }
-        case 'openai': {
-            const promptInputs = {
-                name2: name2,
-                charDescription: description,
-                charPersonality: personality,
-                scenario: scenario,
+            finalMesSend.forEach((item, i) => {
+                item.injected = injectedIndices.includes(finalMesSend.length - i - 1);
+            });
+
+            let data = {
+                api: main_api,
+                combinedPrompt: null,
+                description,
+                personality,
+                persona,
+                scenario,
+                char: name2,
+                user: name1,
                 worldInfoBefore,
                 worldInfoAfter,
-                extensionPrompts: extension_prompts,
-                bias: promptBias,
-                type: type,
-                quietPrompt: quiet_prompt,
-                quietImage: quietImage,
-                cyclePrompt: cyclePrompt,
-                systemPromptOverride: system,
-                jailbreakPromptOverride: jailbreak,
-                messages: oaiMessages,
-                messageExamples: oaiMessageExamples,
+                beforeScenarioAnchor,
+                afterScenarioAnchor,
+                storyString,
+                mesExmString,
+                mesSendString,
+                finalMesSend,
+                generatedPromptCache,
+                main: system,
+                jailbreak,
             };
-            if (useNativeChatCompiler) {
-                const chatRef = chatApi.current.ref();
-                const stableChatId = await chatApi.current.handle().stableId();
-                const extensionPrompts = [];
-                for (const [identifier, entry] of Object.entries(extension_prompts)) {
-                    if (!entry?.value || identifier === inject_ids.QUIET_PROMPT || identifier === inject_ids.STORY_STRING
-                        || identifier.startsWith('1_wi_') || identifier.startsWith('outlet_')
-                        || identifier.startsWith('custom_wi_')
-                        || (typeof entry.filter === 'function' && !await entry.filter())) continue;
-                    extensionPrompts.push({ identifier, value: substituteParams(entry.value), position: entry.position, depth: entry.depth ?? 0, role: entry.role ?? 0, scan: Boolean(entry.scan) });
+
+            // Before returning the combined prompt, give available context related information to all subscribers.
+            await eventSource.emit(event_types.GENERATE_BEFORE_COMBINE_PROMPTS, data);
+
+            // If one or multiple subscribers return a value, forfeit the responsibillity of flattening the context.
+            return !data.combinedPrompt ? combine() : data.combinedPrompt;
+        }
+
+        finalPrompt = await getCombinedPrompt(false);
+
+        const eventData = { prompt: finalPrompt, dryRun: dryRun };
+        await eventSource.emit(event_types.GENERATE_AFTER_COMBINE_PROMPTS, eventData);
+        finalPrompt = eventData.prompt;
+
+        let maxLength = Number(amount_gen); // how many tokens the AI will be requested to generate
+
+        switch (main_api) {
+            case 'koboldhorde':
+                if (horde_settings.auto_adjust_response_length) {
+                    maxLength = Math.min(maxLength, adjustedParams.maxLength);
+                    maxLength = Math.max(maxLength, MIN_LENGTH); // prevent validation errors
                 }
-                const compiled = await invoke('compile_chat_context', { dto: {
-                    chatRef, stableChatId, generationType: type || 'normal', userName: name1,
-                    presetName: getPresetManager()?.getSelectedPresetName() || null,
-                    personaDescription: power_user.persona_description_position === persona_description_positions.IN_PROMPT ? power_user.persona_description || '' : '',
-                    extraWorldBooks: selected_world_info, extensionPrompts,
-                    upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
-                    readOnlyPreview: dryRun,
-                    evaluateEjs: !isPromptTemplateDelegatedToThirdParty(),
-                } });
-                const entries = compiled.worldInfoActivation || [];
-                await eventSource.emit(event_types.WORLDINFO_SCAN_DONE, {
-                    trigger: type || 'normal', isDryRun: dryRun, isFinal: true,
-                    activated: { entries, text: entries.map(entry => entry.content).join('\n') },
-                });
-                if (!dryRun && entries.length) await eventSource.emit(event_types.WORLD_INFO_ACTIVATED, entries);
-                if (!dryRun && compiled.stateChanged) {
-                    chat_metadata.variables = structuredClone(compiled.nextVariables);
-                    chat_metadata.tauritavern = { ...chat_metadata.tauritavern, projectedStateId: compiled.effectiveStateId };
-                    if (compiled.nextGlobalVariables != null) extension_settings.variables = { ...extension_settings.variables, global: structuredClone(compiled.nextGlobalVariables) };
-                }
-                const promptReady = { chat: compiled.messages, dryRun };
-                await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, promptReady);
+
                 generate_data = {
-                    prompt: promptReady.chat,
-                    toolData: null,
-                    _tauritavern_context: {
-                        _tauritavern_stable_chat_id: stableChatId,
-                        _tauritavern_cache_scope: compiled.cacheScope,
-                        _tauritavern_cache_static_prefix_end: compiled.staticPrefixEndIndex,
-                        _tauritavern_cache_history_end: compiled.historyEndIndex,
-                        _tauritavern_provenance: compiled.provenance,
-                    },
+                    prompt: finalPrompt,
+                    gui_settings: true,
+                    max_length: maxLength,
+                    max_context_length: max_context,
+                    api_server: kai_settings.api_server,
                 };
-            } else {
+
+                if (kai_settings.preset_settings != 'gui') {
+                    const presetSettings = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
+                    const maxContext = (adjustedParams && horde_settings.auto_adjust_context_length) ? adjustedParams.maxContextLength : max_context;
+                    generate_data = getKoboldGenerationData(finalPrompt, presetSettings, maxLength, maxContext, true, type);
+                }
+                break;
+            case 'textgenerationwebui': {
+                const cfgValues = useCfgPrompt ? { guidanceScale: cfgGuidanceScale, negativePrompt: await getCombinedPrompt(true) } : null;
+                generate_data = await getTextGenGenerationData(finalPrompt, maxLength, isImpersonate, isContinue, cfgValues, type);
+                break;
+            }
+            case 'openai': {
+                const promptInputs = {
+                    name2: name2,
+                    charDescription: description,
+                    charPersonality: personality,
+                    scenario: scenario,
+                    worldInfoBefore,
+                    worldInfoAfter,
+                    extensionPrompts: extension_prompts,
+                    bias: promptBias,
+                    type: type,
+                    quietPrompt: quiet_prompt,
+                    quietImage: quietImage,
+                    cyclePrompt: cyclePrompt,
+                    systemPromptOverride: system,
+                    jailbreakPromptOverride: jailbreak,
+                    messages: oaiMessages,
+                    messageExamples: oaiMessageExamples,
+                };
                 const [prompt, counts, toolData, assembly] = await prepareOpenAIMessages({
                     ...promptInputs,
                     allowToolCalls: canAdvertiseToolCalls,
@@ -6746,14 +7342,14 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 generate_data = { prompt, toolData };
                 promptAssembly = assembly ? { ...assembly, mcpDiagnostics: legacyMcpToolRound ? legacyMcpContext.diagnostics : [] } : null;
                 if (counts) parseTokenCounts(counts, thisPromptBits);
-            }
 
-            // TODO: move these side-effects somewhere else, so this switch-case solely sets generate_data
-            // counts will return false if the user has not enabled the token breakdown feature
-            if (!dryRun) {
-                setInContextMessages(openai_messages_count, type);
+                // TODO: move these side-effects somewhere else, so this switch-case solely sets generate_data
+                // counts will return false if the user has not enabled the token breakdown feature
+                if (!dryRun) {
+                    setInContextMessages(openai_messages_count, type);
+                }
+                break;
             }
-            break;
         }
     }
 
@@ -6763,12 +7359,21 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         return { generateData: generate_data, promptAssembly };
     }
 
+    if (!isSameActiveChatSession(generationSessionGuard)) {
+        unblockGeneration(type);
+        return;
+    }
+
     /**
      * Saves itemized prompt bits and calls streaming or non-streaming generation API.
      * @returns {Promise<void|*|Awaited<*>|String|{fromStream}|string|undefined|Object>}
      * @throws {Error|object} Error with message text, or Error with response JSON (OAI/Horde), or the actual response JSON (novel|textgenerationwebui|kobold)
      */
     async function finishGenerating() {
+        if (!isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            return;
+        }
         if (power_user.console_log_prompts) {
             console.log(generate_data.prompt);
         }
@@ -6817,16 +7422,30 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
         if (isStreamingEnabled() && type !== 'quiet') {
             continue_mag = promptReasoning.removePrefix(continue_mag);
-            streamingProcessor = new StreamingProcessor(type, force_name2, generation_started, continue_mag, promptReasoning);
+            const currentProcessor = new StreamingProcessor(type, force_name2, generation_started, continue_mag, promptReasoning, compiledTurnState, turnSessionGuard);
+            streamingProcessor = currentProcessor;
             if (isContinue) {
                 // Save reply does add cycle text to the prompt, so it's not needed here
-                streamingProcessor.firstMessageText = '';
+                currentProcessor.firstMessageText = '';
             }
 
-            streamingProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, allowToolCalls: canAdvertiseToolCalls, legacyMcpToolRound });
+            currentProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, allowToolCalls: canAdvertiseToolCalls, legacyMcpToolRound });
+            if (!isSameActiveChatSession(generationSessionGuard)) {
+                currentProcessor.abortedBySessionChange = true;
+                currentProcessor.isStopped = true;
+                currentProcessor.abortController.abort();
+                if (streamingProcessor === currentProcessor) streamingProcessor = null;
+                unblockGeneration(type);
+                return;
+            }
 
             hideSwipeButtons();
-            let getMessage = await streamingProcessor.generate();
+            let getMessage = await currentProcessor.generate();
+            if (currentProcessor.abortedBySessionChange || !isSameActiveChatSession(generationSessionGuard)) {
+                if (streamingProcessor === currentProcessor) streamingProcessor = null;
+                unblockGeneration(type);
+                return;
+            }
             let messageChunk = cleanUpMessage({
                 getMessage: getMessage,
                 isImpersonate: isImpersonate,
@@ -6838,18 +7457,23 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 getMessage = continue_mag + getMessage;
             }
 
-            const isStreamFinished = streamingProcessor && !streamingProcessor.isStopped && streamingProcessor.isFinished;
-            const isStreamWithToolCalls = streamingProcessor && Array.isArray(streamingProcessor.toolCalls) && streamingProcessor.toolCalls.length;
+            const isStreamFinished = !currentProcessor.isStopped && currentProcessor.isFinished;
+            const isStreamWithToolCalls = Array.isArray(currentProcessor.toolCalls) && currentProcessor.toolCalls.length;
             if (canPerformToolCalls && isStreamFinished && isStreamWithToolCalls) {
-                const hasToolCalls = ToolManager.hasToolCalls(streamingProcessor.toolCalls);
-                const toolTurnOwner = chat[streamingProcessor.messageId];
-                const reasoningContent = streamingProcessor?.reasoningHandler?.reasoning || null;
+                const hasToolCalls = ToolManager.hasToolCalls(currentProcessor.toolCalls);
+                const toolTurnOwner = chat[currentProcessor.messageId];
+                const reasoningContent = currentProcessor?.reasoningHandler?.reasoning || null;
                 if (hasToolCalls) {
-                    await streamingProcessor.finalizeIntermediaryMessage(streamingProcessor.messageId, getMessage, { unlockUI: false, hasToolCalls });
+                    const finalizedTools = await currentProcessor.finalizeIntermediaryMessage(currentProcessor.messageId, getMessage, { unlockUI: false, hasToolCalls });
+                    if (!finalizedTools || currentProcessor.abortedBySessionChange || !isSameActiveChatSession(generationSessionGuard)) {
+                        if (streamingProcessor === currentProcessor) streamingProcessor = null;
+                        unblockGeneration(type);
+                        return;
+                    }
                 }
                 let invocationResult;
                 try {
-                    invocationResult = await ToolManager.invokeFunctionTools(streamingProcessor.toolCalls, {
+                    invocationResult = await ToolManager.invokeFunctionTools(currentProcessor.toolCalls, {
                         reasoningText: reasoningContent,
                         onCallsReady: calls => showPendingToolCalls(toolTurnOwner, calls),
                         onInvocationComplete: invocation => completePendingToolCall(toolTurnOwner, invocation),
@@ -6868,18 +7492,18 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                             ToolManager.showToolCallError(invocationResult.errors);
                         }
                         unblockGeneration(type);
-                        streamingProcessor = null;
+                        if (streamingProcessor === currentProcessor) streamingProcessor = null;
                         return;
                     }
 
-                    streamingProcessor = null;
+                    if (streamingProcessor === currentProcessor) streamingProcessor = null;
                     depth = depth + 1;
                     try {
                         await ToolManager.saveFunctionToolTurn(invocationResult.invocations, toolTurnOwner, reasoningContent);
                     } finally {
                         clearPendingToolCalls(toolTurnOwner);
                     }
-                    if (abortController.signal.aborted) {
+                    if (abortController.signal.aborted || !isSameActiveChatSession(generationSessionGuard)) {
                         unblockGeneration(type);
                         return;
                     }
@@ -6888,12 +7512,21 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             }
 
             if (isStreamFinished) {
-                await streamingProcessor.onFinishStreaming(streamingProcessor.messageId, getMessage);
-                streamingProcessor = null;
-                triggerAutoContinue(messageChunk, isImpersonate);
+                await currentProcessor.onFinishStreaming(currentProcessor.messageId, getMessage);
+                const streamTarget = currentProcessor.targetMessage;
+                const canAutoContinue = !currentProcessor.abortedBySessionChange
+                    && !currentProcessor.isStopped
+                    && !currentProcessor.abortController.signal.aborted
+                    && isSameActiveChatSession(generationSessionGuard)
+                    && (isImpersonate || (streamTarget != null && chat.indexOf(streamTarget) === chat.length - 1));
+                if (streamingProcessor === currentProcessor) streamingProcessor = null;
+                if (canAutoContinue) {
+                    triggerAutoContinue(messageChunk, isImpersonate);
+                }
                 return Object.defineProperties(new String(getMessage), {
                     'messageChunk': { value: messageChunk },
                     'fromStream': { value: true },
+                    'targetMessage': { value: streamTarget ?? null },
                 });
             }
         } else {
@@ -6914,6 +7547,12 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
         if (data?.fromStream) {
             return data;
+        }
+
+        if (!dryRun && type !== 'quiet' && !isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            streamingProcessor = null;
+            return;
         }
 
         let messageChunk = '';
@@ -6989,6 +7628,9 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             displayIncompleteSentences: displayIncomplete,
         });
 
+        let persistedCheckpoint = false;
+        let abortedBySessionChange = false;
+        let savedTargetMessage = null;
         if (isImpersonate) {
             $('#send_textarea').val(getMessage)[0].dispatchEvent(new Event('input', { bubbles: true }));
             await eventSource.emit(event_types.IMPERSONATE_READY, getMessage);
@@ -6998,11 +7640,18 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         } else {
             // Without streaming we'll be having a full message on continuation. Treat it as a last chunk.
             if (originalType !== 'continue') {
-                ({ type, getMessage } = await saveReply({ type, getMessage, title, swipes, reasoning, imageUrls, reasoningSignature, native, providerReplay, promptCache, hasToolCalls }));
+                ({ type, getMessage, persistedCheckpoint = false, abortedBySessionChange = false, targetMessage: savedTargetMessage = null } = await saveReply({ type, getMessage, title, swipes, reasoning, imageUrls, reasoningSignature, native, providerReplay, promptCache, hasToolCalls, compiledTurnState, generationSessionGuard: turnSessionGuard, abortSignal: generationAbortSignal }));
             } else {
-                ({ type, getMessage } = await saveReply({ type: 'appendFinal', getMessage, title, swipes, reasoning: promptReasoning.formatContinuation(reasoning), imageUrls, reasoningSignature, native, providerReplay, promptCache, hasToolCalls }));
+                ({ type, getMessage, persistedCheckpoint = false, abortedBySessionChange = false, targetMessage: savedTargetMessage = null } = await saveReply({ type: 'appendFinal', getMessage, title, swipes, reasoning: promptReasoning.formatContinuation(reasoning), imageUrls, reasoningSignature, native, providerReplay, promptCache, hasToolCalls, compiledTurnState, generationSessionGuard: turnSessionGuard, abortSignal: generationAbortSignal }));
             }
-            toolTurnOwner = chat.at(-1) ?? null;
+            if (abortedBySessionChange || !isSameActiveChatSession(generationSessionGuard)) {
+                unblockGeneration(type);
+                streamingProcessor = null;
+                return;
+            }
+            toolTurnOwner = (savedTargetMessage && chat.includes(savedTargetMessage))
+                ? savedTargetMessage
+                : (chat.at(-1) ?? null);
 
             // This relies on `saveReply` having been called to add the message to the chat, so it must be last.
             parseAndSaveLogprobs(data, continue_mag);
@@ -7039,7 +7688,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 } finally {
                     clearPendingToolCalls(toolTurnOwner);
                 }
-                if (abortController.signal.aborted) {
+                if (abortController.signal.aborted || !isSameActiveChatSession(generationSessionGuard)) {
                     unblockGeneration(type);
                     return;
                 }
@@ -7053,23 +7702,49 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
         const isAborted = abortController && abortController.signal.aborted;
         if (!isAborted && power_user.auto_swipe && generatedTextFiltered(getMessage)) {
-            is_send_press = false;
-            return await swipe(null, SWIPE_DIRECTION.RIGHT, { source: SWIPE_SOURCE.AUTO_SWIPE, repeated: true, forceMesId: chat.length - 1 });
+            if (!isSameActiveChatSession(generationSessionGuard)) {
+                unblockGeneration(type);
+                return;
+            }
+            const autoSwipeIdx = savedTargetMessage ? chat.indexOf(savedTargetMessage) : -1;
+            if (autoSwipeIdx >= 0 && autoSwipeIdx === chat.length - 1) {
+                is_send_press = false;
+                return await swipe(null, SWIPE_DIRECTION.RIGHT, {
+                    source: SWIPE_SOURCE.AUTO_SWIPE,
+                    repeated: true,
+                    forceMesId: autoSwipeIdx,
+                    sessionGuard: generationSessionGuard,
+                });
+            }
         }
 
+        if (!isSameActiveChatSession(generationSessionGuard)) {
+            unblockGeneration(type);
+            streamingProcessor = null;
+            return;
+        }
         console.debug('Chat save called by /Generate');
-        await saveChatConditional(isImpersonate
-            ? CHAT_COMMIT_REASON.MUTATION
-            : CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
+        if (!persistedCheckpoint || isImpersonate) {
+            await saveChatConditional(isImpersonate
+                ? CHAT_COMMIT_REASON.MUTATION
+                : CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
+        }
         unblockGeneration(type);
         streamingProcessor = null;
 
-        if (type !== 'quiet') {
+        const abortedAfterSave = Boolean(abortController && abortController.signal.aborted);
+        if (type !== 'quiet'
+            && !abortedAfterSave
+            && isSameActiveChatSession(generationSessionGuard)
+            && (isImpersonate || (savedTargetMessage != null && chat.indexOf(savedTargetMessage) === chat.length - 1))) {
             triggerAutoContinue(messageChunk, isImpersonate);
         }
 
         // Don't break the API chain that expects a single string in return
-        return Object.defineProperty(new String(getMessage), 'messageChunk', { value: messageChunk });
+        return Object.defineProperties(new String(getMessage), {
+            messageChunk: { value: messageChunk },
+            targetMessage: { value: savedTargetMessage ?? null },
+        });
     }
 
     /**
@@ -7176,37 +7851,107 @@ export async function hydrateChatMessageSwipes(messageId) {
     return chat[messageId] === message;
 }
 
-/** Ancillary cleanup never delays deletion and always targets the chat captured before its first await. */
-async function cleanupDeletedMessageStates(messages, saved) {
+/**
+ * Best-effort resolution of the active persisted chat identity.
+ * Returns `null` for temporary / characterless chats (e.g. temporary Assistant chat) without throwing.
+ */
+function tryGetActiveChatRef() {
+    if (!selected_group && (this_chid === undefined || !characters[this_chid]?.chat)) {
+        return null;
+    }
     try {
-        if (selected_group || this_chid === undefined) return;
-        if (!messages.some(message => message.tt_swipe_cold || collectAgentPersistStateIdsFromMessage(message).length)) return;
-        const chatRef = getActiveChatSnapshot().ref;
-        const [ids] = await Promise.all([
-            collectDeletedAgentStateIds(messages),
-            saved ?? flushDebouncedChatSave(),
+        return getActiveChatSnapshot().ref;
+    } catch {
+        return null;
+    }
+}
+
+function captureActiveChatStableTarget() {
+    const chatApi = window.__TAURITAVERN__?.api?.chat;
+    const chatRef = tryGetActiveChatRef();
+    if (!chatRef || !chatApi?.current?.handle) {
+        return { chatRef, stableChatIdPromise: Promise.resolve(null) };
+    }
+    const handle = chatApi.current.handle();
+    const stableChatIdPromise = typeof handle?.stableId === 'function'
+        ? Promise.resolve(handle.stableId()).catch(() => null)
+        : Promise.resolve(null);
+    return { chatRef, stableChatIdPromise };
+}
+
+function captureChatSessionGuard(targetMessage = null) {
+    const target = captureActiveChatStableTarget();
+    return {
+        sessionEpoch: activeChatSessionEpoch,
+        stateMutationEpoch: chatStateMutationEpoch,
+        chatRef: target.chatRef,
+        stableChatIdPromise: target.stableChatIdPromise,
+        chatArray: chat,
+        targetMessage,
+    };
+}
+
+function isSameActiveChatSession(guard) {
+    if (!guard) return false;
+    if (activeChatSessionEpoch !== guard.sessionEpoch || chat !== guard.chatArray) {
+        return false;
+    }
+    const liveRef = tryGetActiveChatRef();
+    if (guard.chatRef === null) {
+        return liveRef === null;
+    }
+    return isSameChatRef(liveRef, guard.chatRef);
+}
+
+/** Ancillary cleanup never delays deletion and always targets the chat captured before its first await. */
+async function cleanupDeletedMessageStates(messages, saved, preCapturedTarget = null) {
+    try {
+        if (!selected_group && this_chid === undefined) return;
+        const hasTrackedStates = messages.some(message =>
+            message.tt_swipe_cold
+            || collectAgentPersistStateIdsFromMessage(message).length > 0
+            || collectBranchStateIdsFromMessage(message).length > 0,
+        );
+        if (!hasTrackedStates) return;
+        const { chatRef, stableChatIdPromise } = preCapturedTarget ?? captureActiveChatStableTarget();
+        const [collected, stableChatId] = await Promise.all([
+            collectDeletedStateIds(messages),
+            stableChatIdPromise,
+            saved ?? flushAllPendingChatSaves(),
         ]);
-        await pruneAgentPersistentStatesAfterDeletion(ids, chatRef);
+        const stateApi = window.__TAURITAVERN__?.api?.chat?.state;
+        const deletedIds = Array.from(new Set([...collected.agentPersistStateIds, ...collected.branchStateIds]));
+        if (stateApi?.prunePersistedChatStates) {
+            // Single authoritative Rust GC handles both character and group branch state rows
+            // plus on-disk persistent-states/ with full ancestor closure, shared-integrity
+            // workspace scanning, and active-run gating.
+            await pruneBranchStatesAfterDeletion(deletedIds, chatRef, stableChatId);
+        } else if (chatRef?.kind === 'character') {
+            await pruneAgentPersistentStatesAfterDeletion(collected.agentPersistStateIds, chatRef);
+        }
     } catch (error) {
         console.warn('Skipped persistent-state cleanup for deleted messages', error);
     }
 }
 
-async function collectDeletedAgentStateIds(messages) {
-    const ids = [];
+async function collectDeletedStateIds(messages) {
+    const agentPersistStateIds = [];
+    const branchStateIds = [];
     for (const message of messages) {
-        ids.push(...collectAgentPersistStateIdsFromMessage(message));
+        agentPersistStateIds.push(...collectAgentPersistStateIdsFromMessage(message));
+        branchStateIds.push(...collectBranchStateIdsFromMessage(message));
         if (message.tt_swipe_cold) {
             try {
                 const original = await readColdSwipeRecord(message.tt_swipe_cold);
-                ids.push(...collectAgentPersistStateIdsFromMessage(original));
+                agentPersistStateIds.push(...collectAgentPersistStateIdsFromMessage(original));
+                branchStateIds.push(...collectBranchStateIdsFromMessage(original));
             } catch (error) {
                 // State-file cleanup is ancillary to deleting the message; the chat save still validates its remaining cold records.
                 console.warn('Skipped persistent-state cleanup for a deleted cold message', error);
             }
         }
     }
-    return ids;
+    return { agentPersistStateIds, branchStateIds };
 }
 
 function collectAgentPersistStateIdsFromMessage(message) {
@@ -7220,6 +7965,17 @@ function collectAgentPersistStateIdsFromMessage(message) {
     return ids;
 }
 
+function collectBranchStateIdsFromMessage(message) {
+    const ids = [];
+    collectBranchStateIdFromExtra(message?.extra, ids);
+    if (Array.isArray(message?.swipe_info)) {
+        for (const swipe of message.swipe_info) {
+            collectBranchStateIdFromExtra(swipe?.extra, ids);
+        }
+    }
+    return ids;
+}
+
 function collectAgentPersistStateIdsFromExtra(extra) {
     const ids = [];
     collectAgentPersistStateIdFromExtra(extra, ids);
@@ -7227,9 +7983,20 @@ function collectAgentPersistStateIdsFromExtra(extra) {
 }
 
 function collectAgentPersistStateIdFromExtra(extra, ids) {
+    const status = String(extra?.tauritavern?.agent?.persistStateStatus ?? '').trim();
+    if (status === 'not_committed') {
+        return;
+    }
     const stateId = extra?.tauritavern?.agent?.persistStateId;
     if (typeof stateId === 'string' && stateId.trim()) {
         ids.push(stateId.trim());
+    }
+}
+
+function collectBranchStateIdFromExtra(extra, ids) {
+    const stateId = extractBranchStateIdFromExtra(extra);
+    if (stateId) {
+        ids.push(stateId);
     }
 }
 
@@ -7247,6 +8014,22 @@ async function pruneAgentPersistentStatesAfterDeletion(deletedStateIds, chatRef)
         return;
     }
     await agentApi.pruneChatPersistentStates({ candidateStateIds, chatRef });
+}
+
+async function pruneBranchStatesAfterDeletion(deletedBranchStateIds, chatRef, stableChatId) {
+    if (!Array.isArray(deletedBranchStateIds) || deletedBranchStateIds.length === 0) {
+        return;
+    }
+    const stateApi = window.__TAURITAVERN__?.api?.chat?.state;
+    if (!chatRef || !stableChatId || !stateApi?.prunePersistedChatStates) {
+        return;
+    }
+    // Delegate reachability computation and deletion to a single SQLite transaction in Rust,
+    // which verifies `stableChatId` against the persisted chat and inspects every hot/cold swipe.
+    await stateApi.prunePersistedChatStates({
+        chatRef,
+        stableChatId: String(stableChatId),
+    });
 }
 
 /**
@@ -7526,7 +8309,11 @@ export function removeMacros(str) {
  * @param {string} [commitReason] Current/history scheduling reason.
  * @returns {Promise<any>} A promise that resolves to the message when it is inserted.
  */
-export async function sendMessageAsUser(messageText, messageBias, insertAt = null, compact = false, name = name1, avatar = user_avatar, commitReason = CHAT_COMMIT_REASON.MUTATION) {
+export async function sendMessageAsUser(messageText, messageBias, insertAt = null, compact = false, name = name1, avatar = user_avatar, commitReason = CHAT_COMMIT_REASON.MUTATION, sessionGuard = null) {
+    const guard = sessionGuard ?? captureChatSessionGuard();
+    if (!isSameActiveChatSession(guard)) {
+        return null;
+    }
     messageText = getRegexedString(messageText, regex_placement.USER_INPUT);
 
     const message = {
@@ -7542,6 +8329,9 @@ export async function sendMessageAsUser(messageText, messageBias, insertAt = nul
 
     if (power_user.message_token_count_enabled) {
         message.extra.token_count = await getTokenCountAsync(message.mes, 0);
+        if (!isSameActiveChatSession(guard)) {
+            return null;
+        }
     }
 
     // Lock user avatar to a persona.
@@ -7555,34 +8345,54 @@ export async function sendMessageAsUser(messageText, messageBias, insertAt = nul
     }
 
     await populateFileAttachment(message);
+    if (!isSameActiveChatSession(guard)) {
+        return null;
+    }
     statMesProcess(message, 'user', characters, this_chid, '');
 
     chat_metadata.tainted = true;
 
     if (typeof insertAt === 'number' && insertAt >= 0 && insertAt <= chat.length) {
+        let reloadedSameChat = false;
         await withChatSurfaceStructureMutation(async () => {
             chat.splice(insertAt, 0, message);
             await saveChatConditional(commitReason);
+            if (!isSameActiveChatSession(guard)) return;
             await eventSource.emit(event_types.MESSAGE_SENT, insertAt);
+            if (!isSameActiveChatSession(guard)) return;
+            // `reloadCurrentChat()` intentionally bumps `activeChatSessionEpoch` via `clearChat()`;
+            // verify the active chat ref still matches `guard.chatRef` after reload completes.
             await reloadCurrentChat();
+            const liveRefAfterReload = tryGetActiveChatRef();
+            reloadedSameChat = guard.chatRef === null
+                ? liveRefAfterReload === null
+                : isSameChatRef(liveRefAfterReload, guard.chatRef);
         });
+        if (!reloadedSameChat) {
+            return null;
+        }
         await finalizeMessageContent(insertAt, event_types.USER_MESSAGE_RENDERED);
     } else {
         let chat_id;
         await withChatSurfaceStructureMutation(async () => {
             chat.push(message);
             await saveChatConditional(commitReason);
+            if (!isSameActiveChatSession(guard)) return;
             chat_id = (chat.length - 1);
             await eventSource.emit(event_types.MESSAGE_SENT, chat_id);
+            if (!isSameActiveChatSession(guard)) return;
             addOneMessage(message);
         });
+        if (!isSameActiveChatSession(guard) || chat_id === undefined) {
+            return null;
+        }
         await finalizeMessageContent(chat_id, event_types.USER_MESSAGE_RENDERED);
     }
 
     return message;
 }
 
-export function sendMessageAsUserAtProviderBarrier(messageText, messageBias) {
+export function sendMessageAsUserAtProviderBarrier(messageText, messageBias, sessionGuard = null) {
     return sendMessageAsUser(
         messageText,
         messageBias,
@@ -7591,6 +8401,7 @@ export function sendMessageAsUserAtProviderBarrier(messageText, messageBias) {
         name1,
         user_avatar,
         CHAT_COMMIT_REASON.PROVIDER_BARRIER,
+        sessionGuard,
     );
 }
 
@@ -8289,14 +9100,30 @@ async function processImageAttachment(message, { imageUrls }) {
  * @property {string} type Type of generation
  * @property {string} getMessage Generated message
  */
-export async function saveReply({ type, getMessage, fromStreaming = false, title = '', swipes = [], reasoning = '', imageUrls = [], reasoningSignature = null, native = null, providerReplay = null, promptCache = null, hasToolCalls = false }) {
+export async function saveReply({ type, getMessage, fromStreaming = false, title = '', swipes = [], reasoning = '', imageUrls = [], reasoningSignature = null, native = null, providerReplay = null, promptCache = null, hasToolCalls = false, compiledTurnState = null, generationSessionGuard = null, abortSignal = null }) {
     // Backward compatibility
     if (arguments.length > 1 && typeof arguments[0] !== 'object') {
         console.trace('saveReply called with positional arguments. Please use an object instead.');
         [type, getMessage, fromStreaming, title, swipes, reasoning, imageUrls, reasoningSignature, native] = arguments;
     }
 
-    const lastMessage = chat[chat.length - 1];
+    const sessionGuard = generationSessionGuard ?? captureChatSessionGuard();
+    if (!isSameActiveChatSession(sessionGuard)) {
+        return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true, targetMessage: null };
+    }
+    const isInPlaceMutation = ['append', 'continue', 'appendFinal', 'swipe'].includes(type);
+    const hasExplicitGuard = generationSessionGuard !== null && generationSessionGuard !== undefined;
+    const pinnedTarget = isInPlaceMutation ? (sessionGuard?.targetMessage ?? null) : null;
+    if (isInPlaceMutation && hasExplicitGuard && !pinnedTarget) {
+        return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true, targetMessage: null };
+    }
+    if (isInPlaceMutation && pinnedTarget && chat.indexOf(pinnedTarget) < 0) {
+        return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true, targetMessage: null };
+    }
+    const lastMessage = (isInPlaceMutation && pinnedTarget) ? pinnedTarget : chat[chat.length - 1];
+    if (isInPlaceMutation && !lastMessage) {
+        return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true, targetMessage: null };
+    }
     if (lastMessage?.role === 'tool' && ['append', 'continue', 'appendFinal', 'swipe'].includes(type)) {
         type = 'normal';
     }
@@ -8322,10 +9149,15 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
     const replayMetadata = native || reasoningSignature || hasToolCalls ? providerReplay : undefined;
 
     let oldMessage = '';
+    let targetMessage = lastMessage;
+    let capturedSwipeId = lastMessage ? Number(lastMessage.swipe_id ?? 0) : 0;
+    let capturedContent = null;
+    let capturedSwipeMeta = null;
     const generationFinished = new Date();
     if (type === 'swipe') {
         oldMessage = lastMessage.mes;
         lastMessage.swipes.length++;
+        capturedSwipeId = Number(lastMessage.swipe_id ?? 0);
         if (lastMessage.swipe_id === lastMessage.swipes.length - 1) {
             lastMessage.title = title;
             lastMessage.mes = getMessage;
@@ -8346,17 +9178,33 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
                 const tokenCountText = (reasoning || '') + lastMessage.mes;
                 lastMessage.extra.token_count = await getTokenCountAsync(tokenCountText, 0);
             }
-            const chat_id = (chat.length - 1);
+            if (!isSameActiveChatSession(sessionGuard) || chat.indexOf(lastMessage) < 0) {
+                return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
+            }
+            capturedContent = lastMessage.mes;
+            capturedSwipeMeta = {
+                send_date: lastMessage.send_date,
+                gen_started: lastMessage.gen_started,
+                gen_finished: lastMessage.gen_finished,
+                extra: structuredClone(lastMessage.extra),
+            };
+            const chat_id = chat.indexOf(lastMessage);
             const emitMessageEvents = !fromStreaming && shouldEmitCharacterMessageEvents(chat[chat_id], hasToolCalls);
             emitMessageEvents && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
-            addOneMessage(chat[chat_id], { type: 'swipe', transient: fromStreaming });
-            if (!fromStreaming) await finalizeMessageContent(chat_id, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, type);
+            if (!isSameActiveChatSession(sessionGuard) || chat.indexOf(lastMessage) < 0) {
+                return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
+            }
+            const currentChatId = chat.indexOf(lastMessage);
+            addOneMessage(chat[currentChatId], { type: 'swipe', transient: fromStreaming });
+            if (!fromStreaming) await finalizeMessageContent(currentChatId, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, type);
         } else {
             lastMessage.mes = getMessage;
+            capturedContent = lastMessage.mes;
         }
     } else if (type === 'append' || type === 'continue') {
         console.debug('Trying to append.');
         oldMessage = lastMessage.mes;
+        capturedSwipeId = Number(lastMessage.swipe_id ?? 0);
         lastMessage.title = title;
         lastMessage.mes += getMessage;
         lastMessage.gen_started = generation_started;
@@ -8376,13 +9224,28 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
             const tokenCountText = (reasoning || '') + lastMessage.mes;
             lastMessage.extra.token_count = await getTokenCountAsync(tokenCountText, 0);
         }
-        const chat_id = (chat.length - 1);
+        if (!isSameActiveChatSession(sessionGuard) || chat.indexOf(lastMessage) < 0) {
+            return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
+        }
+        capturedContent = lastMessage.mes;
+        capturedSwipeMeta = {
+            send_date: lastMessage.send_date,
+            gen_started: lastMessage.gen_started,
+            gen_finished: lastMessage.gen_finished,
+            extra: structuredClone(lastMessage.extra),
+        };
+        const chat_id = chat.indexOf(lastMessage);
         const emitMessageEvents = !fromStreaming && shouldEmitCharacterMessageEvents(chat[chat_id], hasToolCalls);
         emitMessageEvents && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
-        addOneMessage(chat[chat_id], { type: 'swipe', transient: fromStreaming });
-        if (!fromStreaming) await finalizeMessageContent(chat_id, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, type);
+        if (!isSameActiveChatSession(sessionGuard) || chat.indexOf(lastMessage) < 0) {
+            return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
+        }
+        const currentChatId = chat.indexOf(lastMessage);
+        addOneMessage(chat[currentChatId], { type: 'swipe', transient: fromStreaming });
+        if (!fromStreaming) await finalizeMessageContent(currentChatId, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, type);
     } else if (type === 'appendFinal') {
         oldMessage = lastMessage.mes;
+        capturedSwipeId = Number(lastMessage.swipe_id ?? 0);
         console.debug('Trying to appendFinal.');
         lastMessage.title = title;
         lastMessage.mes = getMessage;
@@ -8403,11 +9266,25 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
             const tokenCountText = (reasoning || '') + lastMessage.mes;
             lastMessage.extra.token_count = await getTokenCountAsync(tokenCountText, 0);
         }
-        const chat_id = (chat.length - 1);
+        if (!isSameActiveChatSession(sessionGuard) || chat.indexOf(lastMessage) < 0) {
+            return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
+        }
+        capturedContent = lastMessage.mes;
+        capturedSwipeMeta = {
+            send_date: lastMessage.send_date,
+            gen_started: lastMessage.gen_started,
+            gen_finished: lastMessage.gen_finished,
+            extra: structuredClone(lastMessage.extra),
+        };
+        const chat_id = chat.indexOf(lastMessage);
         const emitMessageEvents = !fromStreaming && shouldEmitCharacterMessageEvents(chat[chat_id], hasToolCalls);
         emitMessageEvents && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
-        addOneMessage(chat[chat_id], { type: 'swipe', transient: fromStreaming });
-        if (!fromStreaming) await finalizeMessageContent(chat_id, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, type);
+        if (!isSameActiveChatSession(sessionGuard) || chat.indexOf(lastMessage) < 0) {
+            return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
+        }
+        const currentChatId = chat.indexOf(lastMessage);
+        addOneMessage(chat[currentChatId], { type: 'swipe', transient: fromStreaming });
+        if (!fromStreaming) await finalizeMessageContent(currentChatId, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, type);
     } else {
         console.debug('entering chat update routine for non-swipe post');
         if (power_user.trim_spaces) {
@@ -8438,7 +9315,7 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
             newMessage.extra.token_count = await getTokenCountAsync(tokenCountText, 0);
         }
 
-        if (selected_group) {
+        if (selected_group && isSameActiveChatSession(sessionGuard)) {
             console.debug('entering chat update for groups');
             let avatarImg = 'img/ai4.png';
             if (characters[this_chid].avatar != 'none') {
@@ -8450,31 +9327,66 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         }
 
         await processImageAttachment(newMessage, { imageUrls });
+        // Guard before mutating global `chat` so a chat switch during async token/image work never leaks into the new chat.
+        if (!isSameActiveChatSession(sessionGuard)) {
+            return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
+        }
+        targetMessage = newMessage;
+        capturedSwipeId = 0;
+        capturedContent = newMessage.mes;
+        capturedSwipeMeta = {
+            send_date: newMessage.send_date,
+            gen_started: newMessage.gen_started,
+            gen_finished: newMessage.gen_finished,
+            extra: structuredClone(newMessage.extra),
+        };
         const chat_id = chat.length;
         const emitMessageEvents = !fromStreaming && shouldEmitCharacterMessageEvents(newMessage, hasToolCalls);
         await withChatSurfaceStructureMutation(async () => {
             chat.push(newMessage);
             emitMessageEvents && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
-            addOneMessage(chat[chat_id], { transient: fromStreaming });
+            if (isSameActiveChatSession(sessionGuard)) {
+                addOneMessage(chat[chat_id], { transient: fromStreaming });
+            }
         });
+        if (!isSameActiveChatSession(sessionGuard)) {
+            return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
+        }
         if (!fromStreaming) await finalizeMessageContent(chat_id, emitMessageEvents ? event_types.CHARACTER_MESSAGE_RENDERED : null, type);
     }
 
-    const item = chat[chat.length - 1];
+    if (!isSameActiveChatSession(sessionGuard)) {
+        return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
+    }
+
+    const item = targetMessage ?? chat[chat.length - 1];
     if (item.swipe_info === undefined) {
         item.swipe_info = [];
     }
+    const swipeChangedDuringEvents = item.swipe_id !== undefined && Number(item.swipe_id) !== capturedSwipeId;
     if (item.swipe_id !== undefined) {
-        const swipeId = item.swipe_id;
-        item.swipes[swipeId] = item.mes;
-        item.swipe_info[swipeId] = {
-            send_date: item.send_date,
-            gen_started: item.gen_started,
-            gen_finished: item.gen_finished,
-            extra: structuredClone(item.extra),
-        };
+        const swipeId = capturedSwipeId;
+        if (swipeChangedDuringEvents) {
+            item.swipes ??= [];
+            item.swipes[swipeId] = capturedContent ?? item.swipes[swipeId] ?? getMessage;
+            item.swipe_info[swipeId] = capturedSwipeMeta ?? {
+                send_date: item.send_date,
+                gen_started: item.gen_started,
+                gen_finished: item.gen_finished,
+                extra: structuredClone(item.extra),
+            };
+        } else {
+            item.swipes[swipeId] = item.mes;
+            item.swipe_info[swipeId] = {
+                send_date: item.send_date,
+                gen_started: item.gen_started,
+                gen_finished: item.gen_finished,
+                extra: structuredClone(item.extra),
+            };
+        }
     } else {
         item.swipe_id = 0;
+        capturedSwipeId = 0;
         item.swipes = [];
         item.swipes[0] = item.mes;
         item.swipe_info[0] = {
@@ -8503,46 +9415,700 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
     }
 
     statMesProcess(item, type, characters, this_chid, oldMessage);
-    if (!fromStreaming) await applyNativeOutputSideEffects(chat.length - 1, type);
+    let persistedCheckpoint = false;
+    if (!fromStreaming && item && !abortSignal?.aborted && isSameActiveChatSession(sessionGuard)) {
+        const targetIndex = chat.indexOf(item);
+        if (targetIndex >= 0) {
+            const sideEffectContent = swipeChangedDuringEvents
+                ? (capturedContent ?? item.swipes?.[capturedSwipeId] ?? getMessage)
+                : item.mes;
+            const resolvedStableChatId = await sessionGuard.stableChatIdPromise;
+            if (!isSameActiveChatSession(sessionGuard) || chat.indexOf(item) < 0) {
+                return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true, targetMessage: null };
+            }
+            if (!abortSignal?.aborted) {
+                persistedCheckpoint = await applyNativeOutputSideEffects(chat.indexOf(item), type, {
+                    capturedMessage: item,
+                    capturedSwipeId,
+                    capturedContent: sideEffectContent,
+                    capturedChatRef: sessionGuard.chatRef,
+                    capturedStableChatId: resolvedStableChatId,
+                    capturedSessionEpoch: sessionGuard.sessionEpoch,
+                    capturedActiveCharacterId: compiledTurnState?.activeCharacterId ?? sessionGuard?.frozenTurnSpeaker?.activeCharacterId ?? null,
+                    capturedActiveCharacterName: compiledTurnState?.activeCharacterName ?? sessionGuard?.frozenTurnSpeaker?.activeCharacterName ?? null,
+                    capturedPresetName: compiledTurnState?.presetName ?? sessionGuard?.frozenTurnSpeaker?.presetName ?? null,
+                    compiledTurnState,
+                    abortSignal,
+                });
+            }
+        }
+    }
 
-    return { type, getMessage };
+    if (!isSameActiveChatSession(sessionGuard)) {
+        return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
+    }
+
+    return { type, getMessage, persistedCheckpoint, abortedBySessionChange: false, targetMessage: item };
 }
 
-async function applyNativeOutputSideEffects(messageId, type) {
-    if (!hostSupportsNativeChatCompiler || main_api !== 'openai' || selected_group || isPromptTemplateDelegatedToThirdParty()
-        || !['normal', 'regenerate', 'swipe', undefined].includes(type)) return;
+let branchStateProjectionEpoch = 0;
+
+function isSameChatRef(a, b) {
+    if (!a || !b) return false;
+    return a.kind === b.kind
+        && a.characterId === b.characterId
+        && a.fileName === b.fileName
+        && a.chatId === b.chatId;
+}
+
+function getProjectedChatStateId(meta) {
+    const canonical = meta?.extensions?.tauritavern?.projectedStateId;
+    if (typeof canonical === 'string' && canonical.trim()) {
+        return canonical.trim();
+    }
+    const legacy = meta?.tauritavern?.projectedStateId;
+    return typeof legacy === 'string' && legacy.trim() ? legacy.trim() : null;
+}
+
+function setProjectedChatStateId(meta, stateId) {
+    if (!meta || typeof meta !== 'object') {
+        return;
+    }
+    if (stateId) {
+        meta.extensions ??= {};
+        meta.extensions.tauritavern = {
+            ...meta.extensions.tauritavern,
+            projectedStateId: stateId,
+        };
+    } else if (meta.extensions?.tauritavern && Object.prototype.hasOwnProperty.call(meta.extensions.tauritavern, 'projectedStateId')) {
+        delete meta.extensions.tauritavern.projectedStateId;
+        if (Object.keys(meta.extensions.tauritavern).length === 0) {
+            delete meta.extensions.tauritavern;
+        }
+    }
+    if (meta.tauritavern && Object.prototype.hasOwnProperty.call(meta.tauritavern, 'projectedStateId')) {
+        delete meta.tauritavern.projectedStateId;
+        if (Object.keys(meta.tauritavern).length === 0) {
+            delete meta.tauritavern;
+        }
+    }
+}
+
+function projectTimedWorldInfoToMetadata(meta, timedWorldInfo) {
+    if (!meta || typeof meta !== 'object') return;
+    delete meta.timedWorldInfo;
+    const sticky = timedWorldInfo?.sticky && typeof timedWorldInfo.sticky === 'object' ? timedWorldInfo.sticky : {};
+    const cooldown = timedWorldInfo?.cooldown && typeof timedWorldInfo.cooldown === 'object' ? timedWorldInfo.cooldown : {};
+    if (Object.keys(sticky).length === 0 && Object.keys(cooldown).length === 0) {
+        delete meta.timed_world_info;
+    } else {
+        meta.timed_world_info = {
+            sticky: structuredClone(sticky),
+            cooldown: structuredClone(cooldown),
+        };
+    }
+}
+
+function restoreChatMetadataProjectionSnapshot({ prevMetaVariables, prevProjectedStateId, prevTimedSnake, prevTimedCamel }) {
+    if (prevMetaVariables === undefined) delete chat_metadata.variables;
+    else chat_metadata.variables = prevMetaVariables;
+    setProjectedChatStateId(chat_metadata, prevProjectedStateId);
+    if (prevTimedSnake === undefined) delete chat_metadata.timed_world_info;
+    else chat_metadata.timed_world_info = prevTimedSnake;
+    if (prevTimedCamel === undefined) delete chat_metadata.timedWorldInfo;
+    else chat_metadata.timedWorldInfo = prevTimedCamel;
+}
+
+function safeSnapshotVariablesJson() {
+    try {
+        return JSON.stringify(chat_metadata?.variables ?? null);
+    } catch {
+        return null;
+    }
+}
+
+function snapshotGlobalVariablesObject() {
+    const raw = extension_settings?.variables?.global;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return {};
+    }
+    try {
+        return JSON.parse(JSON.stringify(raw));
+    } catch {
+        return {};
+    }
+}
+
+function sameJsonSerialized(left, right) {
+    if (Object.is(left, right)) return true;
+    try {
+        return JSON.stringify(left) === JSON.stringify(right);
+    } catch {
+        return false;
+    }
+}
+
+function applyReconciledGlobalVariablesUpdate(previousCommittedGlobals, authoritativeGlobals, fallbackBase = {}) {
+    if (!authoritativeGlobals || typeof authoritativeGlobals !== 'object' || Array.isArray(authoritativeGlobals)) {
+        return;
+    }
+    const base = previousCommittedGlobals ?? fallbackBase ?? {};
+    const liveGlobals = snapshotGlobalVariablesObject();
+    const { value: merged, hasLocalDivergence } = mergeGlobalVariablesThreeWay(base, liveGlobals, authoritativeGlobals);
+    extension_settings.variables = {
+        ...extension_settings.variables,
+        global: merged,
+    };
+    notifyGlobalVariablesMutated();
+    if (hasLocalDivergence && !settingsSavePending) {
+        saveSettingsDebounced();
+    }
+}
+
+/**
+ * Reconciles a native Rust global-variable write against in-memory `extension_settings.variables.global`
+ * and the cached settings revision BEFORE any chat-session-switch early return, because global
+ * variables and settings revisions are app-global (not chat-scoped).
+ *
+ * Only merges into memory once the revision state machine actually advances along a contiguous
+ * transition chain, using the exact pre-transition committed baseline and post-chain authoritative
+ * globals so:
+ * - Uncommitted in-flight JS saves that later 409 are never mistaken for committed baselines.
+ * - Out-of-order native writes (`B -> C` arriving before `A -> B`) merge using the latest state `C`
+ *   instead of resurrecting stale `B`.
+ * - Nested object edits (e.g. `hero.hp` vs `hero.mp`) are merged recursively without losing either key.
+ */
+function reconcileNativeGlobalVariablesWrite({
+    preIpcGlobalEpoch,
+    preIpcGlobalVars,
+    nextGlobalVariables,
+    settingsRevisionTransition,
+}) {
+    const hasNextGlobals = Boolean(
+        nextGlobalVariables && typeof nextGlobalVariables === 'object' && !Array.isArray(nextGlobalVariables),
+    );
+    if (settingsRevisionTransition) {
+        const outcome = advanceSettingsRevisionAfterNativeGlobalWrite(
+            settingsRevisionTransition,
+            hasNextGlobals ? nextGlobalVariables : null,
+        );
+        if (!outcome.applied) {
+            return;
+        }
+        if (outcome.authoritativeGlobals) {
+            applyReconciledGlobalVariablesUpdate(
+                outcome.previousCommittedGlobals,
+                outcome.authoritativeGlobals,
+                preIpcGlobalVars,
+            );
+        }
+        // If an earlier JS save received a 409 before this native callback arrived (reverse race
+        // order), any pending/unpersisted settings changes (including non-global edits) must be
+        // re-scheduled now that `settingsRevision` has caught up to the native write.
+        if (outcome.resolvedPriorConflict && !settingsSavePending) {
+            saveSettingsDebounced();
+        }
+        return outcome;
+    }
+    if (!hasNextGlobals) {
+        return;
+    }
+    const liveGlobals = snapshotGlobalVariablesObject();
+    if (globalVariablesMutationEpoch === preIpcGlobalEpoch && sameJsonSerialized(liveGlobals, preIpcGlobalVars)) {
+        extension_settings.variables = {
+            ...extension_settings.variables,
+            global: structuredClone(nextGlobalVariables),
+        };
+        notifyGlobalVariablesMutated();
+    }
+}
+
+if (typeof globalThis === 'object' && globalThis !== null) {
+    globalThis.__tauritavernSettingsPersistence = {
+        ...(globalThis.__tauritavernSettingsPersistence || {}),
+        advanceSettingsRevisionAfterNativeGlobalWrite,
+        reconcileNativeSettingsWrite(transition, reconciledGlobals = null) {
+            return reconcileNativeGlobalVariablesWrite({
+                preIpcGlobalEpoch: globalVariablesMutationEpoch,
+                preIpcGlobalVars: snapshotGlobalVariablesObject(),
+                nextGlobalVariables: reconciledGlobals,
+                settingsRevisionTransition: transition,
+            });
+        },
+    };
+}
+
+export function captureVariableProjectionCommitContext(messages = chat) {
+    const tailIndex = messages.length - 1;
+    const tailMessage = tailIndex >= 0 ? messages[tailIndex] : null;
+    return {
+        sessionEpoch: activeChatSessionEpoch,
+        stateMutationEpoch: chatStateMutationEpoch,
+        chatRef: tryGetActiveChatRef(),
+        chatArray: chat,
+        tailIndex,
+        tailMessage,
+        tailSwipeId: tailMessage ? Number(tailMessage.swipe_id ?? 0) : null,
+        committedVariablesJson: safeSnapshotVariablesJson(),
+    };
+}
+
+/**
+ * Applies a Rust `ChatVariableProjection` returned by `finish_chat_commit` back onto in-memory chat state.
+ * Guarded by session epoch, state mutation epoch, live variables snapshot, active tail index/identity/swipe,
+ * and `pointerWritten` so stale commits never overwrite newer edits/branches or fabricate pointers.
+ */
+export function applyCommittedVariableProjection(projection, commitContext) {
+    if (!projection || typeof projection !== 'object' || typeof projection.stateId !== 'string' || !projection.stateId) {
+        return;
+    }
+    if (!commitContext
+        || activeChatSessionEpoch !== commitContext.sessionEpoch
+        || chat !== commitContext.chatArray
+        || chatStateMutationEpoch !== commitContext.stateMutationEpoch
+        || !commitContext.chatRef
+        || !isSameChatRef(tryGetActiveChatRef(), commitContext.chatRef)) {
+        return;
+    }
+    if (chat.length - 1 !== commitContext.tailIndex) {
+        return;
+    }
+    if (commitContext.committedVariablesJson !== null
+        && safeSnapshotVariablesJson() !== commitContext.committedVariablesJson) {
+        return;
+    }
+    if (commitContext.tailIndex >= 0) {
+        const liveTail = chat[commitContext.tailIndex];
+        if (liveTail !== commitContext.tailMessage
+            || Number(liveTail?.swipe_id ?? 0) !== commitContext.tailSwipeId) {
+            return;
+        }
+    }
+
+    chat_metadata.variables = structuredClone(projection.variables ?? {});
+    setProjectedChatStateId(chat_metadata, projection.stateId);
+    projectTimedWorldInfoToMetadata(chat_metadata, projection.timedWorldInfo);
+
+    // Only write `stateId` onto the tail message when Rust actually bound a new pointer on it.
+    if (projection.pointerWritten === true && typeof projection.messageIndex === 'number') {
+        const targetMessage = chat[projection.messageIndex];
+        const swipeId = Number(projection.swipeId ?? 0);
+        if (targetMessage
+            && targetMessage === commitContext.tailMessage
+            && projection.messageIndex === commitContext.tailIndex
+            && Number(targetMessage.swipe_id ?? 0) === swipeId) {
+            targetMessage.extra ??= {};
+            targetMessage.extra.tauritavern = { ...targetMessage.extra.tauritavern, stateId: projection.stateId };
+            if (Array.isArray(targetMessage.swipe_info) && targetMessage.swipe_info[swipeId]) {
+                targetMessage.swipe_info[swipeId].extra ??= {};
+                targetMessage.swipe_info[swipeId].extra.tauritavern = {
+                    ...targetMessage.swipe_info[swipeId].extra.tauritavern,
+                    stateId: projection.stateId,
+                };
+            }
+        }
+    }
+}
+
+/** Matches Rust `tt_domain::models::chat_state::extract_state_id_from_extra`. */
+function extractBranchStateIdFromExtra(extra) {
+    const direct = extra?.tauritavern?.stateId;
+    if (typeof direct === 'string' && direct.trim()) {
+        return direct.trim();
+    }
+    const agent = extra?.tauritavern?.agent;
+    if (!agent || typeof agent !== 'object') {
+        return null;
+    }
+    if (String(agent.persistStateStatus ?? '').trim() === 'not_committed') {
+        return null;
+    }
+    const persist = agent.persistStateId;
+    return typeof persist === 'string' && persist.trim() ? persist.trim() : null;
+}
+
+function resolveActiveBranchStateId(messages = chat) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const message = messages[i];
+        if (!message || typeof message !== 'object') continue;
+        const swipeId = Number(message.swipe_id ?? 0);
+        const swipeStateId = extractBranchStateIdFromExtra(message.swipe_info?.[swipeId]?.extra);
+        if (swipeStateId) {
+            return swipeStateId;
+        }
+        const directStateId = extractBranchStateIdFromExtra(message.extra);
+        if (directStateId) {
+            return directStateId;
+        }
+    }
+    return null;
+}
+
+async function syncBranchStateProjectionForActiveSwipe(swipedMesId = null, { throwOnError = false } = {}) {
+    if (typeof swipedMesId === 'number' && chat[swipedMesId]) {
+        const msg = chat[swipedMesId];
+        const swipeId = Number(msg.swipe_id ?? 0);
+        const swipeMessageVars = msg.extra?.tauritavern?.messageVars;
+        // Never overwrite an existing canonical `msg.variables[swipeId]` slot with legacy extra mirror.
+        const hasCanonicalSlot = Array.isArray(msg.variables) && msg.variables[swipeId] !== undefined;
+        if (!hasCanonicalSlot && swipeMessageVars && typeof swipeMessageVars === 'object' && !Array.isArray(swipeMessageVars)) {
+            msg.variables ??= [];
+            msg.variables[swipeId] = structuredClone(swipeMessageVars);
+        }
+    }
+
+    if (!hostSupportsNativeChatCompiler || isPromptTemplateDelegatedToThirdParty() || !tryGetActiveChatRef()) {
+        return;
+    }
+    const chatApi = window.__TAURITAVERN__?.api?.chat;
+    const stateApi = chatApi?.state;
+    if (!chatApi?.current?.ref || !chatApi?.current?.handle || !stateApi?.getState || !stateApi?.resolveWorkspaceKey) {
+        return;
+    }
+
+    const currentProjectedId = getProjectedChatStateId(chat_metadata);
+    const targetStateId = resolveActiveBranchStateId(chat);
+    if (!targetStateId) {
+        // Switching/deleting back to a branch with no committed state resets stale projected variables & timed effects.
+        if (currentProjectedId) {
+            branchStateProjectionEpoch += 1;
+            chat_metadata.variables = {};
+            setProjectedChatStateId(chat_metadata, null);
+            projectTimedWorldInfoToMetadata(chat_metadata, null);
+            bumpChatStateMutationEpoch();
+        }
+        return;
+    }
+    if (targetStateId === currentProjectedId) {
+        return;
+    }
+
+    const epoch = ++branchStateProjectionEpoch;
+    const sessionGuard = captureChatSessionGuard();
+    try {
+        const chatRef = sessionGuard.chatRef;
+        const stableChatId = await sessionGuard.stableChatIdPromise;
+        if (!chatRef || !stableChatId) {
+            throw new Error(`Unable to resolve stable chat identity while projecting branch state "${targetStateId}"`);
+        }
+        if (epoch !== branchStateProjectionEpoch || !isSameActiveChatSession(sessionGuard)) {
+            return;
+        }
+        const workspaceKey = await stateApi.resolveWorkspaceKey(chatRef, String(stableChatId));
+        const state = await stateApi.getState(workspaceKey, targetStateId);
+        if (epoch !== branchStateProjectionEpoch || !isSameActiveChatSession(sessionGuard)) {
+            return;
+        }
+        if (!state) {
+            throw new Error(`Committed branch state "${targetStateId}" not found in workspace "${workspaceKey}"`);
+        }
+        if (resolveActiveBranchStateId(chat) !== targetStateId) {
+            return;
+        }
+
+        chat_metadata.variables = structuredClone(state.variables ?? {});
+        setProjectedChatStateId(chat_metadata, state.stateId);
+        projectTimedWorldInfoToMetadata(chat_metadata, state.sceneWorkingSet?.timedWorldInfo);
+        bumpChatStateMutationEpoch();
+    } catch (error) {
+        if (throwOnError) {
+            throw error;
+        }
+        console.warn(`Failed to project branch state "${targetStateId}"`, error);
+    }
+}
+
+function resolveFrozenTurnSpeakerAndPreset(chatRef = tryGetActiveChatRef(), message = null, chidOverride = undefined) {
+    const stripPng = (raw) => (typeof raw === 'string' && raw.trim() ? raw.trim().replace(/\.png$/i, '') : null);
+    const activeChid = chidOverride ?? this_chid;
+    const ch = activeChid !== undefined && activeChid !== null ? characters[activeChid] : null;
+    let activeCharacterId = null;
+    let activeCharacterName = null;
+    if (selected_group || chatRef?.kind === 'group') {
+        activeCharacterId = stripPng(ch?.avatar) ?? stripPng(message?.original_avatar);
+        activeCharacterName = (typeof ch?.name === 'string' && ch.name.trim())
+            ? ch.name.trim()
+            : ((typeof message?.name === 'string' && message.name.trim() && !message.is_user)
+                ? message.name.trim()
+                : (typeof name2 === 'string' && name2.trim() ? name2.trim() : null));
+        if (!activeCharacterId && activeCharacterName && Array.isArray(characters)) {
+            const matched = characters.find(c => c && c.name === activeCharacterName && typeof c.avatar === 'string');
+            activeCharacterId = stripPng(matched?.avatar);
+        }
+    } else {
+        activeCharacterId = stripPng(ch?.avatar) ?? (chatRef?.kind === 'character' ? stripPng(chatRef.characterId) : null);
+        activeCharacterName = (typeof ch?.name === 'string' && ch.name.trim())
+            ? ch.name.trim()
+            : (typeof name2 === 'string' && name2.trim() ? name2.trim() : null);
+    }
+    const rawPreset = (typeof oai_settings?.preset_settings_openai === 'string' && oai_settings.preset_settings_openai.trim())
+        ? oai_settings.preset_settings_openai.trim()
+        : (getPresetManager()?.getSelectedPresetName() || '');
+    const presetName = typeof rawPreset === 'string' && rawPreset.trim() ? rawPreset.trim() : null;
+    return { activeCharacterId, activeCharacterName, presetName };
+}
+
+function broadcastCommittedScopesToTavernHelper(committedScopes) {
+    if (!Array.isArray(committedScopes) || committedScopes.length === 0) return;
+    const helperApi = window.__tauritavernTavernHelper ?? window.__TAURITAVERN__?.api?.tavernHelper;
+    if (typeof helperApi?.emitMirrorSync !== 'function') return;
+    for (const entry of committedScopes) {
+        if (!entry || typeof entry !== 'object') continue;
+        if (typeof entry.scopeKey !== 'string' || !entry.scopeKey.trim()) continue;
+        helperApi.emitMirrorSync(entry);
+    }
+}
+
+/**
+ * Syncs in-memory `selected_world_info` and `world_info_settings.world_info.globalSelect`
+ * with the authoritative backend `world_info_settings.world_info.globalSelect` setting so
+ * frontend state never diverges after `rebindGlobalWorldbooks` mutations. Preserves an
+ * unpersisted local UI selection only during pre-hydration startup (`!settingsReady`) or
+ * while a local settings save is pending (`settingsSavePending || settingsSavePromise`),
+ * whereas a post-hydration authoritative empty backend list clears local selection to `[]`.
+ *
+ * @param {{ allowEmptyOverride?: boolean }} [options]
+ * @returns {Promise<string[]>}
+ */
+async function syncAuthoritativeGlobalWorldbooks({ allowEmptyOverride } = {}) {
+    const fallback = Array.isArray(selected_world_info) ? [...selected_world_info] : [];
+    const helperApi = window.__tauritavernTavernHelper ?? window.__TAURITAVERN__?.api?.tavernHelper;
+    if (typeof helperApi?.getGlobalWorldbookNames !== 'function') {
+        return fallback;
+    }
+    try {
+        const names = await helperApi.getGlobalWorldbookNames();
+        if (!Array.isArray(names)) {
+            return fallback;
+        }
+        const normalized = [];
+        for (const raw of names) {
+            const trimmed = typeof raw === 'string' ? raw.trim() : '';
+            if (trimmed && !normalized.includes(trimmed)) {
+                normalized.push(trimmed);
+            }
+        }
+        // Preserve existing UI selection only before settings hydrate or while a local settings save is pending.
+        const hasPendingLocalSave = Boolean(settingsSavePending || settingsSavePromise);
+        if (normalized.length === 0 && fallback.length > 0 && (allowEmptyOverride === false || !settingsReady || hasPendingLocalSave)) {
+            return fallback;
+        }
+        const unchanged = Array.isArray(selected_world_info)
+            && selected_world_info.length === normalized.length
+            && selected_world_info.every((item, idx) => item === normalized[idx])
+            && (!world_info || world_info.globalSelect === selected_world_info)
+            && (!settings?.world_info_settings?.world_info || settings.world_info_settings.world_info.globalSelect === selected_world_info);
+        if (!unchanged && Array.isArray(selected_world_info)) {
+            selected_world_info.splice(0, selected_world_info.length, ...normalized);
+            if (world_info && typeof world_info === 'object') {
+                world_info.globalSelect = selected_world_info;
+            }
+            if (settings?.world_info_settings && typeof settings.world_info_settings === 'object') {
+                if (!settings.world_info_settings.world_info || typeof settings.world_info_settings.world_info !== 'object') {
+                    settings.world_info_settings.world_info = world_info;
+                } else if (settings.world_info_settings.world_info !== world_info) {
+                    settings.world_info_settings.world_info.globalSelect = selected_world_info;
+                }
+            }
+            const selectEl = document.getElementById('world_info');
+            if (selectEl instanceof HTMLSelectElement) {
+                for (const option of selectEl.options) {
+                    option.selected = normalized.includes(option.textContent?.trim() ?? '')
+                        || normalized.includes(option.value);
+                }
+            }
+        }
+        return normalized;
+    } catch (error) {
+        console.warn('[WorldInfo] Failed to sync global worldbooks from backend:', error);
+        return fallback;
+    }
+}
+
+async function applyNativeOutputSideEffects(messageId, type, options = {}) {
+    if (!hostSupportsNativeChatCompiler || main_api !== 'openai' || isPromptTemplateDelegatedToThirdParty()
+        || !['normal', 'regenerate', 'swipe', 'continue', 'appendFinal', undefined].includes(type)) return false;
     const api = window.__TAURITAVERN__?.api;
-    if (!api?.chat?.current?.ref || !api?.chat?.current?.handle || !api.promptTemplate?.applyOutputSideEffects) return;
-    const chatRef = api.chat.current.ref();
-    const stableChatId = await api.chat.current.handle().stableId();
-    const message = chat[messageId];
-    if (!message) return;
-    const swipeId = Number(message.swipe_id ?? 0);
-    const swipeExtra = message.swipe_info?.[swipeId]?.extra;
-    const parentStateId = swipeExtra?.tauritavern?.stateId || chat_metadata?.tauritavern?.projectedStateId;
+    if (!api?.chat?.current?.ref || !api?.chat?.current?.handle || !api.promptTemplate?.applyOutputSideEffects) return false;
+    const message = options.capturedMessage ?? chat[messageId];
+    if (!message || chat[messageId] !== message) return false;
+
+    const capturedSessionEpoch = typeof options.capturedSessionEpoch === 'number'
+        ? options.capturedSessionEpoch
+        : activeChatSessionEpoch;
+    const capturedTarget = options.capturedChatRef
+        ? { chatRef: options.capturedChatRef, stableChatIdPromise: Promise.resolve(options.capturedStableChatId ?? null) }
+        : captureActiveChatStableTarget();
+    const chatRef = capturedTarget.chatRef;
+    const swipeId = typeof options.capturedSwipeId === 'number' ? options.capturedSwipeId : Number(message.swipe_id ?? 0);
+    const content = typeof options.capturedContent === 'string' ? options.capturedContent : message.mes;
+    const userNameSnapshot = name1;
+    const compiledTurnState = options.compiledTurnState ?? null;
+    const fallbackSpeaker = resolveFrozenTurnSpeakerAndPreset(chatRef, message, this_chid);
+
+    const stableChatId = await capturedTarget.stableChatIdPromise;
+    if (!chatRef || !stableChatId) return false;
+    const currentIndexBeforeSave = chat.indexOf(message);
+    if (activeChatSessionEpoch !== capturedSessionEpoch
+        || !isSameChatRef(tryGetActiveChatRef(), chatRef)
+        || currentIndexBeforeSave < 0) {
+        return false;
+    }
+
+    const matchedCompiled = compiledTurnState
+        && !compiledTurnState.consumed
+        && compiledTurnState.sessionEpoch === capturedSessionEpoch
+        && isSameChatRef(compiledTurnState.chatRef, chatRef)
+        && compiledTurnState.stableChatId === String(stableChatId)
+        ? compiledTurnState
+        : null;
+    if (matchedCompiled) {
+        matchedCompiled.consumed = true;
+    }
+
+    const activeCharacterId = matchedCompiled?.activeCharacterId
+        ?? options.capturedActiveCharacterId
+        ?? fallbackSpeaker.activeCharacterId
+        ?? undefined;
+    const activeCharacterName = matchedCompiled?.activeCharacterName
+        ?? options.capturedActiveCharacterName
+        ?? fallbackSpeaker.activeCharacterName
+        ?? undefined;
+    const presetName = matchedCompiled?.presetName
+        ?? options.capturedPresetName
+        ?? fallbackSpeaker.presetName
+        ?? undefined;
+
+    // When this turn's native compile produced an explicit effective state (including '' for an
+    // explicit empty root), pass it verbatim to Rust so it never falls back to a sibling state.
+    const preTurnParentStateId = resolveActiveBranchStateId(chat.slice(0, currentIndexBeforeSave));
+    const explicitParentStateParam = matchedCompiled
+        ? { parentStateId: matchedCompiled.effectiveStateId }
+        : (preTurnParentStateId ? { parentStateId: preTurnParentStateId } : {});
+
+    const isGenerationAborted = () => Boolean(options.abortSignal?.aborted);
+    if (isGenerationAborted()) {
+        return false;
+    }
+
+    // Ensure the target message exists in SQLite and pending settings (global variables) are
+    // persisted right before invoking Rust output side effects so persisted globals are never stale.
+    if (!options.alreadySaved) {
+        if (activeChatSessionEpoch !== capturedSessionEpoch
+            || !isSameChatRef(tryGetActiveChatRef(), chatRef)
+            || chat.indexOf(message) < 0
+            || isGenerationAborted()) {
+            return false;
+        }
+        await saveChatConditional(CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
+    }
+
+    if (isGenerationAborted()) {
+        return Boolean(!options.alreadySaved);
+    }
+
+    const settingsSaved = await flushPendingSettingsSave(flushPendingWorldInfoSettings());
+    if (settingsSaved === false) {
+        throw new Error('Failed to persist pending settings before applying native output side effects');
+    }
+
+    const activeBooksSnapshot = await syncAuthoritativeGlobalWorldbooks();
+    const liveMessageIndex = chat.indexOf(message);
+    if (isGenerationAborted()
+        || activeChatSessionEpoch !== capturedSessionEpoch
+        || !isSameChatRef(tryGetActiveChatRef(), chatRef)
+        || liveMessageIndex < 0) {
+        return Boolean(!options.alreadySaved);
+    }
+
+    const preIpcMutationEpoch = chatStateMutationEpoch;
+    const preIpcVariablesJson = safeSnapshotVariablesJson();
+    const preIpcGlobalEpoch = globalVariablesMutationEpoch;
+    const preIpcGlobalVarsSnapshot = snapshotGlobalVariablesObject();
+
     const result = await api.promptTemplate.applyOutputSideEffects({
         characterName: chatRef.kind === 'character' ? chatRef.characterId : undefined,
+        activeCharacterId,
+        activeCharacterName,
         chatFile: chatRef.kind === 'character' ? chatRef.fileName : undefined,
         groupId: chatRef.kind === 'group' ? chatRef.chatId : undefined,
-        stableChatId, messageIndex: messageId, swipeId, content: message.mes, userName: name1,
-        activeWorldBooks: selected_world_info, ...(parentStateId ? { parentStateId } : {}),
+        stableChatId, messageIndex: liveMessageIndex, swipeId, content, userName: userNameSnapshot,
+        presetName,
+        activeWorldBooks: activeBooksSnapshot, ...explicitParentStateParam,
     });
+    if (result?.settingsRevisionTransition || (result?.applied && result?.nextGlobalVariables != null)) {
+        reconcileNativeGlobalVariablesWrite({
+            preIpcGlobalEpoch,
+            preIpcGlobalVars: preIpcGlobalVarsSnapshot,
+            nextGlobalVariables: result.nextGlobalVariables,
+            settingsRevisionTransition: result.settingsRevisionTransition,
+        });
+    }
+    if (Array.isArray(result?.committedScopes)) {
+        broadcastCommittedScopesToTavernHelper(result.committedScopes);
+    }
+
+    // Re-verify chat/session/message identity after IPC before mutating live in-memory state.
+    const liveIdxAfterIpc = chat.indexOf(message);
+    if (activeChatSessionEpoch !== capturedSessionEpoch
+        || !isSameChatRef(tryGetActiveChatRef(), chatRef)
+        || liveIdxAfterIpc < 0) {
+        return true;
+    }
+
+    const swipeStillActive = Number(message.swipe_id ?? 0) === swipeId;
     if (result?.stateId) {
-        message.extra ??= {};
-        message.extra.tauritavern = { ...message.extra.tauritavern, stateId: result.stateId };
-        if (message.swipe_info?.[swipeId]) message.swipe_info[swipeId].extra = structuredClone(message.extra);
-        chat_metadata.tauritavern = { ...chat_metadata.tauritavern, projectedStateId: result.stateId };
+        if (swipeStillActive) {
+            message.extra ??= {};
+            message.extra.tauritavern = { ...message.extra.tauritavern, stateId: result.stateId };
+        }
+        if (message.swipe_info?.[swipeId]) {
+            message.swipe_info[swipeId].extra ??= {};
+            message.swipe_info[swipeId].extra.tauritavern = {
+                ...message.swipe_info[swipeId].extra.tauritavern,
+                stateId: result.stateId,
+            };
+        }
     }
     if (result?.applied) {
-        chat_metadata.variables = structuredClone(result.nextVariables);
         if (result.nextMessageVars && typeof result.nextMessageVars === 'object' && !Array.isArray(result.nextMessageVars)) {
             message.variables ??= [];
             message.variables[swipeId] = structuredClone(result.nextMessageVars);
-            message.extra.tauritavern.messageVars = structuredClone(result.nextMessageVars);
-            if (message.swipe_info?.[swipeId]) message.swipe_info[swipeId].extra = structuredClone(message.extra);
+            if (swipeStillActive) {
+                message.extra ??= {};
+                message.extra.tauritavern = { ...message.extra.tauritavern, messageVars: structuredClone(result.nextMessageVars) };
+            }
+            if (message.swipe_info?.[swipeId]) {
+                message.swipe_info[swipeId].extra ??= {};
+                message.swipe_info[swipeId].extra.tauritavern = {
+                    ...message.swipe_info[swipeId].extra.tauritavern,
+                    messageVars: structuredClone(result.nextMessageVars),
+                };
+            }
         }
-        if (result.nextGlobalVariables != null) extension_settings.variables = { ...extension_settings.variables, global: structuredClone(result.nextGlobalVariables) };
     }
+
+    // Strictly align with Rust `bind_chat_state`: only project onto chat-level metadata when this
+    // target is STILL the last message of the chat with its swipe active AND no newer local variable
+    // edit happened while the IPC was in flight.
+    const isTailMessage = liveIdxAfterIpc === chat.length - 1;
+    const localVarsUnchangedDuringIpc = chatStateMutationEpoch === preIpcMutationEpoch
+        && (preIpcVariablesJson === null || safeSnapshotVariablesJson() === preIpcVariablesJson);
+    const canProjectChatHeader = Boolean(result?.stateId)
+        && isTailMessage
+        && swipeStillActive
+        && resolveActiveBranchStateId(chat) === result.stateId
+        && localVarsUnchangedDuringIpc;
+    if (canProjectChatHeader) {
+        setProjectedChatStateId(chat_metadata, result.stateId);
+        if (result?.applied) {
+            chat_metadata.variables = structuredClone(result.nextVariables);
+        }
+        bumpChatStateMutationEpoch();
+    } else if (result?.stateId || result?.applied) {
+        bumpChatStateMutationEpoch();
+    }
+    return true;
 }
 
 /**
@@ -9098,6 +10664,70 @@ export function flushDebouncedChatSave() {
     return task();
 }
 
+async function flushAllPendingChatSaves() {
+    /** @type {Set<Promise<unknown>>} */
+    const watched = new Set(activeTrackedChatSaves);
+    const flushed = flushDebouncedChatSave();
+    if (flushed) {
+        watched.add(flushed);
+    }
+
+    let firstFailure = null;
+    while (watched.size > 0) {
+        const batch = Array.from(watched);
+        watched.clear();
+        const settled = await Promise.allSettled(batch);
+        for (const outcome of settled) {
+            if (outcome.status === 'rejected' && !firstFailure) {
+                firstFailure = outcome.reason;
+            }
+        }
+        for (const pending of activeTrackedChatSaves) {
+            if (!batch.includes(pending)) {
+                watched.add(pending);
+            }
+        }
+    }
+    await chatSaveQueue;
+
+    if (firstFailure) {
+        for (const [key, err] of failedChatSavesByScope.entries()) {
+            if (err === firstFailure) {
+                failedChatSavesByScope.delete(key);
+            }
+        }
+        throw firstFailure;
+    }
+    if (failedChatSavesByScope.size > 0) {
+        const activeRef = tryGetActiveChatRef();
+        const preferredKeys = [
+            chatSaveFailureKey(activeRef, 'full'),
+            chatSaveFailureKey(activeRef, 'metadata'),
+        ];
+        for (const key of preferredKeys) {
+            if (failedChatSavesByScope.has(key)) {
+                const error = failedChatSavesByScope.get(key);
+                failedChatSavesByScope.delete(key);
+                throw error;
+            }
+        }
+        const [firstKey, error] = failedChatSavesByScope.entries().next().value;
+        failedChatSavesByScope.delete(firstKey);
+        throw error;
+    }
+}
+
+/** Deep-clones chat message records at save enqueue time so later live mutations never tear queued snapshots. */
+export function freezeChatMessagesSnapshot(messages) {
+    return messages.map((message) => {
+        try {
+            return structuredClone(message);
+        } catch {
+            return JSON.parse(JSON.stringify(message));
+        }
+    });
+}
+
 /**
  * Saves the chat to the server.
  * @param {object} [options] - Additional options.
@@ -9116,7 +10746,57 @@ export async function saveChat(...args) {
         throw new Error('saveChat called for a group chat');
     }
 
-    return enqueueChatSave(() => saveChatUnsafe(...args));
+    let options = {};
+    if (args.length > 0 && typeof args[0] !== 'object') {
+        console.trace('saveChat called with positional arguments. Please use an object instead.');
+        const [chatName, withMetadata, mesId, force] = args;
+        options = { chatName, withMetadata, mesId, force };
+    } else if (args[0] && typeof args[0] === 'object') {
+        options = { ...args[0] };
+    }
+
+    // Pin target character, fileName, frozen chat snapshot, and commit context at enqueue time so
+    // queued saves always write and account for the exact same chat even if the user switches chats.
+    const activeCharacter = characters[this_chid] ?? null;
+    const pinnedFileName = options.chatName ?? activeCharacter?.chat ?? null;
+    if (!pinnedFileName) {
+        if (name2 !== neutralCharacterName) {
+            console.warn('saveChat called without chat_name and no chat file found');
+        }
+        return;
+    }
+    const baseRef = tryGetActiveChatRef();
+    const pinnedChatRef = pinnedFileName && baseRef?.kind === 'character'
+        ? { ...baseRef, fileName: pinnedFileName }
+        : baseRef;
+    const pinnedTrimmedChat = Array.isArray(options.chatData)
+        ? options.chatData.slice()
+        : (options.mesId !== undefined && options.mesId >= 0 && options.mesId < chat.length)
+            ? chat.slice(0, Number(options.mesId) + 1)
+            : chat.slice();
+    const pinnedCommitContext = captureVariableProjectionCommitContext(pinnedTrimmedChat);
+    const pinnedPayload = [
+        {
+            chat_metadata: structuredClone(persistedChatMetadata(options.withMetadata)),
+            user_name: 'unused',
+            character_name: 'unused',
+        },
+        ...freezeChatMessagesSnapshot(pinnedTrimmedChat),
+    ];
+    const pinned = {
+        character: activeCharacter,
+        characterName: activeCharacter?.name ?? null,
+        avatarUrl: activeCharacter?.avatar ?? null,
+        fileName: pinnedFileName,
+        isTemporaryNeutral: !pinnedFileName && name2 === neutralCharacterName,
+        payload: pinnedPayload,
+        commitContext: pinnedCommitContext,
+    };
+
+    return enqueueChatSave(
+        () => saveChatUnsafe({ ...options, pinned }),
+        { scope: 'full', chatRef: pinnedChatRef },
+    );
 }
 
 /** Prompts for an integrity overwrite; reloads if the user declines. */
@@ -9145,7 +10825,7 @@ async function confirmChatIntegrityOverwrite() {
  */
 export async function runChatSave({ save, recover, title }) {
     try {
-        await save();
+        return await save();
     } catch (error) {
         if (error?.code !== 'integrity' || !recover) {
             console.error(error);
@@ -9153,8 +10833,9 @@ export async function runChatSave({ save, recover, title }) {
             throw error;
         }
         if (await confirmChatIntegrityOverwrite()) {
-            await recover();
+            return await recover();
         }
+        return null;
     }
 }
 
@@ -9165,15 +10846,17 @@ export function persistedChatMetadata(overrides) {
     return metadata;
 }
 
-async function saveChatUnsafe({ chatName, withMetadata, mesId, force = false, chatData = undefined, commitReason = CHAT_COMMIT_REASON.MUTATION } = {}) {
+async function saveChatUnsafe({ chatName, withMetadata, mesId, force = false, chatData = undefined, commitReason = CHAT_COMMIT_REASON.MUTATION, pinned = null } = {}) {
     if (arguments.length > 0 && typeof arguments[0] !== 'object') {
         console.trace('saveChat called with positional arguments. Please use an object instead.');
         [chatName, withMetadata, mesId, force] = arguments;
     }
 
-    const fileName = chatName ?? characters[this_chid]?.chat;
+    const hasPinned = pinned !== null && pinned !== undefined;
+    const activeCharacter = hasPinned ? pinned.character : characters[this_chid];
+    const fileName = hasPinned ? pinned.fileName : (chatName ?? activeCharacter?.chat);
 
-    if (!fileName && name2 === neutralCharacterName) {
+    if (!fileName && (hasPinned ? pinned.isTemporaryNeutral : name2 === neutralCharacterName)) {
         // TODO: Do something for a temporary chat with no character.
         return;
     }
@@ -9183,35 +10866,63 @@ async function saveChatUnsafe({ chatName, withMetadata, mesId, force = false, ch
         return;
     }
 
-    characters[this_chid].date_last_chat = Date.now();
+    if (activeCharacter) {
+        activeCharacter.date_last_chat = Date.now();
+    }
 
-    const trimmedChat = Array.isArray(chatData)
-        ? chatData
-        : (mesId !== undefined && mesId >= 0 && mesId < chat.length)
-            ? chat.slice(0, Number(mesId) + 1)
-            : chat.slice();
+    const trimmedChat = hasPinned
+        ? null
+        : Array.isArray(chatData)
+            ? chatData
+            : (mesId !== undefined && mesId >= 0 && mesId < chat.length)
+                ? chat.slice(0, Number(mesId) + 1)
+                : chat.slice();
 
-    /** @type {ChatHeader} */
-    const chatHeader = {
-        chat_metadata: persistedChatMetadata(withMetadata),
-        user_name: 'unused',
-        character_name: 'unused',
-    };
-    const payload = [chatHeader, ...trimmedChat];
+    const payload = hasPinned ? pinned.payload : [
+        {
+            chat_metadata: structuredClone(persistedChatMetadata(withMetadata)),
+            user_name: 'unused',
+            character_name: 'unused',
+        },
+        ...freezeChatMessagesSnapshot(trimmedChat),
+    ];
 
-    await runChatSave({
+    const characterName = hasPinned ? pinned.characterName : activeCharacter?.name;
+    const avatarUrl = hasPinned ? pinned.avatarUrl : activeCharacter?.avatar;
+    const commitContext = hasPinned ? pinned.commitContext : captureVariableProjectionCommitContext(trimmedChat);
+    const projection = await runChatSave({
         title: t`Chat could not be saved`,
         save: () => saveCharacterChatPayload({
-            characterName: characters[this_chid].name,
-            avatarUrl: characters[this_chid].avatar,
+            characterName,
+            avatarUrl,
             fileName,
             payload,
             force,
             commitReason,
         }),
         // A forced save skips the integrity check, so nothing is left to recover.
-        recover: force ? undefined : () => saveChatUnsafe({ chatName, withMetadata, mesId, force: true, chatData, commitReason }),
+        recover: force ? undefined : () => saveChatUnsafe({
+            chatName,
+            withMetadata,
+            mesId,
+            force: true,
+            chatData,
+            commitReason,
+            pinned: hasPinned ? pinned : {
+                character: activeCharacter ?? null,
+                characterName,
+                avatarUrl,
+                fileName,
+                isTemporaryNeutral: false,
+                payload,
+                commitContext,
+            },
+        }),
     });
+    if (!chatData && mesId === undefined) {
+        applyCommittedVariableProjection(projection, commitContext);
+    }
+    return projection;
 }
 
 /**
@@ -9787,34 +11498,71 @@ export async function getSettings(initLoaderHandle = null) {
 }
 
 //MARK: saveSettings()
-export async function saveSettings(loopCounter = 0) {
+// Intentionally non-`async` so every caller receives the exact same internal Promise identity
+// tracked in `deferredSettingsSavePromises` (avoiding `async` wrapper identity mismatch).
+export function saveSettings(loopCounter = 0) {
     if (settingsSavePromise) {
         settingsSaveQueued = true;
         return settingsSavePromise;
     }
 
-    settingsSavePromise = (async () => {
+    const attemptSeq = ++settingsSaveAttemptSeq;
+    activeSettingsSaveSeq = attemptSeq;
+    const MAX_NATIVE_SUPERSEDE_RETRIES = 3;
+    let currentPromise;
+    currentPromise = (async () => {
         let result = false;
+        let deferredByTempLength = false;
+        let supersedeRetries = 0;
         try {
-            do {
+            while (true) {
                 settingsSaveQueued = false;
-                result = await saveSettingsNow(loopCounter);
-            } while (settingsSaveQueued && result);
+                const outcome = await saveSettingsNowInternal(loopCounter);
+                result = outcome.saved;
+                deferredByTempLength = outcome.deferredByTempLength;
+                if (!result && outcome.supersededByNativeWrite) {
+                    if (supersedeRetries < MAX_NATIVE_SUPERSEDE_RETRIES) {
+                        supersedeRetries += 1;
+                        continue;
+                    }
+                    console.error('Error saving settings: superseded by repeated native global writes');
+                    toastr.error(t`Settings changed outside this page. Reload before saving again to prevent data loss.`, t`Settings could not be saved`);
+                    break;
+                }
+                if (settingsSaveQueued && result) {
+                    continue;
+                }
+                break;
+            }
+            if (result === false) {
+                if (deferredByTempLength) {
+                    deferredSettingsSavePromises.add(currentPromise);
+                } else {
+                    lastFailedSettingsSaveSeq = Math.max(lastFailedSettingsSaveSeq, attemptSeq);
+                }
+            }
             return result;
+        } catch (error) {
+            lastFailedSettingsSaveSeq = Math.max(lastFailedSettingsSaveSeq, attemptSeq);
+            throw error;
         } finally {
+            if (activeSettingsSaveSeq === attemptSeq) {
+                activeSettingsSaveSeq = 0;
+            }
             settingsSavePromise = null;
             settingsSaveQueued = false;
         }
     })();
+    settingsSavePromise = currentPromise;
 
-    return settingsSavePromise;
+    return currentPromise;
 }
 
-async function saveSettingsNow(loopCounter = 0) {
+async function saveSettingsNowInternal(loopCounter = 0) {
     if (!settingsReady) {
         console.warn('Settings not ready, scheduling another save');
         saveSettingsDebounced();
-        return false;
+        return { saved: false, deferredByTempLength: false, supersededByNativeWrite: false };
     }
 
     const MAX_RETRIES = 3;
@@ -9822,7 +11570,7 @@ async function saveSettingsNow(loopCounter = 0) {
         if (loopCounter < MAX_RETRIES) {
             console.warn('Response length is currently being overridden, scheduling another save');
             saveSettingsDebounced(++loopCounter);
-            return false;
+            return { saved: false, deferredByTempLength: true, supersededByNativeWrite: false };
         }
         console.error('Response length is currently being overridden, but the save loop has reached the maximum number of retries');
         TempResponseLength.restore(null);
@@ -9855,7 +11603,11 @@ async function saveSettingsNow(loopCounter = 0) {
     };
 
     try {
-        const result = await saveSettingsSnapshot(payload, getRequestHeaders());
+        const result = await saveSettingsSnapshot(payload, getRequestHeaders(), {
+            onDrainedGlobalVariables: (previousCommittedGlobals, authoritativeGlobals) => {
+                applyReconciledGlobalVariablesUpdate(previousCommittedGlobals, authoritativeGlobals);
+            },
+        });
         settings = payload;
         await eventSource.emit(event_types.SETTINGS_UPDATED);
         if (result.personaErrors) {
@@ -9863,15 +11615,18 @@ async function saveSettingsNow(loopCounter = 0) {
                 toastr.error(`${id}: ${message}`, t`Persona could not be saved`);
             }
         }
-        return true;
+        return { saved: true, deferredByTempLength: false, supersededByNativeWrite: false };
     } catch (error) {
+        if (isSettingsConflictError(error) && error.supersededByNativeWrite) {
+            return { saved: false, deferredByTempLength: false, supersededByNativeWrite: true };
+        }
         console.error('Error saving settings:', error);
         if (isSettingsConflictError(error)) {
             toastr.error(t`Settings changed outside this page. Reload before saving again to prevent data loss.`, t`Settings could not be saved`);
         } else {
             toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Settings could not be saved`);
         }
-        return false;
+        return { saved: false, deferredByTempLength: false, supersededByNativeWrite: false };
     }
 }
 
@@ -10840,6 +12595,12 @@ export function removeDepthPrompts() {
  * @param {boolean} reset Should a metadata be reset by this call.
  */
 export function updateChatMetadata(newValues, reset) {
+    if (reset) {
+        bumpActiveChatSessionEpoch();
+    } else if (newValues && typeof newValues === 'object'
+        && ('variables' in newValues || 'timed_world_info' in newValues || 'timedWorldInfo' in newValues || 'extensions' in newValues)) {
+        bumpChatStateMutationEpoch();
+    }
     chat_metadata = reset ? { ...newValues } : { ...chat_metadata, ...newValues };
 }
 
@@ -11289,7 +13050,11 @@ export async function deleteSwipe(swipeId = null, messageId = chat.length - 1) {
         return;
     }
 
+    const sessionGuard = captureChatSessionGuard(message);
     if (!await hydrateChatMessageSwipes(messageId)) return;
+    if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
+        return;
+    }
 
     let newSwipeId;
     if (swipeId < currentSwipeId) {
@@ -11306,11 +13071,58 @@ export async function deleteSwipe(swipeId = null, messageId = chat.length - 1) {
         }
     }
 
-    const deletedAgentStateIds = collectAgentPersistStateIdsFromExtra(message.swipe_info?.[swipeId]?.extra);
+    const preDeleteSnapshot = {
+        swipes: structuredClone(message.swipes),
+        swipe_info: message.swipe_info !== undefined ? structuredClone(message.swipe_info) : undefined,
+        variables: message.variables !== undefined ? structuredClone(message.variables) : undefined,
+        swipe_id: message.swipe_id,
+        mes: message.mes,
+        send_date: message.send_date,
+        gen_started: message.gen_started,
+        gen_finished: message.gen_finished,
+        extra: structuredClone(message.extra),
+        metaVariables: chat_metadata.variables !== undefined ? structuredClone(chat_metadata.variables) : undefined,
+        projectedStateId: getProjectedChatStateId(chat_metadata),
+        timedSnake: chat_metadata.timed_world_info !== undefined ? structuredClone(chat_metadata.timed_world_info) : undefined,
+        timedCamel: chat_metadata.timedWorldInfo !== undefined ? structuredClone(chat_metadata.timedWorldInfo) : undefined,
+        tainted: chat_metadata.tainted,
+    };
+    const restoreDeleteSwipeSnapshot = () => {
+        if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
+            return;
+        }
+        message.swipes = preDeleteSnapshot.swipes;
+        if (preDeleteSnapshot.swipe_info === undefined) delete message.swipe_info;
+        else message.swipe_info = preDeleteSnapshot.swipe_info;
+        if (preDeleteSnapshot.variables === undefined) delete message.variables;
+        else message.variables = preDeleteSnapshot.variables;
+        message.swipe_id = preDeleteSnapshot.swipe_id;
+        message.mes = preDeleteSnapshot.mes;
+        message.send_date = preDeleteSnapshot.send_date;
+        message.gen_started = preDeleteSnapshot.gen_started;
+        message.gen_finished = preDeleteSnapshot.gen_finished;
+        message.extra = preDeleteSnapshot.extra;
+        restoreChatMetadataProjectionSnapshot({
+            prevMetaVariables: preDeleteSnapshot.metaVariables,
+            prevProjectedStateId: preDeleteSnapshot.projectedStateId,
+            prevTimedSnake: preDeleteSnapshot.timedSnake,
+            prevTimedCamel: preDeleteSnapshot.timedCamel,
+        });
+        chat_metadata.tainted = preDeleteSnapshot.tainted;
+        bumpChatStateMutationEpoch();
+    };
+
+    const deletedSwipeExtra = message.swipe_info?.[swipeId]?.extra;
+    const deletedAgentStateIds = collectAgentPersistStateIdsFromExtra(deletedSwipeExtra);
+    const deletedBranchStateIds = [];
+    collectBranchStateIdFromExtra(deletedSwipeExtra, deletedBranchStateIds);
     message.swipes.splice(swipeId, 1);
 
     if (Array.isArray(message.swipe_info) && message.swipe_info.length) {
         message.swipe_info.splice(swipeId, 1);
+    }
+    if (Array.isArray(message.variables) && swipeId < message.variables.length) {
+        message.variables.splice(swipeId, 1);
     }
 
     chat_metadata.tainted = true;
@@ -11318,19 +13130,49 @@ export async function deleteSwipe(swipeId = null, messageId = chat.length - 1) {
     messageId = Number(messageId);
     swipeId = Number(swipeId);
     message.swipe_id = newSwipeId;
+    bumpChatStateMutationEpoch();
     const deletedCurrentSwipe = swipeId === currentSwipeId;
     if (deletedCurrentSwipe && !syncSwipeToMes(messageId, newSwipeId, message)) {
+        restoreDeleteSwipeSnapshot();
         throw new Error(`Failed to select swipe ${newSwipeId} after deleting swipe ${swipeId} from message ${messageId}`);
     }
+    if (deletedCurrentSwipe) {
+        try {
+            await syncBranchStateProjectionForActiveSwipe(messageId, { throwOnError: true });
+        } catch (error) {
+            if (isSameActiveChatSession(sessionGuard) && chat[messageId] === message) {
+                restoreDeleteSwipeSnapshot();
+                toastr.error(t`Failed to load branch state after deleting swipe: ${error?.message ?? error}`);
+            } else {
+                console.warn('Skipped rollback for failed swipe delete after chat switch', error);
+            }
+            return currentSwipeId;
+        }
+        if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
+            return currentSwipeId;
+        }
+    }
     await eventSource.emit(event_types.MESSAGE_SWIPE_DELETED, { messageId, swipeId, newSwipeId });
+    if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
+        return newSwipeId;
+    }
 
     if (deletedCurrentSwipe && chatSurface.getMessageElement(messageId)) {
         const direction = (swipeId <= newSwipeId) ? SWIPE_DIRECTION.RIGHT : SWIPE_DIRECTION.LEFT;
         // Animate swipe and swap displayed message when the currently visible swipe was deleted.
-        await swipe(null, direction, { source: SWIPE_SOURCE.DELETE, repeated: false, forceMesId: messageId, forceSwipeId: newSwipeId });
+        await swipe(null, direction, {
+            source: SWIPE_SOURCE.DELETE,
+            repeated: false,
+            forceMesId: messageId,
+            forceSwipeId: newSwipeId,
+            sessionGuard,
+        });
     } else {
         if (deletedCurrentSwipe) {
             await eventSource.emit(event_types.MESSAGE_SWIPED, messageId);
+            if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
+                return newSwipeId;
+            }
         }
         await updateSwipeCounter(messageId);
         if (messageId !== chat.length - 1) {
@@ -11339,8 +13181,23 @@ export async function deleteSwipe(swipeId = null, messageId = chat.length - 1) {
         refreshActiveSwipeButtons([messageId]);
     }
 
+    if (!isSameActiveChatSession(sessionGuard) || chat[messageId] !== message) {
+        return newSwipeId;
+    }
     await saveChatConditional();
-    await pruneAgentPersistentStatesAfterDeletion(deletedAgentStateIds);
+    try {
+        const deleteSwipeStableChatId = await sessionGuard.stableChatIdPromise;
+        const stateApi = window.__TAURITAVERN__?.api?.chat?.state;
+        const allDeletedIds = Array.from(new Set([...deletedAgentStateIds, ...deletedBranchStateIds]));
+        if (stateApi?.prunePersistedChatStates) {
+            await pruneBranchStatesAfterDeletion(allDeletedIds, sessionGuard.chatRef, deleteSwipeStableChatId);
+        } else if (sessionGuard.chatRef?.kind === 'character') {
+            await pruneAgentPersistentStatesAfterDeletion(deletedAgentStateIds, sessionGuard.chatRef);
+        }
+    } catch (error) {
+        // The swipe deletion is already persisted; GC refusal (e.g. active Agent run) must not mask success.
+        console.warn('Skipped persistent-state cleanup for deleted swipe', error);
+    }
 
     return newSwipeId;
 }
@@ -11353,19 +13210,44 @@ export async function saveMetadata() {
         return;
     }
 
-    return enqueueChatSave(() => runChatSave({
-        title: t`Chat could not be saved`,
-        save: () => {
-            const character = characters[this_chid];
-            return saveCharacterChatMetadata({
-                characterName: character.name,
-                avatarUrl: character.avatar,
-                fileName: character.chat,
-                chatMetadata: persistedChatMetadata(),
-            });
-        },
-        recover: () => saveChatUnsafe({ force: true }),
-    }));
+    const character = characters[this_chid];
+    if (!character?.chat) {
+        return;
+    }
+    const pinnedCharacterName = character.name;
+    const pinnedAvatarUrl = character.avatar;
+    const pinnedFileName = character.chat;
+    const pinnedMetadata = structuredClone(persistedChatMetadata());
+    const pinnedChatSnapshot = chat.slice();
+    const commitContext = captureVariableProjectionCommitContext(pinnedChatSnapshot);
+    const fallbackPayload = [
+        { chat_metadata: pinnedMetadata, user_name: 'unused', character_name: 'unused' },
+        ...freezeChatMessagesSnapshot(pinnedChatSnapshot),
+    ];
+    return enqueueChatSave(async () => {
+        const projection = await runChatSave({
+            title: t`Chat could not be saved`,
+            save: () => saveCharacterChatMetadata({
+                characterName: pinnedCharacterName,
+                avatarUrl: pinnedAvatarUrl,
+                fileName: pinnedFileName,
+                chatMetadata: pinnedMetadata,
+            }),
+            recover: () => saveChatUnsafe({
+                force: true,
+                pinned: {
+                    character,
+                    characterName: pinnedCharacterName,
+                    avatarUrl: pinnedAvatarUrl,
+                    fileName: pinnedFileName,
+                    payload: fallbackPayload,
+                    commitContext,
+                },
+            }),
+        });
+        applyCommittedVariableProjection(projection, commitContext);
+        return projection;
+    }, { scope: 'metadata', chatRef: commitContext.chatRef });
 }
 
 export async function saveChatConditional(commitReason = CHAT_COMMIT_REASON.MUTATION) {
@@ -11378,13 +13260,14 @@ export async function saveChatConditional(commitReason = CHAT_COMMIT_REASON.MUTA
         : saveChat({ commitReason });
 
     // Keep itemized prompt persistence serialized with chat writes to avoid
-    // chat switches corrupting per-chat IndexedDB state.
+    // chat switches corrupting per-chat IndexedDB state, without letting its
+    // auxiliary success mask a failed primary chat save.
     const chatId = getCurrentChatId();
     const itemizedPromptsSnapshot = captureItemizedPromptsSaveSnapshot(chatId);
     const postSavePromise = enqueueChatSave(() => saveItemizedPrompts(chatId, {
         entriesSnapshot: itemizedPromptsSnapshot,
         cloneFromActive: false,
-    }));
+    }), { trackFailure: false });
 
     await Promise.all([savePromise, postSavePromise, saveTokenCache()]);
 }
@@ -11998,7 +13881,7 @@ function formatSwipeCounter(current, total) {
  * @param {number} [params.forceSwipeId] The target swipe_id. When out of range, it will be looped or clamped.
  * @param {number} [params.forceDuration] Overwrites the default swipe duration.
  */
-export async function swipe(event, direction, { source, repeated, message = chat[chat.length - 1], forceMesId, forceSwipeId, forceDuration } = {}) {
+export async function swipe(event, direction, { source, repeated, message = chat[chat.length - 1], forceMesId, forceSwipeId, forceDuration, sessionGuard: externalSessionGuard = null } = {}) {
     if (chat.length === 0) {
         console.warn('Swipe was called on an empty chat.');
         return;
@@ -12016,6 +13899,9 @@ export async function swipe(event, direction, { source, repeated, message = chat
     }
 
     const mesId = Number(forceMesId ?? event?.currentTarget?.closest('.mes')?.getAttribute('mesid') ?? messageIndex ?? chat.length - 1);
+    const swipeTargetMessage = chat[mesId] ?? null;
+    const swipeSessionGuard = externalSessionGuard ?? captureChatSessionGuard(swipeTargetMessage);
+    const isSwipeSessionValid = () => isSameActiveChatSession(swipeSessionGuard) && chat[mesId] === swipeTargetMessage;
 
     if ([SWIPE_SOURCE.DELETE, SWIPE_SOURCE.BACK, SWIPE_SOURCE.AUTO_SWIPE, SWIPE_SOURCE.SLASH_COMMAND, SWIPE_SOURCE.SWIPE_PICKER].includes(source)) {
         console.info(`The ${direction} swipe source on message #${mesId} is ${source}, Most checks have been bypassed. `);
@@ -12049,6 +13935,7 @@ export async function swipe(event, direction, { source, repeated, message = chat
     cancelDebouncedChatSave();
 
     let generation;
+    let saveSeqBeforeGen = completedChatSaveSeq;
     const originalSwipeId = Number(chat[mesId]?.swipe_id ?? 0);
     let newSwipeId = Number(forceSwipeId ?? originalSwipeId);
 
@@ -12082,7 +13969,10 @@ export async function swipe(event, direction, { source, repeated, message = chat
      * Waits for the generation to end, reverts the swipe if swipe_id has not changed.
      * @param {boolean} revert Attept to revert the swipe without saving.
      */
-    async function endSwipe(revert = false) {
+    async function endSwipe(revert = false, { skipSave = false } = {}) {
+        if (!isSwipeSessionValid()) {
+            return;
+        }
         //Wait for the generation to end.
         try {
             //`mes_buttons` need to be hidden until the animation completes.
@@ -12093,14 +13983,23 @@ export async function swipe(event, direction, { source, repeated, message = chat
         } catch (error) {
             console.warn(`Swipe failed, Swiping back. ${error}`);
         }
+        if (!isSwipeSessionValid()) {
+            return;
+        }
 
         //Clamp Id between swipes.
         let clampedId = clamp(chat[mesId].swipe_id, 0, Math.max(0, chat[mesId].swipes.length - 1));
 
         await updateSwipeCounter(mesId);
+        if (!isSwipeSessionValid()) {
+            return;
+        }
         //Fallback.
         if (mesId !== chat.length - 1) {
             await updateSwipeCounter(chat.length - 1);
+            if (!isSwipeSessionValid()) {
+                return;
+            }
         }
 
         // If swipe_id has not changed, give the user feedback.
@@ -12114,6 +14013,9 @@ export async function swipe(event, direction, { source, repeated, message = chat
             } catch (error) {
                 console.warn(error);
             }
+            if (!isSwipeSessionValid()) {
+                return;
+            }
         }
 
         //If the id is not within bounds, Swipe back.
@@ -12125,6 +14027,9 @@ export async function swipe(event, direction, { source, repeated, message = chat
 
                 //Update the chat.
                 await loadFromSwipeId(mesId, chat[mesId].swipe_id);
+                if (!isSwipeSessionValid()) {
+                    return;
+                }
                 await redisplayChat({ startIndex: mesId });
             } else {
                 await Popup.show.confirm(
@@ -12133,12 +14038,16 @@ export async function swipe(event, direction, { source, repeated, message = chat
                     { okButton: 'OK', cancelButton: false },
                 );
                 console.trace(`Error! Recursion detected when reverting failed ${direction} swipe on message #${mesId}. Something has broken.`);
-                await reloadCurrentChat();
+                if (isSwipeSessionValid()) {
+                    await reloadCurrentChat();
+                }
             }
             //Out of bounds swipes should not be saved.
-        } else if (source != SWIPE_SOURCE.BACK) {
-            //Save the chat if swipe_id has changed.
-            saveChatDebounced();
+        } else if (source != SWIPE_SOURCE.BACK && !skipSave) {
+            // Avoid scheduling a redundant debounced save when generation already committed a checkpoint.
+            if (!generation || completedChatSaveSeq === saveSeqBeforeGen) {
+                saveChatDebounced();
+            }
         }
 
     }
@@ -12147,7 +14056,9 @@ export async function swipe(event, direction, { source, repeated, message = chat
         //If swipe_id has changed, or the source is being deleted.
         if (newSwipeId !== originalSwipeId || source == SWIPE_SOURCE.DELETE || source == SWIPE_SOURCE.BACK) {
             //Update the chat.
-            await loadFromSwipeId(mesId, newSwipeId);
+            if (await loadFromSwipeId(mesId, newSwipeId) === false) {
+                return;
+            }
             //Transition to the new chat.
             await animateSwipe();
         }
@@ -12170,6 +14081,14 @@ export async function swipe(event, direction, { source, repeated, message = chat
             delete message.extra.negative;
             delete message.extra.title;
             delete message.extra.append_title;
+            if (message.extra.tauritavern && typeof message.extra.tauritavern === 'object') {
+                delete message.extra.tauritavern.stateId;
+                delete message.extra.tauritavern.messageVars;
+                delete message.extra.tauritavern.agent;
+                if (Object.keys(message.extra.tauritavern).length === 0) {
+                    delete message.extra.tauritavern;
+                }
+            }
         }
         delete message.gen_started;
         delete message.gen_finished;
@@ -12181,18 +14100,66 @@ export async function swipe(event, direction, { source, repeated, message = chat
      * @param {number} newSwipeId
      */
     async function loadFromSwipeId(mesId, newSwipeId) {
-        //Update the swipe_id.
-        chat[mesId].swipe_id = newSwipeId;
+        const targetMessage = chat[mesId];
+        const sessionGuard = captureChatSessionGuard(targetMessage);
+        const snapshot = {
+            swipe_id: targetMessage.swipe_id,
+            mes: targetMessage.mes,
+            send_date: targetMessage.send_date,
+            gen_started: targetMessage.gen_started,
+            gen_finished: targetMessage.gen_finished,
+            extra: structuredClone(targetMessage.extra),
+            variables: targetMessage.variables !== undefined ? structuredClone(targetMessage.variables) : undefined,
+            metaVariables: chat_metadata.variables !== undefined ? structuredClone(chat_metadata.variables) : undefined,
+            projectedStateId: getProjectedChatStateId(chat_metadata),
+            timedSnake: chat_metadata.timed_world_info !== undefined ? structuredClone(chat_metadata.timed_world_info) : undefined,
+            timedCamel: chat_metadata.timedWorldInfo !== undefined ? structuredClone(chat_metadata.timedWorldInfo) : undefined,
+        };
 
-        clearMessageData(chat[mesId]);
+        //Update the swipe_id.
+        targetMessage.swipe_id = newSwipeId;
+
+        clearMessageData(targetMessage);
 
         //Load from swipes.
         if (syncSwipeToMes(mesId, newSwipeId) == false) {
             let errorMessage = t`When swiping ${direction} on message ${mesId}, syncSwipeToMes has returned false. Attempting to swipe back!`;
             toastr.error(errorMessage);
 
-            chat[mesId].swipe_id = originalSwipeId;
+            targetMessage.swipe_id = originalSwipeId;
             await endSwipe(true);
+            return false;
+        }
+        bumpChatStateMutationEpoch();
+        try {
+            await syncBranchStateProjectionForActiveSwipe(mesId, { throwOnError: true });
+        } catch (error) {
+            if (!isSameActiveChatSession(sessionGuard) || chat[mesId] !== targetMessage) {
+                console.warn('Skipped swipe rollback after chat switch', error);
+                return false;
+            }
+            // Roll back message and metadata snapshot so swipe text and branch state never diverge.
+            targetMessage.swipe_id = snapshot.swipe_id;
+            targetMessage.mes = snapshot.mes;
+            targetMessage.send_date = snapshot.send_date;
+            targetMessage.gen_started = snapshot.gen_started;
+            targetMessage.gen_finished = snapshot.gen_finished;
+            targetMessage.extra = snapshot.extra;
+            if (snapshot.variables === undefined) {
+                delete targetMessage.variables;
+            } else {
+                targetMessage.variables = snapshot.variables;
+            }
+            restoreChatMetadataProjectionSnapshot({
+                prevMetaVariables: snapshot.metaVariables,
+                prevProjectedStateId: snapshot.projectedStateId,
+                prevTimedSnake: snapshot.timedSnake,
+                prevTimedCamel: snapshot.timedCamel,
+            });
+            bumpChatStateMutationEpoch();
+            toastr.error(t`Failed to load branch state for swipe #${newSwipeId + 1}: ${error?.message ?? error}`);
+            await endSwipe(true);
+            return false;
         }
         return true;
     }
@@ -12307,14 +14274,23 @@ export async function swipe(event, direction, { source, repeated, message = chat
      * @param {boolean} [skipSwipeOut=false]
      */
     async function animateSwipe(run_generate = false, skipSwipeOut = false) {
+        if (!isSwipeSessionValid()) {
+            return false;
+        }
         if (!skipSwipeOut) {
             //Swipe out.
             await animateSwipeTransition(mesId, { xEnd: `${swipeRange}px`, duration: swipeDuration });
+            if (!isSwipeSessionValid()) {
+                return false;
+            }
         }
 
 
         if (run_generate) {
             await updateSwipeCounter(mesId);
+            if (!isSwipeSessionValid()) {
+                return false;
+            }
             //shows "..." while generating
             replaceTransientMesTextHtmlWithRuntimePolicy(
                 /** @type {HTMLElement} */ (thisMesDiv[0]),
@@ -12334,6 +14310,9 @@ export async function swipe(event, direction, { source, repeated, message = chat
             //The swipe buttons will be refreshed in endSwipe(), refreshing them now will cause flickering.
             addOneMessage(chat[mesId], { type: 'swipe', forceId: mesId, scroll: scroll, showSwipes: false });
             await finalizeMessageContent(mesId);
+            if (!isSwipeSessionValid()) {
+                return false;
+            }
 
             if (shouldCountMessageTokens()) {
                 if (!chat[mesId].extra) {
@@ -12342,6 +14321,9 @@ export async function swipe(event, direction, { source, repeated, message = chat
 
                 const tokenCountText = (chat[mesId]?.extra?.reasoning || '') + chat[mesId].mes;
                 const tokenCount = await getTokenCountAsync(tokenCountText, 0);
+                if (!isSwipeSessionValid()) {
+                    return false;
+                }
                 chat[mesId].extra.token_count = tokenCount;
                 thisMesDiv.find('.tokenCounterDisplay').text(`${tokenCount}t`);
                 const { tokenRate } = formatGenerationTimer(chat[mesId].gen_started, chat[mesId].gen_finished, tokenCount);
@@ -12358,14 +14340,21 @@ export async function swipe(event, direction, { source, repeated, message = chat
         }
 
         await eventSource.emit(event_types.MESSAGE_SWIPED, (mesId));
+        if (!isSwipeSessionValid()) {
+            return false;
+        }
 
         if (run_generate && !is_send_press) {
+            saveSeqBeforeGen = completedChatSaveSeq;
             generation = (async () => {
                 const agentOptions = await getAgentGenerationOptions({
                     generationType: 'swipe',
                     mainApi: main_api,
                     selectedGroup: selected_group,
                 });
+                if (!isSwipeSessionValid()) {
+                    return;
+                }
                 is_send_press = true;
                 return Generate('swipe', agentOptions);
             })();
@@ -12373,11 +14362,13 @@ export async function swipe(event, direction, { source, repeated, message = chat
 
         //Swipe in from the opposite side.
         await animateSwipeTransition(mesId, { xStart: `${-swipeRange}px`, xEnd: `${0}px`, duration: swipeDuration });
+        return isSwipeSessionValid();
     }
 
     swipeState = SWIPE_STATE.SWIPING;
     try {
         if (!await hydrateChatMessageSwipes(mesId)) return;
+        if (!isSwipeSessionValid()) return;
         if (mesId === Number(this_edit_mes_id)) {
             closeMessageEditor();
         }
@@ -12463,8 +14454,45 @@ export async function swipe(event, direction, { source, repeated, message = chat
                     await endSwipe();
                     return;
                 } else if (overswipe == OVERSWIPE_BEHAVIOR.REGENERATE) {
-                    //Regenerate the message
-                    clearMessageData(chat[mesId]);
+                    //Regenerate the message: clear previous sibling state and re-project the parent
+                    // branch state (or clean root when no prior message carries a committed state).
+                    const regenerateMessage = chat[mesId];
+                    const regenerateGuard = captureChatSessionGuard(regenerateMessage);
+                    const regenerateSnapshot = {
+                        swipe_id: originalSwipeId,
+                        extra: structuredClone(regenerateMessage.extra),
+                        gen_started: regenerateMessage.gen_started,
+                        gen_finished: regenerateMessage.gen_finished,
+                        metaVariables: chat_metadata.variables !== undefined ? structuredClone(chat_metadata.variables) : undefined,
+                        projectedStateId: getProjectedChatStateId(chat_metadata),
+                        timedSnake: chat_metadata.timed_world_info !== undefined ? structuredClone(chat_metadata.timed_world_info) : undefined,
+                        timedCamel: chat_metadata.timedWorldInfo !== undefined ? structuredClone(chat_metadata.timedWorldInfo) : undefined,
+                    };
+                    clearMessageData(regenerateMessage);
+                    bumpChatStateMutationEpoch();
+                    try {
+                        await syncBranchStateProjectionForActiveSwipe(null, { throwOnError: true });
+                    } catch (error) {
+                        if (isSameActiveChatSession(regenerateGuard) && chat[mesId] === regenerateMessage) {
+                            regenerateMessage.swipe_id = regenerateSnapshot.swipe_id;
+                            regenerateMessage.extra = regenerateSnapshot.extra;
+                            regenerateMessage.gen_started = regenerateSnapshot.gen_started;
+                            regenerateMessage.gen_finished = regenerateSnapshot.gen_finished;
+                            restoreChatMetadataProjectionSnapshot({
+                                prevMetaVariables: regenerateSnapshot.metaVariables,
+                                prevProjectedStateId: regenerateSnapshot.projectedStateId,
+                                prevTimedSnake: regenerateSnapshot.timedSnake,
+                                prevTimedCamel: regenerateSnapshot.timedCamel,
+                            });
+                            bumpChatStateMutationEpoch();
+                            toastr.error(t`Failed to restore parent branch state before regenerating swipe: ${error?.message ?? error}`);
+                            await endSwipe(false, { skipSave: true });
+                        }
+                        return;
+                    }
+                    if (!isSameActiveChatSession(regenerateGuard) || chat[mesId] !== regenerateMessage) {
+                        return;
+                    }
                     let run_generate = true;
                     //Generate.
                     await animateSwipe(run_generate);
@@ -13302,6 +15330,12 @@ function initCharacterSearch() {
     eventSource.on(event_types.APP_READY, () => {
         const isVisible = accountStorage.getItem(storageKey) === 'true';
         showSearchForm(isVisible);
+        const helperApi = window.__tauritavernTavernHelper ?? window.__TAURITAVERN__?.api?.tavernHelper;
+        if (typeof helperApi?.subscribeEvents === 'function') {
+            const onWorldInfoUpdated = () => { void syncAuthoritativeGlobalWorldbooks({ allowEmptyOverride: true }); };
+            helperApi.subscribeEvents('WORLDINFO_UPDATED', onWorldInfoUpdated);
+            helperApi.subscribeEvents('worldinfo_updated', onWorldInfoUpdated);
+        }
     });
 }
 
@@ -13795,15 +15829,41 @@ jQuery(async function () {
 
         try {
             if (deleteFrom >= 0) {
+                const sessionGuard = captureChatSessionGuard();
                 const deletedMessages = chat.slice(deleteFrom);
-                for (let i = (chat.length - 1); i >= deleteFrom; i--) {
+                const prevMetaVariables = chat_metadata.variables !== undefined ? structuredClone(chat_metadata.variables) : undefined;
+                const prevProjectedStateId = getProjectedChatStateId(chat_metadata);
+                const prevTimedSnake = chat_metadata.timed_world_info !== undefined ? structuredClone(chat_metadata.timed_world_info) : undefined;
+                const prevTimedCamel = chat_metadata.timedWorldInfo !== undefined ? structuredClone(chat_metadata.timedWorldInfo) : undefined;
+                const prevTainted = chat_metadata.tainted;
+
+                chat.length = deleteFrom;
+                bumpChatStateMutationEpoch();
+                try {
+                    await syncBranchStateProjectionForActiveSwipe(null, { throwOnError: true });
+                } catch (error) {
+                    if (isSameActiveChatSession(sessionGuard)) {
+                        chat.push(...deletedMessages);
+                        restoreChatMetadataProjectionSnapshot({ prevMetaVariables, prevProjectedStateId, prevTimedSnake, prevTimedCamel });
+                        chat_metadata.tainted = prevTainted;
+                        bumpChatStateMutationEpoch();
+                        toastr.error(t`Failed to update branch state while deleting messages: ${error?.message ?? error}`);
+                    } else {
+                        console.warn('Skipped rollback for failed bulk delete after chat switch', error);
+                    }
+                    return;
+                }
+                if (!isSameActiveChatSession(sessionGuard)) {
+                    return;
+                }
+
+                for (let i = (deleteFrom + deletedMessages.length - 1); i >= deleteFrom; i--) {
                     deleteItemizedPromptForMessage(i);
                 }
-                chat.length = deleteFrom;
                 reconcileMountedChatSurface();
                 chat_metadata.tainted = true;
                 const saved = saveChatConditional();
-                void cleanupDeletedMessageStates(deletedMessages, saved);
+                void cleanupDeletedMessageStates(deletedMessages, saved, sessionGuard);
                 await saved;
                 setChatScrollTop(getChatScrollHeight());
                 await eventSource.emit(event_types.MESSAGE_DELETED, chat.length);

@@ -21,6 +21,7 @@ pub async fn list_group_chat_summaries(
 
     app_state
         .services
+        .library
         .group_chat_service
         .list_group_chat_summaries(chat_ids.as_deref(), include_metadata.unwrap_or(false))
         .await
@@ -40,6 +41,7 @@ pub async fn list_recent_group_chat_summaries(
 
     app_state
         .services
+        .library
         .group_chat_service
         .list_recent_group_chat_summaries(
             chat_ids.as_deref(),
@@ -63,6 +65,7 @@ pub async fn search_group_chats(
 
     app_state
         .services
+        .library
         .group_chat_service
         .search_group_chats(&query, chat_ids.as_deref())
         .await
@@ -78,6 +81,7 @@ pub async fn delete_group_chat(
 
     app_state
         .services
+        .library
         .group_chat_service
         .delete_group_chat(dto)
         .await
@@ -96,6 +100,7 @@ pub async fn rename_group_chat(
 
     app_state
         .services
+        .library
         .group_chat_service
         .rename_group_chat(dto)
         .await
@@ -113,6 +118,7 @@ pub async fn import_group_chat_payload(
 
     app_state
         .services
+        .library
         .group_chat_service
         .import_group_chat(dto)
         .await
@@ -128,6 +134,7 @@ pub async fn restore_group_chat_backup(
 
     app_state
         .services
+        .library
         .group_chat_service
         .restore_group_chat_backup(dto)
         .await

@@ -160,6 +160,7 @@ pub async fn download_remote_file(
     };
     let file = app_state
         .services
+        .library
         .content_service
         .download_external_file(&url, &download.path)
         .await?;

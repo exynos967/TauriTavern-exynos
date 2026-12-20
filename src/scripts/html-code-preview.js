@@ -273,6 +273,38 @@ function scheduleDefaultReplacement(container, shouldReplaceLastMessageByDefault
 }
 
 /**
+ * Resolves the stable character avatar stem (e.g. `Alice.png` -> `Alice`) for the
+ * active floor message or character chat, including group member messages.
+ *
+ * @param {any} stCtx
+ * @param {TauriTavernChatRef | undefined} chatRef
+ * @param {number} mesid
+ * @returns {string | undefined}
+ */
+function resolveStableCharacterId(stCtx, chatRef, mesid) {
+    const stripPng = (raw) => (typeof raw === 'string' && raw.trim() ? raw.trim().replace(/\.png$/i, '') : undefined);
+    const msg = Array.isArray(stCtx?.chat) ? stCtx.chat[mesid] : null;
+    if (stCtx?.groupId) {
+        const fromMsg = stripPng(msg?.original_avatar);
+        if (fromMsg) return fromMsg;
+        const msgName = typeof msg?.name === 'string' && msg.name.trim() ? msg.name.trim() : stCtx?.name2;
+        if (msgName && Array.isArray(stCtx?.characters)) {
+            const matched = stCtx.characters.find((c) => c && c.name === msgName && typeof c.avatar === 'string');
+            const fromMatched = stripPng(matched?.avatar);
+            if (fromMatched) return fromMatched;
+        }
+    }
+    const chIdx = Number(stCtx?.characterId);
+    const activeChar = Array.isArray(stCtx?.characters) && Number.isInteger(chIdx) ? stCtx.characters[chIdx] : null;
+    const fromActive = stripPng(activeChar?.avatar);
+    if (fromActive) return fromActive;
+    if (chatRef?.kind === 'character' && typeof chatRef.characterId === 'string' && chatRef.characterId.trim()) {
+        return chatRef.characterId.trim().replace(/\.png$/i, '');
+    }
+    return undefined;
+}
+
+/**
  * Builds the active chat context passed into the unified TavernHelper sandbox controller.
  * @param {number} mesid
  * @returns {TauriTavernHelperChatContext}
@@ -289,14 +321,20 @@ function resolveFloorChatContext(mesid) {
         && stCtx.chatCompletionSettings.preset_settings_openai.trim()
         ? stCtx.chatCompletionSettings.preset_settings_openai.trim()
         : undefined;
-    const rawSwipeId = stCtx?.chat?.[mesid]?.swipe_id;
+    const characterId = resolveStableCharacterId(stCtx, chatRef, mesid);
+    const msg = Array.isArray(stCtx?.chat) ? stCtx.chat[mesid] : null;
+    const characterName = (stCtx?.groupId && typeof msg?.name === 'string' && msg.name && !msg.is_user)
+        ? msg.name
+        : (typeof stCtx?.name2 === 'string' && stCtx.name2 ? stCtx.name2 : undefined);
+    const rawSwipeId = msg?.swipe_id;
     const swipeId = typeof rawSwipeId === 'number' && Number.isInteger(rawSwipeId) && rawSwipeId >= 0
         ? rawSwipeId
         : undefined;
     return {
         ...(chatRef ? { chatRef } : {}),
         ...(stableChatId ? { stableChatId } : {}),
-        ...(typeof stCtx?.name2 === 'string' && stCtx.name2 ? { characterName: stCtx.name2 } : {}),
+        ...(characterId ? { characterId } : {}),
+        ...(characterName ? { characterName } : {}),
         ...(typeof stCtx?.name1 === 'string' && stCtx.name1 ? { userName: stCtx.name1 } : {}),
         ...(presetName ? { presetName } : {}),
         messageId: mesid,
@@ -305,60 +343,355 @@ function resolveFloorChatContext(mesid) {
 }
 
 /**
+ * Collects a synchronous fallback Local Sync Mirror snapshot from active host state.
+ * @param {number} mesid
+ */
+function resolveFloorInitialMirror(mesid) {
+    const stCtx = /** @type {any} */ (globalThis.window)?.SillyTavern?.getContext?.();
+    const chat = Array.isArray(stCtx?.chat) ? stCtx.chat : [];
+    const lastMessageId = chat.length - 1;
+    const msg = chat[mesid];
+    const swipeId = typeof msg?.swipe_id === 'number' ? msg.swipe_id : 0;
+    const msgVars = msg?.swipe_info?.[swipeId]?.extra?.tauritavern?.messageVars
+        ?? msg?.extra?.tauritavern?.messageVars
+        ?? msg?.variables?.[swipeId]
+        ?? {};
+    const cleanMsgVars = msgVars && typeof msgVars === 'object' ? msgVars : {};
+    return {
+        revision: 0,
+        messageId: mesid,
+        lastMessageId,
+        swipeId,
+        variables: {
+            global: stCtx?.extensionSettings?.variables?.global && typeof stCtx.extensionSettings.variables.global === 'object'
+                ? stCtx.extensionSettings.variables.global
+                : {},
+            preset: {},
+            character: {},
+            chat: stCtx?.chatMetadata?.variables && typeof stCtx.chatMetadata.variables === 'object'
+                ? stCtx.chatMetadata.variables
+                : {},
+            message: cleanMsgVars,
+            latestMessage: cleanMsgVars,
+            messageById: { [String(mesid)]: cleanMsgVars },
+            script: {},
+            extension: {},
+        },
+        worldbooks: {
+            names: [],
+            globalNames: [],
+            charBooks: { primary: null, additional: [] },
+            chatBookName: null,
+        },
+    };
+}
+
+/**
+ * Projects a complete backend `getContextSnapshot` DTO into a fully hydrated
+ * pre-execution Local Sync Mirror so synchronous `getVariables()` never returns a Promise.
+ *
+ * @param {Record<string, any> | null} snapshot
+ * @param {Record<string, any>} fallbackMirror
+ * @param {number} mesid
+ */
+function buildMirrorFromContextSnapshot(snapshot, fallbackMirror, mesid) {
+    if (!snapshot || typeof snapshot !== 'object') {
+        return fallbackMirror;
+    }
+    const baseVars = fallbackMirror.variables && typeof fallbackMirror.variables === 'object'
+        ? fallbackMirror.variables
+        : {};
+    const messageId = typeof snapshot.messageId === 'number' ? snapshot.messageId : mesid;
+    const lastMessageId = typeof snapshot.lastMessageId === 'number'
+        ? snapshot.lastMessageId
+        : (typeof fallbackMirror.lastMessageId === 'number' ? fallbackMirror.lastMessageId : mesid);
+    const messageVars = snapshot.messageVariables && typeof snapshot.messageVariables === 'object'
+        ? snapshot.messageVariables
+        : (baseVars.message ?? {});
+    const latestMessageVars = snapshot.latestMessageVariables && typeof snapshot.latestMessageVariables === 'object'
+        ? snapshot.latestMessageVariables
+        : messageVars;
+    const messageById = {
+        ...(baseVars.messageById && typeof baseVars.messageById === 'object' ? baseVars.messageById : {}),
+        [String(messageId)]: messageVars,
+        ...(lastMessageId >= 0 ? { [String(lastMessageId)]: latestMessageVars } : {}),
+        latest: latestMessageVars,
+    };
+    const swipeId = typeof snapshot.swipeId === 'number'
+        ? snapshot.swipeId
+        : (typeof fallbackMirror.swipeId === 'number' ? fallbackMirror.swipeId : undefined);
+    const latestSwipeId = typeof snapshot.latestSwipeId === 'number'
+        ? snapshot.latestSwipeId
+        : swipeId;
+    return {
+        revision: typeof snapshot.revision === 'number' ? snapshot.revision : (fallbackMirror.revision ?? 0),
+        messageId,
+        lastMessageId,
+        ...(swipeId !== undefined ? { swipeId } : {}),
+        ...(latestSwipeId !== undefined ? { latestSwipeId } : {}),
+        ...(typeof snapshot.characterStorageId === 'string' && snapshot.characterStorageId
+            ? { characterId: snapshot.characterStorageId }
+            : {}),
+        variables: {
+            global: snapshot.globalVariables && typeof snapshot.globalVariables === 'object' ? snapshot.globalVariables : (baseVars.global ?? {}),
+            preset: snapshot.presetVariables && typeof snapshot.presetVariables === 'object' ? snapshot.presetVariables : {},
+            character: snapshot.characterVariables && typeof snapshot.characterVariables === 'object' ? snapshot.characterVariables : {},
+            chat: snapshot.variables && typeof snapshot.variables === 'object' ? snapshot.variables : (baseVars.chat ?? {}),
+            message: messageVars,
+            latestMessage: latestMessageVars,
+            messageById,
+            script: {},
+            extension: {},
+        },
+        worldbooks: {
+            names: Array.isArray(snapshot.worldbookNames) ? snapshot.worldbookNames : [],
+            globalNames: Array.isArray(snapshot.globalWorldbookNames) ? snapshot.globalWorldbookNames : [],
+            charBooks: snapshot.charWorldbooks && typeof snapshot.charWorldbooks === 'object'
+                ? snapshot.charWorldbooks
+                : { primary: null, additional: [] },
+            chatBookName: snapshot.chatWorldbookName ?? null,
+        },
+    };
+}
+
+/**
+ * Manages a real host-DOM declarative overlay container (modal/fullscreen/sidebar backdrop
+ * and close header) wrapping `frameWrap` in-place so the sandboxed iframe never reloads
+ * and remains strictly isolated.
+ *
+ * @param {HTMLElement} container
+ * @param {HTMLElement} panelEl
+ * @param {HTMLElement} frameWrap
+ */
+function createPreviewOverlayHost(container, panelEl, frameWrap) {
+    /** @type {HTMLButtonElement | null} */
+    let backdropBtn = null;
+    /** @type {HTMLDivElement | null} */
+    let headerEl = null;
+    let savedContainerStyle = '';
+    let savedPanelStyle = '';
+    let savedFrameHeight = '';
+    let activeMode = null;
+
+    const toCssSize = (value, fallback) => {
+        if (typeof value === 'number' && Number.isFinite(value) && value > 0) return `${value}px`;
+        if (typeof value === 'string' && value.trim()) return value.trim();
+        return fallback;
+    };
+
+    const onKeyDown = (event) => {
+        if (event.key === 'Escape' && activeMode) {
+            event.preventDefault();
+            close();
+        }
+    };
+
+    function close() {
+        if (!activeMode) return;
+        activeMode = null;
+        window.removeEventListener('keydown', onKeyDown);
+        backdropBtn?.remove();
+        backdropBtn = null;
+        headerEl?.remove();
+        headerEl = null;
+        delete container.dataset.ttOverlayMode;
+        panelEl.removeAttribute('role');
+        panelEl.removeAttribute('aria-modal');
+        panelEl.removeAttribute('aria-label');
+        container.style.cssText = savedContainerStyle;
+        panelEl.style.cssText = savedPanelStyle;
+        frameWrap.style.height = savedFrameHeight || `${PREVIEW_HEIGHT_FALLBACK}px`;
+        frameWrap.style.flex = '';
+        frameWrap.style.minHeight = '';
+    }
+
+    /** @param {{ mode: 'sidebar' | 'floating' | 'fullscreen' | 'closed'; title?: string; width?: string | number; height?: string | number }} req */
+    function open(req) {
+        if (!req || req.mode === 'closed') {
+            close();
+            return;
+        }
+        if (!activeMode) {
+            savedContainerStyle = container.style.cssText;
+            savedPanelStyle = panelEl.style.cssText;
+            savedFrameHeight = frameWrap.style.height;
+            window.addEventListener('keydown', onKeyDown);
+        }
+        activeMode = req.mode;
+        container.dataset.ttOverlayMode = req.mode;
+        container.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;'
+            + 'background:rgba(0,0,0,0.62);padding:16px;box-sizing:border-box;margin:0;';
+
+        if (!backdropBtn) {
+            backdropBtn = document.createElement('button');
+            backdropBtn.type = 'button';
+            backdropBtn.className = 'tt-th-overlay-backdrop';
+            backdropBtn.setAttribute('aria-label', 'Close overlay');
+            backdropBtn.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;border:0;padding:0;margin:0;background:transparent;cursor:default;';
+            backdropBtn.addEventListener('click', close);
+            container.prepend(backdropBtn);
+        }
+
+        const panelWidth = req.mode === 'fullscreen'
+            ? '100%'
+            : req.mode === 'sidebar'
+                ? toCssSize(req.width, 'min(420px, 92vw)')
+                : toCssSize(req.width, 'min(860px, 92vw)');
+        const panelHeight = req.mode === 'fullscreen' || req.mode === 'sidebar'
+            ? toCssSize(req.height, '100%')
+            : toCssSize(req.height, 'min(720px, 85vh)');
+        panelEl.setAttribute('role', 'dialog');
+        panelEl.setAttribute('aria-modal', 'true');
+        panelEl.setAttribute('aria-label', req.title || 'TavernHelper overlay');
+        panelEl.style.cssText = `position:relative;z-index:1;display:flex;flex-direction:column;`
+            + `width:${panelWidth};height:${panelHeight};max-width:100%;max-height:100%;`
+            + `${req.mode === 'sidebar' ? 'margin-left:auto;' : ''}`
+            + `background:var(--SmartThemeBlurTintColor,#18181c);border:1px solid rgba(255,255,255,0.16);`
+            + `border-radius:${req.mode === 'fullscreen' ? '4px' : '10px'};overflow:hidden;`
+            + 'box-shadow:0 20px 60px rgba(0,0,0,0.5);';
+
+        if (!headerEl) {
+            headerEl = document.createElement('div');
+            headerEl.className = 'tt-th-overlay-header';
+            headerEl.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;'
+                + 'border-bottom:1px solid rgba(255,255,255,0.14);background:var(--SmartThemeBlurTintColor,rgba(24,24,28,0.96));'
+                + 'color:var(--SmartThemeBodyColor,#f4f4f5);font-size:13px;font-weight:600;flex-shrink:0;';
+            const titleSpan = document.createElement('span');
+            titleSpan.className = 'tt-th-overlay-title';
+            const closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.className = 'tt-th-overlay-close';
+            closeBtn.setAttribute('aria-label', 'Close overlay');
+            closeBtn.textContent = '×';
+            closeBtn.style.cssText = 'border:1px solid rgba(255,255,255,0.2);border-radius:4px;background:transparent;color:inherit;cursor:pointer;padding:2px 8px;font-size:14px;line-height:1.2;';
+            closeBtn.addEventListener('click', close);
+            headerEl.append(titleSpan, closeBtn);
+            panelEl.prepend(headerEl);
+        }
+        const titleNode = headerEl.querySelector('.tt-th-overlay-title');
+        if (titleNode) titleNode.textContent = req.title || 'Overlay';
+
+        frameWrap.style.flex = '1 1 auto';
+        frameWrap.style.minHeight = '0';
+        frameWrap.style.height = '100%';
+    }
+
+    return { open, close };
+}
+
+/**
  * Creates an interactive preview container backed by the unified TavernHelper sandbox runtime.
+ * Pre-hydrates `initialMirror` from authoritative `getContextSnapshot(context)` BEFORE mounting
+ * the iframe so synchronous `getVariables()` never returns a Promise in production.
+ *
  * @param {string} sourceCode
  * @param {number} mesid
- * @returns {{ container: HTMLDivElement; sandbox: ReturnType<typeof mountTavernHelperSandbox> }}
+ * @returns {{ container: HTMLDivElement; dispose: () => void }}
  */
 function createPreviewContainer(sourceCode, mesid) {
     const container = document.createElement('div');
     container.className = PREVIEW_CONTAINER_CLASS;
     container.addEventListener('click', (event) => event.stopPropagation());
 
+    const panelEl = document.createElement('div');
+    panelEl.className = 'tt-th-sandbox-panel';
+
     const frameWrap = document.createElement('div');
     frameWrap.className = PREVIEW_FRAME_WRAP_CLASS;
     frameWrap.style.height = `${PREVIEW_HEIGHT_FALLBACK}px`;
 
+    const overlayHost = createPreviewOverlayHost(container, panelEl, frameWrap);
+    const toggleButton = createPreviewToggleButton(container);
+    panelEl.append(frameWrap);
+    container.append(panelEl, toggleButton);
+
     /** @type {ReturnType<typeof mountTavernHelperSandbox> | null} */
     let sandbox = null;
-    try {
-        sandbox = mountTavernHelperSandbox({
+    let disposed = false;
+
+    const context = resolveFloorChatContext(mesid);
+    const fallbackMirror = resolveFloorInitialMirror(mesid);
+    const bridge = globalThis.window?.__tauritavernTavernHelper
+        ?? globalThis.window?.__TAURITAVERN__?.api?.tavernHelper
+        ?? null;
+
+    /** @param {Record<string, any> | null} snapshot */
+    const mountWithSnapshot = (snapshot) => {
+        if (disposed || !container.isConnected) {
+            return;
+        }
+        const initialMirror = buildMirrorFromContextSnapshot(snapshot, fallbackMirror, mesid);
+        const initialContext = snapshot && typeof snapshot === 'object' ? snapshot : undefined;
+        sandbox = mountTavernHelperSandbox(/** @type {any} */ ({
             container: frameWrap,
             html: sourceCode,
-            context: resolveFloorChatContext(mesid),
+            context,
+            getContext: () => resolveFloorChatContext(mesid),
+            bridge,
+            ...(initialContext ? { initialContext } : {}),
+            initialMirror,
             minHeight: PREVIEW_HEIGHT_FALLBACK,
             iframeClassName: PREVIEW_FRAME_CLASS,
+            onOverlayRequest: (req) => overlayHost.open(req),
+            onOverlayClose: () => overlayHost.close(),
+            onOverlaySlotChange: (req) => {
+                if (req.mode === 'closed') overlayHost.close();
+                else overlayHost.open(req);
+            },
             onHeightChange: (nextHeight) => {
+                if (container.dataset.ttOverlayMode) return;
                 const nextPx = `${Math.max(PREVIEW_HEIGHT_FALLBACK, nextHeight)}px`;
                 if (frameWrap.style.height !== nextPx) {
                     frameWrap.style.height = nextPx;
                 }
             },
-        });
-        const toggleButton = createPreviewToggleButton(container);
-        container.append(frameWrap, toggleButton);
-        return { container, sandbox };
-    } catch (error) {
-        sandbox?.dispose();
-        previewExpansionStates.delete(container);
-        throw error;
-    }
+        }));
+    };
+
+    const hydrateAndMount = () => {
+        if (typeof bridge?.getContextSnapshot === 'function') {
+            void bridge.getContextSnapshot(context)
+                .then(
+                    (snapshot) => mountWithSnapshot(snapshot),
+                    (error) => {
+                        console.warn('[HtmlCodePreview] Failed to pre-hydrate context snapshot; falling back to host mirror:', error);
+                        mountWithSnapshot(null);
+                    },
+                );
+        } else {
+            mountWithSnapshot(null);
+        }
+    };
+
+    return {
+        container,
+        start: hydrateAndMount,
+        dispose() {
+            if (disposed) return;
+            disposed = true;
+            overlayHost.close();
+            sandbox?.dispose();
+            sandbox = null;
+        },
+    };
 }
 
 /** @param {HTMLElement} preBlock @param {number} mesid @param {() => boolean} shouldReplaceLastMessageByDefault */
 function activatePreview(preBlock, mesid, shouldReplaceLastMessageByDefault) {
     const codeBlock = preBlock.querySelector('code');
     const sourceCode = codeBlock?.textContent ?? '';
-    const { container, sandbox } = createPreviewContainer(sourceCode, mesid);
+    const preview = createPreviewContainer(sourceCode, mesid);
+    const { container } = preview;
     const sourceWasHidden = preBlock.hidden === true;
     let cancelDefaultReplacement = () => {};
     try {
         preBlock.before(container);
         preBlock.hidden = true;
+        preview.start();
         cancelDefaultReplacement = scheduleDefaultReplacement(container, shouldReplaceLastMessageByDefault);
     } catch (error) {
         cancelDefaultReplacement();
-        sandbox.dispose();
+        preview.dispose();
         container.remove();
         preBlock.hidden = sourceWasHidden;
         throw error;
@@ -372,7 +705,7 @@ function activatePreview(preBlock, mesid, shouldReplaceLastMessageByDefault) {
         disposed = true;
         cancelDefaultReplacement();
         collapseExpandedPreview(container);
-        sandbox.dispose();
+        preview.dispose();
         container.remove();
         preBlock.hidden = sourceWasHidden;
         previewExpansionStates.delete(container);

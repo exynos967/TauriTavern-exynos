@@ -54,6 +54,7 @@ pub mod regex_service;
 mod request_cancellation;
 pub mod runtime_paths_service;
 pub mod safe_mode_service;
+pub mod script_service;
 pub mod searxng_search_service;
 pub mod secret_service;
 mod selected_secret;

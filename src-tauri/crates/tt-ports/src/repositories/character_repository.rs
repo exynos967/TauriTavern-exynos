@@ -66,6 +66,32 @@ pub trait CharacterRepository: Send + Sync {
     /// Rename a character
     async fn rename(&self, old_name: &str, new_name: &str) -> Result<Character, DomainError>;
 
+    /// Resolve the actual storage stem that `rename(old_name, new_name)` will target (including
+    /// any collision auto-suffix like `Bob1`), so callers can lock the exact target owner before
+    /// executing the rename (P2-R8-01).
+    async fn resolve_rename_target_stem(
+        &self,
+        requested_name: &str,
+    ) -> Result<String, DomainError> {
+        let trimmed = requested_name.trim();
+        let stem = trimmed
+            .strip_suffix(".png")
+            .or_else(|| trimmed.strip_suffix(".PNG"))
+            .unwrap_or(trimmed);
+        Ok(stem.to_string())
+    }
+
+    /// Rename a character strictly into `exact_target_stem`, failing with `Conflict` if the target
+    /// stem became occupied before commit instead of silently drifting to another suffix (P2-R8-01).
+    async fn rename_to_exact_stem(
+        &self,
+        old_name: &str,
+        new_display_name: &str,
+        _exact_target_stem: &str,
+    ) -> Result<Character, DomainError> {
+        self.rename(old_name, new_display_name).await
+    }
+
     /// Duplicate a character card file from the stored source PNG bytes.
     async fn duplicate(&self, name: &str) -> Result<Character, DomainError>;
 

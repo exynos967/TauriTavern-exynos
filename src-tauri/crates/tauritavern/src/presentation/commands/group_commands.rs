@@ -24,7 +24,7 @@ pub async fn group_handle(
     request: GroupRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let service = &app_state.services.group_service;
+    let service = &app_state.services.library.group_service;
     match request {
         GroupRequest::GetAll => {
             run_json_command(

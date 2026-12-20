@@ -23,7 +23,7 @@ pub fn get_generation_notification_state(
 ) -> GenerationNotificationStateDto {
     log_command("get_generation_notification_state");
 
-    let runtime = &app_state.services.generation_runtime;
+    let runtime = &app_state.services.runtime.generation_runtime;
     GenerationNotificationStateDto {
         enabled: runtime.notifications_enabled(),
         background_shows_progress_ui: runtime.background_shows_progress_ui(),
@@ -40,6 +40,7 @@ pub async fn read_generation_stream(
 
     app_state
         .services
+        .runtime
         .generation_runtime
         .read_stream(&stream_id, after_seq)
         .await
@@ -49,30 +50,44 @@ pub async fn read_generation_stream(
 #[tauri::command]
 pub async fn close_generation_stream(
     stream_id: String,
+    discard_pending: Option<bool>,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
+) -> Result<bool, CommandError> {
     let stream_id = normalize_request_id(&stream_id)?;
     log_command(format!("close_generation_stream {}", stream_id));
 
-    app_state
+    let cancelled_compile = if discard_pending.unwrap_or(true) {
+        app_state
+            .services
+            .runtime
+            .tavern_helper_service
+            .unregister_external_stream(&stream_id);
+        super::native_shell::cancel_pending_or_inflight_compiled_stream(&stream_id)
+    } else {
+        false
+    };
+
+    let closed = app_state
         .services
+        .runtime
         .generation_runtime
         .close_stream(&stream_id)
         .await;
-    Ok(())
+    Ok(closed || cancelled_compile)
 }
 
 #[tauri::command]
 pub fn cancel_generation(
     request_id: String,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
+) -> Result<bool, CommandError> {
     let request_id = normalize_request_id(&request_id)?;
     log_command(format!("cancel_generation {}", request_id));
 
-    app_state
+    let cancelled = app_state
         .services
+        .runtime
         .generation_runtime
         .cancel_request(&request_id);
-    Ok(())
+    Ok(cancelled)
 }

@@ -1,0 +1,178 @@
+//! DeepSeek on AWS Bedrock.
+//!
+//! Bedrock hosts two DeepSeek schemas, switched by model id:
+//!
+//! 1. **Text-completion (DeepSeek-R1)** — `prompt`-based with the R1
+//!    instruction template
+//!    `<｜begin▁of▁sentence｜><｜User｜>{user}<｜Assistant｜><think>\n`.
+//!    Request: `{ "prompt": "...", "max_tokens": N, "temperature": ..., "top_p": ..., "stop": [...] }`
+//!    Response: `{ "choices": [{ "text": "...", "stop_reason": "stop"|"length" }] }`
+//!    Stream chunk (per EventStream frame): `{ "choices": [{ "text": "...", "stop_reason": null|"stop" }] }`.
+//!
+//! 2. **Chat-completion (DeepSeek-V3.1 / V3.2)** — OpenAI-style `messages`.
+//!    Request: `{ "messages": [{"role","content"}], "max_tokens": N, "temperature": ..., "top_p": ... }`
+//!    The Bedrock model card examples (V3.1, V3.2) only show the request and
+//!    use `json.loads(response['body'].read())` to inspect the response — they
+//!    do not pin the shape. The infrastructure layer's
+//!    `deepseek_response_to_claude_shape` probes both `choices[].text` and
+//!    `choices[].message.content` defensively.
+//!
+//! Dispatch is driven by the Bedrock model id: anything containing `r1` is
+//! the reasoning model and takes the text-completion path with the R1
+//! template; everything else (`v3`, `v3-1`, `v3.2`, ...) uses the
+//! chat-completion path.
+
+use serde_json::{Map, Value};
+
+use super::shared::{
+    BEDROCK_INVOKE_SUFFIX, FlatMessage, flatten_openai_messages, insert_array,
+    insert_standard_sampling, passthrough_chat_messages,
+};
+use tt_domain::errors::DomainError;
+use tt_domain::models::bedrock_model::is_deepseek_text_completion_model;
+
+pub(super) fn build(
+    payload: Map<String, Value>,
+    model_id: &str,
+) -> Result<(String, Value), DomainError> {
+    let endpoint_path = format!("/model/{model_id}/{BEDROCK_INVOKE_SUFFIX}");
+
+    let mut body = Map::new();
+    if is_text_completion(model_id) {
+        let (system_text, conversation) = flatten_openai_messages(payload.get("messages"))?;
+        let prompt = format_r1_prompt(system_text.as_deref(), &conversation);
+        body.insert("prompt".to_string(), Value::String(prompt));
+        insert_standard_sampling(&mut body, &payload, "max_tokens");
+        insert_array(&mut body, &payload, "stop", "stop");
+    } else {
+        let messages = passthrough_chat_messages(payload.get("messages"))?;
+        body.insert("messages".to_string(), Value::Array(messages));
+        insert_standard_sampling(&mut body, &payload, "max_tokens");
+    }
+
+    Ok((endpoint_path, Value::Object(body)))
+}
+
+pub(super) fn is_text_completion(model_id: &str) -> bool {
+    is_deepseek_text_completion_model(model_id)
+}
+
+/// Render a flat (system, [turns]) conversation in the DeepSeek-R1 instruction
+/// template per the Bedrock `model-parameters-deepseek.md` example:
+///
+/// ```text
+/// <｜begin▁of▁sentence｜>{system}<｜User｜>{user}<｜Assistant｜><think>\n
+/// ```
+///
+/// Multi-turn history is rendered by alternating
+/// `<｜User｜>...<｜Assistant｜>...<｜end▁of▁sentence｜>` blocks and ending the
+/// prompt with `<｜Assistant｜><think>\n` so R1 starts its reasoning trace
+/// immediately. Unicode characters (`｜` `▁`) match the model card verbatim.
+pub(super) fn format_r1_prompt(system: Option<&str>, turns: &[FlatMessage]) -> String {
+    let mut prompt = String::from("<｜begin▁of▁sentence｜>");
+    if let Some(text) = system.map(str::trim).filter(|value| !value.is_empty()) {
+        prompt.push_str(text);
+    }
+
+    let mut iter = turns.iter().peekable();
+    while let Some(turn) = iter.next() {
+        if turn.role == "assistant" {
+            prompt.push_str("<｜Assistant｜>");
+            prompt.push_str(&turn.text);
+            prompt.push_str("<｜end▁of▁sentence｜>");
+            continue;
+        }
+
+        prompt.push_str("<｜User｜>");
+        prompt.push_str(&turn.text);
+
+        if let Some(next) = iter.peek()
+            && next.role == "assistant"
+        {
+            let assistant = iter.next().expect("peek confirmed Some");
+            prompt.push_str("<｜Assistant｜>");
+            prompt.push_str(&assistant.text);
+            prompt.push_str("<｜end▁of▁sentence｜>");
+        }
+    }
+
+    prompt.push_str("<｜Assistant｜><think>\n");
+    prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::super::build;
+
+    #[test]
+    fn build_deepseek_r1_emits_text_completion_with_reasoning_template() {
+        let payload = json!({
+            "chat_completion_source": "aws_bedrock",
+            "model": "us.deepseek.r1-v1:0",
+            "messages": [
+                { "role": "system", "content": "answer concisely" },
+                { "role": "user", "content": "hi" }
+            ],
+            "max_tokens": 256,
+            "temperature": 0.4,
+            "top_p": 0.95,
+            "stop": ["###"],
+            "stream": true,
+        })
+        .as_object()
+        .cloned()
+        .expect("payload should be object");
+
+        let (endpoint, body) = build(payload).expect("deepseek r1 build must succeed");
+
+        assert_eq!(endpoint, "/model/us.deepseek.r1-v1:0/invoke");
+        assert_eq!(
+            body.get("messages"),
+            None,
+            "text-completion path must not surface OpenAI messages array",
+        );
+        let prompt = body
+            .get("prompt")
+            .and_then(Value::as_str)
+            .expect("prompt must be populated");
+        assert!(prompt.starts_with("<｜begin▁of▁sentence｜>answer concisely<｜User｜>hi"));
+        assert!(prompt.ends_with("<｜Assistant｜><think>\n"));
+
+        assert_eq!(body.get("max_tokens"), Some(&json!(256)));
+        assert_eq!(body.get("temperature"), Some(&json!(0.4)));
+        assert_eq!(body.get("top_p"), Some(&json!(0.95)));
+        assert_eq!(body.get("stop"), Some(&json!(["###"])));
+    }
+
+    #[test]
+    fn build_deepseek_v3_chat_emits_openai_style_messages_body() {
+        let payload = json!({
+            "chat_completion_source": "aws_bedrock",
+            "model": "deepseek.v3-v1:0",
+            "messages": [
+                { "role": "user", "content": "ping" }
+            ],
+            "max_tokens": 128,
+            "temperature": 0.2,
+        })
+        .as_object()
+        .cloned()
+        .expect("payload should be object");
+
+        let (endpoint, body) = build(payload).expect("deepseek v3 build must succeed");
+
+        assert_eq!(endpoint, "/model/deepseek.v3-v1:0/invoke");
+        assert_eq!(body.get("prompt"), None);
+        let messages = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .expect("messages must be array");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "ping");
+        assert_eq!(body.get("max_tokens"), Some(&json!(128)));
+        assert_eq!(body.get("temperature"), Some(&json!(0.2)));
+    }
+}

@@ -1,5 +1,6 @@
-//! What differs between text completion backends. Parameter names and stream parsing belong to the
-//! page.
+//! Active text completion backend adapters (Ollama, llama.cpp, vLLM, and OpenAI-compatible
+//! endpoints). Legacy 2023 backends (Ooba, Aphrodite, TabbyAPI, KoboldCpp, HuggingFace TGI,
+//! InfermaticAI, DreamGen) are explicitly rejected with a clear retirement error.
 
 use serde_json::{Map, Value, json};
 
@@ -76,29 +77,6 @@ const VLLM_KEYS: &[&str] = &[
     "guided_whitespace_pattern",
 ];
 
-const INFERMATICAI_KEYS: &[&str] = &[
-    "model",
-    "prompt",
-    "max_tokens",
-    "temperature",
-    "top_p",
-    "top_k",
-    "repetition_penalty",
-    "stream",
-    "stop",
-    "presence_penalty",
-    "frequency_penalty",
-    "min_p",
-    "seed",
-    "ignore_eos",
-    "n",
-    "best_of",
-    "min_tokens",
-    "spaces_between_special_tokens",
-    "skip_special_tokens",
-    "logprobs",
-];
-
 /// https://docs.together.ai/reference/completions
 const TOGETHERAI_KEYS: &[&str] = &[
     "model",
@@ -138,42 +116,44 @@ const OPENROUTER_KEYS: &[&str] = &[
     "include_reasoning",
 ];
 
+pub(super) fn ensure_supported(api_type: TextCompletionType) -> Result<(), ApplicationError> {
+    match api_type {
+        TextCompletionType::Ollama
+        | TextCompletionType::LlamaCpp
+        | TextCompletionType::Vllm
+        | TextCompletionType::Generic
+        | TextCompletionType::Featherless
+        | TextCompletionType::OpenRouter
+        | TextCompletionType::TogetherAi => Ok(()),
+        TextCompletionType::Ooba
+        | TextCompletionType::Aphrodite
+        | TextCompletionType::Tabby
+        | TextCompletionType::KoboldCpp
+        | TextCompletionType::HuggingFace
+        | TextCompletionType::InfermaticAi
+        | TextCompletionType::DreamGen => Err(ApplicationError::ValidationError(format!(
+            "Legacy text completion backend `{}` has been retired; use Ollama, llama.cpp, vLLM, or OpenAI-compatible endpoints.",
+            api_type.display_name()
+        ))),
+    }
+}
+
 pub(super) fn built_in_base_url(api_type: TextCompletionType) -> Option<&'static str> {
     match api_type {
         TextCompletionType::Featherless => Some("https://api.featherless.ai"),
         TextCompletionType::OpenRouter => Some("https://openrouter.ai/api"),
-        TextCompletionType::InfermaticAi => Some("https://api.totalgpt.ai"),
-        TextCompletionType::DreamGen => Some("https://dreamgen.com"),
         TextCompletionType::TogetherAi => Some("https://api.together.ai"),
-        TextCompletionType::Ooba
-        | TextCompletionType::Vllm
-        | TextCompletionType::Aphrodite
-        | TextCompletionType::Tabby
-        | TextCompletionType::KoboldCpp
-        | TextCompletionType::LlamaCpp
-        | TextCompletionType::Ollama
-        | TextCompletionType::HuggingFace
-        | TextCompletionType::Generic => None,
+        _ => None,
     }
 }
 
 pub(super) fn models_path(api_type: TextCompletionType) -> &'static str {
     match api_type {
-        TextCompletionType::Tabby => "/v1/model/list",
         TextCompletionType::Ollama => "/api/tags",
-        TextCompletionType::HuggingFace => "/info",
         // Without `all`, Featherless lists only the trending or pinned models.
         TextCompletionType::Featherless => "/v1/models?all=true",
         TextCompletionType::OpenRouter => "/v1/models?endpoints=/api/v1/completions",
-        TextCompletionType::DreamGen => "/api/openai/v1/models",
-        TextCompletionType::Ooba
-        | TextCompletionType::Vllm
-        | TextCompletionType::Aphrodite
-        | TextCompletionType::KoboldCpp
-        | TextCompletionType::LlamaCpp
-        | TextCompletionType::Generic
-        | TextCompletionType::InfermaticAi
-        | TextCompletionType::TogetherAi => "/v1/models",
+        _ => "/v1/models",
     }
 }
 
@@ -181,76 +161,26 @@ pub(super) fn generate_path(api_type: TextCompletionType) -> &'static str {
     match api_type {
         TextCompletionType::LlamaCpp => "/completion",
         TextCompletionType::Ollama => "/api/generate",
-        TextCompletionType::DreamGen => "/api/openai/v1/completions",
-        TextCompletionType::Ooba
-        | TextCompletionType::Vllm
-        | TextCompletionType::Aphrodite
-        | TextCompletionType::Tabby
-        | TextCompletionType::KoboldCpp
-        | TextCompletionType::HuggingFace
-        | TextCompletionType::Generic
-        | TextCompletionType::Featherless
-        | TextCompletionType::OpenRouter
-        | TextCompletionType::InfermaticAi
-        | TextCompletionType::TogetherAi => "/v1/completions",
+        _ => "/v1/completions",
     }
 }
 
 pub(super) fn stream_format(api_type: TextCompletionType) -> TextCompletionStreamFormat {
     match api_type {
         TextCompletionType::Ollama => TextCompletionStreamFormat::OllamaNdjson,
-        TextCompletionType::Ooba
-        | TextCompletionType::Vllm
-        | TextCompletionType::Aphrodite
-        | TextCompletionType::Tabby
-        | TextCompletionType::KoboldCpp
-        | TextCompletionType::LlamaCpp
-        | TextCompletionType::HuggingFace
-        | TextCompletionType::Generic
-        | TextCompletionType::Featherless
-        | TextCompletionType::OpenRouter
-        | TextCompletionType::InfermaticAi
-        | TextCompletionType::DreamGen
-        | TextCompletionType::TogetherAi => TextCompletionStreamFormat::Sse,
-    }
-}
-
-/// KoboldCpp finishes a generation whose connection closed unless it is told to stop.
-pub(super) fn abort_path(api_type: TextCompletionType) -> Option<&'static str> {
-    match api_type {
-        TextCompletionType::KoboldCpp => Some("/api/extra/abort"),
-        TextCompletionType::Ooba
-        | TextCompletionType::Vllm
-        | TextCompletionType::Aphrodite
-        | TextCompletionType::Tabby
-        | TextCompletionType::LlamaCpp
-        | TextCompletionType::Ollama
-        | TextCompletionType::HuggingFace
-        | TextCompletionType::Generic
-        | TextCompletionType::Featherless
-        | TextCompletionType::OpenRouter
-        | TextCompletionType::InfermaticAi
-        | TextCompletionType::DreamGen
-        | TextCompletionType::TogetherAi => None,
+        _ => TextCompletionStreamFormat::Sse,
     }
 }
 
 pub(super) fn secret_key(api_type: TextCompletionType) -> Option<&'static str> {
     match api_type {
-        TextCompletionType::Ooba => Some(SecretKeys::OOBA),
         TextCompletionType::Vllm => Some(SecretKeys::VLLM),
-        TextCompletionType::Aphrodite => Some(SecretKeys::APHRODITE),
-        TextCompletionType::Tabby => Some(SecretKeys::TABBY),
-        TextCompletionType::KoboldCpp => Some(SecretKeys::KOBOLDCPP),
         TextCompletionType::LlamaCpp => Some(SecretKeys::LLAMACPP),
-        TextCompletionType::HuggingFace => Some(SecretKeys::HUGGINGFACE),
         TextCompletionType::Generic => Some(SecretKeys::GENERIC),
         TextCompletionType::Featherless => Some(SecretKeys::FEATHERLESS),
         TextCompletionType::OpenRouter => Some(SecretKeys::OPENROUTER),
-        TextCompletionType::InfermaticAi => Some(SecretKeys::INFERMATICAI),
-        TextCompletionType::DreamGen => Some(SecretKeys::DREAMGEN),
         TextCompletionType::TogetherAi => Some(SecretKeys::TOGETHERAI),
-        TextCompletionType::Ollama => None,
+        _ => None,
     }
 }
 
@@ -263,43 +193,12 @@ pub(super) fn headers(
         TextCompletionType::Featherless => client_attribution::headers()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .into(),
-        TextCompletionType::Ooba
-        | TextCompletionType::Vllm
-        | TextCompletionType::Aphrodite
-        | TextCompletionType::Tabby
-        | TextCompletionType::KoboldCpp
-        | TextCompletionType::LlamaCpp
-        | TextCompletionType::Ollama
-        | TextCompletionType::HuggingFace
-        | TextCompletionType::Generic
-        | TextCompletionType::InfermaticAi
-        | TextCompletionType::DreamGen
-        | TextCompletionType::TogetherAi => Vec::new(),
+        _ => Vec::new(),
     };
-    let Some(api_key) = api_key else {
-        return headers;
-    };
-
-    let bearer = ("Authorization".to_string(), format!("Bearer {api_key}"));
-    match api_type {
-        TextCompletionType::Aphrodite => {
-            headers.extend([("X-API-KEY".to_string(), api_key.to_string()), bearer]);
-        }
-        TextCompletionType::Tabby => {
-            headers.extend([("x-api-key".to_string(), api_key.to_string()), bearer]);
-        }
-        TextCompletionType::Ollama => {}
-        TextCompletionType::Ooba
-        | TextCompletionType::Vllm
-        | TextCompletionType::KoboldCpp
-        | TextCompletionType::LlamaCpp
-        | TextCompletionType::HuggingFace
-        | TextCompletionType::Generic
-        | TextCompletionType::Featherless
-        | TextCompletionType::OpenRouter
-        | TextCompletionType::InfermaticAi
-        | TextCompletionType::DreamGen
-        | TextCompletionType::TogetherAi => headers.push(bearer),
+    if api_type != TextCompletionType::Ollama
+        && let Some(api_key) = api_key
+    {
+        headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
     }
     headers
 }
@@ -326,9 +225,6 @@ pub(super) fn generate_body(
         TextCompletionType::Vllm | TextCompletionType::Featherless => {
             payload.retain(|key, _| VLLM_KEYS.contains(&key.as_str()));
         }
-        TextCompletionType::InfermaticAi => {
-            payload.retain(|key, _| INFERMATICAI_KEYS.contains(&key.as_str()));
-        }
         TextCompletionType::TogetherAi => {
             payload.retain(|key, _| TOGETHERAI_KEYS.contains(&key.as_str()));
         }
@@ -340,13 +236,7 @@ pub(super) fn generate_body(
             }
         }
         TextCompletionType::Ollama => return ollama::generate_body(payload),
-        TextCompletionType::Ooba
-        | TextCompletionType::Aphrodite
-        | TextCompletionType::Tabby
-        | TextCompletionType::KoboldCpp
-        | TextCompletionType::LlamaCpp
-        | TextCompletionType::HuggingFace
-        | TextCompletionType::DreamGen => {}
+        _ => {}
     }
 
     Ok(Value::Object(payload))
@@ -358,23 +248,12 @@ pub(super) fn models(
     response: Value,
 ) -> Result<Vec<Value>, ApplicationError> {
     match api_type {
-        TextCompletionType::HuggingFace => Ok(Vec::new()),
         TextCompletionType::Ollama => ollama::models(response),
         TextCompletionType::TogetherAi => match response {
             Value::Array(data) => Ok(data),
             _ => Err(missing_model_list(api_type)),
         },
-        TextCompletionType::Ooba
-        | TextCompletionType::Vllm
-        | TextCompletionType::Aphrodite
-        | TextCompletionType::Tabby
-        | TextCompletionType::KoboldCpp
-        | TextCompletionType::LlamaCpp
-        | TextCompletionType::Generic
-        | TextCompletionType::Featherless
-        | TextCompletionType::OpenRouter
-        | TextCompletionType::InfermaticAi
-        | TextCompletionType::DreamGen => match response {
+        _ => match response {
             Value::Object(mut response) => match response.remove("data") {
                 Some(Value::Array(data)) => Ok(data),
                 _ => Err(missing_model_list(api_type)),
@@ -396,28 +275,9 @@ pub(super) fn encode_request(
         body
     };
     match api_type {
-        TextCompletionType::Tabby => Some((
-            "/v1/token/encode",
-            json!({ "text": text, "add_bos_token": false, "encode_special_tokens": false }),
-        )),
-        TextCompletionType::KoboldCpp => Some((
-            "/api/extra/tokencount",
-            json!({ "prompt": text, "special": false }),
-        )),
         TextCompletionType::LlamaCpp => Some(("/tokenize", with_model(json!({ "content": text })))),
         TextCompletionType::Vllm => Some(("/tokenize", with_model(json!({ "prompt": text })))),
-        TextCompletionType::Aphrodite => {
-            Some(("/v1/tokenize", with_model(json!({ "prompt": text }))))
-        }
-        TextCompletionType::Ooba => Some(("/v1/internal/encode", json!({ "text": text }))),
-        TextCompletionType::Ollama
-        | TextCompletionType::HuggingFace
-        | TextCompletionType::Generic
-        | TextCompletionType::Featherless
-        | TextCompletionType::OpenRouter
-        | TextCompletionType::InfermaticAi
-        | TextCompletionType::DreamGen
-        | TextCompletionType::TogetherAi => None,
+        _ => None,
     }
 }
 
@@ -513,5 +373,36 @@ mod tests {
         assert!(tokens(json!({ "count": -1, "tokens": [1, 2] })).is_err());
         assert!(tokens(json!({ "ids": [1] })).is_err());
         assert!(tokens(json!({ "tokens": [{ "id": 1, "piece": "a" }] })).is_err());
+    }
+
+    #[test]
+    fn legacy_2023_text_completion_backends_are_retired() {
+        for legacy in [
+            TextCompletionType::Ooba,
+            TextCompletionType::Aphrodite,
+            TextCompletionType::Tabby,
+            TextCompletionType::KoboldCpp,
+            TextCompletionType::HuggingFace,
+            TextCompletionType::InfermaticAi,
+            TextCompletionType::DreamGen,
+        ] {
+            let err = ensure_supported(legacy).expect_err("legacy backend must be retired");
+            assert!(
+                err.to_string().contains("has been retired"),
+                "{legacy:?}: {err}"
+            );
+        }
+
+        for modern in [
+            TextCompletionType::Ollama,
+            TextCompletionType::LlamaCpp,
+            TextCompletionType::Vllm,
+            TextCompletionType::Generic,
+            TextCompletionType::Featherless,
+            TextCompletionType::OpenRouter,
+            TextCompletionType::TogetherAi,
+        ] {
+            ensure_supported(modern).expect("modern backend must stay supported");
+        }
     }
 }

@@ -1003,6 +1003,19 @@ mod tests {
             unreachable!()
         }
 
+        async fn update_global_worldbooks(
+            &self,
+            _: Vec<String>,
+        ) -> Result<
+            (
+                Vec<String>,
+                tt_domain::models::settings::revision::SettingsRevisionTransition,
+            ),
+            DomainError,
+        > {
+            unimplemented!("not used by these tests")
+        }
+
         async fn create_snapshot(&self, _settings: JsonDocument) -> Result<String, DomainError> {
             unimplemented!("not used by these tests")
         }

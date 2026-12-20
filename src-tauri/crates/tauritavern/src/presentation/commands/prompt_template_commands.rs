@@ -25,7 +25,7 @@ pub async fn prompt_template_handle(
     request: PromptTemplateRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let service = &app_state.services.prompt_template_service;
+    let service = &app_state.services.runtime.prompt_template_service;
     match request {
         PromptTemplateRequest::PreviewTemplate { request } => {
             log_command("prompt_template_handle preview_template");

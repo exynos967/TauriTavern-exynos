@@ -118,6 +118,7 @@ pub(super) async fn start_backend(app: &App<MockRuntime>, root: &Path) -> Result
         .map_err(|error| error.to_string())?;
     state
         .services
+        .library
         .content_service
         .initialize_default_content("default-user")
         .await

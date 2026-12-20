@@ -19,8 +19,10 @@ pub(crate) use backend_readiness::{BackendReadiness, STARTUP_STATUS_EVENT};
 pub(crate) use composition::HostEnvironment;
 pub(crate) use safe_mode::SafeMode;
 pub(crate) use startup_profile::StartupProfile;
-pub(crate) use state::AppServices;
 pub use state::AppState;
+pub(crate) use state::{
+    AppServices, LibraryServices, PlatformServices, ProviderServices, RuntimeServices, SyncServices,
+};
 
 pub fn spawn_initialization(
     app_handle: AppHandle,
@@ -37,10 +39,11 @@ pub fn spawn_initialization(
 
                 state
                     .services
+                    .library
                     .settings_service
                     .schedule_chat_backup_reconciliation();
 
-                let sync_automation_service = state.services.sync_automation_service.clone();
+                let sync_automation_service = state.services.sync.sync_automation_service.clone();
                 let sync_automation_cancel = state.lifecycle.sync_automation_cancel.clone();
                 tauri::async_runtime::spawn(async move {
                     sync_automation_service.run(sync_automation_cancel).await;
@@ -48,6 +51,7 @@ pub fn spawn_initialization(
 
                 let agent_run_retention_automation_service = state
                     .services
+                    .runtime
                     .agent_run_retention_automation_service
                     .clone();
                 let agent_run_retention_automation_cancel = state
@@ -60,7 +64,8 @@ pub fn spawn_initialization(
                         .await;
                 });
 
-                let chat_history_coordinator = state.services.chat_history_coordinator.clone();
+                let chat_history_coordinator =
+                    state.services.library.chat_history_coordinator.clone();
                 let chat_history_cancel = state.lifecycle.chat_history_cancel.clone();
                 tauri::async_runtime::spawn(async move {
                     chat_history_coordinator.run(chat_history_cancel).await;
@@ -118,6 +123,7 @@ async fn initialize_app_state(
         .map_err(|error| format!("Failed to initialize application state: {error}"))?;
     state
         .services
+        .library
         .content_service
         .initialize_default_content("default-user")
         .await

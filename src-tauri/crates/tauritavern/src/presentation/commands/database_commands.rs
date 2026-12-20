@@ -50,6 +50,7 @@ pub async fn database_handle(
     validate_external_database_request(&request)?;
     let response = app_state
         .services
+        .platform
         .database_service
         .execute(request)
         .await

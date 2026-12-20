@@ -2,6 +2,10 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
 use tt_domain::models::agent::AgentChatRef;
 use tt_domain::models::regex_script::{RegexScript, RegexScriptScope};
+use tt_domain::models::script::{
+    ScriptButton, ScriptExportPolicy, ScriptKey, ScriptRecord, ScriptScopeKind,
+    compute_script_sha256, normalize_script_owner,
+};
 use tt_domain::models::world_info::{
     SelectiveLogic, WorldEntry, WorldEntryCharacterFilter, WorldEntryL1Source, distill,
 };
@@ -11,9 +15,43 @@ use tt_domain::models::world_info::{
 #[serde(rename_all = "camelCase")]
 pub enum TavernVariableScopeDto {
     Global,
+    Preset,
+    Character,
     #[default]
     Chat,
     Message,
+    Script,
+    Extension,
+}
+
+fn deserialize_opt_message_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::Number(num) => num
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| de::Error::custom(format!("Invalid messageId number: {num}"))),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("latest") {
+                return Ok(Some(-1));
+            }
+            trimmed
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| de::Error::custom(format!("Invalid messageId string: `{trimmed}`")))
+        }
+        other => Err(de::Error::custom(format!(
+            "Invalid messageId type: {other}"
+        ))),
+    }
 }
 
 /// Chat context anchor identifying the active conversation and optional floor/swipe.
@@ -30,6 +68,13 @@ pub struct TavernChatContextDto {
     pub stable_chat_id: Option<String>,
     #[serde(
         default,
+        alias = "character_id",
+        alias = "character_avatar",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub character_id: Option<String>,
+    #[serde(
+        default,
         alias = "character_name",
         skip_serializing_if = "Option::is_none"
     )]
@@ -42,10 +87,35 @@ pub struct TavernChatContextDto {
         skip_serializing_if = "Option::is_none"
     )]
     pub preset_name: Option<String>,
-    #[serde(default, alias = "message_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "message_id",
+        deserialize_with = "deserialize_opt_message_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub message_id: Option<i64>,
     #[serde(default, alias = "swipe_id", skip_serializing_if = "Option::is_none")]
     pub swipe_id: Option<usize>,
+    #[serde(
+        default,
+        alias = "script_scope_kind",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub script_scope_kind: Option<ScriptScopeKind>,
+    #[serde(
+        default,
+        alias = "script_owner_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub script_owner_id: Option<String>,
+    #[serde(default, alias = "script_id", skip_serializing_if = "Option::is_none")]
+    pub script_id: Option<String>,
+    #[serde(
+        default,
+        alias = "extension_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extension_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -53,19 +123,160 @@ pub struct TavernChatContextDto {
 pub struct TavernVariableOptionDto {
     #[serde(default, alias = "type")]
     pub scope: TavernVariableScopeDto,
-    #[serde(default, alias = "message_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "message_id",
+        deserialize_with = "deserialize_opt_message_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub message_id: Option<i64>,
     #[serde(default, alias = "swipe_id", skip_serializing_if = "Option::is_none")]
     pub swipe_id: Option<usize>,
+    #[serde(
+        default,
+        alias = "script_scope_kind",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub script_scope_kind: Option<ScriptScopeKind>,
+    #[serde(
+        default,
+        alias = "script_owner_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub script_owner_id: Option<String>,
+    #[serde(default, alias = "script_id", skip_serializing_if = "Option::is_none")]
+    pub script_id: Option<String>,
+    #[serde(
+        default,
+        alias = "extension_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extension_id: Option<String>,
+    /// Optional expected target revision for optimistic CAS updates (rejects with Conflict on mismatch).
+    #[serde(
+        default,
+        alias = "expected_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TavernVariablesResultDto {
     pub scope: TavernVariableScopeDto,
+    #[serde(default)]
+    pub scope_key: String,
+    #[serde(default)]
+    pub revision: u64,
     pub variables: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_occurred: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_message_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_swipe_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_revision_transition:
+        Option<tt_domain::models::settings::revision::SettingsRevisionTransition>,
+}
+
+/// Result of atomically rebinding global worldbooks inside SQLite settings storage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TavernGlobalWorldbooksRebindResultDto {
+    pub names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_revision_transition:
+        Option<tt_domain::models::settings::revision::SettingsRevisionTransition>,
+}
+
+/// Explicit IPC write DTO for upserting a background script or folder.
+/// Intentionally excludes `approved_sha256` and `content_sha256` so IPC callers
+/// cannot even attempt to pass execution approval flags during normal writes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TavernScriptUpsertDto {
+    pub id: String,
+    pub scope_kind: ScriptScopeKind,
+    #[serde(default)]
+    pub owner_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub is_folder: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_script_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub info: String,
+    #[serde(default = "default_script_true")]
+    pub button_enabled: bool,
+    #[serde(default)]
+    pub buttons: Vec<ScriptButton>,
+    #[serde(default)]
+    pub data: Map<String, Value>,
+    #[serde(default)]
+    pub export_with: ScriptExportPolicy,
+    #[serde(default)]
+    pub display_order: i64,
+}
+
+fn default_script_true() -> bool {
+    true
+}
+
+impl TavernScriptUpsertDto {
+    pub fn into_record(self, now_ms: i64) -> ScriptRecord {
+        let owner_id = normalize_script_owner(self.scope_kind, &self.owner_id);
+        let content_sha256 = compute_script_sha256(&self.content);
+        ScriptRecord {
+            id: self.id.trim().to_string(),
+            scope_kind: self.scope_kind,
+            owner_id,
+            parent_id: self
+                .parent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            is_folder: self.is_folder,
+            name: self.name,
+            enabled: self.enabled,
+            effective_enabled: self.enabled,
+            content: self.content,
+            content_sha256,
+            approved_sha256: None,
+            info: self.info,
+            button_enabled: self.button_enabled,
+            buttons: self.buttons,
+            data: self.data,
+            export_with: self.export_with,
+            display_order: self.display_order,
+            updated_at_ms: now_ms,
+        }
+    }
+}
+
+/// Composite script identifier for IPC operations (`delete`, `approve`, `revoke`, `update_buttons`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TavernScriptKeyDto {
+    pub scope: ScriptScopeKind,
+    #[serde(default)]
+    pub owner_id: String,
+    pub id: String,
+}
+
+impl TavernScriptKeyDto {
+    pub fn into_domain_key(self) -> Result<ScriptKey, tt_domain::errors::DomainError> {
+        ScriptKey::new(self.scope, self.owner_id, self.id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -702,6 +913,11 @@ pub struct TavernGenerateResultDto {
     pub stream_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_scopes: Vec<crate::prompt_template::CommittedScopeUpdateDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_revision_transition:
+        Option<tt_domain::models::settings::revision::SettingsRevisionTransition>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -725,9 +941,18 @@ pub struct TavernSlashExecuteResultDto {
     pub chat_variables: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_variables: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_scopes: Vec<crate::prompt_template::CommittedScopeUpdateDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_revision_transition:
+        Option<tt_domain::models::settings::revision::SettingsRevisionTransition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings_revision_transitions:
+        Vec<tt_domain::models::settings::revision::SettingsRevisionTransition>,
 }
 
-/// Read-only data snapshot backing the thin `window.SillyTavern.getContext()` proxy in sandboxed iframes.
+/// Read-only data snapshot backing the thin `window.SillyTavern.getContext()` proxy
+/// and the floor/script Local Sync Mirror in sandboxed iframes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TavernContextSnapshotDto {
@@ -741,4 +966,129 @@ pub struct TavernContextSnapshotDto {
     pub chat_metadata: Value,
     pub variables: Map<String, Value>,
     pub global_variables: Map<String, Value>,
+    #[serde(default)]
+    pub preset_variables: Map<String, Value>,
+    #[serde(default)]
+    pub character_variables: Map<String, Value>,
+    #[serde(default)]
+    pub message_variables: Map<String, Value>,
+    #[serde(default)]
+    pub latest_message_variables: Map<String, Value>,
+    #[serde(default)]
+    pub script_variables: Map<String, Value>,
+    #[serde(default)]
+    pub extension_variables: Map<String, Value>,
+    #[serde(default)]
+    pub worldbook_names: Vec<String>,
+    #[serde(default)]
+    pub global_worldbook_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_worldbooks: Option<TavernCharLorebooksDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_worldbook_name: Option<String>,
+    #[serde(default)]
+    pub last_message_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swipe_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_swipe_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_storage_id: Option<String>,
+    #[serde(default)]
+    pub character_regexes_enabled: bool,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn variable_option_deserializes_all_scopes_and_latest_message_id() {
+        let latest: TavernVariableOptionDto = serde_json::from_value(json!({
+            "type": "message",
+            "message_id": "latest"
+        }))
+        .expect("latest message option");
+        assert_eq!(latest.scope, TavernVariableScopeDto::Message);
+        assert_eq!(latest.message_id, Some(-1));
+
+        // Canonical camelCase script variable option (exact Host JS IPC wire shape, P1-R4-04).
+        let canonical_script: TavernVariableOptionDto = serde_json::from_value(json!({
+            "scope": "script",
+            "scriptScopeKind": "character",
+            "scriptOwnerId": "hero",
+            "scriptId": "S",
+            "expectedRevision": 7
+        }))
+        .expect("canonical camelCase script option must deserialize cleanly");
+        assert_eq!(canonical_script.scope, TavernVariableScopeDto::Script);
+        assert_eq!(canonical_script.script_owner_id.as_deref(), Some("hero"));
+        assert_eq!(canonical_script.script_id.as_deref(), Some("S"));
+        assert_eq!(canonical_script.expected_revision, Some(7));
+        let re_encoded =
+            serde_json::to_value(&canonical_script).expect("serialize canonical script option");
+        assert_eq!(re_encoded["scope"], "script");
+        assert_eq!(re_encoded["scriptScopeKind"], "character");
+        assert_eq!(re_encoded["scriptOwnerId"], "hero");
+        assert_eq!(re_encoded["scriptId"], "S");
+        assert_eq!(re_encoded["expectedRevision"], 7);
+        let roundtripped: TavernVariableOptionDto =
+            serde_json::from_value(re_encoded).expect("roundtrip canonical script option");
+        assert_eq!(roundtripped.scope, canonical_script.scope);
+        assert_eq!(
+            roundtripped.script_scope_kind,
+            canonical_script.script_scope_kind
+        );
+        assert_eq!(
+            roundtripped.script_owner_id,
+            canonical_script.script_owner_id
+        );
+        assert_eq!(roundtripped.script_id, canonical_script.script_id);
+        assert_eq!(
+            roundtripped.expected_revision,
+            canonical_script.expected_revision
+        );
+
+        // Duplicate camelCase + snake_case fields MUST fail Serde (guards against P1-R4-04).
+        let dup_err = serde_json::from_value::<TavernVariableOptionDto>(json!({
+            "scope": "script",
+            "scriptId": "S",
+            "script_id": "S"
+        }));
+        assert!(dup_err.is_err());
+
+        let neg: TavernVariableOptionDto = serde_json::from_value(json!({
+            "type": "message",
+            "message_id": -2
+        }))
+        .expect("negative message option");
+        assert_eq!(neg.message_id, Some(-2));
+
+        let script: TavernVariableOptionDto = serde_json::from_value(json!({
+            "type": "script",
+            "script_id": "mvu-core"
+        }))
+        .expect("script scope option");
+        assert_eq!(script.scope, TavernVariableScopeDto::Script);
+        assert_eq!(script.script_id.as_deref(), Some("mvu-core"));
+
+        for (raw, expected) in [
+            ("global", TavernVariableScopeDto::Global),
+            ("preset", TavernVariableScopeDto::Preset),
+            ("character", TavernVariableScopeDto::Character),
+            ("chat", TavernVariableScopeDto::Chat),
+            ("message", TavernVariableScopeDto::Message),
+            ("script", TavernVariableScopeDto::Script),
+            ("extension", TavernVariableScopeDto::Extension),
+        ] {
+            let opt: TavernVariableOptionDto =
+                serde_json::from_value(json!({ "type": raw })).expect("scope");
+            assert_eq!(opt.scope, expected);
+        }
+    }
 }

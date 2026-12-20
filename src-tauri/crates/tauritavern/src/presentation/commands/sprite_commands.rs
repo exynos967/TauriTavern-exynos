@@ -19,6 +19,7 @@ pub async fn list_sprites(
     log_command("list_sprites");
     app_state
         .services
+        .library
         .sprite_service
         .list(dto)
         .await
@@ -35,6 +36,7 @@ pub async fn upload_sprite(
     validate_staged_path(&app, &dto.file_path).await?;
     app_state
         .services
+        .library
         .sprite_service
         .upload(dto)
         .await
@@ -51,6 +53,7 @@ pub async fn upload_sprite_pack(
     validate_staged_path(&app, &dto.file_path).await?;
     app_state
         .services
+        .library
         .sprite_service
         .upload_pack(dto)
         .await
@@ -65,6 +68,7 @@ pub async fn delete_sprite(
     log_command("delete_sprite");
     app_state
         .services
+        .library
         .sprite_service
         .delete(dto)
         .await

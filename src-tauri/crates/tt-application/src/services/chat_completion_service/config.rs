@@ -805,8 +805,8 @@ mod tests {
             SecretKeys::CUSTOM,
             "saved-secret",
         ));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "custom",
                 "custom_url": "https://example.com/v1",
                 "custom_include_headers": "X-Trace: abc"
@@ -814,7 +814,7 @@ mod tests {
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let additional_parameters =
             AdditionalParameters::from_payload(&dto.payload).expect("additional parameters parse");
@@ -846,15 +846,15 @@ mod tests {
                     "selected-secret",
                 ),
             ]));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "openrouter",
                 "secret_id": "profile-secret",
             })
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let config =
             resolve_generate_for_test(ChatCompletionSource::OpenRouter, &dto, &secret_repository)
@@ -868,15 +868,15 @@ mod tests {
     async fn pollinations_anonymous_endpoint_needs_no_key() {
         let secret_repository: Arc<dyn SecretRepository> =
             Arc::new(TestSecretRepository::with_entries(&[]));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "pollinations",
                 "pollinations_endpoint": "anonymous",
             })
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let config =
             resolve_generate_for_test(ChatCompletionSource::Pollinations, &dto, &secret_repository)
@@ -893,15 +893,15 @@ mod tests {
             SecretKeys::POLLINATIONS,
             "key",
         ));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "pollinations",
                 "pollinations_endpoint": "authenticated",
             })
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let config =
             resolve_generate_for_test(ChatCompletionSource::Pollinations, &dto, &secret_repository)
@@ -917,15 +917,15 @@ mod tests {
         let secret_repository: Arc<dyn SecretRepository> = Arc::new(
             TestSecretRepository::with_entries(&[(SecretKeys::OPENROUTER, None, "active-secret")]),
         );
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "openrouter",
                 "secret_id": "missing-secret",
             })
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let error =
             resolve_generate_for_test(ChatCompletionSource::OpenRouter, &dto, &secret_repository)
@@ -944,15 +944,15 @@ mod tests {
         let secret_repository: Arc<dyn SecretRepository> = Arc::new(
             TestSecretRepository::with_entries(&[(SecretKeys::OPENROUTER, None, "active-secret")]),
         );
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "openrouter",
                 "secret_id": "  ",
             })
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let config =
             resolve_generate_for_test(ChatCompletionSource::OpenRouter, &dto, &secret_repository)
@@ -968,15 +968,15 @@ mod tests {
             SecretKeys::OPENROUTER,
             "active-secret",
         ));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "openrouter",
                 "secret_id": 42,
             })
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let error =
             resolve_generate_for_test(ChatCompletionSource::OpenRouter, &dto, &secret_repository)
@@ -1001,8 +1001,8 @@ mod tests {
                     "selected-secret",
                 ),
             ]));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "custom",
                 "custom_url": "https://example.com/v1",
                 "secret_id": "profile-secret",
@@ -1010,7 +1010,7 @@ mod tests {
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let config =
             resolve_generate_for_test(ChatCompletionSource::Custom, &dto, &secret_repository)
@@ -1024,8 +1024,8 @@ mod tests {
     async fn custom_additional_authorization_does_not_hide_missing_secret_id() {
         let secret_repository: Arc<dyn SecretRepository> =
             Arc::new(TestSecretRepository::with_entries(&[]));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "custom",
                 "custom_url": "https://example.com/v1",
                 "custom_include_headers": "Authorization: \"Bearer override\"",
@@ -1034,7 +1034,7 @@ mod tests {
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let error =
             resolve_generate_for_test(ChatCompletionSource::Custom, &dto, &secret_repository)
@@ -1054,8 +1054,8 @@ mod tests {
             SecretKeys::VERTEXAI,
             "vertex-key",
         ));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "vertexai",
                 "model": "claude-sonnet-4-5@20250929",
                 "vertexai_auth_mode": "express",
@@ -1063,7 +1063,7 @@ mod tests {
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let error =
             resolve_generate_for_test(ChatCompletionSource::VertexAi, &dto, &secret_repository)
@@ -1084,8 +1084,8 @@ mod tests {
             SecretKeys::VERTEXAI,
             "vertex-key",
         ));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "vertexai",
                 "model": "gemini-4-argon",
                 "vertexai_auth_mode": "express",
@@ -1095,7 +1095,7 @@ mod tests {
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let config =
             resolve_generate_for_test(ChatCompletionSource::VertexAi, &dto, &secret_repository)
@@ -1126,8 +1126,8 @@ mod tests {
                 Some("vertex-profile"),
                 service_account_json,
             )]));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "vertexai",
                 "vertexai_auth_mode": "full",
                 "vertexai_region": "Europe-West4",
@@ -1136,7 +1136,7 @@ mod tests {
             .as_object()
             .cloned()
             .expect("payload should be an object"),
-        };
+        );
 
         let config =
             resolve_generate_for_test(ChatCompletionSource::VertexAi, &dto, &secret_repository)
@@ -1218,15 +1218,15 @@ mod tests {
     async fn native_generate_stores_additional_headers_as_final_overrides() {
         let secret_repository: Arc<dyn SecretRepository> =
             Arc::new(TestSecretRepository::active(SecretKeys::CLAUDE, "secret"));
-        let dto = ChatCompletionGenerateRequestDto {
-            payload: json!({
+        let dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
                 "chat_completion_source": "claude",
                 "custom_include_headers": "X-Trace: abc\nX-Debug: true"
             })
             .as_object()
             .cloned()
             .expect("payload should be object"),
-        };
+        );
 
         let config =
             resolve_generate_for_test(ChatCompletionSource::Claude, &dto, &secret_repository)

@@ -2676,25 +2676,6 @@ function sharePieceTokens(pieces, tokens) {
     });
 }
 
-export function createAgentPromptSnapshot(payload, { settings, contextPolicy, worldInfoActivation }) {
-    if (!Array.isArray(payload?.messages)) {
-        throw new Error('agent.prompt_snapshot_messages_required: prompt assembly must produce messages');
-    }
-    const { messages, prompt: _prompt, ...generationParameters } = payload;
-    return {
-        acceptsImages: isImageInliningSupported(settings) === true,
-        contextLimits: {
-            context: settings.openai_max_context,
-            response: settings.openai_max_tokens,
-            tokenizerModel: getTokenizerModel(settings),
-        },
-        contextPolicy,
-        ...(worldInfoActivation ? { worldInfoActivation } : {}),
-        messages,
-        generationParameters,
-    };
-}
-
 /**
  * @param {{
  *   settings?: Record<string, unknown>;
@@ -6625,7 +6606,15 @@ async function onExportPresetClick() {
     }
 
     await eventSource.emit(event_types.OAI_PRESET_EXPORT_READY, preset);
-    const presetJsonString = JSON.stringify(preset, null, 4);
+    const helperApi = window.__tauritavernTavernHelper ?? window.__TAURITAVERN__?.api?.tavernHelper;
+    let exportPreset = preset;
+    if (typeof helperApi?.sanitizePresetForExport === 'function') {
+        const sanitized = await helperApi.sanitizePresetForExport(oai_settings.preset_settings_openai, preset);
+        if (sanitized && typeof sanitized === 'object') {
+            exportPreset = sanitized;
+        }
+    }
+    const presetJsonString = JSON.stringify(exportPreset, null, 4);
     const presetFileName = `${oai_settings.preset_settings_openai}.json`;
     download(presetJsonString, presetFileName, 'application/json');
 }

@@ -18,7 +18,7 @@ pub async fn vector_handle(
 ) -> Result<VectorRouteResponseDto, CommandError> {
     log_command(format!("vector_handle {}", path.trim()));
 
-    let service = &app_state.services.vector_service;
+    let service = &app_state.services.runtime.vector_service;
     let endpoint = service
         .resolve_user_endpoint(&path, &request)
         .map_err(map_command_error("Vector request failed"))?;
@@ -26,7 +26,7 @@ pub async fn vector_handle(
         endpoint.as_ref(),
         &locale,
         &window,
-        &app_state.services.user_endpoint_access_service,
+        &app_state.services.platform.user_endpoint_access_service,
     )
     .await?;
 

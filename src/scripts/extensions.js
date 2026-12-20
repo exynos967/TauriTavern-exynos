@@ -113,6 +113,38 @@ export const isOfficialExtension = (url) => {
 let requiresReload = false;
 let stateChanged = false;
 let saveMetadataTimeout = null;
+let pendingMetadataSaveTarget = null;
+/** @type {Promise<void>} */
+let metadataSaveChain = Promise.resolve();
+/** @type {Map<string, unknown>} */
+const failedMetadataSavesByTarget = new Map();
+/** @type {Set<Promise<void>>} */
+const activeMetadataSaves = new Set();
+
+function metadataTargetKey(target) {
+    if (!target || typeof target !== 'object') {
+        return 'unknown';
+    }
+    return JSON.stringify([
+        target.groupId ?? null,
+        target.characterId ?? null,
+        target.chatId ?? null,
+    ]);
+}
+
+function captureCurrentMetadataTarget() {
+    let chatId = null;
+    try {
+        chatId = getContext()?.chatId ?? null;
+    } catch {
+        chatId = null;
+    }
+    return {
+        groupId: selected_group,
+        characterId: this_chid,
+        chatId,
+    };
+}
 
 export function cancelDebouncedMetadataSave() {
     if (saveMetadataTimeout) {
@@ -120,30 +152,103 @@ export function cancelDebouncedMetadataSave() {
         clearTimeout(saveMetadataTimeout);
         saveMetadataTimeout = null;
     }
+    pendingMetadataSaveTarget = null;
+}
+
+function runScheduledMetadataSave(target) {
+    const key = metadataTargetKey(target);
+    const run = metadataSaveChain
+        .catch(() => {})
+        .then(async () => {
+            const newContext = getContext();
+
+            if (target.groupId !== newContext.groupId) {
+                console.warn('Group changed, not saving metadata');
+                return;
+            }
+
+            if (target.characterId !== newContext.characterId) {
+                console.warn('Character changed, not saving metadata');
+                return;
+            }
+
+            if (target.chatId !== (newContext.chatId ?? null)) {
+                console.warn('Chat changed, not saving metadata');
+                return;
+            }
+
+            console.debug('Saving metadata...');
+            await newContext.saveMetadata();
+            failedMetadataSavesByTarget.delete(key);
+            console.debug('Saved metadata...');
+        });
+
+    activeMetadataSaves.add(run);
+    const tracked = run.catch((error) => {
+        failedMetadataSavesByTarget.set(key, error);
+    }).finally(() => {
+        activeMetadataSaves.delete(run);
+    });
+    metadataSaveChain = tracked;
+    return run;
+}
+
+export async function flushPendingMetadataSave() {
+    /** @type {Set<Promise<void>>} */
+    const watched = new Set(activeMetadataSaves);
+    if (saveMetadataTimeout && pendingMetadataSaveTarget) {
+        const target = pendingMetadataSaveTarget;
+        clearTimeout(saveMetadataTimeout);
+        saveMetadataTimeout = null;
+        pendingMetadataSaveTarget = null;
+        watched.add(runScheduledMetadataSave(target));
+    }
+
+    let firstFailure = null;
+    while (watched.size > 0) {
+        const batch = Array.from(watched);
+        watched.clear();
+        const settled = await Promise.allSettled(batch);
+        for (const outcome of settled) {
+            if (outcome.status === 'rejected' && !firstFailure) {
+                firstFailure = outcome.reason;
+            }
+        }
+        for (const pending of activeMetadataSaves) {
+            if (!batch.includes(pending)) {
+                watched.add(pending);
+            }
+        }
+    }
+    await metadataSaveChain;
+
+    if (firstFailure) {
+        for (const [key, err] of failedMetadataSavesByTarget.entries()) {
+            if (err === firstFailure) {
+                failedMetadataSavesByTarget.delete(key);
+            }
+        }
+        throw firstFailure;
+    }
+    if (failedMetadataSavesByTarget.size > 0) {
+        const [firstKey, error] = failedMetadataSavesByTarget.entries().next().value;
+        failedMetadataSavesByTarget.delete(firstKey);
+        throw error;
+    }
 }
 
 export function saveMetadataDebounced() {
-    const groupId = selected_group;
-    const characterId = this_chid;
+    const target = captureCurrentMetadataTarget();
 
     clearTimeout(saveMetadataTimeout);
+    pendingMetadataSaveTarget = target;
 
-    saveMetadataTimeout = setTimeout(async () => {
-        const newContext = getContext();
-
-        if (groupId !== newContext.groupId) {
-            console.warn('Group changed, not saving metadata');
-            return;
-        }
-
-        if (characterId !== newContext.characterId) {
-            console.warn('Character changed, not saving metadata');
-            return;
-        }
-
-        console.debug('Saving metadata...');
-        await newContext.saveMetadata();
-        console.debug('Saved metadata...');
+    saveMetadataTimeout = setTimeout(() => {
+        saveMetadataTimeout = null;
+        pendingMetadataSaveTarget = null;
+        void runScheduledMetadataSave(target).catch((error) => {
+            console.error('Debounced metadata save failed', error);
+        });
     }, debounce_timeout.relaxed);
 }
 

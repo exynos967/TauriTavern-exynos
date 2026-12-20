@@ -1,17 +1,25 @@
 // @ts-check
 
 import {
-    HANDSHAKE_PORT_TYPE,
-    HANDSHAKE_READY_TYPE,
-    TAVERN_HELPER_EVENTS,
-    TAVERN_HELPER_SANDBOX_ATTR,
-    TavernHelperSandboxViolationError,
-    collectSmartThemeCssVars,
-    createSessionNonce,
+    HANDSHAKE_PORT_TYPE, HANDSHAKE_READY_TYPE, IFRAME_EVENTS, TAVERN_HELPER_EVENTS,
+    TAVERN_HELPER_SANDBOX_ATTR, TavernHelperSandboxViolationError, buildScopeContext,
+    collectSmartThemeCssVars, createSessionNonce, dispatchHostToast, sanitizeToastRequest,
+    validateMirrorIdentityAndEpoch,
 } from './protocol.js';
+import {
+    buildSameRevPendingPushMirror, computeInitialPendingScopes, getPendingScopeMatches,
+    hasMirrorChatData, isEnvelopeScriptIdentityValid, isRawSnapshotDtoPayload, isRealChatSwitch,
+    isScriptMetaOnlyPayload, isStaleMirrorSnapshot, mergeSameRevPendingScopeMirror, readChatDataRevision,
+} from './mirror-validation.js';
+import {
+    DEFAULT_MIN_HEIGHT_PX, applyBoundScriptIdentity, captureBoundScriptIdentity,
+    consumeGranularPendingScopes, createSandboxIframe, isContextBoundWriteRpc,
+    isForeignScriptScope, renderViolationBanner, restampQueuedSyncEntry, selectHandshakeFlushQueue,
+} from './sandbox-host-helpers.js';
 import { buildTavernHelperSrcdoc } from './sandbox-prelude.js';
+import { createSandboxRpcDispatcher } from './sandbox-rpc-dispatch.js';
 
-const DEFAULT_MIN_HEIGHT_PX = 120;
+export { sanitizeToastRequest };
 
 /**
  * @typedef {object} TavernHelperPopupRequest
@@ -22,234 +30,174 @@ const DEFAULT_MIN_HEIGHT_PX = 120;
  */
 
 /**
+ * @typedef {object} TavernHelperToastRequest
+ * @property {'info' | 'success' | 'warning' | 'error' | 'clear'} level
+ * @property {string} [message]
+ * @property {string} [title]
+ * @property {Record<string, unknown>} [options]
+ */
+
+/**
+ * @typedef {object} TavernHelperOverlaySlotRequest
+ * @property {'sidebar' | 'floating' | 'fullscreen' | 'closed'} mode
+ * @property {string} [title]
+ * @property {string | number} [width]
+ * @property {string | number} [height]
+ */
+
+/**
  * @typedef {object} MountTavernHelperSandboxOptions
  * @property {HTMLElement} container
  * @property {string} html
  * @property {TauriTavernHelperChatContext} [context]
+ * @property {() => TauriTavernHelperChatContext} [getContext]
  * @property {TauriTavernHelperApi | null} [bridge]
  * @property {Record<string, unknown>} [initialContext]
+ * @property {Record<string, unknown> | null} [initialMirror]
+ * @property {number} [contextEpoch]
+ * @property {string} [sandboxAttr]
+ * @property {string} [iframeName]
+ * @property {boolean} [headless]
  * @property {number} [minHeight]
  * @property {string} [iframeClassName]
  * @property {(heightPx: number) => void} [onHeightChange]
  * @property {(violation: { code: string; message: string; operation: string }) => void} [onViolation]
  * @property {(req: TavernHelperPopupRequest) => Promise<unknown>} [onPopup]
+ * @property {(req: TavernHelperToastRequest) => void} [onToast]
+ * @property {(req: TavernHelperOverlaySlotRequest) => unknown} [onOverlayRequest]
+ * @property {() => unknown} [onOverlayClose]
+ * @property {(req: TavernHelperOverlaySlotRequest) => unknown} [onOverlaySlotChange]
+ * @property {(action: 'play' | 'stop', payload: Record<string, unknown>) => Promise<unknown>} [onAudio]
+ * @property {(scriptId: string, buttons: Array<Record<string, unknown>>) => Promise<unknown>} [onReplaceScriptButtons]
+ * @property {() => Promise<unknown>} [onGetScriptTrees]
+ * @property {(trees: unknown, options?: { preserveForeignDataExceptScriptId?: string }) => Promise<unknown>} [onReplaceScriptTrees]
+ * @property {Array<string | { scope: TauriTavernScriptScopeKind; ownerId?: string }>} [allowScriptManagementScopes]
  * @property {(context: TauriTavernHelperChatContext) => Promise<void>} [onSaveChat]
  * @property {(context: TauriTavernHelperChatContext) => Promise<void>} [onSaveMetadata]
  */
 
 /**
- * Single unified host controller for controlled floor sandbox iframes.
- * Reused by both `<TavernHelperSandboxFrame />` (React 19) and `ChatSurface` participants.
+ * Single unified host controller for controlled floor & headless background script iframes.
+ * Reused by `<TavernHelperSandboxFrame />` (React 19), `ChatSurface`, and `ScopedScriptRuntime`.
  *
  * @param {MountTavernHelperSandboxOptions} options
  */
 export function mountTavernHelperSandbox(options) {
     const {
-        container,
-        html,
-        context = {},
+        container, html, context = {}, getContext,
         bridge = globalThis.window?.__TAURITAVERN__?.api?.tavernHelper ?? null,
-        initialContext = {},
-        minHeight = DEFAULT_MIN_HEIGHT_PX,
-        iframeClassName = 'tt-th-sandbox-frame',
-        onHeightChange,
-        onViolation,
-        onPopup,
-        onSaveChat,
-        onSaveMetadata,
+        initialContext = {}, initialMirror = null,
+        sandboxAttr = TAVERN_HELPER_SANDBOX_ATTR, iframeName = '', headless = false,
+        minHeight = DEFAULT_MIN_HEIGHT_PX, iframeClassName = 'tt-th-sandbox-frame',
+        onHeightChange, onViolation, onPopup, onToast, onOverlayRequest, onOverlayClose,
+        onOverlaySlotChange, onAudio, onReplaceScriptButtons, onGetScriptTrees, onReplaceScriptTrees,
+        allowScriptManagementScopes, onSaveChat, onSaveMetadata,
     } = options;
+
+    // Enforce invariant: `allow-same-origin` is NEVER permitted on any TavernHelper sandbox iframe.
+    if (/\ballow-same-origin\b/i.test(sandboxAttr)) {
+        throw new TavernHelperSandboxViolationError(
+            'Refusing to mount TavernHelper sandbox iframe with `allow-same-origin`.',
+            { operation: 'mountTavernHelperSandbox' },
+        );
+    }
 
     const sessionNonce = createSessionNonce();
     let nonceConsumed = false;
     let disposed = false;
+    /** @type {TauriTavernHelperChatContext} */
+    let currentContext = { ...(context && Object.keys(context).length > 0 ? context : (typeof getContext === 'function' ? (getContext() || {}) : {})) };
     /** @type {MessagePort | null} */
     let hostPort = null;
     /** @type {Set<string>} */
     const activeFloorGenerations = new Set();
+    /** @type {Map<string, HTMLAudioElement>} */
+    const activeAudioClips = new Map();
     let suppressEchoDepth = 0;
-    let snapshotRevision = 0;
-    let appliedSnapshotRevision = 0;
+    let controllerContextEpoch = typeof options.contextEpoch === 'number' && Number.isFinite(options.contextEpoch)
+        ? options.contextEpoch : 0;
+    let snapshotTransportSeq = 0;
+    let appliedSnapshotTransportSeq = 0;
+    let mirrorTransportSeq = 0;
+    let committedChatDataRevision = Math.max(
+        readChatDataRevision(initialMirror),
+        readChatDataRevision(initialContext),
+    );
+    const boundScriptIdentity = captureBoundScriptIdentity(buildScopeContext(currentContext), initialMirror);
+    /** @param {TauriTavernHelperChatContext} ctx @returns {Record<string, unknown>} */
+    const buildBoundScopeContext = (ctx) => buildScopeContext(applyBoundScriptIdentity(ctx, boundScriptIdentity));
+    const pendingScopeHydration = computeInitialPendingScopes(buildBoundScopeContext(currentContext), initialMirror, initialContext);
+    let chatSwitchResetArmed = false;
+    let pendingIdentitySync = false;
+    let pendingIdentityEpoch = controllerContextEpoch;
+    let pendingChatSwitchReset = false;
+    let preHandshakeQueueSeq = 0;
+    /** @type {{ mirror: Record<string, unknown>; reset: boolean; dataRevision?: number; chatDataRevision: number; contextEpoch: number; chatKey: string; presetName: string; characterId: string; queuedSeq: number } | null} */
+    let pendingMirrorSync = null;
+    /** @type {{ mirror: Record<string, unknown>; contextEpoch: number; chatKey: string; presetName: string; characterId: string; queuedSeq: number } | null} */
+    let pendingScriptMetaSync = null;
+    /** Strict FIFO execution queue for ordered state mutations arriving over MessagePort. */
+    let hostWriteQueue = Promise.resolve();
     /** @type {HTMLElement | null} */
     let bannerEl = null;
 
-    const iframe = document.createElement('iframe');
-    iframe.className = iframeClassName;
-    iframe.referrerPolicy = 'no-referrer';
-    iframe.setAttribute('sandbox', TAVERN_HELPER_SANDBOX_ATTR);
-    iframe.title = 'TavernHelper sandboxed card';
-    iframe.style.width = '100%';
-    iframe.style.border = '0';
-    iframe.style.height = `${Math.max(DEFAULT_MIN_HEIGHT_PX, minHeight)}px`;
+    /** @returns {TauriTavernHelperChatContext} */
+    function resolveLiveContext() {
+        const dynamic = typeof getContext === 'function' ? getContext() : null;
+        return dynamic && typeof dynamic === 'object' ? dynamic : currentContext;
+    }
+
+    const iframe = createSandboxIframe({ iframeClassName, sandboxAttr, headless, minHeight });
 
     /** @param {{ code: string; message: string; operation: string }} violation */
     function surfaceViolation(violation) {
         if (disposed) return;
-        if (!bannerEl) {
-            bannerEl = document.createElement('div');
-            bannerEl.className = 'tt-th-violation-banner';
-            bannerEl.setAttribute('role', 'alert');
-            bannerEl.style.cssText = 'padding:8px 12px;margin-bottom:6px;border-radius:6px;'
-                + 'background:rgba(180,35,24,0.16);border:1px solid rgba(240,68,56,0.45);'
-                + 'color:var(--SmartThemeBodyColor,#fff);font-size:12px;line-height:1.4;';
-            container.prepend(bannerEl);
-        }
-        bannerEl.textContent = `[${violation.code}] ${violation.message}`;
+        if (!headless) bannerEl = renderViolationBanner(container, bannerEl, violation);
         onViolation?.(violation);
     }
 
-    /**
-     * @param {string} method
-     * @param {Record<string, any>} params
-     */
-    async function dispatchRpc(method, params) {
-        if (method === 'callGenericPopup') {
-            if (typeof params.content !== 'string') {
-                throw new TavernHelperSandboxViolationError(
-                    'callGenericPopup only accepts plain text content; DOM nodes are forbidden.',
-                    { operation: 'callGenericPopup' },
-                );
+    /** @param {{ reset?: boolean }} [snapshotOpts] */
+    async function pushContextSnapshot(snapshotOpts = {}) {
+        const liveContext = resolveLiveContext();
+        if (disposed || !hostPort || !bridge || typeof bridge.getContextSnapshot !== 'function' || !liveContext.chatRef) return;
+        const transportSeq = ++snapshotTransportSeq;
+        const reqEpoch = controllerContextEpoch;
+        try {
+            const snapshot = await bridge.getContextSnapshot(liveContext);
+            if (disposed || !hostPort || !snapshot || typeof snapshot !== 'object' || transportSeq !== snapshotTransportSeq || reqEpoch !== controllerContextEpoch || transportSeq < appliedSnapshotTransportSeq) return;
+            const alreadyHasChatData = committedChatDataRevision > 0 || Boolean(pendingMirrorSync && pendingMirrorSync.chatDataRevision > 0);
+            const isReset = Boolean(snapshotOpts.reset) && !alreadyHasChatData;
+            const liveScope = buildBoundScopeContext(resolveLiveContext());
+            const envelope = { type: 'context_sync', transportSeq, contextEpoch: reqEpoch, ...(isReset ? { reset: true } : {}), snapshot };
+            if (!validateMirrorIdentityAndEpoch(envelope, liveScope, reqEpoch).ok) return;
+            const snapRev = typeof snapshot.revision === 'number' && snapshot.revision >= 0 ? snapshot.revision : undefined;
+            const snapMatches = getPendingScopeMatches(snapshot, pendingScopeHydration, liveScope, { isRawSnapshot: true });
+            if (!isReset && committedChatDataRevision > 0) {
+                if (snapRev === undefined || snapRev < committedChatDataRevision) return;
+                if (snapRev === committedChatDataRevision && !snapMatches.any) return;
             }
-            if (typeof onPopup === 'function') {
-                return onPopup(/** @type {TavernHelperPopupRequest} */ (params));
+            appliedSnapshotTransportSeq = transportSeq;
+            const snapChatRev = readChatDataRevision(snapshot);
+            if (isReset) { committedChatDataRevision = snapChatRev; chatSwitchResetArmed = false; }
+            else if (snapChatRev > committedChatDataRevision) { committedChatDataRevision = snapChatRev; chatSwitchResetArmed = false; }
+            consumeGranularPendingScopes(pendingScopeHydration, snapMatches);
+            hostPort.postMessage(envelope);
+        } catch (error) {
+            if (!disposed && transportSeq === snapshotTransportSeq && reqEpoch === controllerContextEpoch && transportSeq >= appliedSnapshotTransportSeq) {
+                const message = error instanceof Error ? error.message : String(error);
+                surfaceViolation({ code: 'TAVERN_HELPER_CONTEXT_SYNC_FAILED', message: `Failed to synchronize TavernHelper context snapshot: ${message}`, operation: 'context_sync' });
             }
-            if (params.type === 'confirm' || params.type === 2) {
-                return Boolean(globalThis.window?.confirm?.(params.content));
-            }
-            if (params.type === 'input' || params.type === 3) {
-                return globalThis.window?.prompt?.(params.content, params.inputValue ?? '') ?? null;
-            }
-            globalThis.window?.alert?.(params.content);
-            return true;
-        }
-
-        if (!bridge) {
-            throw new Error(`TavernHelper host bridge is unavailable for RPC \`${method}\``);
-        }
-
-        switch (method) {
-            case 'getVariables':
-                return (await bridge.getVariables(context, params.option)).variables;
-            case 'replaceVariables':
-                return (await bridge.replaceVariables(context, params.variables ?? {}, params.option)).variables;
-            case 'insertOrAssignVariables':
-                return (await bridge.insertOrAssignVariables(context, params.variables ?? {}, params.option)).variables;
-            case 'deleteVariable':
-                return (await bridge.deleteVariable(context, params.path, params.option)).variables;
-            case 'getLorebookNames':
-                return bridge.getLorebookNames();
-            case 'getCharLorebooks':
-                return bridge.getCharLorebooks(
-                    String(params.options?.name ?? context.characterName ?? ''),
-                );
-            case 'getCurrentCharPrimaryLorebook':
-                return bridge.getCurrentCharPrimaryLorebook(String(context.characterName ?? ''));
-            case 'getLorebookEntries':
-                return bridge.getLorebookEntries(params.book, params.filter ?? undefined);
-            case 'setLorebookEntries':
-                return bridge.setLorebookEntries(params.book, params.entries ?? []);
-            case 'createLorebookEntries':
-                return bridge.createLorebookEntries(params.book, params.entries ?? []);
-            case 'deleteLorebookEntries':
-                return bridge.deleteLorebookEntries(params.book, params.uids ?? []);
-            case 'getChatMessages':
-                return bridge.getChatMessages(context, params.range, params.options);
-            case 'setChatMessages': {
-                const res = await bridge.setChatMessages(context, params.messages ?? []);
-                await pushContextSnapshot();
-                return res;
-            }
-            case 'createChatMessages': {
-                const res = await bridge.createChatMessages(context, params.messages ?? []);
-                await pushContextSnapshot();
-                return res;
-            }
-            case 'deleteChatMessages': {
-                const res = await bridge.deleteChatMessages(context, params.ids ?? []);
-                await pushContextSnapshot();
-                return res;
-            }
-            case 'getLastMessageId':
-                return bridge.getLastMessageId(context);
-            case 'getTavernRegexes':
-                return bridge.getTavernRegexes(context, params.query);
-            case 'replaceTavernRegexes':
-                return bridge.replaceTavernRegexes(context, params.scope ?? 'global', params.regexes ?? []);
-            case 'formatAsTavernRegexedString':
-                return bridge.formatAsTavernRegexedString(context, params.request);
-            case 'eventEmit':
-                suppressEchoDepth += 1;
-                try {
-                    bridge.emitEvent(params.type, ...(Array.isArray(params.args) ? params.args : []));
-                } finally {
-                    suppressEchoDepth -= 1;
-                }
-                return true;
-            case 'generate':
-            case 'generateRaw': {
-                const cfg = params.config ?? {};
-                const genId = typeof cfg.generationId === 'string' ? cfg.generationId : undefined;
-                if (genId) activeFloorGenerations.add(genId);
-                try {
-                    const runner = method === 'generateRaw' ? bridge.generateRaw : bridge.generate;
-                    return await runner(context, cfg, (chunk) => {
-                        if (!disposed && hostPort) {
-                            hostPort.postMessage({
-                                type: 'stream_chunk',
-                                generationId: chunk.generationId,
-                                token: chunk.token,
-                                fullText: chunk.fullText,
-                            });
-                        }
-                    });
-                } finally {
-                    if (genId) activeFloorGenerations.delete(genId);
-                }
-            }
-            case 'stopGenerationById':
-                return bridge.stopGenerationById(params.generationId);
-            case 'stopAllGeneration':
-                return bridge.stopAllGeneration();
-            case 'substituteParams':
-                return bridge.substituteParams(context, params.text);
-            case 'saveChat': {
-                if (typeof onSaveChat === 'function') {
-                    await onSaveChat(context);
-                    return true;
-                }
-                if (typeof bridge.saveChat === 'function') {
-                    await bridge.saveChat(context);
-                    return true;
-                }
-                throw new TavernHelperSandboxViolationError(
-                    'SillyTavern.getContext().saveChat() requires a real host chat persistence handler.',
-                    { operation: 'saveChat' },
-                );
-            }
-            case 'saveMetadata': {
-                if (typeof onSaveMetadata === 'function') {
-                    await onSaveMetadata(context);
-                    return true;
-                }
-                if (typeof bridge.saveMetadata === 'function') {
-                    await bridge.saveMetadata(context);
-                    return true;
-                }
-                throw new TavernHelperSandboxViolationError(
-                    'SillyTavern.getContext().saveMetadata() requires a real host metadata persistence handler.',
-                    { operation: 'saveMetadata' },
-                );
-            }
-            case 'triggerSlash': {
-                const res = await bridge.triggerSlash(context, params.command);
-                if (res?.mutatedChat) {
-                    await pushContextSnapshot();
-                }
-                return res;
-            }
-            default:
-                throw new Error(`Unsupported TavernHelper RPC method: ${method}`);
         }
     }
+
+    const dispatchRpc = createSandboxRpcDispatcher({
+        container, getContext: resolveLiveContext, bridge, activeFloorGenerations, activeAudioClips,
+        getHostPort: () => hostPort, isDisposed: () => disposed,
+        withSuppressedEcho: (fn) => { suppressEchoDepth += 1; try { fn(); } finally { suppressEchoDepth -= 1; } },
+        pushContextSnapshot, onToast, onPopup, onOverlayRequest, onOverlayClose, onOverlaySlotChange,
+        onAudio, onReplaceScriptButtons, onGetScriptTrees, onReplaceScriptTrees, allowScriptManagementScopes,
+        onSaveChat, onSaveMetadata,
+    });
 
     /** @param {MessageEvent} event */
     function onPortMessage(event) {
@@ -257,7 +205,7 @@ export function mountTavernHelperSandbox(options) {
         const msg = event.data;
         if (!msg || typeof msg !== 'object') return;
 
-        if (msg.type === 'resize') {
+        if (msg.type === 'resize' && !headless) {
             const nextHeight = Number(msg.height);
             if (Number.isFinite(nextHeight) && nextHeight > 0) {
                 const clamped = Math.max(minHeight, Math.ceil(nextHeight));
@@ -267,73 +215,55 @@ export function mountTavernHelperSandbox(options) {
             return;
         }
 
+        if (msg.type === 'toast') { dispatchHostToast(msg, onToast); return; }
         if (msg.type === 'violation') {
-            surfaceViolation({
-                code: String(msg.code ?? 'TAVERN_HELPER_SANDBOX_VIOLATION'),
-                message: String(msg.message ?? 'Sandbox violation'),
-                operation: String(msg.operation ?? ''),
-            });
+            surfaceViolation({ code: String(msg.code ?? 'TAVERN_HELPER_SANDBOX_VIOLATION'), message: String(msg.message ?? 'Sandbox violation'), operation: String(msg.operation ?? '') });
             return;
         }
 
         if (msg.type === 'rpc' && typeof msg.id === 'number' && typeof msg.method === 'string') {
-            void dispatchRpc(msg.method, msg.params ?? {}).then(
-                (result) => {
-                    if (!disposed && hostPort) {
-                        hostPort.postMessage({ type: 'rpc_res', id: msg.id, ok: true, result });
-                    }
-                },
+            const reqParams = msg.params && typeof msg.params === 'object' ? msg.params : {};
+            const reqContextEpoch = typeof msg.contextEpoch === 'number' && Number.isFinite(msg.contextEpoch)
+                ? msg.contextEpoch
+                : (typeof reqParams.contextEpoch === 'number' && Number.isFinite(reqParams.contextEpoch) ? reqParams.contextEpoch : undefined);
+            const contextBound = isContextBoundWriteRpc(msg.method, reqParams);
+            const queuedContext = contextBound ? { ...resolveLiveContext() } : null;
+            const queuedScopeSig = queuedContext ? JSON.stringify(buildScopeContext(queuedContext)) : '';
+            const runRpc = async () => {
+                if (disposed) throw new Error('Sandbox disposed before queued RPC executed');
+                if (contextBound && (
+                    reqContextEpoch === undefined
+                    || !Number.isFinite(reqContextEpoch)
+                    || reqContextEpoch !== controllerContextEpoch
+                    || queuedScopeSig !== JSON.stringify(buildScopeContext(resolveLiveContext()))
+                )) {
+                    throw new Error('Stale or unversioned sandbox write rejected after context switch');
+                }
+                return dispatchRpc(msg.method, reqParams);
+            };
+            const execution = (msg.orderedWrite || contextBound)
+                ? (() => {
+                    const chained = hostWriteQueue.then(runRpc);
+                    hostWriteQueue = chained.then(() => {}, () => {});
+                    return chained;
+                })()
+                : runRpc();
+
+            void execution.then(
+                (result) => { if (!disposed && hostPort) hostPort.postMessage({ type: 'rpc_res', id: msg.id, ok: true, result }); },
                 (error) => {
                     const errObj = error instanceof Error ? error : new Error(String(error));
-                    if (errObj instanceof TavernHelperSandboxViolationError) {
-                        surfaceViolation({
-                            code: errObj.code,
-                            message: errObj.message,
-                            operation: errObj.operation || msg.method,
-                        });
+                    if (!disposed && errObj instanceof TavernHelperSandboxViolationError) {
+                        surfaceViolation({ code: errObj.code, message: errObj.message, operation: errObj.operation || msg.method });
                     }
                     if (!disposed && hostPort) {
                         hostPort.postMessage({
-                            type: 'rpc_res',
-                            id: msg.id,
-                            ok: false,
-                            error: errObj.message,
-                            errorName: errObj.name,
-                            errorCode: /** @type {any} */ (errObj).code ?? '',
+                            type: 'rpc_res', id: msg.id, ok: false, error: errObj.message,
+                            errorName: errObj.name, errorCode: /** @type {any} */ (errObj).code ?? '',
                         });
                     }
                 },
             );
-        }
-    }
-
-    /**
-     * Fetches a fresh read-only context snapshot from Rust with a monotonic revision number.
-     * Out-of-order stale responses are dropped. Snapshot projection failures are surfaced
-     * visibly via `surfaceViolation` without ever rejecting an already-committed mutation RPC,
-     * preventing scripts from retrying committed writes.
-     */
-    async function pushContextSnapshot() {
-        if (disposed || !hostPort || !bridge || typeof bridge.getContextSnapshot !== 'function' || !context.chatRef) {
-            return;
-        }
-        const revision = ++snapshotRevision;
-        try {
-            const snapshot = await bridge.getContextSnapshot(context);
-            if (disposed || !hostPort || revision < appliedSnapshotRevision) {
-                return;
-            }
-            appliedSnapshotRevision = revision;
-            hostPort.postMessage({ type: 'context_sync', revision, snapshot });
-        } catch (error) {
-            if (!disposed && revision >= appliedSnapshotRevision) {
-                const message = error instanceof Error ? error.message : String(error);
-                surfaceViolation({
-                    code: 'TAVERN_HELPER_CONTEXT_SYNC_FAILED',
-                    message: `Failed to synchronize TavernHelper context snapshot: ${message}`,
-                    operation: 'context_sync',
-                });
-            }
         }
     }
 
@@ -351,14 +281,36 @@ export function mountTavernHelperSandbox(options) {
         hostPort = channel.port1;
         hostPort.onmessage = onPortMessage;
         hostPort.start();
-        iframe.contentWindow?.postMessage(
-            { type: HANDSHAKE_PORT_TYPE, nonce: sessionNonce },
-            '*',
-            [channel.port2],
-        );
+        iframe.contentWindow?.postMessage({ type: HANDSHAKE_PORT_TYPE, nonce: sessionNonce }, '*', [channel.port2]);
 
-        // Push fresh read-only context snapshot from Rust once port is connected.
-        void pushContextSnapshot();
+        const needIdentity = pendingIdentitySync || pendingChatSwitchReset, needChatReset = pendingChatSwitchReset;
+        const idSyncEpoch = needIdentity ? pendingIdentityEpoch : controllerContextEpoch;
+        const queuedMirror = pendingMirrorSync, queuedScriptMeta = pendingScriptMetaSync;
+        pendingIdentitySync = false; pendingChatSwitchReset = false; pendingMirrorSync = null; pendingScriptMetaSync = null;
+        const liveScopeCtx = buildBoundScopeContext(resolveLiveContext());
+        if (needIdentity) {
+            hostPort.postMessage({ type: 'context_identity_sync', replace: true, ...(needChatReset ? { reset: true } : {}), contextEpoch: idSyncEpoch, scopeContext: liveScopeCtx });
+        }
+        const { validQueuedMirror, validQueuedMeta, flushList, snapshotNeedsReset } = selectHandshakeFlushQueue({
+            queuedMirror, queuedScriptMeta, liveScopeCtx, needIdentity, needChatReset, idSyncEpoch, controllerContextEpoch,
+        });
+        for (const item of flushList) {
+            if (item.kind === 'data' && validQueuedMirror) {
+                const sendReset = Boolean(validQueuedMirror.reset || needChatReset);
+                if (needChatReset || committedChatDataRevision === 0) committedChatDataRevision = validQueuedMirror.chatDataRevision;
+                else if (validQueuedMirror.chatDataRevision > committedChatDataRevision) committedChatDataRevision = validQueuedMirror.chatDataRevision;
+                if (validQueuedMirror.chatDataRevision > 0 || sendReset) chatSwitchResetArmed = false;
+                consumeGranularPendingScopes(pendingScopeHydration, getPendingScopeMatches(validQueuedMirror.mirror, pendingScopeHydration, liveScopeCtx));
+                hostPort.postMessage({
+                    type: 'mirror_sync', transportSeq: ++mirrorTransportSeq, contextEpoch: validQueuedMirror.contextEpoch, mirror: validQueuedMirror.mirror,
+                    ...(sendReset ? { reset: true } : {}),
+                    ...(typeof validQueuedMirror.dataRevision === 'number' ? { dataRevision: validQueuedMirror.dataRevision } : {}),
+                });
+            } else if (item.kind === 'meta' && validQueuedMeta) {
+                hostPort.postMessage({ type: 'mirror_sync', transportSeq: ++mirrorTransportSeq, contextEpoch: validQueuedMeta.contextEpoch, mirror: validQueuedMeta.mirror });
+            }
+        }
+        void pushContextSnapshot({ reset: snapshotNeedsReset });
     }
 
     window.addEventListener('message', onWindowMessage);
@@ -366,69 +318,163 @@ export function mountTavernHelperSandbox(options) {
     const unsubscribeBridgeEvents = bridge && typeof bridge.subscribeEvents === 'function'
         ? bridge.subscribeEvents('*', (evt) => {
             if (disposed || !hostPort || suppressEchoDepth > 0) return;
-            if (
-                evt.type === TAVERN_HELPER_EVENTS.STREAM_TOKEN_RECEIVED
-                && activeFloorGenerations.has(String(evt.args?.[1] ?? ''))
-            ) {
-                return;
+            if ((evt.type === TAVERN_HELPER_EVENTS.STREAM_TOKEN_RECEIVED || evt.type === IFRAME_EVENTS.STREAM_TOKEN_RECEIVED_FULLY || evt.type === IFRAME_EVENTS.STREAM_TOKEN_RECEIVED_INCREMENTALLY) && activeFloorGenerations.has(String(evt.args?.[1] ?? ''))) return;
+            if (String(evt.type ?? '').trim().toLowerCase() === 'variables_updated') {
+                const metaScopeKey = evt.args?.[2] && typeof evt.args[2] === 'object' ? /** @type {any} */ (evt.args[2]).scopeKey : undefined;
+                if (isForeignScriptScope(resolveLiveContext(), evt.args?.[1], metaScopeKey)) return;
             }
-            hostPort.postMessage({
-                type: 'event',
-                eventType: evt.type,
-                args: evt.args,
-            });
+            hostPort.postMessage({ type: 'event', eventType: evt.type, args: evt.args });
         })
         : () => {};
 
-    const themeVars = collectSmartThemeCssVars();
-    iframe.srcdoc = buildTavernHelperSrcdoc({
-        html,
-        sessionNonce,
-        themeVars,
-        initialContext,
-    });
+    const anyBridge = /** @type {Record<string, any> | null} */ (bridge);
+    const unsubscribeMirrorSync = anyBridge && typeof anyBridge.onMirrorSync === 'function'
+        ? anyBridge.onMirrorSync((/** @type {Record<string, unknown>} */ payload) => {
+            if (disposed || !hostPort || !payload || typeof payload !== 'object') return;
+            if (isForeignScriptScope(resolveLiveContext(), payload.scope, payload.scopeKey)) return;
+            const eventEpoch = typeof payload.contextEpoch === 'number' && Number.isFinite(payload.contextEpoch) ? payload.contextEpoch : controllerContextEpoch;
+            if (eventEpoch < controllerContextEpoch) return;
+            const liveScope = buildScopeContext(resolveLiveContext());
+            const liveChatKey = String(liveScope.chatKey ?? '');
+            if (typeof payload.revision === 'number' && payload.revision > committedChatDataRevision && liveChatKey && payload.scopeKey === `chat:${liveChatKey}`) {
+                committedChatDataRevision = payload.revision;
+            }
+            if (liveScope.presetName && payload.scopeKey === `preset:${liveScope.presetName}`) pendingScopeHydration.presetVars = false;
+            if (liveScope.characterId && payload.scopeKey === `character:${liveScope.characterId}`) pendingScopeHydration.characterVars = false;
+            hostPort.postMessage({ type: 'mirrorSync', ...payload, contextEpoch: eventEpoch });
+        })
+        : () => {};
+
+    const themeVars = headless ? {} : collectSmartThemeCssVars();
+    iframe.srcdoc = buildTavernHelperSrcdoc({ html, sessionNonce, themeVars, initialContext, initialMirror, scopeContext: buildScopeContext(resolveLiveContext()), iframeName, contextEpoch: controllerContextEpoch });
     container.append(iframe);
 
     return {
         iframe,
+        /** @param {TauriTavernHelperChatContext} nextContext @param {{ contextEpoch?: number; epoch?: number }} [updateOptions] @returns {number | false} */
+        updateContext(nextContext, updateOptions) {
+            if (disposed) return controllerContextEpoch;
+            const rawNextCtx = { ...(nextContext || {}) };
+            if (!isEnvelopeScriptIdentityValid(rawNextCtx, boundScriptIdentity, false)) return false;
+            const optCtxEpoch = typeof updateOptions?.contextEpoch === 'number' && Number.isFinite(updateOptions.contextEpoch) ? updateOptions.contextEpoch : undefined;
+            const optEpoch = typeof updateOptions?.epoch === 'number' && Number.isFinite(updateOptions.epoch) ? updateOptions.epoch : undefined;
+            if (optCtxEpoch !== undefined && optEpoch !== undefined && optCtxEpoch !== optEpoch) return controllerContextEpoch;
+            const incomingEpoch = optCtxEpoch ?? optEpoch;
+            if (incomingEpoch !== undefined && incomingEpoch < controllerContextEpoch) return controllerContextEpoch;
+            const nextCtx = applyBoundScriptIdentity(rawNextCtx, boundScriptIdentity);
+            const prevScopeCtx = buildBoundScopeContext(currentContext), prevSig = JSON.stringify(prevScopeCtx);
+            const nextScopeCtx = buildBoundScopeContext(nextCtx);
+            const scopeChanged = JSON.stringify(nextScopeCtx) !== prevSig;
+            if (scopeChanged) controllerContextEpoch = Math.max(controllerContextEpoch + 1, incomingEpoch ?? 0);
+            else if (incomingEpoch !== undefined && incomingEpoch > controllerContextEpoch) controllerContextEpoch = incomingEpoch;
+            snapshotTransportSeq += 1;
+            currentContext = nextCtx;
+            const realChatChanged = isRealChatSwitch(prevScopeCtx, nextScopeCtx);
+            if (realChatChanged) {
+                committedChatDataRevision = 0; chatSwitchResetArmed = true;
+                pendingScopeHydration.presetVars = Boolean(nextScopeCtx.presetName);
+                pendingScopeHydration.characterVars = Boolean(nextScopeCtx.characterId);
+                pendingScopeHydration.charBooks = Boolean(nextScopeCtx.characterId);
+            } else {
+                if (nextScopeCtx.presetName !== prevScopeCtx.presetName) pendingScopeHydration.presetVars = Boolean(nextScopeCtx.presetName);
+                if (nextScopeCtx.characterId !== prevScopeCtx.characterId) {
+                    pendingScopeHydration.characterVars = Boolean(nextScopeCtx.characterId);
+                    pendingScopeHydration.charBooks = Boolean(nextScopeCtx.characterId);
+                }
+            }
+            if (scopeChanged || realChatChanged) { pendingMirrorSync = null; pendingScriptMetaSync = null; }
+            else {
+                pendingMirrorSync = restampQueuedSyncEntry(pendingMirrorSync, controllerContextEpoch);
+                pendingScriptMetaSync = restampQueuedSyncEntry(pendingScriptMetaSync, controllerContextEpoch);
+            }
+            if (hostPort) hostPort.postMessage({ type: 'context_identity_sync', replace: true, contextEpoch: controllerContextEpoch, scopeContext: nextScopeCtx });
+            else { pendingIdentitySync = true; pendingIdentityEpoch = controllerContextEpoch; if (realChatChanged) pendingChatSwitchReset = true; }
+            return controllerContextEpoch;
+        },
         /** @param {Record<string, string>} [nextVars] */
         updateThemeVars(nextVars = collectSmartThemeCssVars()) {
-            if (!disposed && hostPort) {
-                hostPort.postMessage({ type: 'theme', vars: nextVars });
-            }
+            if (!disposed && hostPort) hostPort.postMessage({ type: 'theme', vars: nextVars });
         },
-        /**
-         * @param {string} eventType
-         * @param {unknown[]} args
-         */
-        emitEvent(eventType, args = []) {
-            if (!disposed && hostPort) {
-                hostPort.postMessage({ type: 'event', eventType, args });
+        /** @param {Record<string, unknown>} mirrorPatch @param {number | { reset?: boolean; dataRevision?: number; revision?: number; contextEpoch?: number; epoch?: number }} [optionsOrRevision] */
+        syncMirror(mirrorPatch, optionsOrRevision) {
+            if (disposed || !mirrorPatch || typeof mirrorPatch !== 'object') return;
+            const opts = optionsOrRevision && typeof optionsOrRevision === 'object' ? optionsOrRevision : {};
+            const curScope = buildBoundScopeContext(resolveLiveContext());
+            const validation = validateMirrorIdentityAndEpoch(mirrorPatch, curScope, controllerContextEpoch, opts);
+            if (!validation.ok) return;
+            const patch = /** @type {Record<string, any>} */ (mirrorPatch);
+            const explicitDataRev = typeof optionsOrRevision === 'number'
+                ? optionsOrRevision : (typeof opts.dataRevision === 'number' ? opts.dataRevision : (typeof opts.revision === 'number' ? opts.revision : undefined));
+            const dataRevision = explicitDataRev !== undefined ? explicitDataRev : (typeof patch.revision === 'number' ? patch.revision : undefined);
+            const requestedReset = Boolean(opts.reset || patch.reset);
+            const epochAdvances = validation.epoch !== undefined && validation.epoch > controllerContextEpoch;
+            const effectiveBaseRev = Math.max(committedChatDataRevision, pendingMirrorSync ? pendingMirrorSync.chatDataRevision : 0);
+            const authorizedReset = Boolean(requestedReset && (chatSwitchResetArmed || effectiveBaseRev === 0));
+            const scriptMetaOnly = isScriptMetaOnlyPayload(patch) && !requestedReset;
+            if (requestedReset && !authorizedReset && !hasMirrorChatData(patch) && !scriptMetaOnly) return;
+            const isRaw = isRawSnapshotDtoPayload(patch, false);
+            const pendingMatches = getPendingScopeMatches(patch, pendingScopeHydration, curScope, { isRawSnapshot: isRaw });
+            if (isStaleMirrorSnapshot(patch, dataRevision, effectiveBaseRev, authorizedReset, { pendingScopes: pendingScopeHydration, epochAdvances, expectedScopeCtx: curScope, isRawSnapshot: isRaw })) return;
+            if (epochAdvances && validation.epoch !== undefined) { controllerContextEpoch = validation.epoch; snapshotTransportSeq += 1; }
+            const curChatKey = String(curScope.chatKey ?? ''), curPreset = String(curScope.presetName ?? ''), curChar = String(curScope.characterId ?? '');
+            const isSameRevPending = Boolean(!authorizedReset && !scriptMetaOnly && effectiveBaseRev > 0 && typeof dataRevision === 'number' && dataRevision === effectiveBaseRev && pendingMatches.any);
+            const safeMirror = isSameRevPending
+                ? buildSameRevPendingPushMirror(patch, pendingMatches, controllerContextEpoch, curScope, dataRevision, { isRawSnapshot: isRaw })
+                : (!authorizedReset && patch.reset ? (() => { const c = { ...patch }; delete c.reset; return c; })() : mirrorPatch);
+            if (!hostPort) {
+                if (scriptMetaOnly) {
+                    pendingScriptMetaSync = { mirror: safeMirror, contextEpoch: controllerContextEpoch, chatKey: curChatKey, presetName: curPreset, characterId: curChar, queuedSeq: ++preHandshakeQueueSeq };
+                    return;
+                }
+                const sameQueueScope = Boolean(pendingMirrorSync && pendingMirrorSync.chatKey === curChatKey && pendingMirrorSync.presetName === curPreset && pendingMirrorSync.characterId === curChar);
+                if (isSameRevPending && sameQueueScope && pendingMirrorSync) {
+                    pendingMirrorSync = {
+                        ...pendingMirrorSync,
+                        mirror: mergeSameRevPendingScopeMirror(pendingMirrorSync.mirror, patch, pendingMatches, controllerContextEpoch, curScope, { isRawSnapshot: isRaw }),
+                        contextEpoch: controllerContextEpoch,
+                    };
+                    consumeGranularPendingScopes(pendingScopeHydration, pendingMatches);
+                    return;
+                }
+                const nextChatDataRev = isSameRevPending ? effectiveBaseRev : readChatDataRevision(patch, dataRevision);
+                pendingMirrorSync = {
+                    mirror: safeMirror, reset: Boolean(authorizedReset || (sameQueueScope && pendingMirrorSync?.reset)), contextEpoch: controllerContextEpoch,
+                    chatKey: curChatKey, presetName: curPreset, characterId: curChar, chatDataRevision: nextChatDataRev, queuedSeq: ++preHandshakeQueueSeq,
+                    ...(typeof dataRevision === 'number' ? { dataRevision } : {}),
+                };
+                if (nextChatDataRev > 0 || authorizedReset) chatSwitchResetArmed = false;
+                consumeGranularPendingScopes(pendingScopeHydration, pendingMatches);
+                return;
             }
+            if (!scriptMetaOnly) {
+                const nextChatDataRev = isSameRevPending ? effectiveBaseRev : readChatDataRevision(patch, dataRevision);
+                if (authorizedReset) { committedChatDataRevision = nextChatDataRev; chatSwitchResetArmed = false; }
+                else if (nextChatDataRev > committedChatDataRevision) { committedChatDataRevision = nextChatDataRev; chatSwitchResetArmed = false; }
+                consumeGranularPendingScopes(pendingScopeHydration, pendingMatches);
+            }
+            hostPort.postMessage({
+                type: 'mirror_sync', transportSeq: ++mirrorTransportSeq, contextEpoch: controllerContextEpoch, mirror: safeMirror,
+                ...(authorizedReset ? { reset: true } : {}),
+                ...(!scriptMetaOnly && typeof dataRevision === 'number' ? { dataRevision } : {}),
+            });
         },
+        /** @param {string} eventType @param {unknown[]} args */
+        emitEvent(eventType, args = []) { if (!disposed && hostPort) hostPort.postMessage({ type: 'event', eventType, args }); },
         dispose() {
             if (disposed) return;
-            disposed = true;
-            window.removeEventListener('message', onWindowMessage);
-            unsubscribeBridgeEvents();
+            disposed = true; controllerContextEpoch += 1; snapshotTransportSeq += 1; committedChatDataRevision = 0; chatSwitchResetArmed = false;
+            pendingScopeHydration.presetVars = false; pendingScopeHydration.characterVars = false; pendingScopeHydration.charBooks = false;
+            pendingIdentitySync = false; pendingChatSwitchReset = false; pendingMirrorSync = null; pendingScriptMetaSync = null;
+            window.removeEventListener('message', onWindowMessage); unsubscribeBridgeEvents(); unsubscribeMirrorSync();
+            for (const clip of activeAudioClips.values()) { try { clip.pause(); } catch { /* ignore */ } }
+            activeAudioClips.clear();
             if (bridge && activeFloorGenerations.size > 0) {
-                for (const genId of activeFloorGenerations) {
-                    void bridge.stopGenerationById(genId).catch(() => {});
-                }
+                for (const genId of activeFloorGenerations) void bridge.stopGenerationById(genId).catch(() => {});
                 activeFloorGenerations.clear();
             }
-            if (hostPort) {
-                hostPort.onmessage = null;
-                hostPort.close();
-                hostPort = null;
-            }
-            if (bannerEl) {
-                bannerEl.remove();
-                bannerEl = null;
-            }
-            iframe.srcdoc = '';
-            iframe.removeAttribute('srcdoc');
-            iframe.remove();
+            if (hostPort) { hostPort.onmessage = null; hostPort.close(); hostPort = null; }
+            if (bannerEl) { bannerEl.remove(); bannerEl = null; }
+            iframe.srcdoc = ''; iframe.removeAttribute('srcdoc'); iframe.remove();
         },
     };
 }

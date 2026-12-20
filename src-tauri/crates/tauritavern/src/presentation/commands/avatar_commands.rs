@@ -15,6 +15,7 @@ pub async fn get_personas(
 ) -> Result<tt_domain::models::persona::Personas, CommandError> {
     app_state
         .services
+        .library
         .avatar_service
         .get_personas()
         .await
@@ -27,6 +28,7 @@ pub async fn get_avatars(app_state: State<'_, Arc<AppState>>) -> Result<Vec<Stri
 
     app_state
         .services
+        .library
         .avatar_service
         .get_avatars()
         .await
@@ -42,6 +44,7 @@ pub async fn delete_avatar(
 
     app_state
         .services
+        .library
         .avatar_service
         .delete_avatar(&avatar)
         .await
@@ -61,6 +64,7 @@ pub async fn upload_avatar(
     let path = validate_staged_path(&app, &file_path).await?;
     app_state
         .services
+        .library
         .avatar_service
         .upload_avatar(&path, overwrite_name, crop)
         .await

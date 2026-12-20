@@ -7,8 +7,12 @@ use tokio::fs;
 
 use crate::infrastructure::assets::{
     BundledResources, copy_resource_to_file, list_default_files_under, read_resource_json,
+    read_resource_text,
 };
+use tt_adapter_storage_core::SqlitePresetRepository;
+use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_domain::errors::DomainError;
+use tt_domain::models::preset::PresetType;
 use tt_ports::repositories::content_repository::{
     ContentItem, ContentRepository, ContentScope, ContentType,
 };
@@ -26,6 +30,7 @@ pub struct FileContentRepository {
     resources: Arc<dyn BundledResources>,
     data_root: PathBuf,
     user_content_dir: PathBuf,
+    sqlite_library: Option<Arc<SqliteLibrary>>,
 }
 
 impl FileContentRepository {
@@ -46,6 +51,28 @@ impl FileContentRepository {
             resources,
             data_root,
             user_content_dir,
+            sqlite_library: None,
+        }
+    }
+
+    /// Seeds bundled preset items directly into the SQLite v8 `presets` table instead of
+    /// writing duplicate flat JSON files under `default-user/`.
+    pub fn with_sqlite_presets(mut self, sqlite_library: Arc<SqliteLibrary>) -> Self {
+        self.sqlite_library = Some(sqlite_library);
+        self
+    }
+
+    fn preset_type_for_content(content_type: &ContentType) -> Option<PresetType> {
+        match content_type {
+            ContentType::KoboldPreset => Some(PresetType::Kobold),
+            ContentType::OpenAIPreset => Some(PresetType::OpenAI),
+            ContentType::NovelPreset => Some(PresetType::Novel),
+            ContentType::TextGenPreset => Some(PresetType::TextGen),
+            ContentType::Instruct => Some(PresetType::Instruct),
+            ContentType::Context => Some(PresetType::Context),
+            ContentType::SysPrompt => Some(PresetType::SysPrompt),
+            ContentType::Reasoning => Some(PresetType::Reasoning),
+            _ => None,
         }
     }
 
@@ -226,29 +253,62 @@ impl FileContentRepository {
                 continue;
             }
 
-            let target_dir = self.get_target_directory(&item.content_type, user_dir);
-            fs::create_dir_all(&target_dir).await.map_err(|error| {
-                tracing::error!(
-                    "Failed to create target directory {:?}: {}",
-                    target_dir,
-                    error
-                );
-                DomainError::InternalError(format!("Failed to create target directory: {}", error))
-            })?;
-
             let resource_entries = self.expand_resource_entries(&item.filename)?;
 
-            for resource_entry in resource_entries {
-                let resource_path = format!("default/content/{}", resource_entry);
-                let dest_path = self.build_destination_path(item, &resource_entry, &target_dir)?;
-
-                if dest_path.exists() {
-                    tracing::debug!("Skipping copy, file already exists: {:?}", dest_path);
-                    continue;
+            if let (Some(sqlite_library), Some(preset_type)) = (
+                self.sqlite_library.as_ref(),
+                Self::preset_type_for_content(&item.content_type),
+            ) {
+                for resource_entry in resource_entries {
+                    let path = Path::new(&resource_entry);
+                    if !path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                    {
+                        continue;
+                    }
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let resource_path = format!("default/content/{}", resource_entry);
+                    let raw_json = read_resource_text(self.resources.as_ref(), &resource_path)?;
+                    SqlitePresetRepository::seed_preset_if_absent_in_library(
+                        sqlite_library,
+                        &preset_type,
+                        stem,
+                        &raw_json,
+                    )
+                    .await?;
                 }
+            } else {
+                let target_dir = self.get_target_directory(&item.content_type, user_dir);
+                fs::create_dir_all(&target_dir).await.map_err(|error| {
+                    tracing::error!(
+                        "Failed to create target directory {:?}: {}",
+                        target_dir,
+                        error
+                    );
+                    DomainError::InternalError(format!(
+                        "Failed to create target directory: {}",
+                        error
+                    ))
+                })?;
 
-                tracing::debug!("Copying {} to {:?}", resource_path, dest_path);
-                copy_resource_to_file(self.resources.as_ref(), &resource_path, &dest_path).await?;
+                for resource_entry in resource_entries {
+                    let resource_path = format!("default/content/{}", resource_entry);
+                    let dest_path =
+                        self.build_destination_path(item, &resource_entry, &target_dir)?;
+
+                    if dest_path.exists() {
+                        tracing::debug!("Skipping copy, file already exists: {:?}", dest_path);
+                        continue;
+                    }
+
+                    tracing::debug!("Copying {} to {:?}", resource_path, dest_path);
+                    copy_resource_to_file(self.resources.as_ref(), &resource_path, &dest_path)
+                        .await?;
+                }
             }
 
             seen.insert(item.filename.clone());

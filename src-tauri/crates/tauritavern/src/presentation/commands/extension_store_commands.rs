@@ -6,7 +6,7 @@ use tt_contracts::byte_commit::CommitBegin;
 use tt_contracts::extension_store::{EntryKind, WriteOperation};
 
 use super::byte_reader_commands::ByteResource;
-use super::chunk_body::{chunk_bytes_from_request, commit_headers};
+use super::chunked_commit::{abort_commit, append_commit_chunk, finish_commit};
 use super::helpers::{log_command, map_command_error};
 use crate::app::AppState;
 use crate::presentation::errors::CommandError;
@@ -37,6 +37,7 @@ pub async fn open_extension_store_entry<R: Runtime>(
     ));
     let Some(reader) = app_state
         .services
+        .library
         .extension_store_service
         .open_entry(&namespace, table.as_deref(), &key, kind)
         .await
@@ -70,6 +71,7 @@ pub async fn begin_extension_store_commit(
 ) -> Result<CommitBegin, CommandError> {
     app_state
         .services
+        .library
         .extension_store_service
         .begin_commit(&namespace, table.as_deref(), &key, operation)
         .await
@@ -81,14 +83,11 @@ pub async fn append_extension_store_commit_chunk(
     request: tauri::ipc::Request<'_>,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<u64, CommandError> {
-    let (session_id, offset) = commit_headers(&request)?;
-    let bytes = chunk_bytes_from_request(&request)?;
-    app_state
-        .services
-        .extension_store_service
-        .append_commit(session_id, offset, &bytes)
-        .await
-        .map_err(Into::into)
+    append_commit_chunk(
+        &*app_state.services.library.extension_store_service,
+        request,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -97,12 +96,13 @@ pub async fn finish_extension_store_commit(
     expected_size: u64,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<(), CommandError> {
-    app_state
-        .services
-        .extension_store_service
-        .finish_commit(&session_id, expected_size)
-        .await
-        .map_err(Into::into)
+    finish_commit(
+        &*app_state.services.library.extension_store_service,
+        &session_id,
+        expected_size,
+        (),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -110,12 +110,11 @@ pub async fn abort_extension_store_commit(
     session_id: String,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<(), CommandError> {
-    app_state
-        .services
-        .extension_store_service
-        .abort_commit(&session_id)
-        .await
-        .map_err(Into::into)
+    abort_commit(
+        &*app_state.services.library.extension_store_service,
+        &session_id,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -135,6 +134,7 @@ pub async fn rename_extension_store_key(
     ));
     app_state
         .services
+        .library
         .extension_store_service
         .rename_json_key(&namespace, table.as_deref(), &key, &new_key)
         .await
@@ -159,6 +159,7 @@ pub async fn delete_extension_store_entry(
     ));
     app_state
         .services
+        .library
         .extension_store_service
         .delete_entry(&namespace, table.as_deref(), &key, kind)
         .await
@@ -179,6 +180,7 @@ pub async fn list_extension_store_keys(
     ));
     app_state
         .services
+        .library
         .extension_store_service
         .list_keys(&namespace, table.as_deref(), kind)
         .await
@@ -193,6 +195,7 @@ pub async fn list_extension_store_tables(
     log_command(format!("list_extension_store_tables {namespace}"));
     app_state
         .services
+        .library
         .extension_store_service
         .list_tables(&namespace)
         .await
@@ -208,6 +211,7 @@ pub async fn delete_extension_store_table(
     log_command(format!("delete_extension_store_table {namespace}:{table}"));
     app_state
         .services
+        .library
         .extension_store_service
         .delete_table(&namespace, &table)
         .await
