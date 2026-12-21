@@ -22,8 +22,6 @@ use tt_ports::host_resource::{
 #[derive(Debug, Clone)]
 struct HostResourceRoots {
     user_css_file: PathBuf,
-    local_extensions_dir: PathBuf,
-    global_extensions_dir: PathBuf,
     characters_dir: PathBuf,
     avatars_dir: PathBuf,
     backgrounds_dir: PathBuf,
@@ -42,8 +40,6 @@ impl HostResourceRoots {
 
         Self {
             user_css_file: data_root.join("_css").join("user.css"),
-            local_extensions_dir: user_dirs.extensions,
-            global_extensions_dir: data_root.join("extensions").join("third-party"),
             characters_dir: user_dirs.characters,
             avatars_dir: user_dirs.avatars,
             backgrounds_dir: user_dirs.backgrounds,
@@ -216,36 +212,6 @@ impl FilesystemHostResourceStore {
         }
     }
 
-    fn open_third_party_asset(
-        &self,
-        extension_folder: &str,
-        relative_path: &Path,
-    ) -> Result<OpenedHostResource, HostResourceStoreError> {
-        for (root, revision_scope) in [
-            (
-                &self.roots.local_extensions_dir,
-                b"third-party-local".as_slice(),
-            ),
-            (
-                &self.roots.global_extensions_dir,
-                b"third-party-global".as_slice(),
-            ),
-        ] {
-            let path = root.join(extension_folder).join(relative_path);
-            match open_file(&path) {
-                Ok(opened) => return Ok(opened.into_resource(revision_scope)),
-                Err(HostResourceStoreError::NotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-
-        Err(HostResourceStoreError::not_found(format!(
-            "Third-party extension asset not found: {}/{}",
-            extension_folder,
-            relative_path.display()
-        )))
-    }
-
     fn open_thumbnail_asset(
         &self,
         request: &ThumbnailAssetRequest,
@@ -320,10 +286,6 @@ impl HostResourceAssetStore for FilesystemHostResourceStore {
             HostResourceSourceRequest::UserCss => {
                 Ok(open_file(&self.roots.user_css_file)?.into_resource(b"user-css"))
             }
-            HostResourceSourceRequest::ThirdParty {
-                extension_folder,
-                relative_path,
-            } => self.open_third_party_asset(extension_folder, relative_path),
             HostResourceSourceRequest::UserData {
                 kind,
                 relative_path,
@@ -459,8 +421,6 @@ mod tests {
     fn roots(root: &Path) -> HostResourceRoots {
         HostResourceRoots {
             user_css_file: root.join("_css").join("user.css"),
-            local_extensions_dir: root.join("default-user").join("extensions"),
-            global_extensions_dir: root.join("extensions").join("third-party"),
             characters_dir: root.join("characters"),
             avatars_dir: root.join("User Avatars"),
             backgrounds_dir: root.join("backgrounds"),
@@ -471,64 +431,6 @@ mod tests {
             thumbnails_avatar_dir: root.join("thumbnails").join("avatar"),
             thumbnails_persona_dir: root.join("thumbnails").join("persona"),
         }
-    }
-
-    #[test]
-    fn third_party_assets_prefer_local_over_global() {
-        let temp = tempfile::tempdir().expect("create temp dir");
-        let store = FilesystemHostResourceStore::new(roots(temp.path()));
-        let local_file = temp
-            .path()
-            .join("default-user/extensions/mobile/manifest.json");
-        let global_file = temp
-            .path()
-            .join("extensions/third-party/mobile/manifest.json");
-        fs::create_dir_all(local_file.parent().expect("local parent")).expect("local dir");
-        fs::create_dir_all(global_file.parent().expect("global parent")).expect("global dir");
-        fs::write(&local_file, br#"{"source":"local"}"#).expect("local file");
-        fs::write(&global_file, br#"{"source":"global"}"#).expect("global file");
-
-        let opened = store
-            .open(HostResourceSourceRequest::ThirdParty {
-                extension_folder: "mobile",
-                relative_path: Path::new("manifest.json"),
-            })
-            .expect("open asset");
-        assert_eq!(opened.metadata.content_type, "application/json");
-        let bytes = opened.read(None).expect("read asset");
-
-        assert_eq!(bytes, br#"{"source":"local"}"#);
-    }
-
-    #[test]
-    fn third_party_selection_and_revision_change_when_local_asset_is_removed() {
-        let temp = tempfile::tempdir().expect("create temp dir");
-        let store = FilesystemHostResourceStore::new(roots(temp.path()));
-        let local_file = temp.path().join("default-user/extensions/mobile/app.js");
-        let global_file = temp.path().join("extensions/third-party/mobile/app.js");
-        fs::create_dir_all(local_file.parent().expect("local parent")).expect("local dir");
-        fs::create_dir_all(global_file.parent().expect("global parent")).expect("global dir");
-        fs::write(&local_file, b"large").expect("local file");
-        fs::write(&global_file, b"ok").expect("global file");
-
-        let local = store
-            .open(HostResourceSourceRequest::ThirdParty {
-                extension_folder: "mobile",
-                relative_path: Path::new("app.js"),
-            })
-            .expect("local");
-        let local_revision = local.metadata.revision.clone();
-        assert_eq!(local.metadata.content_length, 5);
-        fs::remove_file(&local_file).expect("remove local");
-        let global = store
-            .open(HostResourceSourceRequest::ThirdParty {
-                extension_folder: "mobile",
-                relative_path: Path::new("app.js"),
-            })
-            .expect("global");
-
-        assert_eq!(global.metadata.content_length, 2);
-        assert_ne!(local_revision, global.metadata.revision);
     }
 
     #[test]

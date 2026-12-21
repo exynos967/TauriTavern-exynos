@@ -753,7 +753,6 @@ function releaseRelocatedPreviewForMessage(messageElement) {
  *   decorateCodeBlocks: (element: HTMLElement) => void;
  *   releaseCodeBlocks: (element: HTMLElement) => void;
  *   isEnabled: () => boolean;
- *   isSuppressed: () => boolean;
  *   shouldReplaceLastMessageByDefault: () => boolean;
  * }} deps
  */
@@ -761,10 +760,9 @@ export function createHtmlCodePreviewParticipant({
     decorateCodeBlocks,
     releaseCodeBlocks,
     isEnabled,
-    isSuppressed,
     shouldReplaceLastMessageByDefault,
 }) {
-    if ([decorateCodeBlocks, releaseCodeBlocks, isEnabled, isSuppressed, shouldReplaceLastMessageByDefault]
+    if ([decorateCodeBlocks, releaseCodeBlocks, isEnabled, shouldReplaceLastMessageByDefault]
         .some(callback => typeof callback !== 'function')) {
         throw new TypeError('HTML code preview participant requires code decoration callbacks');
     }
@@ -781,7 +779,7 @@ export function createHtmlCodePreviewParticipant({
         id: 'tauritavern/html-code-preview',
         protocolVersion: 1,
         prepareContent({ mesid, content }, claims) {
-            if (!isEnabled() || isSuppressed()) {
+            if (!isEnabled()) {
                 return;
             }
             for (const codeBlock of content.querySelectorAll('pre code')) {

@@ -127,7 +127,7 @@ export function getScriptBlockReason(
     tr: (key: string) => string,
 ): string | null {
     if (!hasRuntime) {
-        return tr('Background Scoped Script Runtime is inactive (for example, delegated to JS-Slash-Runner). Declarative buttons cannot be triggered here.');
+        return tr('Background Scoped Script Runtime is inactive. Declarative buttons cannot be triggered here.');
     }
     if (!script.enabled) {
         return tr('Script is disabled. Enable the script before triggering buttons.');

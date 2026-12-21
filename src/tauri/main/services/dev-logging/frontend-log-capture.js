@@ -1,7 +1,6 @@
 // @ts-check
 
 import { invoke } from '../../../../tauri-bridge.js';
-import { createSameOriginIframeLogCapture } from './same-origin-iframe-log-capture.js';
 import { trimFrontendLogEntriesInPlace } from './frontend-log-retention.js';
 
 const CONSOLE_CAPTURE_STORAGE_KEY = 'tt:devConsoleCapture';
@@ -353,12 +352,6 @@ async function flushPending() {
     }
 }
 
-const iframeLogCapture = createSameOriginIframeLogCapture({
-    push,
-    formatConsoleArgs,
-    isConsoleCaptureEnabled: () => consoleCaptureEnabled,
-});
-
 function captureWindowErrors() {
     globalThis.addEventListener('error', (event) => {
         const message = String(event?.message || 'Unknown error');
@@ -436,23 +429,17 @@ function restoreConsole() {
     originalConsole = null;
 }
 
-export function installFrontendLogCapture({ observeIframes = true } = {}) {
+export function installFrontendLogCapture() {
     globalThis.addEventListener('pagehide', (event) => {
         if (!event.persisted) {
             pageUnloading = true;
         }
     });
     captureWindowErrors();
-    iframeLogCapture.install({ observeDom: observeIframes });
 
     if (consoleCaptureEnabled) {
         patchConsole();
     }
-}
-
-/** @param {HTMLIFrameElement} iframe */
-export function observeFrontendLogIframe(iframe) {
-    iframeLogCapture.observeIframe(iframe);
 }
 
 /** @param {boolean} enabled */
@@ -472,13 +459,11 @@ export function setFrontendConsoleCaptureEnabled(enabled) {
 
     if (consoleCaptureEnabled) {
         patchConsole();
-        iframeLogCapture.scan();
         scheduleFlush();
         return;
     }
 
     restoreConsole();
-    iframeLogCapture.restore();
 }
 
 export function getFrontendLogEntries() {

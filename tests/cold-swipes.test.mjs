@@ -23,7 +23,7 @@ function cold(sourceId = 0) {
 
 function installHost(invoke) {
     const previous = globalThis.window;
-    globalThis.window = { __TAURI__: { core: { invoke } } };
+    globalThis.window = { __TAURI_INTERNALS__: { invoke } };
     return () => { globalThis.window = previous; };
 }
 

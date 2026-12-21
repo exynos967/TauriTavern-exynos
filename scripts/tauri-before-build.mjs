@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { stageFrontendDist, verifyStagedFrontendDist } from "./stage-frontend-dist.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const srcBundleSentinel = path.join(repoRoot, "src", "dist", "app-importmap.js");
+const srcBundleSentinel = path.join(repoRoot, "src", "dist", "app-importmap.json");
 
 if (process.env.TAURITAVERN_SKIP_WEB_BUILD === "1") {
     console.log("Skipping frontend bundle build by request.");

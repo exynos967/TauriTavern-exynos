@@ -106,6 +106,7 @@ mod host_resources;
 mod native_engine;
 mod profile_migration;
 mod safe_mode;
+mod security_csp;
 mod settings;
 mod sync_selective;
 mod world_info;

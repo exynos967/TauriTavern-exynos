@@ -71,18 +71,12 @@ function getExtensionActionCallback(action) {
 
 /**
  * Provides an array of SlashCommandEnumValue objects based on the extension names.
- * Each object contains the name of the extension and a description indicating if it is a third-party extension.
  *
  * @returns {SlashCommandEnumValue[]} An array of SlashCommandEnumValue objects
  */
-const extensionNamesEnumProvider = () => extensionNames.map(name => {
-    const isThirdParty = name.startsWith('third-party/');
-    if (isThirdParty) name = name.slice('third-party/'.length);
-
-    const description = isThirdParty ? 'third party extension' : null;
-
-    return new SlashCommandEnumValue(name, description, !isThirdParty ? enumTypes.name : enumTypes.enum);
-});
+const extensionNamesEnumProvider = () => extensionNames.map(name => (
+    new SlashCommandEnumValue(name, null, enumTypes.name)
+));
 
 export function registerExtensionSlashCommands() {
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
@@ -287,7 +281,7 @@ export function registerExtensionSlashCommands() {
                 <strong>Example:</strong>
                 <ul>
                     <li>
-                        <pre><code class="language-stscript">/extension-exists SillyTavern-LALib</code></pre>
+                        <pre><code class="language-stscript">/extension-exists Summarize</code></pre>
                     </li>
                 </ul>
             </div>

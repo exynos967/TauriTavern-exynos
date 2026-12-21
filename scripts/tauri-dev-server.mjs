@@ -6,6 +6,7 @@ import { subscribe } from '@parcel/watcher';
 import { rspack } from '@rspack/core';
 
 import { createRspackConfigs } from '../rspack.config.js';
+import { IMPORTMAP_MARKER, injectStaticImportMap } from './build/inject-importmap.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,20 +15,19 @@ const tauriConfigPath = path.resolve(__dirname, '..', 'src-tauri', 'crates', 'ta
 const devUrl = new URL(JSON.parse(fs.readFileSync(tauriConfigPath, 'utf8')).build.devUrl);
 const port = Number(devUrl.port);
 const reloadPath = '/__tauritavern_dev_reload';
+const reloadScriptPath = '/__tauritavern_dev_reload.js';
 const reloadHost = process.env.TAURI_DEV_HOST || 'localhost';
 const reloadUrl = `http://${formatUrlHost(reloadHost)}:${port}${reloadPath}`;
-const devServiceWorkerBootstrap = `<script src="/dev-sw-bootstrap.js" data-dev-server-origin="${devUrl.origin}"></script>`;
-const rspackConfigs = createRspackConfigs('development');
-const bundleOutputRoots = rspackConfigs.map(config => config.output.path);
+const importMapJsonPath = path.join(frontendRoot, 'dist', 'app-importmap.json');
+let rspackConfigs = [];
+let bundleOutputRoots = [];
+let server = null;
 
-const reloadClientScript = `
-<script type="module">
-{
-    const source = new EventSource(${JSON.stringify(reloadUrl)});
-    source.addEventListener('reload', () => globalThis.location.reload());
-}
-</script>
-`;
+const reloadClientModuleBody = Buffer.from([
+    `const source = new EventSource(${JSON.stringify(reloadUrl)});`,
+    `source.addEventListener('reload', () => globalThis.location.reload());`,
+    '',
+].join('\n'), 'utf8');
 
 const mimeTypes = new Map([
     ['.css', 'text/css; charset=utf-8'],
@@ -136,22 +136,61 @@ async function resolveStaticFile(requestUrl) {
     return { filePath };
 }
 
+function escapeHtmlAttribute(value) {
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+/**
+ * Injects the static `<script type="importmap">` at `<!-- TAURITAVERN_IMPORTMAP -->`,
+ * then inserts dev-only runtime scripts strictly after its closing `</script>` tag
+ * so `dev-sw-bootstrap.js` resolves dynamic imports through the import map.
+ *
+ * @param {string} html
+ * @param {{ importMapJson: string | { imports: Record<string, string> }, devOrigin?: string }} options
+ * @returns {string}
+ */
+export function injectDevScripts(html, { importMapJson, devOrigin = devUrl.origin } = {}) {
+    if (typeof html !== 'string' || !html.includes(IMPORTMAP_MARKER)) {
+        throw new Error(`injectDevScripts: HTML document is missing ${IMPORTMAP_MARKER} marker`);
+    }
+    if (typeof devOrigin !== 'string' || !devOrigin.trim()) {
+        throw new Error('injectDevScripts: devOrigin must be a non-empty string');
+    }
+
+    const markerIndex = html.indexOf(IMPORTMAP_MARKER);
+    const withImportMap = injectStaticImportMap(html, importMapJson);
+    const importMapEndTag = '</script>';
+    const closeIndex = withImportMap.indexOf(importMapEndTag, markerIndex);
+    if (closeIndex === -1) {
+        throw new Error('injectDevScripts: injected static <script type="importmap"> block is malformed');
+    }
+
+    const insertAt = closeIndex + importMapEndTag.length;
+    const devRuntimeScripts = [
+        `<script src="/dev-sw-bootstrap.js" data-dev-server-origin="${escapeHtmlAttribute(devOrigin)}"></script>`,
+        `<script type="module" src="${reloadScriptPath}"></script>`,
+    ].join('\n    ');
+
+    return `${withImportMap.slice(0, insertAt)}\n    ${devRuntimeScripts}${withImportMap.slice(insertAt)}`;
+}
+
 function injectDevRuntime(filePath, data) {
     if (!isReloadEntryDocument(filePath)) {
         return data;
     }
 
-    const html = data.toString('utf8');
-    const headTag = '<head>';
-    const headIndex = html.toLowerCase().indexOf(headTag);
-    const bootstrapIndex = headIndex === -1 ? 0 : headIndex + headTag.length;
-    const bootstrappedHtml = `${html.slice(0, bootstrapIndex)}${devServiceWorkerBootstrap}${html.slice(bootstrapIndex)}`;
-    const bodyIndex = bootstrappedHtml.toLowerCase().lastIndexOf('</body>');
-    if (bodyIndex === -1) {
-        return Buffer.from(`${bootstrappedHtml}${reloadClientScript}`);
-    }
-
-    return Buffer.from(`${bootstrappedHtml.slice(0, bodyIndex)}${reloadClientScript}${bootstrappedHtml.slice(bodyIndex)}`);
+    const importMapJson = fs.readFileSync(importMapJsonPath, 'utf8');
+    return Buffer.from(
+        injectDevScripts(data.toString('utf8'), {
+            importMapJson,
+            devOrigin: devUrl.origin,
+        }),
+        'utf8',
+    );
 }
 
 function writeText(response, status, body) {
@@ -303,28 +342,50 @@ async function startBundleWatch() {
     return () => closeRspack(compiler, watcher);
 }
 
-const server = http.createServer((request, response) => {
-    const pathname = new URL(request.url ?? '/', `http://localhost:${port}`).pathname;
-    if (pathname === reloadPath) {
-        serveReloadStream(request, response);
-        return;
-    }
+function createDevServer() {
+    const httpServer = http.createServer((request, response) => {
+        const pathname = new URL(request.url ?? '/', `http://localhost:${port}`).pathname;
+        if (pathname === reloadPath) {
+            serveReloadStream(request, response);
+            return;
+        }
 
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
-        writeText(response, 405, 'Method Not Allowed');
-        return;
-    }
+        if (pathname === reloadScriptPath) {
+            if (request.method !== 'GET' && request.method !== 'HEAD') {
+                writeText(response, 405, 'Method Not Allowed');
+                return;
+            }
+            response.writeHead(200, {
+                'Cache-Control': 'no-store',
+                'Content-Length': reloadClientModuleBody.byteLength,
+                'Content-Type': 'text/javascript; charset=utf-8',
+            });
+            if (request.method === 'HEAD') {
+                response.end();
+            } else {
+                response.end(reloadClientModuleBody);
+            }
+            return;
+        }
 
-    serveStatic(request, response).catch((error) => {
-        console.error(error);
-        writeText(response, 500, 'Internal Server Error');
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+            writeText(response, 405, 'Method Not Allowed');
+            return;
+        }
+
+        serveStatic(request, response).catch((error) => {
+            console.error(error);
+            writeText(response, 500, 'Internal Server Error');
+        });
     });
-});
 
-server.on('error', (error) => {
-    console.error(error);
-    void shutdown(1);
-});
+    httpServer.on('error', (error) => {
+        console.error(error);
+        void shutdown(1);
+    });
+
+    return httpServer;
+}
 
 async function shutdown(exitCode = 0) {
     if (shuttingDown) {
@@ -332,21 +393,24 @@ async function shutdown(exitCode = 0) {
     }
     shuttingDown = true;
 
-    await closeFrontendWatcher();
+    await closeFrontendWatcher?.();
     clearTimeout(reloadTimer);
     for (const client of reloadClients) {
         client.end();
     }
     reloadClients.clear();
-    await new Promise(resolve => server.close(resolve));
-    await closeBundleWatcher();
+    if (server) {
+        await new Promise(resolve => server.close(resolve));
+    }
+    await closeBundleWatcher?.();
     process.exit(exitCode);
 }
 
-process.on('SIGINT', () => void shutdown());
-process.on('SIGTERM', () => void shutdown());
-
 async function main() {
+    rspackConfigs = createRspackConfigs('development');
+    bundleOutputRoots = rspackConfigs.map(config => config.output.path);
+    server = createDevServer();
+
     closeBundleWatcher = await startBundleWatch();
     try {
         closeFrontendWatcher = await watchFrontend();
@@ -360,7 +424,23 @@ async function main() {
     });
 }
 
-main().catch((error) => {
-    console.error(error);
-    process.exitCode = 1;
-});
+const isDirectExecution = Boolean(
+    process.argv[1]
+    && (() => {
+        try {
+            return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+        } catch {
+            return path.resolve(process.argv[1]) === __filename;
+        }
+    })(),
+);
+
+if (isDirectExecution) {
+    process.on('SIGINT', () => void shutdown());
+    process.on('SIGTERM', () => void shutdown());
+
+    main().catch((error) => {
+        console.error(error);
+        process.exitCode = 1;
+    });
+}

@@ -35,7 +35,7 @@ const TARGET = Object.freeze({
 function installRuntime(identity, invoke) {
     const previousWindow = globalThis.window;
     const restoreIdentity = installHostIdentity(identity);
-    globalThis.window = { __TAURI__: { core: { invoke } } };
+    globalThis.window = { __TAURI_INTERNALS__: { invoke } };
     return () => {
         restoreIdentity();
         if (previousWindow === undefined) {

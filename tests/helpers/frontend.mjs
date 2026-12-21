@@ -118,7 +118,7 @@ export async function createFrontend({ identity = HOSTS.windows, fixture } = {})
     if (!fixture) {
         const response = await fetch('/__test/frontend-content.json');
         const { settings, theme, extensions } = await response.json();
-        fixture = createMockTauriFixture(settings, theme, [...extensions, { name: 'third-party/web-host-fixture', type: 'local' }]);
+        fixture = createMockTauriFixture(settings, theme, extensions);
     }
     const { installMockTauriHost } = await load('__test/mock-host/install.js');
     const host = installMockTauriHost({ identity, backend: fixture.backend, store: fixture.store });
@@ -132,7 +132,7 @@ export async function createFrontend({ identity = HOSTS.windows, fixture } = {})
     async function initializeChatRendering() {
         const main = await load('script.js');
         main.reloadMarkdownProcessor();
-        const settings = await window.__TAURI__.core.invoke('get_tauritavern_settings');
+        const settings = await window.__TAURI_INTERNALS__.invoke('get_tauritavern_settings');
         (await load('tauri/main/services/chat-surface/chat-virtualization-state.js'))
             .initializeChatVirtualization(settings);
         await (await load('scripts/system-messages.js')).initSystemMessages();

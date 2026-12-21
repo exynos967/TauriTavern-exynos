@@ -62,7 +62,6 @@ src-tauri/
     ├── tt-adapter-storage-core
     ├── tt-adapter-storage-userdata
     ├── tt-adapter-media
-    ├── tt-adapter-extension
     ├── tt-adapter-quickjs
     ├── tt-adapter-prompt-template
     ├── tt-adapter-workspace-shell
@@ -90,7 +89,6 @@ src-tauri/
 | `tt-adapter-storage-core` | `DataDirectory`、SQLite WAL + FTS5 主存储引擎（`data_root/_tauritavern/library.db`）、无损迁移与薄 JSONL 导入导出编解码器、SQLite chat/settings/group/theme/secret/quick reply/prompt cache/llm connection/mcp/extension-store，以及物理 asset/grant/launch-record 仓储 |
 | `tt-adapter-storage-userdata` | 基于共享 `SqliteLibrary` 的 character 元数据索引、world info 与单条目 FTS5、agent profile/session/run/event 仓储，以及物理 PNG card/sprite/skill package/agent workspace 文件树 |
 | `tt-adapter-media` | persona/avatar/background/user media/image metadata、browser-visible host resource file store |
-| `tt-adapter-extension` | third-party extension 发现、安装、版本检查、更新、分支查询/切换、删除与移动；Gitoxide smart HTTP 与 embedded worktree |
 | `tt-adapter-quickjs` | 共享薄 QuickJS 沙箱边界（32 MiB 堆上限、256 KiB 栈上限、统一超时/取消中断处理器、并发运行池与异常格式化），由 `tt-adapter-workspace-shell` 与 `tt-adapter-prompt-template` 共同复用 |
 | `tt-adapter-prompt-template` | 原生 ST-Prompt-Template 兼容 EJS 模板编译器（512 项 SHA-256 LRU 缓存）、`@INJECT` 指令提取与 QuickJS 模板求值器（五级作用域与宿主回调绑定） |
 | `tt-adapter-workspace-shell` | Bashkit（含 jq/Python）与受限工作区 JavaScript 执行；复用 `tt-adapter-quickjs` 与受限 `WorkspaceFs` 适配 |
@@ -130,7 +128,6 @@ tt-adapter-external-import  -> tt-adapter-http
 tt-adapter-mcp              -> tt-adapter-http
 tt-adapter-tokenization     -> tt-adapter-http
 tt-adapter-vector           -> tt-adapter-http
-tt-adapter-extension        -> tt-adapter-http + tt-adapter-storage-core
 tt-adapter-storage-userdata -> tt-adapter-storage-core
 tt-adapter-media            -> tt-adapter-storage-core
 tt-adapter-workspace-shell  -> tt-adapter-quickjs
@@ -155,7 +152,7 @@ tt-adapter-prompt-template  -> tt-adapter-quickjs
 TauriTavern 不复刻 SillyTavern 的 Node/Express 实现细节。它复刻的是上游前端、扩展、脚本和角色卡能观察到的契约：
 
 - 同源 URL、HTTP method、状态码、请求体解析、JSON/text/stream 响应形状。
-- 上传字段名和资源路径，例如 `/characters/*`、`/User Avatars/*`、`/backgrounds/*`、`/assets/*`、`/user/images/*`、`/user/files/*`、`/scripts/extensions/third-party/*`。
+- 上传字段名和资源路径，例如 `/characters/*`、`/User Avatars/*`、`/backgrounds/*`、`/assets/*`、`/user/images/*`、`/user/files/*`。
 - 聊天 JSONL、角色卡 PNG metadata、世界书、预设、主题、用户目录等文件布局。
 - 上游 `eventSource` 事件语义，例如生成、World Info、stream token、tool call 相关事件。
 
@@ -260,7 +257,6 @@ adapter 是外层细节，但不是可以任意堆放的 common bucket。一个 
 
 - `tt-adapter-storage-core` 承载 `DataDirectory`、SQLite WAL 主存储引擎（`data_root/_tauritavern/library.db`）、核心结构化 SQLite 仓储与薄 `.jsonl`/用户备份导入导出编解码器。安全授权文件（`<app_root>/security/*-grants.json`、`safe-mode.json`）与物理资产继续保留独立文件存储。
 - `tt-adapter-storage-userdata` 复用 `SqliteLibrary` 承载角色元数据索引、世界书（含按行增量 Diff 写入与 FTS5 trigram 检索）、Agent profile/session/run/event 结构化存储；物理 PNG 角色卡、立绘、Skill 包目录与 Agent 工作区/运行输入物理文件树保持独立文件存储。首次从平面目录升级时自动在 `_tauritavern/legacy-flat-backup-*` 留存只读备份并做全量条数与 SHA-256 校验；迁移完成后不再与原版 SillyTavern 原地混写同一平面目录。
-- `tt-adapter-extension` 承载 third-party extension 发现、安装、版本检查、更新、分支查询/切换、删除与移动，以及 Git transport、repository 与 worktree 物化边界。扩展仓库不是普通 user data JSON。
 - `tt-adapter-media` 承载浏览器可见的 avatar/background/user media 资源契约。
 - `tt-adapter-quickjs` 统一承载 QuickJS 内存/栈/中断/并发沙箱基元；`tt-adapter-prompt-template` 在其上实现原生 EJS 模板编译缓存与求值，`tt-adapter-workspace-shell` 在其上实现工作区 JS 与 Bashkit（含 jq/Python）执行。权限、变量作用域、世界书检索、宏投影与发布策略均由 `tt-application` 拥有。
 - `tt-adapter-provider-http`、`tt-adapter-external-import`、`tt-adapter-mcp`、`tt-adapter-tokenization` 和 `tt-adapter-vector` 可以复用 `tt-adapter-http`，但协议/provider 规则不能下沉到通用 HTTP helper。
@@ -297,7 +293,6 @@ adapter 是外层细节，但不是可以任意堆放的 common bucket。一个 
 | data root/default-user 的基础文件仓储 | `tt-adapter-storage-core` | chat/settings/user/theme/secret 等基础存储 |
 | 改写前端、扩展或用户拥有的 JSON 文档 | `tt-domain` 的 `JsonDocument` | 保留原文与键序，不经 `Value` 写回 |
 | 角色卡、世界书、Agent workspace/profile、Skill package | `tt-adapter-storage-userdata` | skill 是 local package store，不是普通 JSON repo |
-| 第三方扩展安装、更新、发现 | `tt-adapter-extension` | 不归入 storage-userdata |
 | avatar/background/user media/host resource 文件读取 | `tt-adapter-media` | 保持浏览器资源契约 |
 | LLM/SearXNG/SD/Translate/TTS/provider metadata/embedding/CORS 代理 HTTP | `tt-adapter-provider-http` | 复用 `tt-adapter-http` |
 | Vector 索引与本地 embedding runtime | `tt-adapter-vector` | 独立持久化/推理依赖，不下沉到 storage-core |
@@ -366,7 +361,7 @@ TauriTavern 用户数据中的私有状态放在 `_tauritavern` 下，例如 age
 | 前端集成结构 | `docs/FrontendGuide.md` |
 | 扩展作者 API | `docs/API/README.md` |
 | Chat payload（完整历史、原子提交、只读分页） | `docs/CurrentState/ChatPayload.md` |
-| Third-party extension 资源和发现 | `docs/CurrentState/ThirdPartyExtensions.md` |
+| 内置扩展加载、第三方 JS 扩展退场与宿主资源桥 | `docs/CurrentState/ThirdPartyExtensions.md` |
 | 媒体 Range / browser resource contract | `docs/CurrentState/MediaAssetContract.md` |
 | Logging / Dev observability | `docs/CurrentState/LoggingObservability.md` |
 | Native provider API formats | `docs/CurrentState/NativeApiFormats.md` |

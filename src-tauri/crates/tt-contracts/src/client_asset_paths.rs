@@ -7,7 +7,6 @@ pub const BACKGROUNDS_ROUTE_PREFIX: &str = "/backgrounds/";
 pub const ASSETS_ROUTE_PREFIX: &str = "/assets/";
 pub const USER_IMAGES_ROUTE_PREFIX: &str = "/user/images/";
 pub const USER_FILES_ROUTE_PREFIX: &str = "/user/files/";
-pub const THIRD_PARTY_EXTENSION_ROUTE_PREFIX: &str = "/scripts/extensions/third-party/";
 pub const USER_CSS_ROUTE: &str = "/css/user.css";
 pub const THUMBNAIL_ROUTE_PATH: &str = "/thumbnail";
 
@@ -30,20 +29,6 @@ pub struct UserDataAssetRequestPath {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserDataPathError {
-    MissingAssetPath,
-    InvalidPath,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThirdPartyAssetRequestPath {
-    pub extension_folder: String,
-    pub relative_path: PathBuf,
-    pub relative_path_display: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThirdPartyPathError {
-    MissingExtension,
     MissingAssetPath,
     InvalidPath,
 }
@@ -111,53 +96,6 @@ pub fn parse_user_data_asset_request_path(
     }))
 }
 
-pub fn parse_third_party_asset_request_path(
-    path: &str,
-) -> Result<Option<ThirdPartyAssetRequestPath>, ThirdPartyPathError> {
-    let suffix = match path.strip_prefix(THIRD_PARTY_EXTENSION_ROUTE_PREFIX) {
-        Some(value) => value,
-        None => return Ok(None),
-    };
-
-    let mut raw_segments = suffix.split('/');
-    let extension_folder = decode_third_party_segment(
-        raw_segments
-            .next()
-            .ok_or(ThirdPartyPathError::MissingExtension)?,
-    )?;
-    validate_third_party_segment(&extension_folder)?;
-
-    let mut relative_segments = Vec::new();
-    for raw_segment in raw_segments {
-        if raw_segment.is_empty() {
-            continue;
-        }
-
-        let segment = decode_third_party_segment(raw_segment)?;
-        validate_third_party_segment(&segment)?;
-        relative_segments.push(segment);
-    }
-
-    if relative_segments.is_empty() {
-        return Err(ThirdPartyPathError::MissingAssetPath);
-    }
-
-    let mut relative_path = PathBuf::new();
-    for segment in &relative_segments {
-        relative_path.push(segment);
-    }
-
-    Ok(Some(ThirdPartyAssetRequestPath {
-        extension_folder,
-        relative_path,
-        relative_path_display: relative_segments.join("/"),
-    }))
-}
-
-fn decode_third_party_segment(segment: &str) -> Result<String, ThirdPartyPathError> {
-    decode_request_segment(segment).map_err(|_| ThirdPartyPathError::InvalidPath)
-}
-
 fn decode_request_segment(segment: &str) -> Result<String, ()> {
     percent_encoding::percent_decode_str(segment)
         .decode_utf8()
@@ -183,14 +121,6 @@ pub fn validate_path_segment(segment: &str) -> bool {
         || segment.contains('/')
         || segment.contains('\\')
         || segment.chars().any(is_forbidden_path_segment_char))
-}
-
-fn validate_third_party_segment(segment: &str) -> Result<(), ThirdPartyPathError> {
-    if validate_path_segment(segment) {
-        Ok(())
-    } else {
-        Err(ThirdPartyPathError::InvalidPath)
-    }
 }
 
 #[cfg(test)]
@@ -265,38 +195,5 @@ mod tests {
         assert_eq!(parsed.kind, UserDataAssetKind::UserImage);
         assert_eq!(parsed.relative_path, PathBuf::from("folders").join("a.png"));
         assert_eq!(parsed.relative_path_display, "folders/a.png");
-    }
-
-    #[test]
-    fn parses_valid_third_party_asset_path() {
-        let path = "/scripts/extensions/third-party/mobile/manifest.json";
-        let parsed = parse_third_party_asset_request_path(path)
-            .expect("parse")
-            .expect("should match");
-
-        assert_eq!(parsed.extension_folder, "mobile");
-        assert_eq!(parsed.relative_path, PathBuf::from("manifest.json"));
-        assert_eq!(parsed.relative_path_display, "manifest.json");
-    }
-
-    #[test]
-    fn rejects_third_party_dot_segments() {
-        let path = "/scripts/extensions/third-party/mobile/../a.js";
-        let result = parse_third_party_asset_request_path(path);
-        assert_eq!(result, Err(ThirdPartyPathError::InvalidPath));
-    }
-
-    #[test]
-    fn rejects_third_party_encoded_path_separators() {
-        let path = "/scripts/extensions/third-party/mobile/%2fsecret.js";
-        let result = parse_third_party_asset_request_path(path);
-        assert_eq!(result, Err(ThirdPartyPathError::InvalidPath));
-    }
-
-    #[test]
-    fn rejects_third_party_c0_control_segments() {
-        let path = "/scripts/extensions/third-party/mobile/bad%1F.js";
-        let result = parse_third_party_asset_request_path(path);
-        assert_eq!(result, Err(ThirdPartyPathError::InvalidPath));
     }
 }

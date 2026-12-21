@@ -7,7 +7,6 @@
 Host Resource Service 提供：
 
 - `/css/user.css`
-- `/scripts/extensions/third-party/*`
 - `/thumbnail`
 - `/characters/*`
 - `/User Avatars/*`
@@ -16,7 +15,7 @@ Host Resource Service 提供：
 - `/user/images/*`
 - `/user/files/*`
 
-上游前端和第三方扩展可以继续把这些路径当作普通浏览器子资源 URL 使用。Host Resource Service 不改变 URL 形态、查询参数意义或角色数据事件语义。
+上游前端可以把这些路径当作普通浏览器子资源 URL 使用。Host Resource Service 不改变 URL 形态、查询参数意义或角色数据事件语义。
 
 ## 2. 架构模型
 
@@ -97,12 +96,8 @@ HEAD 在 service 最终出口统一清空正文，因此成功和错误状态都
 | --- | --- | --- | --- |
 | user.css | backing file revision + 最终 CSS MIME | source mtime | 精确 |
 | user-data | kind + backing file revision | source mtime | 精确 |
-| third-party raw | local/global + backing file revision | source mtime | 精确 |
-| `ttCompat=layer` | source revision + transform revision | 不发送 | 省略 |
 | thumbnail original | kind + source file revision | source mtime | 精确 |
 | thumbnail generated JPEG | source revision + generator recipe + cached file revision | cached file mtime | 精确 |
-
-`ttCompat=layer` 在请求时转换正文，未读取正文前无法知道最终长度，因此 HEAD 合法省略 Content-Length，不使用源 CSS 的错误长度。
 
 Thumbnail 继续复用现有磁盘缓存，但缓存命中不再依赖 JPEG mtime 恰好等于 source mtime。生成 JPEG 的标准 COM marker 内保存 semantic identity，内容绑定：
 
@@ -137,7 +132,7 @@ Android `WebResourceResponse` 和当前 Wry Android adapter 不支持 300-399。
 
 不得用 204、空 200 或 Wry patch 模拟 Android 304。
 
-Wry 会把 Android 响应的正文整段复制进容量有限的 Java 堆，因此 Android 上的 Wry 交付以流传送正文：service 交出正文流（`HostResourceResponseBody::Stream`），presentation 把流的编号与长度写入 `x-tauritavern-body-stream`，`HostResourceBodyStream.kt` 经 JNI 按块读取，正文对象关闭或被回收时释放该流。IPC、其他平台、错误响应和 `ttCompat=layer` 的正文都在内存中交付。
+Wry 会把 Android 响应的正文整段复制进容量有限的 Java 堆，因此 Android 上的 Wry 交付以流传送正文：service 交出正文流（`HostResourceResponseBody::Stream`），presentation 把流的编号与长度写入 `x-tauritavern-body-stream`，`HostResourceBodyStream.kt` 经 JNI 按块读取，正文对象关闭或被回收时释放该流。IPC、其他平台与错误响应的正文都在内存中交付。
 
 Wry 的 Android custom-protocol 响应默认使用 `Cache-Control: no-store`。本地 `RustWebViewClient` 只在响应没有任何大小写形式的 `Cache-Control` 时应用该默认值，因此 transport 不会覆盖 Host Resource 的 `private, no-cache`，错误响应仍保持 `no-store`。
 

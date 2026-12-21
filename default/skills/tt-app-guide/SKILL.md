@@ -11,7 +11,7 @@ TauriTavern runs the SillyTavern 1.19.1 frontend on a Rust backend, as a native 
 ## How it differs from SillyTavern
 
 - **Chat Completion only.** The API selector `#main_api` is fixed to Chat Completion and the Text Completion APIs are hidden. Requests are built from the Chat Completion preset's Prompt Manager; the instruct and context templates in Advanced Formatting apply only to Text Completion.
-- **No Node server.** Server plugins and anything else that needs the SillyTavern server process do not exist here. Third-party extensions run in the page only (tt-extensions skill).
+- **No Node server or unsandboxed third-party JS extensions.** Server plugins and arbitrary third-party SillyTavern JS extensions do not run here. Built-in extensions run in the page, while community EJS templates, floor HTML cards and background scripts run in TauriTavern's native QuickJS/sandbox runtimes (tt-extensions skill).
 - **Platform features.** A movable data directory (desktop, needs a restart), LAN Sync and TT-Sync between devices, a one-time native approval for each custom API endpoint, and features turned off by policy in iOS TestFlight builds. The tt-docs skill has a document for each.
 - **This assistant lives in the Advanced Formatting drawer.** The real Advanced Formatting settings sit behind it.
 
@@ -43,7 +43,7 @@ Each top bar drawer is a `.drawer` holding a `.drawer-toggle` and a `.drawer-con
 | World Info | `#WI-SP-button` | `#WorldInfo` | Active global lorebooks (`#world_info`), the lorebook editor (`#world_editor_select`) |
 | User Settings | `#user-settings-button` | `#user-settings-block` | Language (`#ui_language_select`), settings search (`#settingsSearch`), theme and interface options, the TauriTavern settings button (`#tauritavern_settings_button`) |
 | Backgrounds | `#backgrounds-button` | `#Backgrounds` | Chat backgrounds |
-| Extensions | `#extensions-settings-button` | `#rm_extensions_block` | Manage extensions (`#extensions_details`), install (`#third_party_extension_button`), each extension's settings, the TauriTavern version panel |
+| Extensions | `#extensions-settings-button` | `#rm_extensions_block` | Manage extensions (`#extensions_details`), each extension's settings, the TauriTavern version panel |
 | Persona Management | `#persona-management-button` | `#PersonaManagement` | The user's personas |
 | Characters | `#rightNavHolder` | `#right-nav-panel` | Character list, create (`#rm_button_create`), import (`#character_import_button`), group chats |
 

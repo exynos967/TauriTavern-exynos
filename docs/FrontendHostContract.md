@@ -27,7 +27,7 @@
 
 页面脚本运行前，宿主已写入 `window.__TAURITAVERN_HOST__`（见 2.2）。
 
-开发态资源桥的就绪契约见 2.2，安装与接管机制见[第三方扩展](CurrentState/ThirdPartyExtensions.md)。
+开发态资源桥的就绪契约见 2.2，安装与接管机制见[扩展与资源桥](CurrentState/ThirdPartyExtensions.md)。
 
 1. `src/init.js`：负责最早期的环境标记、可选 perf 开关与动态 import。
 2. `src/tauri-main.js`：薄入口，仅调用 `bootstrapTauriMain()`。
@@ -281,7 +281,6 @@ ESM `/scripts/secrets.js` 的 `writeSecret`、`deleteSecret`、`readSecretState`
 - 生成路由（`/api/backends/chat-completions/generate`、`/api/backends/text-completions/generate`）的流式响应由 Rust 进程内会话持有生成任务、移动端 best-effort 后台执行租约与未确认事件；前端通过单调递增的 `after_seq` 消费并确认，WebView 暂停后可在同一 Rust 进程内重放缺失事件。单次读取失败会使用相同 cursor 重试一次，第二次失败才关闭会话。后台租约失败或到期不拥有生成终止权；该保证不跨进程重启，也不伪装成上游 provider 的 HTTP 断点续传。非流式生成的请求 ID 在命令开始时登记，命令等待端点确认期间发出的 `cancel_generation` 同样生效；流式会话在开始命令返回后由页面关闭。
   - 失败时，非 quiet 的请求得到一条写着错误的角色回复，形状随 API 家族；quiet 的失败交给调用方：流开始前返回 502 `{ error: { message } }`（家族可为非流式请求另定形状），流开始后流本身出错。
 - `/css/user.css`：用户自定义 CSS 覆盖文件（数据目录 `_css/user.css`）
-- `/scripts/extensions/third-party/*`：third-party 扩展静态资源端点（ESM/CSS/url()/字体/图片）
 - `/thumbnail`：缩略图端点（与 `__TAURITAVERN_THUMBNAIL__` 强耦合）
 - 用户静态资源端点（通配符路由）：
   - `/characters/*`、`/User Avatars/*`
@@ -294,16 +293,12 @@ ESM `/scripts/secrets.js` 的 `writeSecret`、`deleteSecret`、`readSecretState`
 
 这些路径必须能被浏览器**原生子资源加载**（`<img src>` / `<link href>` / `<script src>` / `CSS url()`），且 dev/prod 语义一致：
 
-- `/scripts/extensions/third-party/*`
-  - `.git` 是 SillyTavern 迁移兼容所需的普通路径组件；显式文件请求不得仅因任一组件名为 `.git` 而被拒绝。`.`、`..`、编码路径分隔符与路径逃逸仍必须拒绝。
 - `/css/user.css`
 - `/scripts/tauritavern/layout-kit.js`（ESM；`api.layout` 的辅助入口，见 [API/Layout.md](API/Layout.md)）
 - `/thumbnail?type={bg|avatar|persona}&file=...`
 - `/characters/*`、`/User Avatars/*`
 - `/backgrounds/*`、`/assets/*`
 - `/user/images/*`、`/user/files/*`
-
-第三方扩展管理 API 保持上游 install/update/version/branches/switch DTO 与 hook/event 语义，remote transport 为 Rust gitoxide smart HTTP。mutating update 不使用前端 timeout/AbortSignal，因为 Tauri invoke 已进入 Rust 后不能据此取消磁盘写入。version 的 UI AbortSignal 仍可用于关闭只读检查结果。branches 只投影唯一远端 heads（空 label，不 fetch object）；switch 成功为 `204`，当前 branch 是 no-op，且不得隐式触发 update hook。
 
 对这些端点的最小可观察语义：
 
@@ -434,7 +429,6 @@ TauriTavern 第一方功能在所有平台直接使用同一个原生剪贴板�
    - `/thumbnail?type=bg&file=<animated>&static=true` 对可解码动画返回 JPEG；MP4 的 raw `/backgrounds/*` Range 播放不受影响
    - `/css/user.css` 能从数据目录 `_css/user.css` 返回用户 CSS；不存在返回真实 `404`
    - `/characters/*`、`/User Avatars/*`、`/backgrounds/*`、`/assets/*`、`/user/images/*`、`/user/files/*` 作为子资源可直接加载
-   - `/scripts/extensions/third-party/*` 的 ESM/CSS/图片/字体均可加载，未命中返回 `404`；无秘密 fixture 的 `.git/HEAD` / `.git/config` 采用同一文件级路径语义
    - 媒体 Range 契约：`/backgrounds/<file>.mp4` 的 `Range: bytes=0-1` 返回 `206` 且包含 `Content-Range`
 5. **Android 图片长按保存**
    - 长按聊天图片出现保存确认，确认后出现系统保存面板。

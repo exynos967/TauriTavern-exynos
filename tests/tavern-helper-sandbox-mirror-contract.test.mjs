@@ -2487,3 +2487,841 @@ test('R3-06 (P2-R2-01): async onToast rejection across plain toast message and t
         process.off('unhandledRejection', onUnhandledRejection);
     }
 });
+
+test('Phase B2: tt-sandbox protocol mounts via convertFileSrc, revokes on early dispose race, revokes on normal dispose, and falls back to srcdoc when unavailable', async () => {
+    // 1. Normal tt-sandbox mount -> iframe.src = tt-sandbox URL (srcdoc stays empty) -> dispose() clears src & revokes token once.
+    await withMockDomHost(async ({ container }) => {
+        const registered = [];
+        const revoked = [];
+        const removedAttrs = [];
+        globalThis.window.isTauri = true;
+        globalThis.window.__TAURI_INTERNALS__ = {
+            invoke: async (command, args) => {
+                if (command === 'register_sandbox_document') {
+                    registered.push(args.html);
+                    return 'sandbox-token-001';
+                }
+                if (command === 'revoke_sandbox_document') {
+                    revoked.push(args.token);
+                    return null;
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            },
+            convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+        };
+
+        const handle = mountTavernHelperSandbox({
+            container,
+            html: '<div id="hello">tt-sandbox</div>',
+            headless: false,
+            bridge: null,
+        });
+        const origRemoveAttribute = handle.iframe.removeAttribute.bind(handle.iframe);
+        handle.iframe.removeAttribute = (name) => {
+            removedAttrs.push(name);
+            return origRemoveAttribute(name);
+        };
+
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(registered.length, 1);
+        assert.ok(registered[0].includes('tt-sandbox'));
+        assert.equal(handle.iframe.src, 'tt-sandbox://localhost/sandbox-token-001');
+        assert.equal(handle.iframe.srcdoc, '');
+
+        handle.dispose();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(handle.iframe.src, 'about:blank');
+        assert.ok(removedAttrs.includes('src'));
+        assert.ok(removedAttrs.includes('srcdoc'));
+        assert.deepEqual(revoked, ['sandbox-token-001']);
+
+        // Idempotent second dispose does not double-revoke
+        handle.dispose();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.deepEqual(revoked, ['sandbox-token-001']);
+    });
+
+    // 2. Early dispose BEFORE register_sandbox_document resolves -> NEVER assigns iframe.src and immediately revokes token!
+    await withMockDomHost(async ({ container }) => {
+        const gate = Promise.withResolvers();
+        const revoked = [];
+        globalThis.window.isTauri = true;
+        globalThis.window.__TAURI_INTERNALS__ = {
+            invoke: async (command, args) => {
+                if (command === 'register_sandbox_document') {
+                    return gate.promise;
+                }
+                if (command === 'revoke_sandbox_document') {
+                    revoked.push(args.token);
+                    return null;
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            },
+            convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+        };
+
+        const handle = mountTavernHelperSandbox({
+            container,
+            html: '<div>early-dispose</div>',
+            headless: true,
+            bridge: null,
+        });
+        handle.dispose();
+        gate.resolve('sandbox-token-early');
+        await new Promise((r) => setTimeout(r, 15));
+
+        assert.equal(handle.iframe.src, undefined, 'early-disposed iframe must NEVER receive iframe.src');
+        assert.deepEqual(revoked, ['sandbox-token-early'], 'early-disposed token must be revoked immediately on resolve');
+    });
+
+    // 3. Non-Tauri environment (window.isTauri !== true) assigns iframe.srcdoc directly
+    await withMockDomHost(async ({ container }) => {
+        const handle = mountTavernHelperSandbox({
+            container,
+            html: '<div id="non-tauri-doc">non-tauri</div>',
+            headless: true,
+            bridge: null,
+        });
+        assert.equal(handle.iframe.src, undefined);
+        assert.ok(handle.iframe.srcdoc.includes('non-tauri-doc'));
+        assert.equal(handle.getLifecycleState(), 'mounting');
+        handle.dispose();
+        assert.equal(handle.getLifecycleState(), 'disposed');
+    });
+});
+
+test('Phase B R1 (P1-01): real Tauri mode fails closed on register_sandbox_document / convertFileSrc errors without EVER assigning iframe.srcdoc', async () => {
+    const unhandledRejections = [];
+    const onUnhandled = (reason) => unhandledRejections.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    const runFailureCase = async ({ label, internalsOverride, invokeImpl, convertFileSrcImpl, throwOnSrcSet = false, expectedRevoked = [] }) => {
+        await withMockDomHost(async ({ container }) => {
+            const revoked = [];
+            const violations = [];
+            const mountFailures = [];
+            const reported = [];
+            let srcdocAssignments = 0;
+
+            const origCreateElement = globalThis.document.createElement.bind(globalThis.document);
+            globalThis.document.createElement = (...args) => {
+                const frame = origCreateElement(...args);
+                let srcdocVal = '';
+                Object.defineProperty(frame, 'srcdoc', {
+                    configurable: true,
+                    enumerable: true,
+                    get: () => srcdocVal,
+                    set: (v) => {
+                        srcdocAssignments += 1;
+                        srcdocVal = v;
+                    },
+                });
+                if (throwOnSrcSet) {
+                    Object.defineProperty(frame, 'src', {
+                        configurable: true,
+                        enumerable: true,
+                        get: () => undefined,
+                        set: () => {
+                            throw new Error('iframe.src assignment rejected');
+                        },
+                    });
+                }
+                return frame;
+            };
+
+            globalThis.window.isTauri = true;
+            if (internalsOverride !== undefined) {
+                globalThis.window.__TAURI_INTERNALS__ = internalsOverride;
+            } else {
+                globalThis.window.__TAURI_INTERNALS__ = {
+                    invoke: (command, args) => {
+                        if (command === 'revoke_sandbox_document') {
+                            revoked.push(args.token);
+                            return Promise.resolve(null);
+                        }
+                        return invokeImpl(command, args);
+                    },
+                    convertFileSrc: convertFileSrcImpl ?? ((filePath, protocol) => `${protocol}://localhost/${filePath}`),
+                };
+            }
+
+            const handle = mountTavernHelperSandbox({
+                container,
+                html: `<div id="fail-case">${label}</div>`,
+                headless: true,
+                bridge: null,
+                handshakeTimeoutMs: 5000,
+                onViolation: (v) => violations.push(v),
+                onMountFailed: (err) => mountFailures.push(err),
+                reportError: (ctx, err) => reported.push({ ctx, err }),
+            });
+
+            await new Promise((r) => setTimeout(r, 20));
+            assert.equal(srcdocAssignments, 0, `${label}: iframe.srcdoc MUST NEVER be assigned in real Tauri mode`);
+            assert.equal(handle.iframe.srcdoc, '', `${label}: iframe.srcdoc must remain empty`);
+            assert.equal(handle.iframe.src, undefined, `${label}: iframe.src must remain unassigned`);
+            assert.equal(handle.getLifecycleState(), 'failed', `${label}: lifecycleState must transition to failed`);
+            assert.equal(mountFailures.length, 1, `${label}: onMountFailed must be called once`);
+            assert.ok(
+                violations.some((v) => v.code === 'TAVERN_HELPER_SANDBOX_MOUNT_FAILED'),
+                `${label}: TAVERN_HELPER_SANDBOX_MOUNT_FAILED violation must surface`,
+            );
+            assert.ok(reported.length >= 1, `${label}: reportError must capture the failure`);
+            assert.deepEqual(revoked, expectedRevoked, `${label}: obtained token must be revoked on downstream failure`);
+
+            handle.dispose();
+            assert.equal(srcdocAssignments, 0, `${label}: dispose must still never assign iframe.srcdoc`);
+        });
+    };
+
+    try {
+        await runFailureCase({
+            label: 'async-reject',
+            invokeImpl: async () => { throw new Error('register IPC rejected'); },
+        });
+        await runFailureCase({
+            label: 'sync-throw',
+            invokeImpl: () => { throw new Error('register IPC sync throw'); },
+        });
+        await runFailureCase({
+            label: 'empty-token',
+            invokeImpl: async () => '',
+        });
+        await runFailureCase({
+            label: 'null-token',
+            invokeImpl: async () => null,
+        });
+        await runFailureCase({
+            label: 'convertFileSrc-throw',
+            invokeImpl: async () => 'tok-convert-throw',
+            convertFileSrcImpl: () => { throw new Error('convertFileSrc boom'); },
+            expectedRevoked: ['tok-convert-throw'],
+        });
+        await runFailureCase({
+            label: 'convertFileSrc-empty-url',
+            invokeImpl: async () => 'tok-empty-url',
+            convertFileSrcImpl: () => '   ',
+            expectedRevoked: ['tok-empty-url'],
+        });
+        await runFailureCase({
+            label: 'missing-tauri-internals',
+            internalsOverride: null,
+        });
+        await runFailureCase({
+            label: 'missing-invoke-capability',
+            internalsOverride: {
+                convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+            },
+        });
+        await runFailureCase({
+            label: 'missing-convertFileSrc-capability',
+            internalsOverride: {
+                invoke: async () => 'tok-unused',
+            },
+        });
+        await runFailureCase({
+            label: 'iframe-src-setter-throw',
+            invokeImpl: async () => 'tok-src-setter-throw',
+            throwOnSrcSet: true,
+            expectedRevoked: ['tok-src-setter-throw'],
+        });
+
+        await new Promise((r) => setTimeout(r, 20));
+        assert.deepEqual(unhandledRejections, []);
+    } finally {
+        process.off('unhandledRejection', onUnhandled);
+    }
+});
+
+test('Phase B R1 (P1-02 + P2-05): lifecycle state machine handles handshake timeout, port-transfer failure, and post-handshake document release', async () => {
+    // 1. Handshake timeout transitions mounting -> failed, removes message listener, revokes token, and invokes onMountFailed
+    await withMockDomHost(async ({ container, winListeners }) => {
+        const revoked = [];
+        const violations = [];
+        const mountFailures = [];
+        let registeredHtml = '';
+
+        globalThis.window.isTauri = true;
+        globalThis.window.__TAURI_INTERNALS__ = {
+            invoke: async (command, args) => {
+                if (command === 'register_sandbox_document') {
+                    registeredHtml = args.html;
+                    return 'tok-timeout-001';
+                }
+                if (command === 'revoke_sandbox_document') {
+                    revoked.push(args.token);
+                    return null;
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            },
+            convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+        };
+
+        const handle = mountTavernHelperSandbox({
+            container,
+            html: '<div>timeout-case</div>',
+            headless: true,
+            bridge: null,
+            handshakeTimeoutMs: 25,
+            onViolation: (v) => violations.push(v),
+            onMountFailed: (err) => mountFailures.push(err),
+            reportError: () => {},
+        });
+
+        assert.equal(handle.getLifecycleState(), 'mounting');
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(handle.getLifecycleState(), 'mounting');
+        assert.equal(revoked.length, 0);
+
+        // Wait past handshake timeout
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(handle.getLifecycleState(), 'failed');
+        assert.equal(mountFailures.length, 1);
+        assert.match(mountFailures[0].message, /timed out/i);
+        assert.ok(violations.some((v) => v.code === 'TAVERN_HELPER_SANDBOX_MOUNT_FAILED' && v.operation === 'handshakeTimeout'));
+        assert.deepEqual(revoked, ['tok-timeout-001']);
+        assert.equal((winListeners.get('message') || []).length, 0, 'window message listener must be removed on timeout');
+
+        // Late ready packet MUST NOT transition failed handle back to ready
+        const nonceMatch = /"nonce":"([^"]+)"/.exec(registeredHtml);
+        assert.ok(nonceMatch);
+        for (const fn of (winListeners.get('message') || []).slice()) {
+            fn({ source: handle.iframe.contentWindow, data: { type: 'tt-th:ready', nonce: nonceMatch[1] } });
+        }
+        assert.equal(handle.getLifecycleState(), 'failed');
+        handle.dispose();
+        assert.equal(handle.getLifecycleState(), 'disposed');
+    });
+
+    // 2. Port-transfer postMessage throw closes hostPort, transitions to failed, revokes token, and invokes onMountFailed
+    {
+        let port1Closed = 0;
+        let port2Closed = 0;
+        await withMockDomHost(
+            async ({ container, winListeners }) => {
+                const revoked = [];
+                const violations = [];
+                const mountFailures = [];
+                let registeredHtml = '';
+
+                globalThis.window.isTauri = true;
+                globalThis.window.__TAURI_INTERNALS__ = {
+                    invoke: async (command, args) => {
+                        if (command === 'register_sandbox_document') {
+                            registeredHtml = args.html;
+                            return 'tok-port-fail-001';
+                        }
+                        if (command === 'revoke_sandbox_document') {
+                            revoked.push(args.token);
+                            return null;
+                        }
+                        throw new Error(`Unexpected command: ${command}`);
+                    },
+                    convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+                };
+
+                const handle = mountTavernHelperSandbox({
+                    container,
+                    html: '<div>port-fail</div>',
+                    headless: true,
+                    bridge: null,
+                    handshakeTimeoutMs: 5000,
+                    onViolation: (v) => violations.push(v),
+                    onMountFailed: (err) => mountFailures.push(err),
+                    reportError: () => {},
+                });
+
+                await new Promise((r) => setTimeout(r, 15));
+                const nonceMatch = /"nonce":"([^"]+)"/.exec(registeredHtml);
+                assert.ok(nonceMatch, 'registered HTML must contain nonce');
+                for (const fn of (winListeners.get('message') || []).slice()) {
+                    fn({ source: handle.iframe.contentWindow, data: { type: 'tt-th:ready', nonce: nonceMatch[1] } });
+                }
+                await new Promise((r) => setTimeout(r, 15));
+
+                assert.equal(port1Closed, 1, 'hostPort (port1) must be closed on port transfer failure');
+                assert.equal(port2Closed, 1, 'port2 must be closed on port transfer failure');
+                assert.equal(handle.getLifecycleState(), 'failed');
+                assert.equal(mountFailures.length, 1);
+                assert.match(mountFailures[0].message, /port transfer boom/);
+                assert.ok(violations.some((v) => v.code === 'TAVERN_HELPER_SANDBOX_MOUNT_FAILED' && v.operation === 'handshakePortTransfer'));
+                assert.deepEqual(revoked, ['tok-port-fail-001']);
+
+                handle.dispose();
+                assert.equal(port1Closed, 1, 'closed hostPort must not be closed twice on dispose');
+            },
+            {
+                onIframePostMessage() {
+                    throw new Error('port transfer boom');
+                },
+                createPortPair() {
+                    return {
+                        port1: { onmessage: null, start() {}, close() { port1Closed += 1; }, postMessage() {} },
+                        port2: { onmessage: null, start() {}, close() { port2Closed += 1; }, postMessage() {} },
+                    };
+                },
+            },
+        );
+    }
+
+    // 3. Successful handshake transitions to ready and IMMEDIATELY releases/revokes registered document token once
+    await withMockDomHost(async ({ container, winListeners }) => {
+        const revoked = [];
+        let registeredHtml = '';
+
+        globalThis.window.isTauri = true;
+        globalThis.window.__TAURI_INTERNALS__ = {
+            invoke: async (command, args) => {
+                if (command === 'register_sandbox_document') {
+                    registeredHtml = args.html;
+                    return 'tok-ready-release-001';
+                }
+                if (command === 'revoke_sandbox_document') {
+                    revoked.push(args.token);
+                    return null;
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            },
+            convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+        };
+
+        const handle = mountTavernHelperSandbox({
+            container,
+            html: '<div>ready-release</div>',
+            headless: true,
+            bridge: null,
+            handshakeTimeoutMs: 5000,
+            reportError: () => {},
+        });
+
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(handle.getLifecycleState(), 'mounting');
+        assert.deepEqual(revoked, []);
+
+        const nonceMatch = /"nonce":"([^"]+)"/.exec(registeredHtml);
+        assert.ok(nonceMatch);
+        for (const fn of (winListeners.get('message') || []).slice()) {
+            fn({ source: handle.iframe.contentWindow, data: { type: 'tt-th:ready', nonce: nonceMatch[1] } });
+        }
+        await new Promise((r) => setTimeout(r, 15));
+
+        assert.equal(handle.getLifecycleState(), 'ready');
+        assert.deepEqual(revoked, ['tok-ready-release-001'], 'token must be released immediately after handshake succeeds');
+
+        // Disposing afterward cleans up iframe.src but MUST NOT double-revoke the already-released token
+        handle.dispose();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(handle.getLifecycleState(), 'disposed');
+        assert.equal(handle.iframe.src, 'about:blank');
+        assert.deepEqual(revoked, ['tok-ready-release-001']);
+    });
+});
+
+test('Phase B R1 (P2-01): failed async revoke_sandbox_document retries ONLY revoke IPC on subsequent dispose() without repeating DOM/port/listener cleanup', async () => {
+    const unhandledRejections = [];
+    const onUnhandled = (reason) => unhandledRejections.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+        let portCloseCalls = 0;
+        await withMockDomHost(
+            async ({ container, winListeners }) => {
+                let failRevoke = true;
+                let revokeAttempts = 0;
+                let unsubBridgeCalls = 0;
+                let unsubMirrorCalls = 0;
+                let iframeRemoveCalls = 0;
+                let registeredHtml = '';
+                const reported = [];
+
+                globalThis.window.isTauri = true;
+                globalThis.window.__TAURI_INTERNALS__ = {
+                    invoke: async (command, args) => {
+                        if (command === 'register_sandbox_document') {
+                            registeredHtml = args.html;
+                            return 'tok-retry-revoke';
+                        }
+                        if (command === 'revoke_sandbox_document') {
+                            revokeAttempts += 1;
+                            if (failRevoke) {
+                                throw new Error(`revoke attempt #${revokeAttempts} failed`);
+                            }
+                            return null;
+                        }
+                        throw new Error(`Unexpected command: ${command}`);
+                    },
+                    convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+                };
+
+                const bridge = /** @type {any} */ ({
+                    subscribeEvents: () => () => { unsubBridgeCalls += 1; },
+                    onMirrorSync: () => () => { unsubMirrorCalls += 1; },
+                });
+
+                const handle = mountTavernHelperSandbox({
+                    container,
+                    html: '<div>retry-revoke</div>',
+                    headless: true,
+                    bridge,
+                    handshakeTimeoutMs: 5000,
+                    reportError: (ctx, err) => reported.push({ ctx, err }),
+                });
+
+                const origRemove = handle.iframe.remove.bind(handle.iframe);
+                handle.iframe.remove = () => {
+                    iframeRemoveCalls += 1;
+                    return origRemove();
+                };
+
+                await new Promise((r) => setTimeout(r, 15));
+                // Complete handshake so port is established AND post-handshake revoke fails on attempt #1!
+                const nonceMatch = /"nonce":"([^"]+)"/.exec(registeredHtml);
+                assert.ok(nonceMatch);
+                for (const fn of (winListeners.get('message') || []).slice()) {
+                    fn({ source: handle.iframe.contentWindow, data: { type: 'tt-th:ready', nonce: nonceMatch[1] } });
+                }
+                await new Promise((r) => setTimeout(r, 15));
+                assert.equal(handle.getLifecycleState(), 'ready');
+                assert.equal(revokeAttempts, 1, 'post-handshake revoke should attempt once and fail');
+
+                // Dispose #1: teardown runs once AND retries revoke (still failing on attempt #2)
+                handle.dispose();
+                await new Promise((r) => setTimeout(r, 15));
+                assert.equal(revokeAttempts, 2);
+                assert.equal(iframeRemoveCalls, 1);
+                assert.equal(portCloseCalls, 1);
+                assert.equal(unsubBridgeCalls, 1);
+                assert.equal(unsubMirrorCalls, 1);
+
+                // Dispose #2 after IPC recovers: retries ONLY revoke_sandbox_document (attempt #3 succeeds)
+                failRevoke = false;
+                handle.dispose();
+                await new Promise((r) => setTimeout(r, 15));
+                assert.equal(revokeAttempts, 3);
+                assert.equal(iframeRemoveCalls, 1, 'iframe.remove must NOT re-run on revoke retry');
+                assert.equal(portCloseCalls, 1, 'port.close must NOT re-run on revoke retry');
+                assert.equal(unsubBridgeCalls, 1, 'unsubBridge must NOT re-run on revoke retry');
+                assert.equal(unsubMirrorCalls, 1, 'unsubMirror must NOT re-run on revoke retry');
+
+                // Dispose #3 after revoke succeeded: complete no-op (MUST NOT revoke again!)
+                handle.dispose();
+                await new Promise((r) => setTimeout(r, 15));
+                assert.equal(revokeAttempts, 3, 'succeeded revoke must NOT be retried again');
+                assert.equal(reported.filter((r) => r.ctx === 'revokeSandboxDocument').length, 2);
+            },
+            {
+                createPortPair() {
+                    return {
+                        port1: { onmessage: null, start() {}, close() { portCloseCalls += 1; }, postMessage() {} },
+                        port2: { onmessage: null, start() {}, close() {}, postMessage() {} },
+                    };
+                },
+            },
+        );
+
+        // Late registration resolving AFTER dispose() whose first revoke throws synchronously retries ONLY revoke on next dispose()
+        await withMockDomHost(async ({ container }) => {
+            const gate = Promise.withResolvers();
+            let failLateRevoke = true;
+            let lateRevokeAttempts = 0;
+            let iframeRemoveCalls = 0;
+
+            globalThis.window.isTauri = true;
+            globalThis.window.__TAURI_INTERNALS__ = {
+                invoke: (command) => {
+                    if (command === 'register_sandbox_document') return gate.promise;
+                    if (command === 'revoke_sandbox_document') {
+                        lateRevokeAttempts += 1;
+                        if (failLateRevoke) throw new Error('sync revoke throw');
+                        return Promise.resolve(null);
+                    }
+                    throw new Error(`Unexpected command: ${command}`);
+                },
+                convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+            };
+
+            const handle = mountTavernHelperSandbox({
+                container,
+                html: '<div>late-revoke-retry</div>',
+                headless: true,
+                bridge: null,
+                reportError: () => {},
+            });
+            const origRemove = handle.iframe.remove.bind(handle.iframe);
+            handle.iframe.remove = () => { iframeRemoveCalls += 1; return origRemove(); };
+
+            handle.dispose();
+            assert.equal(iframeRemoveCalls, 1);
+
+            gate.resolve('tok-late-retry');
+            await new Promise((r) => setTimeout(r, 15));
+            assert.equal(lateRevokeAttempts, 1);
+            assert.equal(handle.iframe.src, undefined);
+
+            failLateRevoke = false;
+            handle.dispose();
+            await new Promise((r) => setTimeout(r, 15));
+            assert.equal(lateRevokeAttempts, 2, 'subsequent dispose() must retry failed late revoke');
+            assert.equal(iframeRemoveCalls, 1, 'iframe.remove must NOT repeat on late revoke retry');
+
+            handle.dispose();
+            await new Promise((r) => setTimeout(r, 15));
+            assert.equal(lateRevokeAttempts, 2, 'succeeded late revoke must NOT repeat');
+        });
+
+        await new Promise((r) => setTimeout(r, 20));
+        assert.deepEqual(unhandledRejections, []);
+    } finally {
+        process.off('unhandledRejection', onUnhandled);
+    }
+});
+
+test('Phase B R2 (P1-02): ordinary floor preview WITHOUT onMountFailed immediately cleans up host subscriptions and iframe on failure while keeping violation banner until dispose', async () => {
+    for (const mode of ['handshake-timeout', 'port-transfer-throw']) {
+        let portCloseCalls = 0;
+        let port2CloseCalls = 0;
+        await withMockDomHost(
+            async ({ container, winListeners }) => {
+                let unsubBridgeCalls = 0;
+                let unsubMirrorCalls = 0;
+                let iframeRemoveCalls = 0;
+                let bannerRemoveCalls = 0;
+                let removeWinListenerCalls = 0;
+                const revoked = [];
+                let registeredHtml = '';
+
+                const origRemoveWinListener = globalThis.window.removeEventListener.bind(globalThis.window);
+                globalThis.window.removeEventListener = (type, fn) => {
+                    removeWinListenerCalls += 1;
+                    return origRemoveWinListener(type, fn);
+                };
+
+                const origCreateElement = globalThis.document.createElement.bind(globalThis.document);
+                globalThis.document.createElement = (tag) => {
+                    const el = origCreateElement(tag);
+                    if (tag === 'iframe') {
+                        const origRemove = el.remove.bind(el);
+                        el.remove = () => {
+                            iframeRemoveCalls += 1;
+                            return origRemove();
+                        };
+                        if (mode === 'port-transfer-throw') {
+                            el.contentWindow = {
+                                postMessage() {
+                                    throw new Error('port transfer failed');
+                                },
+                            };
+                        }
+                    } else if (tag === 'div') {
+                        el.remove = () => { bannerRemoveCalls += 1; };
+                    }
+                    return el;
+                };
+
+                const prepended = [];
+                container.prepend = (node) => { prepended.push(node); };
+
+                globalThis.window.isTauri = true;
+                globalThis.window.__TAURI_INTERNALS__ = {
+                    invoke: async (command, args) => {
+                        if (command === 'register_sandbox_document') {
+                            registeredHtml = args.html;
+                            return `tok-floor-${mode}`;
+                        }
+                        if (command === 'revoke_sandbox_document') {
+                            revoked.push(args.token);
+                            return null;
+                        }
+                        throw new Error(`Unexpected command: ${command}`);
+                    },
+                    convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+                };
+
+                // Intentionally omit `onMountFailed` (same contract as `html-code-preview.js`)
+                const handle = mountTavernHelperSandbox({
+                    container,
+                    html: `<div id="floor-card">${mode}</div>`,
+                    headless: false,
+                    handshakeTimeoutMs: mode === 'handshake-timeout' ? 25 : 5000,
+                    bridge: /** @type {any} */ ({
+                        subscribeEvents: () => () => { unsubBridgeCalls += 1; },
+                        onMirrorSync: () => () => { unsubMirrorCalls += 1; },
+                    }),
+                    reportError: () => {},
+                });
+
+                await new Promise((r) => setTimeout(r, 15));
+                if (mode === 'port-transfer-throw') {
+                    const nonceMatch = /"nonce":"([^"]+)"/.exec(registeredHtml);
+                    assert.ok(nonceMatch);
+                    for (const fn of (winListeners.get('message') || []).slice()) {
+                        fn({ source: handle.iframe.contentWindow, data: { type: 'tt-th:ready', nonce: nonceMatch[1] } });
+                    }
+                    await new Promise((r) => setTimeout(r, 15));
+                } else {
+                    await new Promise((r) => setTimeout(r, 45));
+                }
+
+                // BEFORE dispose() is ever called, failed ordinary floor MUST already release subscriptions, listener, port & iframe!
+                assert.equal(handle.getLifecycleState(), 'failed', `${mode}: state must be failed`);
+                assert.equal(unsubBridgeCalls, 1, `${mode}: subscribeEvents must unsubscribe immediately on mount failure`);
+                assert.equal(unsubMirrorCalls, 1, `${mode}: onMirrorSync must unsubscribe immediately on mount failure`);
+                assert.equal(iframeRemoveCalls, 1, `${mode}: failed iframe must be removed immediately`);
+                assert.equal(removeWinListenerCalls, 1, `${mode}: window message listener must be removed strictly once`);
+                assert.deepEqual(revoked, [`tok-floor-${mode}`], `${mode}: sandbox token must be revoked on failure`);
+                assert.equal(prepended.length, 1, `${mode}: violation banner must stay rendered on non-headless floor card`);
+                assert.equal(bannerRemoveCalls, 0, `${mode}: violation banner remains visible until outer dispose()`);
+                if (mode === 'port-transfer-throw') {
+                    assert.equal(portCloseCalls, 1);
+                    assert.equal(port2CloseCalls, 1);
+                }
+
+                // Calling dispose() later transitions failed -> disposed, removes banner once, and does NOT duplicate any cleanup!
+                handle.dispose();
+                assert.equal(handle.getLifecycleState(), 'disposed', `${mode}: dispose() must transition failed -> disposed`);
+                assert.equal(bannerRemoveCalls, 1, `${mode}: dispose() removes violation banner once`);
+                assert.equal(unsubBridgeCalls, 1, `${mode}: dispose() must NOT duplicate unsubBridge`);
+                assert.equal(unsubMirrorCalls, 1, `${mode}: dispose() must NOT duplicate unsubMirror`);
+                assert.equal(iframeRemoveCalls, 1, `${mode}: dispose() must NOT duplicate iframe.remove`);
+                assert.equal(removeWinListenerCalls, 1, `${mode}: dispose() must NOT duplicate removeEventListener`);
+
+                // Calling dispose() a second time is strictly idempotent
+                handle.dispose();
+                assert.equal(bannerRemoveCalls, 1);
+                assert.equal(unsubBridgeCalls, 1);
+                assert.equal(unsubMirrorCalls, 1);
+                assert.equal(iframeRemoveCalls, 1);
+                assert.equal(removeWinListenerCalls, 1);
+            },
+            {
+                createPortPair() {
+                    return {
+                        port1: { onmessage: null, start() {}, close() { portCloseCalls += 1; }, postMessage() {} },
+                        port2: { onmessage: null, start() {}, close() { port2CloseCalls += 1; }, postMessage() {} },
+                    };
+                },
+            },
+        );
+    }
+
+    // P1-02-R1: when port-transfer throws AND hostPort.close() fails on attempt 1, reference is retained so dispose() retries ONLY port close until recovery
+    {
+        let failPort1Close = true;
+        let port1CloseCalls = 0;
+        let port2CloseCalls = 0;
+        let port1PostCalls = 0;
+        const portCloseError = new Error('hostPort.close transient boom');
+
+        await withMockDomHost(
+            async ({ container, winListeners }) => {
+                let unsubBridgeCalls = 0;
+                let unsubMirrorCalls = 0;
+                let iframeRemoveCalls = 0;
+                let bannerRemoveCalls = 0;
+                let registeredHtml = '';
+
+                const origCreateElement = globalThis.document.createElement.bind(globalThis.document);
+                globalThis.document.createElement = (tag) => {
+                    const el = origCreateElement(tag);
+                    if (tag === 'iframe') {
+                        const origRemove = el.remove.bind(el);
+                        el.remove = () => { iframeRemoveCalls += 1; return origRemove(); };
+                        el.contentWindow = {
+                            postMessage() { throw new Error('port transfer failed'); },
+                        };
+                    } else if (tag === 'div') {
+                        el.remove = () => { bannerRemoveCalls += 1; };
+                    }
+                    return el;
+                };
+                container.prepend = () => {};
+
+                globalThis.window.isTauri = true;
+                globalThis.window.__TAURI_INTERNALS__ = {
+                    invoke: async (command, args) => {
+                        if (command === 'register_sandbox_document') {
+                            registeredHtml = args.html;
+                            return 'tok-port-close-retry';
+                        }
+                        if (command === 'revoke_sandbox_document') return null;
+                        throw new Error(`Unexpected command: ${command}`);
+                    },
+                    convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+                };
+
+                const handle = mountTavernHelperSandbox({
+                    container,
+                    html: '<div id="port-close-retry">retry</div>',
+                    headless: false,
+                    bridge: /** @type {any} */ ({
+                        subscribeEvents: () => () => { unsubBridgeCalls += 1; },
+                        onMirrorSync: () => () => { unsubMirrorCalls += 1; },
+                    }),
+                    reportError: () => {},
+                });
+
+                await new Promise((r) => setTimeout(r, 15));
+                const nonceMatch = /"nonce":"([^"]+)"/.exec(registeredHtml);
+                assert.ok(nonceMatch);
+                for (const fn of (winListeners.get('message') || []).slice()) {
+                    fn({ source: handle.iframe.contentWindow, data: { type: 'tt-th:ready', nonce: nonceMatch[1] } });
+                }
+                await new Promise((r) => setTimeout(r, 15));
+
+                // Attempt 1 (during fail cleanup): port1.close threw & stayed retained, port2.close succeeded once, other cleanup ran once
+                assert.equal(handle.getLifecycleState(), 'failed');
+                assert.equal(port1CloseCalls, 1);
+                assert.equal(port2CloseCalls, 1);
+                assert.equal(unsubBridgeCalls, 1);
+                assert.equal(unsubMirrorCalls, 1);
+                assert.equal(iframeRemoveCalls, 1);
+                assert.equal(bannerRemoveCalls, 0);
+
+                // Even while port1 is unclosed awaiting retry, failed handle MUST NOT post messages over it
+                handle.emitEvent('ping', [1]);
+                handle.updateThemeVars({ '--x': '1' });
+                assert.equal(port1PostCalls, 0, 'failed handle must NEVER post to unclosed port');
+
+                // Attempt 2 (dispose while port1.close STILL throws): throws portCloseError, removes banner once, does NOT duplicate port2 or other cleanup!
+                assert.throws(() => handle.dispose(), (err) => err === portCloseError);
+                assert.equal(handle.getLifecycleState(), 'disposed');
+                assert.equal(port1CloseCalls, 2);
+                assert.equal(port2CloseCalls, 1, 'already-closed port2 must NOT be closed again');
+                assert.equal(bannerRemoveCalls, 1);
+                assert.equal(unsubBridgeCalls, 1);
+                assert.equal(unsubMirrorCalls, 1);
+                assert.equal(iframeRemoveCalls, 1);
+
+                // Attempt 3 (port1.close recovers): dispose() succeeds cleanly & clears reference
+                failPort1Close = false;
+                handle.dispose();
+                assert.equal(port1CloseCalls, 3);
+                assert.equal(port2CloseCalls, 1);
+                assert.equal(bannerRemoveCalls, 1);
+                assert.equal(unsubBridgeCalls, 1);
+                assert.equal(unsubMirrorCalls, 1);
+                assert.equal(iframeRemoveCalls, 1);
+
+                // Attempt 4 (strictly idempotent after full completion)
+                handle.dispose();
+                assert.equal(port1CloseCalls, 3);
+            },
+            {
+                createPortPair() {
+                    return {
+                        port1: {
+                            onmessage: null,
+                            start() {},
+                            postMessage() { port1PostCalls += 1; },
+                            close() {
+                                port1CloseCalls += 1;
+                                if (failPort1Close) throw portCloseError;
+                            },
+                        },
+                        port2: { onmessage: null, start() {}, close() { port2CloseCalls += 1; }, postMessage() {} },
+                    };
+                },
+            },
+        );
+    }
+});

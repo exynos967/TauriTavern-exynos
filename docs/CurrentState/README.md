@@ -4,7 +4,7 @@
 
 | 模块 | 文档内容 |
 | --- | --- |
-| [第三方扩展](ThirdPartyExtensions.md) | 加载、发现与资源访问 |
+| [扩展与资源桥](ThirdPartyExtensions.md) | 内置扩展加载、第三方 JS 扩展退场与宿主资源桥 |
 | [移动端视口](MobileStyleAdaptation.md) | 原生内容视口、窗口背景与第一方移动端行为 |
 | [启动流程](StartupOptimization.md) | Shell、Core、Full 阶段 |
 | [安全模式](SafeMode.md) | 进入方式、恢复范围与找回设置 |

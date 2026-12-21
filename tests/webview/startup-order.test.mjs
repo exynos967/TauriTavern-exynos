@@ -7,10 +7,11 @@ const toastShown = Promise.withResolvers();
 window.toastr.warning = message => { toasts.push(message); toastShown.resolve(); };
 // Host-ready modules install their listeners after startup; emit once the sync listener exists.
 const syncListening = Promise.withResolvers();
-const listen = window.__TAURI__.event.listen;
-window.__TAURI__.event.listen = (name, callback) => {
-    if (name === 'sync_auto:toast') syncListening.resolve();
-    return listen(name, callback);
+const invoke = window.__TAURI_INTERNALS__.invoke;
+window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+    const result = await invoke(command, args, options);
+    if (command === 'plugin:event|listen' && args?.event === 'sync_auto:toast') syncListening.resolve();
+    return result;
 };
 
 test('main application initializes and early host events wait for APP_READY', async () => {

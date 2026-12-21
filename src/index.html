@@ -4,7 +4,7 @@
 <head>
     <title>TauriTavern</title>
     <base href="/">
-    <script src="dist/app-importmap.js"></script>
+    <!-- TAURITAVERN_IMPORTMAP -->
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, viewport-fit=cover, initial-scale=1, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -12,22 +12,8 @@
     <meta name="darkreader-lock">
     <meta name="robots" content="noindex, nofollow" />
     <meta name="theme-color" content="#333">
-    <script>
-        // Restore the device-local appearance before the application modules load.
-        try {
-            if (localStorage.getItem('tauritavern:oled_background') !== null) {
-                document.documentElement.classList.add('tt-oled-background');
-            }
-        } catch (error) {
-            console.warn('Could not restore OLED background setting:', error);
-        }
-    </script>
-    <style>
-        /* Put critical CSS here. The rest should go in stylesheets. */
-        body {
-            background-color: rgb(36, 36, 37);
-        }
-    </style>
+    <script src="scripts/tauri/startup/oled-boot.js"></script>
+    <link rel="stylesheet" href="css/oled-boot.css">
     <link rel="manifest" crossorigin="use-credentials" href="manifest.json">
     <link rel="stylesheet" href="dist/fonts-icons.bundle.css">
     <link rel="stylesheet" href="dist/app-styles.bundle.css">
@@ -103,17 +89,9 @@
                         <h3 class="margin0 flex1" data-i18n="Extensions">
                             Extensions
                         </h3>
-                        <label for="extensions_notify_updates" class="checkbox_label flexNoGap">
-                            <input id="extensions_notify_updates" type="checkbox">
-                            <span data-i18n="Notify on extension updates">Notify on extension updates</span>
-                        </label>
                         <div id="extensions_details" class="menu_button_icon menu_button">
                             <i class="fa-solid fa-cubes"></i>
                             <span data-i18n="Manage extensions">Manage extensions</span>
-                        </div>
-                        <div id="third_party_extension_button" title="Import Extension From Git Repo" data-i18n="[title]Import Extension From Git Repo" class="menu_button menu_button_icon">
-                            <i class="fa-solid fa-cloud-arrow-down"></i>
-                            <span data-i18n="Install extension">Install extension</span>
                         </div>
                     </div>
                     <div id="extensions_settings" class="flex1 wide50p">
@@ -239,7 +217,7 @@
 
                 <div class="scrollableInner">
                     <div name="Solo Char Create/Edit Panel" id="rm_ch_create_block" class="right_menu flex-container flexFlowColumn" style="display: none;">
-                        <form id="form_create" action="javascript:void(null);" method="post" enctype="multipart/form-data">
+                        <form id="form_create" action="" method="post" enctype="multipart/form-data" data-tt-no-native-submit>
                             <div id="avatar-and-name-block">
                                 <div id="name_div">
                                     <input id="character_name_pole" name="ch_name" class="text_pole" data-i18n="[placeholder]Name this character;[aria-label]Name this character" placeholder="Name this character" value="" autocomplete="off" aria-label="Name this character" aria-describedby="character_name_pole_tokens_description">
@@ -547,7 +525,7 @@
                         </div>
                     </div>
                     <div id="rm_character_import" class="right_menu" style="display: none;">
-                        <form id="form_import" action="javascript:void(null);" method="post" enctype="multipart/form-data">
+                        <form id="form_import" action="" method="post" enctype="multipart/form-data" data-tt-no-native-submit>
                             <input multiple type="file" id="character_import_file" accept=".json, image/png, .yaml, .yml, .charx, .byaf" name="avatar">
                             <input id="character_import_file_type" name="file_type" class="text_pole" value="" autocomplete="off">
                         </form>
@@ -864,7 +842,7 @@
             <div id="select_chat_popup" role="dialog" aria-labelledby="ChatHistoryCharName chat_history_title" tabindex="-1">
                 <div name="selectChatPopupHeader" class="flex-container alignitemscenter justifySpaceBetween flexGap10">
                     <div id="select_chat_import"> <!-- import chat popup header -->
-                        <form id="form_import_chat" action="javascript:void(null);" method="post" enctype="multipart/form-data" style="display: none;">
+                        <form id="form_import_chat" action="" method="post" enctype="multipart/form-data" data-tt-no-native-submit style="display: none;">
                             <input type="file" id="chat_import_file" accept=".json, .jsonl" multiple name="avatar">
                             <input id="chat_import_file_type" name="file_type" class="text_pole" value="" autocomplete="off" style="display: none;">
                             <input id="chat_import_avatar_url" name="avatar_url" class="text_pole" value="" autocomplete="off" style="display: none;">

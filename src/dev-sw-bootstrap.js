@@ -5,7 +5,7 @@
 
     const serviceWorker = navigator.serviceWorker;
     if (!serviceWorker) {
-        console.warn('Tauri dev resource bridge is unavailable: Service Workers are not supported in this context. User CSS, third-party extensions and user resources will not be available through the dev server.');
+        console.warn('Tauri dev resource bridge is unavailable: Service Workers are not supported in this context. User CSS and user resources will not be available through the dev server.');
         return;
     }
 

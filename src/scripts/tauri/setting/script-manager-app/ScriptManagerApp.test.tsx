@@ -250,7 +250,7 @@ test('displays and clears runtime sandbox violation diagnostics and works when r
 
     cleanup();
 
-    // Runtime-inactive mode (e.g. delegated to JS-Slash-Runner) still allows browsing and disables button execution.
+    // Runtime-inactive mode still allows browsing and disables button execution.
     render(<ScriptManagerApp {...harness.options} runtime={null} />);
     await screen.findByText('Runtime Inactive');
     expect(screen.getByText(/Background Scoped Script Runtime is inactive/i)).toBeTruthy();

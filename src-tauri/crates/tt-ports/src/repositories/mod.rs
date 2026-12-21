@@ -14,7 +14,6 @@ pub mod chat_state_repository;
 pub mod chat_types;
 pub mod content_repository;
 pub mod cors_proxy_repository;
-pub mod extension_repository;
 pub mod extension_store_repository;
 pub mod grant_repository;
 pub mod group_chat_repository;

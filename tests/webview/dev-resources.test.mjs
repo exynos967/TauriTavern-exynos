@@ -38,7 +38,7 @@ test('dev READY resolves only after the active worker controls the page', async 
         },
     };
     window.sessionStorage.setItem('tauritavern:dev-sw-session', 'active');
-    window.__TAURI__.core.convertFileSrc = () => 'tt-ext://localhost/';
+    window.__TAURI_INTERNALS__.convertFileSrc = () => 'tt-ext://localhost/';
     injectBootstrapScript(window, window.location.origin);
 
     try {

@@ -2,4 +2,5 @@
 mod android_body_stream;
 #[cfg(any(dev, debug_assertions))]
 pub mod dev_protocol_endpoint;
+pub mod sandbox_protocol;
 pub mod tauri_resource_adapter;

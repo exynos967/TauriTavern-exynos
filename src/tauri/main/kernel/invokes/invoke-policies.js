@@ -27,15 +27,6 @@ const SETTINGS_WRITE_COMMANDS = new Set([
 ]);
 
 /** @type {ReadonlySet<string>} */
-const EXTENSION_WRITE_COMMANDS = new Set([
-    'install_extension',
-    'delete_extension',
-    'move_extension',
-    'update_extension',
-    'switch_extension_branch',
-]);
-
-/** @type {ReadonlySet<string>} */
 const TAURITAVERN_SETTINGS_WRITE_COMMANDS = new Set([
     'update_tauritavern_settings',
     'set_keys_exposure',
@@ -113,10 +104,6 @@ export function getInvalidatedCacheCommands(command, args) {
 
     if (SETTINGS_WRITE_COMMANDS.has(normalized)) {
         targets.push('get_sillytavern_settings');
-    }
-
-    if (EXTENSION_WRITE_COMMANDS.has(normalized)) {
-        targets.push('get_extensions');
     }
 
     if (TAURITAVERN_SETTINGS_WRITE_COMMANDS.has(normalized)) {

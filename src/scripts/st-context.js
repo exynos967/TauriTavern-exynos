@@ -74,9 +74,7 @@ import {
 import {
     extension_settings,
     getExtensionManifest,
-    isPromptTemplateDelegatedToThirdParty,
     ModuleWorkerWrapper,
-    openThirdPartyExtensionMenu,
     renderExtensionTemplate,
     renderExtensionTemplateAsync,
     saveMetadataDebounced,
@@ -208,7 +206,6 @@ export function getContext() {
         hideLoader,
         mainApi: main_api,
         extensionSettings: extension_settings,
-        isPromptTemplateDelegatedToThirdParty,
         ModuleWorkerWrapper,
         getTokenizerModel,
         generateQuietPrompt,
@@ -309,7 +306,6 @@ export function getContext() {
         unshallowCharacter,
         unshallowGroupMembers,
         getExtensionManifest,
-        openThirdPartyExtensionMenu,
         symbols: {
             ignore: IGNORE_SYMBOL,
         },

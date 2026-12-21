@@ -27,7 +27,6 @@ import { createBlockContent } from './scripts/tauri/message/block-content.js';
 import { splitMessageBlocks } from './scripts/tauri/message/message-blocks.js';
 import { getCodeHighlightCoordinator } from './scripts/tauri/perf/code-highlight-coordinator.js';
 import { installModalSelectionRelease } from './scripts/tauri/perf/modal-selection.js';
-import { assertRequiredChatSurfaceParticipants, ChatSurfaceMissingParticipantError } from './tauri/main/services/chat-surface/capability-gate.js';
 import { installChatSurfaceRuntime } from './tauri/main/services/chat-surface/install.js';
 import {
     initializeChatVirtualization,
@@ -276,7 +275,7 @@ import {
 } from './scripts/utils.js';
 import { debounce_timeout, GENERATION_TYPE_TRIGGERS, IGNORE_SYMBOL, inject_ids, MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, OVERSWIPE_BEHAVIOR, SCROLL_BEHAVIOR, SWIPE_DIRECTION, SWIPE_SOURCE, SWIPE_STATE } from './scripts/constants.js';
 
-import { activateDeferredThirdPartyExtensions, activateRequiredChatSurfaceExtensions, activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, ChatSurfaceRendererConflictError, doDailyExtensionUpdatesCheck, extension_settings, flushPendingMetadataSave, initExtensions, isCodeRenderDelegatedToThirdPartyRenderer, isPromptTemplateDelegatedToThirdParty, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
+import { activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, extension_settings, flushPendingMetadataSave, initExtensions, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
 import { CONNECT_API_MAP, executeSlashCommandsOnChatInput, initDefaultSlashCommands, initSlashCommandAutoComplete, isExecutingCommandsFromChatInput, pauseScriptExecution, stopScriptExecution, UNIQUE_APIS } from './scripts/slash-commands.js';
 import { initMacroAutoComplete } from './scripts/autocomplete/MacroAutoComplete.js';
 import {
@@ -801,15 +800,7 @@ let chatVirtualizationRecoveryPromise = null;
  * @param {unknown} fault
  */
 function describeChatVirtualizationFault(fault) {
-    if (fault instanceof ChatSurfaceRendererConflictError) {
-        return `<p>${t`Multiple extensions have code block rendering enabled: ${escapeHtml(fault.displayNames.join(', '))}. Chat DOM Virtualization cannot support multiple renderers at once. Please enable rendering in only one extension.`}</p>`;
-    }
-    const help = fault instanceof ChatSurfaceMissingParticipantError
-        ? `<p>${t`Chat DOM Virtualization requires renderer extensions that support ChatSurface. Use the official versions listed below or later:`}</p>
-            <div>${t`JS-Slash-Runner 4.9.1 or later:`} <a href="https://github.com/N0VI028/JS-Slash-Runner" target="_blank" rel="noopener noreferrer">N0VI028/JS-Slash-Runner</a></div>
-            <div>${t`LittleWhiteBox 3.0.4 or later:`} <a href="https://github.com/RT15548/LittleWhiteBox" target="_blank" rel="noopener noreferrer">RT15548/LittleWhiteBox</a></div>
-            <p>${t`If an extension was installed from another repository, reinstall it from the official repository to receive upstream updates.`}</p>`
-        : `<p>${t`Include the details below when you report this problem.`}</p>`;
+    const help = `<p>${t`Include the details below when you report this problem.`}</p>`;
     const details = [];
     for (let error = fault; error !== undefined; error = error instanceof Error ? error.cause : undefined) {
         details.push(error instanceof Error ? error.message : String(error));
@@ -855,7 +846,6 @@ registerHtmlCodePreviewParticipant({
     decorateCodeBlocks: addCopyToCodeBlocks,
     releaseCodeBlocks: element => getCodeHighlightCoordinator().releaseSubtree(element),
     isEnabled: () => extension_settings.code_render?.enabled === true,
-    isSuppressed: () => isCodeRenderDelegatedToThirdPartyRenderer(),
     shouldReplaceLastMessageByDefault: () => extension_settings.code_render?.replace_last_message_by_default === true,
 });
 
@@ -1489,33 +1479,21 @@ async function firstLoadInit() {
         initSwipePicker();
         addDebugFunctions();
 
-        let deferThirdPartyExtensions = false;
         if (extensionsEnabled) {
             await extensionsDiscoveryPromise;
-            const enableAutoUpdate = Boolean(settingsSnapshot?.enable_extensions_auto_update);
-            const isVersionChanged = settings.currentVersion !== currentVersion;
 
             const isAndroid = hostPlatform() === 'android';
             const startupExtensionParallelism = isAndroid ? 1 : 2;
 
-            deferThirdPartyExtensions = await activateStartupSystemExtensions({
-                versionChanged: isVersionChanged,
-                enableAutoUpdate,
+            await activateStartupSystemExtensions({
                 parallelism: startupExtensionParallelism,
             });
 
-            if (!deferThirdPartyExtensions) {
-                await eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED);
-                doDailyExtensionUpdatesCheck();
-            }
+            await eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED);
         }
 
         if (isChatVirtualizationEnabled()) {
             try {
-                const requirements = extensionsEnabled
-                    ? await activateRequiredChatSurfaceExtensions()
-                    : [];
-                assertRequiredChatSurfaceParticipants(requirements);
                 chatSurface.enableMutationGuard();
             } catch (error) {
                 await offerChatVirtualizationRecovery(error, { startup: true });
@@ -1523,7 +1501,7 @@ async function firstLoadInit() {
             }
         }
 
-        const initialChatLoad = autoloadLastChat().catch((error) => {
+        void autoloadLastChat().catch((error) => {
             console.error('Failed to auto-load the last chat:', error);
             toastr.error(t`Failed to auto-load the last chat. Check the console for details.`);
         });
@@ -1539,26 +1517,6 @@ async function firstLoadInit() {
             await nextPaint();
             void warmTokenizerCache();
             await initScrapers();
-
-            if (extensionsEnabled && deferThirdPartyExtensions) {
-                await nextPaint();
-                try {
-                    await activateDeferredThirdPartyExtensions({ parallelism: 1 });
-                } catch (error) {
-                    console.error('Failed to activate deferred third-party extensions:', error);
-                    toastr.error(t`Failed to initialize third-party extensions. Check the console for details.`);
-                    return;
-                }
-                await eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED);
-                await initialChatLoad;
-                try {
-                    await refreshChatContent();
-                } catch (error) {
-                    console.error('Failed to refresh messages after extension initialization:', error);
-                    toastr.error(t`Could not refresh message contents. Reopen the chat to try again.`);
-                }
-                doDailyExtensionUpdatesCheck();
-            }
         })();
 
     } catch (error) {
@@ -6554,7 +6512,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             extraWorldBooks: authoritativeGlobalWorldBooks, extensionPrompts,
             upToMessageCount: type === 'swipe' ? Math.max(0, chat.length - 1) : null,
             readOnlyPreview: dryRun,
-            evaluateEjs: !isPromptTemplateDelegatedToThirdParty(),
+            evaluateEjs: true,
             characterId: activeCharacterId,
             activeCharacterName,
             groupMemberNames,
@@ -9712,7 +9670,7 @@ async function syncBranchStateProjectionForActiveSwipe(swipedMesId = null, { thr
         }
     }
 
-    if (!hostSupportsNativeChatCompiler || isPromptTemplateDelegatedToThirdParty() || !tryGetActiveChatRef()) {
+    if (!hostSupportsNativeChatCompiler || !tryGetActiveChatRef()) {
         return;
     }
     const chatApi = window.__TAURITAVERN__?.api?.chat;
@@ -9884,7 +9842,7 @@ async function syncAuthoritativeGlobalWorldbooks({ allowEmptyOverride } = {}) {
 }
 
 async function applyNativeOutputSideEffects(messageId, type, options = {}) {
-    if (!hostSupportsNativeChatCompiler || main_api !== 'openai' || isPromptTemplateDelegatedToThirdParty()
+    if (!hostSupportsNativeChatCompiler || main_api !== 'openai'
         || !['normal', 'regenerate', 'swipe', 'continue', 'appendFinal', undefined].includes(type)) return false;
     const api = window.__TAURITAVERN__?.api;
     if (!api?.chat?.current?.ref || !api?.chat?.current?.handle || !api.promptTemplate?.applyOutputSideEffects) return false;
@@ -11504,10 +11462,8 @@ async function applySettingsSnapshot(data, initLoaderHandle = null) {
             applyExtensionSettings(settings);
         } else {
             Object.assign(extension_settings, (settings.extension_settings ?? {}));
-            $('#third_party_extension_button').addClass('disabled');
             $('#extensions_details').addClass('disabled');
             $('#extensions_connect').addClass('disabled');
-            $('#extensions_notify_updates').attr('disabled', 'disabled');
             $('#extensions_autoconnect').attr('disabled', 'disabled');
             $('#extensions_url').attr('disabled', 'disabled');
             $('#extensions_api_key').attr('disabled', 'disabled');

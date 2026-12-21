@@ -11,32 +11,65 @@ const keydown = init => new KeyboardEvent('keydown', { key: 'F11', cancelable: t
 
 test('F11 toggles native fullscreen and restores windowed geometry before shutdown', async () => {
     let fullscreen = false;
+    let nextCbId = 1;
+    let nextEventId = 1;
+    const callbacks = new Map();
+    const listeners = new Map();
     let resizeListener = null;
     let moveListener = null;
     const requestedStates = [];
     const windowedSize = { width: 1280, height: 800 };
     const windowedPosition = { x: 320, y: 109 };
-    rs.stubGlobal('__TAURI__', {
-        window: {
-            getCurrentWindow: () => ({
-                isFullscreen: async () => fullscreen,
-                innerSize: async () => fullscreen ? { width: 1920, height: 1080 } : windowedSize,
-                outerPosition: async () => fullscreen ? { x: 0, y: 0 } : windowedPosition,
-                setFullscreen: async (value) => {
-                    fullscreen = value;
-                    requestedStates.push(value);
-                    resizeListener?.();
-                    moveListener?.();
-                },
-                onResized: async (listener) => {
-                    resizeListener = listener;
-                    return () => { resizeListener = null; };
-                },
-                onMoved: async (listener) => {
-                    moveListener = listener;
-                    return () => { moveListener = null; };
-                },
-            }),
+    const unregisterEvent = (eventId) => {
+        const entry = listeners.get(eventId);
+        if (!entry) return;
+        listeners.delete(eventId);
+        callbacks.delete(entry.handlerId);
+        if (entry.event === 'tauri://resize') resizeListener = null;
+        if (entry.event === 'tauri://move') moveListener = null;
+    };
+    rs.stubGlobal('__TAURI__', undefined);
+    rs.stubGlobal('__TAURI_EVENT_PLUGIN_INTERNALS__', {
+        unregisterListener: (_event, eventId) => unregisterEvent(eventId),
+    });
+    rs.stubGlobal('__TAURI_INTERNALS__', {
+        metadata: { currentWindow: { label: 'main' } },
+        transformCallback: (cb) => {
+            const id = nextCbId++;
+            callbacks.set(id, cb);
+            return id;
+        },
+        unregisterCallback: (id) => {
+            callbacks.delete(id);
+        },
+        invoke: async (command, args) => {
+            switch (command) {
+                case 'plugin:window|is_fullscreen':
+                    return fullscreen;
+                case 'plugin:window|inner_size':
+                    return fullscreen ? { width: 1920, height: 1080 } : windowedSize;
+                case 'plugin:window|outer_position':
+                    return fullscreen ? { x: 0, y: 0 } : windowedPosition;
+                case 'plugin:window|set_fullscreen':
+                    fullscreen = args.value;
+                    requestedStates.push(args.value);
+                    resizeListener?.({ event: 'tauri://resize', payload: fullscreen ? { width: 1920, height: 1080 } : windowedSize });
+                    moveListener?.({ event: 'tauri://move', payload: fullscreen ? { x: 0, y: 0 } : windowedPosition });
+                    return null;
+                case 'plugin:event|listen': {
+                    const eventId = nextEventId++;
+                    const handler = callbacks.get(args.handler);
+                    listeners.set(eventId, { event: args.event, handlerId: args.handler });
+                    if (args.event === 'tauri://resize') resizeListener = handler;
+                    if (args.event === 'tauri://move') moveListener = handler;
+                    return eventId;
+                }
+                case 'plugin:event|unlisten':
+                    unregisterEvent(args.eventId);
+                    return null;
+                default:
+                    throw new Error(`Unexpected command: ${command}`);
+            }
         },
     });
 

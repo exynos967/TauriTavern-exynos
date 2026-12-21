@@ -25,14 +25,12 @@ test.afterEach(() => {
 function installSettingsCommitMock(onFinish) {
     const handlers = createByteCommitHandlers('settings', onFinish);
     globalThis.window = {
-        __TAURI__: {
-            core: {
-                invoke: async (command, args, options) => {
-                    if (Object.prototype.hasOwnProperty.call(handlers, command)) {
-                        return handlers[command](args, options);
-                    }
-                    throw new Error(`Unexpected IPC command: ${command}`);
-                },
+        __TAURI_INTERNALS__: {
+            invoke: async (command, args, options) => {
+                if (Object.prototype.hasOwnProperty.call(handlers, command)) {
+                    return handlers[command](args, options);
+                }
+                throw new Error(`Unexpected IPC command: ${command}`);
             },
         },
     };

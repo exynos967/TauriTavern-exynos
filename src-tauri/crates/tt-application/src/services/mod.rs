@@ -32,7 +32,6 @@ pub mod data_archive_service;
 pub mod data_change_reconciler;
 pub mod database_service;
 pub mod embedding_service;
-pub mod extension_service;
 pub mod extension_store_service;
 pub mod external_import_service;
 pub mod generation_runtime;

@@ -117,10 +117,6 @@ label[for="extensions_autoconnect"] {
     color: limegreen;
 }
 
-.extensions_info .third_party_toolbar {
-    user-select: none;
-}
-
 input.extension_missing[type="checkbox"] {
     opacity: 0.5;
 }

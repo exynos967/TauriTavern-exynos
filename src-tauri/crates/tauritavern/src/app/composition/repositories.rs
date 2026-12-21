@@ -9,7 +9,6 @@ use crate::infrastructure::logging::llm_api_logs::{
     LoggingChatCompletionRepository, LoggingTextCompletionRepository,
 };
 use crate::infrastructure::repositories::file_content_repository::FileContentRepository;
-use tt_adapter_extension::FileExtensionRepository;
 use tt_adapter_media::{
     FileAvatarRepository, FileBackgroundRepository, FileImageMetadataRepository,
     MediaAvatarImageProcessor,
@@ -50,7 +49,6 @@ use tt_ports::repositories::chat_repository::ChatRepository;
 use tt_ports::repositories::chat_state_repository::ChatStateRepository;
 use tt_ports::repositories::content_repository::ContentRepository;
 use tt_ports::repositories::cors_proxy_repository::CorsProxyRepository;
-use tt_ports::repositories::extension_repository::ExtensionRepository;
 use tt_ports::repositories::extension_store_repository::ExtensionStoreRepository;
 use tt_ports::repositories::grant_repository::GrantRepository;
 use tt_ports::repositories::group_chat_repository::GroupChatRepository;
@@ -97,7 +95,6 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) sprite_repository: Arc<dyn SpriteRepository>,
     pub(in crate::app::composition) content_repository: Arc<dyn ContentRepository>,
     pub(in crate::app::composition) asset_repository: Arc<dyn AssetRepository>,
-    pub(in crate::app::composition) extension_repository: Arc<dyn ExtensionRepository>,
     pub(in crate::app::composition) extension_store_repository: Arc<dyn ExtensionStoreRepository>,
     pub(in crate::app::composition) avatar_repository: Arc<dyn AvatarRepository>,
     pub(in crate::app::composition) group_repository: Arc<dyn GroupRepository>,
@@ -224,20 +221,6 @@ pub(in crate::app::composition) fn avatar_repository(
     ))
 }
 
-pub(in crate::app::composition) async fn extension_repository(
-    environment: &HostEnvironment,
-    data_directory: &DataDirectory,
-) -> Arc<FileExtensionRepository> {
-    let repository = Arc::new(FileExtensionRepository::new(
-        data_directory.default_user().join("extensions"),
-        data_directory.global_extensions().to_path_buf(),
-        data_directory.extension_sources().to_path_buf(),
-        environment.http_client_pool.clone(),
-    ));
-    repository.cleanup_orphaned_staging().await;
-    repository
-}
-
 pub(super) async fn build(
     environment: &HostEnvironment,
     app_root: &Path,
@@ -317,9 +300,6 @@ pub(super) async fn build(
         default_user_dir.join("assets"),
         default_user_dir.join("characters"),
     ));
-
-    let extension_repository: Arc<dyn ExtensionRepository> =
-        extension_repository(environment, data_directory).await;
 
     let extension_store_repository = Arc::new(SqliteExtensionStoreRepository::new(
         Arc::clone(&sqlite_library),
@@ -504,7 +484,6 @@ pub(super) async fn build(
         sprite_repository,
         content_repository,
         asset_repository,
-        extension_repository,
         extension_store_repository,
         avatar_repository,
         group_repository,

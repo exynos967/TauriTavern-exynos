@@ -27,14 +27,14 @@ These are TauriTavern's own documents, from the same source revision as this app
 
 ## How the frontend works
 
-- `references/FrontendGuide.md` — How the frontend is put together: boot sequence, directory layout, how `/api/*` requests reach the Rust backend, chat payload and DOM boundaries, ChatSurface ownership, theme scope, Chat Completion parameters, and how third-party extensions are adapted.
+- `references/FrontendGuide.md` — How the frontend is put together: boot sequence, directory layout, how `/api/*` requests reach the Rust backend, chat payload and DOM boundaries, ChatSurface ownership, theme scope, Chat Completion parameters, and how built-in extensions are loaded.
 - `references/FrontendHostContract.md` — What TauriTavern guarantees to pages and extensions: readiness signals, global objects such as `window.__TAURITAVERN__` and lodash `_`, request routing, compatibility patches, and the smoke tests that pin them down.
 
 ## Features and platforms
 
 - `references/CurrentState/NativeApiFormats.md` — How chat completion payloads and responses translate to provider-native formats (Responses, Claude, Gemini).
 - `references/CurrentState/TextCompletion.md` — Text completion for self-hosted servers and cloud services: supported types, routes, prompt/stream handling, error shapes, cancellation and iOS policy.
-- `references/CurrentState/ThirdPartyExtensions.md` — Third-party extensions: install and update rules, local and global folders and which wins, supported compatibility, what is not supported (such as server plugins), and regression checks.
+- `references/CurrentState/ThirdPartyExtensions.md` — Extension model and host resource bridge: built-in system extension loading, retirement of unsandboxed third-party JS extensions in favor of native runtimes, and browser-native host resource endpoints.
 - `references/CurrentState/LoggingObservability.md` — Where logs go, how errors reach the user as notifications, and the developer observability tools.
 - `references/CurrentState/RequestInspector.md` — The Request Inspector: how an LLM request is recorded, how the structured view and readable text are derived from the record, and the request preview before sending.
 - `references/CurrentState/UserEndpointAccess.md` — Native approval for custom API endpoints (custom URL, reverse proxy) and import download sources: when it asks, pre-approved sources, where approvals are stored, and what cancelling does.

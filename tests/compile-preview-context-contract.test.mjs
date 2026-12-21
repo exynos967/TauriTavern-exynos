@@ -49,14 +49,9 @@ test('buildCompilePreviewDto fails fast when stableId cannot be resolved instead
     });
 });
 
-test('buildCompilePreviewDto resolves canonical stableChatId and reflects third-party EJS delegation', async () => {
+test('buildCompilePreviewDto resolves canonical stableChatId and defaults evaluateEjs to true', async () => {
     const chatRef = { kind: 'character', characterId: 'Alice', fileName: 'chat.jsonl' };
     await withWindow({
-        SillyTavern: {
-            getContext: () => ({
-                isPromptTemplateDelegatedToThirdParty: () => true,
-            }),
-        },
         __TAURITAVERN__: {
             api: {
                 chat: {
@@ -70,6 +65,9 @@ test('buildCompilePreviewDto resolves canonical stableChatId and reflects third-
         assert.deepEqual(dto.chatRef, chatRef);
         assert.equal(dto.stableChatId, 'canonical-integrity-id');
         assert.equal(dto.userName, 'Traveler');
-        assert.equal(dto.evaluateEjs, false);
+        assert.equal(dto.evaluateEjs, true);
+
+        const explicitOff = await buildCompilePreviewDto({ userName: 'Traveler', evaluateEjs: false });
+        assert.equal(explicitOff.evaluateEjs, false);
     });
 });

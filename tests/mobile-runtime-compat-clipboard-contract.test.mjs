@@ -9,12 +9,10 @@ let invokedCommand;
 let invokedArgs;
 
 global.window = {
-    __TAURI__: {
-        core: {
-            invoke: async (command, args) => {
-                invokedCommand = command;
-                invokedArgs = args;
-            },
+    __TAURI_INTERNALS__: {
+        invoke: async (command, args) => {
+            invokedCommand = command;
+            invokedArgs = args;
         },
     },
 };

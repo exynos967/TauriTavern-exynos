@@ -53,9 +53,9 @@ Each feature lists the files that implement it, as served from the app, and the 
 
 ## Extensions
 
-- **Loader**: `/scripts/extensions.js` (`activateExtensions`, `loadExtensionSettings`, `extension_settings`, `extensionNames`).
-- **Asset loading**: `/scripts/extensions/runtime/asset-loader.js`. `/scripts/extensions/runtime/third-party-runtime.js` picks the flattened stylesheet for WebViews without CSS `@layer`.
-- **Install, update and discovery routes**: `/tauri/main/routes/extensions-routes.js`.
+- **Loader**: `/scripts/extensions.js` (`activateStartupSystemExtensions`, `activateOfflineExtensions`, `loadExtensionSettings`, `extension_settings`, `extensionNames`).
+- **Asset loading**: `/scripts/extensions/runtime/asset-loader.js` and `/scripts/extensions/runtime/resource-paths.js`.
+- **Discovery and data-migration routes**: `/tauri/main/routes/extensions-routes.js`.
 
 ## Settings and themes
 

@@ -29,7 +29,12 @@ const dirty = new Map();
  * either reloads the latest remote document or explicitly confirms a `force: true` overwrite.
  */
 const conflictedBooks = new Map();
-const conflictListeners = new Set();
+// Lazily initialized via `var` so circular ESM loads (e.g. world-info.js calling
+// onWorldInfoConflict() while world-info-persistence.js is still evaluating) never hit TDZ.
+var conflictListeners;
+function getConflictListeners() {
+    return (conflictListeners ??= new Set());
+}
 let revision = 0;
 // Serialize document writes and deletes.
 let writes = Promise.resolve();
@@ -91,7 +96,7 @@ function snapshotConflict(entry) {
 function notifyWorldInfoConflict(conflict, meta = {}) {
     const payload = snapshotConflict(conflict);
     if (!payload) return;
-    for (const listener of conflictListeners) {
+    for (const listener of getConflictListeners()) {
         try {
             listener(payload, meta);
         } catch (listenerError) {
@@ -102,9 +107,10 @@ function notifyWorldInfoConflict(conflict, meta = {}) {
 
 export function onWorldInfoConflict(listener) {
     if (typeof listener !== 'function') return () => {};
-    conflictListeners.add(listener);
+    const listeners = getConflictListeners();
+    listeners.add(listener);
     return () => {
-        conflictListeners.delete(listener);
+        listeners.delete(listener);
     };
 }
 

@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { access, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { IMPORTMAP_MARKER } from '../scripts/build/inject-importmap.mjs';
 import { REQUIRED_RUNTIME_PATHS, stageFrontendDist } from '../scripts/stage-frontend-dist.mjs';
+import { injectDevScripts } from '../scripts/tauri-dev-server.mjs';
+import { importWithRetry, resolveRetrySpecifier } from '../src/init.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -42,15 +45,55 @@ test('pnpm Tauri wrapper builds clean frontend assets and stages frontendDist wi
 
     assert.equal(result.status, 0, result.stderr);
     await assert.rejects(access(staleBundle), (error) => error?.code === 'ENOENT');
+    await assert.rejects(access(path.join(distDir, 'app-importmap.js')), (error) => error?.code === 'ENOENT');
     await access(path.join(distDir, 'lib.core.bundle.js'));
     await access(path.join(distDir, 'lib.optional.bundle.js'));
     await access(path.join(distDir, 'lib.react.bundle.js'));
+    await access(path.join(distDir, 'app-importmap.json'));
+    await access(path.join(distDir, 'app-bundled-manifest.json'));
+    await access(path.join(distDir, 'workers/v8-regex-worker.bundle.js'));
+
+    const importMap = JSON.parse(await readFile(path.join(distDir, 'app-importmap.json'), 'utf8'));
+    const manifest = JSON.parse(await readFile(path.join(distDir, 'app-bundled-manifest.json'), 'utf8'));
+    const importMapCount = Object.keys(importMap.imports).length;
+    assert.ok(importMapCount > 0 && importMapCount < 150, `expected converged importmap (<150 entries), got ${importMapCount}`);
+    assert.ok(
+        importMapCount < manifest.bundledJs.length / 2,
+        `expected importmap (${importMapCount}) to be drastically smaller than bundledJs (${manifest.bundledJs.length})`,
+    );
+
+    const workerBundle = await readFile(path.join(distDir, 'workers/v8-regex-worker.bundle.js'), 'utf8');
+    assert.equal(/\bimport\s+/.test(workerBundle), false, 'v8-regex-worker.bundle.js must be self-contained');
 
     for (const runtimePath of REQUIRED_RUNTIME_PATHS) {
         await access(path.join(stageDir, runtimePath));
     }
 
+    const stagedIndexHtml = await readFile(path.join(stageDir, 'index.html'), 'utf8');
+    assert.ok(stagedIndexHtml.includes('<script type="importmap">'), 'staged index.html must embed static importmap');
+    assert.equal(stagedIndexHtml.includes(IMPORTMAP_MARKER), false, 'staged index.html must not leave importmap marker');
+    assert.equal(stagedIndexHtml.includes('app-importmap.js'), false, 'staged index.html must not reference app-importmap.js');
+
     const stagedFiles = await walkFiles(stageDir);
+    const stagedSet = new Set(stagedFiles);
+    for (const strippedPath of [
+        'script.js',
+        'tauri-main.js',
+        'tt-ext-sw.js',
+        'dev-sw-bootstrap.js',
+        'lib-bundle-core.js',
+        'lib-bundle-optional.js',
+        'lib-bundle-editor.js',
+        'lib-bundle-react.js',
+        'editor-search-panel.js',
+        'tauri/main/compat/android-speech-synthesis.js',
+        'scripts/tauri/regex/v8-regex-worker.js',
+        'style.css',
+        'scripts/tauri/ui/tokens.css',
+    ]) {
+        assert.equal(stagedSet.has(strippedPath), false, `dist-frontend must not contain stripped file: ${strippedPath}`);
+    }
+    assert.equal(stagedSet.has('css/fontawesome.min.css'), true, 'dist-frontend must preserve css/fontawesome.min.css for fetchFa()');
     assert.equal(
         stagedFiles.some((file) => /\.(?:test|spec)\.(?:[cm]?js|tsx?)$/i.test(file)),
         false,
@@ -100,4 +143,209 @@ test('stageFrontendDist rejects unsafe staging destinations', async () => {
     } finally {
         await rm(unrelatedTmp, { recursive: true, force: true });
     }
+});
+
+test('tauri-dev-server injectDevScripts places static importmap strictly before dev-sw-bootstrap and dev reload', async () => {
+    const rawIndexHtml = await readFile(path.join(REPO_ROOT, 'src/index.html'), 'utf8');
+    const rawImportMapJson = await readFile(path.join(REPO_ROOT, 'src/dist/app-importmap.json'), 'utf8');
+    const devOrigin = 'http://localhost:1430';
+
+    const transformed = injectDevScripts(rawIndexHtml, {
+        importMapJson: rawImportMapJson,
+        devOrigin,
+    });
+
+    assert.equal(transformed.includes(IMPORTMAP_MARKER), false, 'transformed HTML must not leave importmap marker');
+
+    const baseIndex = transformed.indexOf('<base href="/">');
+    const importMapMatch = /<script\s+type="importmap">([\s\S]*?)<\/script>/i.exec(transformed);
+    assert.ok(importMapMatch && importMapMatch.index !== undefined, 'transformed HTML must include static <script type="importmap">');
+    assert.deepEqual(
+        JSON.parse(importMapMatch[1]),
+        JSON.parse(rawImportMapJson),
+        'injected importmap JSON must match src/dist/app-importmap.json',
+    );
+
+    const importMapStart = importMapMatch.index;
+    const importMapCloseEnd = importMapStart + importMapMatch[0].length;
+    const devBootstrapTag = `<script src="/dev-sw-bootstrap.js" data-dev-server-origin="${devOrigin}"></script>`;
+    const devReloadTag = '<script type="module" src="/__tauritavern_dev_reload.js"></script>';
+    const oledBootTag = '<script src="scripts/tauri/startup/oled-boot.js"></script>';
+    const initTag = '<script type="module" src="init.js"></script>';
+    const headCloseIndex = transformed.indexOf('</head>');
+
+    const devBootstrapIndex = transformed.indexOf(devBootstrapTag);
+    const devReloadIndex = transformed.indexOf(devReloadTag);
+    const oledBootIndex = transformed.indexOf(oledBootTag);
+    const initIndex = transformed.indexOf(initTag);
+
+    assert.ok(baseIndex !== -1, 'missing <base href="/">');
+    assert.ok(devBootstrapIndex !== -1, 'missing dev-sw-bootstrap.js script tag');
+    assert.ok(devReloadIndex !== -1, 'missing __tauritavern_dev_reload.js script tag');
+    assert.ok(oledBootIndex !== -1, 'missing oled-boot.js script tag');
+    assert.ok(initIndex !== -1, 'missing init.js script tag');
+    assert.ok(headCloseIndex !== -1, 'missing </head>');
+
+    assert.ok(baseIndex < importMapStart, '<base href="/"> must precede <script type="importmap">');
+    assert.ok(
+        importMapCloseEnd < devBootstrapIndex,
+        '</script> of importmap must strictly precede dev-sw-bootstrap.js',
+    );
+    assert.ok(
+        devBootstrapIndex < devReloadIndex,
+        'dev-sw-bootstrap.js must precede __tauritavern_dev_reload.js',
+    );
+    assert.ok(
+        devReloadIndex < oledBootIndex,
+        '__tauritavern_dev_reload.js must precede oled-boot.js',
+    );
+    assert.ok(oledBootIndex < headCloseIndex, 'dev runtime and oled-boot scripts must remain inside <head>');
+    assert.ok(devReloadIndex < initIndex, '__tauritavern_dev_reload.js must precede init.js');
+
+    // Every inline <script> block (no src attribute) except non-executable text/html templates
+    // must be strictly the single <script type="importmap"> block (zero inline executable JS).
+    const inlineNonTemplateScripts = [];
+    for (const match of transformed.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+        const attrs = match[1] ?? '';
+        const hasSrc = /\bsrc\s*=/i.test(attrs);
+        if (hasSrc) continue;
+        const typeMatch = /\btype\s*=\s*["']([^"']+)["']/i.exec(attrs);
+        const scriptType = typeMatch ? typeMatch[1].toLowerCase() : '';
+        if (scriptType === 'text/html') continue;
+        inlineNonTemplateScripts.push({ attrs: attrs.trim(), scriptType });
+    }
+
+    assert.equal(
+        inlineNonTemplateScripts.length,
+        1,
+        `expected strictly 1 non-template inline <script> (importmap), found ${inlineNonTemplateScripts.length}: ${JSON.stringify(inlineNonTemplateScripts)}`,
+    );
+    assert.equal(inlineNonTemplateScripts[0].scriptType, 'importmap');
+});
+
+test('init.js importWithRetry falls back to static importmap when import.meta.resolve is unavailable', async () => {
+    const rawImportMapJson = await readFile(path.join(REPO_ROOT, 'src/dist/app-importmap.json'), 'utf8');
+    const parsedImportMap = JSON.parse(rawImportMapJson);
+
+    let queryCount = 0;
+    const mockDocument = {
+        baseURI: 'tauri://localhost/',
+        querySelector(selector) {
+            if (selector === 'script[type="importmap"]') {
+                queryCount += 1;
+                return { textContent: rawImportMapJson };
+            }
+            return null;
+        },
+    };
+
+    const fixedTimestamp = 1700000000000;
+    const expectedLibTarget = parsedImportMap.imports['/lib.js'] ?? './lib.js';
+    const cases = [
+        {
+            specifier: './script.js',
+            expectedRetryPrefix: '/dist/app/script.js?tt_retry=1&t=',
+            forbiddenRetryPrefix: '/script.js?tt_retry=1',
+        },
+        {
+            specifier: './tauri-main.js',
+            expectedRetryPrefix: '/dist/app/tauri-main.js?tt_retry=1&t=',
+            forbiddenRetryPrefix: '/tauri-main.js?tt_retry=1',
+        },
+        {
+            specifier: './lib.js',
+            expectedRetryPrefix: `${expectedLibTarget}?tt_retry=1&t=`,
+            forbiddenRetryPrefix: parsedImportMap.imports['/lib.js'] ? null : '/dist/app/lib.js',
+        },
+        {
+            specifier: './lib/structured-clone/monkey-patch.js',
+            expectedRetryPrefix: './lib/structured-clone/monkey-patch.js?tt_retry=1&t=',
+            forbiddenRetryPrefix: '/dist/app/',
+        },
+        {
+            specifier: './scripts/tauri/startup/startup-status-overlay.js',
+            expectedRetryPrefix: '/dist/app/scripts/tauri/startup/startup-status-overlay.js?tt_retry=1&t=',
+            forbiddenRetryPrefix: '/scripts/tauri/startup/startup-status-overlay.js?tt_retry=1',
+        },
+    ];
+
+    for (const { specifier, expectedRetryPrefix, forbiddenRetryPrefix } of cases) {
+        const requested = [];
+        const result = await importWithRetry(specifier, 2, 0, {
+            metaResolve: undefined,
+            document: mockDocument,
+            location: { href: 'tauri://localhost/' },
+            now: () => fixedTimestamp,
+            warn: () => {},
+            importer: async (target) => {
+                requested.push(target);
+                if (requested.length === 1) {
+                    throw new TypeError(`Transient WebView load failure for ${target}`);
+                }
+                return { loaded: target };
+            },
+        });
+
+        assert.deepEqual(requested, [
+            specifier,
+            `${expectedRetryPrefix}${fixedTimestamp}`,
+        ]);
+        assert.equal(result.loaded, `${expectedRetryPrefix}${fixedTimestamp}`);
+        if (forbiddenRetryPrefix) {
+            assert.equal(
+                requested[1].startsWith(forbiddenRetryPrefix),
+                false,
+                `retry specifier for ${specifier} must not start with ${forbiddenRetryPrefix} (got ${requested[1]})`,
+            );
+        }
+    }
+
+    assert.equal(queryCount, 1, 'static importmap should be queried and parsed once per document');
+
+    // Also verify fallback when import.meta.resolve throws, trailing-slash prefix precedence,
+    // and `&` separator when a resolved target already contains query parameters.
+    const prefixDoc = {
+        baseURI: 'http://tauri.localhost/',
+        querySelector(selector) {
+            if (selector !== 'script[type="importmap"]') return null;
+            return {
+                textContent: JSON.stringify({
+                    imports: {
+                        '/scripts/': '/dist/app/scripts/',
+                        '/scripts/tauri/': '/dist/app/tauri-specific/',
+                        '/scripts/tauri/exact.js': '/dist/app/exact.js?v=2',
+                    },
+                }),
+            };
+        },
+    };
+
+    const throwingMetaResolve = () => {
+        throw new TypeError('import.meta.resolve failed');
+    };
+
+    assert.equal(
+        resolveRetrySpecifier('./scripts/utils.js', 1, {
+            metaResolve: throwingMetaResolve,
+            document: prefixDoc,
+            now: () => fixedTimestamp,
+        }),
+        `/dist/app/scripts/utils.js?tt_retry=1&t=${fixedTimestamp}`,
+    );
+    assert.equal(
+        resolveRetrySpecifier('./scripts/tauri/helper.js', 2, {
+            metaResolve: undefined,
+            document: prefixDoc,
+            now: () => fixedTimestamp,
+        }),
+        `/dist/app/tauri-specific/helper.js?tt_retry=2&t=${fixedTimestamp}`,
+    );
+    assert.equal(
+        resolveRetrySpecifier('./scripts/tauri/exact.js', 1, {
+            metaResolve: undefined,
+            document: prefixDoc,
+            now: () => fixedTimestamp,
+        }),
+        `/dist/app/exact.js?v=2&tt_retry=1&t=${fixedTimestamp}`,
+    );
 });

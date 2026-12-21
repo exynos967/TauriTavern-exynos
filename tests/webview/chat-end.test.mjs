@@ -7,7 +7,7 @@ const { errors, failed } = captureBrowserErrors(window);
 await startHost();
 const main = await load('script.js');
 const { eventSource, event_types } = await load('scripts/events.js');
-const started = [event_types.APP_READY, event_types.SETTINGS_UPDATED, event_types.EXTENSION_SETTINGS_LOADED]
+const started = [event_types.APP_READY, event_types.SETTINGS_UPDATED, event_types.EXTENSION_SETTINGS_LOADED, event_types.CHAT_CHANGED]
     .map(event => new Promise(resolve => eventSource.once(event, resolve)));
 window.jQuery.holdReady(false);
 await Promise.race([Promise.all(started), failed]);

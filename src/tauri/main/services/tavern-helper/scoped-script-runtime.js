@@ -2,49 +2,29 @@
 
 import { TAVERN_SCRIPT_SANDBOX_ATTR, buildScopeContext, validateMirrorIdentityAndEpoch } from './protocol.js';
 import {
-    buildSameRevPendingPushMirror,
-    createEmptyResetMirror,
-    getPendingScopeMatches,
-    hasMirrorChatData,
-    isRawSnapshotDtoPayload,
-    isRealChatSwitch,
-    isScriptMetaOnlyPayload,
-    isStaleMirrorSnapshot,
-    mergeSameRevPendingScopeMirror,
-    projectSnapshotToMirror,
-    pruneLatestMirrorForSameChatSwitch,
-    readChatDataRevision,
-    readConsistentEpochs,
-    stampMirrorEpoch,
+    buildSameRevPendingPushMirror, createEmptyResetMirror, getPendingScopeMatches, hasMirrorChatData,
+    isRawSnapshotDtoPayload, isRealChatSwitch, isScriptMetaOnlyPayload, isStaleMirrorSnapshot,
+    mergeSameRevPendingScopeMirror, projectSnapshotToMirror, pruneLatestMirrorForSameChatSwitch,
+    readChatDataRevision, readConsistentEpochs, stampMirrorEpoch,
 } from './mirror-validation.js';
 import { mergeProjectedVariables, normalizeMirrorToProjectedShape } from './mirror-projection.js';
 import {
-    buildHeadlessScriptHtml,
-    detectEsmScript,
-    isScriptApproved,
-    isScriptEffectivelyEnabled,
-    makeScriptKey,
-    sanitizeEventArg,
+    buildHeadlessScriptHtml, detectEsmScript, isScriptApproved,
+    isScriptEffectivelyEnabled, makeScriptKey, sanitizeEventArg,
 } from './scoped-script-utils.js';
 import { mountTavernHelperSandbox } from './sandbox-host-controller.js';
 import { createRetryableTeardown, throwTeardownErrors } from './sandbox-host-helpers.js';
 
 export {
-    buildHeadlessScriptHtml,
-    createEmptyResetMirror,
-    detectEsmScript,
-    isScriptApproved,
-    isScriptEffectivelyEnabled,
-    makeScriptKey,
-    projectSnapshotToMirror,
-    sanitizeEventArg,
+    buildHeadlessScriptHtml, createEmptyResetMirror, detectEsmScript, isScriptApproved,
+    isScriptEffectivelyEnabled, makeScriptKey, projectSnapshotToMirror, sanitizeEventArg,
 };
 
 /**
  * @typedef {{ scriptKey: string; scopeKind: TauriTavernScriptScopeKind; ownerId: string; scriptId: string; scriptName: string; name: string }} ScopedScriptVisibleButton
  * @typedef {{ scriptKey: string; scopeKind: TauriTavernScriptScopeKind; ownerId: string; scriptId: string; scriptName: string; code: string; message: string; operation: string }} ScopedScriptViolation
  * @typedef {{ activeScripts: TauriTavernScriptRecord[]; pendingApprovals: TauriTavernScriptRecord[]; visibleButtons: ScopedScriptVisibleButton[]; violations: ScopedScriptViolation[] }} ScopedScriptRuntimeSnapshot
- * @typedef {Omit<ReturnType<typeof mountTavernHelperSandbox>, 'updateContext' | 'syncMirror'> & { updateContext?: (nextCtx: TauriTavernHelperChatContext, opts?: { contextEpoch?: number }) => number | boolean | void; syncMirror: (mirrorPatch: Record<string, unknown>, opts?: number | { revision?: number; dataRevision?: number; reset?: boolean; contextEpoch?: number }) => void; sendEvent?: (eventType: string, args?: unknown[]) => void }} ScopedSandboxHandle
+ * @typedef {Omit<ReturnType<typeof mountTavernHelperSandbox>, 'updateContext' | 'syncMirror' | 'getLifecycleState'> & { getLifecycleState?: () => import('./sandbox-mount-lifecycle.js').SandboxLifecycleState; updateContext?: (nextCtx: TauriTavernHelperChatContext, opts?: { contextEpoch?: number }) => number | boolean | void; syncMirror: (mirrorPatch: Record<string, unknown>, opts?: number | { revision?: number; dataRevision?: number; reset?: boolean; contextEpoch?: number }) => void; sendEvent?: (eventType: string, args?: unknown[]) => void }} ScopedSandboxHandle
  * @typedef {import('./sandbox-host-controller.js').MountTavernHelperSandboxOptions & { getContext?: () => TauriTavernHelperChatContext; contextEpoch?: number }} ScopedMountSandboxOptions
  */
 
@@ -53,6 +33,8 @@ const SNAPSHOT_CTX_KEYS = /** @type {const} */ (['chat', 'characters', 'characte
 
 /** @param {ScopedSandboxHandle} handle @param {Record<string, unknown>} patch @param {number | { revision?: number; dataRevision?: number; reset?: boolean; contextEpoch?: number }} [opts] */
 function pushMirrorToHandle(handle, patch, opts) { if (opts !== undefined) handle.syncMirror(patch, opts); else handle.syncMirror(patch); }
+/** @param {ScopedSandboxHandle} handle */
+function safeDisposeFailedHandle(handle) { try { handle.dispose(); } catch { /* best-effort cleanup of failed handle */ } }
 
 /**
  * Headless Sandboxed Iframe `Scoped Script Runtime` (`global` -> `preset` -> `character`).
@@ -177,6 +159,13 @@ export function createScopedScriptRuntime(options) {
         }
     }
 
+    /** @param {TauriTavernScriptScopeKind} scope @param {string} key @param {ScopedSandboxHandle} handle */
+    function evictFailedHandle(scope, key, handle) {
+        const cur = mountedByScope[scope].get(key);
+        if (!cur || cur.handle !== handle) return;
+        mountedByScope[scope].delete(key); safeDisposeFailedHandle(handle); notifyState();
+    }
+
     /** @param {TauriTavernScriptScopeKind} scope @param {TauriTavernScriptRecord[]} nextRecords @param {number} [readScopeVer] */
     function applyScopeRecords(scope, nextRecords, readScopeVer) {
         recordsByScope[scope] = nextRecords.slice();
@@ -189,12 +178,16 @@ export function createScopedScriptRuntime(options) {
         }
         for (const [key, mounted] of Array.from(bucket.entries())) {
             const candidate = nextRunnable.get(key);
-            if (!candidate || candidate.contentSha256 !== mounted.script.contentSha256) { mounted.handle.dispose(); bucket.delete(key); }
+            const isFailed = mounted.handle.getLifecycleState?.() === 'failed';
+            if (!candidate || candidate.contentSha256 !== mounted.script.contentSha256 || isFailed) {
+                if (isFailed) safeDisposeFailedHandle(mounted.handle); else mounted.handle.dispose();
+                bucket.delete(key);
+            }
         }
         const allEnabledButtons = buildAllEnabledButtonsMap();
         for (const [compositeKey, rec] of nextRunnable.entries()) {
             const existing = bucket.get(compositeKey);
-            if (existing) {
+            if (existing && existing.handle.getLifecycleState?.() !== 'failed') {
                 existing.script = rec;
                 existing.handle.updateContext?.(buildScriptContext(rec), { contextEpoch: lastAppliedEpoch });
                 existing.handle.syncMirror({
@@ -203,14 +196,17 @@ export function createScopedScriptRuntime(options) {
                 }, { reset: false, contextEpoch: lastAppliedEpoch });
                 continue;
             }
+            if (existing) { safeDisposeFailedHandle(existing.handle); bucket.delete(compositeKey); }
             const scriptMirror = projectMirrorForScript(rec, allEnabledButtons);
             const { scopeKind: targetScope, ownerId: targetOwnerId, id: targetId } = rec;
+            /** @type {ScopedSandboxHandle | null} */ let mountedHandle = null;
             const handle = mountSandbox({
                 container, html: buildHeadlessScriptHtml(rec), context: buildScriptContext(rec), bridge,
                 getContext: () => buildScriptContext(findAuthoritativeRecord(targetScope, targetOwnerId, targetId) ?? rec),
                 initialContext: extractInitialContext(scriptMirror), initialMirror: scriptMirror, contextEpoch: lastAppliedEpoch,
                 sandboxAttr: TAVERN_SCRIPT_SANDBOX_ATTR, iframeName: `tt-script-${compositeKey}`, headless: true,
                 ...(onToast ? { onToast } : {}),
+                onMountFailed: () => { if (!disposed && mountedHandle) evictFailedHandle(scope, compositeKey, mountedHandle); },
                 onViolation: (v) => {
                     if (disposed) return;
                     const live = findAuthoritativeRecord(targetScope, targetOwnerId, targetId) ?? rec;
@@ -228,6 +224,8 @@ export function createScopedScriptRuntime(options) {
                     return normalized;
                 },
             });
+            mountedHandle = handle;
+            if (handle.getLifecycleState?.() === 'failed') { safeDisposeFailedHandle(handle); continue; }
             bucket.set(compositeKey, { script: rec, handle });
         }
     }
@@ -476,8 +474,11 @@ export function createScopedScriptRuntime(options) {
         triggerButton(target, buttonName) {
             if (disposed) return false;
             const resolved = resolveScriptKey(target);
-            const entry = resolved ? mountedByScope[resolved.scope].get(makeScriptKey(resolved.scope, resolved.ownerId, resolved.id)) : null;
+            if (!resolved) return false;
+            const ck = makeScriptKey(resolved.scope, resolved.ownerId, resolved.id);
+            const entry = mountedByScope[resolved.scope].get(ck);
             if (!entry) return false;
+            if (entry.handle.getLifecycleState?.() === 'failed') { evictFailedHandle(resolved.scope, ck, entry.handle); return false; }
             const eventName = `script_button:${entry.script.id}:${buttonName}`;
             if (typeof entry.handle.sendEvent === 'function') entry.handle.sendEvent(eventName, [buttonName]); else entry.handle.emitEvent(eventName, [buttonName]);
             return true;

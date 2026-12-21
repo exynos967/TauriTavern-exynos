@@ -145,13 +145,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         // iOS file bridge commands
         // Extension commands
         super::extension_commands::get_extensions,
-        super::extension_commands::install_extension,
-        super::extension_commands::update_extension,
-        super::extension_commands::delete_extension,
-        super::extension_commands::get_extension_version,
-        super::extension_commands::get_extension_branches,
-        super::extension_commands::switch_extension_branch,
-        super::extension_commands::move_extension,
         // Sync commands (LAN sync, TT-Sync, automation, dataset catalog)
         super::sync_commands::sync_handle,
         super::sync_commands::sync_pairing_handle,
@@ -238,6 +231,9 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         // Native EJS prompt template & TavernHelper compatibility commands
         super::prompt_template_commands::prompt_template_handle,
         super::tavern_helper_commands::tavern_helper_handle,
+        // Sandbox document protocol commands
+        super::sandbox_commands::register_sandbox_document,
+        super::sandbox_commands::revoke_sandbox_document,
         // Text completion commands
         super::text_completion_commands::get_text_completions_status,
         super::text_completion_commands::get_text_completions_props,

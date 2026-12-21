@@ -2018,7 +2018,7 @@ export async function extractTextFromPDF(blob) {
     }
 
     const buffer = await getFileBuffer(blob);
-    const pdf = await pdfjsLib.getDocument(buffer).promise;
+    const pdf = await pdfjsLib.getDocument({ data: buffer, isEvalSupported: false }).promise;
     const pages = [];
     for (let i = 1; i <= pdf.numPages; i++) {
         const page = await pdf.getPage(i);

@@ -1,5 +1,4 @@
 use super::*;
-use tt_adapter_extension::FileExtensionRepository;
 use tt_adapter_media::{FileAvatarRepository, FilesystemHostResourceStore};
 use tt_adapter_storage_core::DataDirectory;
 use tt_adapter_sync::SyncAutomationStore;
@@ -37,12 +36,6 @@ fn fixture(root: &Path) -> Fixture {
         settings.clone(),
         Arc::new(FileAvatarRepository::new(
             data.default_user().join("User Avatars"),
-        )),
-        Arc::new(FileExtensionRepository::new(
-            data.default_user().join("extensions"),
-            data.global_extensions().to_path_buf(),
-            data.extension_sources().to_path_buf(),
-            Arc::new(HttpClientPool::new("tauritavern-contract-test")),
         )),
         Arc::new(FilesystemHostResourceStore::from_data_root(root)),
         sync_rules.clone(),
@@ -103,13 +96,6 @@ async fn safe_mode_resets_the_customization_layer_and_keeps_content() {
         .await
         .unwrap();
     let persona_state = read_persona_state_section(&library).await;
-    for extension in [
-        data.default_user().join("extensions").join("Foo"),
-        data.global_extensions().join("Bar"),
-    ] {
-        std::fs::create_dir_all(&extension).unwrap();
-        std::fs::write(extension.join("manifest.json"), "{}").unwrap();
-    }
     let chat_backups = ChatBackupSettings {
         max_files_per_prefix: -1,
         ..ChatBackupSettings::default()
@@ -146,7 +132,7 @@ async fn safe_mode_resets_the_customization_layer_and_keeps_content() {
     assert_eq!(reset["firstRun"], false);
     assert_eq!(
         reset["extension_settings"]["disabledExtensions"],
-        json!(["memory", "third-party/Foo", "third-party/Bar"])
+        json!(["memory"])
     );
     assert_eq!(reset["power_user"]["theme"], "Default");
     assert!(reset["power_user"].get("custom_css").is_none());

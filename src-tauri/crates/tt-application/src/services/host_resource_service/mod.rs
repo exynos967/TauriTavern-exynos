@@ -1,9 +1,7 @@
 mod range;
 
-mod css_compat;
 mod response;
 mod route_classifier;
-mod third_party;
 mod thumbnail;
 mod user_css;
 mod user_data;
@@ -54,7 +52,6 @@ impl HostResourceResponseBody {
 pub struct HostResourceDeliveryCapabilities {
     supports_not_modified: bool,
     streams_bodies: bool,
-    max_third_party_asset_bytes: Option<u64>,
     max_buffered_open_media_range_bytes: Option<u64>,
 }
 
@@ -63,18 +60,12 @@ impl HostResourceDeliveryCapabilities {
         Self {
             supports_not_modified,
             streams_bodies: false,
-            max_third_party_asset_bytes: None,
             max_buffered_open_media_range_bytes: None,
         }
     }
 
     pub const fn with_streamed_bodies(mut self) -> Self {
         self.streams_bodies = true;
-        self
-    }
-
-    pub const fn with_max_third_party_asset_bytes(mut self, bytes: u64) -> Self {
-        self.max_third_party_asset_bytes = Some(bytes);
         self
     }
 
@@ -126,11 +117,6 @@ impl HostResourceService {
     ) -> Option<HostResourceResponse> {
         let response = match classify_host_resource_route(request.uri().path())? {
             HostResourceRoute::UserCss => Some(user_css::serve_user_css(
-                self.store.as_ref(),
-                request,
-                delivery,
-            )),
-            HostResourceRoute::ThirdPartyAsset => Some(third_party::serve_third_party_asset(
                 self.store.as_ref(),
                 request,
                 delivery,
@@ -213,9 +199,6 @@ mod tests {
         ) -> Result<OpenedHostResource, HostResourceStoreError> {
             let (bytes, content_type) = match request {
                 HostResourceSourceRequest::UserCss => (b"css".as_slice(), "text/css"),
-                HostResourceSourceRequest::ThirdParty { .. } => {
-                    (b"third".as_slice(), "application/javascript")
-                }
                 HostResourceSourceRequest::UserData { .. } => (b"data".as_slice(), "image/png"),
                 HostResourceSourceRequest::Thumbnail(request) => {
                     self.thumbnail_requests
@@ -238,17 +221,13 @@ mod tests {
         let service = HostResourceService::new(false, Arc::new(Store::default()));
         let delivery = HostResourceDeliveryCapabilities::new(true);
         let user_css = test_support::request(Method::GET, "/css/user.css");
-        let third_party =
-            test_support::request(Method::GET, "/scripts/extensions/third-party/mobile/app.js");
         let user_data = test_support::request(Method::GET, "/backgrounds/a.png");
         let frontend = test_support::request(Method::GET, "/index.html");
 
         let user_css_response = service.try_serve(&user_css, delivery).expect("served");
-        let third_party_response = service.try_serve(&third_party, delivery).expect("served");
         let user_data_response = service.try_serve(&user_data, delivery).expect("served");
 
         assert_eq!(test_support::body_bytes(&user_css_response), b"css");
-        assert_eq!(test_support::body_bytes(&third_party_response), b"third");
         assert_eq!(test_support::body_bytes(&user_data_response), b"data");
         assert!(
             user_css_response.headers()[&TAURITAVERN_TRACE_ID]
@@ -258,7 +237,7 @@ mod tests {
         );
         assert_ne!(
             user_css_response.headers()[&TAURITAVERN_TRACE_ID],
-            third_party_response.headers()[&TAURITAVERN_TRACE_ID]
+            user_data_response.headers()[&TAURITAVERN_TRACE_ID]
         );
         assert!(service.try_serve(&frontend, delivery).is_none());
 

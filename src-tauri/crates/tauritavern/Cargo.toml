@@ -71,7 +71,6 @@ tt-adapter-mcp = { path = "../tt-adapter-mcp" }
 tt-adapter-tokenization = { path = "../tt-adapter-tokenization" }
 tt-adapter-sync = { path = "../tt-adapter-sync" }
 tt-adapter-archive = { path = "../tt-adapter-archive" }
-tt-adapter-extension = { path = "../tt-adapter-extension" }
 tt-adapter-provider-http = { path = "../tt-adapter-provider-http" }
 tt-adapter-vector = { path = "../tt-adapter-vector" }
 tt-adapter-storage-core = { path = "../tt-adapter-storage-core" }
@@ -88,6 +87,7 @@ ttsync-core = { workspace = true }
 [dev-dependencies]
 tt-application = { path = "../tt-application", features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

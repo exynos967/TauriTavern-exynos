@@ -4,8 +4,8 @@ import { createFrontend } from '../helpers/frontend.mjs';
 /** Serves `prompts` to successive prompt reads until one is answered, and records the answers. */
 function stubSafeMode(window, prompts) {
     const answers = [];
-    const invoke = window.__TAURI__.core.invoke;
-    window.__TAURI__.core.invoke = async (command, ...args) => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, ...args) => {
         switch (command) {
             case 'get_safe_mode_prompt':
                 return prompts.shift() ?? null;

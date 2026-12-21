@@ -19,9 +19,62 @@
     let events;
     let commands = Promise.resolve();
 
-    // The standard objects are installed before Tauri's global JS API.
+    const SERIALIZE_TO_IPC_FN = '__TAURI_TO_IPC_KEY__';
+
+    // The standard objects are installed before Tauri's IPC internals run.
     function invoke(command, args) {
-        return window.__TAURI__.core.invoke(`plugin:speech-synthesis|${command}`, args);
+        return window.__TAURI_INTERNALS__.invoke(`plugin:speech-synthesis|${command}`, args);
+    }
+
+    class InlineChannel {
+        #onmessage = () => {};
+        #nextMessageIndex = 0;
+        #pendingMessages = [];
+        #messageEndIndex;
+
+        constructor(onmessage) {
+            if (typeof onmessage === 'function') this.#onmessage = onmessage;
+            this.id = window.__TAURI_INTERNALS__.transformCallback((response) => {
+                const index = response.index;
+                if ('end' in response) {
+                    if (index == this.#nextMessageIndex) this.cleanupCallback();
+                    else this.#messageEndIndex = index;
+                    return;
+                }
+                const message = response.message;
+                if (index == this.#nextMessageIndex) {
+                    this.#deliver(message);
+                    this.#nextMessageIndex += 1;
+                    while (this.#nextMessageIndex in this.#pendingMessages) {
+                        const queued = this.#pendingMessages[this.#nextMessageIndex];
+                        this.#deliver(queued);
+                        delete this.#pendingMessages[this.#nextMessageIndex];
+                        this.#nextMessageIndex += 1;
+                    }
+                    if (this.#nextMessageIndex === this.#messageEndIndex) this.cleanupCallback();
+                } else {
+                    this.#pendingMessages[index] = message;
+                }
+            });
+        }
+
+        #deliver(message) {
+            try {
+                this.#onmessage(message);
+            } catch (error) {
+                queueMicrotask(() => { throw error; });
+            }
+        }
+
+        cleanupCallback() {
+            window.__TAURI_INTERNALS__.unregisterCallback?.(this.id);
+        }
+
+        get onmessage() { return this.#onmessage; }
+        set onmessage(handler) { this.#onmessage = handler; }
+
+        [SERIALIZE_TO_IPC_FN]() { return `__CHANNEL__:${this.id}`; }
+        toJSON() { return this[SERIALIZE_TO_IPC_FN](); }
     }
 
     // Serialize IPC submission, not playback: Android owns the speech queue.
@@ -43,7 +96,7 @@
 
     function initialize() {
         if (!initialization) {
-            events ??= new window.__TAURI__.core.Channel();
+            events ??= new InlineChannel();
             events.onmessage = ({ id, type, error, message }) => dispatch(id, type, error, message);
             initialization = invoke('initialize', { events })
                 .then(result => {

@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { init as initEsModuleLexer, parse as parseEsModule } from 'es-module-lexer';
-import { bundleStylesheets } from './scripts/build/bundle-css.mjs';
+import ts from 'typescript';
+import { bundleStylesheetsWithManifest } from './scripts/build/bundle-css.mjs';
 
 await initEsModuleLexer;
 
@@ -222,10 +223,25 @@ export function createRspackConfigs(mode = 'production') {
   };
 
   const appCoreConfig = createAppCoreConfig(mode);
+  const regexWorkerConfig = {
+    ...createSharedConfig(mode, 'regex-worker'),
+    dependencies: ['vendor-libs'],
+    target: ['webworker', 'es2020'],
+    entry: {
+      'v8-regex-worker': './src/scripts/tauri/regex/v8-regex-worker.js',
+    },
+    output: {
+      filename: '[name].bundle.js',
+      path: path.resolve(__dirname, 'src/dist/workers'),
+      module: true,
+      clean: true,
+    },
+  };
 
   return [
     coreConfig,
     appCoreConfig,
+    regexWorkerConfig,
     createFirstPartyUiConfig(mode, {
       name: 'agent-system',
       entry: { index: './src/scripts/extensions/agent-system/src/index.tsx' },
@@ -297,17 +313,167 @@ function collectStaticEsmGraph(entryRel) {
   return visited;
 }
 
+function walkFrontendSourceFiles(dir) {
+  const files = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    const rel = path.relative(srcRoot, fullPath).replace(/\\/g, '/');
+    if (entry.isDirectory()) {
+      if (
+        entry.name === 'dist'
+        || entry.name === '__tests__'
+        || entry.name === 'node_modules'
+        || rel === 'lib'
+      ) {
+        continue;
+      }
+      files.push(...walkFrontendSourceFiles(fullPath));
+      continue;
+    }
+    if (!entry.isFile()) {
+      continue;
+    }
+    if (/\.(?:test|spec)\.(?:[cm]?js|tsx?)$/i.test(entry.name) || /\.d\.ts$/i.test(entry.name)) {
+      continue;
+    }
+    if (/\.(?:[cm]?js|tsx?)$/i.test(entry.name)) {
+      files.push(rel);
+    }
+  }
+  return files;
+}
+
+function resolveImportTargetRel(fromRel, specifier, bundledSet) {
+  if (!specifier || (!specifier.startsWith('.') && !specifier.startsWith('/'))) {
+    return null;
+  }
+  const cleanSpec = specifier.split(/[?#]/)[0];
+  if (!cleanSpec) {
+    return null;
+  }
+  const abs = cleanSpec.startsWith('/')
+    ? path.join(srcRoot, cleanSpec.slice(1))
+    : path.resolve(path.dirname(path.join(srcRoot, fromRel)), cleanSpec);
+  const rel = path.relative(srcRoot, abs).replace(/\\/g, '/');
+  if (rel.startsWith('..')) {
+    return null;
+  }
+  if (bundledSet.has(rel)) {
+    return rel;
+  }
+  if (!path.extname(rel) && bundledSet.has(`${rel}.js`)) {
+    return `${rel}.js`;
+  }
+  return null;
+}
+
+function extractFileImportReferences(rel) {
+  const abs = path.join(srcRoot, rel);
+  const source = fs.readFileSync(abs, 'utf8');
+  const refs = [];
+
+  if (/\.tsx?$/i.test(rel)) {
+    const sourceFile = ts.createSourceFile(rel, source, ts.ScriptTarget.Latest, true);
+    const constStrings = new Map();
+    const visit = (node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        const isConst = ts.isVariableDeclarationList(node.parent)
+          && Boolean(node.parent.flags & ts.NodeFlags.Const);
+        if (
+          isConst
+          && (ts.isStringLiteral(node.initializer) || ts.isNoSubstitutionTemplateLiteral(node.initializer))
+        ) {
+          constStrings.set(node.name.text, node.initializer.text);
+        }
+      }
+
+      if (
+        (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+        && node.moduleSpecifier
+        && ts.isStringLiteral(node.moduleSpecifier)
+      ) {
+        const isTypeOnly = (ts.isImportDeclaration(node) && Boolean(node.importClause?.isTypeOnly))
+          || (ts.isExportDeclaration(node) && node.isTypeOnly);
+        if (!isTypeOnly) {
+          refs.push({ specifier: node.moduleSpecifier.text, dynamic: false });
+        }
+      } else if (
+        ts.isCallExpression(node)
+        && node.expression.kind === ts.SyntaxKind.ImportKeyword
+        && node.arguments.length >= 1
+      ) {
+        const arg = node.arguments[0];
+        if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+          refs.push({ specifier: arg.text, dynamic: true });
+        } else if (ts.isIdentifier(arg) && constStrings.has(arg.text)) {
+          refs.push({ specifier: constStrings.get(arg.text), dynamic: true });
+        }
+      }
+
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+    return refs;
+  }
+
+  let imports = [];
+  try {
+    [imports] = parseEsModule(source);
+  } catch {
+    return refs;
+  }
+  for (const imp of imports) {
+    if (imp.n) {
+      refs.push({ specifier: imp.n, dynamic: imp.d > -1 });
+    }
+  }
+
+  if (rel === 'init.js') {
+    for (const match of source.matchAll(/\bimportWithRetry\(\s*(['"])([^'"]+)\1/g)) {
+      refs.push({ specifier: match[2], dynamic: true });
+    }
+  }
+
+  return refs;
+}
+
+function collectExternalEntrySet(bundledSet) {
+  const externalEntries = new Set();
+  for (const rootEntry of ['lib.js', 'tauri-main.js', 'script.js']) {
+    if (bundledSet.has(rootEntry)) {
+      externalEntries.add(rootEntry);
+    }
+  }
+
+  for (const rel of walkFrontendSourceFiles(srcRoot)) {
+    const insideBundle = bundledSet.has(rel);
+    for (const ref of extractFileImportReferences(rel)) {
+      const targetRel = resolveImportTargetRel(rel, ref.specifier, bundledSet);
+      if (!targetRel) {
+        continue;
+      }
+      if (!insideBundle || ref.dynamic) {
+        externalEntries.add(targetRel);
+      }
+    }
+  }
+
+  return [...externalEntries].sort();
+}
+
 function createAppCoreConfig(mode) {
   const tauriGraph = collectStaticEsmGraph('tauri-main.js');
   const scriptGraph = collectStaticEsmGraph('script.js');
   const sharedSet = new Set([...tauriGraph].filter((file) => scriptGraph.has(file)));
   const tauriOnlySet = new Set([...tauriGraph].filter((file) => !scriptGraph.has(file)));
   const scriptOnlySet = new Set([...scriptGraph].filter((file) => !tauriGraph.has(file)));
-  const allGraph = [...new Set([...tauriGraph, ...scriptGraph])].sort();
+  const bundledSet = new Set([...tauriGraph, ...scriptGraph]);
+  const allBundledJs = [...bundledSet].sort();
+  const externalEntries = collectExternalEntrySet(bundledSet);
 
   const entries = {};
   const importMapEntries = {};
-  for (const rel of allGraph) {
+  for (const rel of externalEntries) {
     const entryName = rel.replace(/\.js$/, '');
     entries[entryName] = `./${path.posix.join('src', rel)}`;
     importMapEntries[`/${rel}`] = `/dist/app/${rel}`;
@@ -317,30 +483,21 @@ function createAppCoreConfig(mode) {
     name: 'TauriTavernAppImportMapPlugin',
     apply(compiler) {
       compiler.hooks.afterEmit.tap('TauriTavernAppImportMapPlugin', () => {
-        const importMapPayload = JSON.stringify({ imports: importMapEntries });
-        const scriptBody = [
-          '// Generated by rspack.config.js (app-core). Do not edit manually.',
-          '(() => {',
-          '  if (typeof document === "undefined") return;',
-          '  const s = document.createElement("script");',
-          '  s.type = "importmap";',
-          `  s.textContent = ${JSON.stringify(importMapPayload)};`,
-          '  (document.currentScript?.parentNode || document.head || document.documentElement).appendChild(s);',
-          '})();',
-          '',
-        ].join('\n');
-        fs.writeFileSync(path.resolve(__dirname, 'src/dist/app-importmap.js'), scriptBody, 'utf8');
+        fs.rmSync(path.resolve(__dirname, 'src/dist/app-importmap.js'), { force: true });
 
-        const fontsIconsCss = bundleStylesheets([
+        const importMapJson = `${JSON.stringify({ imports: importMapEntries }, null, 2)}\n`;
+        fs.writeFileSync(path.resolve(__dirname, 'src/dist/app-importmap.json'), importMapJson, 'utf8');
+
+        const fontsIconsBundle = bundleStylesheetsWithManifest([
           'webfonts/NotoSans/stylesheet.css',
           'webfonts/NotoSansMono/stylesheet.css',
           'css/fontawesome.min.css',
           'css/solid.min.css',
           'css/brands.min.css',
         ], srcRoot);
-        fs.writeFileSync(path.resolve(__dirname, 'src/dist/fonts-icons.bundle.css'), fontsIconsCss, 'utf8');
+        fs.writeFileSync(path.resolve(__dirname, 'src/dist/fonts-icons.bundle.css'), fontsIconsBundle.css, 'utf8');
 
-        const appStylesCss = bundleStylesheets([
+        const appStylesBundle = bundleStylesheetsWithManifest([
           'css/toastr.min.css',
           'style.css',
           'css/st-tailwind.css',
@@ -356,7 +513,11 @@ function createAppCoreConfig(mode) {
           'css/tauritavern-drawer-bar.css',
           'scripts/tauri/ui/tokens.css',
         ], srcRoot);
-        fs.writeFileSync(path.resolve(__dirname, 'src/dist/app-styles.bundle.css'), appStylesCss, 'utf8');
+        fs.writeFileSync(path.resolve(__dirname, 'src/dist/app-styles.bundle.css'), appStylesBundle.css, 'utf8');
+
+        const bundledCss = [...new Set([...fontsIconsBundle.files, ...appStylesBundle.files])].sort();
+        const manifestJson = `${JSON.stringify({ bundledJs: allBundledJs, bundledCss }, null, 2)}\n`;
+        fs.writeFileSync(path.resolve(__dirname, 'src/dist/app-bundled-manifest.json'), manifestJson, 'utf8');
       });
     },
   };

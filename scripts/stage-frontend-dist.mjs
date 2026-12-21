@@ -6,6 +6,7 @@ import {
     lstatSync,
     mkdirSync,
     readdirSync,
+    readFileSync,
     realpathSync,
     renameSync,
     rmSync,
@@ -16,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { IMPORTMAP_MARKER, injectStaticImportMap } from "./build/inject-importmap.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SRC_DIR = path.join(REPO_ROOT, "src");
@@ -26,21 +28,45 @@ const TEST_FILE_PATTERN = /\.(?:test|spec)\.(?:[cm]?js|tsx?)$/i;
 const SOURCE_ONLY_EXT_PATTERN = /\.(?:d\.ts|tsx?)$/i;
 const EXCLUDED_EXACT_RELATIVE_PATHS = new Set([
     "jsconfig.json",
+    "dist/app-importmap.js",
+    // Dev-server-only Service Worker bridge (production uses native tt-ext:// protocol).
+    "tt-ext-sw.js",
+    "dev-sw-bootstrap.js",
+    // Rspack entrypoints bundled into dist/lib.*.bundle.js.
+    "lib-bundle-core.js",
+    "lib-bundle-optional.js",
+    "lib-bundle-editor.js",
+    "lib-bundle-react.js",
+    "editor-search-panel.js",
+    // Embedded directly into Rust via include_str! from src/.
+    "tauri/main/compat/android-speech-synthesis.js",
+    // Bundled as self-contained dist/workers/v8-regex-worker.bundle.js.
+    "scripts/tauri/regex/v8-regex-worker.js",
+]);
+// Fetched directly at runtime by fetchFa() in src/scripts/utils.js.
+const PRESERVED_BUNDLED_CSS_PATHS = new Set([
+    "css/fontawesome.min.css",
 ]);
 
 export const REQUIRED_RUNTIME_PATHS = [
     "index.html",
     "init.js",
-    "dist/app-importmap.js",
+    "lib.js",
+    "dist/app-importmap.json",
+    "dist/app-bundled-manifest.json",
     "dist/app-styles.bundle.css",
     "dist/fonts-icons.bundle.css",
     "dist/lib.core.bundle.js",
     "dist/lib.optional.bundle.js",
     "dist/lib.editor.bundle.js",
     "dist/lib.react.bundle.js",
+    "dist/workers/v8-regex-worker.bundle.js",
+    "dist/app/shared-core.js",
     "dist/app/app-main-core.js",
     "dist/app/tauri-main-core.js",
-    "scripts/tauri/ui/tokens.css",
+    "scripts/tauri/startup/oled-boot.js",
+    "css/oled-boot.css",
+    "css/fontawesome.min.css",
     "scripts/tauri/setting/dist/script-manager.bundle.js",
     "scripts/tauri/setting/dist/script-action-bar.bundle.js",
 ];
@@ -56,8 +82,11 @@ function isExcludedWebfont(relativePosixPath) {
     return /^webfonts\/[^/]+\.ttf$/i.test(relativePosixPath);
 }
 
-export function shouldExcludeFrontendPath(relativePosixPath) {
+export function shouldExcludeFrontendPath(relativePosixPath, extraExcludedPaths = null) {
     if (EXCLUDED_EXACT_RELATIVE_PATHS.has(relativePosixPath)) {
+        return true;
+    }
+    if (extraExcludedPaths?.has(relativePosixPath)) {
         return true;
     }
     if (TEST_FILE_PATTERN.test(relativePosixPath)) {
@@ -70,6 +99,37 @@ export function shouldExcludeFrontendPath(relativePosixPath) {
         return true;
     }
     return false;
+}
+
+function loadBuildMetadata(resolvedSrc) {
+    const manifestPath = path.join(resolvedSrc, "dist", "app-bundled-manifest.json");
+    const importMapPath = path.join(resolvedSrc, "dist", "app-importmap.json");
+    if (!existsSync(manifestPath)) {
+        throw new Error(`Missing build manifest (${manifestPath}). Run \`pnpm run web:build\` first.`);
+    }
+    if (!existsSync(importMapPath)) {
+        throw new Error(`Missing import map JSON (${importMapPath}). Run \`pnpm run web:build\` first.`);
+    }
+
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    if (!Array.isArray(manifest?.bundledJs) || !Array.isArray(manifest?.bundledCss)) {
+        throw new Error(`Malformed build manifest at ${manifestPath}`);
+    }
+
+    const importMapJson = readFileSync(importMapPath, "utf8");
+    const excludedBundledPaths = new Set();
+    for (const rel of manifest.bundledJs) {
+        if (typeof rel === "string" && rel) {
+            excludedBundledPaths.add(rel);
+        }
+    }
+    for (const rel of manifest.bundledCss) {
+        if (typeof rel === "string" && rel && !PRESERVED_BUNDLED_CSS_PATHS.has(rel)) {
+            excludedBundledPaths.add(rel);
+        }
+    }
+
+    return { excludedBundledPaths, importMapJson };
 }
 
 const STAGE_MARKER_FILE = ".tauritavern-stage-root";
@@ -147,7 +207,7 @@ function validateStageDirectories(srcDir, stageDir) {
     return { resolvedSrc: realSrc, resolvedStage: realStage };
 }
 
-function copyFilteredTree(srcRoot, dstRoot, relativeDir, stats) {
+function copyFilteredTree(srcRoot, dstRoot, relativeDir, stats, { excludedBundledPaths, importMapJson }) {
     const currentSrc = relativeDir ? path.join(srcRoot, relativeDir) : srcRoot;
     let copiedAnyInDir = false;
 
@@ -158,7 +218,7 @@ function copyFilteredTree(srcRoot, dstRoot, relativeDir, stats) {
                 stats.excludedDirs += 1;
                 continue;
             }
-            if (copyFilteredTree(srcRoot, dstRoot, relPosix, stats)) {
+            if (copyFilteredTree(srcRoot, dstRoot, relPosix, stats, { excludedBundledPaths, importMapJson })) {
                 copiedAnyInDir = true;
             }
             continue;
@@ -168,7 +228,7 @@ function copyFilteredTree(srcRoot, dstRoot, relativeDir, stats) {
             continue;
         }
 
-        if (shouldExcludeFrontendPath(relPosix)) {
+        if (shouldExcludeFrontendPath(relPosix, excludedBundledPaths)) {
             stats.excludedFiles += 1;
             stats.excludedBytes += statSync(path.join(srcRoot, relPosix)).size;
             continue;
@@ -177,9 +237,16 @@ function copyFilteredTree(srcRoot, dstRoot, relativeDir, stats) {
         const srcFile = path.join(srcRoot, relPosix);
         const dstFile = path.join(dstRoot, relPosix);
         mkdirSync(path.dirname(dstFile), { recursive: true });
-        copyFileSync(srcFile, dstFile);
-        stats.copiedFiles += 1;
-        stats.copiedBytes += statSync(srcFile).size;
+        if (relPosix === "index.html") {
+            const transformed = injectStaticImportMap(readFileSync(srcFile, "utf8"), importMapJson);
+            writeFileSync(dstFile, transformed, "utf8");
+            stats.copiedFiles += 1;
+            stats.copiedBytes += Buffer.byteLength(transformed, "utf8");
+        } else {
+            copyFileSync(srcFile, dstFile);
+            stats.copiedFiles += 1;
+            stats.copiedBytes += statSync(srcFile).size;
+        }
         copiedAnyInDir = true;
     }
 
@@ -197,10 +264,22 @@ export function verifyStagedFrontendDist(stageDir = STAGE_DIR) {
             throw new Error(`Staged frontendDist runtime asset must be a non-empty file: ${required}`);
         }
     }
+
+    const indexHtml = readFileSync(path.join(stageDir, "index.html"), "utf8");
+    if (!indexHtml.includes('<script type="importmap">')) {
+        throw new Error('Staged frontendDist index.html is missing static <script type="importmap">');
+    }
+    if (indexHtml.includes(IMPORTMAP_MARKER)) {
+        throw new Error(`Staged frontendDist index.html still contains unresolved ${IMPORTMAP_MARKER}`);
+    }
+    if (indexHtml.includes("app-importmap.js")) {
+        throw new Error("Staged frontendDist index.html must not reference legacy app-importmap.js");
+    }
 }
 
 export function stageFrontendDist({ srcDir = SRC_DIR, stageDir = STAGE_DIR } = {}) {
     const { resolvedSrc, resolvedStage } = validateStageDirectories(srcDir, stageDir);
+    const buildMeta = loadBuildMetadata(resolvedSrc);
 
     const stats = {
         copiedFiles: 0,
@@ -220,7 +299,7 @@ export function stageFrontendDist({ srcDir = SRC_DIR, stageDir = STAGE_DIR } = {
     try {
         writeFileSync(path.join(tempDir, ".gitkeep"), "");
         writeFileSync(path.join(tempDir, STAGE_MARKER_FILE), "tauritavern-frontend-dist\n");
-        copyFilteredTree(resolvedSrc, tempDir, "", stats);
+        copyFilteredTree(resolvedSrc, tempDir, "", stats, buildMeta);
         verifyStagedFrontendDist(tempDir);
 
         const hadExisting = existsSync(resolvedStage);

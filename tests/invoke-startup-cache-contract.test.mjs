@@ -109,7 +109,7 @@ test('write routes immediately invalidate settings, secrets, extensions, and wor
                 case 'get_openrouter_credits':
                     return { remaining: ++creditsRev };
                 case 'get_extensions':
-                    return [{ name: `ext-${++extRev}`, extension_type: 'local' }];
+                    return [{ name: `ext-${++extRev}`, extension_type: 'system' }];
                 default:
                     return { ok: true };
             }
@@ -155,20 +155,21 @@ test('write routes immediately invalidate settings, secrets, extensions, and wor
     }
     assert.equal((await service.safeInvoke('get_openrouter_credits')).remaining, 2);
 
-    // 3. Extensions: cached discover, then install/update/delete/move/switch all bust get_extensions cache.
+    // 3. Extensions: cached discover, data-migration import busts get_extensions cache, and retired third-party routes are absent.
     assert.equal((await (await router.handle({ method: 'GET', path: '/api/extensions/discover' })).json())[0].name, 'ext-1');
     assert.equal((await (await router.handle({ method: 'GET', path: '/api/extensions/discover' })).json())[0].name, 'ext-1');
-    let expectedExtRev = 1;
-    for (const req of [
-        { path: '/api/extensions/install', body: { url: 'https://example.com/ext.git' } },
-        { path: '/api/extensions/update', body: { extensionName: 'ext' } },
-        { path: '/api/extensions/delete', body: { extensionName: 'ext' } },
-        { path: '/api/extensions/move', body: { extensionName: 'ext', source: 'local', destination: 'global' } },
-        { path: '/api/extensions/switch', body: { extensionName: 'ext', branch: 'main' } },
+    await router.handle({ method: 'POST', path: '/api/extensions/data-migration/import', body: {} });
+    assert.equal((await (await router.handle({ method: 'GET', path: '/api/extensions/discover' })).json())[0].name, 'ext-2');
+    for (const retiredPath of [
+        '/api/extensions/install',
+        '/api/extensions/update',
+        '/api/extensions/delete',
+        '/api/extensions/version',
+        '/api/extensions/move',
+        '/api/extensions/branches',
+        '/api/extensions/switch',
     ]) {
-        await router.handle({ method: 'POST', ...req });
-        expectedExtRev += 1;
-        assert.equal((await (await router.handle({ method: 'GET', path: '/api/extensions/discover' })).json())[0].name, `ext-${expectedExtRev}`);
+        assert.equal(router.canHandle('POST', retiredPath), false, `${retiredPath} must be retired`);
     }
 });
 
@@ -226,7 +227,7 @@ test('tauritavern settings and direct tauri-bridge writes invalidate host Invoke
     // 2. Direct raw tauri-bridge invoke (e.g. settings-persistence / world-info-persistence) invalidates window.__TAURITAVERN__.invoke.
     const prevWindow = globalThis.window;
     globalThis.window = /** @type {any} */ ({
-        __TAURI__: { core: { invoke: rawInvoke } },
+        __TAURI_INTERNALS__: { invoke: rawInvoke },
         __TAURITAVERN__: {
             invoke: {
                 safeInvoke: service.safeInvoke,

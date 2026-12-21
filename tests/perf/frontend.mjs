@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { chromium } from 'playwright';
+import { injectStaticImportMap } from '../../scripts/build/inject-importmap.mjs';
 import { frontendRoot } from '../helpers/frontend-content.mjs';
 import { CONTENT_TYPES, frontendFile } from '../helpers/frontend-server.mjs';
 import { pageData } from './dataset.mjs';
@@ -389,11 +390,11 @@ const nativeOnly = {
         return null;
     },
 };
-const webHostInvoke = window.__TAURI__.core.invoke;
+const webHostInvoke = window.__TAURI_INTERNALS__.invoke;
 const invoke = async (command, args, options) => Object.hasOwn(nativeOnly, command)
     ? structuredClone(await nativeOnly[command](args))
     : webHostInvoke(command, args, options);
-window.__TAURI__.core.invoke = async (command, args, options) => {
+window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
     const host = globalThis.__perfHost;
     globalThis.__perfPage.noteActivity();
     if (!host.recording) return invoke(command, args, options);
@@ -419,7 +420,11 @@ const USER_DATA = /^\/(?:thumbnail$|backgrounds\/|css\/user\.css$)/;
 const EMPTY_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
 
 async function serve() {
-    const index = (await readFile(path.join(frontendRoot, 'index.html'), 'utf8'))
+    const [rawIndex, importMapJson] = await Promise.all([
+        readFile(path.join(frontendRoot, 'index.html'), 'utf8'),
+        readFile(path.join(frontendRoot, 'dist/app-importmap.json'), 'utf8'),
+    ]);
+    const index = injectStaticImportMap(rawIndex, importMapJson)
         .replace('<script type="module" src="init.js"></script>', `${bootstrap()}\n<script type="module" src="init.js"></script>`);
     async function resource(pathname) {
         if (pathname === '/') return { type: 'text/html', body: index };

@@ -121,13 +121,14 @@ function flattenCssFile(absFilePath, srcRoot, visited) {
 }
 
 /**
- * Flattens a list of entry stylesheets (relative to `srcRoot`) into a single CSS string.
+ * Flattens a list of entry stylesheets (relative to `srcRoot`) into a single CSS string
+ * along with the sorted list of all visited CSS file paths relative to `srcRoot`.
  *
  * @param {string[]} entryRelPaths
  * @param {string} srcRoot
- * @returns {string}
+ * @returns {{ css: string, files: string[] }}
  */
-export function bundleStylesheets(entryRelPaths, srcRoot) {
+export function bundleStylesheetsWithManifest(entryRelPaths, srcRoot) {
   const visited = new Set();
   const combined = postcss.root();
   for (const rel of entryRelPaths) {
@@ -159,5 +160,22 @@ export function bundleStylesheets(entryRelPaths, srcRoot) {
     decl.raws.between = ':';
     decl.raws.important = decl.important ? '!important' : undefined;
   });
-  return `@charset "UTF-8";\n${combined.toString()}\n`;
+  const files = [...visited]
+    .map((abs) => path.relative(srcRoot, abs).replace(/\\/g, '/'))
+    .sort();
+  return {
+    css: `@charset "UTF-8";\n${combined.toString()}\n`,
+    files,
+  };
+}
+
+/**
+ * Flattens a list of entry stylesheets (relative to `srcRoot`) into a single CSS string.
+ *
+ * @param {string[]} entryRelPaths
+ * @param {string} srcRoot
+ * @returns {string}
+ */
+export function bundleStylesheets(entryRelPaths, srcRoot) {
+  return bundleStylesheetsWithManifest(entryRelPaths, srcRoot).css;
 }

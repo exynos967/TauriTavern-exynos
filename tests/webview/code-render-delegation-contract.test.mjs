@@ -34,7 +34,6 @@ test('code preview source or target lease cleanup collapses relocation and repea
         decorateCodeBlocks() {},
         releaseCodeBlocks() {},
         isEnabled: () => true,
-        isSuppressed: () => false,
         shouldReplaceLastMessageByDefault: () => false,
     });
 
@@ -100,7 +99,6 @@ test('prepareContent claims styled HTML cards and skips explicit CSS or plaintex
         decorateCodeBlocks() {},
         releaseCodeBlocks() {},
         isEnabled: () => true,
-        isSuppressed: () => false,
         shouldReplaceLastMessageByDefault: () => false,
     });
 

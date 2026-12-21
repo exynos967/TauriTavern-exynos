@@ -15,7 +15,7 @@
 - **Shell 先到**：`#preloader` 在 `firstLoadInit()` 的 Shell 阶段就移除，主页可以尽早可见可点。
 - **Host Ready 显式等待**：在首次 `/api/*` 访问前等待 `__TAURITAVERN_MAIN_READY__`，确保拦截器/路由已安装，且 Tauri 后端已进入可接收 `AppState` 命令的 readiness 状态。
 - **启动并发读取**：设置与启动元数据并行读取、按顺序应用，并复用本次结果。
-- **扩展启动分层**：扩展发现可提前后台启动；系统扩展仍在 Full 阶段完成，local/global third-party 扩展延后到 `APP_READY` 后串行激活，从启动关键路径移出。
+- **扩展启动分层**：内置系统扩展发现可提前后台启动，并在 Full 阶段按 `loading_order` 分批激活。
 - **lib.bundle 拆分为 core/optional**：`highlight.js` 通过 `lib.js` 的 async helper 按需加载；上游同步 `/lib.js` ABI 保留在 core bundle。
 - **重任务后移**：`initTokenizers()`、`initScrapers()` 在 `APP_READY` 后、两次 paint 之后后台启动。
 
@@ -76,7 +76,6 @@
       - `event_types.APP_INITIALIZED` → `event_types.APP_READY`
   - **Post-ready（后台）**
     - `initTokenizers()`、`initScrapers()`：在 `APP_READY` 后异步执行（避免阻塞首屏）。
-    - 若存在启用中的 third-party 扩展：`activateDeferredThirdPartyExtensions({ parallelism: 1 })` 在首屏完成后后台激活，并在完成后 emit `EXTENSION_SETTINGS_LOADED`。
 
 ---
 
@@ -86,7 +85,7 @@
 
 - `Shell`：允许 UI 可见/可点；**不允许依赖扩展已激活**。
 - `Core`：允许进行首次 `/api/*` 与核心数据加载；扩展仍可能未激活。
-- `Full`：完成主应用可交互所需初始化与系统扩展激活；third-party 扩展可能仍在后台补全。
+- `Full`：完成主应用可交互所需初始化与系统扩展激活。
 
 当前暴露的信号：
 
@@ -115,18 +114,14 @@
 
 ## 5. 扩展加载（离线发现 + 激活批处理）现状
 
-> 详细扩展兼容链路见：`docs/CurrentState/ThirdPartyExtensions.md`
+> 详细扩展加载与资源桥现状见：`docs/CurrentState/ThirdPartyExtensions.md`
 
 当前策略要点：
 
-- 发现：`startOfflineExtensionsDiscovery()` 等待 Host Ready 后调用 `/api/extensions/discover`，并加载各扩展 `manifest.json`。
+- 发现：`startOfflineExtensionsDiscovery()` 等待 Host Ready 后调用 `/api/extensions/discover`，并加载各内置扩展 `manifest.json`。
 - 系统扩展激活：`activateStartupSystemExtensions({ parallelism })`
   - 同 `loading_order` 的扩展分组；组内按 `parallelism` 分块 `Promise.all` 并在 chunk 间 `delay(0)` 主动让出事件循环。
   - Android 设备默认 `parallelism = 1`；其他默认 `parallelism = 2`（见 `src/script.js`）。
-- third-party 激活：`activateDeferredThirdPartyExtensions({ parallelism: 1 })`
-  - 仅处理 `local/global` 扩展，默认在 `APP_READY` 后执行，避免把大体量 third-party 模块求值放进启动关键路径。
-- third-party 兼容（hljs）：
-  - third-party 扩展激活前会 `await getHljs()`，确保 `window.hljs` 存在（`src/scripts/extensions.js`）。
 
 ---
 
@@ -144,7 +139,7 @@
   - 静态 import core bundle，并 re-export 上游常用库
   - 可选库按需加载：
     - `getHljs()`：动态 import optional bundle；并注册 `stscript` 语言（`src/scripts/slash-commands/stscript-hljs-language.js`）
-  - `initLibraryShims()`：将少量库挂到 `window`（用于第三方扩展兼容）；其中 `window._ = lodash` 是正式 ABI，需先于 third-party 扩展模块求值完成
+  - `initLibraryShims()`：将少量库挂到 `window`；其中 `window._ = lodash` 在扩展模块求值前完成挂载
 
 ### 6.3 代码高亮（延迟执行）
 
@@ -174,5 +169,4 @@
 支持：
 
 - 主页尽早可见可点（Shell 先到）。
-- `APP_READY` 表示主应用已可交互；late-loaded third-party 扩展依赖其 auto-fire 语义继续完成初始化。
-- third-party 扩展资源同源加载，并提供 `window._`（lodash）与 `window.hljs` 兼容（见上）。
+- `APP_READY` 表示主应用已可交互；内置扩展与后续监听者可依赖其 auto-fire 语义完成初始化。

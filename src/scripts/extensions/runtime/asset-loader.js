@@ -1,37 +1,5 @@
 import { resolveExtensionAssetPath } from './manifest-assets.js';
 
-async function withTimeout(taskFactory, timeoutMs, timeoutErrorFactory) {
-    return await new Promise((resolve, reject) => {
-        let settled = false;
-        const timeoutId = setTimeout(() => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            reject(timeoutErrorFactory());
-        }, timeoutMs);
-
-        Promise.resolve()
-            .then(taskFactory)
-            .then(result => {
-                if (settled) {
-                    return;
-                }
-                settled = true;
-                clearTimeout(timeoutId);
-                resolve(result);
-            })
-            .catch(error => {
-                if (settled) {
-                    return;
-                }
-                settled = true;
-                clearTimeout(timeoutId);
-                reject(error);
-            });
-    });
-}
-
 function toStyleLoadError(name, url, error) {
     if (error instanceof Error) {
         return error;
@@ -43,10 +11,6 @@ function toStyleLoadError(name, url, error) {
 
 function toStyleTimeoutError(name, url, timeoutMs) {
     return new Error(`Extension "${name}" stylesheet load timed out after ${timeoutMs}ms: ${url}`);
-}
-
-function toStylePrepareTimeoutError(name, url, timeoutMs) {
-    return new Error(`Extension "${name}" stylesheet preprocessing timed out after ${timeoutMs}ms: ${url}`);
 }
 
 function toScriptLoadError(name, url, error) {
@@ -67,8 +31,6 @@ function toInvalidAssetFieldError(name, fieldName) {
 export function createExtensionAssetLoader({
     sanitizeSelector,
     getExtensionResourceUrl,
-    isThirdPartyExtension,
-    resolveThirdPartyStylesheetUrl,
     styleLoadTimeoutMs = 15000,
 }) {
     async function addExtensionStyle(name, manifest) {
@@ -91,14 +53,7 @@ export function createExtensionAssetLoader({
             throw toInvalidAssetFieldError(name, 'css');
         }
 
-        let styleUrl = getExtensionResourceUrl(name, stylePath);
-        if (isThirdPartyExtension(name)) {
-            styleUrl = await withTimeout(
-                () => resolveThirdPartyStylesheetUrl(styleUrl),
-                styleLoadTimeoutMs,
-                () => toStylePrepareTimeoutError(name, styleUrl, styleLoadTimeoutMs),
-            );
-        }
+        const styleUrl = getExtensionResourceUrl(name, stylePath);
 
         await new Promise((resolve, reject) => {
             let settled = false;

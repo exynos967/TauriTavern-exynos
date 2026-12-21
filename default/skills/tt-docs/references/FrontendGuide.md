@@ -56,7 +56,7 @@
 
 TT 前端总是运行在宿主之上，代码中不判断“是否在 Tauri 中”。应用模块只通过 `tauri-bridge.js` 使用原生能力，能力缺失时由 bridge 在调用处报错。可选插件由对应 service 判断是否可用，例如扫码的 `canScanQrCode()`。唯一例外是 Rust 在 document-start 注入的 Android 语音脚本，见[系统 TTS](CurrentState/TTS.md#接入位置)。`__TAURI_RUNNING__` 只是对外标记，内部不读取。`check:frontend` 检查这条边界。
 
-页面里的代码，包括第三方扩展和同源 iframe 中的卡片脚本，共用同一组原生能力，宿主不区分调用者。因此页面不持有文件系统能力：capability 不授予 `fs:*` 与 `dialog:*`，也不启用 asset 协议。宿主文件只以命令交出的字节资源到达页面，交出什么由命令决定，页面经 `read_bytes` 读取（`services/files/byte-stream-service.js`）。页面交给宿主的文件路径只能是暂存路径，选取面板由宿主打开，见[文件传输](CurrentState/FileTransfer.md#3-暂存)。
+页面里的代码共用同一组原生能力，宿主不区分调用者。因此页面不持有文件系统能力：capability 不授予 `fs:*` 与 `dialog:*`，也不启用 asset 协议。宿主文件只以命令交出的字节资源到达页面，交出什么由命令决定，页面经 `read_bytes` 读取（`services/files/byte-stream-service.js`）。页面交给宿主的文件路径只能是暂存路径，选取面板由宿主打开，见[文件传输](CurrentState/FileTransfer.md#3-暂存)。
 
 页面也不能替用户确认。让宿主数据或密钥离开本机或交给页面的信任决定，例如[用户端点与导入来源](CurrentState/UserEndpointAccess.md)的授权、[同步配对](CurrentState/Sync.md#lan-发现与信任)、开启密钥显示（`set_keys_exposure`）和启用 Request Proxy（`set_request_proxy`），只由 Rust 原生对话框作出。对话框的文案与对象由宿主组装，页面只提供 locale。用户取消时命令返回 `Cancelled`，这是正常结果，不按错误显示。
 
@@ -259,34 +259,28 @@ src/
 
 - 保持上游 `scripts/extensions.js` 的调用语义不变（manifest 结构、启用逻辑、依赖检查）。
 - 将 Tauri 专属逻辑限制在独立 runtime 子模块，减少与上游同步冲突。
-- 支持第三方插件从用户数据目录加载 JS/CSS/静态资源，不依赖 Node.js 后端。
+- 仅加载内置 `system` 扩展；非沙箱第三方 SillyTavern JS 扩展已退场，社区角色卡脚本与交互卡片由原生 QuickJS / 沙箱三件套承接。
 
 ### 7.2 模块分层
 
-- `src/scripts/extensions.js`：插件激活编排层（发现、排序、依赖/版本检查、触发加载）。
+- `src/scripts/extensions.js`：内置插件激活编排层（发现、排序、依赖/版本检查、触发加载）。
 - `src/scripts/browser-fixes.js`：上游浏览器补丁（保持与 SillyTavern 同步）。
 - `src/tauri/main/compat/mobile/mobile-runtime-compat.js`：Tauri mobile 运行时 polyfills（补齐旧 WebView 缺失 JS API）。
 - `src/scripts/util/window-layout.js`：移动端原生窗口快照；`src/scripts/window-backdrop.js`：第一方背景唯一写入与条带发布入口。
 - `src/scripts/drawer-bar.js`：iOS 宿主在系统 bar 区域绘制抽屉按钮时，发布顶层抽屉并转发原生点按。
-- `src/scripts/extensions/runtime/resource-paths.js`：扩展资源路径规范化与 third-party 判定。
-- `src/scripts/extensions/runtime/third-party-runtime.js`：第三方扩展样式兼容层（legacy WebView 下为样式 URL 附加 `ttCompat=layer`，触发 Rust 端点做 `@layer` 展平；不再走前端预取/Blob 注入）。
+- `src/scripts/extensions/runtime/resource-paths.js`：内置扩展资源路径规范化（`/scripts/extensions/<name>/<path>`）。
 - `src/scripts/extensions/runtime/asset-loader.js`：脚本与样式注入、超时保护、重复注入幂等控制。
 
 ### 7.3 端到端加载链路
 
 1. 启动 core 阶段确认宿主就绪后，才开始扩展发现。
-2. 前端通过 `/api/extensions/discover` 获取扩展列表与类型，读取 manifest 并进入 `activateExtensions()`。
+2. 前端通过 `/api/extensions/discover` 获取内置 `system` 扩展列表，读取 manifest 并进入 `activateStartupSystemExtensions()`。
 3. 对每个扩展执行 `addExtensionLocale()` + `addExtensionScript()` + `addExtensionStyle()`。
-4. 当扩展为 `third-party/*` 时：
-   - JS 入口脚本直接从 `/scripts/extensions/third-party/*` 加载（真实同源静态资源端点）。
-   - CSS 仅在旧 WebView 不支持 `@layer` 时由 runtime 附加 `ttCompat=layer` query；由 Rust 端点返回展平后的 CSS bytes（否则仍走原始 URL）。
-5. `/scripts/extensions/third-party/*` 由 Rust 协议层端点提供（WebView `on_web_resource_request` hook），统一返回 bytes + `Content-Type` + 404 语义。
 
 ### 7.3.1 当前实现结论
 
-- 当前实现已经从“前端模拟静态文件服务”收敛为“前端只负责编排，Rust 负责 third-party 资源端点”。
-- `src/scripts/extensions/runtime/third-party-runtime.js` 不再承担 JS 源码重写或伪服务器职责，主要只保留第三方样式兼容修复。
-- 面向持续开发的现状说明见 `docs/CurrentState/ThirdPartyExtensions.md`；涉及实现边界或改动前，先读该文档，再决定是改前端 runtime 还是改后端资源端点。
+- 扩展加载链路仅面向内置 `system` 扩展；原第三方 JS 扩展 Git 管理、`/scripts/extensions/third-party/*` 静态端点与 `@layer` 展平兼容层已退役。
+- 扩展加载边界与浏览器资源桥说明见 `docs/CurrentState/ThirdPartyExtensions.md`。
 
 ### 7.3.2 First-party React extension
 
@@ -304,30 +298,20 @@ TauriTavern 自有的状态型 UI 作为 SillyTavern first-party extension 挂�
 
 ### 7.4 契约与约束
 
-- third-party 扩展命名约定为 `third-party/<folder>`，前后端均按该约定解析。
-- 扩展命令参数统一使用 camelCase（如 `extensionName`），避免 invoke 参数缺失。
 - 客户端版本检查仍遵循上游格式：`SillyTavern:<version>:TauriTavern`，用于 `minimum_client_version` 判断。
 - 拦截器是否接管请求由 `router.canHandle(method, path)` 决定，不再维护分散的路径白名单。
-- `/api/extensions/branches` 返回远端 branch 的 `{ name, commit, current, label }`；`label` 当前有意为空，前端仅在非空时显示。
-- `/api/extensions/switch` 接受 branch 短名并在成功时返回空 `204`；现有 reload/settings 时序保持不变，不新增 switch hook或借机触发 update hook。
 
 ### 7.5 常见问题定位
 
 - `Extension module is not JavaScript`：
-  - 通常表示拿到了 HTML 回包而非模块文件。
-  - 优先检查 `/scripts/extensions/third-party/*` 是否被协议层端点正确响应（应返回 404 或 JS bytes，而不是 `index.html`）。
-- `missing required key extensionName`：
-  - 表示 invoke 参数命名不匹配，检查路由 body -> 命令参数映射。
-- legacy WebView 样式 `@layer` 仍不生效：
-  - 检查样式请求是否带 `?ttCompat=layer`；并验证 `/scripts/extensions/third-party/*` 端点返回的是 `text/css` bytes（非 404/HTML）。
+  - 通常表示拿到了 HTML 回包而非模块文件，检查对应内置扩展路径与前端构建产物是否一致。
 
 ### 7.6 后续开发规则
 
 - 新增插件加载能力时，优先扩展 `src/scripts/extensions/runtime/*`，不要把 Tauri 细节回灌到 `extensions.js`。
 - 新增插件 API 时，优先在 `src/tauri/main/routes/extensions-routes.js` 封装，再通过 `context.safeInvoke()` 调 Rust 命令。
-- 若调整 third-party 静态资源路径约定，必须同时更新 `resource-paths.js` 与 Rust 协议层端点的前缀解析逻辑。
 
-### 7.7 移动端插件兼容（新增）
+### 7.7 移动端运行兼容
 
 #### 7.7.1 JS 运行时兼容（Android 旧 WebView）
 
@@ -344,35 +328,20 @@ TauriTavern 自有的状态型 UI 作为 SillyTavern first-party extension 挂�
   - `Object.hasOwn`
   - `navigator.clipboard.writeText`（仅 Android；保留 Clipboard 对象上的其他方法）
 
-该策略用于修复移动端第三方插件在初始化阶段出现的 `TypeError: *.at is not a function`，以及 Android WebView 拒绝 Web Clipboard 写入的问题。TauriTavern 第一方代码在所有平台直接使用 `src/tauri-bridge.js` 的原生写入器；宿主只授予 `clipboard-manager:allow-write-text`，不授予剪贴板读取能力，也不需要申请操作系统运行时权限。
+该策略用于修复旧 Android WebView 下出现的 `TypeError: *.at is not a function`，以及 Android WebView 拒绝 Web Clipboard 写入的问题。TauriTavern 第一方代码在所有平台直接使用 `src/tauri-bridge.js` 的原生写入器；宿主只授予 `clipboard-manager:allow-write-text`，不授予剪贴板读取能力，也不需要申请操作系统运行时权限。
 
-#### 7.7.2 CSS `@layer` 降级（Android 旧 WebView）
-
-- 实现位置：`src/scripts/extensions/runtime/third-party-runtime.js`（样式加载链路）。
-- 触发条件：
-  - 样式内容包含 `@layer`；
-  - 当前 WebView 不支持 CSS Cascade Layers。
-- 处理方式：
-  - runtime 将样式 URL 改写为 `...?ttCompat=layer`；
-  - Rust 协议层端点识别该 query 并移除 `@layer` 包裹（展平层级），返回可被旧 WebView 直接应用的 CSS。
-
-该策略用于修复移动端插件面板（如 `TH-custom-tailwind`）样式大面积失效导致的布局错乱。
-
-#### 7.7.3 原生内容视口与窗口背景
+#### 7.7.2 原生内容视口与窗口背景
 
 原生宿主拥有主 WebView 的矩形，系统栏、刘海和停靠键盘在原生层消费一次，网页按普通视口排版。前端只做三件事：`util/window-layout.js` 接收窗口快照并设置 `#bg1` 的窗口矩形；`window-backdrop.js` 的 `applyWindowBackdrop()` 是第一方背景的唯一写入点，新增背景来源接入它；快照宣告 `drawerBar` 时，`drawer-bar.js` 把顶层抽屉发布给原生抽屉栏，页面隐藏自己的顶栏。只有高度变化的 resize 不触发与宽度相关的工作。
 
 细节见 [CurrentState/MobileStyleAdaptation.md](CurrentState/MobileStyleAdaptation.md)，扩展可见的契约见 [API/Layout.md](API/Layout.md)。
 
-#### 7.7.4 调试建议
+#### 7.7.3 调试建议
 
 - 若看到 `*.at is not a function`：
   - 检查是否为 Tauri mobile 会话，并确认 `window.__TAURITAVERN_MOBILE_RUNTIME_COMPAT__ === true`。
 - 若 Android 复制失败：
   - 检查 `plugin:clipboard-manager|write_text` invoke 的拒绝原因；该链路不会静默回退到 Web Clipboard。
-- 若插件样式错乱但 CSS 已成功请求：
-  - 优先检查是否命中 `@layer` 降级分支；
-  - 关注 `resolveStylesheetUrl()` 是否返回带 `ttCompat=layer` 的 URL。
 - 若脚本弹窗贴顶到状态栏：
   - 所有内容一起偏移时，检查原生 WebView 矩形是否与政策避让一致；
   - 只有某个面板溢出时，检查其硬编码尺寸、负坐标或内部滚动边界。

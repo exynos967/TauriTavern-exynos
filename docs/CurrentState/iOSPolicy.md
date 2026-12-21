@@ -171,12 +171,9 @@ Stable 与 Canary 的普通自签 IPA 注入 `full`；额外生成、带 `-TestF
 
 能力 → 落点：
 
-- `extensions.third_party_management`
-  - Rust commands：`src-tauri/crates/tauritavern/src/presentation/commands/extension_commands.rs`
-    - `install_extension` / `update_extension` / `delete_extension` / `get_extension_version` / `get_extension_branches` / `switch_extension_branch` / `move_extension`
-- `extensions.third_party_execution` + `extensions.system_allowlist`
+- `extensions.third_party_management` / `extensions.third_party_execution` + `extensions.system_allowlist`
   - Rust commands：`src-tauri/crates/tauritavern/src/presentation/commands/extension_commands.rs:get_extensions`
-  - 行为：发现阶段过滤（system 仅 allowlist；local/global third-party 受 `third_party_execution` 控制）
+  - 行为：发现阶段仅返回 allowlist 允许的系统扩展（非沙箱第三方 JS 扩展安装/更新/执行命令已在主线移除；UI 投影在 `extensions.third_party_management=false` 时继续隐藏扩展管理按钮）
 - `content.external_import`
   - Rust commands：
     - `src-tauri/crates/tauritavern/src/presentation/commands/import_source.rs:ImportSources::for_content_import`（`stage_content_from_url`、`download_asset`、`download_skill_import_url`）
@@ -223,7 +220,7 @@ Stable 与 Canary 的普通自签 IPA 注入 `full`；额外生成、带 `-TestF
 主要投影点：
 
 - 核心 UI 投影：`src/scripts/tauritavern/ios-policy-ui.js`
-  - `extensions.third_party_management=false`：隐藏扩展管理入口（Install/Manage/notify updates）
+  - `extensions.third_party_management=false`：隐藏扩展管理入口（`#extensions_details`）
   - `content.external_import=false`：隐藏 external import 按钮 + onboarding 文案块
   - `prompts.nsfw_prompt=false`：隐藏 NSFW quick edit textarea 区块（仅 UI 投影）
   - `prompts.jailbreak_prompt=false`：隐藏 Jailbreak quick edit textarea + “prefer character jailbreak”开关（仅 UI 投影）

@@ -1,4 +1,3 @@
-const THIRD_PARTY_EXTENSION_PREFIX = '/scripts/extensions/third-party/';
 const USER_CSS_ROUTE = '/css/user.css';
 const THUMBNAIL_ROUTE = '/thumbnail';
 const CHARACTERS_ROUTE_PREFIX = '/characters/';
@@ -32,7 +31,6 @@ function requiresIpcBridge(headers) {
 function shouldProxyRequestPath(pathname) {
     return pathname === USER_CSS_ROUTE
         || pathname === THUMBNAIL_ROUTE
-        || pathname.startsWith(THIRD_PARTY_EXTENSION_PREFIX)
         || pathname.startsWith(CHARACTERS_ROUTE_PREFIX)
         || pathname.startsWith(BACKGROUNDS_ROUTE_PREFIX)
         || pathname.startsWith(ASSETS_ROUTE_PREFIX)
@@ -243,15 +241,6 @@ function sendProxyRequestToClient(client, requestUrl, init, originalError) {
     });
 }
 
-function isThirdPartyExtensionClient(client) {
-    try {
-        const url = new URL(client.url);
-        return url.pathname.startsWith(THIRD_PARTY_EXTENSION_PREFIX);
-    } catch {
-        return false;
-    }
-}
-
 function scoreProxyClient(client) {
     let score = 0;
     if (!client) {
@@ -268,9 +257,6 @@ function scoreProxyClient(client) {
     }
     if (client.frameType === 'top-level') {
         score += 10;
-    }
-    if (isThirdPartyExtensionClient(client)) {
-        score -= 100;
     }
     return score;
 }

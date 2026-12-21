@@ -1539,4 +1539,271 @@ test('R8-04 (P1-R7-02): syncContext switching to preset Q rejects old epoch-1 pr
     });
 });
 
-/** Helper creating a live DOM + Prelude VM harness for R9 ScopedScriptRuntime integration tests. */
+test('Phase B R1 (P1-02): ScopedScriptRuntime evicts failed sandboxes on handshake timeout or failed lifecycleState and remounts fresh healthy handle', async () => {
+    // Part 1: Real mountTavernHelperSandbox times out on mount #1 -> evicted & disposed -> reconcileScope remounts fresh healthy handle #2
+    await withMockDomHost(async ({ container, completeHandshake }) => {
+        const script = makeScript({
+            id: 'g-self-heal',
+            scopeKind: 'global',
+            ownerId: '',
+            contentSha256: 'sha-heal',
+            approvedSha256: 'sha-heal',
+            buttons: [{ name: 'Ping', visible: true }],
+        });
+        const bridge = /** @type {any} */ ({
+            async listScopeScripts(scope) { return scope === 'global' ? [script] : []; },
+            emitEvent() {},
+        });
+
+        /** @type {Array<ReturnType<typeof mountTavernHelperSandbox>>} */
+        const handles = [];
+        /** @type {Array<{ code: string; operation: string }>} */
+        const violations = [];
+        let stateChanges = 0;
+
+        const runtime = createScopedScriptRuntime({
+            container,
+            bridge,
+            subscribeScopeChanges: false,
+            onStateChange: () => { stateChanges += 1; },
+            onViolation: (v) => { violations.push({ code: v.code, operation: v.operation }); },
+            mountSandbox(opts) {
+                const h = mountTavernHelperSandbox({
+                    ...opts,
+                    handshakeTimeoutMs: 25,
+                    reportError: () => {},
+                });
+                handles.push(h);
+                // Complete handshake starting on mount #2 (mount #1 deliberately stalls and times out)
+                if (handles.length >= 2) {
+                    completeHandshake(h.iframe);
+                }
+                return /** @type {any} */ (h);
+            },
+        });
+
+        try {
+            await runtime.syncContext({ stableChatId: 'chat-heal' });
+            assert.equal(handles.length, 1);
+            assert.equal(handles[0].getLifecycleState(), 'mounting');
+
+            const stateBeforeTimeout = stateChanges;
+            await new Promise((r) => setTimeout(r, 60));
+
+            // Timed-out handle #1 MUST be evicted & disposed automatically via onMountFailed
+            assert.equal(handles[0].getLifecycleState(), 'disposed', 'evicted failed handle must be disposed');
+            assert.ok(stateChanges > stateBeforeTimeout, 'eviction must notify state listeners');
+            assert.ok(
+                violations.some((v) => v.code === 'TAVERN_HELPER_SANDBOX_MOUNT_FAILED' && v.operation === 'handshakeTimeout'),
+                'handshake timeout must surface TAVERN_HELPER_SANDBOX_MOUNT_FAILED violation',
+            );
+            assert.equal(runtime.triggerButton({ scope: 'global', ownerId: '', id: 'g-self-heal' }, 'Ping'), false, 'evicted dead handle must not receive button events');
+
+            // Subsequent reconcileScope MUST mount a brand-new healthy handle #2 instead of reusing dead handle #1
+            await runtime.reconcileScope('global', '');
+            assert.equal(handles.length, 2, 'reconcileScope must mount a fresh replacement sandbox');
+            assert.equal(handles[1].getLifecycleState(), 'ready');
+            assert.equal(runtime.triggerButton({ scope: 'global', ownerId: '', id: 'g-self-heal' }, 'Ping'), true, 'fresh healthy handle must accept button events');
+        } finally {
+            runtime.dispose();
+        }
+    });
+
+    // Part 2: Dead handle reporting getLifecycleState() === 'failed' (even without onMountFailed callback) is replaced on next syncContext
+    {
+        const script = makeScript({
+            id: 'g-stale-failed',
+            scopeKind: 'global',
+            ownerId: '',
+            contentSha256: 'sha-sf',
+            approvedSha256: 'sha-sf',
+            buttons: [{ name: 'Run', visible: true }],
+        });
+        /** @type {Array<{ state: 'mounting' | 'ready' | 'failed' | 'disposed'; disposed: boolean; events: string[] }>} */
+        const mockHandles = [];
+
+        const runtime = createScopedScriptRuntime({
+            container: /** @type {any} */ ({}),
+            bridge: /** @type {any} */ ({
+                async listScopeScripts(scope) { return scope === 'global' ? [script] : []; },
+                emitEvent() {},
+            }),
+            subscribeScopeChanges: false,
+            mountSandbox() {
+                const rec = { state: /** @type {'mounting' | 'ready' | 'failed' | 'disposed'} */ ('ready'), disposed: false, events: /** @type {string[]} */ ([]) };
+                mockHandles.push(rec);
+                return /** @type {any} */ ({
+                    iframe: {},
+                    getLifecycleState: () => rec.state,
+                    updateContext: () => 0,
+                    updateThemeVars: () => {},
+                    syncMirror: () => {},
+                    emitEvent: (evt) => { rec.events.push(evt); },
+                    dispose: () => {
+                        rec.disposed = true;
+                        rec.state = 'disposed';
+                    },
+                });
+            },
+        });
+
+        try {
+            await runtime.syncContext({ stableChatId: 'chat-sf-1' });
+            assert.equal(mockHandles.length, 1);
+
+            // Simulate silent transition to 'failed' without triggering onMountFailed
+            mockHandles[0].state = 'failed';
+            assert.equal(runtime.triggerButton({ scope: 'global', ownerId: '', id: 'g-stale-failed' }, 'Run'), false);
+
+            // Next syncContext MUST dispose dead handle #1 and mount fresh handle #2
+            await runtime.syncContext({ stableChatId: 'chat-sf-1' });
+            assert.equal(mockHandles.length, 2);
+            assert.equal(mockHandles[0].disposed, true, 'dead failed handle must be disposed on replacement');
+            assert.equal(mockHandles[1].state, 'ready');
+            assert.equal(runtime.triggerButton({ scope: 'global', ownerId: '', id: 'g-stale-failed' }, 'Run'), true);
+            assert.deepEqual(mockHandles[1].events, ['script_button:g-stale-failed:Run']);
+        } finally {
+            runtime.dispose();
+        }
+    }
+
+    // Part 3: Synchronous mount failure (real Tauri register_sandbox_document sync throw) is never cached and remounts cleanly after recovery
+    await withMockDomHost(async ({ container, winListeners }) => {
+        let shouldThrowSync = true;
+        let registeredHtml = '';
+        globalThis.window.isTauri = true;
+        globalThis.window.__TAURI_INTERNALS__ = {
+            invoke: (command, args) => {
+                if (command === 'register_sandbox_document') {
+                    if (shouldThrowSync) throw new Error('sync mount failure');
+                    registeredHtml = args.html;
+                    return Promise.resolve('tok-recovered');
+                }
+                if (command === 'revoke_sandbox_document') return Promise.resolve(null);
+                throw new Error(`Unexpected command: ${command}`);
+            },
+            convertFileSrc: (filePath, protocol) => `${protocol}://localhost/${filePath}`,
+        };
+
+        const script = makeScript({
+            id: 'g-sync-fail',
+            scopeKind: 'global',
+            ownerId: '',
+            contentSha256: 'sha-sync-fail',
+            approvedSha256: 'sha-sync-fail',
+            buttons: [{ name: 'Act', visible: true }],
+        });
+        /** @type {Array<ReturnType<typeof mountTavernHelperSandbox>>} */
+        const handles = [];
+        const runtime = createScopedScriptRuntime({
+            container,
+            bridge: /** @type {any} */ ({
+                async listScopeScripts(scope) { return scope === 'global' ? [script] : []; },
+                emitEvent() {},
+            }),
+            subscribeScopeChanges: false,
+            mountSandbox(opts) {
+                const h = mountTavernHelperSandbox({ ...opts, reportError: () => {} });
+                handles.push(h);
+                return /** @type {any} */ (h);
+            },
+        });
+
+        try {
+            await runtime.syncContext({ stableChatId: 'chat-sync-fail' });
+            assert.equal(handles.length, 1);
+            assert.equal(handles[0].getLifecycleState(), 'disposed', 'synchronously failed handle must be immediately disposed and never cached');
+            assert.equal(runtime.triggerButton({ scope: 'global', ownerId: '', id: 'g-sync-fail' }, 'Act'), false);
+
+            // Recover IPC -> reconcileScope mounts a healthy replacement
+            shouldThrowSync = false;
+            await runtime.reconcileScope('global', '');
+            await new Promise((r) => setTimeout(r, 15));
+            assert.equal(handles.length, 2);
+            const nonceMatch = /"nonce":"([^"]+)"/.exec(registeredHtml);
+            assert.ok(nonceMatch);
+            for (const fn of (winListeners.get('message') || []).slice()) {
+                fn({ source: handles[1].iframe.contentWindow, data: { type: 'tt-th:ready', nonce: nonceMatch[1] } });
+            }
+            assert.equal(handles[1].getLifecycleState(), 'ready');
+            assert.equal(runtime.triggerButton({ scope: 'global', ownerId: '', id: 'g-sync-fail' }, 'Act'), true);
+        } finally {
+            runtime.dispose();
+        }
+    });
+
+    // 3. triggerButton() immediately evicts & disposes a silently-failed handle (without onMountFailed callback) so reconcileScope remounts fresh
+    {
+        let mountCount = 0;
+        let firstHandleState = 'ready';
+        let firstDisposeCalls = 0;
+        let secondSendCalls = 0;
+        let stateChangeCount = 0;
+        const script = makeScript({
+            scopeKind: 'global',
+            ownerId: '',
+            id: 'g-silent-fail',
+            name: 'SilentFailScript',
+            content: 'console.log("silent-fail");',
+            contentSha256: 'sha-silent-fail',
+            approvedSha256: 'sha-silent-fail',
+            buttons: [{ name: 'Trigger', visible: true }],
+        });
+
+        const runtime = createScopedScriptRuntime({
+            container: /** @type {any} */ ({ append() {} }),
+            bridge: /** @type {any} */ ({
+                async listScopeScripts(scope) { return scope === 'global' ? [script] : []; },
+            }),
+            subscribeScopeChanges: false,
+            onStateChange() { stateChangeCount += 1; },
+            mountSandbox() {
+                mountCount += 1;
+                if (mountCount === 1) {
+                    return /** @type {any} */ ({
+                        iframe: {},
+                        getLifecycleState: () => firstHandleState,
+                        updateContext: () => 0,
+                        syncMirror() {},
+                        emitEvent() {},
+                        sendEvent() {},
+                        dispose() { firstDisposeCalls += 1; },
+                    });
+                }
+                return /** @type {any} */ ({
+                    iframe: {},
+                    getLifecycleState: () => 'ready',
+                    updateContext: () => 0,
+                    syncMirror() {},
+                    emitEvent() {},
+                    sendEvent() { secondSendCalls += 1; },
+                    dispose() {},
+                });
+            },
+        });
+
+        try {
+            await runtime.syncContext({ stableChatId: 'chat-silent-fail' });
+            assert.equal(mountCount, 1);
+
+            // Handle transitions to 'failed' silently without invoking onMountFailed
+            firstHandleState = 'failed';
+            const stateBeforeEvict = stateChangeCount;
+            assert.equal(runtime.triggerButton({ scope: 'global', ownerId: '', id: 'g-silent-fail' }, 'Trigger'), false);
+            assert.equal(firstDisposeCalls, 1, 'triggerButton() must immediately dispose and evict silently-failed handle');
+            assert.equal(stateChangeCount, stateBeforeEvict + 1, 'triggerButton() eviction must notify state listeners');
+
+            // Subsequent triggerButton() sees the evicted entry is gone (does NOT re-dispose)
+            assert.equal(runtime.triggerButton({ scope: 'global', ownerId: '', id: 'g-silent-fail' }, 'Trigger'), false);
+            assert.equal(firstDisposeCalls, 1);
+
+            // Reconcile mounts a fresh replacement handle
+            await runtime.reconcileScope('global', '');
+            assert.equal(mountCount, 2);
+            assert.equal(runtime.triggerButton({ scope: 'global', ownerId: '', id: 'g-silent-fail' }, 'Trigger'), true);
+            assert.equal(secondSendCalls, 1);
+        } finally {
+            runtime.dispose();
+        }
+    }
+});

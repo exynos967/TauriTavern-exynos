@@ -4,7 +4,6 @@ import {
 } from '../../../script.js';
 import {
     extension_settings,
-    isCodeRenderDelegatedToThirdPartyRenderer,
     renderExtensionTemplateAsync,
 } from '../../extensions.js';
 const MODULE_NAME = 'code-render';
@@ -14,11 +13,8 @@ const defaultSettings = {
 };
 
 function syncHtmlCodeRenderState() {
-    const delegated = isCodeRenderDelegatedToThirdPartyRenderer();
-
     $('#code_render_enabled').prop('checked', extension_settings.code_render.enabled);
     $('#code_render_replace_last_message_by_default').prop('checked', extension_settings.code_render.replace_last_message_by_default);
-    $('#code_render_delegated_notice').toggle(delegated);
 }
 
 function loadSettings() {

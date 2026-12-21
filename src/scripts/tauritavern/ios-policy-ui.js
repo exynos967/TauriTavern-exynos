@@ -67,16 +67,12 @@ export function applyIosPolicyUiProjection() {
     if (caps.extensions?.third_party_management === false) {
         document.body.dataset.ttIosPolicyNoThirdPartyExtensions = '1';
         cssRules.push(`
-            body[data-tt-ios-policy-scope="ios"][data-tt-ios-policy-no-third-party-extensions="1"] #extensions_details,
-            body[data-tt-ios-policy-scope="ios"][data-tt-ios-policy-no-third-party-extensions="1"] #third_party_extension_button,
-            body[data-tt-ios-policy-scope="ios"][data-tt-ios-policy-no-third-party-extensions="1"] label[for="extensions_notify_updates"] {
+            body[data-tt-ios-policy-scope="ios"][data-tt-ios-policy-no-third-party-extensions="1"] #extensions_details {
                 display: none !important;
             }
         `);
 
         hideElement(requireElement('#extensions_details'));
-        hideElement(requireElement('#third_party_extension_button'));
-        hideElement(requireElement('label[for="extensions_notify_updates"]'));
     }
 
     if (caps.content?.external_import === false) {

@@ -18,6 +18,9 @@ use crate::presentation::main_window_presenter::present_main_window_from_app;
 use crate::presentation::web_resources::dev_protocol_endpoint::{
     dev_protocol_task_error_response, handle_dev_protocol_request,
 };
+use crate::presentation::web_resources::sandbox_protocol::{
+    SANDBOX_PROTOCOL_SCHEME, handle_sandbox_protocol_request,
+};
 
 pub(super) fn install<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     #[cfg(desktop)]
@@ -52,6 +55,13 @@ pub(super) fn install<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<
 
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+
+    // Ephemeral sandbox document protocol for isolated TavernHelper iframes.
+    // Registered unconditionally in both dev and prod so sandboxed cards receive
+    // an independent document CSP while the main window keeps a strict script-src.
+    let builder = builder.register_uri_scheme_protocol(SANDBOX_PROTOCOL_SCHEME, |ctx, request| {
+        handle_sandbox_protocol_request(ctx.app_handle(), &request)
+    });
 
     #[cfg(any(dev, debug_assertions))]
     // Dev-only static-resource protocol for extension assets served outside the

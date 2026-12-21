@@ -7,8 +7,24 @@ const script = await frontendText('tauri/main/compat/android-speech-synthesis.js
 function installShim(invoke) {
     rs.stubGlobal('speechSynthesis', undefined);
     rs.stubGlobal('SpeechSynthesisUtterance', undefined);
+    rs.stubGlobal('__TAURI__', undefined);
     window.eval(script);
-    rs.stubGlobal('__TAURI__', { core: { invoke, Channel: class {} } });
+    let nextCbId = 1;
+    const callbacks = new Map();
+    rs.stubGlobal('__TAURI_INTERNALS__', {
+        invoke,
+        transformCallback(cb) {
+            const id = nextCbId++;
+            callbacks.set(id, cb);
+            return id;
+        },
+        unregisterCallback(id) {
+            callbacks.delete(id);
+        },
+        runCallback(id, data) {
+            callbacks.get(id)?.(data);
+        },
+    });
 }
 
 function installFrameShim(frame) {
@@ -45,9 +61,12 @@ test('Web Speech shares the native queue with same-origin frames and isolates la
         return value;
     };
     const voicesChanged = new Promise(resolve => { synth.onvoiceschanged = resolve; });
+    expect(window.__TAURI__).toBeUndefined();
     expect(synth.getVoices().length).toBe(0);
     await voicesChanged;
     expect(synth.getVoices().length).toBe(1);
+    expect(events.__TAURI_TO_IPC_KEY__()).toBe(`__CHANNEL__:${events.id}`);
+    expect(events.toJSON()).toBe(`__CHANNEL__:${events.id}`);
 
     const iframe = window.document.createElement('iframe');
     window.document.body.append(iframe);
@@ -62,7 +81,7 @@ test('Web Speech shares the native queue with same-origin frames and isolates la
     iframe.contentWindow.speechSynthesis.speak(b);
     await bothSubmitted;
     expect(synth.pending).toBe(true);
-    events.onmessage({ id: submitted[0].id, type: 'start' });
+    window.__TAURI_INTERNALS__.runCallback(events.id, { index: 0, message: { id: submitted[0].id, type: 'start' } });
     expect(synth.speaking).toBe(true);
 
     synth.cancel();
@@ -70,10 +89,10 @@ test('Web Speech shares the native queue with same-origin frames and isolates la
     synth.speak(utterance('replacement'));
     const replacement = await replacementSubmitted;
     expect([...nativeQueue]).toEqual([replacement.id]);
-    events.onmessage({ id: submitted[0].id, type: 'end' });
-    events.onmessage({ id: submitted[1].id, type: 'error', error: 'canceled' });
-    events.onmessage({ id: replacement.id, type: 'start' });
-    events.onmessage({ id: replacement.id, type: 'end' });
+    window.__TAURI_INTERNALS__.runCallback(events.id, { index: 1, message: { id: submitted[0].id, type: 'end' } });
+    window.__TAURI_INTERNALS__.runCallback(events.id, { index: 2, message: { id: submitted[1].id, type: 'error', error: 'canceled' } });
+    window.__TAURI_INTERNALS__.runCallback(events.id, { index: 3, message: { id: replacement.id, type: 'start' } });
+    window.__TAURI_INTERNALS__.runCallback(events.id, { index: 4, message: { id: replacement.id, type: 'end' } });
     expect(observed).toEqual([
         ['first', 'start'], ['first', 'interrupted'], ['second', 'canceled'],
         ['replacement', 'start'], ['replacement', 'end'],

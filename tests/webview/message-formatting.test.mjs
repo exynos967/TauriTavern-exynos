@@ -16,7 +16,7 @@ async function openFrontend() {
         }
         terminate() {}
     };
-    await window.__TAURI__.core.invoke('update_tauritavern_settings', { dto: { chat_virtualization_enabled: false } });
+    await window.__TAURI_INTERNALS__.invoke('update_tauritavern_settings', { dto: { chat_virtualization_enabled: false } });
     await startHost();
     const script = (await load('script.js'));
     script.reloadMarkdownProcessor();

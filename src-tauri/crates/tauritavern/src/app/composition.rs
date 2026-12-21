@@ -67,7 +67,6 @@ pub(super) async fn safe_mode_service(
     Ok(SafeModeService::new(
         settings_repository,
         repositories::avatar_repository(&data_directory),
-        repositories::extension_repository(environment, &data_directory).await,
         Arc::new(FilesystemHostResourceStore::from_data_root(data_root)),
         Arc::new(SyncAutomationStore::new(
             data_directory.default_user().to_path_buf(),

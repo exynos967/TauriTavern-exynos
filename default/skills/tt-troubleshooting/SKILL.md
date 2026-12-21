@@ -27,12 +27,12 @@ Reproducing a failed reply means generating in the user's chat. If the user has 
 
 - **The chat itself.** A failed normal generation is saved as an assistant message holding the error text and the endpoint. Read it with `SillyTavern.getContext().chat.at(-1).mes`.
 - **Backend logs.** `api.dev.backendLogs.tail({ limit })` returns up to the last 800 entries from the Rust side. Frontend entries are not included.
-- **The state involved.** The relevant settings (tt-app-guide skill) and the installed extensions (tt-extensions skill).
+- **The state involved.** The relevant settings (tt-app-guide skill) and enabled built-in extensions or card scripts (tt-extensions skill).
 - **References.** `references/API/Dev.md` and `references/CurrentState/LoggingObservability.md` in the tt-docs skill.
 
 ## Isolate
 
-- **Extensions** cause many problems. Have the user retest with third-party extensions disabled, then re-enable them half at a time. Every round reloads the page, so agree on it with the user first.
+- **Extensions and card scripts** cause many problems. Have the user retest with non-essential built-in extensions or card scripts disabled, then re-enable them half at a time. Toggling extensions reloads the page, so agree on it with the user first.
 - **Platform.** Older Android WebViews and iOS builds behave differently (below).
 
 ## Known problems
@@ -61,27 +61,24 @@ Reproducing a failed reply means generating in the user's chat. If the user has 
 
 **Extensions that fail to load**
 - The Manage extensions button (`#extensions_details`) changes to a warning color.
-- Its list says which extension failed to load and why: a script that could not load, missing or disabled dependencies, or a required client version. The extension is named by its display name, and the text is in the user's language.
-- Install and update errors, and which Git sources work: tt-extensions skill.
+- Its list says which built-in extension failed to load and why: a script that could not load, missing or disabled dependencies, or a required client version. The extension is named by its display name, and the text is in the user's language.
+- Built-in extension and native card-script details: tt-extensions skill.
 
 **Older mobile WebViews**
-- `… .at is not a function` and similar: TauriTavern adds `at`, `findLast`, `toSorted`, `Object.hasOwn` and a few others. If `window.__TAURITAVERN_MOBILE_RUNTIME_COMPAT__ === true`, the polyfills are in place and the extension uses something newer.
-- Missing extension styles: when the WebView lacks CSS `@layer`, TauriTavern serves a flattened copy, and the stylesheet URL carries `ttCompat=layer`.
+- `… .at is not a function` and similar: TauriTavern adds `at`, `findLast`, `toSorted`, `Object.hasOwn` and a few others. If `window.__TAURITAVERN_MOBILE_RUNTIME_COMPAT__ === true`, the polyfills are in place and the script uses something newer.
 - More notes: the extension and compatibility sections of `references/FrontendGuide.md` in the tt-docs skill.
 
 **Chat rendering**
 - **Virtualization stopped.** When Chat DOM Virtualization fails at startup or later, a popup says it stopped and what caused it. Common causes:
-  - an extension that puts its own element directly into the chat. The popup shows the element as `tag#id.class`, and its class or ID usually names the extension: `div.bai-bai-toolkit-long-chat-bottom-anchor` comes from ST-BaiBai-Tools, `div#typing_indicator.typing_indicator` from Typing Indicator. Turning that extension or feature off fixes it;
-  - a renderer extension too old for it (JS-Slash-Runner needs 4.9.1, LittleWhiteBox 3.0.4);
-  - both renderers with code block rendering on; the popup names them;
-  - a LittleWhiteBox feature it cannot run (tt-extensions skill).
+  - code that puts its own element directly into `#chat` (foreign elements belong outside `#chat` or inside a message);
+  - conflicting renderer participants or unsupported DOM mutations.
   - Other causes come with details to include in a report. The popup offers to turn virtualization off and reload.
 - **Iframe placeholders.** With Chat DOM Virtualization on (the default), renderer participants draw same-height placeholders for messages outside the visible range while `ChatSurface` manages iframe activation through `RuntimeAdmission`.
 - Reference: `references/API/ChatSurface.md` in the tt-docs skill.
 
 **iOS TestFlight builds**
 - The public TestFlight build turns off, among others:
-  - third-party extensions;
+  - extension management UI and non-allowlisted system extensions;
   - custom endpoints and reverse proxies;
   - sources other than OpenAI, Claude and Google AI Studio;
   - image generation;

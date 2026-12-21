@@ -18,10 +18,9 @@ export async function buildCompilePreviewDto(overrides = {}) {
         stableChatId: overrides.stableChatId,
     });
 
-    const isDelegated = /** @type {any} */ (globalThis.window)?.SillyTavern?.getContext?.()?.isPromptTemplateDelegatedToThirdParty;
     const evaluateEjs = typeof overrides.evaluateEjs === 'boolean'
         ? overrides.evaluateEjs
-        : (typeof isDelegated === 'function' ? !isDelegated() : true);
+        : true;
 
     /** @type {Record<string, unknown>} */
     const dto = {

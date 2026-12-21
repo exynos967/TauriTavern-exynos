@@ -88,18 +88,18 @@ export function createWorldInfoOpenHandlers(onOpen, { chunkBytes = 4 * 1024 * 10
 }
 
 /**
- * Intercept selected Tauri IPC commands on `targetWindow.__TAURI__.core.invoke`
+ * Intercept selected Tauri IPC commands on `targetWindow.__TAURI_INTERNALS__.invoke`
  * while forwarding all other commands to the existing invoke transport.
  */
 export function stubWindowInvoke(targetWindow, handlers) {
-    const previous = targetWindow.__TAURI__.core.invoke;
-    targetWindow.__TAURI__.core.invoke = async (command, args, options) => {
+    const previous = targetWindow.__TAURI_INTERNALS__.invoke;
+    targetWindow.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
         if (Object.prototype.hasOwnProperty.call(handlers, command)) {
             return handlers[command](args, options, previous, targetWindow);
         }
         return previous(command, args, options);
     };
     return () => {
-        targetWindow.__TAURI__.core.invoke = previous;
+        targetWindow.__TAURI_INTERNALS__.invoke = previous;
     };
 }

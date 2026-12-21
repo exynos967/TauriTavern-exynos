@@ -411,8 +411,9 @@ test('api.agent.startRunWithPromptSnapshot refreshes Model Target LLM connection
             return {};
         },
     });
-    globalThis.window.__TAURI__ = {
-        core: { Channel: class { constructor(onmessage) { this.onmessage = onmessage; } } },
+    globalThis.window.__TAURI_INTERNALS__ = {
+        transformCallback: () => 1,
+        unregisterCallback: () => {},
     };
     globalThis.window.__TAURITAVERN__.api.llmConnections = {
         async save({ connection }) {

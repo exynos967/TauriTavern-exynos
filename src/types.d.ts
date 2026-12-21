@@ -6,7 +6,20 @@ declare var __TAURITAVERN_HOST__: Readonly<import('./scripts/util/host-identity.
 // Global variables
 interface Window {
     // Tauri globals
-    __TAURI__?: any;
+    isTauri?: boolean;
+    __TAURI_INTERNALS__?: {
+        invoke: (cmd: string, args?: unknown, options?: unknown) => Promise<any>;
+        convertFileSrc: (filePath: string, protocol?: string) => string;
+        transformCallback: (callback?: (response: any) => void, once?: boolean) => number;
+        unregisterCallback?: (id: number) => void;
+        metadata?: {
+            currentWindow?: { label: string };
+            currentWebview?: { label: string; windowLabel?: string };
+        };
+    };
+    __TAURI_EVENT_PLUGIN_INTERNALS__?: {
+        unregisterListener?: (event: string, eventId: number) => void;
+    };
     __TAURI_RUNNING__?: boolean;
     __TAURITAVERN_HOST__?: Readonly<import('./scripts/util/host-identity.js').HostIdentity>;
 

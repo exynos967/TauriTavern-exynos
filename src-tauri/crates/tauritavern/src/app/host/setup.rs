@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::app::{BackendReadiness, SafeMode, StartupProfile, spawn_initialization};
 use crate::infrastructure::agent_extension_tools::AgentExtensionTools;
 use crate::infrastructure::logging::llm_api_logs::LlmApiLogStore;
+use crate::presentation::web_resources::sandbox_protocol::SandboxDocumentStore;
 use tauri::{AppHandle, Manager};
 use tt_adapter_http::HttpClientPool;
 use tt_adapter_storage_core::commit_stage::PageGeneration;
@@ -32,6 +33,7 @@ pub(super) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
     app.manage(Arc::new(AgentExtensionTools::default()));
     app.manage(Arc::new(PageGeneration::default()));
     app.manage(Arc::new(HttpClientPool::new(crate::product::USER_AGENT)));
+    app.manage(SandboxDocumentStore::new());
     super::resources::install_bundled_templates(app, &app_handle);
 
     #[cfg(desktop)]

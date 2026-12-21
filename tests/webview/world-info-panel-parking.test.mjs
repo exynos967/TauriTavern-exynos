@@ -329,10 +329,10 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
     const templateEntered = Promise.withResolvers();
     const templateRelease = Promise.withResolvers();
     const origFetch = window.fetch.bind(window);
-    const origInvoke = window.__TAURI__.core.invoke.bind(window.__TAURI__.core);
+    const origInvoke = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
     let delayTemplateOnce = true;
 
-    window.__TAURI__.core.invoke = async (cmd, args, options) => {
+    window.__TAURI_INTERNALS__.invoke = async (cmd, args, options) => {
         if (delayTemplateOnce && cmd === 'read_frontend_template' && JSON.stringify(args).includes('worldInfoKeywordHeaders')) {
             delayTemplateOnce = false;
             templateEntered.resolve();

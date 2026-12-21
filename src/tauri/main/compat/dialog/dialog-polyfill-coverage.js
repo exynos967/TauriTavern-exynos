@@ -1,7 +1,6 @@
 // @ts-check
 
 const RUNTIME_SENTINEL = '__TAURITAVERN_DIALOG_POLYFILL_COVERAGE_RUNTIME__';
-const BRIDGE_SENTINEL = '__TAURITAVERN_DIALOG_POLYFILL_COVERAGE_BRIDGE__';
 
 /**
  * @typedef {{ new (...args: never[]): unknown; prototype?: { showModal?: unknown } }} DialogElementConstructorLike
@@ -10,7 +9,6 @@ const BRIDGE_SENTINEL = '__TAURITAVERN_DIALOG_POLYFILL_COVERAGE_BRIDGE__';
  *   HTMLDialogElement?: DialogElementConstructorLike;
  * }} DialogPolyfillRuntimeGlobal
  * @typedef {Window & {
- *   __TAURITAVERN_DIALOG_POLYFILL_COVERAGE_BRIDGE__?: boolean;
  *   HTMLDialogElement?: DialogElementConstructorLike;
  * }} DialogPolyfillTargetWindow
  */
@@ -89,16 +87,12 @@ export async function installDialogPolyfillCoverageRuntime() {
 }
 
 /**
- * Installs dialog-polyfill coverage for a target same-origin window.
- *
- * For the main window this runs in-process.
- * For same-origin iframes/windows this injects a tiny module script that imports
- * this module inside the target realm and installs there.
+ * Installs dialog-polyfill coverage for the main window.
  *
  * @param {Window} [targetWindow]
  */
 export function installDialogPolyfillCoverage(targetWindow = window) {
-    if (!targetWindow) {
+    if (!targetWindow || targetWindow !== window) {
         return;
     }
 
@@ -107,44 +101,9 @@ export function installDialogPolyfillCoverage(targetWindow = window) {
         return;
     }
 
-    if (targetWindow === window) {
-        void installDialogPolyfillCoverageRuntime().catch((error) => {
-            console.error('TauriTavern: Failed to install dialog polyfill coverage:', error);
-        });
-        return;
-    }
-
-    try {
-        if (compatWindow[BRIDGE_SENTINEL]) {
-            return;
-        }
-        compatWindow[BRIDGE_SENTINEL] = true;
-    } catch {
-        // If we can't store a sentinel, don't attempt to inject.
-        return;
-    }
-
-    let doc = null;
-    try {
-        doc = targetWindow.document;
-    } catch {
-        return;
-    }
-    if (!doc) {
-        return;
-    }
-
-    const script = doc.createElement('script');
-    script.type = 'module';
-    const moduleUrl = new URL('/tauri/main/compat/dialog/dialog-polyfill-coverage.js', globalThis.location?.href || import.meta.url).href;
-    script.textContent = [
-        `import { installDialogPolyfillCoverageRuntime } from ${JSON.stringify(moduleUrl)};`,
-        `installDialogPolyfillCoverageRuntime().catch((error) => {`,
-        `  console.error('TauriTavern: Failed to install dialog polyfill coverage:', error);`,
-        `});`,
-    ].join('\n');
-
-    (doc.head || doc.documentElement).appendChild(script);
+    void installDialogPolyfillCoverageRuntime().catch((error) => {
+        console.error('TauriTavern: Failed to install dialog polyfill coverage:', error);
+    });
 }
 
 /**

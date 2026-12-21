@@ -38,13 +38,12 @@ import { installWorldInfoApi } from './api/world-info.js';
 import { initializeTauriIntegration } from './bootstrap/initialize-tauri-integration.js';
 import { getMethod, getMethodHint, jsonResponse, ownedJsonResponse, readRequestBody, textResponse, toUrl } from './http-utils.js';
 import { registerRoutes } from './routes/index.js';
-import { installFrontendLogCapture, observeFrontendLogIframe, setFrontendLogBackendForwardingEnabled } from './services/dev-logging/frontend-log-capture.js';
+import { installFrontendLogCapture, setFrontendLogBackendForwardingEnabled } from './services/dev-logging/frontend-log-capture.js';
 import { registerLifecycleFlushHandler } from './services/lifecycle/lifecycle-flush-service.js';
-import { subscribeDocumentObserver } from './services/dom-observer/document-observer-hub.js';
 import { advanceSettingsRevisionAfterNativeGlobalWrite } from '../../scripts/tauri/setting/settings-persistence.js';
 import { createScopedScriptRuntime } from './services/tavern-helper/scoped-script-runtime.js';
 import { buildScopedRuntimeContextAndFallback } from './services/tavern-helper/scoped-script-utils.js';
-import { attachForwardedTavernEvents, createTavernHelperHostRuntimeController, registerScopedScriptRuntimeReconciler, resolveScopedScriptRuntimeGateState } from './services/tavern-helper/host-runtime-gate.js';
+import { attachForwardedTavernEvents } from './services/tavern-helper/host-runtime-gate.js';
 import { refreshScopedRuntimeWithSnapshot, syncScopedRuntimeWithSnapshot } from './services/tavern-helper/mirror-validation.js';
 import { runScheduledWebStorageCleanup } from './services/web-storage/web-storage.js';
 let bootstrapped = false;
@@ -140,98 +139,6 @@ function installHostAbi(context) {
     return hostAbi;
 }
 
-function installSameOriginWindowPatches(interceptors, downloadBridge, { runtimeCompat } = {}) {
-    const trackedIframes = new WeakSet();
-
-    const patchWindow = (targetWindow) => {
-        if (!targetWindow || getWindowOrigin(targetWindow) !== window.location.origin) {
-            return;
-        }
-
-        runtimeCompat?.(targetWindow);
-
-        interceptors.patchFetch(targetWindow);
-        interceptors.patchJQueryAjax(targetWindow);
-        downloadBridge.patchWindow(targetWindow);
-    };
-
-    const watchIframe = (iframeElement) => {
-        if (!iframeElement || trackedIframes.has(iframeElement)) {
-            return;
-        }
-
-        trackedIframes.add(iframeElement);
-
-        const patchFromIframe = () => {
-            try {
-                patchWindow(iframeElement.contentWindow);
-            } catch {
-                // Ignore cross-origin access failures.
-            }
-        };
-
-        iframeElement.addEventListener('load', patchFromIframe);
-        patchFromIframe();
-        observeFrontendLogIframe(iframeElement);
-    };
-
-    const scanForIframes = (rootNode) => {
-        if (!(rootNode instanceof Element)) {
-            return;
-        }
-
-        if (rootNode instanceof HTMLIFrameElement) {
-            watchIframe(rootNode);
-            return;
-        }
-
-        if (rootNode.childElementCount === 0) {
-            return;
-        }
-
-        for (const iframeElement of rootNode.querySelectorAll('iframe')) {
-            watchIframe(iframeElement);
-        }
-    };
-
-    scanForIframes(document.documentElement);
-
-    const unsubscribeIframes = subscribeDocumentObserver({
-        onIframeAdded: watchIframe,
-    });
-
-    if (typeof window.open === 'function') {
-        const originalOpen = window.open.bind(window);
-        window.open = function patchedWindowOpen(...args) {
-            const openedWindow = originalOpen(...args);
-            if (!openedWindow) {
-                return openedWindow;
-            }
-
-            let attempts = 0;
-            const maxAttempts = 40;
-            const timer = setInterval(() => {
-                attempts += 1;
-                if (openedWindow.closed || attempts >= maxAttempts) {
-                    clearInterval(timer);
-                    return;
-                }
-
-                if (getWindowOrigin(openedWindow) !== window.location.origin) {
-                    return;
-                }
-
-                patchWindow(openedWindow);
-                clearInterval(timer);
-            }, 250);
-
-            return openedWindow;
-        };
-    }
-
-    window.addEventListener('beforeunload', () => unsubscribeIframes(), { once: true });
-}
-
 export function bootstrapTauriMain() {
     if (bootstrapped) {
         return;
@@ -247,7 +154,7 @@ export function bootstrapTauriMain() {
     const isMobile = isMobileHost();
     if (isMobile) installMobileRuntimeCompat();
 
-    installFrontendLogCapture({ observeIframes: false });
+    installFrontendLogCapture();
     installDialogPolyfillCoverage();
     if (isDesktopHost()) {
         installDesktopFullscreenShortcut();
@@ -351,18 +258,6 @@ export function bootstrapTauriMain() {
     interceptors.patchJQueryAjax();
     installJQueryDelegationPerf();
     downloadBridge.patchWindow();
-    const runtimeCompat = (targetWindow) => {
-        installDialogPolyfillCoverage(targetWindow);
-        installJQueryDelegationPerf(targetWindow);
-        if (isMobile) {
-            installMobileRuntimeCompat(targetWindow);
-        } else {
-            installDesktopFullscreenShortcut(targetWindow);
-        }
-    };
-    installSameOriginWindowPatches(interceptors, downloadBridge, {
-        runtimeCompat,
-    });
     if (isMobile) installMobileWindowOpenCompat();
     const readyPromise = Promise.all([
         initializeTauriIntegration(
@@ -416,9 +311,9 @@ export function bootstrapTauriMain() {
     }
 }
 
-function installTavernHelperHostRuntime(hostAbi, api) {
+export function installTavernHelperHostRuntime(hostAbi, api) {
     const bridge = api.tavernHelper;
-    if (!bridge) return;
+    if (!bridge) return null;
     bridge.setSettingsRevisionSyncHandler?.((transition, reconciledGlobals = null) => {
         const p = window.__tauritavernSettingsPersistence;
         if (typeof p?.reconcileNativeSettingsWrite === 'function') return p.reconcileNativeSettingsWrite(transition, reconciledGlobals);
@@ -490,7 +385,10 @@ function installTavernHelperHostRuntime(hostAbi, api) {
             },
         };
     };
-    const controller = createTavernHelperHostRuntimeController({ eventSource, eventTypes: event_types, resolveGateState: () => resolveScopedScriptRuntimeGateState(), mountNativeRuntime, registerReconciler: registerScopedScriptRuntimeReconciler });
-    controller.install();
-    window.addEventListener('beforeunload', () => { void controller.dispose().catch(() => {}); }, { once: true });
+    let activeMount = null, disposed = false;
+    const onAppReady = () => { if (!disposed && !activeMount) try { activeMount = mountNativeRuntime(); } catch (e) { console.warn('TauriTavern: Failed to mount TavernHelper host runtime:', e); } };
+    const dispose = () => { disposed = true; eventSource.removeListener?.(event_types.APP_READY, onAppReady); if (activeMount) { activeMount.dispose(); activeMount = null; } };
+    eventSource.once(event_types.APP_READY, onAppReady);
+    window.addEventListener('beforeunload', () => { try { dispose(); } catch (e) { console.warn('TauriTavern: TavernHelper host runtime teardown failed:', e); } }, { once: true });
+    return { dispose, isMounted: () => activeMount !== null };
 }

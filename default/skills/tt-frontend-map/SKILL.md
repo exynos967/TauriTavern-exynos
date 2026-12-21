@@ -1,6 +1,6 @@
 ---
 name: tt-frontend-map
-description: Where TauriTavern's frontend code lives and how to read it from inside the app — the layers (upstream SillyTavern, TauriTavern host, first-party and third-party extensions), which file implements which feature, the event and context entry points, and how to fetch and search the code the user is running. Read it to find how something works in code or where a behavior comes from.
+description: Where TauriTavern's frontend code lives and how to read it from inside the app — the layers (upstream SillyTavern, TauriTavern host, and first-party extensions), which file implements which feature, the event and context entry points, and how to fetch and search the code the user is running. Read it to find how something works in code or where a behavior comes from.
 license: AGPL-3.0
 ---
 
@@ -25,7 +25,6 @@ The code you read from the page is the code the user is running.
   - The `dist/` of `/scripts/extensions/agent-system/`, `/scripts/extensions/mcp-manager/` and `/scripts/extensions/in-app-agent/` is built from `src/index.tsx` or `src/index.ts` in the same folder, for example `/scripts/extensions/in-app-agent/src/index.ts`.
   - `/scripts/tauri/setting/dist/` is built from the `*-app` folders beside it, for example `/scripts/tauri/setting/settings-app/SettingsApp.tsx`.
 - **Types.** `/types.d.ts` declares `window.__TAURITAVERN__` and the page API.
-- **Third-party extensions** are served from `/scripts/extensions/third-party/<folder>/`. There a missing file is a real 404.
 - **What actually reached the model.** The Rust backend is not readable from the page. For a request's final payload, read the LLM API log (tt-troubleshooting skill).
 
 ## Layers

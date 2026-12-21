@@ -117,40 +117,83 @@ export function installMockTauriHost({ identity, backend, store }) {
         },
     };
     const unsupported = (name) => { throw { Unsupported: `Mock Tauri host does not support ${name}` }; };
+    let callbackId = 0;
+    const callbacks = new Map();
+    const transformCallback = (callback, once = false) => {
+        const id = ++callbackId;
+        callbacks.set(id, (data) => {
+            if (once) callbacks.delete(id);
+            return callback?.(data);
+        });
+        return id;
+    };
+    const unregisterCallback = (id) => {
+        callbacks.delete(id);
+    };
+    const runCallback = (id, data) => {
+        callbacks.get(id)?.(data);
+    };
+
     let listenerId = 0;
     const listeners = new Map();
     let exited;
     let markExited = () => {};
-    window.__TAURI__ = {
-        core: {
-            async invoke(command, args = {}, options = {}) {
-                const handler = Object.hasOwn(commands, command) ? commands[command] : undefined;
-                if (handler === undefined) return unsupported(command);
-                return handler(args, options);
-            },
-            Channel: class {
-                constructor(onmessage) { this.onmessage = onmessage; }
-            },
-            convertFileSrc: () => unsupported('core.convertFileSrc'),
+    Object.assign(commands, {
+        'plugin:event|listen': ({ event, handler }) => {
+            const id = ++listenerId;
+            listeners.set(id, { name: event, handlerId: handler });
+            return id;
         },
-        event: {
-            async listen(name, callback) {
-                const id = ++listenerId;
-                listeners.set(id, { name, callback });
-                return () => { listeners.delete(id); };
-            },
+        'plugin:event|unlisten': ({ eventId }) => {
+            const entry = listeners.get(eventId);
+            if (entry) {
+                listeners.delete(eventId);
+                unregisterCallback(entry.handlerId);
+            }
+            return null;
         },
-        window: {
-            getCurrentWindow: () => ({
-                isFullscreen: async () => false,
-                setFullscreen: async () => unsupported('window.setFullscreen'),
-                destroy: async () => markExited(),
-            }),
+        'plugin:window|is_fullscreen': () => false,
+        'plugin:window|set_fullscreen': () => unsupported('window.setFullscreen'),
+        'plugin:window|inner_size': () => ({ width: 1280, height: 800 }),
+        'plugin:window|outer_position': () => ({ x: 0, y: 0 }),
+        'plugin:window|destroy': () => {
+            markExited();
+            return null;
+        },
+        'plugin:barcode-scanner|check_permissions': () => unsupported('barcode-scanner.check_permissions'),
+        'plugin:barcode-scanner|request_permissions': () => unsupported('barcode-scanner.request_permissions'),
+        'plugin:barcode-scanner|scan': () => unsupported('barcode-scanner.scan'),
+        'plugin:barcode-scanner|cancel': () => unsupported('barcode-scanner.cancel'),
+        'plugin:barcode-scanner|open_app_settings': () => unsupported('barcode-scanner.open_app_settings'),
+    });
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+        unregisterListener(_event, eventId) {
+            const entry = listeners.get(eventId);
+            if (entry) {
+                listeners.delete(eventId);
+                unregisterCallback(entry.handlerId);
+            }
+        },
+    };
+    window.__TAURI_INTERNALS__ = {
+        async invoke(command, args = {}, options = {}) {
+            const handler = Object.hasOwn(commands, command) ? commands[command] : undefined;
+            if (handler === undefined) return unsupported(command);
+            return handler(args, options);
+        },
+        convertFileSrc: () => unsupported('core.convertFileSrc'),
+        transformCallback,
+        unregisterCallback,
+        runCallback,
+        callbacks,
+        metadata: {
+            currentWindow: { label: 'main' },
+            currentWebview: { label: 'main' },
         },
     };
     function emit(name, payload) {
-        for (const [id, listener] of listeners) {
-            if (listener.name === name) listener.callback({ event: name, id, payload });
+        for (const [id, listener] of Array.from(listeners.entries())) {
+            if (listener.name === name) runCallback(listener.handlerId, { event: name, id, payload });
         }
     }
     return {

@@ -23,20 +23,36 @@ function installFakeWindow({ invoke, consumerReady = false }) {
         }
     };
 
+    let nextCbId = 1;
+    const callbacks = new Map();
+
     global.window = {
-        __TAURI__: {
-            event: {
-                async listen(eventName, callback) {
-                    calls.push(['listen', eventName]);
-                    listener = callback;
-                    return () => {};
-                },
+        __TAURI_INTERNALS__: {
+            transformCallback(callback) {
+                const id = nextCbId++;
+                callbacks.set(id, callback);
+                return id;
             },
-            core: {
-                async invoke(command) {
-                    calls.push(['invoke', command]);
-                    return invoke(command);
-                },
+            unregisterCallback(id) {
+                callbacks.delete(id);
+            },
+            async invoke(command, args) {
+                if (command === 'plugin:event|listen') {
+                    calls.push(['listen', args.event]);
+                    listener = callbacks.get(args.handler) ?? null;
+                    return 1;
+                }
+                if (command === 'plugin:event|unlisten') {
+                    listener = null;
+                    return null;
+                }
+                calls.push(['invoke', command]);
+                return invoke(command);
+            },
+        },
+        __TAURI_EVENT_PLUGIN_INTERNALS__: {
+            unregisterListener() {
+                listener = null;
             },
         },
         __TAURITAVERN_BACKEND_ERROR_CONSUMER_READY__: consumerReady,

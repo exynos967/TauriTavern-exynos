@@ -1,13 +1,64 @@
 // Core Tauri bridge for frontend modules.
 
+import { isMobileHost } from './scripts/util/host-identity.js';
 import { getInvalidatedCacheCommands } from './tauri/main/kernel/invokes/invoke-policies.js';
 
-function getTauri() {
+const SERIALIZE_TO_IPC_FN = '__TAURI_TO_IPC_KEY__';
+const BARCODE_SCANNER_FORMATS = Object.freeze({
+    QRCode: 'QR_CODE',
+    UPC_A: 'UPC_A',
+    UPC_E: 'UPC_E',
+    EAN8: 'EAN_8',
+    EAN13: 'EAN_13',
+    Code39: 'CODE_39',
+    Code93: 'CODE_93',
+    Code128: 'CODE_128',
+    Codabar: 'CODABAR',
+    ITF: 'ITF',
+    Aztec: 'AZTEC',
+    DataMatrix: 'DATA_MATRIX',
+    PDF417: 'PDF_417',
+    GS1DataBar: 'GS1_DATA_BAR',
+    GS1DataBarLimited: 'GS1_DATA_BAR_LIMITED',
+    GS1DataBarExpanded: 'GS1_DATA_BAR_EXPANDED',
+});
+
+function getTauriInternals() {
     if (typeof window === 'undefined') {
         return null;
     }
 
-    return window.__TAURI__ || null;
+    return window.__TAURI_INTERNALS__ || null;
+}
+
+function getEventPluginInternals() {
+    if (typeof window === 'undefined') {
+        return null;
+    }
+
+    return window.__TAURI_EVENT_PLUGIN_INTERNALS__ || null;
+}
+
+function isMobileRuntime() {
+    try {
+        return isMobileHost();
+    } catch {
+        return false;
+    }
+}
+
+export function isTauriHostRuntime() {
+    return typeof window !== 'undefined' && window.isTauri === true;
+}
+
+export function hasRealTauriSandboxProtocol() {
+    if (!isTauriHostRuntime()) {
+        return false;
+    }
+
+    const internals = getTauriInternals();
+    return typeof internals?.invoke === 'function'
+        && typeof internals?.convertFileSrc === 'function';
 }
 
 function isPlainObject(value) {
@@ -60,8 +111,8 @@ function invalidateHostCachesForCommand(command, args) {
 }
 
 export const invoke = (...args) => {
-    const fn = getTauri()?.core?.invoke;
-    if (typeof fn !== 'function') {
+    const internals = getTauriInternals();
+    if (typeof internals?.invoke !== 'function') {
         throw new Error('Tauri invoke is unavailable');
     }
 
@@ -69,8 +120,8 @@ export const invoke = (...args) => {
         ? withTauriArgumentAliases(args[1])
         : args[1];
     const result = args.length === 2 && isPlainObject(args[1])
-        ? fn(args[0], normalizedArgs)
-        : fn(...args);
+        ? internals.invoke(args[0], normalizedArgs)
+        : internals.invoke(...args);
 
     if (typeof args[0] === 'string' && getInvalidatedCacheCommands(args[0], normalizedArgs).length > 0) {
         return Promise.resolve(result).finally(() => {
@@ -99,42 +150,214 @@ async function invokeWithHostNormalization(command, args) {
     return args === undefined ? invoke(command) : invoke(command, args);
 }
 
-export const listen = (...args) => {
-    const fn = getTauri()?.event?.listen;
-    if (typeof fn !== 'function') {
+class TauriChannel {
+    #onmessage;
+    #nextMessageIndex = 0;
+    #pendingMessages = [];
+    #messageEndIndex;
+
+    constructor(onmessage) {
+        const internals = getTauriInternals();
+        if (typeof internals?.transformCallback !== 'function') {
+            throw new Error('Tauri Channel is unavailable');
+        }
+
+        this.#onmessage = onmessage || (() => {});
+        this.id = internals.transformCallback((response) => {
+            const index = response.index;
+            if ('end' in response) {
+                if (index == this.#nextMessageIndex) {
+                    this.cleanupCallback();
+                } else {
+                    this.#messageEndIndex = index;
+                }
+                return;
+            }
+
+            const message = response.message;
+            if (index == this.#nextMessageIndex) {
+                this.#deliver(message);
+                this.#nextMessageIndex += 1;
+                while (this.#nextMessageIndex in this.#pendingMessages) {
+                    const queued = this.#pendingMessages[this.#nextMessageIndex];
+                    this.#deliver(queued);
+                    delete this.#pendingMessages[this.#nextMessageIndex];
+                    this.#nextMessageIndex += 1;
+                }
+                if (this.#nextMessageIndex === this.#messageEndIndex) {
+                    this.cleanupCallback();
+                }
+            } else {
+                this.#pendingMessages[index] = message;
+            }
+        });
+    }
+
+    #deliver(message) {
+        try {
+            this.#onmessage(message);
+        } catch (error) {
+            queueMicrotask(() => {
+                throw error;
+            });
+        }
+    }
+
+    cleanupCallback() {
+        getTauriInternals()?.unregisterCallback?.(this.id);
+    }
+
+    set onmessage(handler) {
+        this.#onmessage = handler;
+    }
+
+    get onmessage() {
+        return this.#onmessage;
+    }
+
+    [SERIALIZE_TO_IPC_FN]() {
+        return `__CHANNEL__:${this.id}`;
+    }
+
+    toJSON() {
+        return this[SERIALIZE_TO_IPC_FN]();
+    }
+}
+
+export const listen = async (event, handler, options) => {
+    const internals = getTauriInternals();
+    if (typeof internals?.invoke !== 'function' || typeof internals?.transformCallback !== 'function') {
         throw new Error('Tauri listen is unavailable');
     }
-    return fn(...args);
+
+    const target = typeof options?.target === 'string'
+        ? { kind: 'AnyLabel', label: options.target }
+        : (options?.target ?? { kind: 'Any' });
+    const eventId = await internals.invoke('plugin:event|listen', {
+        event,
+        target,
+        handler: internals.transformCallback(handler),
+    });
+
+    return async () => {
+        getEventPluginInternals()?.unregisterListener?.(event, eventId);
+        await internals.invoke('plugin:event|unlisten', { event, eventId });
+    };
 };
 
 export function createChannel(onmessage) {
-    const Channel = getTauri()?.core?.Channel;
-    if (typeof Channel !== 'function') {
-        throw new Error('Tauri Channel is unavailable');
-    }
+    return new TauriChannel(onmessage);
+}
 
-    return new Channel(onmessage);
+function normalizePhysicalSize(raw) {
+    if (!raw || typeof raw !== 'object') {
+        return raw;
+    }
+    const source = 'Physical' in raw ? raw.Physical : raw;
+    return { type: 'Physical', width: source.width, height: source.height };
+}
+
+function normalizePhysicalPosition(raw) {
+    if (!raw || typeof raw !== 'object') {
+        return raw;
+    }
+    const source = 'Physical' in raw ? raw.Physical : raw;
+    return { type: 'Physical', x: source.x, y: source.y };
 }
 
 export function getCurrentWindow() {
-    const getCurrentWindow = getTauri()?.window?.getCurrentWindow;
-    if (typeof getCurrentWindow !== 'function') {
+    const internals = getTauriInternals();
+    const label = internals?.metadata?.currentWindow?.label;
+    if (typeof internals?.invoke !== 'function' || typeof label !== 'string' || !label) {
         throw new Error('Tauri window API is unavailable');
     }
-    return getCurrentWindow();
+
+    const windowTarget = { kind: 'Window', label };
+
+    return {
+        label,
+        isFullscreen() {
+            return invoke('plugin:window|is_fullscreen', { label });
+        },
+        setFullscreen(value) {
+            return invoke('plugin:window|set_fullscreen', { label, value });
+        },
+        innerSize() {
+            return invoke('plugin:window|inner_size', { label }).then(normalizePhysicalSize);
+        },
+        outerPosition() {
+            return invoke('plugin:window|outer_position', { label }).then(normalizePhysicalPosition);
+        },
+        onResized(handler) {
+            return listen(
+                'tauri://resize',
+                (event) => handler({ ...event, payload: normalizePhysicalSize(event?.payload) }),
+                { target: windowTarget },
+            );
+        },
+        onMoved(handler) {
+            return listen(
+                'tauri://move',
+                (event) => handler({ ...event, payload: normalizePhysicalPosition(event?.payload) }),
+                { target: windowTarget },
+            );
+        },
+        destroy() {
+            return invoke('plugin:window|destroy', { label });
+        },
+    };
 }
 
-// Optional plugin: absence is a valid state, not an error.
+const VALID_CAMERA_PERMISSION_STATES = new Set(['granted', 'denied', 'prompt']);
+
+function unwrapCameraPermission(result) {
+    const raw = result && typeof result === 'object' && 'camera' in result
+        ? result.camera
+        : result;
+    if (typeof raw !== 'string') {
+        return 'denied';
+    }
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'prompt-with-rationale') {
+        return 'prompt';
+    }
+    return VALID_CAMERA_PERMISSION_STATES.has(normalized) ? normalized : 'denied';
+}
+
+const barcodeScannerFacade = Object.freeze({
+    Format: BARCODE_SCANNER_FORMATS,
+    async requestPermissions() {
+        return unwrapCameraPermission(await invoke('plugin:barcode-scanner|request_permissions'));
+    },
+    async checkPermissions() {
+        return unwrapCameraPermission(await invoke('plugin:barcode-scanner|check_permissions'));
+    },
+    async scan(options) {
+        return invoke('plugin:barcode-scanner|scan', options ? { ...options } : {});
+    },
+    async cancel() {
+        await invoke('plugin:barcode-scanner|cancel');
+    },
+    async openAppSettings() {
+        await invoke('plugin:barcode-scanner|open_app_settings');
+    },
+});
+
+// Optional mobile-only plugin: absence on desktop is a valid state, not an error.
 export function getBarcodeScanner() {
-    return getTauri()?.barcodeScanner;
+    if (typeof getTauriInternals()?.invoke !== 'function' || !isMobileRuntime()) {
+        return null;
+    }
+
+    return barcodeScannerFacade;
 }
 
-export const convertFileSrc = (path, protocol) => {
-    const fn = getTauri()?.core?.convertFileSrc;
-    if (typeof fn !== 'function') {
+export const convertFileSrc = (filePath, protocol = 'asset') => {
+    const internals = getTauriInternals();
+    if (typeof internals?.convertFileSrc !== 'function') {
         throw new Error('Tauri convertFileSrc is unavailable');
     }
-    return fn(path, protocol);
+    return internals.convertFileSrc(filePath, protocol);
 };
 
 export async function getClientVersion() {

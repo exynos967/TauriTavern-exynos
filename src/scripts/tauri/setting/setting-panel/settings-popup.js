@@ -235,39 +235,6 @@ async function showHelpTopic(topicId) {
     await showTextPopup(content, { okButton: translate('Close') });
 }
 
-async function showChatVirtualizationCompatibility() {
-    const content = createPopupColumn();
-    const title = document.createElement('b');
-    title.textContent = translate('ChatSurface renderer requirements');
-    const explanation = document.createElement('div');
-    explanation.textContent = translate(
-        'Chat DOM Virtualization requires renderer extensions that support ChatSurface. Use the official versions listed below or later:',
-    );
-    content.append(title, explanation);
-
-    for (const [labelKey, repository, href] of [
-        ['JS-Slash-Runner 4.9.1 or later:', 'N0VI028/JS-Slash-Runner', 'https://github.com/N0VI028/JS-Slash-Runner'],
-        ['LittleWhiteBox 3.0.4 or later:', 'RT15548/LittleWhiteBox', 'https://github.com/RT15548/LittleWhiteBox'],
-    ]) {
-        const line = document.createElement('div');
-        const link = document.createElement('a');
-        link.href = href;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        link.textContent = repository;
-        line.append(`${translate(labelKey)} `, link);
-        content.appendChild(line);
-    }
-
-    const repositoryNotice = document.createElement('div');
-    repositoryNotice.textContent = translate(
-        'If an extension was installed from another repository, reinstall it from the official repository to receive upstream updates.',
-    );
-    content.appendChild(repositoryNotice);
-
-    await showTextPopup(content, { okButton: translate('Close') });
-}
-
 async function showGenerationNotificationsOffNotice() {
     const content = createPopupColumn();
     const title = document.createElement('b');
@@ -469,13 +436,6 @@ export async function openTauriTavernSettingsPopup() {
                         && !await confirmChatBackupHistoryPurge()
                     ) {
                         return false;
-                    }
-
-                    if (
-                        update.changes.chatVirtualizationEnabled
-                        && update.next.chatVirtualizationEnabled
-                    ) {
-                        await showChatVirtualizationCompatibility();
                     }
 
                     if (update.requestProxy) {

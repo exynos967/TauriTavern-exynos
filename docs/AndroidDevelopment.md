@@ -195,27 +195,9 @@ Android WebView 可能暴露 `navigator.clipboard.writeText()`，却在调用时
 
 原生侧只授予 `clipboard-manager:allow-write-text`。写入剪贴板不需要 Android manifest 或运行时权限，也不开放读取能力；失败直接返回调用方，不静默回退。
 
-### 7.2 插件面板样式大面积失效（如 `TH-custom-tailwind` 布局错乱）
+### 7.2 旧 WebView CSS `@layer` 兼容说明（已随第三方 JS 扩展退场）
 
-现象：
-
-- 插件 CSS 文件请求成功，但大量样式未生效，界面排布混乱。
-
-根因：
-
-- 旧 Android WebView 对 CSS Cascade Layers（`@layer`）支持不完整。
-- 采用 Tailwind v4 打包的插件会把大量规则放在 `@layer` 中，导致整层失效。
-
-已落地方案：
-
-- 在 `src/scripts/extensions/runtime/third-party-runtime.js` 的样式加载链路中：
-  - 先探测当前 WebView 是否支持 `@layer`；
-  - 不支持时为样式 URL 附加 `ttCompat=layer`；由 Rust 端点返回展平后的 CSS bytes。
-
-性能策略：
-
-- 支持 `@layer` 的环境走快路径，不改写 URL；
-- 不再在前端预取/Blob 注入，避免低端设备 CSS AST 处理导致的卡顿与超时。
+原面向非沙箱第三方 SillyTavern JS 扩展的运行时 `@layer` 样式展平链路已随第三方 JS 扩展一同退役；第一方样式与内置扩展不依赖该运行时展平通道。
 
 
 ### 6.3 第三方面板可达性

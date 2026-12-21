@@ -639,7 +639,7 @@ function buildChatCompletionFormsHtml() {
      */
     const renderChatForm = (spec) => {
         const tag = spec.tag || 'div';
-        const formAttrs = tag === 'form' ? ' action="javascript:void(null);" method="post" enctype="multipart/form-data"' : '';
+        const formAttrs = tag === 'form' ? ' action="" method="post" enctype="multipart/form-data" data-tt-no-native-submit' : '';
         const keyHtml = renderApiKeyBlock(spec.apiKey);
         const wrappedKey = spec.wrapKeyId ? `<div id="${esc(spec.wrapKeyId)}">${keyHtml}</div>` : keyHtml;
         return `<${tag} id="${esc(spec.id)}" data-source="${esc(spec.source)}"${formAttrs}>${spec.beforeKeyHtml || ''}${wrappedKey}${spec.middleHtml || ''}${renderModelSelectBlock(spec.modelSelect)}${spec.afterHtml || ''}</${tag}>`;

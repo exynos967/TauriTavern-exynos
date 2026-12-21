@@ -2,10 +2,10 @@ import { expect, test } from '@rstest/core';
 import { createFrontend } from '../helpers/frontend.mjs';
 
 const { window, load, startHost } = await createFrontend();
-const invoke = window.__TAURI__.core.invoke;
+const invoke = window.__TAURI_INTERNALS__.invoke;
 const captured = [];
 
-window.__TAURI__.core.invoke = async (command, args, options) => {
+window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
     if (command === 'compile_chat_context_preview') {
         captured.push(args.dto);
         return {

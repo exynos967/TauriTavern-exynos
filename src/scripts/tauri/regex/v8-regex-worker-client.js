@@ -22,7 +22,7 @@ let queue = Promise.resolve();
 
 function getWorker() {
     worker ??= new Worker(
-        new URL('/scripts/tauri/regex/v8-regex-worker.js', globalThis.location?.href || import.meta.url),
+        new URL('/dist/workers/v8-regex-worker.bundle.js', globalThis.location?.href || import.meta.url),
         { type: 'module' },
     );
     return worker;

@@ -2,8 +2,8 @@ import { expect, test } from '@rstest/core';
 import { createFrontend } from '../helpers/frontend.mjs';
 
 const { window, load, startHost } = await createFrontend();
-const invoke = window.__TAURI__.core.invoke;
-window.__TAURI__.core.invoke = async (command, args, options) => {
+const invoke = window.__TAURI_INTERNALS__.invoke;
+window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
     if (command === 'agent_profile_handle' && args?.request?.action === 'build_current_model_connection_snapshot') {
         const dto = args.request.dto;
         return { currentModelConnection: {

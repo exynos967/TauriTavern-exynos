@@ -37,7 +37,7 @@ impl HostResourceCachePolicy {
 #[derive(Debug, Clone)]
 pub(super) struct RepresentationMetadata {
     content_type: HeaderValue,
-    content_length: Option<u64>,
+    content_length: u64,
     etag: ETag,
     last_modified: Option<SystemTime>,
     response_date: SystemTime,
@@ -48,45 +48,23 @@ impl RepresentationMetadata {
         source: &HostResourceSourceMetadata,
         content_type: Option<&str>,
     ) -> Result<Self, HostResourceStoreError> {
-        Self::new(
-            source,
-            b"raw",
-            content_type.unwrap_or(&source.content_type),
-            Some(source.content_length),
-            true,
-        )
-    }
-
-    pub(super) fn derived(
-        source: &HostResourceSourceMetadata,
-        variant: &[u8],
-    ) -> Result<Self, HostResourceStoreError> {
-        Self::new(source, variant, &source.content_type, None, false)
-    }
-
-    fn new(
-        source: &HostResourceSourceMetadata,
-        variant: &[u8],
-        content_type: &str,
-        content_length: Option<u64>,
-        include_last_modified: bool,
-    ) -> Result<Self, HostResourceStoreError> {
-        let content_type = HeaderValue::from_str(content_type).map_err(|error| {
-            HostResourceStoreError::internal(format!("Invalid host resource content type: {error}"))
-        })?;
-        let etag = representation_etag(source, variant, &content_type)?;
+        let content_type = HeaderValue::from_str(content_type.unwrap_or(&source.content_type))
+            .map_err(|error| {
+                HostResourceStoreError::internal(format!(
+                    "Invalid host resource content type: {error}"
+                ))
+            })?;
+        let etag = representation_etag(source, b"raw", &content_type)?;
         let response_date = SystemTime::now();
-        let last_modified = include_last_modified
-            .then_some(source.last_modified.min(response_date))
-            .filter(|value| {
-                value
-                    .duration_since(UNIX_EPOCH)
-                    .is_ok_and(|duration| duration.as_secs() < HTTP_DATE_YEAR_10000_SECS)
-            });
+        let last_modified = Some(source.last_modified.min(response_date)).filter(|value| {
+            value
+                .duration_since(UNIX_EPOCH)
+                .is_ok_and(|duration| duration.as_secs() < HTTP_DATE_YEAR_10000_SECS)
+        });
 
         Ok(Self {
             content_type,
-            content_length,
+            content_length: source.content_length,
             etag,
             last_modified,
             response_date,
@@ -189,7 +167,7 @@ pub(super) fn head(metadata: &RepresentationMetadata) -> HostResourceResponse {
         StatusCode::OK,
         metadata,
         HostResourceResponseBody::Bytes(Vec::new()),
-        metadata.content_length,
+        Some(metadata.content_length),
         true,
     )
 }

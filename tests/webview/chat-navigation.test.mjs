@@ -52,8 +52,8 @@ function checkIntegrity(fileName, metadata, force = false) {
 const settingsCommitHandlers = createByteCommitHandlers('settings', () => ({
     tauritavern_settings_revision: { token: 'saved' },
 }));
-const hostInvoke = window.__TAURI__.core.invoke;
-window.__TAURI__.core.invoke = async (command, args, options) => {
+const hostInvoke = window.__TAURI_INTERNALS__.invoke;
+window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
     if (Object.prototype.hasOwnProperty.call(settingsCommitHandlers, command)) {
         return settingsCommitHandlers[command](args, options);
     }
@@ -519,9 +519,9 @@ test('deleting the open group chat drains pending saves before removing its file
     await openExplicit('target-chat');
     const entered = Promise.withResolvers();
     const release = Promise.withResolvers();
-    const invoke = window.__TAURI__.core.invoke;
+    const invoke = window.__TAURI_INTERNALS__.invoke;
     const fetch = window.fetch;
-    window.__TAURI__.core.invoke = async (command, args, options) => {
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
         if (command === 'finish_chat_commit' && sessions.get(args.sessionId)?.target.chatId === 'target-chat') {
             entered.resolve();
             await release.promise;
@@ -547,7 +547,7 @@ test('deleting the open group chat drains pending saves before removing its file
         release.resolve();
         await Promise.all([saving, deletion]);
         await waitUntilComplete();
-        window.__TAURI__.core.invoke = invoke;
+        window.__TAURI_INTERNALS__.invoke = invoke;
         window.fetch = fetch;
     }
 });

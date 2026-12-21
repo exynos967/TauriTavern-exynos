@@ -28,13 +28,13 @@ export function canScanQrCode() {
  * @returns {Promise<string | null>}
  */
 export async function scanQrCodeWithBackCancellation() {
-    if (!canScanQrCode()) {
+    const barcodeScanner = getBarcodeScanner();
+    if (!barcodeScanner || !canScanQrCode()) {
         throw new Error('Tauri barcode scanner is unavailable');
     }
-    const barcodeScanner = getBarcodeScanner();
 
-    const granted = await barcodeScanner.requestPermissions();
-    if (!granted) {
+    const permission = await barcodeScanner.requestPermissions();
+    if (permission !== 'granted') {
         throw new Error('Camera permission is required to scan QR codes');
     }
 

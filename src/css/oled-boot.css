@@ -1,0 +1,8 @@
+/* Critical initial CSS loaded before app-styles.bundle.css finishes applying. */
+body {
+    background-color: rgb(36, 36, 37);
+}
+
+a[role="button"] {
+    cursor: pointer;
+}
