@@ -2,10 +2,25 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 const OWNED_UI_ROOTS = [
+    'packages/app-use/src',
+    'src/scripts/extensions/agent-system/src',
+    'src/scripts/extensions/in-app-agent/src',
+    'src/scripts/extensions/mcp-manager/src',
+    'src/scripts/tauri/setting',
     'src/scripts/tauri/ui',
 ];
 
 const COMPILER_OWNED_ROOTS = [
+    'packages/app-use/src',
+    'src/scripts/extensions/agent-system/src',
+    'src/scripts/extensions/in-app-agent/src',
+    'src/scripts/extensions/mcp-manager/src',
+    'src/scripts/tauri/setting/settings-app',
+    'src/scripts/tauri/setting/dev-logs-app',
+    'src/scripts/tauri/setting/request-inspector-app',
+    'src/scripts/tauri/setting/sync-app',
+    'src/scripts/tauri/setting/web-storage-app',
+    'src/scripts/tauri/setting/world-info-engine-app',
     'src/scripts/tauri/ui',
 ];
 
@@ -55,5 +70,5 @@ if (errors.length > 0) {
     console.error(`[first-party-ui] FAILED\n${errors.map(error => `- ${error}`).join('\n')}`);
     process.exitCode = 1;
 } else {
-    console.log('[first-party-ui] clean (React + strict TypeScript/TSX)');
+    console.log('[first-party-ui] clean (React + strict TypeScript/TSX; raw Settings host adapters preserved)');
 }

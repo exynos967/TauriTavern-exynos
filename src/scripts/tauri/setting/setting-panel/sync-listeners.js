@@ -1,0 +1,270 @@
+import { listen } from '../../../../tauri-bridge.js';
+import { t, translate } from '../../../i18n.js';
+import {
+    SYNC_AUTOMATION_CHANGED_EVENT,
+    SYNC_AUTOMATION_STATUS_CHANGED_EVENT,
+    TT_SYNC_SERVERS_CHANGED_EVENT,
+} from './constants.js';
+import { formatBytes, formatTimestamp } from './formatters.js';
+import { ensureStylesheet } from '../panel-popup.js';
+import { resolveSyncJobEventAction, syncFailureRequiresReload } from './sync-job-events.js';
+
+const SYNC_STYLE_ID = 'tauritavern-sync-style';
+
+let syncProgressPopup = null;
+let syncProgressApp = null;
+let syncProgressOpening = null;
+let syncProgressState = null;
+
+export async function installSyncListeners(appReady) {
+    await Promise.all([
+        listen('sync:job', async (event) => {
+            await appReady;
+            await handleSyncJobEvent(event.payload);
+        }),
+
+        listen('sync_auto:status', () => {
+            window.dispatchEvent(new Event(SYNC_AUTOMATION_STATUS_CHANGED_EVENT));
+        }),
+
+        listen('sync_auto:toast', async (event) => {
+            await appReady;
+            showSyncAutomationToast(event.payload);
+            window.dispatchEvent(new Event(SYNC_AUTOMATION_CHANGED_EVENT));
+        }),
+    ]);
+}
+
+async function handleSyncJobEvent(payload) {
+    const action = resolveSyncJobEventAction(payload);
+
+    if (action.type === 'progress') {
+        updateSyncProgress(action.title, action.payload);
+        return;
+    }
+
+    if (action.type === 'report') {
+        await showSyncReportResult(action.report);
+        return;
+    }
+}
+
+export async function showSyncReportResult(report) {
+    const result = report?.result;
+    if (!result || result.status === 'remote_request_accepted') {
+        return;
+    }
+
+    if (result.status === 'failed') {
+        const shouldReload = syncFailureRequiresReload(result);
+        if (report?.job?.endpoint?.type === 'remote_server') {
+            window.dispatchEvent(new Event(TT_SYNC_SERVERS_CHANGED_EVENT));
+        }
+        await closeSyncProgressPopup();
+        const { showErrorPopup } = await import('./popup-utils.js');
+        await showErrorPopup(result.message || 'Sync failed.');
+        if (shouldReload) {
+            window.location.reload();
+        }
+        return;
+    }
+
+    if (result.status !== 'completed') {
+        return;
+    }
+
+    const summary = result.summary;
+    if (!summary) {
+        return;
+    }
+
+    if (report?.job?.endpoint?.type === 'lan_peer') {
+        await showLanSyncCompleted(summary);
+        return;
+    }
+
+    if (report?.job?.endpoint?.type === 'remote_server') {
+        await showTtSyncCompleted({
+            direction: report?.job?.intent === 'replicate_local_to_remote' ? 'Push' : 'Pull',
+            ...summary,
+        });
+    }
+}
+
+async function showLanSyncCompleted(payload) {
+    await closeSyncProgressPopup();
+    const { callGenericPopup, POPUP_TYPE } = await import('../../../popup.js');
+
+    const files = payload.files_total;
+    const bytes = payload.bytes_total;
+    const deleted = payload.files_deleted;
+    const message = [
+        translate('LAN Sync completed.'),
+        t`Files: ${files}`,
+        typeof deleted === 'number' && deleted > 0 ? t`Deleted: ${deleted}` : null,
+        t`Bytes: ${formatBytes(bytes)}`,
+        '',
+        translate('The app will now reload to refresh data.'),
+    ].filter(Boolean).join('\n');
+    await callGenericPopup(message, POPUP_TYPE.TEXT, '', {
+        okButton: translate('OK'),
+        allowVerticalScrolling: true,
+        wide: false,
+        large: false,
+    });
+
+    window.location.reload();
+}
+
+async function showTtSyncCompleted(payload) {
+    await closeSyncProgressPopup();
+    const { callGenericPopup, POPUP_TYPE } = await import('../../../popup.js');
+    window.dispatchEvent(new Event(TT_SYNC_SERVERS_CHANGED_EVENT));
+
+    const files = payload.files_total;
+    const bytes = payload.bytes_total;
+    const deleted = payload.files_deleted;
+    const direction = payload.direction === 'Push' ? translate('Push') : translate('Pull');
+
+    const message = [
+        t`TT-Sync ${direction} completed.`,
+        t`Files: ${files}`,
+        typeof deleted === 'number' && deleted > 0 ? t`Deleted: ${deleted}` : null,
+        t`Bytes: ${formatBytes(bytes)}`,
+        payload.direction === 'Pull' ? '' : null,
+        payload.direction === 'Pull'
+            ? translate('The app will now reload to refresh data.')
+            : null,
+    ].filter(Boolean).join('\n');
+
+    await callGenericPopup(message, POPUP_TYPE.TEXT, '', {
+        okButton: translate('OK'),
+        allowVerticalScrolling: true,
+        wide: false,
+        large: false,
+    });
+
+    if (payload.direction === 'Pull') {
+        window.location.reload();
+    }
+}
+
+function showSyncAutomationToast(payload) {
+    const detail = String(payload?.detail || '').trim();
+    const message = [
+        formatSyncAutomationToastMessage(payload),
+        detail || null,
+    ].filter(Boolean).join('\n');
+    const title = translate('Auto sync');
+    const options = { timeOut: 7000, extendedTimeOut: 3000, preventDuplicates: true };
+
+    if (payload?.level === 'warning') {
+        toastr.warning(message, title, options);
+        return;
+    }
+
+    toastr.info(message, title, options);
+}
+
+function formatSyncAutomationToastMessage(payload) {
+    const nextRunAtMs = payload?.next_run_at_ms ?? payload?.nextRunAtMs ?? null;
+    if (nextRunAtMs) {
+        const nextRun = formatTimestamp(nextRunAtMs);
+        if (payload?.message === 'Auto sync upload has completed as scheduled.') {
+            return t`Auto sync upload has completed as scheduled. Next sync time: ${nextRun}`;
+        }
+        if (payload?.message === 'Auto sync upload request has been accepted as scheduled.') {
+            return t`Auto sync upload request has been accepted as scheduled. Next sync time: ${nextRun}`;
+        }
+    }
+
+    return translate(payload?.message || 'Auto sync updated.');
+}
+
+function updateSyncProgress(title, payload) {
+    syncProgressState = {
+        title,
+        payload,
+    };
+
+    if (syncProgressApp) {
+        syncProgressApp.update(syncProgressState);
+        return;
+    }
+
+    void ensureSyncProgressPopup();
+}
+
+async function ensureSyncProgressPopup() {
+    if (syncProgressPopup) {
+        return syncProgressPopup;
+    }
+    if (syncProgressOpening) {
+        return syncProgressOpening;
+    }
+
+    syncProgressOpening = (async () => {
+        ensureStylesheet(SYNC_STYLE_ID, new URL('./sync-app.css', import.meta.url).href);
+        const { Popup, POPUP_TYPE } = await import('../../../popup.js');
+        const bundle = await import(new URL('../dist/sync.bundle.js', import.meta.url).href);
+        const mount = document.createElement('div');
+        const initialState = syncProgressState || {
+            title: 'Sync progress',
+            payload: {
+                phase: 'Starting',
+                files_done: 0,
+                files_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+                current_path: null,
+            },
+        };
+
+        syncProgressApp = bundle.mountTauriTavernSyncProgressApp(mount, {
+            ...initialState,
+            tr: translate,
+        });
+
+        const popup = new Popup(mount, POPUP_TYPE.DISPLAY, '', {
+            allowVerticalScrolling: true,
+            wide: false,
+            large: false,
+        });
+
+        syncProgressPopup = popup;
+        void popup.show().finally(() => {
+            cleanupSyncProgressPopup(popup);
+        });
+
+        return popup;
+    })();
+
+    return syncProgressOpening;
+}
+
+async function closeSyncProgressPopup() {
+    if (syncProgressOpening) {
+        await syncProgressOpening.catch(() => null);
+    }
+
+    const popup = syncProgressPopup;
+    if (!popup) {
+        syncProgressState = null;
+        return;
+    }
+
+    await popup.completeAffirmative();
+    cleanupSyncProgressPopup(popup);
+}
+
+function cleanupSyncProgressPopup(popup) {
+    if (syncProgressPopup !== popup) {
+        return;
+    }
+
+    syncProgressApp?.unmount();
+    syncProgressPopup = null;
+    syncProgressApp = null;
+    syncProgressOpening = null;
+    syncProgressState = null;
+}

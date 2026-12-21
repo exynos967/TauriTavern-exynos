@@ -6,11 +6,15 @@ import ts from 'typescript';
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const HOST = 'src-tauri/crates/tauritavern/src/';
 const IDENTITY = 'src/scripts/util/host-identity.js';
-const HOST_IDENTITY_OWNERS = new Set([IDENTITY]);
+const HOST_IDENTITY_OWNERS = new Set([IDENTITY, 'src/tauri/web-host/install.js']);
 const FRONTEND_DOC = 'docs/FrontendGuide.md §2.1（宿主身份）';
 const BACKEND_DOC = 'docs/BackendStructure.md §6.4（平台事实）';
 // These own browser compatibility or diagnostics, not native host identity.
-const BROWSER_READERS = new Set();
+const BROWSER_READERS = new Set([
+    'src/scripts/RossAscends-mods.js',
+    'src/scripts/browser-fixes.js',
+    'src/tauri/main/perf/perf-hud.js',
+]);
 const CATEGORIES = { mobile: ['android', 'ios', 'ohos'], desktop: ['windows', 'macos', 'linux'] };
 const contract = rustTokens(readFileSync(path.join(ROOT, 'src-tauri/crates/tt-contracts/src/host.rs'), 'utf8'));
 const hostEnums = new Map(['HostPlatform', 'HostKind'].map(name => {

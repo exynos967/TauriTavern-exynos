@@ -21,15 +21,14 @@
   },
   "include": [
     "src/types.d.ts",
-    "src/tauri-bridge.js",
-    "src/scripts/util/command-error-utils.js",
-    "src/tauri/main/api/agent-tools.js",
-    "src/tauri/main/api/api-helpers.js",
-    "src/tauri/main/api/tavern-helper-worldbook-scripts.js",
-    "src/tauri/main/binary-utils.js",
+    "src/tauri/web-host/**/*.js",
+    "src/tauri/main/api/db.js",
+    "src/tauri/main/context/**/*.js",
     "src/tauri/main/kernel/**/*.js",
-    "src/tauri/main/services/ai/generation-stream.js",
-    "src/tauri/main/services/ai/ai-error-presenter.js",
-    "src/tauri/main/services/tavern-helper/**/*.js"
+    "src/tauri/main/services/**/*.js",
+    "src/tauri/main/ports/**/*.js",
+    "src/tauri/main/adapters/**/*.js",
+    "src/tauri/main/routes/**/*.js",
+    "src/tauri/main/context.js"
   ]
 }

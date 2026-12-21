@@ -1,0 +1,321 @@
+<h3 class="margin0" id="title_api"><span id="main_api_label">API</span></h3>
+                <div class="flex-container flexFlowColumn">
+                    <div id="main-API-selector-block">
+                        <select id="main_api" aria-labelledby="main_api_label">
+                            <option value="textgenerationwebui" data-i18n="Text Completion">Text Completion</option>
+                            <option value="openai" data-i18n="Chat Completion">Chat Completion</option>
+                            <option value="koboldhorde" data-i18n="AI Horde">AI Horde</option>
+                        </select>
+                    </div>
+                    <div id="kobold_horde" style="position: relative;"> <!-- shows the kobold settings -->
+                        <form action="javascript:void(null);" method="post" enctype="multipart/form-data">
+                            <div id="kobold_horde_block">
+                                <ul>
+                                    <li>
+                                        <a target="_blank" href="https://aihorde.net/" data-i18n="AI Horde Website">
+                                            AI Horde Website
+                                        </a>
+                                    </li>
+                                    <li>
+                                        <span data-i18n="Avoid sending sensitive information to the Horde.">Avoid sending sensitive information to the Horde.</span>
+                                        <a target="_blank" href="https://docs.sillytavern.app/usage/api-connections/horde/" data-i18n="Review the Privacy statement">
+                                            Review the Privacy statement
+                                        </a>
+                                    </li>
+                                    <li>
+                                        <a target="_blank" href="https://aihorde.net/register" data-i18n="Register a Horde account for faster queue times">
+                                            Register a Horde account for faster queue times
+                                        </a>
+                                    </li>
+                                    <li>
+                                        <a target="_blank" href="https://github.com/Haidra-Org/horde-worker-reGen?tab=readme-ov-file#ai-horde-worker-regen" data-i18n="Learn how to contribute your idle GPU cycles to the Horde">
+                                            Learn how to contribute your idle GPU cycles to the Horde
+                                        </a>
+                                    </li>
+                                </ul>
+                                <label for="horde_auto_adjust_context_length" class="checkbox_label">
+                                    <input id="horde_auto_adjust_context_length" type="checkbox" />
+                                    <span data-i18n="Adjust context size to worker capabilities">Adjust context size to worker capabilities</span>
+                                </label>
+                                <label for="horde_auto_adjust_response_length" class="checkbox_label">
+                                    <input id="horde_auto_adjust_response_length" type="checkbox" />
+                                    <span data-i18n="Adjust response length to worker capabilities">Adjust response length to worker capabilities</span>
+                                </label>
+                                <label for="horde_trusted_workers_only" class="checkbox_label" title="Can help with bad responses by queueing only the approved workers. May slowdown the response time." data-i18n="[title]Can help with bad responses by queueing only the approved workers. May slowdown the response time.">
+                                    <input id="horde_trusted_workers_only" type="checkbox" title="Can help with bad responses by queueing only the approved workers. May slowdown the response time." data-i18n="[title]Can help with bad responses by queueing only the approved workers. May slowdown the response time.">
+                                    <span data-i18n="Trusted workers only">Trusted workers only</span>
+                                </label>
+                                <small id="adjustedHordeParams"><span data-i18n="Context">Context</span>: --, <span data-i18n="Response">Response</span>: --</small>
+                                <h4><span data-i18n="API key" id="horde_api_key_label">API key</span></h4>
+                                <small>
+                                    <span data-i18n="Get it here:">Get it here: </span> <a target="_blank" href="https://aihorde.net/register" data-i18n="Register">Register</a> (<a id="horde_kudos" href="javascript:void(0);" data-i18n="View my Kudos">View my Kudos</a>)<br>
+                                    <span data-i18n="Enter">Enter </span> <span class="monospace">0000000000</span> <span data-i18n="to use anonymous mode.">to use anonymous mode. </span>
+                                </small>
+                                <div class="flex-container">
+                                    <input id="horde_api_key" name="horde_api_key" class="text_pole flex1" type="text" placeholder="0000000000" autocomplete="off" aria-labelledby="horde_api_key_label" aria-describedby="horde_api_key_description">
+                                    <div title="Save and connect" data-i18n="[title]Save and connect" class="menu_button fa-solid fa-plug fa-fw" id="horde_api_key_button"></div>
+                                    <div title="Manage API keys" data-i18n="[title]Manage API keys" class="menu_button fa-solid fa-key fa-fw manage-api-keys" data-key="api_key_horde"></div>
+                                </div>
+                                <div data-for="horde_api_key" class="neutral_warning" data-i18n="For privacy reasons, your API key will be hidden after you click 'Connect'." id="horde_api_key_description">
+                                    For privacy reasons, your API key will be hidden after you click 'Connect'.
+                                </div>
+                                <h4 class="horde_model_title">
+                                    <span data-i18n="Models" id="horde_model_label">Models </span>
+                                    <div id="horde_refresh" title="Refresh models" data-i18n="[title]Refresh models" class="right_menu_button">
+                                        <div class="fa-solid fa-repeat "></div>
+                                    </div>
+                                </h4>
+                                <select id="horde_model" multiple="" aria-labelledby="horde_model_label">
+                                    <option data-i18n="-- Horde models not loaded --">-- Horde models not loaded --</option>
+                                </select>
+                            </div>
+                            <div class="online_status">
+                                <div class="online_status_indicator"></div>
+                                <div data-i18n="Not connected..." class="online_status_text" role="status">Not connected...</div>
+                            </div>
+                        </form>
+                    </div>
+                    <div id="textgenerationwebui_api" style="display: none;position: relative;">
+                        <form action="javascript:void(null);" method="post" enctype="multipart/form-data">
+                            <div>
+                                <h4><span data-i18n="API Type" id="textgen_type_label">API Type</span></h4>
+                                <select id="textgen_type" aria-labelledby="textgen_type_label">
+                                    <option value="aphrodite">Aphrodite</option>
+                                    <option value="dreamgen">DreamGen</option>
+                                    <option value="featherless">Featherless</option>
+                                    <option value="generic" data-i18n="Generic (OpenAI-compatible) [LM Studio, LiteLLM, etc.]">Generic (OpenAI-compatible) [LM Studio, LiteLLM, etc.]</option>
+                                    <option value="huggingface">HuggingFace (Inference Endpoint)</option>
+                                    <option value="infermaticai">InfermaticAI</option>
+                                    <option value="koboldcpp">KoboldCpp</option>
+                                    <option value="llamacpp">llama.cpp</option>
+                                    <option value="mancer">Mancer</option>
+                                    <option value="ollama">Ollama</option>
+                                    <option value="openrouter">OpenRouter</option>
+                                    <option value="tabby">TabbyAPI</option>
+                                    <option value="ooba">Text Generation WebUI (oobabooga)</option>
+                                    <option value="togetherai">TogetherAI</option>
+                                    <option value="vllm">vLLM</option>
+                                </select>
+                            </div>
+                            <div data-api-forms-slot="textgen"></div>
+                            <div class="flex-container flexFlowColumn marginTopBot5">
+                                <label data-tg-type="ooba, generic" class="checkbox_label" for="bypass_status_check_textgenerationwebui">
+                                    <input type="checkbox" id="bypass_status_check_textgenerationwebui" />
+                                    <span data-i18n="Bypass status check">Bypass status check</span>
+                                </label>
+                                <label data-tg-type="koboldcpp, llamacpp" class="checkbox_label" for="context_size_derived">
+                                    <input type="checkbox" id="context_size_derived" />
+                                    <span data-i18n="Derive context size from backend">Derive context size from backend</span>
+                                </label>
+                            </div>
+                            <div class="flex-container">
+                                <div id="api_button_textgenerationwebui" class="api_button menu_button menu_button_icon" type="submit" data-i18n="Connect" data-server-connect="ooba_blocking,vllm,aphrodite,tabby,koboldcpp,ollama,llamacpp,huggingface">Connect</div>
+                                <div data-tg-type="openrouter" class="menu_button menu_button_icon openrouter_authorize" title="Get your OpenRouter API token using OAuth flow. You will be redirected to openrouter.ai" data-i18n="Authorize;[title]Get your OpenRouter API token using OAuth flow. You will be redirected to openrouter.ai">Authorize</div>
+                                <div class="api_loading menu_button menu_button_icon displayNone" data-i18n="Cancel">Cancel</div>
+                            </div>
+                        </form>
+                        <div class="online_status">
+                            <div class="online_status_indicator"></div>
+                            <div class="online_status_text" data-i18n="Not connected..." role="status">Not connected...</div>
+                        </div>
+                    </div>
+                    <div id="openai_api" style="display: none;position: relative;">
+                        <h4 class="margin0"><span data-i18n="Chat Completion Source" id="chat_completion_source_label">
+                            Chat Completion Source
+                        </span></h4>
+                        <select id="chat_completion_source" aria-labelledby="chat_completion_source_label">
+                            <optgroup>
+                                <option value="openai">OpenAI</option>
+                                <option value="custom" data-i18n="Custom (OpenAI-compatible)">Custom (OpenAI-compatible)</option>
+                                <option value="custom_openai_responses" data-i18n="Custom (OpenAI Responses)">Custom (OpenAI Responses)</option>
+                                <option value="custom_claude_messages" data-i18n="Custom (Claude Messages)">Custom (Claude Messages)</option>
+                                <option value="custom_gemini_generate_content" data-i18n="Custom (Gemini generateContent)">Custom (Gemini generateContent)</option>
+                                <option value="custom_gemini_interactions" data-i18n="Custom (Gemini Interactions)">Custom (Gemini Interactions)</option>
+                            </optgroup>
+                            <optgroup>
+                                <option value="ai21">AI21</option>
+                                <option value="aimlapi">AI/ML API</option>
+                                <option value="aws_bedrock">AWS Bedrock</option>
+                                <option value="azure_openai">Azure OpenAI</option>
+                                <option value="chutes">Chutes</option>
+                                <option value="claude">Claude</option>
+                                <option value="workers_ai">Cloudflare Workers AI</option>
+                                <option value="cohere">Cohere</option>
+                                <!-- Temporarily disabled. -->
+                                <!-- <option value="cometapi">CometAPI</option> -->
+                                <option value="deepseek">DeepSeek</option>
+                                <option value="electronhub">Electron Hub</option>
+                                <option value="fireworks">Fireworks AI</option>
+                                <option value="groq">Groq</option>
+                                <option value="makersuite">Google AI Studio</option>
+                                <option value="vertexai">Google Vertex AI</option>
+                                <option value="mistralai">MistralAI</option>
+                                <option value="minimax">MiniMax</option>
+                                <option value="moonshot">Moonshot AI</option>
+                                <option value="nanogpt">NanoGPT</option>
+                                <option value="opencode">OpenCode</option>
+                                <option value="openrouter">OpenRouter</option>
+                                <option value="perplexity">Perplexity</option>
+                                <option value="pollinations">Pollinations</option>
+                                <option value="siliconflow">SiliconFlow</option>
+                                <option value="xai">xAI (Grok)</option>
+                                <option value="zai">Z.AI (GLM)</option>
+                            </optgroup>
+                        </select>
+                        <div class="inline-drawer wide100p" data-source="openai,claude,mistralai,makersuite,vertexai,deepseek,xai,zai,moonshot">
+                            <div class="inline-drawer-toggle inline-drawer-header">
+                                <b><span id="openai_reverse_proxy_settings_label" data-i18n="Reverse Proxy">Reverse Proxy</span></b>
+                                <div class="fa-solid fa-circle-chevron-down inline-drawer-icon down" aria-labelledby="openai_reverse_proxy_settings_label"></div>
+                            </div>
+                            <div class="inline-drawer-content">
+                                <div class="range-block-title justifyLeft"><span data-i18n="Proxy Presets" id="openai_proxy_preset_label">
+                                    Proxy Presets
+                                </span></div>
+                                <div class="toggle-description justifyLeft">
+                                    <span data-i18n="Saved addresses and passwords.">
+                                        Saved addresses and passwords.
+                                    </span>
+                                    <br>
+                                </div>
+                                <div class="openai_logit_bias_preset_form">
+                                    <select id="openai_proxy_preset" aria-labelledby="openai_proxy_preset_label">
+                                    </select>
+                                    <i id="save_proxy" class="menu_button fa-solid fa-save" title="Save Proxy" data-i18n="[title]Save Proxy"></i>
+                                    <i id="delete_proxy" class="menu_button fa-solid fa-trash" title="Delete Proxy" data-i18n="[title]Delete Proxy"></i>
+                                </div>
+                                <div class="range-block-title justifyLeft"><span data-i18n="Proxy Name" id="openai_reverse_proxy_name_label">
+                                    Proxy Name
+                                </span></div>
+                                <div class="toggle-description justifyLeft">
+                                    <span data-i18n="This will show up as your saved preset.">
+                                        This will show up as your saved preset.
+                                    </span>
+                                    <br>
+                                </div>
+                                <div class="wide100p">
+                                    <input id="openai_reverse_proxy_name" type="text" class="text_pole" placeholder="..." aria-labelledby="openai_reverse_proxy_name_label">
+                                </div>
+                                <div class="range-block-title justifyLeft"><span data-i18n="Proxy Server URL" id="openai_reverse_proxy_label">
+                                    Proxy Server URL
+                                </span></div>
+                                <div class="toggle-description justifyLeft wide100p">
+                                    <span data-i18n="Alternative server URL (leave empty to use the default value).">
+                                        Alternative server URL (leave empty to use the default value).
+                                    </span>
+                                    <br>
+                                </div>
+                                <div class="wide100p">
+                                    <input id="openai_reverse_proxy" type="text" class="text_pole" placeholder="https://api.openai.com/v1" aria-labelledby="openai_reverse_proxy_label">
+                                    <small class="reverse_proxy_warning">
+                                        <span data-i18n="Doesn't work? Try adding">Doesn't work? Try adding</span> <code>/v1</code> <span data-i18n="at the end!">at the end!</span>
+                                        <span data-i18n="completions note prefix"></span><code>/chat/completions</code> <b data-i18n="suffix will be added automatically.">suffix will be added automatically.</b>
+                                    </small>
+                                </div>
+                                <div class="range-block-title justifyLeft"><span data-i18n="Proxy Password" id="openai_proxy_access_key_label">
+                                    Proxy Password
+                                </span></div>
+                                <div class="toggle-description justifyLeft">
+                                    <span data-i18n="Will be used as a password for the proxy instead of API key.">
+                                        Will be used as a password for the proxy instead of API key.
+                                    </span>
+                                    <br>
+                                </div>
+                                <div class="flex-container width100p">
+                                    <input id="openai_proxy_access_key" type="text" class="text_pole flex1 masked-secret" placeholder="" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-labelledby="openai_proxy_access_key_label">
+                                    <div id="openai_proxy_access_key_show" title="Peek a password" data-i18n="[title]Peek a password" class="menu_button fa-solid fa-eye-slash fa-fw"></div>
+                                </div>
+                            </div>
+                        </div>
+                        <div id="ReverseProxyWarningMessage" data-source="openai,claude,mistralai,makersuite,vertexai,deepseek,xai,zai,moonshot">
+                            <div class="reverse_proxy_warning">
+                                <b>
+                                    <div data-i18n="Using a proxy that you're not running yourself is a risk to your data privacy.">
+                                        Using a proxy that you're not running yourself is a risk to your data privacy.
+                                    </div>
+                                    <div data-i18n="ANY support requests will be REFUSED if you are using a proxy.">
+                                        ANY support requests will be REFUSED if you are using a proxy.
+                                    </div>
+                                    <hr>
+                                    <i data-i18n="Do not proceed if you do not agree to this!">
+                                        Do not proceed if you do not agree to this!
+                                    </i>
+                                </b>
+                            </div>
+                        </div>
+                        <div data-api-forms-slot="chat"></div>
+                        <div id="model_sorting_form" data-source="openrouter,chutes,electronhub,nanogpt,aimlapi">
+                            <div class="inline-drawer wide100p">
+                                <div class="inline-drawer-toggle inline-drawer-header">
+                                    <b><span id="cc_sort_models_label" data-i18n="Model Sorting">Model Sorting</span></b>
+                                    <div class="fa-solid fa-circle-chevron-down inline-drawer-icon down" aria-labelledby="cc_sort_models_label"></div>
+                                </div>
+                                <div class="inline-drawer-content m-b-1">
+                                    <div class="marginTopBot5">
+                                        <label for="cc_sort_models" class="checkbox_label">
+                                            <select id="cc_sort_models" aria-labelledby="cc_sort_models_label">
+                                                <option data-i18n="Alphabetically" value="alphabetically">Alphabetically</option>
+                                                <option data-i18n="Prompt Price (cheapest)" value="pricing.prompt">Prompt Price (cheapest)</option>
+                                                <option data-i18n="Completion Price (cheapest)" value="pricing.completion">Completion Price (cheapest)</option>
+                                                <option data-i18n="Context Size" value="context_length">Context Size</option>
+                                            </select>
+                                        </label>
+                                    </div>
+                                    <div class="marginTopBot5">
+                                        <label for="cc_group_models" class="checkbox_label">
+                                            <input id="cc_group_models" type="checkbox" aria-describedby="cc_group_models_description">
+                                            <span data-i18n="Group by vendors">Group by vendors</span>
+                                        </label>
+                                        <div class="toggle-description justifyLeft wide100p" id="cc_group_models_description">
+                                            <span data-i18n="Group by vendors Description">
+                                                Put OpenAI models in one group, Anthropic models in other group, etc. Can be combined with sorting.
+                                            </span>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div id="prompt_post_processing_form">
+                            <h4>
+                                <span data-i18n="Prompt Post-Processing" id="custom_prompt_post_processing_label">
+                                    Prompt Post-Processing
+                                </span>
+                                <a href="https://docs.sillytavern.app/usage/api-connections/openai/#prompt-post-processing" class="notes-link" target="_blank" id="custom_prompt_post_processing_docs" aria-label="Docs" aria-labelledby="custom_prompt_post_processing_docs custom_prompt_post_processing_label" data-i18n="[aria-label]Docs">
+                                    <span class="fa-solid fa-circle-question note-link-span"></span>
+                                </a>
+                            </h4>
+                            <select id="custom_prompt_post_processing" class="text_pole" title="Applies additional processing to the prompt before sending it to the API." data-i18n="[title]Applies additional processing to the prompt before sending it to the API." aria-labelledby="custom_prompt_post_processing_label">
+                                <option data-i18n="prompt_post_processing_none" value="">None</option>
+                                <optgroup label="With Tools">
+                                    <option data-i18n="prompt_post_processing_merge_tools" value="merge_tools">Merge consecutive roles (with tools)</option>
+                                    <option data-i18n="prompt_post_processing_semi_tools" value="semi_tools">Semi-strict (alternating roles; with tools)</option>
+                                    <option data-i18n="prompt_post_processing_strict_tools" value="strict_tools">Strict (user first, alternating roles; with tools)</option>
+                                </optgroup>
+                                <optgroup label="No Tools">
+                                    <option data-i18n="prompt_post_processing_merge" value="merge">Merge consecutive roles (no tools)</option>
+                                    <option data-i18n="prompt_post_processing_semi" value="semi">Semi-strict (alternating roles; no tools)</option>
+                                    <option data-i18n="prompt_post_processing_strict" value="strict">Strict (user first, alternating roles; no tools)</option>
+                                    <option data-i18n="prompt_post_processing_single" value="single">Single user message (no tools)</option>
+                                </optgroup>
+                            </select>
+                        </div>
+                        <div class="flex-container flex">
+                            <div id="api_button_openai" class="api_button menu_button menu_button_icon" type="submit" data-i18n="Connect">Connect</div>
+                            <div class="api_loading menu_button menu_button_icon displayNone" data-i18n="Cancel">Cancel</div>
+                            <div id="customize_additional_parameters" class="menu_button menu_button_icon" data-i18n="Additional Parameters">Additional Parameters</div>
+                            <div data-source="openrouter" class="menu_button menu_button_icon openrouter_authorize" title="Get your OpenRouter API token using OAuth flow. You will be redirected to openrouter.ai" data-i18n="Authorize;[title]Get your OpenRouter API token using OAuth flow. You will be redirected to openrouter.ai">Authorize</div>
+                            <div id="test_api_button" class="menu_button menu_button_icon" title="Verifies your API connection by sending a short test message. Be aware that you'll be credited for it!" data-i18n="Test Message;[title]Verifies your API connection by sending a short test message. Be aware that you'll be credited for it!">Test Message</div>
+                        </div>
+                        <div class="online_status">
+                            <div class="online_status_indicator"></div>
+                            <div class="online_status_text" data-i18n="No connection..." role="status">No connection...</div>
+                        </div>
+                    </div>
+                </div>
+                <div class="flex-container alignitemscenter spaceBetween wide100p">
+                    <label for="auto-connect-checkbox" class="checkbox_label"><input id="auto-connect-checkbox" type="checkbox" />
+                        <span data-i18n="Auto-connect to Last Server">Auto-connect to Last Server</span>
+                    </label>
+                    <a id="viewSecrets" href="javascript:void(0);" data-i18n="[missing_key_text]Missing key;[key_saved_text]Key saved" missing_key_text="❌ Missing key" key_saved_text="✔️ Key saved">
+                        <span data-i18n="View hidden API keys">View hidden API keys</span>
+                    </a>
+                </div>

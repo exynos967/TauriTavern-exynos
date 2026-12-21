@@ -1,5 +1,4 @@
 import type { NativeShellState, NativeShellStore } from '../types.ts';
-import { SyncOperationsPanel } from './SyncOperationsPanel.tsx';
 
 export type SettingsSyncWorkspaceProps = { state: NativeShellState; store: NativeShellStore };
 
@@ -22,7 +21,7 @@ export function SettingsSyncWorkspace({ state, store }: SettingsSyncWorkspacePro
         <section className="tt-ns-split-detail" aria-label="Settings, Storage, and Sync Studio">
             <div className="tt-ns-card">
                 <div className="tt-ns-card-header">
-                    <h2 className="tt-ns-card-title">Appearance &amp; Native Shell</h2>
+                    <h2 className="tt-ns-card-title">Appearance &amp; Dual-Entry Shell</h2>
                     <span className={`tt-ns-pill ${state.mode === 'tauri' ? 'is-success' : 'is-info'}`}>
                         {state.mode === 'tauri' ? 'Tauri Native IPC' : 'Browser Preview'}
                     </span>
@@ -37,7 +36,7 @@ export function SettingsSyncWorkspace({ state, store }: SettingsSyncWorkspacePro
                             Warm Paper Light
                         </button>
                     </div>
-                    <span className="tt-ns-pill is-accent">Native React 19 Entry (/index.html)</span>
+                    <a href="/index.html" className="tt-ns-btn">Switch to Legacy SillyTavern Entry (/index.html)</a>
                 </div>
 
                 <div className="tt-ns-grid-2">
@@ -142,8 +141,6 @@ export function SettingsSyncWorkspace({ state, store }: SettingsSyncWorkspacePro
                     </div>
                 </div>
             </div>
-
-            <SyncOperationsPanel state={state} store={store} />
 
             <div className="tt-ns-card">
                 <div className="tt-ns-card-header">

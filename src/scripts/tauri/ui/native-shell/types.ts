@@ -10,25 +10,9 @@ export type {
     ScopedScriptVisibleButton,
 };
 export type {
-    CharacterSummary,
-    CreateCharacterInput,
-    LanSyncDeviceSummary,
-    LlmConnectionConfig,
-    LlmConnectionSecretRef,
-    LlmConnectionSummary,
     NativeShellClient,
     NativeShellStore,
     NativeStreamCompletionInput,
-    PreviewFixtureState,
-    QuickReplyEntryItem,
-    QuickReplySetItem,
-    RegexScriptItem,
-    RegexScriptScope,
-    SecretSlotSummary,
-    SyncActionResult,
-    TavernChatContextRef,
-    TtSyncServerSummary,
-    WindowSafeAreaInsets,
 } from './clientTypes.ts';
 
 export type NativeShellView = 'chat' | 'worldinfo' | 'presets' | 'scripts' | 'agent' | 'settings';
@@ -320,8 +304,6 @@ export type NativeSyncStatus = {
     ttSyncConfigured: boolean;
     lastSyncAtMs: number | null;
     queryError: string | null;
-    ttSyncServers?: import('./clientTypes.ts').TtSyncServerSummary[];
-    lanDevices?: import('./clientTypes.ts').LanSyncDeviceSummary[];
 };
 
 export type NativeSettingsSnapshot = {

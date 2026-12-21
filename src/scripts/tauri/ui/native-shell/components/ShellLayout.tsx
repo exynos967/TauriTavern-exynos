@@ -1,7 +1,5 @@
-import { useState, type ReactNode } from 'react';
-import { stripPng, toErrorMessage } from '../store/storeHelpers.ts';
+import type { ReactNode } from 'react';
 import type { NativeShellState, NativeShellStore, NativeShellView } from '../types.ts';
-import { CharacterLibraryModal, type CharacterModalTab } from './CharacterLibraryModal.tsx';
 
 export type ShellLayoutProps = {
     state: NativeShellState;
@@ -33,64 +31,9 @@ function characterInitial(name: string): string {
     return trimmed ? trimmed.slice(0, 1).toUpperCase() : '?';
 }
 
-function triggerBytesDownload(bytes: Uint8Array, fileName: string, mimeType: string): void {
-    if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
-    const blob = new Blob([bytes.slice()], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = fileName;
-    link.style.display = 'none';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-}
-
 export function ShellLayout({ state, store, inspector, children }: ShellLayoutProps) {
-    const [modalState, setModalState] = useState<{ open: boolean; tab: CharacterModalTab; nonce: number }>({ open: false, tab: 'create', nonce: 0 });
-    const [confirmDeleteAvatar, setConfirmDeleteAvatar] = useState<string | null>(null);
-    const [charActionBusy, setCharActionBusy] = useState<string | null>(null);
-    const [charActionNote, setCharActionNote] = useState<string | null>(null);
-
     const activeCharacter = state.characters.find((c) => c.avatar === state.selectedCharacterAvatar) ?? null;
     const activeNav = NAV_ITEMS.find((item) => item.view === state.activeView) ?? NAV_ITEMS[0];
-
-    const openCharModal = (tab: CharacterModalTab) => {
-        setCharActionNote(null);
-        setModalState((prev) => ({ open: true, tab, nonce: prev.nonce + 1 }));
-    };
-
-    const handleExportCharacter = async (format: 'json' | 'png') => {
-        if (!activeCharacter || charActionBusy) return;
-        setCharActionBusy(format);
-        setCharActionNote(null);
-        try {
-            const bytes = await store.client.exportCharacter({ name: activeCharacter.avatar, format });
-            const stem = stripPng(activeCharacter.avatar) || activeCharacter.name;
-            triggerBytesDownload(bytes, `${stem}.${format}`, format === 'png' ? 'image/png' : 'application/json');
-            setCharActionNote(`Exported ${stem}.${format} (${bytes.byteLength} bytes)`);
-        } catch (err) {
-            setCharActionNote(`Export failed: ${toErrorMessage(err)}`);
-        } finally {
-            setCharActionBusy(null);
-        }
-    };
-
-    const handleConfirmDeleteCharacter = async (avatar: string) => {
-        if (charActionBusy) return;
-        setCharActionBusy('delete');
-        setCharActionNote(null);
-        try {
-            await store.client.deleteCharacter(avatar);
-            setConfirmDeleteAvatar(null);
-            await store.refreshCharactersAndSelect();
-        } catch (err) {
-            setCharActionNote(`Delete failed: ${toErrorMessage(err)}`);
-        } finally {
-            setCharActionBusy(null);
-        }
-    };
 
     const topbarTitle = state.activeView === 'chat' && activeCharacter
         ? activeCharacter.name
@@ -199,27 +142,7 @@ export function ShellLayout({ state, store, inspector, children }: ShellLayoutPr
 
                     <div className="tt-ns-sidebar-scroll">
                         <div>
-                            <div className="tt-ns-section-header">
-                                <h3 className="tt-ns-section-label">Characters ({state.characters.length})</h3>
-                                <div className="tt-ns-row">
-                                    <button
-                                        type="button"
-                                        className="tt-ns-btn is-sm"
-                                        disabled={state.isGenerating}
-                                        onClick={() => openCharModal('import')}
-                                    >
-                                        + Import
-                                    </button>
-                                    <button
-                                        type="button"
-                                        className="tt-ns-btn is-sm is-primary"
-                                        disabled={state.isGenerating}
-                                        onClick={() => openCharModal('create')}
-                                    >
-                                        + New
-                                    </button>
-                                </div>
-                            </div>
+                            <h3 className="tt-ns-section-label">Characters ({state.characters.length})</h3>
                             <ul className="tt-ns-list">
                                 {state.characters.map((character) => {
                                     const active = character.avatar === state.selectedCharacterAvatar;
@@ -305,56 +228,6 @@ export function ShellLayout({ state, store, inspector, children }: ShellLayoutPr
                                 {activeCharacter.description ? (
                                     <span className="tt-ns-item-sub">{activeCharacter.description}</span>
                                 ) : null}
-                                {charActionNote ? (
-                                    <span className="tt-ns-item-sub" aria-live="polite">{charActionNote}</span>
-                                ) : null}
-                                <div className="tt-ns-row">
-                                    <button
-                                        type="button"
-                                        className="tt-ns-btn is-sm"
-                                        disabled={charActionBusy !== null}
-                                        onClick={() => { void handleExportCharacter('json'); }}
-                                    >
-                                        {charActionBusy === 'json' ? 'Exporting…' : 'Export JSON'}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        className="tt-ns-btn is-sm"
-                                        disabled={charActionBusy !== null}
-                                        onClick={() => { void handleExportCharacter('png'); }}
-                                    >
-                                        {charActionBusy === 'png' ? 'Exporting…' : 'Export PNG'}
-                                    </button>
-                                    {confirmDeleteAvatar === activeCharacter.avatar ? (
-                                        <>
-                                            <button
-                                                type="button"
-                                                className="tt-ns-btn is-sm is-danger"
-                                                disabled={charActionBusy !== null}
-                                                onClick={() => { void handleConfirmDeleteCharacter(activeCharacter.avatar); }}
-                                            >
-                                                {charActionBusy === 'delete' ? 'Deleting…' : 'Confirm Delete'}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                className="tt-ns-btn is-sm"
-                                                disabled={charActionBusy !== null}
-                                                onClick={() => setConfirmDeleteAvatar(null)}
-                                            >
-                                                Cancel
-                                            </button>
-                                        </>
-                                    ) : (
-                                        <button
-                                            type="button"
-                                            className="tt-ns-btn is-sm is-danger"
-                                            disabled={charActionBusy !== null || state.isGenerating}
-                                            onClick={() => setConfirmDeleteAvatar(activeCharacter.avatar)}
-                                        >
-                                            Delete
-                                        </button>
-                                    )}
-                                </div>
                             </div>
                         ) : null}
                     </div>
@@ -389,6 +262,7 @@ export function ShellLayout({ state, store, inspector, children }: ShellLayoutPr
                         <button type="button" className="tt-ns-btn is-sm" onClick={toggleTheme}>
                             {state.theme === 'dark' ? 'Dark' : 'Light'}
                         </button>
+                        <a href="/index.html" className="tt-ns-btn is-sm">Legacy /index.html</a>
                         <button
                             type="button"
                             className={`tt-ns-btn is-sm${state.rightDrawerOpen ? ' is-primary' : ''}`}
@@ -424,14 +298,6 @@ export function ShellLayout({ state, store, inspector, children }: ShellLayoutPr
             </div>
 
             {showRightInspector ? inspector : null}
-            <CharacterLibraryModal
-                key={modalState.nonce}
-                open={modalState.open}
-                initialTab={modalState.tab}
-                mode={state.mode}
-                store={store}
-                onClose={() => setModalState((prev) => ({ ...prev, open: false }))}
-            />
         </div>
     );
 }

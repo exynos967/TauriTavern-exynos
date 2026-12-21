@@ -7,10 +7,20 @@ import {
     getCommandErrorMessage,
     isCommandCancelled,
 } from '../src/scripts/util/command-error-utils.js';
+import { GITHUB_RATE_LIMIT_MESSAGE, isGitHubRateLimitMessage } from '../src/scripts/util/github-rate-limit.js';
+import { createInvokeService } from '../src/tauri/main/services/invokes/invoke-service.js';
 
 globalThis.window ??= {};
 
-test('a host error has one text, status and cancellation, raw or wrapped in Error', () => {
+function rejectionThroughSafeInvoke(raw) {
+    const service = createInvokeService({ invoke: async () => { throw raw; }, policies: {} });
+    return service.safeInvoke('get_chat_completions_generate', {}).then(
+        () => assert.fail('expected a rejection'),
+        error => error,
+    );
+}
+
+test('a host error has one text, status and cancellation, raw or through safeInvoke', async () => {
     const upstream = {
         code: 'network.timeout',
         category: 'network',
@@ -22,10 +32,10 @@ test('a host error has one text, status and cancellation, raw or wrapped in Erro
         [{ Forbidden: 'Admin key required' }, 'Forbidden: Admin key required', 403],
         [{ TooManyRequests: 'Slow down' }, 'Too many requests: Slow down', 429],
         [{ Cancelled: 'Generation cancelled by user' }, 'Generation cancelled by user', 500],
-        [{ Unsupported: 'Host does not support x' }, 'Host does not support x', 500],
+        [{ Unsupported: 'Web Host does not support x' }, 'Web Host does not support x', 500],
         [{ UpstreamFailure: upstream }, 'The request timed out before the target service responded. (https://api.example)', 500],
     ]) {
-        const error = new Error(text, { cause: raw });
+        const error = await rejectionThroughSafeInvoke(raw);
         for (const value of [raw, error]) {
             assert.equal(extractErrorText(value), text);
             assert.equal(commandErrorStatus(value), status);
@@ -34,11 +44,11 @@ test('a host error has one text, status and cancellation, raw or wrapped in Erro
     }
 });
 
-test('display text drops every kind prefix', () => {
+test('display text drops every kind prefix, including the rate limit', () => {
     assert.equal(getCommandErrorMessage({ InternalServerError: 'Internal error: disk full' }), 'disk full');
     assert.equal(
         getCommandErrorMessage({ Forbidden: 'Permission denied: iOS policy disabled capability' }),
         'iOS policy disabled capability',
     );
-    assert.equal(getCommandErrorMessage(new Error('Too many requests: Slow down')), 'Slow down');
+    assert.ok(isGitHubRateLimitMessage(getCommandErrorMessage(new Error(`Too many requests: ${GITHUB_RATE_LIMIT_MESSAGE}`))));
 });

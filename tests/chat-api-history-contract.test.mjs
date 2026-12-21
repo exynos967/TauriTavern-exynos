@@ -1,0 +1,134 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { installChatApi } from '../src/tauri/main/api/chat.js';
+
+async function withChatApi(stContext, safeInvoke, run) {
+    const previousWindow = globalThis.window;
+    globalThis.window = {
+        SillyTavern: { getContext: () => stContext },
+    };
+
+    try {
+        const api = {};
+        installChatApi(api, { safeInvoke });
+        await run(api.chat);
+    } finally {
+        if (previousWindow === undefined) {
+            delete globalThis.window;
+        } else {
+            globalThis.window = previousWindow;
+        }
+    }
+}
+
+test('windowInfo exposes full-history semantics without a summary invoke', async () => {
+    const context = {
+        chat: [{ mes: 'first' }, { mes: 'second' }],
+        chatId: 'Story.jsonl',
+        groupId: null,
+        characters: [{ name: 'Alice', avatar: 'Alice.png' }],
+        characterId: 0,
+    };
+
+    await withChatApi(context, async () => {
+        throw new Error('windowInfo must not invoke the backend');
+    }, async (api) => {
+        assert.deepEqual(await api.current.windowInfo(), {
+            mode: 'off',
+            chatKind: 'character',
+            chatRef: {
+                kind: 'character',
+                characterId: 'Alice',
+                fileName: 'Story',
+            },
+            totalCount: 2,
+            windowStartIndex: 0,
+            windowLength: 2,
+        });
+    });
+});
+
+test('opening a chat preserves identity whitespace and literal avatar characters', async () => {
+    const metadata = { integrity: 'exact-identity' };
+    await withChatApi({}, async (_command, args) => args.request?.target?.kind === 'character'
+        && args.request.target.characterId === ' Alice#1' && args.request.target.fileName === ' Story'
+        ? metadata : undefined, async api => {
+        const chat = api.open({ kind: 'character', characterId: ' Alice#1', fileName: ' Story.jsonl' });
+        assert.deepEqual(await chat.metadata.get(), metadata);
+    });
+});
+
+test('history pages preserve absolute message indices for characters and groups', async () => {
+    const safeInvoke = async (command, args) => {
+        if (command === 'chat_api_handle' && args?.request?.action === 'get_summary') {
+            return { message_count: 4 };
+        }
+        if (command.endsWith('_tail')) {
+            return {
+                lines: ['{"mes":"two"}', '{"mes":"three"}'],
+                cursor: { offset: 20, size: 40, modifiedMillis: 1 },
+                hasMoreBefore: true,
+            };
+        }
+        if (command.endsWith('_before_pages')) {
+            return [{
+                lines: ['{"mes":"one"}'],
+                cursor: { offset: 10, size: 40, modifiedMillis: 1 },
+                hasMoreBefore: true,
+            }, {
+                lines: ['{"mes":"zero"}'],
+                cursor: { offset: 0, size: 40, modifiedMillis: 1 },
+                hasMoreBefore: false,
+            }];
+        }
+        if (command.endsWith('_before')) {
+            return {
+                lines: ['{"mes":"zero"}', '{"mes":"one"}'],
+                cursor: { offset: 10, size: 40, modifiedMillis: 1 },
+                hasMoreBefore: false,
+            };
+        }
+        throw new Error(`Unexpected command: ${command}`);
+    };
+
+    await withChatApi({ chat: [], chatId: 'unused', groupId: null, characters: [], characterId: 0 }, safeInvoke, async (api) => {
+        const character = api.open({ kind: 'character', characterId: 'Alice', fileName: 'Story' });
+        const characterTail = await character.history.tail({ limit: 2 });
+        assert.equal(characterTail.startIndex, 2);
+        assert.deepEqual(characterTail.messages.map(message => message.mes), ['two', 'three']);
+
+        const characterBefore = await character.history.before(characterTail, { limit: 2 });
+        assert.equal(characterBefore.startIndex, 0);
+        assert.deepEqual(characterBefore.messages.map(message => message.mes), ['zero', 'one']);
+        const characterPages = await character.history.beforePages(characterTail, { limit: 1, pages: 2 });
+        assert.deepEqual(characterPages.map(page => page.startIndex), [1, 0]);
+
+        const group = api.open({ kind: 'group', chatId: 'Party' });
+        const groupTail = await group.history.tail({ limit: 2 });
+        assert.equal(groupTail.startIndex, 2);
+        const groupBefore = await group.history.before(groupTail, { limit: 2 });
+        assert.equal(groupBefore.startIndex, 0);
+        const groupPages = await group.history.beforePages(groupTail, { limit: 1, pages: 2 });
+        assert.deepEqual(groupPages.map(page => page.startIndex), [1, 0]);
+    });
+
+
+});
+
+test('history pages parse only message records and preserve empty chat results', async () => {
+    let lines = [];
+    await withChatApi({}, async (command, args) => command === 'chat_api_handle' && args?.request?.action === 'get_summary'
+        ? { message_count: lines.length }
+        : { header: '', lines, cursor: { offset: 0, size: 0, modifiedMillis: 1 }, hasMoreBefore: false }, async api => {
+        const chat = api.open({ kind: 'group', chatId: 'Story' });
+        const empty = await chat.history.tail({ limit: 2 });
+        assert.deepEqual(empty.messages, []);
+        assert.equal(empty.startIndex, 0);
+
+        const message = { chat_metadata: { integrity: 'ordinary message data' }, mes: 'hello' };
+        lines = [JSON.stringify(message)];
+        assert.deepEqual((await chat.history.tail({ limit: 2 })).messages, [message]);
+        lines = ['\uFEFF{}'];
+        await assert.rejects(chat.history.tail({ limit: 2 }));
+    });
+});

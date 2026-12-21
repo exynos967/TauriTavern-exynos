@@ -1,0 +1,551 @@
+import { expect, onTestFinished, test } from '@rstest/core';
+import { computeAccessibleDescription, computeAccessibleName } from 'dom-accessibility-api';
+import { createFrontend, importFrontend } from '../helpers/frontend.mjs';
+
+const { applyV8RegexTasks } = await importFrontend('scripts/tauri/regex/v8-regex-worker.js');
+
+async function openFrontend() {
+    const frontend = await createFrontend();
+    const { window, load, startHost, close } = frontend;
+    onTestFinished(close);
+    // Run the real regex evaluator; only the worker transport is replaced.
+    window.Worker = class {
+        postMessage({ tasks }) {
+            const result = applyV8RegexTasks(tasks, script => this.onmessage({ data: { type: 'script-start', ...script } }));
+            queueMicrotask(() => this.onmessage({ data: { type: 'result', tasks: result } }));
+        }
+        terminate() {}
+    };
+    await window.__TAURI__.core.invoke('update_tauritavern_settings', { dto: { chat_virtualization_enabled: false } });
+    await startHost();
+    const script = (await load('script.js'));
+    script.reloadMarkdownProcessor();
+    (await load('scripts/chats.js')).addDOMPurifyHooks();
+    const { power_user } = (await load('scripts/power-user.js'));
+    const { extension_settings } = (await load('scripts/extensions.js'));
+    const formatter = (await load('scripts/st-context.js')).getContext().messageFormatter;
+    return { ...frontend, script, power_user, extension_settings, formatter };
+}
+
+const message = (mes, extra = {}) => ({
+    name: 'Alice', mes, is_user: false, is_system: false,
+    send_date: '2026-01-01T12:00:00Z', extra,
+});
+
+test('legacy attachment aliases follow each message without duplicating saved data or overriding extensions', async () => {
+    const { script } = await openFrontend();
+    const first = message('A', { image: 'one.png', file: { name: 'file.txt' }, video: 'one.webm' });
+    const second = message('B', { media: [{ type: 'image', url: 'two.png' }] });
+    Object.defineProperty(second.extra, 'video', { get: () => 'extension.webm' });
+    for (const item of [first, second, first]) script.ensureMessageMediaIsArray(item);
+    expect(first.extra.file.name).toBe('file.txt');
+    expect(first.extra.video).toBe('one.webm');
+    expect(second.extra.video).toBe('extension.webm');
+    first.extra.media = [{ type: 'image', url: 'replacement.png' }];
+    first.extra.image = 'ignored.png';
+    expect(first.extra.image).toBe('replacement.png');
+    expect(second.extra.image).toBe('two.png');
+    expect(JSON.parse(JSON.stringify(first.extra))).toEqual({
+        files: [{ name: 'file.txt' }], media: [{ type: 'image', url: 'replacement.png' }],
+    });
+});
+
+test('media auto-scroll counts each attachment once and stops at a chat reset', async () => {
+    const { window, script, power_user } = await openFrontend();
+    power_user.auto_scroll_chat_to_bottom = true;
+    power_user.waifuMode = false;
+    const root = window.document.getElementById('chat');
+    root.style.cssText = 'height: 80px; display: block; overflow: auto; scroll-behavior: auto';
+    const frame = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+    const mount = () => {
+        root.innerHTML = '<div class="mes_block" style="height:600px"><video></video><video></video></div>';
+        root.scrollTop = 0;
+        return root.querySelectorAll('video');
+    };
+    const [first, second] = mount();
+    script.scrollOnMediaLoad();
+    first.dispatchEvent(new window.Event('loadeddata'));
+    first.dispatchEvent(new window.Event('error'));
+    await frame();
+    expect(root.scrollTop).toBe(0);
+    second.dispatchEvent(new window.Event('error'));
+    await frame();
+    expect(root.scrollTop).toBeGreaterThan(0);
+
+    script.scrollOnMediaLoad();
+    script.resetChatSurfaceView({ includeAuxiliary: true });
+    mount();
+    for (const old of [first, second]) old.dispatchEvent(new window.Event('loadeddata'));
+    await frame();
+    expect(root.scrollTop).toBe(0);
+});
+
+test('a pending batch cannot mount old content after the chat is reset', async () => {
+    const { window, script } = await openFrontend();
+    script.chat.push(message('Old body', { reasoning: 'Old thought' }));
+    const pending = script.printMessages();
+    script.resetChatSurfaceView({ includeAuxiliary: true });
+    script.chat.splice(0, 1, message('New body', { reasoning: 'New thought' }));
+    await pending;
+    expect(window.document.querySelector('#chat > .mes')).toBeNull();
+    await script.printMessages();
+    expect(window.document.querySelector('#chat .mes_text').textContent).toBe('New body');
+    expect(window.document.querySelector('#chat .mes_reasoning').textContent).toBe('New thought');
+});
+
+for (const withReply of [false, true]) {
+    test(`Show More reaches past the pending page ${withReply ? 'after a new reply mounts' : 'before any rows mount'}`, async () => {
+        const { window, script, power_user } = await openFrontend();
+        power_user.chat_truncation = 2;
+        script.chat.push(...['A', 'B', 'C', 'D', 'E'].map(text => message(text)));
+        const opening = script.printMessages();
+        const root = window.document.querySelector('#chat');
+        const rowIds = () => [...root.querySelectorAll(':scope > .mes')].map(row => Number(row.getAttribute('mesid')));
+        let tail;
+        if (withReply) {
+            const reply = message('Reply');
+            script.chat.push(reply);
+            tail = script.addOneMessage(reply, { scroll: false })[0];
+        }
+        await Promise.all([opening, script.showMoreMessages()]);
+        expect(rowIds()).toEqual(withReply ? [1, 2, 3, 4, 5] : [1, 2, 3, 4]);
+        if (withReply) expect(root.querySelector('.last_mes')).toBe(tail);
+        const more = root.querySelector('#show_more_messages');
+        expect(more).not.toBeNull();
+        await script.printMessages();
+        expect(root.querySelectorAll('#show_more_messages')).toHaveLength(1);
+        expect(root.querySelector('#show_more_messages')).toBe(more);
+        await script.showMoreMessages();
+        expect(rowIds()).toEqual(withReply ? [0, 1, 2, 3, 4, 5] : [0, 1, 2, 3, 4]);
+        expect(root.querySelector('#show_more_messages')).toBeNull();
+    });
+}
+
+test('Show More during the initial render keeps the expanded prefix and its mounted rows', async () => {
+    const { window, script, power_user } = await openFrontend();
+    power_user.chat_truncation = 2;
+    script.chat.push(message('First'), message('Second'), message('Third'), message('Fourth'));
+    const opening = script.printMessages();
+    const root = window.document.querySelector('#chat');
+    expect(root.querySelector('#show_more_messages')).not.toBeNull();
+    const expand = script.showMoreMessages(4);
+    const expanded = [...root.querySelectorAll(':scope > .mes')];
+    expect(expanded).toHaveLength(4);
+    await Promise.all([opening, expand]);
+    expect(root.querySelector('#show_more_messages')).toBeNull();
+    expect([...root.querySelectorAll(':scope > .mes .mes_text')].map(node => node.textContent))
+        .toEqual(['First', 'Second', 'Third', 'Fourth']);
+    expanded.forEach((element, index) => expect(root.querySelector(`.mes[mesid="${index}"]`)).toBe(element));
+});
+
+test('a redraw finishing after new messages or deletions does not roll back the committed chat', async () => {
+    const { window, script } = await openFrontend();
+    const rows = () => [...window.document.querySelectorAll('#chat > .mes .mes_text')].map(node => node.textContent);
+    script.chat.push(message('First'), message('Second'));
+    await script.printMessages();
+
+    const redraw = script.redisplayChat();
+    const reply = message('Reply');
+    script.chat.push(reply);
+    const tail = script.addOneMessage(reply, { scroll: false })[0];
+    await redraw;
+    expect(rows()).toEqual(['First', 'Second', 'Reply']);
+    expect(window.document.querySelector('#chat > .last_mes')).toBe(tail);
+
+    const rerender = script.redisplayChat();
+    script.chat.shift();
+    script.updateViewMessageIds();
+    await rerender;
+    expect(rows()).toEqual(['Second', 'Reply']);
+});
+
+async function installTailRegex(extension_settings, load) {
+    const { regex_placement } = await load('scripts/extensions/regex/engine.js');
+    extension_settings.regex = [{
+        id: 'tail', scriptName: 'tail', findRegex: '/TOKEN/g', replaceString: 'last', trimStrings: [],
+        placement: [regex_placement.AI_OUTPUT, regex_placement.REASONING], maxDepth: 0,
+        markdownOnly: true, substituteRegex: 0,
+    }];
+}
+
+test('a late thought translation refreshes an early-mounted row without replacing its body or another active draft', async () => {
+    const { window, script, power_user, load } = await openFrontend();
+    (await load('scripts/reasoning.js')).initReasoning();
+    power_user.reasoning.auto_expand = true;
+    power_user.chat_truncation = 2;
+    const item = message('**Original body**', { reasoning: 'Untranslated' });
+    const earlier = message('**Earlier**', { reasoning: 'History thought' });
+    script.chat.push(earlier, message('Editing', { reasoning: 'Keep me' }), item);
+    const opening = script.printMessages();
+    const expand = script.showMoreMessages();
+    const root = window.document.querySelector('#chat');
+    const tail = root.querySelector('.last_mes');
+    const body = tail.querySelector('.mes_text strong');
+    expect(body.textContent).toBe('Original body');
+    expect(tail.querySelector('.mes_reasoning').textContent).toBe('Untranslated');
+    const prefix = root.querySelector('.mes[mesid="0"]');
+    const prefixBody = prefix.querySelector('.mes_text strong');
+    expect(prefix.querySelector('.mes_reasoning').textContent).toBe('History thought');
+    const editing = root.querySelector('.mes[mesid="1"]');
+    window.jQuery(editing).find('.mes_reasoning_edit').trigger('click');
+    const draft = editing.querySelector('.reasoning_edit_textarea');
+    draft.value = 'private draft';
+
+    item.extra.reasoning_display_text = '**Translated thought**';
+    earlier.extra.reasoning_display_text = '**Translated history**';
+    await Promise.all([opening, expand]);
+    expect(prefix.querySelector('.mes_reasoning strong')?.textContent).toBe('Translated history');
+    expect(prefix.querySelector('.mes_text strong')).toBe(prefixBody);
+    expect(tail.querySelector('.mes_reasoning strong')?.textContent).toBe('Translated thought');
+    expect(root.querySelector('.last_mes')).toBe(tail);
+    expect(tail.querySelector('.mes_text strong')).toBe(body);
+    expect(editing.querySelector('.reasoning_edit_textarea')).toBe(draft);
+    expect(draft.value).toBe('private draft');
+});
+
+test('a reply during first-page expansion updates the old tail in place without replacing the new one', async () => {
+    const { window, script, power_user, extension_settings, load } = await openFrontend();
+    await installTailRegex(extension_settings, load);
+    power_user.reasoning.auto_expand = true;
+    power_user.chat_truncation = 2;
+    script.chat.push(message('First'), message('Second'), message('Third'), message('TOKEN body', { reasoning: 'TOKEN thought' }));
+    const opening = script.printMessages();
+    const expand = script.showMoreMessages(4);
+    const root = window.document.querySelector('#chat');
+    const expanded = [...root.querySelectorAll(':scope > .mes')];
+    expect(expanded[3].querySelector('.mes_text').textContent).toBe('last body');
+    const editing = script.messageEdit(0);
+    const draft = expanded[0].querySelector('.edit_textarea');
+    draft.value = 'unsaved text';
+
+    const reply = message('TOKEN reply', { reasoning: 'TOKEN next' });
+    script.chat.push(reply);
+    const tail = script.addOneMessage(reply, { scroll: false })[0];
+    await Promise.all([opening, expand, editing]);
+    expect(root.querySelector('#show_more_messages')).toBeNull();
+    expect(root.querySelectorAll(':scope > .mes')).toHaveLength(5);
+    expect(expanded[0].querySelector('.edit_textarea')).toBe(draft);
+    expect(draft.value).toBe('unsaved text');
+    expanded.forEach((element, index) => expect(root.querySelector(`.mes[mesid="${index}"]`)).toBe(element));
+    expect(expanded[3].querySelector('.mes_text').textContent).toBe('TOKEN body');
+    expect(expanded[3].querySelector('.mes_reasoning').textContent).toBe('TOKEN thought');
+    expect(root.querySelector('.last_mes')).toBe(tail);
+    expect(tail.querySelector('.mes_text').textContent).toBe('last reply');
+    expect(tail.querySelector('.mes_reasoning').textContent).toBe('last next');
+});
+
+test('a reply arriving during redraw changes the regex depth for both body and reasoning', async () => {
+    const { window, script, power_user, extension_settings, load } = await openFrontend();
+    power_user.reasoning.auto_expand = true;
+    await installTailRegex(extension_settings, load);
+    const first = message('TOKEN body', { reasoning: 'TOKEN thought' });
+    script.chat.push(first);
+    await script.printMessages();
+    const read = () => [...window.document.querySelectorAll('#chat > .mes')].map(row => [
+        row.querySelector('.mes_text').textContent, row.querySelector('.mes_reasoning').textContent,
+    ]);
+    expect(read()).toEqual([['last body', 'last thought']]);
+    const pending = script.redisplayChat();
+    const reply = message('TOKEN reply', { reasoning: 'TOKEN next' });
+    script.chat.push(reply);
+    script.addOneMessage(reply, { scroll: false });
+    await pending;
+    expect(read()).toEqual([['TOKEN body', 'TOKEN thought'], ['last reply', 'last next']]);
+
+    const refresh = script.refreshChatContent();
+    reply.is_system = true;
+    script.updateViewMessageIds();
+    await refresh;
+    expect(read()[0]).toEqual(['last body', 'last thought']);
+
+    script.resetChatSurfaceView({ includeAuxiliary: true });
+    script.replaceChatContents([message('TOKEN again'), message('last')]);
+    await script.printMessages();
+    expect(read()[0][0]).toBe('TOKEN again');
+});
+
+test('sync and batch formatting produce the same sanitized HTML, including empty regex results', async () => {
+    const { window, script, extension_settings, formatter, load } = await openFrontend();
+    const { regex_placement } = (await load('scripts/extensions/regex/engine.js'));
+    extension_settings.regex = [
+        ['before', '/BEFORE/g', '**REGEX**'], ['erase', '/ERASE/g', ''],
+    ].map(([id, findRegex, replaceString]) => ({
+        id, scriptName: id, findRegex, replaceString, trimStrings: [],
+        placement: [regex_placement.AI_OUTPUT], markdownOnly: true, substituteRegex: 0,
+    }));
+    formatter.addHook(text => text.replace('RAW', 'BEFORE'), { stage: formatter.stage.BEFORE_REGEX });
+    formatter.addHook(text => text.replace('REGEX', 'DISPLAY') || '**restored**', { stage: formatter.stage.AFTER_REGEX });
+    formatter.addHook(html => html + '<span onclick="bad()">formatted</span><script>bad()</script>');
+    script.chat.push(message('RAW\n\n<style>\n.a { content: "</style ><b onclick=\\"bad()\\">x</b>"; }\n</style>'), message('ERASE'));
+    const expected = script.chat.map((item, id) => formatter.format(item.mes, item.name, false, false, id));
+    await script.printMessages();
+    const bodies = [...window.document.querySelectorAll('#chat > .mes .mes_text')];
+    expect(bodies.map(body => body.innerHTML)).toEqual(Array.from(expected));
+    expect(bodies.map(body => body.querySelector('strong')?.textContent)).toEqual(['DISPLAY', 'restored']);
+    expect(bodies[0].querySelector('span')?.textContent).toBe('formatted');
+    expect(bodies.every(body => !body.querySelector('script, [onclick]'))).toBeTruthy();
+});
+
+test('streaming formats each version by blocks into the HTML of the whole message', async () => {
+    const { window, script, power_user, load } = await openFrontend();
+    power_user.auto_fix_generated_markdown = true;
+    script.chat.push(message(''));
+    // Showdown numbers repeated heading ids within each block; nothing else may differ.
+    const normalize = html => {
+        const root = window.document.createElement('div');
+        root.innerHTML = html;
+        root.querySelectorAll('h1, h2, h3').forEach(heading => heading.removeAttribute('id'));
+        [...root.childNodes].filter(node => node.nodeType === 3 && !node.data.trim()).forEach(node => node.remove());
+        return root.innerHTML;
+    };
+    const replies = [
+        'He nods.\n\n* first\n\n* second\n\nShe "smiles".\n\n> quoted\n\n> still quoted\n\n# Title\n\nAfter.\n\n# Title',
+        'Code:\n\n```js\nconst a = 1;\n\nconst b = "x";\n```\n\nDone with `one\n\ntwo` ticks.',
+        '<details><summary>Status</summary>\n\n**HP** 10\n\n</details>\n\n<div>\nopen\n\nstill open',
+        '<content>\nFirst part.\n\nSecond *part\n\ncontinues* here.\n</content>\n\n<b>bold\n\nstill bold</b>\n\nx < y\n\n"q" > z',
+        'Thinking aloud\n</think>\nAnswer.\n\n<!-- note\n\n-->\n\n<style>\n.a {}\n\n.b {}\n</style>\n\nAfter.',
+        'See [it][ref].\n\nMore.\n\n[ref]: https://example.com',
+    ];
+    for (const reply of replies) {
+        const format = script.createStreamingMessageFormatter();
+        for (let end = reply.indexOf('\n'); ; end = reply.indexOf('\n', end + 1)) {
+            const text = end === -1 ? reply : reply.slice(0, end);
+            expect(normalize(format(text, 'Alice', false, false, 0).join('\n')), text).toBe(normalize(script.messageFormatting(text, 'Alice', false, false, 0)));
+            if (end === -1) break;
+        }
+    }
+});
+
+test('streaming writes keep unchanged blocks and restore content someone else changed', async () => {
+    const { window, load } = await openFrontend();
+    const { createBlockContent } = (await load('scripts/tauri/message/block-content.js'));
+    const element = window.document.createElement('div');
+    window.document.body.append(element);
+    const content = createBlockContent();
+    const write = blocks => content.prepare(element, blocks)?.commit();
+    write(['<p>One</p>', '<p>Two</p>']);
+    const first = element.firstChild;
+    write(['<p>One</p>', '<p>Two three</p>']);
+    expect(element.firstChild).toBe(first);
+    expect(element.innerHTML).toBe('<p>One</p>\n<p>Two three</p>');
+    expect(content.prepare(element, ['<p>One</p>', '<p>Two three</p>'])).toBeNull();
+    first.textContent = 'Changed';
+    await Promise.resolve();
+    write(['<p>One</p>', '<p>Two three four</p>']);
+    expect(element.innerHTML).toBe('<p>One</p>\n<p>Two three four</p>');
+});
+
+test('refresh applies a late formatter hook to already displayed body and reasoning', async () => {
+    const { window, script, power_user, formatter } = await openFrontend();
+    power_user.reasoning.auto_expand = true;
+    script.chat.push(message('Answer', { reasoning: 'Thought' }));
+    await script.printMessages();
+    formatter.addHook(html => html + '<b>late hook</b>');
+    await script.refreshChatContent();
+    expect(window.document.querySelector('#chat .mes_text').textContent).toMatch(/late hook/);
+    expect(window.document.querySelector('#chat .mes_reasoning').textContent).toMatch(/late hook/);
+});
+
+test('a translation arriving during batch preparation replaces both the old body and thought', async () => {
+    const { window, script, power_user, formatter } = await openFrontend();
+    power_user.reasoning.auto_expand = true;
+    const item = message('Answer', { reasoning: 'Original' });
+    script.chat.push(item);
+    formatter.addHook((html, context) => {
+        if (context.isReasoning && html.includes('Original')) {
+            window.queueMicrotask(() => {
+                item.extra.display_text = '**Translated answer**';
+                item.extra.reasoning_display_text = '**Translated**';
+            });
+        }
+        return html + '<script>bad()</script>';
+    });
+    await script.printMessages();
+    const thought = window.document.querySelector('#chat .mes_reasoning');
+    expect(window.document.querySelector('#chat .mes_text strong')?.textContent).toBe('Translated answer');
+    expect(thought.querySelector('strong')?.textContent).toBe('Translated');
+    expect(thought.querySelector('script')).toBeNull();
+    expect(item.extra.reasoning).toBe('Original');
+});
+
+test('reasoning opens when content arrives and respects manual collapse during streaming', async () => {
+    const { window, script, power_user, load } = await openFrontend();
+    const { ReasoningHandler } = (await load('scripts/reasoning.js'));
+    power_user.reasoning.auto_expand = true;
+    power_user.trim_spaces = false;
+    script.chat.push(message('Answer', { reasoning: '  \n ', reasoning_duration: 1000 }));
+    await script.printMessages();
+    const root = window.document.querySelector('#chat > .mes');
+    const details = root.querySelector('.mes_reasoning_details');
+    expect(details.open).toBe(false);
+    const handler = new ReasoningHandler();
+    handler.initHandleMessage(root);
+    handler.reasoning = 'First thought';
+    handler.updateDom(0);
+    expect(details.open).toBe(true);
+    details.open = false;
+    handler.reasoning += ' continued';
+    handler.updateDom(0);
+    expect(details.open).toBe(false);
+});
+
+test('cancelling an empty reasoning edit discards the draft and collapses the block', async () => {
+    const { window, script, load } = await openFrontend();
+    (await load('scripts/reasoning.js')).initReasoning();
+    script.chat.push(message('Answer', { reasoning: '' }));
+    await script.printMessages();
+    const root = window.document.querySelector('#chat > .mes');
+    window.jQuery(root).find('.mes_reasoning_edit').trigger('click');
+    root.querySelector('.reasoning_edit_textarea').value = 'unsaved thought';
+    window.jQuery(root).find('.mes_reasoning_edit_cancel').trigger('click');
+    expect(root.querySelector('.reasoning_edit_textarea')).toBeNull();
+    expect(root.querySelector('.mes_reasoning_details').open).toBe(false);
+    expect(script.chat[0].extra.reasoning).toBe('');
+});
+
+test('message context stays distinct across clones and follows message renumbering', async () => {
+    const { window, script, load } = await openFrontend();
+    script.chat.push(message('First'), message('Second'));
+    await script.printMessages();
+    const roots = [...window.document.querySelectorAll('#chat > .mes')];
+    expect(roots.map(root => computeAccessibleName(root))).toEqual(['Alice #0', 'Alice #1']);
+    script.chat.shift();
+    script.updateViewMessageIds();
+    const remaining = window.document.querySelector('#chat > .mes');
+    expect(computeAccessibleName(remaining)).toBe('Alice #0');
+    await script.messageEdit(0);
+    const editor = remaining.querySelector('#curEditTextarea');
+    expect(computeAccessibleDescription(editor)).toBe('Alice #0');
+    expect(editor.value).toBe('Second');
+});
+
+test('closed reasoning blocks stay lazily deferred until expanded and re-hydrate fresh after updates', async () => {
+    const { window, script, power_user, formatter } = await openFrontend();
+    power_user.reasoning.auto_expand = false;
+    let reasoningHookCalls = 0;
+    formatter.addHook((html, context) => {
+        if (context.isReasoning) {
+            reasoningHookCalls += 1;
+            return html + '<em>hooked</em><script>bad()</script>';
+        }
+        return html;
+    });
+    const item = message('Answer', { reasoning: '1. **First step**\n\n2. **Second step**' });
+    script.chat.push(item);
+    await script.printMessages();
+
+    const details = window.document.querySelector('#chat .mes_reasoning_details');
+    const content = details.querySelector('.mes_reasoning');
+    expect(details.open).toBe(false);
+    expect(details.dataset.ttReasoningLazy).toBe('true');
+    expect(reasoningHookCalls).toBe(0);
+    expect(content.children).toHaveLength(0);
+    expect(content.textContent.trim().length).toBeGreaterThan(0);
+
+    // Updating while still closed keeps the block deferred until opened.
+    item.extra.reasoning_display_text = '1. **Updated thought**';
+    await script.refreshChatContent();
+    expect(details.dataset.ttReasoningLazy).toBe('true');
+    expect(reasoningHookCalls).toBe(0);
+
+    // Expanding triggers lazy hydration via the native toggle event with sanitized HTML and hooks.
+    details.open = true;
+    await new Promise(resolve => window.setTimeout(resolve, 20));
+    expect(details.dataset.ttReasoningLazy).toBeUndefined();
+    expect(reasoningHookCalls).toBe(1);
+    expect(content.querySelector('strong')?.textContent).toBe('Updated thought');
+    expect(content.querySelector('em')?.textContent).toBe('hooked');
+    expect(content.querySelector('script')).toBeNull();
+});
+
+test('code copying uses the shared click activation once for keyboard and direct clicks', async () => {
+    const { window, script, load } = await openFrontend();
+    const root = window.document.createElement('div');
+    root.innerHTML = '<pre><code class="hljs">a &amp; b</code></pre>';
+    window.document.body.append(root);
+    const copied = [];
+    window.navigator.clipboard.writeText = async text => { copied.push(text); };
+    script.addCopyToCodeBlocks(root);
+    script.addCopyToCodeBlocks(root);
+    (await load('scripts/keyboard.js')).initKeyboard();
+    const copy = root.querySelector('.code-copy');
+    copy.focus();
+    copy.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await Promise.resolve();
+    copy.click();
+    await Promise.resolve();
+    expect(copied).toEqual(['a & b', 'a & b']);
+});
+
+test('batch formatting keeps BEFORE_REGEX hooks synchronous per message and retries hooks added mid-batch', async () => {
+    const { window, script, extension_settings, formatter, load } = await openFrontend();
+    const { regex_placement } = await load('scripts/extensions/regex/engine.js');
+    extension_settings.regex = [{
+        id: 'strip-thought', scriptName: 'strip-thought', findRegex: '/<thought>[\\s\\S]*?<\\/thought>/g', replaceString: '',
+        trimStrings: [], placement: [regex_placement.AI_OUTPUT], markdownOnly: true, substituteRegex: 0,
+    }];
+
+    // Install a microtask-scoped BEFORE_REGEX/AFTER_REGEX/AFTER_MARKDOWN hook pair (matching
+    // preset scripts like Izumi's thinking renderer) while printMessages is awaiting the regex worker.
+    const installThinkingHooks = () => {
+        const order = [];
+        let frames = new Map();
+        let sweepScheduled = false;
+        const scheduleSweep = () => {
+            if (sweepScheduled) return;
+            sweepScheduled = true;
+            window.queueMicrotask(() => {
+                sweepScheduled = false;
+                frames = new Map();
+            });
+        };
+        formatter.addHook((text, ctx) => {
+            order.push(`${ctx.messageId}:before`);
+            const match = text.match(/<thought>([\s\S]*?)<\/thought>/);
+            if (!match) return text;
+            const marker = `THOUGHTMARKER${ctx.messageId}END`;
+            frames.set(marker, match[1]);
+            scheduleSweep();
+            return text.replace(match[0], `\n\n${marker}\n\n`);
+        }, { stage: formatter.stage.BEFORE_REGEX });
+        formatter.addHook((text, ctx) => {
+            order.push(`${ctx.messageId}:afterRegex`);
+            return text.replace(/THOUGHTMARKER\d+END/g, marker => (frames.has(marker) ? marker : ''));
+        }, { stage: formatter.stage.AFTER_REGEX });
+        formatter.addHook((html, ctx) => {
+            order.push(`${ctx.messageId}:afterMarkdown`);
+            return html.replace(/<p>(THOUGHTMARKER\d+END)<\/p>/g, (_full, marker) => {
+                const body = frames.get(marker);
+                return body === undefined ? '' : `<details><summary>Thought</summary>${body}</details>`;
+            });
+        }, { stage: formatter.stage.AFTER_MARKDOWN });
+        return order;
+    };
+
+    const BaseWorker = window.Worker;
+    let hookOrder = null;
+    window.Worker = class extends BaseWorker {
+        postMessage(payload) {
+            super.postMessage(payload);
+            if (!hookOrder) hookOrder = installThinkingHooks();
+        }
+    };
+
+    script.chat.push(
+        message('<thought>First plan</thought>\n\nBody 0'),
+        message('<thought>Second plan</thought>\n\nBody 1'),
+    );
+    await script.printMessages();
+    const printOrder = hookOrder.slice();
+    const read = () => [...window.document.querySelectorAll('#chat > .mes .mes_text')].map(node => node.innerHTML);
+    const expected = script.chat.map((item, id) => formatter.format(item.mes, item.name, false, false, id));
+    expect(read()).toEqual(expected);
+    expect(read()[0]).toContain('<details><summary>Thought</summary>First plan</details>');
+    expect(printOrder).toEqual(['0:before', '0:afterRegex', '0:afterMarkdown', '1:before', '1:afterRegex', '1:afterMarkdown']);
+
+    // Subsequent refreshChatContent() and fresh printMessages() must keep the same synchronous order.
+    hookOrder.length = 0;
+    await script.refreshChatContent();
+    expect(read()).toEqual(expected);
+    expect(hookOrder).toEqual(['0:before', '0:afterRegex', '0:afterMarkdown', '1:before', '1:afterRegex', '1:afterMarkdown']);
+});

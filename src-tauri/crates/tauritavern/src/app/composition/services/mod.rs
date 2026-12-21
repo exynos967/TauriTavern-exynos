@@ -31,8 +31,10 @@ use tt_application::services::chat_service::ChatService;
 use tt_application::services::chat_state_service::ChatStateService;
 use tt_application::services::content_service::ContentService;
 use tt_application::services::context_compiler_service::ContextCompilerService;
+use tt_application::services::cors_proxy_service::CorsProxyService;
 use tt_application::services::database_service::DatabaseService;
 use tt_application::services::embedding_service::EmbeddingService;
+use tt_application::services::extension_service::ExtensionService;
 use tt_application::services::extension_store_service::ExtensionStoreService;
 use tt_application::services::external_import_service::ExternalImportDownloader;
 use tt_application::services::external_import_service::ImportSourceAccessService;
@@ -48,12 +50,14 @@ use tt_application::services::provider_metadata_service::ProviderMetadataService
 use tt_application::services::quick_reply_service::QuickReplyService;
 use tt_application::services::regex_service::RegexService;
 use tt_application::services::script_service::ScriptService;
+use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::{HttpClientPoolRuntime, SettingsService};
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
 use tt_application::services::tavern_helper_service::TavernHelperService;
 use tt_application::services::text_completion_service::TextCompletionService;
+use tt_application::services::theme_service::ThemeService;
 use tt_application::services::tokenization_service::TokenizationService;
 use tt_application::services::translate_service::TranslateService;
 use tt_application::services::tts_service::TtsService;
@@ -105,6 +109,10 @@ pub(super) async fn build(
         external_import_downloader.clone(),
     ));
     let local_mutation_gate = Arc::new(Semaphore::new(1));
+    let extension_service = Arc::new(ExtensionService::new(
+        repositories.extension_repository.clone(),
+        local_mutation_gate.clone(),
+    ));
     let extension_store_service = Arc::new(ExtensionStoreService::new(
         repositories.extension_store_repository.clone(),
     ));
@@ -116,6 +124,7 @@ pub(super) async fn build(
         repositories.background_repository.clone(),
         repositories.image_metadata_repository.clone(),
     ));
+    let theme_service = Arc::new(ThemeService::new(repositories.theme_repository.clone()));
     let script_service = Arc::new(ScriptService::new(
         repositories.script_repository.clone(),
         repositories.character_repository.clone(),
@@ -177,6 +186,12 @@ pub(super) async fn build(
         repositories.provider_metadata_repository.clone(),
         repositories.secret_repository.clone(),
         ios_policy.clone(),
+    ));
+    let searxng_search_service = Arc::new(SearxngSearchService::new(
+        repositories.searxng_search_repository.clone(),
+    ));
+    let cors_proxy_service = Arc::new(CorsProxyService::new(
+        repositories.cors_proxy_repository.clone(),
     ));
     let embedding_service = Arc::new(EmbeddingService::new(
         repositories.remote_embedding_repository.clone(),
@@ -394,11 +409,13 @@ pub(super) async fn build(
             sprite_service,
             content_service,
             asset_service,
+            extension_service,
             extension_store_service,
             avatar_service,
             group_service,
             background_service,
             image_metadata_service,
+            theme_service,
             preset_service,
             quick_reply_service,
             world_info_service,
@@ -427,6 +444,8 @@ pub(super) async fn build(
             text_completion_service,
             llm_connection_service,
             provider_metadata_service,
+            searxng_search_service,
+            cors_proxy_service,
             translate_service,
             tts_service,
         },

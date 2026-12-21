@@ -1,9 +1,7 @@
 // @ts-check
 
+import { translateSillyTavern } from '../../tauri/main/adapters/st/sillytavern-i18n.js';
 import { asUpstreamFailureDetails, upstreamFailureMessage } from '../../tauri/main/kernel/upstream-failure.js';
-
-/** @param {string} key @param {string} [fallback] */
-const translateFallback = (key, fallback) => String(fallback ?? key ?? '');
 
 /**
  * A host error is written as `<prefix>: <message>`, and the prefix carries its kind. A
@@ -73,7 +71,7 @@ function commandErrorText(value) {
         if (!details) {
             return '';
         }
-        const message = upstreamFailureMessage(details, translateFallback);
+        const message = upstreamFailureMessage(details, translateSillyTavern);
         return details.endpoint ? `${message} (${details.endpoint})` : message;
     }
 

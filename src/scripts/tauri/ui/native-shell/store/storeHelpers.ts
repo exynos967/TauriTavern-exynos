@@ -1,9 +1,9 @@
 import { extractErrorText } from '../../../../util/command-error-utils.js';
 import type {
-    NativeBranchStateNode, NativeCharacterSummary, NativeChatMessage, NativeRuntimeHostStatus,
-    NativeScriptItem, NativeShellClient, NativeShellState, NativeSwipeTarget,
-    NativeVariableSnapshot, NativeVariableTargetOption, ScopedScriptRuntimeSnapshot,
-    ScopedScriptViolation, ScopedScriptVisibleButton, ScopedVariableBucket,
+    NativeBranchStateNode, NativeChatMessage, NativeRuntimeHostStatus, NativeScriptItem,
+    NativeShellClient, NativeShellState, NativeSwipeTarget, NativeVariableSnapshot,
+    NativeVariableTargetOption, ScopedScriptRuntimeSnapshot, ScopedScriptViolation,
+    ScopedScriptVisibleButton, ScopedVariableBucket,
 } from '../types.ts';
 
 const SANDBOX_HTML_RE = /<(?:!doctype\s+html|html|style|script|div|iframe)\b/iu;
@@ -140,87 +140,3 @@ export const createInitialState = (client: NativeShellClient): NativeShellState 
         commandAuditLog: [],
     };
 };
-
-export function resolveTargetCharacterAvatar(
-    characters: NativeCharacterSummary[],
-    preferredAvatar: string | null | undefined,
-    currentAvatar: string | null,
-): string | null {
-    if (preferredAvatar && characters.some((c) => c.avatar === preferredAvatar)) return preferredAvatar;
-    if (currentAvatar && characters.some((c) => c.avatar === currentAvatar)) return currentAvatar;
-    return characters[0]?.avatar ?? null;
-}
-
-export async function loadBootstrapData(
-    client: NativeShellClient,
-    fallbackState: Pick<NativeShellState, 'syncStatus' | 'settings'>,
-) {
-    const warnings: string[] = [];
-    const soft = async <T,>(label: string, fn: () => Promise<T>, fallback: T): Promise<T> => {
-        try { return await fn(); } catch (err) { warnings.push(`${label}: ${toErrorMessage(err)}`); return fallback; }
-    };
-    await client.waitForReady();
-    const characters = await client.listCharacters();
-    const [worldBooks, presets, globalVariables, agentProfiles, agentRuns, agentSessions, mcpServers, llmConnections, syncStatus, settings] = await Promise.all([
-        soft('worldBooks', () => client.listWorldBooks(), []), soft('presets', () => client.listPresets(), []),
-        soft('globalVariables', () => client.getGlobalVariables(), {}), soft('agentProfiles', () => client.listAgentProfiles(), []),
-        soft('agentRuns', () => client.listAgentRuns(), []), soft('agentSessions', () => client.listAgentSessions(), []),
-        soft('mcpServers', () => client.listMcpServers(), []), soft('llmConnections', () => client.listLlmConnections(), []),
-        soft('syncStatus', () => client.getSyncStatus(), fallbackState.syncStatus), soft('settings', () => client.getSettings(), fallbackState.settings),
-    ]);
-    if (syncStatus.queryError) warnings.push(`sync: ${syncStatus.queryError}`);
-    const firstChar = characters[0];
-    const firstPreset = presets.find((p) => p.presetType === 'openai') ?? presets[0];
-    const firstBook = (firstChar?.worldBook && worldBooks.some((b) => b.name === firstChar.worldBook)) ? firstChar.worldBook : (worldBooks[0]?.name ?? null);
-    let worldBookError: string | null = null;
-    const worldEntries = firstBook ? await client.listWorldEntries(firstBook).catch((err: unknown) => {
-        worldBookError = toErrorMessage(err); warnings.push(`worldEntries(${firstBook}): ${worldBookError}`); return [];
-    }) : [];
-    return {
-        warnings, soft, firstChar,
-        initialPatch: {
-            characters, worldBooks, selectedWorldBook: firstBook, worldBookError, worldEntries, presets,
-            selectedPresetType: firstPreset?.presetType ?? 'openai', selectedPresetName: firstPreset?.name ?? null,
-            selectedConnectionId: null, globalVariables, agentProfiles, agentRuns,
-            agentSessions, selectedAgentSessionId: agentSessions[0]?.sessionId ?? null, mcpServers, llmConnections, syncStatus, settings,
-        } satisfies Partial<NativeShellState>,
-    };
-}
-
-type AgentAndMcpSlice = Pick<
-    NativeShellState,
-    'agentProfiles' | 'agentRuns' | 'agentSessions' | 'mcpServers' | 'llmConnections' | 'syncStatus'
->;
-
-export async function loadAgentAndMcpData(
-    client: NativeShellClient,
-    fallbackState: AgentAndMcpSlice,
-): Promise<{ patch: AgentAndMcpSlice; failures: string[] }> {
-    const [profilesRes, runsRes, sessionsRes, mcpRes, connRes, syncRes] = await Promise.allSettled([
-        client.listAgentProfiles(),
-        client.listAgentRuns(),
-        client.listAgentSessions(),
-        client.listMcpServers(),
-        client.listLlmConnections(),
-        client.getSyncStatus(),
-    ]);
-    const failures: string[] = [];
-    const pick = <T,>(label: string, res: PromiseSettledResult<T>, fallback: T): T => {
-        if (res.status === 'fulfilled') return res.value;
-        failures.push(`${label}: ${toErrorMessage(res.reason)}`);
-        return fallback;
-    };
-    const agentProfiles = pick('agentProfiles', profilesRes, fallbackState.agentProfiles);
-    const agentRuns = pick('agentRuns', runsRes, fallbackState.agentRuns);
-    const agentSessions = pick('agentSessions', sessionsRes, fallbackState.agentSessions);
-    const mcpServers = pick('mcpServers', mcpRes, fallbackState.mcpServers);
-    const llmConnections = pick('llmConnections', connRes, fallbackState.llmConnections);
-    const syncStatus = pick('syncStatus', syncRes, fallbackState.syncStatus);
-    if (syncRes.status === 'fulfilled' && syncStatus.queryError?.trim()) {
-        failures.push(`syncStatus: ${syncStatus.queryError.trim()}`);
-    }
-    return {
-        patch: { agentProfiles, agentRuns, agentSessions, mcpServers, llmConnections, syncStatus },
-        failures,
-    };
-}

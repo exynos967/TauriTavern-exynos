@@ -1,14 +1,16 @@
-// The frontend layer: runs the built Native Shell frontend in Playwright's pinned headless Chromium and counts
-// the engine work, host traffic and JavaScript allocations each scenario step causes, and the host calls the
-// backend layer replays.
+// The frontend layer: runs the built frontend in Playwright's pinned headless Chromium, embedded through the Web
+// Host, and counts the engine work, host traffic and JavaScript allocations each scenario step causes, and the
+// host calls the backend layer replays.
 import { createServer } from 'node:http';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { CONTENT_TYPES, frontendFile, frontendRoot } from '../helpers/frontend-server.mjs';
+import { frontendRoot } from '../helpers/frontend-content.mjs';
+import { CONTENT_TYPES, frontendFile } from '../helpers/frontend-server.mjs';
 import { pageData } from './dataset.mjs';
 
-const NATIVE_SHELL_ENTRY = '<script type="module" src="/scripts/tauri/ui/native-shell/dist/native-shell.bundle.js"></script>';
+const fixtureFile = fileURLToPath(new URL('../helpers/web-host-fixture.mjs', import.meta.url));
 
 function bootstrap() {
     const data = pageData();
@@ -143,7 +145,96 @@ function bootstrap() {
 </script>
 <script type="application/json" id="perf-data">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>
 <script type="module">
+import { installWebHost } from '/tauri/web-host/install.js';
+import { createWebHostFixture } from '/__perf/web-host-fixture.mjs';
 const data = JSON.parse(document.getElementById('perf-data').textContent);
+const fixture = createWebHostFixture(data.settings, data.theme, data.extensions);
+fixture.chatFiles.set('review-chat', data.chat.map(record => JSON.stringify(record)).join('\\n'));
+fixture.chatFiles.set('ledger-chat', data.ledgerChat.map(record => JSON.stringify(record)).join('\\n'));
+fixture.chatFiles.set('atlas-chat', data.atlasChat.map(record => JSON.stringify(record)).join('\\n'));
+// A reload is the same user's next launch, which finds what the earlier ones wrote.
+const kept = sessionStorage.getItem('perf-host');
+if (kept) fixture.restore(JSON.parse(kept));
+const respond = (body, status = 200) => ({ status, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const cards = {
+    'Review.png': () => JSON.parse(fixture.backend.handle({ method: 'POST', url: '/api/characters/get', headers: {}, body: '{}' }).body),
+    'Ledger.png': () => ({ ...JSON.parse(data.ledgerCard), json_data: data.ledgerCard, avatar: 'Ledger.png',
+        chat_size: 160000, data_size: 2100000, date_added: 2, date_last_chat: 2 }),
+    'Atlas.png': () => ({ ...JSON.parse(data.atlasCard), json_data: data.atlasCard, avatar: 'Atlas.png',
+        chat_size: 790000, data_size: 95000, date_added: 3, date_last_chat: 3 }),
+};
+const chatsOf = { 'Review.png': ['review-chat'], 'Ledger.png': ['ledger-chat'], 'Atlas.png': ['atlas-chat'] };
+// The native host's list entry (tt-domain Character::into_shallow); the full card is read when one opens.
+function shallow(card) {
+    const data = card.data ?? {}, extensions = data.extensions ?? {};
+    const pick = (value, fallback) => String(value ?? '').trim() ? value : fallback ?? '';
+    const talkativeness = card.talkativeness || extensions.talkativeness || 0.5;
+    const fav = Boolean(card.fav) || Boolean(extensions.fav);
+    return {
+        shallow: true, name: pick(card.name, data.name), description: '', personality: '', scenario: '', first_mes: '', mes_example: '',
+        avatar: card.avatar, chat: card.chat, creator: pick(card.creator, data.creator), creator_notes: pick(card.creator_notes, data.creator_notes),
+        character_version: pick(card.character_version, data.character_version), tags: card.tags?.length ? card.tags : data.tags ?? [],
+        create_date: card.create_date, talkativeness, fav, chat_size: card.chat_size, data_size: card.data_size,
+        date_added: card.date_added, date_last_chat: card.date_last_chat, alternate_greetings: [], system_prompt: '',
+        post_history_instructions: '', character_book: null, json_data: null,
+        data: { extensions: { talkativeness, fav, ...('world' in extensions ? { world: extensions.world } : {}) } },
+    };
+}
+function handleCharacters(request) {
+    const body = typeof request.body === 'string' && request.body ? JSON.parse(request.body) : {};
+    switch (\`\${request.method} \${request.url}\`) {
+        case 'POST /api/characters/all': return respond(Object.values(cards).map(card => shallow(card())));
+        case 'POST /api/characters/get':
+            return cards[body.avatar_url] ? respond(cards[body.avatar_url]()) : respond({ error: 'Character not found' }, 404);
+        case 'POST /api/characters/chats': {
+            const owned = chatsOf[body.avatar_url] ?? [];
+            const chats = JSON.parse(fixture.backend.handle(request).body);
+            return respond(chats.filter(chat => owned.includes(chat.file_name.replace(/\\.jsonl$/, ''))));
+        }
+        case 'POST /api/characters/edit':
+        case 'POST /api/characters/merge-attributes': {
+            // The fixture stores one card, Review.
+            const fields = request.body?.kind === 'form' ? Object.fromEntries(request.body.entries) : body;
+            return (fields.avatar_url ?? fields.avatar) === 'Review.png' ? null : respond({ error: 'Only Review is writable' }, 500);
+        }
+        default: return null;
+    }
+}
+// Opens the reply stream that the scenario feeds through __perfReply while it is open. A token arrives 50 ms after
+// it is pushed; during a step that time passes on the step clock, so every token passes the 30 FPS render limit.
+function streamReply() {
+    const encoder = new TextEncoder();
+    return new ReadableStream({
+        start(controller) {
+            const send = data => controller.enqueue(encoder.encode(\`data: \${data}\\n\\n\`));
+            const arrive = delta => setTimeout(() => send(JSON.stringify({ choices: [{ delta, index: 0 }] })), 50);
+            globalThis.__perfReply = {
+                push: content => arrive({ content }),
+                think: reasoning_content => arrive({ reasoning_content }),
+                end() {
+                    send('[DONE]');
+                    controller.close();
+                    globalThis.__perfReply = null;
+                },
+            };
+        },
+    });
+}
+installWebHost({
+    identity: { platform: 'windows', kind: 'desktop' },
+    backend: { handle(request) {
+        const characters = handleCharacters(request);
+        if (characters) return characters;
+        if (request.method === 'POST' && request.url === '/api/worldinfo/get') {
+            return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data.lore) };
+        }
+        if (request.method === 'POST' && request.url === '/api/backends/chat-completions/generate' && JSON.parse(request.body).stream) {
+            return { status: 200, headers: { 'content-type': 'text/event-stream' }, body: streamReply() };
+        }
+        return fixture.backend.handle(request);
+    } },
+    store: fixture.store,
+});
 // Host traffic as the native host sees it: the UTF-8 JSON of every command's arguments and result, with binary
 // data counted by its bytes. The trace records every call in order for the backend replay; strings the host
 // issued (session ids, revisions) become references to the result that issued them, including results that are
@@ -151,7 +242,7 @@ const data = JSON.parse(document.getElementById('perf-data').textContent);
 // result's \`readerId\`, issues one, and only an argument's \`rid\` refers to one.
 globalThis.__perfHost = {
     bytes: 0, recording: true, step: 'app/startup', calls: [], issued: new Map(),
-    keep: () => {},
+    keep: () => sessionStorage.setItem('perf-host', JSON.stringify(fixture.snapshot())),
 };
 const utf8 = new TextEncoder();
 function hostBytes(value) {
@@ -197,6 +288,13 @@ function rememberIssued(issued, index, value, opensResource, at = []) {
         for (const [key, item] of Object.entries(value)) rememberIssued(issued, index, item, opensResource, [...at, key]);
     }
 }
+// The foreground Agent run that agent.perf.mjs drives through __perfAgent: event() appends to its journal,
+// project() sets the timeline projection that journal reads return, and push() sends a live projection update to
+// every open stream. Until the run ends, a forward read from the journal's last event waits for the next one, so the
+// run's event pollers wait instead of polling while the page settles; a read from past the end, as the timeline reads
+// its projection, returns at once.
+// \`runId\` satisfies \`issuedToken\` so backend replay skips every call referencing this un-replayed mock run.
+// Live projection resource ids stay clear of the Web Host's own resource ids.
 const agentRun = {
     runId: 'run_perf_4c1e9a7b2d6f3058', events: [], projection: { foregroundInvocationIds: [], invocations: [], delegationEdges: [] },
     waiting: [], resources: new Map(), lastRid: 1_000_000, ended: false,
@@ -228,641 +326,15 @@ function readAgentRunEvents(dto) {
     if (agentRun.ended || dto.beforeSeq != null || agentRun.events.length !== after) return page();
     return new Promise(resolve => agentRun.waiting.push(() => resolve(page())));
 }
+// Native commands the Web Host lacks, answered as the native host would.
 const { session, messages, runs } = data.assistant;
-const stripPng = value => String(value ?? '').replace(/\.png$/i, '');
-
-function buildCharacters(rawData) {
-    const specs = [
-        ['Review.png', rawData.reviewCard, rawData.chat.length - 1, 1767268800000],
-        ['Ledger.png', rawData.ledgerCard, rawData.ledgerChat.length - 1, 1767355200000],
-        ['Atlas.png', rawData.atlasCard, rawData.atlasChat.length - 1, 1767528000000],
-    ];
-    return specs.map(([avatar, cardJson, chatCount, dateAdded]) => {
-        const parsed = JSON.parse(cardJson);
-        const inner = parsed.data ?? parsed;
-        return {
-            avatar,
-            name: inner.name ?? parsed.name ?? stripPng(avatar),
-            description: inner.description ?? parsed.description ?? '',
-            personality: inner.personality ?? parsed.personality ?? '',
-            scenario: inner.scenario ?? parsed.scenario ?? '',
-            first_mes: inner.first_mes ?? parsed.first_mes ?? '',
-            mes_example: inner.mes_example ?? parsed.mes_example ?? '',
-            tags: Array.isArray(inner.tags) ? inner.tags : [],
-            extensions: inner.extensions ?? parsed.extensions ?? {},
-            chat: parsed.chat ?? \`\${stripPng(avatar).toLowerCase()}-chat\`,
-            chat_count: chatCount > 0 ? 1 : 0,
-            date_added: dateAdded,
-            json_data: cardJson,
-        };
-    });
-}
-
-function buildChatBucket(characterId, fileName, records, workspaceKeys) {
-    const [header = {}, ...rawMessages] = records;
-    const stableChatId = header?.chat_metadata?.integrity || \`\${characterId}/\${fileName}\`;
-    const workspaceKey = workspaceKeys[stableChatId] || \`chat_\${stableChatId}\`;
-    const floors = rawMessages.map((rec, index) => {
-        const content = typeof rec.mes === 'string' ? rec.mes : '';
-        const swipes = Array.isArray(rec.swipes) && rec.swipes.length > 0 ? rec.swipes.slice() : [content];
-        const swipeId = Math.min(Math.max(0, Number(rec.swipe_id ?? 0)), swipes.length - 1);
-        const isSystem = Boolean(rec.is_system);
-        const role = rec.role || (isSystem ? 'system' : (rec.is_user ? 'user' : 'assistant'));
-        const reasoning = typeof rec?.extra?.reasoning === 'string' && rec.extra.reasoning.trim()
-            ? rec.extra.reasoning.trim()
-            : undefined;
-        return {
-            id: \`\${stableChatId}:floor-\${index}\`,
-            messageId: index,
-            role,
-            name: rec.name || (role === 'user' ? 'User' : characterId),
-            content,
-            ...(reasoning ? { reasoning } : {}),
-            swipes,
-            swipeId,
-            swipeStateIds: swipes.map(() => null),
-            swipeReasonings: swipes.map((_, idx) => (idx === swipeId ? (reasoning ?? null) : null)),
-            sendDate: rec.send_date || '2026-01-01T12:00:00Z',
-            isSystem,
-            stateId: null,
-        };
-    });
-    return { characterId, fileName, stableChatId, workspaceKey, chatRevision: 1, floors, nextFloorSeq: floors.length };
-}
-
-const characters = buildCharacters(data);
-const chatBuckets = new Map([
-    ['Review/review-chat.jsonl', buildChatBucket('Review', 'review-chat.jsonl', data.chat, data.workspaceKeys)],
-    ['Ledger/ledger-chat.jsonl', buildChatBucket('Ledger', 'ledger-chat.jsonl', data.ledgerChat, data.workspaceKeys)],
-    ['Atlas/atlas-chat.jsonl', buildChatBucket('Atlas', 'atlas-chat.jsonl', data.atlasChat, data.workspaceKeys)],
-]);
-const normalizeFileName = name => (String(name || '').endsWith('.jsonl') ? String(name) : \`\${name}.jsonl\`);
-const findBucket = (characterId, fileName) => {
-    const stem = stripPng(characterId);
-    const key = \`\${stem}/\${normalizeFileName(fileName)}\`;
-    return chatBuckets.get(key) ?? null;
-};
-const findBucketFromContext = ctx => {
-    if (ctx?.chatRef?.kind === 'character') {
-        const hit = findBucket(ctx.chatRef.characterId, ctx.chatRef.fileName);
-        if (hit) return hit;
-    }
-    if (ctx?.stableChatId) {
-        for (const bucket of chatBuckets.values()) {
-            if (bucket.stableChatId === ctx.stableChatId) return bucket;
-        }
-    }
-    return null;
-};
-
-const worldBooks = new Map();
-{
-    const loreEntries = Object.values(data.lore.entries).map(entry => ({
-        bookName: 'Review lore',
-        entryKey: String(entry.uid),
-        uid: entry.uid,
-        displayOrder: entry.displayIndex ?? entry.uid,
-        comment: entry.comment ?? '',
-        content: entry.content ?? '',
-        contentSha256: '',
-        tokenCount: Math.max(1, Math.ceil((entry.content ?? '').length / 3.5)),
-        l0Line: (entry.comment || entry.key?.[0] || String(entry.uid)).slice(0, 80),
-        l1Card: (entry.content ?? '').slice(0, 140),
-        l1Source: 'auto',
-        l1ContentSha256: '',
-        disabled: Boolean(entry.disable),
-        constant: Boolean(entry.constant),
-        vectorized: false,
-        selective: Boolean(entry.selective),
-        selectiveLogic: 'AndAny',
-        keys: Array.isArray(entry.key) ? entry.key.slice() : [],
-        keysText: Array.isArray(entry.key) ? entry.key.join(', ') : '',
-        secondaryKeys: Array.isArray(entry.keysecondary) ? entry.keysecondary.slice() : [],
-        position: entry.position ?? 0,
-        depth: 4,
-        role: 0,
-        outletName: '',
-        probability: entry.probability ?? 100,
-        useProbability: entry.useProbability !== false,
-        ignoreBudget: false,
-        excludeRecursion: false,
-        preventRecursion: false,
-        delayUntilRecursion: 0,
-        inclusionGroup: '',
-        groupOverride: false,
-        groupWeight: 100,
-        triggers: [],
-        decorators: [],
-        matchSourcesMask: 0,
-        extraRawJson: '{}',
-        updatedAtMs: 1767225600000,
-    }));
-    worldBooks.set('Review lore', {
-        name: 'Review lore',
-        displayName: 'Review lore',
-        revision: 1,
-        updatedAtMs: 1767225600000,
-        entries: loreEntries,
-    });
-}
-
-const presetsByType = {
-    openai: new Map(Object.entries(data.presets).map(([name, body]) => [name, structuredClone(body)])),
-};
-const branchStatesByWorkspace = new Map();
-const globalVariables = {};
-const scopeVariables = new Map();
-const mcpServers = data.mcpServers.map(item => ({
-    id: item.id,
-    displayName: item.displayName,
-    endpoint: item.endpoint,
-    state: item.state,
-    toolPermissions: {},
-    discoveredToolCount: 0,
-}));
-const llmConnections = data.llmConnections.map(item => ({
-    id: item.id,
-    displayName: item.displayName,
-    description: item.description ?? '',
-    chatCompletionSource: item.provider?.chatCompletionSource ?? 'custom',
-    customApiFormat: item.provider?.customApiFormat ?? null,
-}));
-const agentSessions = [{ ...structuredClone(session), messageCount: messages.length }];
-const agentRuns = runs.map(({ run }) => ({
-    runId: run.id,
-    profileId: run.profileId,
-    status: run.status,
-    createdAt: run.createdAt,
-    generationType: 'session',
-    summary: \`session · \${run.status}\`,
-}));
-let tauritavernSettings = {
-    perf_profile: 'auto',
-    chat_virtualization_enabled: true,
-    cold_swipes_enabled: true,
-    codemirror_editor_enabled: true,
-    generation_notifications_enabled: true,
-    allow_keys_exposure: false,
-};
-
-const activeStreams = new Map();
-globalThis.__perfReply = null;
-function openPerfStream(streamId) {
-    const stream = {
-        streamId,
-        events: [],
-        seq: 0,
-        ended: false,
-        waiters: [],
-        wake() {
-            for (const resolve of this.waiters.splice(0)) resolve();
-        },
-        emitChunk(delta) {
-            if (this.ended) return;
-            this.seq += 1;
-            this.events.push({ seq: this.seq, type: 'chunk', data: \`data: \${JSON.stringify({ choices: [{ delta }] })}\` });
-            this.wake();
-        },
-        finish() {
-            if (this.ended) return;
-            this.ended = true;
-            this.seq += 1;
-            this.events.push({ seq: this.seq, type: 'done' });
-            this.wake();
-        },
-    };
-    activeStreams.set(streamId, stream);
-    globalThis.__perfReply = {
-        streamId,
-        push: text => stream.emitChunk({ content: text }),
-        think: text => stream.emitChunk({ reasoning_content: text }),
-        end: () => stream.finish(),
-    };
-    return stream;
-}
-
-function resolveScopeKey(ctx, option) {
-    const scope = option?.scope ?? 'chat';
-    if (scope === 'global') return 'global';
-    if (scope === 'preset') return \`preset:\${ctx?.presetName ?? ''}\`;
-    if (scope === 'character') return \`character:\${stripPng(ctx?.characterId ?? ctx?.characterName ?? '')}\`;
-    if (scope === 'chat') return \`chat:\${ctx?.stableChatId ?? ''}\`;
-    if (scope === 'message') return \`message:\${ctx?.stableChatId ?? ''}:\${option?.messageId ?? ctx?.messageId ?? 0}:\${option?.swipeId ?? ctx?.swipeId ?? 0}\`;
-    if (scope === 'script') return \`script:\${option?.scriptScopeKind ?? 'global'}:\${option?.scriptOwnerId ?? ''}:\${option?.scriptId ?? ''}\`;
-    return \`extension:\${option?.extensionId ?? ''}\`;
-}
-
-function getVarBucket(ctx, option) {
-    const scope = option?.scope ?? 'chat';
-    const scopeKey = resolveScopeKey(ctx, option);
-    if (scope === 'global') return { scope, scopeKey, revision: 1, variables: globalVariables, stateId: null };
-    if (!scopeVariables.has(scopeKey)) {
-        scopeVariables.set(scopeKey, { scope, scopeKey, revision: 0, variables: {}, stateId: null });
-    }
-    return scopeVariables.get(scopeKey);
-}
-
-function serializeSettingsPayload() {
-    const names = [...presetsByType.openai.keys()];
-    const values = names.map(name => JSON.stringify(presetsByType.openai.get(name)));
-    return {
-        ...data.settings,
-        openai_setting_names: names,
-        openai_settings: values,
-    };
-}
-
-function buildProvenance(dto) {
-    const bucket = findBucketFromContext(dto);
-    const historyTokens = bucket ? bucket.floors.reduce((sum, floor) => sum + Math.max(1, Math.ceil(floor.content.length / 4)), 0) : 0;
-    const pieces = [
-        { label: \`Preset · \${dto?.presetName || 'Default'}\`, segment: 'static_prefix', sourceKind: 'preset', tokens: 240, preview: 'System prompt prefix' },
-        { label: \`Character · \${dto?.activeCharacterName || dto?.characterId || 'Review'}\`, segment: 'static_prefix', sourceKind: 'character', tokens: 120, preview: 'Character definition' },
-        { label: \`Chat History (\${bucket?.floors.length ?? 0} floors)\`, segment: 'history', sourceKind: 'chat', tokens: historyTokens, preview: 'Active conversation history' },
-        { label: 'WorldInfo · Review lore', segment: 'ephemeral_tail', sourceKind: 'worldinfo_l1', tokens: 96, preview: 'Matched world info entries' },
-    ];
-    return { totalTokens: pieces.reduce((sum, item) => sum + item.tokens, 0), pieces };
-}
-
-const nativeHandlers = {
-    wait_for_backend_ready: () => null,
-    get_window_snapshot: () => null,
-    set_window_backdrop: () => null,
-    register_agent_extension_tool: () => null,
-    unregister_agent_extension_tool: () => true,
-    set_agent_extension_tool_enabled: () => null,
-    resolve_agent_extension_tool_call: () => true,
-    check_for_update: ({ channel }) => ({ has_update: false, current_version: '2.5.1', channel, release_token: null, latest_release: null }),
+const nativeOnly = {
+    // A user on the latest release.
+    check_for_update: ({ channel }) => ({ has_update: false, current_version: '2.3.0', channel, release_token: null, latest_release: null }),
     count_openai_tokens_batch: ({ dto }) => ({ token_counts: dto.requests.map(request => Math.ceil(JSON.stringify(request.messages).length / 4)), fallback: false }),
-    get_all_characters: () => characters,
-    list_chat_summaries({ characterFilter }) {
-        const stem = stripPng(characterFilter || '');
-        const rows = [];
-        for (const bucket of chatBuckets.values()) {
-            if (stem && bucket.characterId !== stem) continue;
-            const last = bucket.floors.at(-1);
-            rows.push({
-                file_name: bucket.fileName,
-                chat_id: bucket.stableChatId,
-                preview: (last?.content ?? '').slice(0, 120),
-                message_count: bucket.floors.length,
-                date: 1767268800000,
-            });
-        }
-        return rows;
-    },
-    read_chat_tail_window({ target, maxLines = 200, allowNotFound = false }) {
-        const bucket = findBucket(target?.characterId, target?.fileName);
-        if (!bucket) {
-            if (!allowNotFound) throw new Error(\`Chat not found: \${target?.characterId}/\${target?.fileName}\`);
-            return {
-                fileName: target?.fileName ?? '',
-                stableChatId: \`\${target?.characterId ?? ''}/\${target?.fileName ?? ''}\`,
-                workspaceKey: 'chat_empty_00000000',
-                chatRevision: 0,
-                totalMessages: 0,
-                startIndex: 0,
-                hasMoreBefore: false,
-                activeStateId: null,
-                messages: [],
-            };
-        }
-        const totalMessages = bucket.floors.length;
-        const startIndex = Math.max(0, totalMessages - maxLines);
-        return {
-            fileName: bucket.fileName,
-            stableChatId: bucket.stableChatId,
-            workspaceKey: bucket.workspaceKey,
-            chatRevision: bucket.chatRevision,
-            totalMessages,
-            startIndex,
-            hasMoreBefore: startIndex > 0,
-            activeStateId: null,
-            messages: bucket.floors.slice(startIndex),
-        };
-    },
-    create_character_chat({ dto }) {
-        const stem = stripPng(dto.characterId);
-        const fileName = normalizeFileName(dto.fileName);
-        const stableChatId = \`perf-chat-\${stem.toLowerCase()}-\${chatBuckets.size + 1}\`;
-        const workspaceKey = \`chat_perf_\${String(chatBuckets.size + 1).padStart(10, '0')}\`;
-        const floors = dto.firstMes ? [{
-            id: \`\${stableChatId}:floor-0\`, messageId: 0, role: 'assistant', name: dto.characterName || stem,
-            content: dto.firstMes, swipes: [dto.firstMes], swipeId: 0, swipeStateIds: [null], swipeReasonings: [null],
-            sendDate: '2026-01-01 12:00', isSystem: false, stateId: null,
-        }] : [];
-        chatBuckets.set(\`\${stem}/\${fileName}\`, { characterId: stem, fileName, stableChatId, workspaceKey, chatRevision: 1, floors, nextFloorSeq: floors.length });
-        return { fileName, stableChatId, workspaceKey, messageCount: floors.length };
-    },
-    fork_character_chat_branch({ dto }) {
-        const source = findBucket(dto.characterId, dto.sourceFileName);
-        if (!source) throw new Error(\`Source chat not found: \${dto.characterId}/\${dto.sourceFileName}\`);
-        const fileName = normalizeFileName(dto.targetFileName);
-        const stableChatId = \`perf-fork-\${chatBuckets.size + 1}\`;
-        const workspaceKey = \`chat_fork_\${String(chatBuckets.size + 1).padStart(10, '0')}\`;
-        const floors = structuredClone(source.floors.slice(0, dto.upToMessageIndex + 1));
-        chatBuckets.set(\`\${source.characterId}/\${fileName}\`, { characterId: source.characterId, fileName, stableChatId, workspaceKey, chatRevision: 1, floors, nextFloorSeq: floors.length });
-        return { fileName, stableChatId, workspaceKey, messageCount: floors.length, activeStateId: null, forkedStateCount: 0 };
-    },
-    start_compiled_chat_completion_stream({ streamId, dto }) {
-        openPerfStream(streamId);
-        return {
-            streamId,
-            effectiveStateId: null,
-            nextVariables: {},
-            committedScopes: [],
-            provenance: buildProvenance(dto),
-        };
-    },
-    read_generation_stream({ streamId, afterSeq = 0 }) {
-        const stream = activeStreams.get(streamId);
-        if (!stream) return { status: 'done', events: [] };
-        const readPending = () => {
-            const events = stream.events.filter(event => event.seq > afterSeq);
-            return { status: stream.ended ? 'done' : 'running', events };
-        };
-        const immediate = readPending();
-        if (immediate.events.length > 0 || stream.ended) return immediate;
-        return new Promise(resolve => stream.waiters.push(() => resolve(readPending())));
-    },
-    close_generation_stream({ streamId }) {
-        const stream = activeStreams.get(streamId);
-        if (stream) {
-            stream.ended = true;
-            stream.wake();
-            activeStreams.delete(streamId);
-        }
-        if (globalThis.__perfReply?.streamId === streamId) globalThis.__perfReply = null;
-        return true;
-    },
-    cancel_generation({ requestId }) {
-        const stream = activeStreams.get(requestId);
-        if (stream) {
-            stream.ended = true;
-            stream.wake();
-            activeStreams.delete(requestId);
-        }
-        return true;
-    },
-    commit_native_generation_message({ dto }) {
-        const bucket = findBucket(dto.characterId, dto.fileName);
-        if (!bucket) throw new Error(\`Chat not found for commit: \${dto.characterId}/\${dto.fileName}\`);
-        const reasoning = typeof dto.reasoning === 'string' && dto.reasoning.trim() ? dto.reasoning.trim() : undefined;
-        let messageId = bucket.floors.length;
-        let swipeId = 0;
-        if (dto.mode === 'chat') {
-            bucket.floors.push({
-                id: \`\${bucket.stableChatId}:floor-\${bucket.nextFloorSeq++}\`,
-                messageId,
-                role: 'assistant',
-                name: dto.name || bucket.characterId,
-                content: dto.content,
-                ...(reasoning ? { reasoning } : {}),
-                swipes: [dto.content],
-                swipeId: 0,
-                swipeStateIds: [dto.stateId ?? null],
-                swipeReasonings: [reasoning ?? null],
-                sendDate: dto.sendDate || '2026-01-01 12:00',
-                isSystem: false,
-                stateId: dto.stateId ?? null,
-            });
-        } else {
-            messageId = dto.targetMessageId ?? (bucket.floors.length - 1);
-            const floor = bucket.floors[messageId];
-            if (!floor) throw new Error(\`Floor not found: \${messageId}\`);
-            if (dto.mode === 'continue') {
-                floor.content += dto.content;
-                floor.swipes[floor.swipeId] = floor.content;
-                swipeId = floor.swipeId;
-            } else {
-                floor.swipes.push(dto.content);
-                swipeId = floor.swipes.length - 1;
-                floor.swipeId = swipeId;
-                floor.content = dto.content;
-                floor.swipeStateIds.push(dto.stateId ?? null);
-                floor.swipeReasonings.push(reasoning ?? null);
-            }
-            if (reasoning) floor.reasoning = reasoning;
-        }
-        bucket.chatRevision += 1;
-        return { messageId, swipeId, stateId: dto.stateId ?? null, nextVariables: {}, committedScopes: [] };
-    },
-    chat_state_handle({ request }) {
-        if (request?.action === 'list_states') return branchStatesByWorkspace.get(request.workspaceKey) ?? [];
-        if (request?.action === 'commit_state') {
-            const list = branchStatesByWorkspace.get(request.workspaceKey) ?? [];
-            const node = {
-                stateId: \`st_perf_\${list.length + 1}\`,
-                parentStateId: request.parentStateId ?? null,
-                runId: request.runId ?? null,
-                createdAtMs: 1767225600000,
-                variables: request.variables ?? {},
-                sceneWorkingSet: request.sceneWorkingSet ?? {},
-            };
-            list.push(node);
-            branchStatesByWorkspace.set(request.workspaceKey, list);
-            return node;
-        }
-        if (request?.action === 'get_global_variables') return globalVariables;
-        if (request?.action === 'set_global_variables') {
-            for (const key of Object.keys(globalVariables)) delete globalVariables[key];
-            Object.assign(globalVariables, request.variables ?? {});
-            return globalVariables;
-        }
-        throw new Error(\`Unsupported perf chat_state_handle action: \${request?.action}\`);
-    },
-    tavern_helper_handle({ request }) {
-        const action = request?.action;
-        if (action === 'get_variables') return getVarBucket(request.context, request.option);
-        if (action === 'replace_variables') {
-            const bucket = getVarBucket(request.context, request.option);
-            bucket.variables = structuredClone(request.variables ?? {});
-            bucket.revision += 1;
-            return bucket;
-        }
-        if (action === 'insert_or_assign_variables') {
-            const bucket = getVarBucket(request.context, request.option);
-            Object.assign(bucket.variables, structuredClone(request.variables ?? {}));
-            bucket.revision += 1;
-            return bucket;
-        }
-        if (action === 'delete_variable') {
-            const bucket = getVarBucket(request.context, request.option);
-            delete bucket.variables[request.path];
-            bucket.revision += 1;
-            return bucket;
-        }
-        if (action === 'list_active_scripts' || action === 'list_scope_scripts') return [];
-        if (action === 'create_chat_messages') {
-            const bucket = findBucketFromContext(request.context);
-            if (!bucket) throw new Error('Chat not found for create_chat_messages');
-            const created = [];
-            for (const item of request.messages ?? []) {
-                const messageId = bucket.floors.length;
-                const role = item.role || 'user';
-                const floor = {
-                    id: \`\${bucket.stableChatId}:floor-\${bucket.nextFloorSeq++}\`,
-                    messageId,
-                    role,
-                    name: item.name || (role === 'user' ? 'User' : bucket.characterId),
-                    content: item.message ?? '',
-                    swipes: [item.message ?? ''],
-                    swipeId: 0,
-                    swipeStateIds: [null],
-                    swipeReasonings: [null],
-                    sendDate: '2026-01-01 12:00',
-                    isSystem: role === 'system',
-                    stateId: null,
-                };
-                bucket.floors.push(floor);
-                created.push({ messageId, role, name: floor.name, message: floor.content });
-            }
-            bucket.chatRevision += 1;
-            return created;
-        }
-        if (action === 'set_chat_messages') {
-            const bucket = findBucketFromContext(request.context);
-            if (!bucket) throw new Error('Chat not found for set_chat_messages');
-            const updated = [];
-            for (const patch of request.messages ?? []) {
-                const floor = bucket.floors[patch.messageId];
-                if (!floor) continue;
-                if (typeof patch.message === 'string') floor.content = patch.message;
-                if (Array.isArray(patch.swipes)) floor.swipes = patch.swipes.slice();
-                if (typeof patch.swipeId === 'number') floor.swipeId = patch.swipeId;
-                updated.push({ messageId: floor.messageId, message: floor.content });
-            }
-            bucket.chatRevision += 1;
-            return updated;
-        }
-        if (action === 'delete_chat_messages') {
-            const bucket = findBucketFromContext(request.context);
-            if (!bucket) return { deleted: 0 };
-            const ids = new Set(request.ids ?? []);
-            const before = bucket.floors.length;
-            bucket.floors = bucket.floors.filter(f => !ids.has(f.messageId)).map((f, idx) => ({ ...f, messageId: idx }));
-            bucket.chatRevision += 1;
-            return { deleted: before - bucket.floors.length };
-        }
-        if (action === 'get_chat_messages') {
-            const bucket = findBucketFromContext(request.context);
-            return bucket ? bucket.floors.map(f => ({ messageId: f.messageId, role: f.role, name: f.name, message: f.content })) : [];
-        }
-        if (action === 'get_last_message_id') {
-            const bucket = findBucketFromContext(request.context);
-            return { lastMessageId: bucket ? bucket.floors.length - 1 : -1 };
-        }
-        if (action === 'get_tavern_regexes') return [];
-        if (action === 'format_as_tavern_regexed_string') return { text: request.request?.text ?? '' };
-        if (action === 'substitute_params') {
-            const text = String(request.text ?? '')
-                .replaceAll('{{char}}', request.context?.characterName ?? 'Review')
-                .replaceAll('{{user}}', request.context?.userName ?? 'User');
-            return { text };
-        }
-        if (action === 'trigger_slash') {
-            return { pipe: String(request.command ?? ''), echoes: [String(request.command ?? '')], mutatedChat: false, mutatedVariables: false, mutatedWorldInfo: false, triggerRequested: false };
-        }
-        if (action === 'stop_generation_by_id' || action === 'stop_all_generation') return { stoppedIds: [] };
-        throw new Error(\`Unsupported perf tavern_helper_handle action: \${action}\`);
-    },
-    world_info_engine_handle({ request }) {
-        const action = request?.action;
-        if (action === 'list_books') {
-            return [...worldBooks.values()].map(book => ({
-                name: book.name, displayName: book.displayName, entryCount: book.entries.length,
-                revision: book.revision, updatedAtMs: book.updatedAtMs,
-            }));
-        }
-        if (action === 'list_entries') return worldBooks.get(request.bookName)?.entries ?? [];
-        if (action === 'get_entry') return worldBooks.get(request.bookName)?.entries.find(e => e.uid === request.uid) ?? null;
-        if (action === 'upsert_entry') {
-            const book = worldBooks.get(request.bookName);
-            if (!book) throw new Error(\`World book not found: \${request.bookName}\`);
-            const saved = structuredClone(request.entry);
-            const idx = book.entries.findIndex(e => e.uid === saved.uid);
-            if (idx >= 0) book.entries[idx] = saved;
-            else book.entries.push(saved);
-            book.revision += 1;
-            return saved;
-        }
-        if (action === 'delete_entries') {
-            const book = worldBooks.get(request.bookName);
-            if (!book) return 0;
-            const ids = new Set(request.uids ?? []);
-            const before = book.entries.length;
-            book.entries = book.entries.filter(e => !ids.has(e.uid));
-            book.revision += 1;
-            return before - book.entries.length;
-        }
-        if (action === 'search') {
-            const needle = String(request.query ?? '').trim().toLowerCase();
-            const targetBooks = Array.isArray(request.books) && request.books.length > 0 ? request.books : [...worldBooks.keys()];
-            const hits = [];
-            for (const bookName of targetBooks) {
-                const book = worldBooks.get(bookName);
-                if (!book) continue;
-                for (const entry of book.entries) {
-                    if (entry.disabled) continue;
-                    const hay = \`\${entry.comment} \${entry.keys.join(' ')} \${entry.content}\`.toLowerCase();
-                    if (!needle || hay.includes(needle)) {
-                        hits.push({
-                            ref: \`worldinfo:\${bookName}#\${entry.uid}\`,
-                            book: bookName,
-                            uid: entry.uid,
-                            comment: entry.comment,
-                            keys: entry.keys,
-                            score: entry.comment.toLowerCase().includes(needle) ? 0.95 : 0.75,
-                            sources: ['keyword', 'fts5'],
-                            l1Card: entry.l1Card,
-                            tokenCount: entry.tokenCount,
-                        });
-                    }
-                }
-            }
-            return hits.slice(0, request.topK ?? 12);
-        }
-        if (action === 'sync_book_graph' || action === 'sync_book_vectors') return { synced: true };
-        throw new Error(\`Unsupported perf world_info_engine_handle action: \${action}\`);
-    },
-    get_sillytavern_settings: () => serializeSettingsPayload(),
-    save_preset({ dto }) {
-        const parsed = typeof dto.preset_json === 'string' ? JSON.parse(dto.preset_json) : dto.preset_json;
-        presetsByType.openai.set(dto.name, parsed);
-        return { name: dto.name };
-    },
-    delete_preset({ dto }) {
-        presetsByType.openai.delete(dto.name);
-        return null;
-    },
-    prompt_template_handle({ request }) {
-        if (request?.action === 'preview_template') {
-            const tpl = String(request.request?.template ?? '');
-            const charName = request.request?.characterName || 'Review';
-            const rendered = tpl
-                .replaceAll('{{char}}', charName)
-                .replaceAll('{{user}}', 'User')
-                .replace(/<%[=-]?[\s\S]*?%>/g, 'steady');
-            return { rendered, durationMs: 1, errors: [], injects: [], mutations: [] };
-        }
-        throw new Error(\`Unsupported perf prompt_template_handle action: \${request?.action}\`);
-    },
-    compile_chat_context_preview({ dto }) {
-        const provenance = buildProvenance(dto);
-        return {
-            requestReadable: provenance.pieces.map(p => \`[\${p.segment}] \${p.label} (\${p.tokens} tok)\`).join('\\n'),
-            view: { request: { messages: [] } },
-            provenance: { ...provenance, templateTrace: { errors: [], mutations: [] }, worldInfoTrace: { diagnostics: [] } },
-        };
-    },
     agent_session_handle({ request }) {
         if (request?.action === 'load_profile') return { profile: null };
-        if (request?.action === 'list') return { sessions: agentSessions, activeRuns: [] };
-        if (request?.action === 'create') {
-            const created = { id: \`session_perf_new_\${agentSessions.length + 1}\`, createdAt: '2026-01-03T12:20:00Z', title: 'Perf Session', lastUsedAt: '2026-01-03T12:20:00Z', messageCount: 0 };
-            agentSessions.unshift(created);
-            return { session: created };
-        }
+        if (request?.action === 'list') return { sessions: [session], activeRuns: [] };
         if (request?.action === 'read') {
             const dto = request.dto;
             const limit = dto.limit ?? 50;
@@ -870,19 +342,16 @@ const nativeHandlers = {
             const more = page.length > limit;
             return { session, messages: more ? page.slice(1) : page, lastSeq: messages.length, nextBeforeSeq: more ? page[1].seq : null, activeRun: null };
         }
-        throw new Error(\`Unsupported perf agent_session_handle action: \${request?.action}\`);
+        return webHostInvoke('agent_session_handle', { request });
     },
     agent_profile_handle({ request }) {
-        if (request?.action === 'list_profiles') return { profiles: data.agentProfiles, issues: [] };
+        // The catalog only fills the assistant's settings view.
         if (request?.action === 'list_tools') return { tools: [], diagnostics: [] };
+        // The run reads its profile for the model it binds; the default profile uses the current connection.
         if (request?.action === 'load_profile') return { profile: { id: request.dto.profileId } };
-        throw new Error(\`Unsupported perf agent_profile_handle action: \${request?.action}\`);
+        return webHostInvoke('agent_profile_handle', { request });
     },
     agent_run_handle({ request }) {
-        if (request?.action === 'list_runs') {
-            const limit = request.dto?.limit ?? 25;
-            return { runs: agentRuns.slice(0, limit) };
-        }
         if (request?.action === 'read_events') {
             const dto = request.dto;
             if (dto.runId === agentRun.runId) return readAgentRunEvents(dto);
@@ -896,34 +365,7 @@ const nativeHandlers = {
             return { runId: agentRun.runId, workspaceId: 'workspace_perf', stableChatId: dto.stableChatId, generationType: dto.generationType, status: 'running' };
         }
         if (request?.action === 'finish_run_presentation') return null;
-        throw new Error(\`Unsupported perf agent_run_handle action: \${request?.action}\`);
-    },
-    mcp_handle({ request }) {
-        if (request?.action === 'list_servers') return { servers: mcpServers, issues: [] };
-        if (request?.action === 'set_server_state') {
-            const target = mcpServers.find(s => s.id === request.dto?.registrationId);
-            if (!target) throw new Error(\`MCP server not found: \${request.dto?.registrationId}\`);
-            target.state = request.dto.state;
-            return target;
-        }
-        throw new Error(\`Unsupported perf mcp_handle action: \${request?.action}\`);
-    },
-    llm_connection_handle({ request }) {
-        if (request?.action === 'list') return { connections: llmConnections };
-        throw new Error(\`Unsupported perf llm_connection_handle action: \${request?.action}\`);
-    },
-    sync_handle({ request }) {
-        if (request?.action === 'lan_get_status') {
-            return { running: false, device_name: 'TauriTavern Perf', address: '127.0.0.1', port: 18443, sync_mode: 'manual' };
-        }
-        if (request?.action === 'lan_list_devices') return [];
-        if (request?.action === 'tt_list_servers') return [];
-        throw new Error(\`Unsupported perf sync_handle action: \${request?.action}\`);
-    },
-    get_tauritavern_settings: () => tauritavernSettings,
-    update_tauritavern_settings({ dto }) {
-        tauritavernSettings = { ...tauritavernSettings, ...dto };
-        return tauritavernSettings;
+        return webHostInvoke('agent_run_handle', { request });
     },
     open_agent_run_live_projection() {
         const rid = ++agentRun.lastRid;
@@ -944,40 +386,26 @@ const nativeHandlers = {
     },
     'plugin:resources|close'(args) {
         const resource = agentRun.resources.get(args.rid);
-        if (!resource) return null;
+        if (!resource) return webHostInvoke('plugin:resources|close', args);
         agentRun.resources.delete(args.rid);
         resource.close?.();
         return null;
     },
 };
-
-class PerfChannel {
-    constructor(onmessage) {
-        this.onmessage = typeof onmessage === 'function' ? onmessage : () => {};
-    }
-    toJSON() {
-        return { __perfChannel: true };
-    }
-}
-
-const rawInvoke = async (command, args = {}) => {
-    if (!Object.hasOwn(nativeHandlers, command)) {
-        throw new Error(\`Unhandled perf host command: \${command}\`);
-    }
-    const result = await nativeHandlers[command](args);
-    return result instanceof Uint8Array ? result.slice() : structuredClone(result);
-};
-
-const recordedInvoke = async (command, args, options) => {
+const webHostInvoke = window.__TAURI__.core.invoke;
+const invoke = async (command, args, options) => Object.hasOwn(nativeOnly, command)
+    ? structuredClone(await nativeOnly[command](args))
+    : webHostInvoke(command, args, options);
+window.__TAURI__.core.invoke = async (command, args, options) => {
     const host = globalThis.__perfHost;
     globalThis.__perfPage.noteActivity();
-    if (!host.recording) return rawInvoke(command, args);
+    if (!host.recording) return invoke(command, args, options);
     host.bytes += hostBytes(args);
     const index = host.calls.length;
     host.calls.push({ step: host.step, command, args: traced(args, host.issued), headers: traced(options?.headers, host.issued) });
     let result;
     try {
-        result = await rawInvoke(command, args);
+        result = await invoke(command, args, options);
     } catch (error) {
         host.calls[index].rejected = error instanceof Error ? error.message : JSON.stringify(error);
         throw error;
@@ -985,32 +413,6 @@ const recordedInvoke = async (command, args, options) => {
     host.bytes += hostBytes(result);
     rememberIssued(host.issued, index, parsedResult(result), command.startsWith('open_'));
     return result;
-};
-
-let callbackSeq = 0;
-window.__TAURI__ = {
-    core: {
-        invoke: recordedInvoke,
-        Channel: PerfChannel,
-        convertFileSrc: filePath => String(filePath ?? ''),
-    },
-    event: {
-        listen: async () => () => {},
-    },
-    window: {
-        getCurrentWindow: () => ({ label: 'main', listen: async () => () => {} }),
-    },
-};
-window.__TAURI_INTERNALS__ = {
-    invoke: recordedInvoke,
-    transformCallback: () => ++callbackSeq,
-    metadata: {
-        currentWindow: { label: 'main' },
-        currentWebview: { label: 'main', windowLabel: 'main' },
-    },
-};
-window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
-    unregisterListener: () => {},
 };
 </script>`;
 }
@@ -1020,14 +422,12 @@ const USER_DATA = /^\/(?:thumbnail$|backgrounds\/|css\/user\.css$)/;
 const EMPTY_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
 
 async function serve() {
-    const rawIndex = await readFile(path.join(frontendRoot, 'index.html'), 'utf8');
-    const index = rawIndex.includes(NATIVE_SHELL_ENTRY)
-        ? rawIndex.replace(NATIVE_SHELL_ENTRY, `${bootstrap()}\n${NATIVE_SHELL_ENTRY}`)
-        : rawIndex.replace('</head>', `${bootstrap()}\n</head>`);
+    const index = (await readFile(path.join(frontendRoot, 'index.html'), 'utf8'))
+        .replace('<script type="module" src="init.js"></script>', `${bootstrap()}\n<script type="module" src="init.js"></script>`);
     async function resource(pathname) {
         if (pathname === '/') return { type: 'text/html', body: index };
         if (USER_DATA.test(pathname)) return pathname.endsWith('.css') ? { type: 'text/css', body: '' } : { type: 'image/png', body: EMPTY_PNG };
-        const file = frontendFile(pathname);
+        const file = pathname === '/__perf/web-host-fixture.mjs' ? fixtureFile : frontendFile(pathname);
         if (!file) throw new Error(`No frontend file at ${pathname}`);
         return { type: CONTENT_TYPES[path.extname(file)] ?? 'application/octet-stream', body: await readFile(file) };
     }
@@ -1131,8 +531,7 @@ async function openFrontend({ allocations = false } = {}) {
     // time never decides whether work lands before or after a frame.
     const harnessFrames = process.platform === 'linux';
     if (harnessFrames) args.push('--deterministic-mode');
-    const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
-    const browser = await chromium.launch({ executablePath, args });
+    const browser = await chromium.launch({ args });
     // The page takes its language and time zone from the machine otherwise, and the UI translates and formats
     // dates by them.
     const page = await browser.newPage({
@@ -1307,7 +706,7 @@ async function openFrontend({ allocations = false } = {}) {
                 const { url } = frames.get(id);
                 if (url) {
                     const { pathname } = new URL(url);
-                    return pathname === '/' || pathname.startsWith('/__perf/');
+                    return pathname === '/' || pathname.startsWith('/tauri/web-host/') || pathname.startsWith('/__perf/');
                 }
             }
             return false;
@@ -1346,19 +745,9 @@ async function openFrontend({ allocations = false } = {}) {
 
     async function launch(load) {
         await load();
-        await page.waitForFunction(() => {
-            if (document.querySelector('.tt-ns-boot-splash') !== null) return false;
-            if (document.querySelector('nav[aria-label="Primary Workspace Navigation"]') === null) return false;
-            if (document.querySelector('[aria-label="Chat workspace"]') === null) return false;
-            const sidebar = document.querySelector('aside[aria-label="Character and Chat Library"]');
-            if (!sidebar || sidebar.querySelectorAll('button.tt-ns-list-item-btn').length === 0) return false;
-            const stream = document.querySelector('[aria-label="Chat message stream"]');
-            if (!stream || stream.querySelectorAll('[data-tt-floor-index]').length === 0) return false;
-            if (document.querySelector('.tt-ns-error-bar, .tt-ns-warning-bar') !== null) return false;
-            const modePill = [...document.querySelectorAll('.tt-ns-topbar-right .tt-ns-pill')]
-                .find(el => el.textContent?.trim() === 'Native IPC');
-            return Boolean(modePill);
-        }, null, { polling: 100 });
+        // The fixture's character opens its chat, review-chat, once startup has finished.
+        await page.waitForFunction(() => globalThis.__TAURITAVERN_STARTUP_STAGE__ === 'full'
+            && globalThis.SillyTavern?.getContext().chatId === 'review-chat', null, { polling: 100 });
         // The engine hit-tests a known pointer whenever layout changes, and some platforms start with one, so
         // the pointer starts at a fixed point.
         await page.mouse.move(1, 1);

@@ -437,11 +437,9 @@ test('drops stale context_sync snapshots and keeps committed mutations successfu
     };
     bridge.getContextSnapshot = () => {
         snapshotCall += 1;
-        if (snapshotCall === 1) {
-            // Hold the initial handshake snapshot pending so a subsequent mutation's snapshot races ahead.
-            return new Promise((resolve) => { releaseStaleSnapshot = resolve; });
-        }
-        if (snapshotCall === 2) {
+        if (snapshotCall === 1) return Promise.resolve(makeSnapshot('initial-v0'));
+        if (snapshotCall === 2) return new Promise((resolve) => { releaseStaleSnapshot = resolve; });
+        if (snapshotCall === 3) {
             queueMicrotask(() => releaseStaleSnapshot?.(makeSnapshot('stale-v1')));
             return Promise.resolve(makeSnapshot('fresh-v2'));
         }
@@ -451,11 +449,14 @@ test('drops stale context_sync snapshots and keeps committed mutations successfu
     const html = `
         <script>
         (async function () {
-            await TavernHelper.createChatMessages([{ role: 'user', message: 'm1' }]);
-            // Allow any stale late-resolving context_sync packet to arrive and prove it is dropped.
-            await new Promise((r) => setTimeout(r, 30));
+            const ctx = SillyTavern.getContext();
+            const deadline = Date.now() + 3000;
+            while (ctx.chat.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+            const p1 = TavernHelper.createChatMessages([{ role: 'user', message: 'm1' }]);
+            const p2 = TavernHelper.createChatMessages([{ role: 'user', message: 'm2' }]);
+            await Promise.all([p1, p2]);
             const afterOrder = SillyTavern.getContext().chat[0]?.mes ?? '';
-            const created = await TavernHelper.createChatMessages([{ role: 'user', message: 'm2' }]);
+            const created = await TavernHelper.createChatMessages([{ role: 'user', message: 'm3' }]);
             const slash = await TavernHelper.triggerSlash('/send hi');
             await TavernHelper.eventEmit('MESSAGE_UPDATED', JSON.stringify({
                 afterOrder, createdId: created[0]?.messageId ?? -1, slashPipe: slash.pipe,
@@ -484,9 +485,9 @@ test('drops stale context_sync snapshots and keeps committed mutations successfu
 
     const parsed = JSON.parse(rawResult) as { afterOrder: string; createdId: number; slashPipe: string };
     expect(parsed.afterOrder).toBe('fresh-v2');
-    expect(parsed.createdId).toBe(20);
+    expect(parsed.createdId).toBe(30);
     expect(parsed.slashPipe).toBe('sent-42');
-    expect(createCalls).toBe(2);
+    expect(createCalls).toBe(3);
     expect(slashCalls).toBe(1);
     expect(violations.filter((v) => v.code === 'TAVERN_HELPER_CONTEXT_SYNC_FAILED').length).toBe(2);
     expect(rendered.container.querySelector('[role="alert"]')?.textContent ?? '').toContain('TAVERN_HELPER_CONTEXT_SYNC_FAILED');

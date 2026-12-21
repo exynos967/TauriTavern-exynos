@@ -256,6 +256,8 @@ fn avatar_import_warning(message: impl Into<String>) -> CharacterCreateWarning {
 /// without any cross-repository coupling to `ChatRepository`.
 pub struct SqliteCharacterRepository {
     library: Arc<SqliteLibrary>,
+    #[cfg(test)]
+    pub(super) blocked_rename_source: Option<PathBuf>,
     characters_dir: PathBuf,
     default_avatar_path: PathBuf,
     avatar_images: Arc<dyn AvatarImageProcessor>,
@@ -275,6 +277,8 @@ impl SqliteCharacterRepository {
     ) -> Self {
         Self {
             library,
+            #[cfg(test)]
+            blocked_rename_source: None,
             characters_dir,
             default_avatar_path,
             avatar_images,
@@ -1236,6 +1240,14 @@ impl SqliteCharacterRepository {
         }
     }
 
+    async fn remove_rename_source(&self, path: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.blocked_rename_source.as_deref() == Some(path) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        fs::remove_file(path).await
+    }
+
     async fn rename_inner(
         &self,
         old_name: &str,
@@ -1471,7 +1483,7 @@ impl SqliteCharacterRepository {
         };
 
         if old_path != new_path
-            && let Err(remove_err) = fs::remove_file(&old_path).await
+            && let Err(remove_err) = self.remove_rename_source(&old_path).await
         {
             // Roll back both the newly created PNG and SQL state, propagating any rollback errors.
             let mut rollback_errors = Vec::<String>::new();

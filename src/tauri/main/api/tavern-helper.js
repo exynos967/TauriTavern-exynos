@@ -47,12 +47,9 @@ function extractDeltaTextFromSseLine(sseChunk) {
  * directly backed by Rust `prompt_template_handle` and `tavern_helper_handle` commands.
  *
  * @param {TauriTavernHostApi} api
- * @param {{
- *   safeInvoke: (command: import('../kernel/invokes/tauri-commands.js').TauriInvokeCommand, args?: any) => Promise<any>;
- *   loadScript?: () => Promise<{ saveChatConditional: () => Promise<void>; saveMetadata: () => Promise<void> }>;
- * }} context
+ * @param {import('../context/types.js').TauriMainContext} context
  */
-export function installTavernHelperApi(api, { safeInvoke, loadScript }) {
+export function installTavernHelperApi(api, { safeInvoke, loadScript = () => import('../../../script.js') }) {
     /** @type {Map<string, Set<(evt: { type: TauriTavernHelperEventType; args: unknown[] }) => void>>} */
     const subscribers = new Map();
     /** @type {Set<(payload: Record<string, unknown>) => void>} */
@@ -346,9 +343,6 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript }) {
             if (!matches) {
                 throw new Error(`tavern_helper.${operation}_chat_mismatch: sandbox chatRef does not match the active chat`);
             }
-        }
-        if (typeof loadScript !== 'function') {
-            throw new Error(`tavern_helper.${operation}_unavailable: host chat save bridge is not installed`);
         }
         return loadScript();
     }

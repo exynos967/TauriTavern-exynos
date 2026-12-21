@@ -50,38 +50,15 @@ fn replayed(call: &Call) -> bool {
     !call.command.starts_with("plugin:")
         && !(call.command == "agent_run_handle"
             && call.args.pointer("/request/action").and_then(Value::as_str) == Some("start_run"))
-        && !(call.command == "agent_session_handle"
-            && call.args.pointer("/request/action").and_then(Value::as_str) == Some("start_run"))
-        && !(call.command == "tavern_helper_handle"
-            && matches!(
-                call.args.pointer("/request/action").and_then(Value::as_str),
-                Some("generate" | "generate_raw")
-            ))
-        && !(call.command == "tavern_helper_handle"
-            && call.args.pointer("/request/action").and_then(Value::as_str)
-                == Some("get_variables")
-            && matches!(
-                call.args
-                    .pointer("/request/option/scope")
-                    .and_then(Value::as_str),
-                None | Some("chat")
-            )
-            && call.args.pointer("/request/context/chatRef").is_none())
         && !matches!(
             call.command.as_str(),
             "backend_error_bridge_ready"
                 | "wait_for_backend_ready"
-                | "get_window_snapshot"
-                | "set_window_backdrop"
                 | "register_agent_extension_tool"
-                | "unregister_agent_extension_tool"
-                | "set_agent_extension_tool_enabled"
-                | "resolve_agent_extension_tool_call"
                 | "check_for_update"
                 | "get_chat_completions_status"
                 | "generate_chat_completion"
                 | "start_chat_completion_stream"
-                | "start_compiled_chat_completion_stream"
                 | "get_text_completions_status"
                 | "get_text_completions_props"
                 | "generate_text_completion"
@@ -89,9 +66,9 @@ fn replayed(call: &Call) -> bool {
                 | "encode_text_completion_tokens"
                 | "download_ollama_model"
                 | "download_tabby_model"
+                | "horde_handle"
                 | "read_generation_stream"
                 | "close_generation_stream"
-                | "cancel_generation"
                 | "get_generation_notification_state"
                 | "get_notification_permission_state"
         )
@@ -322,26 +299,12 @@ impl Steps {
     }
 }
 
-/// Strips `dto.streamId` on `commit_native_generation_message` because `start_compiled_chat_completion_stream`
-/// is skipped (network LLM stream), so the message commit itself still replays against SQLite.
-fn prepare_call_args(call: &Call) -> Value {
-    if call.command != "commit_native_generation_message" {
-        return call.args.clone();
-    }
-    let mut args = call.args.clone();
-    if let Some(dto) = args.get_mut("dto").and_then(Value::as_object_mut) {
-        dto.remove("streamId");
-    }
-    args
-}
-
 async fn invoke(
     webview: &WebviewWindow<MockRuntime>,
     call: &Call,
     results: &BTreeMap<usize, Value>,
 ) -> Result<InvokeResponseBody, String> {
-    let prepared_args = prepare_call_args(call);
-    let body = match resolve(&prepared_args, results)? {
+    let body = match resolve(&call.args, results)? {
         Value::Object(fields) if fields.len() == 1 && fields.contains_key("$bytes") => {
             InvokeBody::Raw(
                 base64::engine::general_purpose::STANDARD
@@ -438,33 +401,17 @@ fn resolve(value: &Value, results: &BTreeMap<usize, Value>) -> Result<Value, Str
 
 /// The earlier calls whose results this call passes on.
 fn call_references(call: &Call) -> HashSet<usize> {
-    fn collect(value: &Value, skip_stream_id: bool, found: &mut HashSet<usize>) {
+    fn collect(value: &Value, found: &mut HashSet<usize>) {
         if let Some((call, _)) = reference(value) {
             found.insert(call);
         } else if let Value::Object(fields) = value {
-            for (key, item) in fields {
-                if skip_stream_id && key == "streamId" {
-                    continue;
-                }
-                collect(item, false, found);
-            }
+            fields.values().for_each(|item| collect(item, found));
         } else if let Value::Array(items) = value {
-            items.iter().for_each(|item| collect(item, false, found));
+            items.iter().for_each(|item| collect(item, found));
         }
     }
     let mut found = HashSet::new();
-    let ignore_commit_stream_id = call.command == "commit_native_generation_message";
-    if ignore_commit_stream_id {
-        if let Value::Object(top) = &call.args {
-            for (key, item) in top {
-                collect(item, key == "dto", &mut found);
-            }
-        } else {
-            collect(&call.args, false, &mut found);
-        }
-    } else {
-        collect(&call.args, false, &mut found);
-    }
-    collect(&call.headers, false, &mut found);
+    collect(&call.args, &mut found);
+    collect(&call.headers, &mut found);
     found
 }

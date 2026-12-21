@@ -335,11 +335,14 @@ async fn sqlite_character_rename_propagates_sql_compensation_rollback_failure() 
             .open(&old_png)
             .unwrap()
     };
+    // A read-only Unix directory would prevent staging Beta.png, before the
+    // transaction even starts. Fail only the removal of the original file.
     #[cfg(not(windows))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&chars_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    }
+    let repo = {
+        let mut repo = repo;
+        repo.blocked_rename_source = Some(old_png.clone());
+        repo
+    };
 
     let err = repo
         .rename("Alpha", "Beta")
@@ -348,23 +351,21 @@ async fn sqlite_character_rename_propagates_sql_compensation_rollback_failure() 
 
     #[cfg(windows)]
     drop(blocker);
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&chars_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
 
     let msg = err.to_string();
     assert!(
         msg.contains("Failed to delete old character file"),
         "missing original delete failure: {msg}"
     );
-    #[cfg(windows)]
     assert!(
         msg.contains("simulated rollback tx failure"),
         "missing SQL compensation rollback failure context: {msg}"
     );
     assert!(old_png.is_file(), "original PNG must remain on disk");
+    assert!(
+        !chars_dir.join("Beta.png").exists(),
+        "staged PNG must be removed"
+    );
 }
 
 #[tokio::test]

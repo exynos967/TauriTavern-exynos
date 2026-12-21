@@ -4,14 +4,14 @@
 
 ## 1. 项目定位
 
-TauriTavern 是基于 Tauri v2、Rust 后端与原生 React 19 Shell 构建的跨平台本地 AI 角色扮演与对话工作站，已完成 Phase 0–4 去酒馆化重构（详见 `docs/DeTavernArchitecture.md`）。
+TauriTavern 将 SillyTavern 前端移植到 Tauri v2 原生应用中，当前已同步至 1.19.1，并用 Rust 后端替代上游 Node/Express 后端。
 
 核心取舍：
 
-- **资产兼容、壳子退场**：通过 `tt-adapter-storage-core` 与 `tt-adapter-storage-userdata` 外层编解码边界无损导入/导出 SillyTavern 社区角色卡、世界书、预设与聊天 JSONL，并原生承接提示词模板（Async EJS）、楼层交互卡片沙箱与后台脚本（TavernHelper）生态。
-- **Clean Architecture 后端**：后端采用 Rust workspace crate 拆分，外层协议与格式严格隔离，依赖方向由边界脚本守卫。
-- **强类型直连 IPC**：Native React 19 Shell 通过 `src/tauri-bridge.js` 与 typed `NativeShellClient` 直接调用 Rust commands，不再依赖假 HTTP `/api/*` 拦截层或 jQuery 前端生态。
-- **隔离沙箱与一等工作区**：楼层卡片与后台脚本运行在无 `allow-same-origin` 的隔离 iframe 中，经 `MessagePort` + 本地同步镜像与宿主通信；Agent、In-App Assistant 与 MCP 作为一等工作区直接通过强类型 `shellCommandBus` 协同。
+- 保留上游前端体验、数据格式、资源路径和扩展可观察行为。
+- 后端采用 Rust workspace crate 拆分，Clean Architecture 是最高层架构约束。
+- 前端通过 Tauri 注入层拦截 `fetch` 与 `jQuery.ajax`，把上游同源请求转到本地 Rust 能力。
+- 新的 TauriTavern 扩展能力优先暴露在 `window.__TAURITAVERN__.api.*`，不污染上游 `/api/*` 兼容层。
 
 ## 2. 基础运行栈
 
@@ -22,8 +22,8 @@ TauriTavern 是基于 Tauri v2、Rust 后端与原生 React 19 Shell 构建的�
 | Cargo workspace | 后端 crate 边界、依赖方向、focused tests |
 | Node.js `>=22.13.0` | 前端工具链与 guard scripts |
 | pnpm | JavaScript 包管理与项目脚本 |
-| Rspack | 前端共享 React 运行时（`lib.react`）与 Native React 19 Shell 双产物构建 |
-| TypeScript | 保留宿主 JS（`tsconfig.host.json`）与 Native React 19 Shell（`tsconfig.ui.json`）的严格类型检查 |
+| Rspack | 前端 vendor、Agent、Settings 与 first-party React extension 构建 |
+| TypeScript | Tauri Host Kernel 与 first-party React UI 的严格类型检查 |
 
 ## 3. 后端架构
 
@@ -75,63 +75,69 @@ TauriTavern 是基于 Tauri v2、Rust 后端与原生 React 19 Shell 构建的�
 | `axum` / `axum-server` / `ttsync-*` | LAN Sync / TT-Sync v2 |
 | `uuid` / `chrono` / `rand` | 标识、时间、随机值 |
 
-当前结构化主存储为 SQLite v8 WAL + FTS5（`data_root/_tauritavern/library.db`）；角色卡由 SQLite `characters` 承接索引与读/查/导出，同时保留 `default-user/characters/*.png` 磁盘元数据一致性以维持 TT-Sync v2（`ttsync-fs`）兼容（纯 Blob Asset 头像解耦归属 Post-Phase-4 `ttsync` v3 里程碑），媒体资产、Skill 包与 Agent 工作区保留独立文件存储；完整存储边界见 `docs/BackendStructure.md`。
+当前结构化主存储为 SQLite WAL + FTS5（`data_root/_tauritavern/library.db`），物理 PNG 角色卡、媒体资产、Skill 包与 Agent 工作区保留独立文件存储；完整存储边界见 `docs/BackendStructure.md`。
 
 ## 5. 前端技术栈
 
-Phase 4 切壳后，前端统一为单一 **Native React 19 + Strict TypeScript SPA**（入口 `src/index.html` → `src/scripts/tauri/ui/native-shell/index.tsx`），生产 npm 依赖精简至仅 3 项：
+前端主体来自 SillyTavern，保留其 HTML/CSS/JavaScript 组织方式和上游依赖生态。
+
+常见技术：
 
 | 技术 | 用途 |
 | --- | --- |
-| React 19 / React DOM（启用 React Compiler） | Native Shell 唯一表示层、工作区与楼层沙箱承载 |
-| `@tanstack/virtual-core` | 长对话虚拟滚动与按需楼层挂载 |
-| strict TypeScript / TSX | Native Shell UI、强类型 IPC 客户端、Store、Command Bus 与组件测试 |
-| Rspack（双目标构建） | 产出 `src/dist/lib.react.bundle.js` 与 `src/scripts/tauri/ui/native-shell/dist/native-shell.bundle.{js,css}` |
+| jQuery / jQuery UI | DOM、事件、legacy UI 行为 |
+| Bootstrap | UI 组件和响应式布局 |
+| Handlebars | 模板渲染 |
+| Showdown | Markdown 渲染 |
+| DOMPurify | HTML 净化 |
+| Highlight.js | 代码高亮 |
+| localForage | 浏览器侧存储 |
+| React / React DOM | TauriTavern first-party 状态型 UI 的统一表示层 |
+| strict TypeScript / TSX | React presentation、typed actions 与组件测试 |
 
-保留的精简宿主 JS 运行时位于 `src/tauri-bridge.js` 与 `src/tauri/main/`：
+first-party React UI 采用 client island，SillyTavern 继续拥有文档与扩展生命周期，Tauri/Rust 与 Host ABI 继续拥有平台能力和数据事实，React 只挂载到独立 extension container。
 
-- `src/tauri-bridge.js`：唯一合法触碰 `window.__TAURI__` 的桥接层。
-- `src/tauri/main/services/tavern-helper/`：楼层隔离沙箱 `MessagePort` 控制器、同步镜像、离线库（`_`/`YAML`/`zod`/`$`/`DOMPurify`）与无头 `Scoped Script Runtime`。
-- `src/tauri/main/api/`：`agent-tools.js` 与 `tavern-helper*.js` 宿主工具与 RPC 适配。
-- `src/tauri/main/services/ai/` 与 `src/tauri/main/kernel/`：流式生成、错误格式化、取消与基础工具。
+TauriTavern 自己维护的前端集成层位于 `src/tauri/main/*`，按 `context/kernel/services/adapters/routes` 拆分：
+
+- `context` 暴露稳定 Host Kernel facade 和类型。
+- `kernel` 放纯逻辑，例如策略、追踪、键生成、格式化。
+- `services` 放有状态能力。
+- `adapters` 触碰 `window`、DOM 或上游 SillyTavern 对象。
+- `routes` 处理被 host 接管的同源请求。
 
 ## 6. 前后端通信
 
-Native Shell 与 Rust 后端的主链路：
+兼容流量的主要链路：
 
 ```text
-Native React 19 Shell (src/scripts/tauri/ui/native-shell/*)
-  -> NativeShellClient / shellCommandBus
-  -> src/tauri-bridge.js (invoke / listen / Channel)
+SillyTavern frontend / extension / script
+  -> same-origin fetch / jQuery.ajax
+  -> src/tauri/main/interceptors.js
+  -> src/tauri/main/routes/*
+  -> context.safeInvoke(...)
   -> tauritavern presentation command
   -> tt-application service
   -> tt-ports trait
   -> tt-adapter-* concrete implementation
 ```
 
-隔离沙箱卡片与后台脚本通信链路：
-
-```text
-Isolated Sandbox Iframe (sandbox="allow-scripts", no allow-same-origin)
-  <-- MessagePort + Local Sync Mirror -->
-  src/tauri/main/services/tavern-helper/sandbox-host-controller.js
-  -> src/tauri/main/api/tavern-helper.js
-  -> src/tauri-bridge.js -> Rust TavernHelperService
-```
-
 维护原则：
 
-- 所有前端与 Rust 通信通过 `src/tauri-bridge.js` 的强类型命令与流通道完成，不再维护假 `/api/*` HTTP 路由拦截。
-- 楼层卡片与后台脚本严禁获得同源权限或直接访问宿主 DOM / Tauri IPC。
+- `/api/*` 只承载上游 SillyTavern 兼容行为。
+- TauriTavern 新能力优先走 `window.__TAURITAVERN__.api.*`。
+- Rust command 名是内部实现细节，不是扩展作者的稳定 API。
 - 浏览器子资源使用真实 URL/Response 语义，不用 IPC/base64 伪装资源加载。
 
 ## 7. 数据与兼容性
 
-TauriTavern 以 SQLite（`data_root/_tauritavern/library.db`）+ 不可变 DAG 分支状态树作为聊天、变量、世界书（含边表）、预设与脚本的唯一权威真源，同时在导入/导出边界保持与 SillyTavern 社区资产的高度兼容：
+TauriTavern 的数据兼容目标是浏览器、扩展和用户数据可观察的 SillyTavern 语义，而不是 Node/Express 内部实现。
 
-- 角色卡 PNG v1/v2/v3 / JSON（含内嵌世界书、正则与 `tavern_helper` 脚本/变量；运行态由 SQLite `characters` 承接索引与读/查/导出，保留磁盘 PNG 元数据一致性以兼容 TT-Sync v2，直至 Post-Phase-4 `ttsync` v3 落地纯 Blob Asset 解耦）。
-- 世界书 Lorebook JSON、OpenAI Chat Completion 预设 JSON 与聊天 JSONL 导入导出。
-- 社区三件套契约：`ST-Prompt-Template` Async EJS、`JS-Slash-Runner` 楼层交互卡片与后台脚本/MVU 变量体系。
+必须保持稳定的内容包括：
+
+- `default-user`、`characters`、`chats`、`group chats` 等目录语义。
+- `User Avatars`、`QuickReplies`、`OpenAI Settings`、`TextGen Settings` 等大小写和空格。
+- 聊天 JSONL、角色卡 PNG metadata、世界书、预设、主题、用户目录等格式。
+- 第三方扩展资源路径和 host resource 响应语义。
 
 数据目录选择与当前状态见 `docs/CurrentState/DataDirectorySelection.md`。
 
@@ -144,7 +150,6 @@ pnpm run check
 pnpm test
 pnpm run check:frontend
 pnpm run check:types
-pnpm run check:lint
 pnpm run test:contracts
 pnpm run test:dom
 pnpm run check:rust-boundaries
@@ -155,19 +160,18 @@ pnpm run check:rust:dev
 架构相关 guard：
 
 - `scripts/check-rust-crate-boundaries.mjs` 守住 Rust crate 依赖方向。
-- `scripts/check-frontend-guardrails.mjs` 守住保留宿主 JS 的 500 行上限、层级依赖与 `__TAURI__` 单一桥接边界。
-- `scripts/check-first-party-ui-guardrails.mjs` 守住 `src/scripts/tauri/ui` 的 React + strict TS/TSX 边界。
-- `scripts/check-css-guardrails.mjs` 守住样式表选择器性能规则。
-- `scripts/check-platform-identity.mjs` 守住跨平台宿主身份与 Rust `HostPlatform`/`HostKind` 契约。
+- `scripts/check-frontend-guardrails.mjs` 守住前端注入层边界。
+- `scripts/check-first-party-ui-guardrails.mjs` 守住 React + strict TS/TSX 边界。
 - `scripts/check-logging-boundaries.mjs` 守住 logging target 使用边界。
-- `tsconfig.host.json` 为保留的宿主 JS 与 `src/types.d.ts` 提供 TypeScript 检查。
-- `tsconfig.ui.json` 与 `eslint.config.js` 为 `src/scripts/tauri/ui/**/*.{ts,tsx}` 提供 strict TS/TSX 与 lint 检查。
+- `tsconfig.host.json` 为 Host Kernel 提供 TypeScript 检查。
+- `tsconfig.ui.json` 为 Agent、MCP 与 Tauri Settings owned UI 提供 strict TS/TSX 检查。
 
 依赖安全审计：
 
-- `pnpm run check:advisories`（`scripts/check-dependency-advisories.mjs`）用 RustSec 审计 `src-tauri/Cargo.lock`，用 npm 公告库审计随应用发布的前端生产依赖（`react`、`react-dom`、`@tanstack/virtual-core`）。本地需先 `cargo install cargo-audit --locked`；前端审计固定使用 npm 官方源，因为镜像源通常不提供审计接口。
+- `pnpm run check:advisories`（`scripts/check-dependency-advisories.mjs`）用 RustSec 审计 `src-tauri/Cargo.lock`，用 npm 公告库审计随应用发布的前端依赖。本地需先 `cargo install cargo-audit --locked`；前端审计固定使用 npm 官方源，因为镜像源通常不提供审计接口。
 - 审计依赖外部公告库，结果会随时间变化，因此不放进 `pnpm run check`。`.github/workflows/dependency-advisories.yml` 每周四审计 dev：Rust 依赖自动升到兼容的修复版本，其余问题写进同一个提醒 PR；dev 没有已知公告时关闭该 PR。
-- 确认无法触及的公告写明成立条件：Rust 写进 `src-tauri/.cargo/audit.toml`，前端可在需要时写进 `pnpm-workspace.yaml` 的 `auditConfig.ignoreGhsas`。
+- 前端依赖为了保持 SillyTavern 生态兼容由维护者手动升级，不交给 Dependabot。
+- 确认无法触及的公告写明成立条件：Rust 写进 `src-tauri/.cargo/audit.toml`，前端写进 `pnpm-workspace.yaml` 的 `auditConfig.ignoreGhsas`。
 
 ## 9. 平台与分发
 

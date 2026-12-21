@@ -10,25 +10,6 @@ import { REQUIRED_RUNTIME_PATHS, stageFrontendDist } from '../scripts/stage-fron
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const NATIVE_SHELL_RUNTIME_ARTIFACTS = [
-    'index.html',
-    'favicon.ico',
-    'tauri-bridge.js',
-    'dist/lib.react.bundle.js',
-    'scripts/tauri/ui/native-shell/dist/native-shell.bundle.js',
-    'scripts/tauri/ui/native-shell/dist/native-shell.bundle.css',
-    'tauri/main/api/agent-tools.js',
-    'tauri/main/services/tavern-helper/sandbox-host-controller.js',
-    'tauri/main/services/tavern-helper/scoped-script-runtime.js',
-];
-
-const RETIRED_LEGACY_RUNTIME_ARTIFACTS = [
-    'dist/lib.core.bundle.js',
-    'dist/lib.optional.bundle.js',
-    'dist/app-importmap.js',
-    'init.js',
-];
-
 async function walkFiles(dir, prefix = '') {
     const files = [];
     for (const entry of await readdir(dir, { withFileTypes: true })) {
@@ -61,29 +42,15 @@ test('pnpm Tauri wrapper builds clean frontend assets and stages frontendDist wi
 
     assert.equal(result.status, 0, result.stderr);
     await assert.rejects(access(staleBundle), (error) => error?.code === 'ENOENT');
+    await access(path.join(distDir, 'lib.core.bundle.js'));
+    await access(path.join(distDir, 'lib.optional.bundle.js'));
     await access(path.join(distDir, 'lib.react.bundle.js'));
 
     for (const runtimePath of REQUIRED_RUNTIME_PATHS) {
         await access(path.join(stageDir, runtimePath));
     }
 
-    for (const artifact of NATIVE_SHELL_RUNTIME_ARTIFACTS) {
-        await access(path.join(stageDir, artifact));
-    }
-
     const stagedFiles = await walkFiles(stageDir);
-    for (const retired of RETIRED_LEGACY_RUNTIME_ARTIFACTS) {
-        assert.equal(
-            REQUIRED_RUNTIME_PATHS.includes(retired),
-            false,
-            `REQUIRED_RUNTIME_PATHS must not include retired legacy artifact: ${retired}`,
-        );
-        assert.equal(
-            stagedFiles.includes(retired),
-            false,
-            `dist-frontend must not contain retired legacy artifact: ${retired}`,
-        );
-    }
     assert.equal(
         stagedFiles.some((file) => /\.(?:test|spec)\.(?:[cm]?js|tsx?)$/i.test(file)),
         false,

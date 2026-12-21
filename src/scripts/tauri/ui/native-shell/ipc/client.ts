@@ -4,26 +4,23 @@ import type {
     NativeAgentProfileSummary, NativeBranchStateNode, NativeChatSummary,
     NativeCommitGenerationMessageResult, NativeCreateChatResult, NativeEjsPreviewResult,
     NativeForkBranchResult, NativeGenerationResult, NativeGenerationStreamHandlers,
-    NativePresetSummary, NativeShellClient, NativeVariableTargetOption,
+    NativePresetSummary, NativeShellClient, NativeSyncStatus, NativeVariableTargetOption,
     NativeWorldBookSummary, NativeWorldSearchHit,
 } from '../types.ts';
 export { createBridgeAdapter } from './bridgeAdapter.ts';
 import {
-    createTauriManagementClient, type NativeShellInvokeFn, type NativeShellInvokeOptions,
-} from './managementClient.ts';
-import {
     asBool, asNum, asStr, asStrArr, decodeJsonPayload, extractPresetNumbers,
     extractPresetsFromSettings, isRecord,
     mapAgentRun, mapAgentSession, mapCharacter, mapChatWindowFloor,
-    mapContextPreviewResult, mapEjsPreviewResult, mapMcpServer,
-    mapProvenancePieces, mapScript, mapSettingsSnapshot,
+    mapContextPreviewResult, mapEjsPreviewResult, mapLlmConnection, mapMcpServer,
+    mapProvenancePieces, mapScript, mapSettingsSnapshot, mapSyncStatus,
     mapVariableSnapshot, mapWorldEntry, normalizePresetApiId, rec, recArr,
     stripPng, toRustWorldEntryPayload,
 } from './mappers.ts';
 import { createPreviewShellClient } from './previewFixture.ts';
 import { drainGenerationStream } from './streamDrain.ts';
 
-export type { NativeShellInvokeFn, NativeShellInvokeOptions };
+export type NativeShellInvokeFn = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 export type NativeShellClientOptions = { forcePreview?: boolean; invoke?: NativeShellInvokeFn };
 
 const TEMPLATE_KEY = 'template' as const;
@@ -73,15 +70,10 @@ export function createNativeShellClient(options: NativeShellClientOptions = {}):
     if (!useTauri) return createPreviewShellClient();
 
     const call: NativeShellInvokeFn = options.invoke
-        ?? ((cmd, args, opts) => {
-            if (opts !== undefined) return bridgeInvoke(cmd, args, opts);
-            if (args !== undefined) return bridgeInvoke(cmd, args);
-            return bridgeInvoke(cmd);
-        });
+        ?? ((cmd, args) => (args === undefined ? bridgeInvoke(cmd) : bridgeInvoke(cmd, args)));
     const locale = () => (typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US');
     const handle = (cmd: string, action: string, fields: Record<string, unknown> = {}) =>
         call(cmd, { request: { action, ...fields } });
-    const management = createTauriManagementClient({ call, handle, locale });
 
     let attachedScriptRuntime: TauriTavernScopedScriptRuntime | null = null;
     const cancelledStreams = new Set<string>();
@@ -139,7 +131,6 @@ export function createNativeShellClient(options: NativeShellClientOptions = {}):
     };
 
     return {
-        ...management,
         mode: 'tauri',
         attachScopedScriptRuntime: (runtime) => { attachedScriptRuntime = runtime; },
         waitForReady: async () => { await call('wait_for_backend_ready'); },
@@ -447,6 +438,17 @@ export function createNativeShellClient(options: NativeShellClientOptions = {}):
         async toggleMcpServer(id, enabled) {
             const s = rec(await handle('mcp_handle', 'set_server_state', { dto: { registrationId: id, state: enabled ? 'active' : 'paused' } }));
             return mapMcpServer({ ...s, state: enabled ? 'active' : 'paused' }, id);
+        },
+        listLlmConnections: async () => recArr(rec(await handle('llm_connection_handle', 'list'))['connections']).map(mapLlmConnection),
+        async getSyncStatus(): Promise<NativeSyncStatus> {
+            const [lanRes, devRes, ttRes] = await Promise.allSettled([
+                handle('sync_handle', 'lan_get_status'), handle('sync_handle', 'lan_list_devices'), handle('sync_handle', 'tt_list_servers'),
+            ]);
+            const errs: string[] = [];
+            if (lanRes.status === 'rejected') errs.push(`lan_get_status: ${formatErr(lanRes.reason)}`);
+            if (devRes.status === 'rejected') errs.push(`lan_list_devices: ${formatErr(devRes.reason)}`);
+            if (ttRes.status === 'rejected') errs.push(`tt_list_servers: ${formatErr(ttRes.reason)}`);
+            return mapSyncStatus(lanRes.status === 'fulfilled' ? lanRes.value : {}, devRes.status === 'fulfilled' ? devRes.value : [], ttRes.status === 'fulfilled' ? ttRes.value : [], errs.length > 0 ? errs.join('; ') : null);
         },
         getSettings: async () => mapSettingsSnapshot(rec(await call('get_tauritavern_settings'))),
         async updateSettings(patch) {

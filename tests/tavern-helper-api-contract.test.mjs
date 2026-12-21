@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { installTavernHelperApi } from '../src/tauri/main/api/tavern-helper.js';
+import { mergePersistentStateExtraIntoMessage } from '../src/tauri/main/api/agent-chat-message.js';
 
 function createTavernHelperHarness(handler) {
     const invocations = [];
@@ -177,6 +178,43 @@ test('tavernHelper sends camelCase characterName and generationId matching Rust 
         { action: 'get_char_lorebooks', characterName: 'Alice' },
         { action: 'stop_generation_by_id', generationId: 'gen_99' },
     ]);
+});
+
+test('mergePersistentStateExtraIntoMessage writes stateId and swipe-synced messageVars onto committed message', () => {
+    const chat = [{
+        mes: 'Victory!',
+        swipe_id: 1,
+        swipes: ['Old', 'Victory!'],
+        swipe_info: [
+            { extra: { tauritavern: { stateId: 'state-swipe-0', messageVars: { mood: 'calm' } } } },
+            { extra: {} },
+        ],
+        extra: {
+            tauritavern: {
+                agent: { runId: 'run-42' },
+            },
+        },
+    }];
+
+    mergePersistentStateExtraIntoMessage(
+        chat,
+        0,
+        {
+            runId: 'run-42',
+            baseStateId: 'state-0',
+            changeCount: 0,
+            messageVars: { mood: 'alert', turnTag: 'boss' },
+        },
+        'state-ejs-1',
+    );
+
+    assert.equal(chat[0].extra.tauritavern.stateId, 'state-ejs-1');
+    assert.deepEqual(chat[0].extra.tauritavern.messageVars, { mood: 'alert', turnTag: 'boss' });
+    assert.equal(chat[0].swipe_info[1].extra.tauritavern.stateId, 'state-ejs-1');
+    assert.deepEqual(chat[0].swipe_info[1].extra.tauritavern.messageVars, { mood: 'alert', turnTag: 'boss' });
+    // Swipe 0 stays completely isolated.
+    assert.equal(chat[0].swipe_info[0].extra.tauritavern.stateId, 'state-swipe-0');
+    assert.deepEqual(chat[0].swipe_info[0].extra.tauritavern.messageVars, { mood: 'calm' });
 });
 
 test('P1-R3-08: setSettingsRevisionSyncHandler syncs settingsRevisionTransition across worldbook rebind, global variables, generate, triggerSlash, and applyOutputSideEffects', async () => {

@@ -290,8 +290,6 @@ impl WindowHost {
         }
     }
 
-    /// Retained for the iOS 27.1+ native drawer bar (`ios_drawer_bar.rs`) until Native Shell wires drawer items.
-    #[allow(dead_code)]
     fn set_drawer_bar_items(&self, items: Vec<DrawerBarItem>) -> Result<(), DomainError> {
         let items = resolve_items(items)?;
         if let Some(bar) = self.ivars().drawer_bar.borrow_mut().as_mut() {
@@ -542,6 +540,13 @@ pub async fn snapshot(app: &AppHandle) -> Result<WindowSnapshot, DomainError> {
             .ok_or_else(|| failure("window is not laid out"))
     })
     .await
+}
+
+pub(super) async fn set_drawer_bar_items(
+    app: &AppHandle,
+    items: Vec<DrawerBarItem>,
+) -> Result<(), DomainError> {
+    with_host(app, move |host| host.set_drawer_bar_items(items)).await
 }
 
 pub(super) async fn begin_backdrop(

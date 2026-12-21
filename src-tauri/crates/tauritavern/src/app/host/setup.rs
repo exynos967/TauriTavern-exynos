@@ -32,6 +32,7 @@ pub(super) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
     app.manage(Arc::new(AgentExtensionTools::default()));
     app.manage(Arc::new(PageGeneration::default()));
     app.manage(Arc::new(HttpClientPool::new(crate::product::USER_AGENT)));
+    super::resources::install_bundled_templates(app, &app_handle);
 
     #[cfg(desktop)]
     // Desktop window-state needs the resolved data root and must be installed

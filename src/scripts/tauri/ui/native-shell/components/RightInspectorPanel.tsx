@@ -47,6 +47,19 @@ function classifySegment(segment: string): NativeProvenanceSegment {
     return 'history';
 }
 
+function buildChatContext(state: NativeShellState): TauriTavernHelperChatContext {
+    const avatar = state.selectedCharacterAvatar;
+    const charObj = state.characters.find((c) => c.avatar === avatar);
+    const stem = avatar ? avatar.replace(/\.png$/iu, '') : '';
+    const lastMsg = state.messages[state.messages.length - 1];
+    return {
+        ...(stem && state.selectedChatFile ? { chatRef: { kind: 'character' as const, characterId: stem, fileName: state.selectedChatFile } } : {}),
+        ...(state.stableChatId ? { stableChatId: state.stableChatId } : {}), ...(stem ? { characterId: stem } : {}),
+        ...(charObj?.name ? { characterName: charObj.name } : {}), ...(state.selectedPresetName ? { presetName: state.selectedPresetName } : {}),
+        userName: '调查员', ...(lastMsg ? { messageId: lastMsg.messageId } : {}),
+    };
+}
+
 function buildDefaultArgsJson(commandName: string, state: NativeShellState): string {
     const presets: Record<string, Record<string, unknown>> = {
         'shell.getSnapshot': {}, 'shell.navigate': { view: 'worldinfo' },
@@ -215,41 +228,22 @@ function StateAndVarsTab({ state, store }: Pick<RightInspectorPanelProps, 'state
     const [varValue, setVarValue] = useState('');
     const [saving, setSaving] = useState(false);
 
-    const latestCommitted = activeScope === 'message' && !state.isGenerating
-        ? [...state.messages].reverse().find((m) => m.messageId >= 0 && !m.id.startsWith('pending')) ?? null
-        : null;
-    const latestMessageId = latestCommitted?.messageId;
-    const latestSwipeId = latestCommitted?.swipeId;
+    const latestMsg = state.messages[state.messages.length - 1] ?? null;
     const selectedScript = useMemo(() => state.scripts.find((s) => scriptTargetKey(s) === selectedScriptKey) ?? null, [state.scripts, selectedScriptKey]);
     const trimmedExtId = extensionId.trim();
-    const { selectedCharacterAvatar, selectedChatFile, stableChatId, selectedPresetName } = state;
+    const chatCtx = useMemo(() => buildChatContext(state), [state]);
 
     const targetOption = useMemo<NativeVariableTargetOption | null>(() => {
         if (activeScope === 'script') return selectedScript ? { scope: 'script', scriptTarget: { scope: selectedScript.scopeKind, ownerId: selectedScript.ownerId, id: selectedScript.id } } : null;
         if (activeScope === 'extension') return trimmedExtId ? { scope: 'extension', extensionId: trimmedExtId } : null;
-        if (activeScope === 'message') {
-            return {
-                scope: 'message',
-                ...(latestMessageId !== undefined ? { messageId: latestMessageId } : {}),
-                ...(latestSwipeId !== undefined ? { swipeId: latestSwipeId } : {}),
-            };
-        }
+        if (activeScope === 'message') return { scope: 'message', ...(latestMsg ? { messageId: latestMsg.messageId, swipeId: latestMsg.swipeId } : {}) };
         return { scope: activeScope };
-    }, [activeScope, selectedScript, trimmedExtId, latestMessageId, latestSwipeId]);
+    }, [activeScope, selectedScript, trimmedExtId, latestMsg]);
 
-    const bucketKey = useMemo(() => {
-        if (!targetOption) return null;
-        const charId = selectedCharacterAvatar ? selectedCharacterAvatar.replace(/\.png$/iu, '') : '';
-        return buildScopeBucketKey(targetOption, {
-            ...(charId && selectedChatFile ? { chatRef: { kind: 'character' as const, characterId: charId, fileName: selectedChatFile } } : {}),
-            ...(stableChatId ? { stableChatId } : {}), ...(charId ? { characterId: charId } : {}),
-            ...(selectedPresetName ? { presetName: selectedPresetName } : {}),
-            ...(latestMessageId !== undefined ? { messageId: latestMessageId } : {}),
-        });
-    }, [targetOption, selectedCharacterAvatar, selectedChatFile, stableChatId, selectedPresetName, latestMessageId]);
+    const bucketKey = useMemo(() => (targetOption ? buildScopeBucketKey(targetOption, chatCtx) : null), [targetOption, chatCtx]);
 
     useEffect(() => {
-        if (!targetOption || !bucketKey) return;
+        if (!targetOption) return;
         void store.loadScopeVariables(targetOption).catch(() => {});
     }, [store, targetOption, bucketKey]);
 

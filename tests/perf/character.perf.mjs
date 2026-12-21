@@ -1,21 +1,17 @@
-/** Characters: switching to a heavy card (Ledger) from the Native Shell sidebar, then returning to Review. */
+/** Characters: opening a heavy card from the character list, then returning to the startup card. */
 export default async function character({ page, measure, centerOf }) {
-    const sidebar = page.locator('aside[aria-label="Character and Chat Library"]');
-    const charButton = name => sidebar.locator('button.tt-ns-list-item-btn', {
-        has: page.locator('.tt-ns-item-title', { hasText: new RegExp(`^${name}$`) }),
-    });
-
-    const ledgerPos = await centerOf(charButton('Ledger'));
-    await measure('character/open-heavy-card', () => page.mouse.click(ledgerPos.x, ledgerPos.y));
-    const heading = await page.locator('.tt-ns-topbar-title').textContent();
-    if (heading?.trim() !== 'Ledger') {
-        throw new Error(`Expected active character Ledger, got "${heading}"`);
-    }
-
-    const reviewPos = await centerOf(charButton('Review'));
-    await measure('character/open-back', () => page.mouse.click(reviewPos.x, reviewPos.y));
-    const restoredHeading = await page.locator('.tt-ns-topbar-title').textContent();
-    if (restoredHeading?.trim() !== 'Review') {
-        throw new Error(`Expected active character Review, got "${restoredHeading}"`);
-    }
+    const item = avatar => page.locator(`#rm_print_characters_block .character_select[data-avatar="${avatar}"]`);
+    const showList = async () => {
+        await page.click('#rm_button_characters');
+        await item('Review.png').waitFor();
+    };
+    await page.click('#rightNavDrawerIcon');
+    await showList();
+    const ledger = await centerOf(item('Ledger.png'));
+    await measure('character/open-heavy-card', () => page.mouse.click(ledger.x, ledger.y));
+    await showList();
+    const review = await centerOf(item('Review.png'));
+    await measure('character/open-back', () => page.mouse.click(review.x, review.y));
+    // Later scenarios start with the drawer closed, as after startup.
+    await page.click('#rightNavDrawerIcon');
 }

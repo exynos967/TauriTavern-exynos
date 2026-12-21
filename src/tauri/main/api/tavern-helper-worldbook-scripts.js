@@ -72,7 +72,7 @@ function normalizeScriptScopeTarget(target) {
  * for `window.__TAURITAVERN__.api.tavernHelper`.
  *
  * @param {{
- *   safeInvoke: (command: import('../kernel/invokes/tauri-commands.js').TauriInvokeCommand, args?: any) => Promise<any>;
+ *   safeInvoke: import('../context/types.js').TauriMainContext['safeInvoke'];
  *   emitEvent: (type: TauriTavernHelperEventType, ...args: unknown[]) => void;
  *   notifySettingsRevisionTransition?: (transition: unknown, nextGlobals?: Record<string, unknown> | null) => void;
  * }} deps

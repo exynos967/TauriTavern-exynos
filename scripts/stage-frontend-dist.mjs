@@ -30,14 +30,20 @@ const EXCLUDED_EXACT_RELATIVE_PATHS = new Set([
 
 export const REQUIRED_RUNTIME_PATHS = [
     "index.html",
-    "favicon.ico",
-    "tauri-bridge.js",
+    "native.html",
+    "init.js",
+    "dist/app-importmap.js",
+    "dist/app-styles.bundle.css",
+    "dist/fonts-icons.bundle.css",
+    "dist/lib.core.bundle.js",
+    "dist/lib.optional.bundle.js",
+    "dist/lib.editor.bundle.js",
     "dist/lib.react.bundle.js",
+    "dist/app/app-main-core.js",
+    "dist/app/tauri-main-core.js",
+    "scripts/tauri/ui/tokens.css",
     "scripts/tauri/ui/native-shell/dist/native-shell.bundle.js",
     "scripts/tauri/ui/native-shell/dist/native-shell.bundle.css",
-    "tauri/main/api/agent-tools.js",
-    "tauri/main/services/tavern-helper/sandbox-host-controller.js",
-    "tauri/main/services/tavern-helper/scoped-script-runtime.js",
 ];
 
 function isExcludedWebfont(relativePosixPath) {

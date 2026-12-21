@@ -1,0 +1,280 @@
+import { t } from './i18n.js';
+import { callGenericPopup, Popup, POPUP_TYPE } from './popup.js';
+import { sortMoments, timestampToMoment, timestampsForList } from './utils.js';
+import { displayPastChats, getRequestHeaders, importCharacterChat } from '/script.js';
+import { importGroupChat } from './group-chats.js';
+import { visitJsonlStream } from './tauri/chat/jsonl.js';
+
+class BackupsBrowser {
+    /** @type {HTMLElement} */
+    #buttonElement;
+    /** @type {HTMLElement} */
+    #backupsListElement;
+    /** @type {AbortController} */
+    #loadingAbortController;
+
+    /**
+     * View a backup file content.
+     * @param {string} name File name of the backup to view.
+     * @returns {Promise<void>}
+     */
+    async viewBackup(name) {
+        const response = await fetch('/api/backups/chat/download', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ name: name }),
+        });
+
+        if (!response.ok) {
+            toastr.error(t`Failed to download backup, try again later.`);
+            console.error('Failed to download chat backup:', response.statusText);
+            return;
+        }
+
+        try {
+            const formattedMessages = [];
+            await visitJsonlStream(response.body, (lineData) => {
+                if (lineData?.mes) {
+                    formattedMessages.push(`${lineData.name} [${timestampToMoment(lineData.send_date).format('lll')}]\n${lineData.mes}`);
+                }
+            });
+            const textArea = document.createElement('textarea');
+            textArea.classList.add('text_pole', 'monospace', 'textarea_compact', 'margin0', 'height100p');
+            textArea.readOnly = true;
+            textArea.value = formattedMessages.join('\n\n\n');
+            await callGenericPopup(textArea, POPUP_TYPE.TEXT, '', { allowVerticalScrolling: true, large: true, wide: true });
+        } catch (error) {
+            console.error('Failed to parse chat backup content:', error);
+            toastr.error(t`Failed to parse backup content.`);
+            return;
+        }
+    }
+
+    /**
+     * Restore a backup by importing it.
+     * @param {string} name File name of the backup to restore.
+     * @returns {Promise<void>}
+     */
+    async restoreBackup(name) {
+        const context = SillyTavern.getContext();
+
+        const formData = new FormData();
+        formData.set('backup_name', name);
+        formData.set('file_type', 'jsonl');
+        formData.set('avatar_url', context.characters[context.characterId]?.avatar || '');
+        formData.set('user_name', context.name1);
+        formData.set('character_name', context.name2);
+
+        const importFn = context.groupId ? importGroupChat : importCharacterChat;
+        const result = await importFn(formData, { refresh: false });
+
+        if (result.length === 0) {
+            toastr.error(t`Failed to import chat backup, try again later.`);
+            return;
+        }
+
+        toastr.success(`Chat imported: ${result.join(', ')}`);
+        await displayPastChats(result);
+    }
+
+    /**
+     * Delete a backup file.
+     * @param {string} name File name of the backup to delete.
+     * @returns {Promise<boolean>} True if deleted, false otherwise.
+     */
+    async deleteBackup(name) {
+        const confirm = await Popup.show.confirm(t`Are you sure?`);
+        if (!confirm) {
+            return false;
+        }
+
+        const response = await fetch('/api/backups/chat/delete', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ name: name }),
+        });
+
+        if (!response.ok) {
+            toastr.error(t`Failed to delete backup, try again later.`);
+            console.error('Failed to delete chat backup:', response.statusText);
+            return false;
+        }
+
+        toastr.success(t`Backup deleted successfully.`);
+        return true;
+    }
+
+    /**
+     * Load backups and populate the list element.
+     * @param {AbortSignal} signal Signal to abort loading.
+     * @returns {Promise<void>}
+     */
+    async loadBackupsIntoList(signal) {
+        if (!this.#backupsListElement) {
+            return;
+        }
+
+        const response = await fetch('/api/backups/chat/get', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ detail: 'catalog' }),
+            signal,
+        });
+
+        if (signal.aborted) return;
+        if (!response.ok) throw new Error(`Could not load chat backups: ${response.status} ${response.statusText}`);
+        const backupsList = await response.json();
+        if (signal.aborted) return;
+
+        const date = timestampsForList(backupsList.length);
+        for (const backup of backupsList.sort((a, b) => sortMoments(
+            date(a.backup_date ?? a.last_mes),
+            date(b.backup_date ?? b.last_mes),
+        ))) {
+            const listItem = document.createElement('div');
+            listItem.classList.add('chatBackupsListItem');
+
+            const backupName = document.createElement('div');
+            backupName.textContent = backup.file_name;
+            backupName.classList.add('chatBackupsListItemName');
+
+            const backupInfo = document.createElement('div');
+            backupInfo.classList.add('chatBackupsListItemInfo');
+            const backupDate = backup.backup_date ?? backup.last_mes;
+            const rawMessageCount = backup.message_count ?? backup.chat_items;
+            const messageCount = rawMessageCount == null ? null : Number(rawMessageCount);
+            const details = [backup.file_size];
+            if (Number.isFinite(messageCount)) {
+                details.push(`${messageCount} 💬`);
+            }
+            backupInfo.textContent = `${date(backupDate).format('lll')} (${details.join(', ')})`;
+
+            const actionsList = document.createElement('div');
+            actionsList.classList.add('chatBackupsListItemActions');
+
+            const viewButton = document.createElement('div');
+            viewButton.classList.add('right_menu_button', 'fa-solid', 'fa-eye');
+            viewButton.title = t`View backup`;
+            viewButton.addEventListener('click', async () => {
+                await this.viewBackup(backup.file_name);
+            });
+
+            const restoreButton = document.createElement('div');
+            restoreButton.classList.add('right_menu_button', 'fa-solid', 'fa-rotate-left');
+            restoreButton.title = t`Restore backup`;
+            restoreButton.addEventListener('click', async () => {
+                await this.restoreBackup(backup.file_name);
+            });
+
+            const deleteButton = document.createElement('div');
+            deleteButton.classList.add('right_menu_button', 'fa-solid', 'fa-trash');
+            deleteButton.title = t`Delete backup`;
+            deleteButton.addEventListener('click', async () => {
+                const isDeleted = await this.deleteBackup(backup.file_name);
+                if (isDeleted) {
+                    listItem.remove();
+                }
+            });
+
+            actionsList.appendChild(viewButton);
+            actionsList.appendChild(restoreButton);
+            actionsList.appendChild(deleteButton);
+
+            listItem.appendChild(backupName);
+            listItem.appendChild(backupInfo);
+            listItem.appendChild(actionsList);
+
+            this.#backupsListElement.appendChild(listItem);
+        }
+    }
+
+    release() {
+        this.#loadingAbortController?.abort();
+        this.#loadingAbortController = null;
+        this.#backupsListElement?.replaceChildren();
+    }
+
+    refresh() {
+        this.release();
+        if (!this.#backupsListElement?.classList.contains('open')) return;
+
+        this.#loadingAbortController = new AbortController();
+        const { signal } = this.#loadingAbortController;
+        this.loadBackupsIntoList(signal).catch(error => {
+            if (signal.aborted) return;
+            console.error('Failed to load chat backups list:', error);
+            toastr.error(error.message, t`Chat history could not be loaded.`);
+        });
+    }
+
+    renderButton() {
+        if (this.#buttonElement) {
+            return;
+        }
+
+        const sibling = document.getElementById('select_chat_search');
+        if (!sibling) {
+            console.error('Could not find sibling element for BackupsBrowser button');
+            return;
+        }
+
+        const button = document.createElement('button');
+        button.classList.add('menu_button', 'menu_button_icon');
+
+        const buttonIcon = document.createElement('i');
+        buttonIcon.classList.add('fa-solid', 'fa-box-open');
+
+        const buttonText = document.createElement('span');
+        buttonText.textContent = t`Backups`;
+        buttonText.title = t`Browse chat backups`;
+
+        const chevronIcon = document.createElement('i');
+        chevronIcon.classList.add('fa-solid', 'fa-chevron-down', 'fa-sm');
+
+        button.appendChild(buttonIcon);
+        button.appendChild(buttonText);
+        button.appendChild(chevronIcon);
+
+        button.addEventListener('click', () => {
+            const open = this.#backupsListElement.classList.toggle('open');
+            chevronIcon.classList.toggle('fa-chevron-up', open);
+            chevronIcon.classList.toggle('fa-chevron-down', !open);
+            this.refresh();
+        });
+
+        sibling.parentNode.insertBefore(button, sibling);
+
+        this.#buttonElement = button;
+    }
+
+    renderBackupsList() {
+        if (this.#backupsListElement) {
+            return;
+        }
+
+        const sibling = document.getElementById('select_chat_div');
+        if (!sibling) {
+            console.error('Could not find sibling element for BackupsBrowser list');
+            return;
+        }
+
+        const list = document.createElement('div');
+        list.classList.add('chatBackupsList');
+
+        sibling.parentNode.insertBefore(list, sibling);
+        this.#backupsListElement = list;
+    }
+}
+
+const backupsBrowser = new BackupsBrowser();
+
+export function addChatBackupsBrowser() {
+    backupsBrowser.renderButton();
+    backupsBrowser.renderBackupsList();
+    backupsBrowser.refresh();
+}
+
+/** Drop the catalog while the parent is hidden, retaining the user's disclosure choice. */
+export function releaseChatBackups() {
+    backupsBrowser.release();
+}

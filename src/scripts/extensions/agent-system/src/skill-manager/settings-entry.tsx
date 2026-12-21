@@ -1,0 +1,129 @@
+import { openInlineDrawerOnNextFrame } from '../../../../tauri/ui/inline-drawer';
+import { mountStrictRoot } from '../../../../tauri/ui/mount';
+import { deliverBlob } from '../../../../file-export.js';
+import { subscribeAgentProfilesChanged } from '../../../../tauritavern/agent/agent-profile-events.js';
+import {
+    confirmAction,
+    ensureAgentPanelStylesheet,
+    errorText,
+    requireAgentApi,
+    requireSillyTavernContext,
+    requireSkillApi,
+} from '../host-api';
+import { translateAgentSystem as tr, translateSkillInstallAction } from '../i18n';
+import {
+    loadAgentSystemSettings as loadSettings,
+    subscribeAgentSystemSettings as subscribeSettings,
+} from '../../../../tauritavern/agent/agent-system-settings.js';
+import { SkillManager } from './SkillManager';
+import type { SkillHostContext, SkillManagerDeps } from './SkillManagerContract';
+import { createSkillManagerController } from './SkillManagerController';
+import {
+    syncSkillDeletePortability,
+    syncSkillInstallPortability,
+    syncSkillMovePortability,
+    syncSkillWritePortability,
+} from './embedded-skill-sync';
+
+const EXTENSIONS_BLOCK_ID = 'rm_extensions_block';
+const AGENT_SYSTEM_CONTAINER_ID = 'agent_system_container';
+const SKILL_MANAGER_CONTAINER_ID = 'skill_manager_container';
+const SKILL_MANAGER_MOUNT_ID = 'skill_manager_settings_mount';
+
+export function ensureSkillManagerContainer(): HTMLElement {
+    const existing = document.getElementById(SKILL_MANAGER_CONTAINER_ID);
+    if (existing instanceof HTMLElement) return existing;
+    const block = document.getElementById(EXTENSIONS_BLOCK_ID);
+    if (!(block instanceof HTMLElement)) throw new Error(tr('extensionsBlockNotFound'));
+    const agentContainer = block.querySelector(`#${AGENT_SYSTEM_CONTAINER_ID}`);
+    if (!(agentContainer instanceof HTMLElement)) throw new Error(tr('mountContainerNotFound'));
+    const container = document.createElement('div');
+    container.id = SKILL_MANAGER_CONTAINER_ID;
+    container.className = 'extension_container';
+    agentContainer.insertAdjacentElement('afterend', container);
+    return container;
+}
+
+function reportError(error: unknown): void {
+    console.error('[AgentSystem:SkillManager]', error);
+    window.toastr?.error?.(errorText(error));
+}
+
+function getSkillHostContext(): SkillHostContext {
+    const context = requireSillyTavernContext();
+    if (typeof context !== 'object' || context === null) throw new Error(tr('sillyTavernContextUnavailable'));
+    return context;
+}
+
+function createDeps(): SkillManagerDeps {
+    return {
+        loadSettings,
+        subscribeSettings,
+        listProfiles: async () => {
+            const result = await requireAgentApi().profiles.list();
+            return result.profiles;
+        },
+        subscribeProfilesChanged: subscribeAgentProfilesChanged,
+        getHostContext: getSkillHostContext,
+        getSkillApi: requireSkillApi,
+        confirmAction,
+        downloadExport: (blob, fileName, fallbackName) => deliverBlob(blob, fileName || fallbackName),
+        syncInstallPortability: syncSkillInstallPortability,
+        syncMovePortability: syncSkillMovePortability,
+        syncWritePortability: syncSkillWritePortability,
+        syncDeletePortability: syncSkillDeletePortability,
+        supportsDirectoryImport: requireSkillApi().isDirectoryImportAvailable(),
+        errorText,
+        reportError,
+        logError: (message, error) => console.error(`[AgentSystem:SkillManager] ${message}:`, error),
+        toastSuccess: message => window.toastr?.success?.(message),
+        toastError: message => window.toastr?.error?.(message),
+        translateInstallAction: translateSkillInstallAction,
+        tr,
+    };
+}
+
+export function mountSkillManagerSettingsPanel(options?: { openImmediately?: boolean }): void {
+    if (document.getElementById(SKILL_MANAGER_MOUNT_ID)) return;
+    ensureAgentPanelStylesheet();
+    const mount = document.createElement('div');
+    mount.id = SKILL_MANAGER_MOUNT_ID;
+    ensureSkillManagerContainer().appendChild(mount);
+    const controller = createSkillManagerController(createDeps());
+    let initialized = false;
+    const ensureInitialized = () => {
+        if (initialized) return;
+        initialized = true;
+        mount.removeEventListener('click', onDrawerInteract, true);
+        mount.removeEventListener('keydown', onDrawerKeyDown, true);
+        void controller.init().catch(error => queueMicrotask(() => { throw error; }));
+    };
+    const onDrawerInteract = (event: Event) => {
+        if (event.target instanceof Element && event.target.closest('.inline-drawer-toggle')) {
+            ensureInitialized();
+        }
+    };
+    const onDrawerKeyDown = (event: KeyboardEvent) => {
+        if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof Element && event.target.closest('.inline-drawer-toggle')) {
+            ensureInitialized();
+        }
+    };
+    mount.addEventListener('click', onDrawerInteract, true);
+    mount.addEventListener('keydown', onDrawerKeyDown, true);
+    mountStrictRoot(
+        mount,
+        <div id="skill_manager_settings" className="ttas-root ttas-skill-manager-settings">
+            <div className="inline-drawer">
+                <div className="inline-drawer-toggle inline-drawer-header">
+                    <b>{tr('skillExtension')}</b>
+                    <div className="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div className="inline-drawer-content"><SkillManager controller={controller} tr={tr} /></div>
+            </div>
+        </div>,
+    );
+    if (options?.openImmediately) {
+        ensureInitialized();
+        openInlineDrawerOnNextFrame(mount, '#skill_manager_settings');
+    }
+}
