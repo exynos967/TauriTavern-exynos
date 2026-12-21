@@ -6,45 +6,44 @@ import type {
     NativeShellClient, NativeVariableSnapshot, NativeVariableTargetOption,
     NativeWorldEntry, NativeWorldEntryUpsertInput,
 } from '../types.ts';
+import { createPreviewManagementClient } from './managementClient.ts';
 import { asBool, asNum, asStr, asStrArr, extractPresetNumbers, HTML_SANDBOX_RE, isRecord, normalizePresetApiId, stripPng } from './mappers.ts';
 import {
-    applyPreviewGenerationCommit, buildPreviewContextResult, buildPreviewStreamChunks,
-    cloneValue, createInitialCharacters, createInitialChats, createInitialStudioFixtures,
-    createInitialWorldBooks, deleteNestedPath, estimateTokens, parseRangeIndices,
-    renderSafeEjsPreview, resolveActiveStateId, searchPreviewWorldBooks,
-    validatePreviewGenerationCommit, type PreviewChatBucket,
+    applyPreviewGenerationCommit, applyPreviewRegexRules, buildPreviewContextResult,
+    buildPreviewStreamChunks, cloneValue, createPreviewFixtureState, deleteNestedPath,
+    encodePreviewPngWithCard, estimateTokens, parsePreviewCharacterBytes, parseRangeIndices,
+    renderSafeEjsPreview, resolveActiveStateId, searchPreviewWorldBooks, slugifyPreviewAvatar,
+    validatePreviewGenerationCommit, type PreviewChatBucket, type PreviewFixtureState,
 } from './previewSeedData.ts';
 
-export type PreviewShellClientOptions = { longChatMessages?: number };
+export type { PreviewFixtureState };
+export { createPreviewFixtureState };
+export type PreviewShellClientOptions = {
+    longChatMessages?: number;
+    emptyLibrary?: boolean;
+    state?: PreviewFixtureState;
+};
 
 type ScopeBucket = { revision: number; variables: Record<string, unknown> };
 type ScopeInfo = { scope: TauriTavernHelperVariableScope; scopeKey: string; stateId: string | null; bucket: PreviewChatBucket | null; resolvedMessageId: number | null; resolvedSwipeId: number | null };
 type PendingPreviewCommit = { stableChatId: string; node: NativeBranchStateNode; nextVariables: Record<string, unknown> };
 
 export function createPreviewShellClient(options: PreviewShellClientOptions = {}): NativeShellClient {
-    const characters = createInitialCharacters();
-    const chats = createInitialChats(options.longChatMessages);
-    const worldBooks = createInitialWorldBooks();
-    const rawWorldExtras = new Map<string, Record<string, unknown>>();
+    const st = options.state ?? createPreviewFixtureState({
+        ...(options.emptyLibrary !== undefined ? { emptyLibrary: options.emptyLibrary } : {}),
+        ...(options.longChatMessages !== undefined ? { longChatMessages: options.longChatMessages } : {}),
+    });
+    const { characters, chats, worldBooks, rawWorldExtras, scopeStore, chatRevisions, regexStore, presets, scripts, agentProfiles, agentRuns, agentSessions, mcpServers } = st;
     const activeGenerations = new Set<string>();
     const cancelledGenerations = new Set<string>();
     const pendingPreviewCommits = new Map<string, PendingPreviewCommit>();
-    const regexStore: Record<string, Record<string, unknown>[]> = { global: [], preset: [], scoped: [] };
-    let seq = 1;
+    const management = createPreviewManagementClient(st, {
+        slugifyAvatar: slugifyPreviewAvatar, parseCharacterBytes: parsePreviewCharacterBytes,
+        encodePngWithCard: encodePreviewPngWithCard, applyRegexRules: applyPreviewRegexRules,
+    });
 
-    const fixtures = createInitialStudioFixtures();
-    const { presets, scripts, agentProfiles, agentRuns, agentSessions, mcpServers, llmConnections, syncStatus } = fixtures;
-    let { settings } = fixtures;
-
-    const scopeStore = new Map<string, ScopeBucket>([['global', { revision: 1, variables: { studioLocale: 'zh-CN', diceSystem: 'd100', activeCampaign: '星渊钟楼' } }]]);
-    const chatRevisions = new Map<string, number>();
     const getChatRevision = (stableChatId: string): number => chatRevisions.get(stableChatId) ?? 1;
     const bumpChatRevision = (stableChatId: string): number => { const next = getChatRevision(stableChatId) + 1; chatRevisions.set(stableChatId, next); return next; };
-    for (const bucket of chats.values()) {
-        const activeId = resolveActiveStateId(bucket.messages);
-        const node = bucket.states.find((s) => s.stateId === activeId) ?? bucket.states[bucket.states.length - 1];
-        scopeStore.set(`chat:${bucket.stableChatId}`, { revision: 1, variables: cloneValue(node?.variables ?? {}) });
-    }
     const ensureScope = (key: string): ScopeBucket => { let e = scopeStore.get(key); if (!e) { e = { revision: 0, variables: {} }; scopeStore.set(key, e); } return e; };
 
     const resolveBucket = (avatarOrCtx: string | TauriTavernHelperChatContext, fileName?: string): PreviewChatBucket => {
@@ -145,7 +144,7 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
         onStreamToken?: (chunk: { generationId: string; token: string; fullText: string }) => void,
     ): Promise<{ generationId: string; text: string }> => {
         const explicitId = isRecord(config) ? asStr(config['generation_id'] ?? config['generationId']).trim() : '';
-        const generationId = explicitId || `gen_${kind}_${Date.now()}_${seq++}`;
+        const generationId = explicitId || `gen_${kind}_${Date.now()}_${st.seq++}`;
         const prompt = isRecord(config) ? asStr(config['user_input'] ?? config['prompt']).trim() : '';
         const shouldStream = isRecord(config) && asBool(config['should_stream'] ?? config['shouldStream'], false);
         const charName = ctx.characterName || '林清禾';
@@ -168,6 +167,7 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
     };
 
     return {
+        ...management,
         mode: 'preview',
         attachScopedScriptRuntime: () => {},
         waitForReady: () => Promise.resolve(),
@@ -188,10 +188,12 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
         createCharacterChat: (input): Promise<NativeCreateChatResult> => {
             const key = `${input.characterAvatar}::${input.fileName}`;
             if (chats.has(key)) return Promise.reject(new Error(`Chat '${input.fileName}' already exists`));
-            const stableChatId = `chat_new_${Date.now()}_${seq++}`; const workspaceKey = `chat_preview_${stableChatId}`;
+            const stableChatId = `chat_new_${Date.now()}_${st.seq++}`; const workspaceKey = `chat_preview_${stableChatId}`;
             const greeting = input.firstMes?.trim();
             const messages: NativeChatMessage[] = greeting ? [{ id: `${stableChatId}:floor-0`, messageId: 0, role: 'assistant', name: input.characterName, content: greeting, swipes: [greeting], swipeId: 0, swipeStateIds: [null], swipeReasonings: [null], sendDate: new Date().toISOString().slice(0, 16).replace('T', ' '), stateId: null, hasSandboxHtml: HTML_SANDBOX_RE.test(greeting) }] : [];
             chats.set(key, { stableChatId, workspaceKey, messages, states: [], summary: { fileName: input.fileName, characterAvatar: input.characterAvatar, lastMessage: (greeting ?? '').slice(0, 80), messageCount: messages.length, updatedAtMs: Date.now(), stableChatId } });
+            const charObj = characters.find((c) => c.avatar === input.characterAvatar);
+            if (charObj) charObj.chatCount = (charObj.chatCount ?? 0) + 1;
             scopeStore.set(`chat:${stableChatId}`, { revision: 1, variables: {} });
             return Promise.resolve({ fileName: input.fileName, stableChatId, workspaceKey, messageCount: messages.length });
         },
@@ -207,7 +209,7 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
             const collect = (sid: string | null | undefined) => { let cur = sid ?? null; while (cur && !reachable.has(cur)) { reachable.add(cur); cur = stateMap.get(cur)?.parentStateId ?? null; } };
             for (const m of keptMessages) { collect(m.stateId); m.swipeStateIds?.forEach(collect); }
             const forkedStates = source.states.filter((s) => reachable.has(s.stateId)).map((s) => cloneValue(s));
-            const stableChatId = `chat_fork_${Date.now()}_${seq++}`; const workspaceKey = `chat_preview_${stableChatId}`;
+            const stableChatId = `chat_fork_${Date.now()}_${st.seq++}`; const workspaceKey = `chat_preview_${stableChatId}`;
             const activeStateId = resolveActiveStateId(keptMessages);
             const activeVars = forkedStates.find((s) => s.stateId === activeStateId)?.variables ?? ensureScope(`chat:${source.stableChatId}`).variables;
             chats.set(targetKey, { stableChatId, workspaceKey, messages: keptMessages, states: forkedStates, summary: { fileName: input.targetFileName, characterAvatar: input.characterAvatar, lastMessage: (keptMessages[keptMessages.length - 1]?.content ?? '').slice(0, 80), messageCount: keptMessages.length, updatedAtMs: Date.now(), stableChatId } });
@@ -233,7 +235,7 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
         },
         createChatMessage: (ctx, message) => {
             const bucket = resolveBucket(ctx);
-            bucket.messages.push({ id: `msg-${Date.now()}-${seq++}`, messageId: bucket.messages.length, role: message.role, name: message.name, content: message.content, swipes: [message.content], swipeId: 0, swipeStateIds: [null], swipeReasonings: [null], sendDate: message.sendDate, stateId: null, hasSandboxHtml: HTML_SANDBOX_RE.test(message.content) });
+            bucket.messages.push({ id: `msg-${Date.now()}-${st.seq++}`, messageId: bucket.messages.length, role: message.role, name: message.name, content: message.content, swipes: [message.content], swipeId: 0, swipeStateIds: [null], swipeReasonings: [null], sendDate: message.sendDate, stateId: null, hasSandboxHtml: HTML_SANDBOX_RE.test(message.content) });
             bucket.summary.messageCount = bucket.messages.length; bucket.summary.lastMessage = message.content.slice(0, 80); bucket.summary.updatedAtMs = Date.now(); bumpChatRevision(bucket.stableChatId);
             return Promise.resolve();
         },
@@ -265,7 +267,7 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
                 const rr = asStr(item['role'], 'assistant').toLowerCase();
                 const role: NativeChatMessage['role'] = rr === 'user' || rr === 'system' ? rr : 'assistant';
                 const text = asStr(item['message']);
-                const msg: NativeChatMessage = { id: `raw-${Date.now()}-${seq++}`, messageId: bucket.messages.length, role, name: asStr(item['name'], role === 'user' ? 'User' : 'Assistant'), content: text, swipes: [text], swipeId: 0, swipeStateIds: [null], swipeReasonings: [null], sendDate: new Date().toISOString().slice(0, 16).replace('T', ' '), stateId: null, hasSandboxHtml: HTML_SANDBOX_RE.test(text) };
+                const msg: NativeChatMessage = { id: `raw-${Date.now()}-${st.seq++}`, messageId: bucket.messages.length, role, name: asStr(item['name'], role === 'user' ? 'User' : 'Assistant'), content: text, swipes: [text], swipeId: 0, swipeStateIds: [null], swipeReasonings: [null], sendDate: new Date().toISOString().slice(0, 16).replace('T', ' '), stateId: null, hasSandboxHtml: HTML_SANDBOX_RE.test(text) };
                 bucket.messages.push(msg); out.push({ messageId: msg.messageId, name: msg.name, role: msg.role, message: msg.content });
             }
             bucket.summary.messageCount = bucket.messages.length;
@@ -275,18 +277,19 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
         getLastMessageId: (ctx) => Promise.resolve(resolveBucket(ctx).messages.length - 1),
         getTavernRegexes: (_ctx, q) => { const s = typeof q?.['scope'] === 'string' ? q['scope'] : ''; return Promise.resolve(cloneValue(s ? (regexStore[s] ?? []) : [...(regexStore['global'] ?? []), ...(regexStore['preset'] ?? []), ...(regexStore['scoped'] ?? [])])); },
         replaceTavernRegexes: (_ctx, scope, regexes) => { regexStore[scope] = cloneValue(regexes); return Promise.resolve(cloneValue(regexStore[scope])); },
-        formatAsTavernRegexedString: (_ctx, req) => {
-            let text = asStr(req['text']);
-            for (const rule of [...(regexStore['global'] ?? []), ...(regexStore['preset'] ?? []), ...(regexStore['scoped'] ?? [])]) {
-                const pat = rule['disabled'] === true ? '' : asStr(rule['findRegex'] ?? rule['find_regex']);
-                if (!pat) continue;
-                try { text = text.replace(new RegExp(pat, 'gu'), asStr(rule['replaceString'] ?? rule['replace_string'])); } catch { /* skip invalid regex */ }
-            }
-            return Promise.resolve(text);
-        },
+        formatAsTavernRegexedString: (_ctx, req) => Promise.resolve(applyPreviewRegexRules(
+            [...(regexStore['global'] ?? []), ...(regexStore['preset'] ?? []), ...(regexStore['scoped'] ?? [])],
+            {
+                text: asStr(req['text']),
+                ...(typeof req['placement'] === 'number' ? { placement: req['placement'] } : {}),
+                ...(typeof req['isMarkdown'] === 'boolean' ? { isMarkdown: req['isMarkdown'] } : {}),
+                ...(typeof req['isPrompt'] === 'boolean' ? { isPrompt: req['isPrompt'] } : {}),
+                ...(typeof req['depth'] === 'number' ? { depth: req['depth'] } : {}),
+            },
+        )),
         async streamChatCompletion(input, handlers: NativeGenerationStreamHandlers): Promise<NativeGenerationResult> {
             const bucket = resolveBucket(input.context);
-            const generationId = `gen_preview_${Date.now()}_${seq++}`;
+            const generationId = `gen_preview_${Date.now()}_${st.seq++}`;
             activeGenerations.add(generationId); handlers.onStart?.(generationId);
             const charName = input.context.characterName || '林清禾';
             const snippet = input.userPrompt.trim().slice(0, 32) || '继续推进场景';
@@ -314,7 +317,7 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
             }
             const prevAff = typeof chatEntry.variables['affection'] === 'number' ? chatEntry.variables['affection'] : 74;
             const nextVars: Record<string, unknown> = { ...chatEntry.variables, affection: Math.min(100, prevAff + 1) };
-            const nextStateId = `st_preview_${bucket.states.length + 1}_${seq++}`;
+            const nextStateId = `st_preview_${bucket.states.length + 1}_${st.seq++}`;
             const parentStateId = input.mode === 'regenerate' && typeof input.upToMessageCount === 'number'
                 ? (input.upToMessageCount > 0 ? resolveActiveStateId(bucket.messages, input.upToMessageCount - 1) : null)
                 : resolveActiveStateId(bucket.messages);
@@ -342,7 +345,7 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
                     committedStateId = pending.node.stateId;
                 }
                 const effectiveStateId = committedStateId ?? (input.stateId?.trim() || null);
-                const { messageId, swipeId } = applyPreviewGenerationCommit(bucket, input, effectiveStateId, `msg-${Date.now()}-${seq++}`);
+                const { messageId, swipeId } = applyPreviewGenerationCommit(bucket, input, effectiveStateId, `msg-${Date.now()}-${st.seq++}`);
                 bumpChatRevision(bucket.stableChatId);
                 return Promise.resolve({ messageId, swipeId, stateId: effectiveStateId, ...(committedVars ? { nextVariables: committedVars } : {}) });
             } catch (err) {
@@ -372,7 +375,7 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
         listBranchStates: (avatar, fileName) => Promise.resolve(cloneValue(resolveBucket(avatar, fileName).states)),
         commitBranchState: (input) => {
             const bucket = resolveBucket(input.characterAvatar, input.fileName);
-            const node: NativeBranchStateNode = { stateId: `st_fork_${Date.now()}_${seq++}`, parentStateId: input.parentStateId, runId: null, createdAtMs: Date.now(), variables: cloneValue(input.variables), sceneWorkingSet: cloneValue(input.sceneWorkingSet ?? {}) };
+            const node: NativeBranchStateNode = { stateId: `st_fork_${Date.now()}_${st.seq++}`, parentStateId: input.parentStateId, runId: null, createdAtMs: Date.now(), variables: cloneValue(input.variables), sceneWorkingSet: cloneValue(input.sceneWorkingSet ?? {}) };
             bucket.states.push(node); const entry = ensureScope(`chat:${bucket.stableChatId}`); entry.variables = cloneValue(input.variables); entry.revision += 1;
             return Promise.resolve(cloneValue(node));
         },
@@ -397,7 +400,7 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
         setLorebookEntriesRaw: (bookName, entries) => {
             const book = worldBooks.get(bookName);
             return Promise.resolve(entries.map((raw) => {
-                const uid = asNum(raw['uid'], Date.now() + seq++);
+                const uid = asNum(raw['uid'], Date.now() + st.seq++);
                 const prev = book?.entries.find((e) => e.uid === uid);
                 const mergedRaw = { ...(rawWorldExtras.get(`${bookName}#${uid}`) ?? {}), ...cloneValue(raw) };
                 rawWorldExtras.set(`${bookName}#${uid}`, mergedRaw);
@@ -411,7 +414,7 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
             }));
         },
         createLorebookEntriesRaw: (bookName, entries) => Promise.resolve(entries.map((raw) => {
-            const uid = asNum(raw['uid'], 1000 + seq++);
+            const uid = asNum(raw['uid'], 1000 + st.seq++);
             rawWorldExtras.set(`${bookName}#${uid}`, cloneValue(raw));
             return { ...cloneValue(raw), ...upsertWorldEntrySync(bookName, { uid, comment: asStr(raw['comment']), keys: asStrArr(raw['keys'] ?? raw['key']), content: asStr(raw['content']), disabled: asBool(raw['disabled'], raw['enabled'] === false), constant: asBool(raw['constant'], false) }) };
         })),
@@ -435,8 +438,8 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
         },
         deletePreset: (presetType, name) => { const apiId = normalizePresetApiId(presetType); const i = presets.findIndex((p) => p.presetType === apiId && p.name === name); if (i >= 0) presets.splice(i, 1); return Promise.resolve(); },
         previewEjsTemplate: (input) => {
-            const bucket = resolveBucket(input.stableChatId ? { stableChatId: input.stableChatId } : {});
-            const ev = renderSafeEjsPreview(input.source, ensureScope(`chat:${bucket.stableChatId}`).variables, input.characterName ?? '林清禾');
+            const vars = chats.size > 0 ? ensureScope(`chat:${resolveBucket(input.stableChatId ? { stableChatId: input.stableChatId } : {}).stableChatId}`).variables : {};
+            const ev = renderSafeEjsPreview(input.source, vars, input.characterName ?? '林清禾');
             return Promise.resolve({ renderedText: ev.rendered, durationMs: 2, diagnostics: ev.diagnostics, injects: [], mutations: ev.mutations, totalTokens: estimateTokens(ev.rendered) });
         },
         compileContextPreview: (input) => Promise.resolve(buildPreviewContextResult(resolveBucket(input.characterAvatar, input.fileName), input)),
@@ -462,22 +465,20 @@ export function createPreviewShellClient(options: PreviewShellClientOptions = {}
         listAgentProfiles: () => Promise.resolve(cloneValue(agentProfiles)),
         listAgentRuns: () => Promise.resolve(cloneValue(agentRuns)),
         listAgentSessions: () => Promise.resolve(cloneValue(agentSessions)),
-        createAgentSession: () => { const c: NativeAgentSessionSummary = { sessionId: `session_preview_${Date.now()}_${seq++}`, title: 'New Session', updatedAtMs: Date.now(), messageCount: 0, status: 'idle' }; agentSessions.unshift(c); return Promise.resolve(cloneValue(c)); },
+        createAgentSession: () => { const c: NativeAgentSessionSummary = { sessionId: `session_preview_${Date.now()}_${st.seq++}`, title: 'New Session', updatedAtMs: Date.now(), messageCount: 0, status: 'idle' }; agentSessions.unshift(c); return Promise.resolve(cloneValue(c)); },
         startAgentSessionRun: (sessionId, prompt) => {
             const s = agentSessions.find((x) => x.sessionId === sessionId);
             if (!s) return Promise.reject(new Error(`Agent session not found: ${sessionId}`));
             s.messageCount += 2; s.updatedAtMs = Date.now();
             if (s.title === 'New Session' && prompt.trim()) s.title = prompt.trim().slice(0, 60);
-            const run: NativeAgentRunSummary = { runId: `run_session_${Date.now()}_${seq++}`, profileId: 'story-director', status: 'completed', createdAtMs: Date.now(), summary: `Session ${sessionId}: ${prompt.trim().slice(0, 48)}` };
+            const run: NativeAgentRunSummary = { runId: `run_session_${Date.now()}_${st.seq++}`, profileId: 'story-director', status: 'completed', createdAtMs: Date.now(), summary: `Session ${sessionId}: ${prompt.trim().slice(0, 48)}` };
             agentRuns.unshift(run); return Promise.resolve(cloneValue(run));
         },
         listMcpServers: () => Promise.resolve(cloneValue(mcpServers)),
         toggleMcpServer: (id, enabled) => { const s = mcpServers.find((x) => x.id === id); if (!s) return Promise.reject(new Error(`MCP server not found: ${id}`)); s.enabled = enabled; s.status = enabled ? 'active' : 'paused'; return Promise.resolve(cloneValue(s)); },
-        listLlmConnections: () => Promise.resolve(cloneValue(llmConnections)),
-        getSyncStatus: () => Promise.resolve(cloneValue(syncStatus)),
-        getSettings: () => Promise.resolve(cloneValue(settings)),
-        updateSettings: (patch) => { settings = { ...settings, ...patch }; return Promise.resolve(cloneValue(settings)); },
-        triggerSlash: (ctx, cmd) => Promise.resolve({ pipe: cmd.replace(/^\/echo\s+/iu, ''), echoes: [`[preview slash] ${cmd}`], mutatedChat: false, mutatedVariables: false, mutatedWorldInfo: false, triggerRequested: false, chatVariables: cloneValue(ensureScope(`chat:${resolveBucket(ctx).stableChatId}`).variables), globalVariables: cloneValue(ensureScope('global').variables) }),
+        getSettings: () => Promise.resolve(cloneValue(st.settings)),
+        updateSettings: (patch) => { st.settings = { ...st.settings, ...patch }; return Promise.resolve(cloneValue(st.settings)); },
+        triggerSlash: (ctx, cmd) => Promise.resolve({ pipe: cmd.replace(/^\/echo\s+/iu, ''), echoes: [`[preview slash] ${cmd}`], mutatedChat: false, mutatedVariables: false, mutatedWorldInfo: false, triggerRequested: false, chatVariables: chats.size > 0 ? cloneValue(ensureScope(`chat:${resolveBucket(ctx).stableChatId}`).variables) : {}, globalVariables: cloneValue(ensureScope('global').variables) }),
         substituteParams: (ctx, text) => Promise.resolve(text.replaceAll('{{char}}', ctx.characterName || '林清禾').replaceAll('{{user}}', ctx.userName || '调查员')),
     };
 }

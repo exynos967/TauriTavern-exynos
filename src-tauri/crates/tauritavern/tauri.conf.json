@@ -49,8 +49,7 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../../default/": "default/",
-      "../../../src/scripts/templates/": "frontend-templates/"
+      "../../../default/": "default/"
     },
     "linux": {
       "appimage": {

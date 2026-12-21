@@ -19,7 +19,8 @@ const PRESET_API_ID_MAP: Readonly<Record<string, string>> = {
     instruct: 'instruct', context: 'context', sysprompt: 'sysprompt', reasoning: 'reasoning',
 };
 
-export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+export const isRecord = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v) && !ArrayBuffer.isView(v) && !(v instanceof ArrayBuffer);
 export const asStr = (v: unknown, fb = ''): string => (typeof v === 'string' ? v : fb);
 export const asNum = (v: unknown, fb = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
 export const asBool = (v: unknown, fb = false): boolean => (typeof v === 'boolean' ? v : fb);
@@ -29,12 +30,12 @@ export const rec = (v: unknown): Record<string, unknown> => (isRecord(v) ? v : {
 export const recArr = (v: unknown): Record<string, unknown>[] => (Array.isArray(v) ? v.filter(isRecord) : []);
 
 export function decodeJsonPayload(raw: unknown): Record<string, unknown> {
-    if (isRecord(raw)) return raw;
     let text = '';
     if (typeof raw === 'string') text = raw;
     else if (raw instanceof Uint8Array) text = new TextDecoder().decode(raw);
     else if (raw instanceof ArrayBuffer) text = new TextDecoder().decode(new Uint8Array(raw));
     else if (Array.isArray(raw)) text = new TextDecoder().decode(Uint8Array.from(raw.filter((n): n is number => typeof n === 'number')));
+    else if (isRecord(raw)) return raw;
     if (!text.trim()) return {};
     try { const parsed: unknown = JSON.parse(text); return isRecord(parsed) ? parsed : {}; } catch { return {}; }
 }

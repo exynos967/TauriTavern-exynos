@@ -1,6 +1,6 @@
 # TauriTavern 项目文档
 
-TauriTavern 保留 SillyTavern 的前端体验与扩展生态，用 Tauri 和 Rust 后端提供本地存储、模型调用及平台能力。
+TauriTavern 采用原生 React 19 Shell 与 Tauri/Rust 后端提供本地存储、模型调用、原生三件套（Async EJS、楼层沙箱、后台脚本）及跨平台能力，并在导入/导出与沙箱边界兼容 SillyTavern 社区资产。
 
 ## 开始阅读
 

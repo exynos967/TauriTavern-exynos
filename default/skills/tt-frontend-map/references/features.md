@@ -1,86 +1,63 @@
 # Feature map
 
-Each feature lists the files that implement it, as served from the app, and the main functions or objects to search for. Upstream SillyTavern code is in `/script.js` and `/scripts/`; TauriTavern's host code is in `/tauri/main/`.
+Each feature lists the Phase 4 Native React 19 Shell files and minimal Tauri host runtime modules that implement it, along with the main symbols to search for.
 
-## Generation
+## Chat, branch state & generation
 
-- **Sending and generating**, in `/script.js`:
-  - The send button `#send_but` calls `sendTextareaMessage`, which leads to `Generate`.
-  - `Generate` builds and sends a generation; `sendMessageAsUser` adds the user's message.
-  - Requests go through `sendGenerationRequest` and `sendStreamingRequest`; streaming is handled by `StreamingProcessor`.
-  - The reply is processed by `cleanUpMessage` and stored by `saveReply`.
-  - Extensions generate with `generateQuietPrompt` and `generateRaw`.
-- **Agent Mode.** When it is on (`agentModeEnabled` in the Agent System settings), the request does not go to the model directly.
-  - `sendTextareaMessage` gets the run options from `getAgentGenerationOptions` in `/scripts/tauritavern/agent/agent-generation-router.js`.
-  - `Generate` builds the prompt as usual, then freezes the inputs and starts an Agent run with `startAgentRunFromGeneratedPrompt`.
-  - The Rust Agent runtime calls the model; see `references/API/Agent.md` in the tt-docs skill.
-- **Chat Completion requests**, in `/scripts/openai.js`:
-  - `prepareOpenAIMessages` assembles the messages, using `populateChatCompletion` and `populateChatHistory`.
-  - `sendOpenAIRequest` with `createGenerationParameters` sends them, and `getStreamingReply` reads the stream.
-  - The page's `/api/backends/chat-completions/*` requests are answered by `/tauri/main/routes/ai-routes.js`, which calls the Rust backend.
-- **Prompt Manager**: `/scripts/PromptManager.js` (`PromptManager`). The order of prompts is in `SillyTavern.getContext().chatCompletionSettings.prompt_order`.
-- **Presets**: `/scripts/preset-manager.js` (`getPresetManager`, `PresetManager`).
-- **Text Completion formatting** (not used by Chat Completion): instruct mode in `/scripts/instruct-mode.js`, system prompts in `/scripts/sysprompt.js`, and the context template's story string in `/scripts/power-user.js` (`renderStoryString`).
+- **Virtualized chat workspace**: `/scripts/tauri/ui/native-shell/components/ChatWorkspace.tsx` renders messages using `@tanstack/virtual-core`, swipe controls, floor sandbox frames, and the script action bar.
+- **Generation lifecycle & streaming**:
+  - `/scripts/tauri/ui/native-shell/store/generationController.ts` orchestrates chat send, continue, regenerate, stop, and branch state refresh.
+  - `/scripts/tauri/ui/native-shell/ipc/streamDrain.ts` drains Tauri streaming channels into store updates.
+  - `/tauri/main/services/ai/generation-stream.js` and `/tauri/main/services/ai/ai-error-presenter.js` handle stream framing and user-facing error presentation.
+  - `/tauri/main/kernel/upstream-failure.js`, `/tauri/main/kernel/abort-error.js`, and `/scripts/util/command-error-utils.js` normalize cancellation and Rust command errors.
+- **State store & serialized floor mutations**:
+  - `/scripts/tauri/ui/native-shell/store/shellStore.ts` (`createNativeShellStore`, `runSerializedChatMutation`) and `/scripts/tauri/ui/native-shell/store/storeHelpers.ts`.
+  - `/scripts/tauri/ui/native-shell/ipc/client.ts` (`createNativeShellClient`, `createBridgeAdapter`) and `/scripts/tauri/ui/native-shell/ipc/mappers.ts`.
 
-## World info
+## Floor interactive cards & scoped scripts (TavernHelper)
 
-- **Scanning and placement**, in `/scripts/world-info.js`:
-  - `checkWorldInfo` scans for entries, and `getWorldInfoPrompt` produces the text that goes into the prompt;
-  - `getSortedEntries` gives the entries in order, `world_info_position` the positions and `world_info_logic` the key logic.
-- **Loading and saving lorebooks**: `/scripts/world-info-persistence.js` (`loadWorldInfo`, `saveWorldInfo`), a TauriTavern file.
-- **Last generation's activated entries**: `api.worldInfo`, documented in `references/API/WorldInfo.md` in the tt-docs skill.
+- **Floor sandbox component**: `/scripts/tauri/ui/tavern-helper/TavernHelperSandboxFrame.tsx` mounts isolated `sandbox="allow-scripts"` iframes with `MessagePort` handshake.
+- **Floor admission & sync mirror**:
+  - `/scripts/tauri/ui/native-shell/runtime/floorAdmission.ts` (`FloorRuntimeAdmission`) enforces bounded LRU active iframe slots and pinned floors.
+  - `/scripts/tauri/ui/native-shell/runtime/sandboxMirror.ts` (`buildCanonicalSandboxMirror`) prepares canonical variable and script snapshots for sandboxes.
+  - `/scripts/tauri/ui/native-shell/runtime/nativeRuntimeHost.ts` (`createNativeRuntimeHost`) manages scoped script lifecycle and runtime status.
+- **Host sandbox & script runtime**:
+  - `/tauri/main/services/tavern-helper/sandbox-host-controller.js` and `/tauri/main/services/tavern-helper/sandbox-rpc-dispatch.js` handle host-side `MessagePort` RPC and mirror broadcast.
+  - `/tauri/main/services/tavern-helper/sandbox-prelude.js`, `/tauri/main/services/tavern-helper/protocol.js`, `/tauri/main/services/tavern-helper/offline-libs.js`, and `/tauri/main/services/tavern-helper/mirror-projection.js` implement the sandbox prelude, local sync mirror, and offline `_`/`YAML`/`zod`/`$`/`DOMPurify` runtime.
+  - `/tauri/main/services/tavern-helper/scoped-script-runtime.js` executes `global` / `preset` / `character` headless scripts with SHA-256 approval gating.
+  - `/tauri/main/api/tavern-helper.js` and `/tauri/main/api/tavern-helper-worldbook-scripts.js` bridge TavernHelper variable, worldbook, script, and message RPCs to Rust.
+- **Script manager & native action bar**:
+  - `/scripts/tauri/ui/native-shell/components/ScriptManagerWorkspace.tsx` manages script scopes, hash approvals, and button visibility.
+  - `/scripts/tauri/ui/tavern-helper/ScriptActionBar.tsx` renders native script shortcut buttons.
 
-## Regex
+## World info (Lorebook)
 
-- **Engine**: `/scripts/extensions/regex/engine.js`. `getRegexedString` and `runRegexScript` apply the scripts, and `regex_placement` says where a script applies (user input, AI output, slash commands, world info, reasoning).
-- **Editor**: `/scripts/extensions/regex/index.js`.
+- **Workspace UI**: `/scripts/tauri/ui/native-shell/components/WorldInfoWorkspace.tsx` manages SQLite single-entry lorebooks and keyword / FTS / vector / graph search modes.
+- **IPC & mapping**: `/scripts/tauri/ui/native-shell/ipc/client.ts` and `/scripts/tauri/ui/native-shell/ipc/mappers.ts`.
+- **Backend contract**: see `references/API/WorldInfo.md` in the tt-docs skill.
 
-## Macros
+## Presets, Prompt Manager & EJS preview
 
-- `substituteParams` in `/script.js` expands macros in text.
-- The default engine is the legacy one in `/scripts/macros.js`. The new engine in `/scripts/macros/` (`MacroEngine`, `MacroRegistry`) is used when `powerUserSettings.experimental_macro_engine` is on.
-- `SillyTavern.getContext().macros` is documented in `references/API/Macros.md` in the tt-docs skill.
+- **Workspace UI**: `/scripts/tauri/ui/native-shell/components/PresetEjsWorkspace.tsx` edits SQLite presets, prompt entries, and runs live Rust QuickJS EJS + context compiler previews.
+- **IPC & store**: `/scripts/tauri/ui/native-shell/ipc/client.ts` and `/scripts/tauri/ui/native-shell/store/shellStore.ts`.
 
-## Slash commands (STscript)
+## Agent, in-app assistant & MCP
 
-- **Running**: `/scripts/slash-commands.js` (`executeSlashCommands`, `executeSlashCommandsWithOptions`).
-- **Parsing and registration**: `/scripts/slash-commands/SlashCommandParser.js` (`addCommandObject`) and `/scripts/slash-commands/SlashCommand.js` (`fromProps`).
+- **First-class Agent & MCP workspace**: `/scripts/tauri/ui/native-shell/components/AgentMcpWorkspace.tsx` manages Agent profiles, sessions, Skills, and MCP server connections/tool tests.
+- **Right inspector panel**: `/scripts/tauri/ui/native-shell/components/RightInspectorPanel.tsx` hosts the Assistant, live variable State, and Provenance tabs.
+- **Typed assistant tools**:
+  - `/scripts/tauri/ui/native-shell/commands/shellCommandBus.ts` (`createNativeShellCommandBus`, `registerNativeShellAssistantTools`) validates and executes structured app commands.
+  - `/tauri/main/api/agent-tools.js` (`createAgentToolsApi`) registers and dispatches frontend assistant tools over Tauri IPC.
+- **Backend contract**: see `references/API/Agent.md` and `references/API/MCP.md` in the tt-docs skill.
 
-## Variables
+## Settings, Sync & platform bridge
 
-- `/scripts/variables.js` (`getLocalVariable`, `setLocalVariable`, `getGlobalVariable`, `setGlobalVariable`).
-- Local variables are stored in the chat metadata (`chatMetadata.variables`), global ones in `extensionSettings.variables.global`.
+- **Workspace UI**: `/scripts/tauri/ui/native-shell/components/SettingsSyncWorkspace.tsx` configures TauriTavern performance/interface settings, LAN/TT-Sync, and runtime diagnostics.
+- **Tauri IPC bridge**: `/tauri-bridge.js` (`invoke`, `listen`, `createChannel`, `getTauriTavernSettings`, `updateTauriTavernSettings`, `getRuntimePaths`, `pickDataRoot`, `openExternalUrl`).
+- **Binary helpers & IDs**: `/tauri/main/binary-utils.js`, `/tauri/main/api/api-helpers.js`, and `/tauri/main/kernel/random-id.js`.
 
-## Extensions
+## Layout, styling & shared UI primitives
 
-- **Loader**: `/scripts/extensions.js` (`activateExtensions`, `loadExtensionSettings`, `extension_settings`, `extensionNames`).
-- **Asset loading**: `/scripts/extensions/runtime/asset-loader.js`. `/scripts/extensions/runtime/third-party-runtime.js` picks the flattened stylesheet for WebViews without CSS `@layer`.
-- **Install, update and discovery routes**: `/tauri/main/routes/extensions-routes.js`.
-
-## Settings and themes
-
-- **SillyTavern settings**: `saveSettings` and `saveSettingsDebounced` in `/script.js`, written through `/scripts/tauri/setting/settings-persistence.js`.
-- **Power-user settings and themes**: `/scripts/power-user.js` (`loadPowerUserSettings`, `applyTheme`).
-- **TauriTavern settings**: the panel is `/scripts/tauri/setting/settings-app/SettingsApp.tsx`; values are read and saved through `/tauri-bridge.js`. The day and night theme switching is in `/tauri/main/services/dynamic-theme/`.
-
-## Characters, groups and personas
-
-- **Characters**, in `/script.js`: `getCharacters`, `getOneCharacter`, `selectCharacterById` and `importCharacter`. Host routes are in `/tauri/main/routes/character-routes.js`.
-- **Group chats**: `/scripts/group-chats.js` (`generateGroupWrapper`, `getGroups`, `openGroupById`).
-- **Personas**: `/scripts/personas.js` (`setUserAvatar`, `createPersona`, `setPersonaDescription`).
-- **Tags**: `/scripts/tags.js`.
-- **Quick replies**: `/scripts/extensions/quick-reply/index.js`, with the sets and replies in `/scripts/extensions/quick-reply/src/`.
-
-## Chat display
-
-- **Rendering**: `printMessages`, `addOneMessage` and `messageFormatting` in `/script.js`.
-- **TauriTavern's ChatSurface**, which owns the chat area, bounds and virtualizes it, and hosts renderer extensions: `/tauri/main/services/chat-surface/` and `/tauri/main/adapters/chat-surface/`. Its page API is `/tauri/main/api/chat-surface.js`.
-- **Prompt itemization**, the per-message prompt breakdown: `/scripts/itemized-prompts.js`.
-
-## Shared pieces
-
-- **Popups**: `/scripts/popup.js` (`Popup`, `callGenericPopup`).
-- **Top bar drawers**: opening and closing, including closing the other drawers, is `doNavbarIconClick` in `/script.js`. Open state and accessibility attributes are in `/scripts/drawers.js`.
-- **Events**: `/scripts/events.js` (`event_types`).
-- **Extension context**: `/scripts/st-context.js` (`getContext`).
-- **Translations**: `/scripts/i18n.js`, with locale files in `/locales/`.
+- **Shell layout**: `/scripts/tauri/ui/native-shell/components/ShellLayout.tsx` and `/scripts/tauri/ui/native-shell/NativeShellApp.tsx`.
+- **Stylesheets**: `/scripts/tauri/ui/native-shell/native-shell.css`, `/scripts/tauri/ui/native-shell/styles/tokens.css`, `/scripts/tauri/ui/native-shell/styles/layout.css`, and `/scripts/tauri/ui/native-shell/styles/workspaces.css`.
+- **Shared mounting & types**: `/scripts/tauri/ui/mount.tsx`, `/scripts/tauri/ui/native-shell/types.ts`, and `/scripts/tauri/ui/native-shell/clientTypes.ts`.

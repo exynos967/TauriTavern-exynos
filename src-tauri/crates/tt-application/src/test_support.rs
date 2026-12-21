@@ -22,14 +22,6 @@ pub(crate) struct TestSecretRepository {
 }
 
 impl TestSecretRepository {
-    pub(crate) fn empty() -> Self {
-        Self {
-            fallback: None,
-            entries: HashMap::new(),
-            ignore_id: false,
-        }
-    }
-
     pub(crate) fn always(value: impl Into<String>) -> Self {
         Self {
             fallback: Some(value.into()),

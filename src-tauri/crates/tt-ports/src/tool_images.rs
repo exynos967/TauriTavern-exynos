@@ -24,8 +24,7 @@ impl ToolImageFormat {
     }
 }
 
-/// Longest edge of a stored tool image, in pixels. `CAPTURE_MAX_EDGE` in
-/// `packages/app-use/src/capture.ts` must not exceed it, or captures are resampled and re-encoded twice.
+/// Longest edge of a stored tool image, in pixels.
 pub const MAX_TOOL_IMAGE_EDGE: u32 = 1280;
 pub const MAX_TOOL_IMAGE_BYTES: usize = 1_000_000;
 

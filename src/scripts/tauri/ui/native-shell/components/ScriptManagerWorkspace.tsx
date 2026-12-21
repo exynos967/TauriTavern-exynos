@@ -2,10 +2,19 @@ import { useState } from 'react';
 import type {
     NativeScriptItem, NativeScriptScopeKind, NativeShellState, NativeShellStore,
 } from '../types.ts';
+import { QuickReplyManagerPanel } from './QuickReplyManagerPanel.tsx';
+import { RegexManagerPanel } from './RegexManagerPanel.tsx';
 
 export type ScriptManagerWorkspaceProps = { state: NativeShellState; store: NativeShellStore };
 
 type ScopeFilter = 'all' | NativeScriptScopeKind;
+type StudioSection = 'scripts' | 'regex' | 'quick-replies';
+
+const STUDIO_SECTIONS: readonly { id: StudioSection; label: string }[] = [
+    { id: 'scripts', label: 'Scripts' },
+    { id: 'regex', label: '3-Tier Regex' },
+    { id: 'quick-replies', label: 'Quick Replies' },
+];
 
 const SCOPE_TABS: readonly { id: ScopeFilter; label: string }[] = [
     { id: 'all', label: 'All' },
@@ -33,6 +42,7 @@ function scriptBlockReason(script: NativeScriptItem): string | null {
 }
 
 export function ScriptManagerWorkspace({ state, store }: ScriptManagerWorkspaceProps) {
+    const [activeSection, setActiveSection] = useState<StudioSection>('scripts');
     const [scopeFilter, setScopeFilter] = useState<ScopeFilter>('all');
     const [selectedKey, setSelectedKey] = useState<string | null>(null);
     const [busy, setBusy] = useState(false);
@@ -51,8 +61,44 @@ export function ScriptManagerWorkspace({ state, store }: ScriptManagerWorkspaceP
     };
 
     const violations = state.scriptRuntimeSnapshot.violations;
+    const activeTabId = `tt-th-tab-${activeSection}`;
+    const activePanelId = `tt-th-panel-${activeSection}`;
 
     return (
+        <div className="tt-ns-workspace-body">
+            <div
+                className="tt-ns-tab-strip"
+                role="tablist"
+                aria-label="TavernHelper Studio Sections"
+                style={{ flexShrink: 0 }}
+            >
+                {STUDIO_SECTIONS.map((section) => (
+                    <button
+                        key={section.id}
+                        id={`tt-th-tab-${section.id}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeSection === section.id}
+                        aria-controls={`tt-th-panel-${section.id}`}
+                        className={`tt-ns-tab-btn${activeSection === section.id ? ' is-active' : ''}`}
+                        onClick={() => setActiveSection(section.id)}
+                    >
+                        {section.label}
+                    </button>
+                ))}
+            </div>
+
+            <div
+                id={activePanelId}
+                role="tabpanel"
+                aria-labelledby={activeTabId}
+                className="tt-ns-workspace-body"
+            >
+                {activeSection === 'regex' ? (
+                    <RegexManagerPanel state={state} store={store} />
+                ) : activeSection === 'quick-replies' ? (
+                    <QuickReplyManagerPanel state={state} store={store} />
+                ) : (
         <div className="tt-ns-split-workspace">
             <aside className="tt-ns-split-list" aria-label="TavernHelper Scripts List">
                 <div className="tt-ns-sidebar-header">
@@ -219,6 +265,9 @@ export function ScriptManagerWorkspace({ state, store }: ScriptManagerWorkspaceP
                     </div>
                 )}
             </section>
+        </div>
+                )}
+            </div>
         </div>
     );
 }

@@ -10,8 +10,21 @@ pub struct LlmConnectionIdDto {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SaveLlmConnectionSecretDto {
+    pub key: String,
+    pub value: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SaveLlmConnectionDto {
     pub connection: LlmConnectionDefinition,
+    #[serde(default)]
+    pub create_only: bool,
+    #[serde(default)]
+    pub secret: Option<SaveLlmConnectionSecretDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]

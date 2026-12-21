@@ -1,23 +1,33 @@
 /* TauriTavern Native React 19 Shell — 3-Column Studio Frame & Responsive Drawers */
 
+.tt-ns-shell {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
 .tt-ns-app {
     display: flex;
     width: 100%;
     height: 100%;
+    flex: 1;
+    min-height: 0;
     overflow: hidden;
     background: var(--tt-ns-bg);
     color: var(--tt-ns-ink);
 }
 
 .tt-ns-rail {
-    width: 58px;
+    width: calc(58px + max(env(safe-area-inset-left, 0px), var(--tt-safe-left, 0px)));
     flex-shrink: 0;
     background: var(--tt-ns-bg-subtle);
     border-right: 1px solid var(--tt-ns-border);
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 12px 6px;
+    padding: calc(12px + max(env(safe-area-inset-top, 0px), var(--tt-safe-top, 0px))) 6px calc(12px + max(env(safe-area-inset-bottom, 0px), var(--tt-safe-bottom, 0px))) calc(6px + max(env(safe-area-inset-left, 0px), var(--tt-safe-left, 0px)));
     gap: 6px;
     z-index: 50;
 }
@@ -170,16 +180,23 @@
     background: var(--tt-ns-bg);
 }
 
-.tt-ns-topbar {
-    height: 52px;
+.tt-ns-topbar,
+.tt-ns-header {
+    min-height: calc(52px + max(env(safe-area-inset-top, 0px), var(--tt-safe-top, 0px)));
     flex-shrink: 0;
-    padding: 0 16px;
+    padding: max(env(safe-area-inset-top, 0px), var(--tt-safe-top, 0px)) calc(16px + max(env(safe-area-inset-right, 0px), var(--tt-safe-right, 0px))) 0 16px;
     border-bottom: 1px solid var(--tt-ns-border);
     background: var(--tt-ns-surface);
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+}
+
+.tt-ns-shell .tt-ns-composer-dock,
+.tt-ns-shell .tt-ns-composer {
+    padding-bottom: calc(14px + max(env(safe-area-inset-bottom, 0px), var(--tt-safe-bottom, 0px)));
+    padding-right: calc(20px + max(env(safe-area-inset-right, 0px), var(--tt-safe-right, 0px)));
 }
 
 .tt-ns-topbar-left,
@@ -248,6 +265,43 @@
 
 .tt-ns-drawer-backdrop { display: none; }
 
+/* Accessible Modal Dialog Layer */
+.tt-ns-modal-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: calc(16px + max(env(safe-area-inset-top, 0px), var(--tt-safe-top, 0px))) calc(16px + max(env(safe-area-inset-right, 0px), var(--tt-safe-right, 0px))) calc(16px + max(env(safe-area-inset-bottom, 0px), var(--tt-safe-bottom, 0px))) calc(16px + max(env(safe-area-inset-left, 0px), var(--tt-safe-left, 0px)));
+}
+
+.tt-ns-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 91;
+    border: 0;
+    padding: 0;
+    background: rgba(0, 0, 0, 0.54);
+    cursor: default;
+}
+
+.tt-ns-modal-card {
+    position: relative;
+    z-index: 92;
+    width: min(540px, 100%);
+    max-height: min(86vh, 720px);
+    overflow-y: auto;
+    border-radius: var(--tt-ns-radius-lg);
+    border: 1px solid var(--tt-ns-border-strong);
+    background: var(--tt-ns-surface);
+    box-shadow: var(--tt-ns-shadow);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
 @media (max-width: 1120px) {
     .tt-ns-inspector { width: 290px; }
     .tt-ns-sidebar { width: 240px; }
@@ -257,7 +311,7 @@
     .tt-ns-drawer-backdrop {
         display: block;
         position: fixed;
-        inset: 52px 0 0 58px;
+        inset: calc(52px + max(env(safe-area-inset-top, 0px), var(--tt-safe-top, 0px))) 0 0 calc(58px + max(env(safe-area-inset-left, 0px), var(--tt-safe-left, 0px)));
         z-index: 38;
         background: rgba(0, 0, 0, 0.42);
         border: 0;
@@ -267,14 +321,15 @@
     .tt-ns-sidebar,
     .tt-ns-inspector {
         position: fixed;
-        top: 52px;
+        top: calc(52px + max(env(safe-area-inset-top, 0px), var(--tt-safe-top, 0px)));
         bottom: 0;
-        width: min(320px, calc(100vw - 58px));
-        max-width: min(320px, calc(100vw - 58px));
+        padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--tt-safe-bottom, 0px));
+        width: min(320px, calc(100vw - 58px - max(env(safe-area-inset-left, 0px), var(--tt-safe-left, 0px))));
+        max-width: min(320px, calc(100vw - 58px - max(env(safe-area-inset-left, 0px), var(--tt-safe-left, 0px))));
         box-shadow: var(--tt-ns-shadow);
     }
-    .tt-ns-sidebar { left: 58px; z-index: 42; }
-    .tt-ns-inspector { right: 0; z-index: 44; }
+    .tt-ns-sidebar { left: calc(58px + max(env(safe-area-inset-left, 0px), var(--tt-safe-left, 0px))); z-index: 42; }
+    .tt-ns-inspector { right: 0; padding-right: max(env(safe-area-inset-right, 0px), var(--tt-safe-right, 0px)); z-index: 44; }
 }
 
 @media (max-width: 840px) {

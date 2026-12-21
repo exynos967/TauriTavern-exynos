@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { NativeShellState, NativeShellStore } from '../types.ts';
+import { LlmConnectionPanel } from './LlmConnectionPanel.tsx';
 
 export type AgentMcpWorkspaceProps = { state: NativeShellState; store: NativeShellStore };
 
@@ -188,30 +189,7 @@ export function AgentMcpWorkspace({ state, store }: AgentMcpWorkspaceProps) {
                 ) : <p className="tt-ns-item-sub">No MCP servers registered.</p>}
             </div>
 
-            <div className="tt-ns-card">
-                <div className="tt-ns-card-header">
-                    <h2 className="tt-ns-card-title">LLM Connections</h2>
-                    <span className="tt-ns-pill">{state.llmConnections.length} configured</span>
-                </div>
-                {state.llmConnections.length > 0 ? (
-                    <ul className="tt-ns-list">
-                        {state.llmConnections.map((conn) => (
-                            <li key={conn.id} className="tt-ns-audit-entry">
-                                <div className="tt-ns-row-between">
-                                    <div className="tt-ns-row">
-                                        <span className="tt-ns-item-title">{conn.name}</span>
-                                        <span className="tt-ns-pill is-accent">{conn.source}</span>
-                                        <span className="tt-ns-pill is-info">{conn.apiFormat ?? 'default'}</span>
-                                    </div>
-                                    <span className={`tt-ns-pill ${statusPillClass(conn.statusLabel)}`}>{conn.statusLabel}</span>
-                                </div>
-                                {conn.description ? <span className="tt-ns-item-sub">{conn.description}</span> : null}
-                                {conn.endpoint !== null ? <span className="tt-ns-kv-val">{conn.endpoint}</span> : null}
-                            </li>
-                        ))}
-                    </ul>
-                ) : <p className="tt-ns-item-sub">No LLM connections configured.</p>}
-            </div>
+            <LlmConnectionPanel state={state} store={store} />
         </section>
     );
 }

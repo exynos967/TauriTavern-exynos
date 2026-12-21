@@ -2324,11 +2324,15 @@ async function withLiveScopedRuntimeHarness(store, fn, extraBridge = {}) {
     }
 }
 
-test('R9-01 (P1-R8-01): same-chat switch when getContextSnapshot fails/returns null MUST NOT reset chat (formal bootstrap path & runtime)', async () => {
-    // 1. Formal bootstrap.js contract: must delegate to syncScopedRuntimeWithSnapshot and NEVER synthesize createEmptyResetMirror on null snapshot
-    const bootstrapSrc = await fs.readFile(path.resolve(process.cwd(), 'src/tauri/main/bootstrap.js'), 'utf8');
-    assert.ok(bootstrapSrc.includes('syncScopedRuntimeWithSnapshot'), 'bootstrap.js must use syncScopedRuntimeWithSnapshot');
-    assert.equal(bootstrapSrc.includes('createEmptyResetMirror'), false, 'bootstrap.js must NOT synthesize createEmptyResetMirror on snapshot failure');
+test('R9-01 (P1-R8-01): same-chat switch when getContextSnapshot fails/returns null MUST NOT reset chat (Native Shell host & runtime)', async () => {
+    // 1. Native Shell host contract: mounts ScopedScriptRuntime via canonical mirror builder and NEVER synthesizes createEmptyResetMirror
+    const nativeHostSrc = await fs.readFile(
+        path.resolve(process.cwd(), 'src/scripts/tauri/ui/native-shell/runtime/nativeRuntimeHost.ts'),
+        'utf8',
+    );
+    assert.ok(nativeHostSrc.includes('createScopedScriptRuntime'), 'nativeRuntimeHost.ts must create ScopedScriptRuntime');
+    assert.ok(nativeHostSrc.includes('buildCanonicalSandboxMirror'), 'nativeRuntimeHost.ts must build canonical sandbox mirrors');
+    assert.equal(nativeHostSrc.includes('createEmptyResetMirror'), false, 'nativeRuntimeHost.ts must NOT synthesize createEmptyResetMirror');
 
     // 2. Live end-to-end verification via formal syncScopedRuntimeWithSnapshot helper
     let snapMode = 'ok-B-P';
@@ -3234,12 +3238,15 @@ test('R12-01 (Item A): enriching compatible chatRef on same stableChatId B does 
     });
 });
 
-test('R12-03 (Item C): ST string numeric characterId "0" projects cleanly through bootstrap adapter while non-index "0" vs "Alice" still collides', async () => {
-    // 1. Formal bootstrap.js contract: delegates ST context construction to buildScopedRuntimeContextAndFallback
-    const bootstrapSrc = await fs.readFile(path.resolve(process.cwd(), 'src/tauri/main/bootstrap.js'), 'utf8');
-    assert.ok(bootstrapSrc.includes('buildScopedRuntimeContextAndFallback'), 'bootstrap.js must delegate ST context building to buildScopedRuntimeContextAndFallback');
-    assert.ok(bootstrapSrc.includes('syncScopedRuntimeWithSnapshot'));
-    assert.ok(bootstrapSrc.includes('refreshScopedRuntimeWithSnapshot'));
+test('R12-03 (Item C): ST string numeric characterId "0" projects cleanly through context adapter while non-index "0" vs "Alice" still collides', async () => {
+    // 1. Native Shell host contract: syncs context & mirror via ScopedScriptRuntime and buildCanonicalSandboxMirror
+    const nativeHostSrc = await fs.readFile(
+        path.resolve(process.cwd(), 'src/scripts/tauri/ui/native-shell/runtime/nativeRuntimeHost.ts'),
+        'utf8',
+    );
+    assert.ok(nativeHostSrc.includes('syncContext('), 'nativeRuntimeHost.ts must sync context into ScopedScriptRuntime');
+    assert.ok(nativeHostSrc.includes('refreshMirror('), 'nativeRuntimeHost.ts must refresh mirrors into ScopedScriptRuntime');
+    assert.ok(nativeHostSrc.includes('buildCanonicalSandboxMirror'), 'nativeRuntimeHost.ts must construct canonical sandbox mirrors');
 
     // 2. Production-shape SillyTavern context where setCharacterId() stores stringified array index "0"
     const st = {

@@ -22,7 +22,7 @@ use tt_domain::models::filename::sanitize_filename;
 use tt_domain::models::group::Group;
 use tt_domain::models::llm_connection::{
     LLM_CONNECTION_KIND, LLM_CONNECTION_SCHEMA_VERSION, LlmConnectionDefinition, LlmConnectionId,
-    LlmConnectionSummary,
+    LlmConnectionSecretRef, LlmConnectionSummary,
 };
 use tt_domain::models::mcp::{
     McpEndpoint, McpProtocolVersionPreference, McpRegistrationId, McpServerRegistration,
@@ -36,7 +36,9 @@ use tt_ports::byte_reader::ByteReader;
 use tt_ports::mcp::McpDiscoveryResult;
 use tt_ports::repositories::extension_store_repository::ExtensionStoreRepository;
 use tt_ports::repositories::group_repository::GroupRepository;
-use tt_ports::repositories::llm_connection_repository::LlmConnectionRepository;
+use tt_ports::repositories::llm_connection_repository::{
+    LlmConnectionRepository, LlmConnectionSecretWrite,
+};
 use tt_ports::repositories::mcp_server_repository::{
     McpRegistrationScan, McpRegistrationStorageIssue, McpServerRepository,
 };
@@ -448,6 +450,23 @@ impl SqliteLlmConnectionRepository {
         Self::validate_identity(&connection, &expected_id)?;
         Ok(connection)
     }
+
+    fn map_create_error(id_str: &str, error: rusqlite::Error) -> DomainError {
+        match error {
+            rusqlite::Error::SqliteFailure(err, _)
+                if err.code == rusqlite::ErrorCode::ConstraintViolation
+                    && matches!(
+                        err.extended_code.get(),
+                        rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                            | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                            | rusqlite::ffi::SQLITE_CONSTRAINT
+                    ) =>
+            {
+                DomainError::Conflict(format!("LLM connection `{id_str}` already exists"))
+            }
+            other => map_sqlite_error("Create llm_connection", other),
+        }
+    }
 }
 
 #[async_trait]
@@ -504,6 +523,93 @@ impl LlmConnectionRepository for SqliteLlmConnectionRepository {
                 "INSERT OR REPLACE INTO llm_connections (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
                 id_str, raw_json, "Save llm_connection",
             )
+            .await
+    }
+
+    async fn create_connection(
+        &self,
+        connection: &LlmConnectionDefinition,
+    ) -> Result<(), DomainError> {
+        Self::validate_identity(connection, &connection.id)?;
+        let id_str = connection.id.as_str().to_owned();
+        let raw_json = serde_json::to_string_pretty(connection).map_err(|e| {
+            DomainError::InvalidData(format!("Failed to serialize LLM connection: {e}"))
+        })?;
+        let now = now_epoch_ms();
+        self.library
+            .write_async(move |conn| {
+                conn.execute(
+                    "INSERT INTO llm_connections (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                    params![&id_str, raw_json, now],
+                )
+                .map_err(|error| Self::map_create_error(&id_str, error))?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn save_connection_with_secret(
+        &self,
+        connection: &LlmConnectionDefinition,
+        create_only: bool,
+        secret: Option<&LlmConnectionSecretWrite>,
+    ) -> Result<LlmConnectionDefinition, DomainError> {
+        Self::validate_identity(connection, &connection.id)?;
+        let mut connection = connection.clone();
+        let secret = secret.cloned();
+        self.library
+            .tx_async(move |tx| {
+                let id_str = connection.id.as_str().to_owned();
+                if create_only {
+                    let exists: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM llm_connections WHERE id = ?1)",
+                            params![&id_str],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| map_sqlite_error("Check existing llm_connection", e))?;
+                    if exists {
+                        return Err(DomainError::Conflict(format!(
+                            "LLM connection `{id_str}` already exists"
+                        )));
+                    }
+                }
+
+                if let Some(secret_write) = secret {
+                    let mut secrets = SqliteSecretRepository::load_in_tx(tx)?;
+                    let secret_id = secrets.write_secret(
+                        secret_write.key.clone(),
+                        secret_write.value,
+                        secret_write.label.clone(),
+                    );
+                    SqliteSecretRepository::save_in_tx(tx, &secrets)?;
+                    connection.auth.secret_ref = Some(LlmConnectionSecretRef {
+                        key: secret_write.key,
+                        id: secret_id,
+                        label_snapshot: Some(secret_write.label),
+                    });
+                }
+
+                let raw_json = serde_json::to_string_pretty(&connection).map_err(|e| {
+                    DomainError::InvalidData(format!("Failed to serialize LLM connection: {e}"))
+                })?;
+                let now = now_epoch_ms();
+                if create_only {
+                    tx.execute(
+                        "INSERT INTO llm_connections (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                        params![&id_str, raw_json, now],
+                    )
+                    .map_err(|error| Self::map_create_error(&id_str, error))?;
+                } else {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO llm_connections (id, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                        params![&id_str, raw_json, now],
+                    )
+                    .map_err(|e| map_sqlite_error("Save llm_connection", e))?;
+                }
+
+                Ok(connection)
+            })
             .await
     }
 
@@ -1716,4 +1822,414 @@ async fn list_valid_dir_names(
     }
     names.sort();
     Ok(names)
+}
+
+#[cfg(test)]
+mod llm_connection_tests {
+    use super::*;
+    use serde_json::json;
+    use tt_domain::models::llm_connection::{
+        LlmConnectionAdapterHints, LlmConnectionAuth, LlmConnectionCapabilities,
+        LlmConnectionEndpoint, LlmConnectionProvider, LlmConnectionReverseProxy,
+        LlmConnectionRouting, LlmConnectionSecretRef,
+    };
+
+    fn sample_advanced_connection(id: &str, display_name: &str) -> LlmConnectionDefinition {
+        let mut source_specific = BTreeMap::new();
+        source_specific.insert("vertexai_auth_mode".to_string(), json!("express"));
+        source_specific.insert("vertexai_region".to_string(), json!("us-central1"));
+        source_specific.insert(
+            "vertexai_express_project_id".to_string(),
+            json!("proj-clocktower"),
+        );
+        LlmConnectionDefinition {
+            schema_version: LLM_CONNECTION_SCHEMA_VERSION,
+            kind: LLM_CONNECTION_KIND.to_string(),
+            id: LlmConnectionId::parse(id).expect("valid connection id"),
+            display_name: display_name.to_string(),
+            description: Some("Advanced SQLite persistence fixture".to_string()),
+            provider: LlmConnectionProvider {
+                chat_completion_source: "vertexai".to_string(),
+                custom_api_format: None,
+            },
+            endpoint: LlmConnectionEndpoint {
+                base_url: None,
+                source_specific,
+            },
+            auth: LlmConnectionAuth {
+                secret_ref: Some(LlmConnectionSecretRef {
+                    key: "api_key_vertexai".to_string(),
+                    id: "sec-vertex-01".to_string(),
+                    label_snapshot: Some("Vertex Primary".to_string()),
+                }),
+            },
+            routing: LlmConnectionRouting {
+                reverse_proxy: Some(LlmConnectionReverseProxy::Url {
+                    url: "https://proxy.tauritavern.local/vertex".to_string(),
+                }),
+            },
+            adapter_hints: LlmConnectionAdapterHints {
+                prompt_post_processing: Some("merge".to_string()),
+                custom_include_headers: Some(r#"{"X-Route":"studio"}"#.to_string()),
+                custom_include_body: Some(r#"{"seed":42}"#.to_string()),
+                custom_exclude_body: Some(r#"["frequency_penalty"]"#.to_string()),
+                claude_prompt_caching: Some("enabled".to_string()),
+                openai_responses_mode: Some("websocket".to_string()),
+            },
+            capabilities: LlmConnectionCapabilities {
+                streaming: Some("supported".to_string()),
+                tool_calling: Some("supported".to_string()),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn create_connection_rejects_duplicate_id_atomically_without_modifying_existing_row() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+        let repo = SqliteLlmConnectionRepository::new(library);
+
+        let original = sample_advanced_connection("dup-conn", "Original Display Name");
+        repo.create_connection(&original)
+            .await
+            .expect("initial create_connection must succeed");
+
+        let mut colliding = sample_advanced_connection("dup-conn", "Hijacked Display Name");
+        colliding.description = Some("Should never overwrite".to_string());
+
+        let err = repo
+            .create_connection(&colliding)
+            .await
+            .expect_err("duplicate create_connection must fail");
+        assert!(
+            matches!(err, DomainError::Conflict(ref msg) if msg.contains("dup-conn")),
+            "expected Conflict mentioning dup-conn, got: {err:?}"
+        );
+
+        let loaded = repo
+            .load_connection(&original.id)
+            .await
+            .expect("load existing connection")
+            .expect("original connection must still exist");
+        assert_eq!(loaded.display_name, "Original Display Name");
+        assert_eq!(
+            loaded.description.as_deref(),
+            Some("Advanced SQLite persistence fixture")
+        );
+    }
+
+    #[tokio::test]
+    async fn update_connection_display_name_preserves_advanced_fields_losslessly() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+        let repo = SqliteLlmConnectionRepository::new(library);
+
+        let initial = sample_advanced_connection("advanced-vertex", "Vertex Initial");
+        repo.create_connection(&initial)
+            .await
+            .expect("create advanced connection");
+
+        let mut loaded = repo
+            .load_connection(&initial.id)
+            .await
+            .expect("load connection")
+            .expect("connection exists");
+        loaded.display_name = "Vertex Renamed".to_string();
+        repo.save_connection(&loaded)
+            .await
+            .expect("save updated connection");
+
+        let reloaded = repo
+            .load_connection(&initial.id)
+            .await
+            .expect("reload connection")
+            .expect("connection exists after update");
+        assert_eq!(reloaded.display_name, "Vertex Renamed");
+        assert_eq!(
+            reloaded.endpoint.source_specific.get("vertexai_auth_mode"),
+            Some(&json!("express"))
+        );
+        assert_eq!(
+            reloaded.endpoint.source_specific.get("vertexai_region"),
+            Some(&json!("us-central1"))
+        );
+        assert_eq!(
+            reloaded
+                .endpoint
+                .source_specific
+                .get("vertexai_express_project_id"),
+            Some(&json!("proj-clocktower"))
+        );
+        assert!(matches!(
+            reloaded.routing.reverse_proxy,
+            Some(LlmConnectionReverseProxy::Url { ref url })
+                if url == "https://proxy.tauritavern.local/vertex"
+        ));
+        assert_eq!(
+            reloaded.adapter_hints.prompt_post_processing.as_deref(),
+            Some("merge")
+        );
+        assert_eq!(
+            reloaded.adapter_hints.custom_include_headers.as_deref(),
+            Some(r#"{"X-Route":"studio"}"#)
+        );
+        assert_eq!(
+            reloaded.adapter_hints.custom_include_body.as_deref(),
+            Some(r#"{"seed":42}"#)
+        );
+        assert_eq!(
+            reloaded.adapter_hints.custom_exclude_body.as_deref(),
+            Some(r#"["frequency_penalty"]"#)
+        );
+        assert_eq!(
+            reloaded.adapter_hints.claude_prompt_caching.as_deref(),
+            Some("enabled")
+        );
+        assert_eq!(
+            reloaded.adapter_hints.openai_responses_mode.as_deref(),
+            Some("websocket")
+        );
+        assert_eq!(
+            reloaded.capabilities.streaming.as_deref(),
+            Some("supported")
+        );
+        assert_eq!(
+            reloaded.capabilities.tool_calling.as_deref(),
+            Some("supported")
+        );
+        let secret_ref = reloaded
+            .auth
+            .secret_ref
+            .expect("auth.secretRef must be preserved");
+        assert_eq!(secret_ref.key, "api_key_vertexai");
+        assert_eq!(secret_ref.id, "sec-vertex-01");
+        assert_eq!(secret_ref.label_snapshot.as_deref(), Some("Vertex Primary"));
+    }
+
+    #[tokio::test]
+    async fn save_connection_with_secret_creates_connection_and_binds_active_secret_atomically() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+        let conn_repo = SqliteLlmConnectionRepository::new(Arc::clone(&library));
+        let secret_repo = SqliteSecretRepository::new(Arc::clone(&library));
+
+        let mut conn = sample_advanced_connection("atomic-create", "Vertex Atomic");
+        conn.auth.secret_ref = None;
+        let secret_write = LlmConnectionSecretWrite {
+            key: "api_key_vertexai".to_string(),
+            value: "sk-vertex-atomic-1".to_string(),
+            label: "Vertex Atomic Key".to_string(),
+        };
+
+        let saved = conn_repo
+            .save_connection_with_secret(&conn, true, Some(&secret_write))
+            .await
+            .expect("atomic create with secret must succeed");
+        let bound_ref = saved
+            .auth
+            .secret_ref
+            .as_ref()
+            .expect("returned connection must contain bound secretRef");
+        assert_eq!(bound_ref.key, "api_key_vertexai");
+        assert_eq!(
+            bound_ref.label_snapshot.as_deref(),
+            Some("Vertex Atomic Key")
+        );
+
+        let reloaded = conn_repo
+            .load_connection(&conn.id)
+            .await
+            .expect("load saved connection")
+            .expect("saved connection must exist");
+        let reloaded_ref = reloaded
+            .auth
+            .secret_ref
+            .as_ref()
+            .expect("persisted connection must contain bound secretRef");
+        assert_eq!(reloaded_ref.id, bound_ref.id);
+        assert_eq!(reloaded_ref.key, "api_key_vertexai");
+        assert_eq!(
+            reloaded_ref.label_snapshot.as_deref(),
+            Some("Vertex Atomic Key")
+        );
+
+        let secrets = secret_repo.load().await.expect("load secrets");
+        let entries = secrets
+            .secrets
+            .get("api_key_vertexai")
+            .expect("vertex secret slot must exist");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, bound_ref.id);
+        assert_eq!(entries[0].value, "sk-vertex-atomic-1");
+        assert_eq!(entries[0].label, "Vertex Atomic Key");
+        assert!(entries[0].active);
+    }
+
+    #[tokio::test]
+    async fn save_connection_with_secret_duplicate_create_rolls_back_without_mutating_active_secret()
+     {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+        let conn_repo = SqliteLlmConnectionRepository::new(Arc::clone(&library));
+        let secret_repo = SqliteSecretRepository::new(Arc::clone(&library));
+
+        let original_secret_id = secret_repo
+            .write_secret("api_key_vertexai", "sk-original-active", "Original Active")
+            .await
+            .expect("seed existing active secret");
+
+        let mut existing = sample_advanced_connection("dup-atomic", "Original Connection");
+        existing.auth.secret_ref = Some(LlmConnectionSecretRef {
+            key: "api_key_vertexai".to_string(),
+            id: original_secret_id.clone(),
+            label_snapshot: Some("Original Active".to_string()),
+        });
+        conn_repo
+            .create_connection(&existing)
+            .await
+            .expect("seed existing connection");
+
+        let mut colliding = sample_advanced_connection("dup-atomic", "Conflicting Connection");
+        colliding.auth.secret_ref = None;
+        let colliding_secret = LlmConnectionSecretWrite {
+            key: "api_key_vertexai".to_string(),
+            value: "sk-colliding-must-not-persist".to_string(),
+            label: "Colliding Label".to_string(),
+        };
+
+        let err = conn_repo
+            .save_connection_with_secret(&colliding, true, Some(&colliding_secret))
+            .await
+            .expect_err("duplicate create_only with secret must fail");
+        assert!(
+            matches!(err, DomainError::Conflict(ref msg) if msg.contains("dup-atomic")),
+            "expected Conflict mentioning dup-atomic, got: {err:?}"
+        );
+
+        let reloaded = conn_repo
+            .load_connection(&existing.id)
+            .await
+            .expect("load existing connection")
+            .expect("existing connection must remain");
+        assert_eq!(reloaded.display_name, "Original Connection");
+        assert_eq!(
+            reloaded.auth.secret_ref.as_ref().map(|r| r.id.as_str()),
+            Some(original_secret_id.as_str())
+        );
+
+        let secrets = secret_repo.load().await.expect("load secrets");
+        let entries = secrets
+            .secrets
+            .get("api_key_vertexai")
+            .expect("original secret slot must remain");
+        assert_eq!(entries.len(), 1, "no new secret entry may be persisted");
+        assert_eq!(entries[0].id, original_secret_id);
+        assert_eq!(entries[0].value, "sk-original-active");
+        assert_eq!(entries[0].label, "Original Active");
+        assert!(entries[0].active, "original secret must remain active");
+    }
+
+    #[tokio::test]
+    async fn save_connection_with_secret_update_atomically_binds_new_secret_and_preserves_advanced_fields()
+     {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+        let conn_repo = SqliteLlmConnectionRepository::new(Arc::clone(&library));
+        let secret_repo = SqliteSecretRepository::new(Arc::clone(&library));
+
+        let initial_secret = LlmConnectionSecretWrite {
+            key: "api_key_vertexai".to_string(),
+            value: "sk-vertex-v1".to_string(),
+            label: "Vertex v1".to_string(),
+        };
+        let mut initial = sample_advanced_connection("atomic-update", "Vertex v1");
+        initial.auth.secret_ref = None;
+        let created = conn_repo
+            .save_connection_with_secret(&initial, true, Some(&initial_secret))
+            .await
+            .expect("create initial connection");
+        let first_secret_id = created
+            .auth
+            .secret_ref
+            .as_ref()
+            .expect("initial secret ref")
+            .id
+            .clone();
+
+        let mut updated = created.clone();
+        updated.display_name = "Vertex v2".to_string();
+        updated.auth.secret_ref = None;
+        let replacement_secret = LlmConnectionSecretWrite {
+            key: "api_key_vertexai".to_string(),
+            value: "sk-vertex-v2".to_string(),
+            label: "Vertex v2".to_string(),
+        };
+        let saved = conn_repo
+            .save_connection_with_secret(&updated, false, Some(&replacement_secret))
+            .await
+            .expect("atomic update with new secret must succeed");
+        let second_secret_id = saved
+            .auth
+            .secret_ref
+            .as_ref()
+            .expect("updated secret ref")
+            .id
+            .clone();
+        assert_ne!(second_secret_id, first_secret_id);
+
+        let reloaded = conn_repo
+            .load_connection(&initial.id)
+            .await
+            .expect("reload updated connection")
+            .expect("updated connection must exist");
+        assert_eq!(reloaded.display_name, "Vertex v2");
+        assert_eq!(
+            reloaded.auth.secret_ref.as_ref().map(|r| (
+                r.key.as_str(),
+                r.id.as_str(),
+                r.label_snapshot.as_deref()
+            )),
+            Some((
+                "api_key_vertexai",
+                second_secret_id.as_str(),
+                Some("Vertex v2")
+            ))
+        );
+        assert_eq!(
+            reloaded.endpoint.source_specific.get("vertexai_region"),
+            Some(&json!("us-central1"))
+        );
+        assert!(matches!(
+            reloaded.routing.reverse_proxy,
+            Some(LlmConnectionReverseProxy::Url { ref url })
+                if url == "https://proxy.tauritavern.local/vertex"
+        ));
+        assert_eq!(
+            reloaded.adapter_hints.custom_include_headers.as_deref(),
+            Some(r#"{"X-Route":"studio"}"#)
+        );
+        assert_eq!(
+            reloaded.capabilities.tool_calling.as_deref(),
+            Some("supported")
+        );
+
+        let secrets = secret_repo.load().await.expect("load secrets");
+        let entries = secrets
+            .secrets
+            .get("api_key_vertexai")
+            .expect("vertex secret slot");
+        assert_eq!(entries.len(), 2);
+        let first = entries
+            .iter()
+            .find(|e| e.id == first_secret_id)
+            .expect("first secret retained");
+        let second = entries
+            .iter()
+            .find(|e| e.id == second_secret_id)
+            .expect("second secret stored");
+        assert!(!first.active);
+        assert!(second.active);
+        assert_eq!(second.value, "sk-vertex-v2");
+        assert_eq!(second.label, "Vertex v2");
+    }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import {
     createNativeShellCommandBus,
     type NativeShellAssistantToolsApi,
@@ -14,7 +14,14 @@ import { WorldInfoWorkspace } from './components/WorldInfoWorkspace.tsx';
 import { createBridgeAdapter, createNativeShellClient } from './ipc/client.ts';
 import { createNativeRuntimeHost } from './runtime/nativeRuntimeHost.ts';
 import { createNativeShellStore } from './store/shellStore.ts';
-import type { NativeShellClient, NativeShellCommandBus, NativeShellStore } from './types.ts';
+import type { NativeShellClient, NativeShellCommandBus, NativeShellStore, WindowSafeAreaInsets } from './types.ts';
+
+type SafeAreaCssVars = CSSProperties & {
+    '--tt-safe-top'?: string;
+    '--tt-safe-right'?: string;
+    '--tt-safe-bottom'?: string;
+    '--tt-safe-left'?: string;
+};
 
 export type NativeShellAppProps = {
     client?: NativeShellClient;
@@ -32,6 +39,7 @@ export function NativeShellApp({
     toolsApi,
 }: NativeShellAppProps) {
     const scriptHostRef = useRef<HTMLDivElement | null>(null);
+    const [safeInsets, setSafeInsets] = useState<WindowSafeAreaInsets | null>(null);
 
     const client = useMemo(
         () => clientProp ?? storeProp?.client ?? createNativeShellClient(),
@@ -102,6 +110,35 @@ export function NativeShellApp({
         };
     }, [bridge, client, commandBus, store, toolsApi]);
 
+    useEffect(() => {
+        let cancelled = false;
+        const refreshSafeArea = () => {
+            void client.getWindowSnapshot().then((snapshot) => {
+                if (!cancelled) setSafeInsets(snapshot);
+            }).catch(() => {});
+        };
+        refreshSafeArea();
+        if (typeof window === 'undefined') {
+            return () => { cancelled = true; };
+        }
+        window.addEventListener('resize', refreshSafeArea);
+        window.addEventListener('tt-window-changed', refreshSafeArea);
+        return () => {
+            cancelled = true;
+            window.removeEventListener('resize', refreshSafeArea);
+            window.removeEventListener('tt-window-changed', refreshSafeArea);
+        };
+    }, [client]);
+
+    const safeAreaStyle: SafeAreaCssVars | undefined = safeInsets
+        ? {
+            '--tt-safe-top': `${safeInsets.top}px`,
+            '--tt-safe-right': `${safeInsets.right}px`,
+            '--tt-safe-bottom': `${safeInsets.bottom}px`,
+            '--tt-safe-left': `${safeInsets.left}px`,
+        }
+        : undefined;
+
     const renderWorkspace = () => {
         switch (state.activeView) {
             case 'worldinfo':
@@ -123,19 +160,21 @@ export function NativeShellApp({
     return (
         <>
             <div ref={scriptHostRef} style={{ display: 'none' }} aria-hidden="true" />
-            <ShellLayout
-                state={state}
-                store={store}
-                inspector={
-                    <RightInspectorPanel
-                        state={state}
-                        store={store}
-                        commandBus={commandBus}
-                    />
-                }
-            >
-                {renderWorkspace()}
-            </ShellLayout>
+            <div className="tt-ns-shell" style={safeAreaStyle}>
+                <ShellLayout
+                    state={state}
+                    store={store}
+                    inspector={
+                        <RightInspectorPanel
+                            state={state}
+                            store={store}
+                            commandBus={commandBus}
+                        />
+                    }
+                >
+                    {renderWorkspace()}
+                </ShellLayout>
+            </div>
         </>
     );
 }

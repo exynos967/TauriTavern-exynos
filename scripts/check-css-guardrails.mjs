@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -110,7 +111,9 @@ function listStylesheets() {
         ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '*.css'],
         { cwd: repoRoot, encoding: 'utf8' },
     );
-    return output.split('\0').filter(file => file && !isVendored(file)).sort();
+    return output.split('\0')
+        .filter(file => file && !isVendored(file) && existsSync(path.join(repoRoot, file)))
+        .sort();
 }
 
 /** Maps a position inside the selector text onto the stylesheet. */

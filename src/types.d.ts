@@ -1,14 +1,17 @@
 declare module 'droll';
 declare module '@iconfu/svg-inject';
 
-declare var __TAURITAVERN_HOST__: Readonly<import('./scripts/util/host-identity.js').HostIdentity> | undefined;
+type TauriTavernHostPlatform = 'windows' | 'macos' | 'linux' | 'android' | 'ios' | 'ohos';
+type TauriTavernHostIdentity = { platform: TauriTavernHostPlatform; kind: 'desktop' | 'mobile' };
+
+declare var __TAURITAVERN_HOST__: Readonly<TauriTavernHostIdentity> | undefined;
 
 // Global variables
 interface Window {
     // Tauri globals
     __TAURI__?: any;
     __TAURI_RUNNING__?: boolean;
-    __TAURITAVERN_HOST__?: Readonly<import('./scripts/util/host-identity.js').HostIdentity>;
+    __TAURITAVERN_HOST__?: Readonly<TauriTavernHostIdentity>;
 
     __TAURITAVERN_MAIN_READY__?: Promise<void>;
     __TAURITAVERN_DEV_SW_READY__?: Promise<void>;
@@ -1342,7 +1345,7 @@ type TauriTavernCharacterImportResult = {
     lorebook: TauriTavernCharacterLorebookAdoption | { status: 'failed' };
 };
 
-type TauriTavernStagedFile = import('./tauri/main/services/files/staged-file.js').StagedFile;
+type TauriTavernStagedFile = Readonly<{ path: string; name: string }>;
 
 type TauriTavernUrlContent =
     | { kind: 'character'; file: TauriTavernStagedFile }
@@ -1431,7 +1434,7 @@ type TauriTavernChatSurfaceApi = {
 };
 
 type TauriTavernHostApi = {
-    db?: import('./tauri/main/api/db-types').DatabaseApi;
+    db?: Record<string, unknown>;
     chat?: TauriTavernChatApi;
     chatSurface?: TauriTavernChatSurfaceApi;
     characterCards?: TauriTavernCharacterCardsApi;

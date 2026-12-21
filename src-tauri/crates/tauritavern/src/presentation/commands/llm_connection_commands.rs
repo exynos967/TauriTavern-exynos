@@ -50,7 +50,12 @@ pub async fn llm_connection_handle(
             run_json_command(
                 "llm_connection_handle:save",
                 "Failed to save LLM connection",
-                service.save_connection(dto.connection),
+                async {
+                    service
+                        .save_connection_with_secret(dto.connection, dto.create_only, dto.secret)
+                        .await
+                        .map(|_| ())
+                },
             )
             .await
         }

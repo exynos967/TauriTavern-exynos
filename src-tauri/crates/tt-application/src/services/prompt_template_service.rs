@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -398,6 +399,8 @@ pub struct PromptTemplateService {
     preset_repository: Option<Arc<dyn PresetRepository>>,
     settings_repository: Option<Arc<dyn SettingsRepository>>,
     output_commit_lock: tokio::sync::Mutex<()>,
+    segment_timeout_ms: AtomicU64,
+    compile_timeout_budget_ms: AtomicU64,
 }
 
 impl PromptTemplateService {
@@ -419,7 +422,32 @@ impl PromptTemplateService {
             preset_repository: None,
             settings_repository: None,
             output_commit_lock: tokio::sync::Mutex::new(()),
+            segment_timeout_ms: AtomicU64::new(DEFAULT_SEGMENT_TIMEOUT.as_millis() as u64),
+            compile_timeout_budget_ms: AtomicU64::new(
+                DEFAULT_COMPILE_TIMEOUT_BUDGET.as_millis() as u64
+            ),
         }
+    }
+
+    /// Overrides the per-segment and per-compile wall-clock timeouts (used by instrumented
+    /// perf/Valgrind harnesses where CPU emulation slows wall-clock execution by ~30–100×).
+    pub fn set_timeouts(&self, segment_timeout: Duration, compile_timeout_budget: Duration) {
+        self.segment_timeout_ms.store(
+            (segment_timeout.as_millis() as u64).max(1),
+            Ordering::Relaxed,
+        );
+        self.compile_timeout_budget_ms.store(
+            (compile_timeout_budget.as_millis() as u64).max(1),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn segment_timeout(&self) -> Duration {
+        Duration::from_millis(self.segment_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    fn compile_timeout_budget(&self) -> Duration {
+        Duration::from_millis(self.compile_timeout_budget_ms.load(Ordering::Relaxed))
     }
 
     pub fn with_context_repositories(
@@ -540,11 +568,15 @@ impl PromptTemplateService {
             tokio_handle: tokio::runtime::Handle::current(),
         });
 
+        let segment_timeout = self.segment_timeout();
+        let compile_timeout_budget = self.compile_timeout_budget();
         Ok(TemplateSession {
             evaluate_ejs: params.evaluate_ejs,
             evaluator: Arc::clone(&self.evaluator),
             state: shared,
-            compile_deadline: Instant::now() + DEFAULT_COMPILE_TIMEOUT_BUDGET,
+            compile_deadline: Instant::now() + compile_timeout_budget,
+            segment_timeout,
+            compile_timeout_budget,
         })
     }
 
@@ -1587,6 +1619,8 @@ pub struct TemplateSession {
     evaluator: Arc<dyn PromptTemplateEvaluator>,
     state: Arc<TemplateTransactionState>,
     compile_deadline: Instant,
+    segment_timeout: Duration,
+    compile_timeout_budget: Duration,
 }
 
 impl TemplateSession {
@@ -1644,12 +1678,12 @@ impl TemplateSession {
             if remaining.is_zero() {
                 let err_msg = format!(
                     "Prompt template `{source_label}` exceeded {} ms total compile budget",
-                    DEFAULT_COMPILE_TIMEOUT_BUDGET.as_millis()
+                    self.compile_timeout_budget.as_millis()
                 );
                 self.record_error(err_msg.clone());
                 return Err(ApplicationError::ValidationError(err_msg));
             }
-            let timeout = remaining.min(DEFAULT_SEGMENT_TIMEOUT);
+            let timeout = remaining.min(self.segment_timeout);
             let (_tx, default_rx) = watch::channel(false);
             let cancel_rx = cancel.unwrap_or(default_rx);
             let host: Arc<dyn PromptTemplateHost> = Arc::clone(&self.state) as _;

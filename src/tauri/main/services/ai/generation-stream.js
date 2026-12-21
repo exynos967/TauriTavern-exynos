@@ -5,7 +5,7 @@ import { createRandomId } from '../../kernel/random-id.js';
 import { formatAssistantErrorText, getUserFacingErrorMessage } from './ai-error-presenter.js';
 
 /**
- * @typedef {import('../../context/types.js').TauriInvokeFn} TauriInvokeFn
+ * @typedef {(command: import('../../kernel/invokes/tauri-commands.js').TauriInvokeCommand, args?: any, options?: { headers?: HeadersInit }) => Promise<any>} TauriInvokeFn
  *
  * @typedef {{ type: 'chunk'; seq: number; data: string }
  *   | { type: 'done'; seq: number }

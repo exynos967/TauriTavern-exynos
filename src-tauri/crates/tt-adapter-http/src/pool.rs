@@ -34,7 +34,6 @@ pub const GIT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const GIT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-pub const CORS_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HttpClientProfile {
@@ -51,7 +50,6 @@ pub enum HttpClientProfile {
     Translation,
     Tts,
     Mcp,
-    CorsProxy,
 }
 
 #[derive(Clone, Default)]
@@ -364,8 +362,6 @@ fn build_profile_client(
             .connect_timeout(TTS_CONNECT_TIMEOUT)
             .timeout(TTS_REQUEST_TIMEOUT),
         HttpClientProfile::Mcp => builder.connect_timeout(MCP_CONNECT_TIMEOUT),
-        // A proxied body streams for as long as the target keeps sending.
-        HttpClientProfile::CorsProxy => builder.connect_timeout(CORS_PROXY_CONNECT_TIMEOUT),
     };
 
     builder = match (profile, user_endpoint_route) {

@@ -1,11 +1,76 @@
-// The data the perf suites run on. The frontend suite serves it through the Web Host; the backend replay reads the
-// same data from a data root laid out like the native host's.
+// The data the perf suites run on. The backend replay reads the data from a data root laid out like the native host's.
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
-import { createWebHostFixture } from '../helpers/web-host-fixture.mjs';
-import { defaultSettings, defaultTheme, systemExtensions } from '../helpers/frontend-content.mjs';
 import { statusBarDocument } from './status-bar.mjs';
+
+function readJsonOrDefault(url, fallback) {
+    try {
+        return JSON.parse(readFileSync(url, 'utf8'));
+    } catch {
+        return fallback;
+    }
+}
+
+const defaultSettings = readJsonOrDefault(new URL('../../default/content/settings.json', import.meta.url), {
+    power_user: {},
+    oai_settings: { prompts: [], prompt_order: [] },
+    extension_settings: {},
+});
+const defaultTheme = readJsonOrDefault(new URL('../../default/content/themes/Dark Lite.json', import.meta.url), {});
+const defaultOpenAiPreset = readJsonOrDefault(new URL('../../default/content/presets/openai/Default.json', import.meta.url), {
+    temperature: 1, top_p: 1, openai_max_context: 128000, openai_max_tokens: 8192, prompts: [],
+});
+const agentOpenAiPreset = readJsonOrDefault(new URL('../../default/content/presets/openai/Agent.json', import.meta.url), {
+    temperature: 0.7, top_p: 0.95, openai_max_context: 128000, openai_max_tokens: 8192, prompts: [],
+});
+const systemExtensions = [];
+
+/** Matches Rust `tt_domain::models::chat_state::chat_workspace_key("character", stableChatId)`. */
+export function chatWorkspaceKey(stableChatId) {
+    const digest = createHash('sha256').update(JSON.stringify({ kind: 'character', stableChatId })).digest('hex');
+    return `chat_${digest.slice(0, 16)}`;
+}
+
+function buildPerfPreset(basePreset) {
+    return {
+        ...structuredClone(basePreset),
+        chat_completion_source: 'custom',
+        custom_url: 'https://replay.invalid/v1',
+        custom_model: 'replay',
+    };
+}
+
+const PERF_LLM_CONNECTION = {
+    schemaVersion: 1,
+    kind: 'tauritavern.llmConnection',
+    id: 'perf-replay',
+    displayName: 'Replay Custom LLM',
+    description: 'Deterministic perf replay endpoint',
+    provider: { chatCompletionSource: 'custom' },
+    endpoint: { baseUrl: 'https://replay.invalid/v1' },
+    auth: {},
+};
+
+const PERF_MCP_SERVER = {
+    schemaVersion: 1,
+    kind: 'tauritavern.mcpServerRegistration',
+    id: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
+    displayName: 'Perf Lore Vault',
+    endpoint: 'http://127.0.0.1:4820/mcp',
+    state: 'active',
+};
+
+const PERF_AGENT_PROFILES = [
+    {
+        id: 'default-writer',
+        displayName: 'Default Writer',
+        description: 'General creative writing.',
+        directRunnable: true,
+    },
+];
 
 /**
  * A long chat and a large lorebook; the first entry holds 100k characters. Ledger is a heavy card: an embedded
@@ -99,7 +164,10 @@ ${patch(turn)}
 </UpdateVariable>`;
     const reasoning = turn => Array.from({ length: 110 }, (_, p) =>
         `${p + 1}. ${line(turn + p)}这一段需要承接上一轮的伏笔，同时控制节奏，不要让角色的反应显得突兀；变量方面要更新时间、地点与体力。`).join('\n\n');
-    const reply = turn => `<content>\n${prose(turn, 16)}\n</content>\n\n${update(turn)}\n\n<StatusPlaceHolderImpl/>`;
+    const statusBarHtml = statusBarDocument().replace(/^```html\r?\n|\r?\n```$/g, '');
+    const reply = (turn, includeStatusBar = false) => includeStatusBar
+        ? `${prose(turn, 16)}\n\n${statusBarHtml}`
+        : `<content>\n${prose(turn, 16)}\n</content>\n\n${update(turn)}`;
     const userTurn = turn => `${line(turn + 1)}我跟着艾琳走进雾里，一边留意货船上的动静，一边低声问她接下来的打算。${line(turn + 9)}`.repeat(6);
 
     const script = (scriptName, findRegex, replaceString, options) => ({
@@ -152,11 +220,11 @@ ${patch(turn)}
         const at = minute => `2026-01-04T13:${String(minute).padStart(2, '0')}:00Z`;
         atlasChat.push({ name: 'User', is_user: true, is_system: false, send_date: at(turn * 2), extra: {}, mes: userTurn(turn) });
         atlasChat.push({
-            name: 'Atlas', is_user: false, is_system: false, send_date: at(turn * 2 + 1), mes: reply(turn),
+            name: 'Atlas', is_user: false, is_system: false, send_date: at(turn * 2 + 1), mes: reply(turn, turn >= 18),
             extra: { api: 'custom', model: 'replay', reasoning: reasoning(turn), reasoning_type: 'model' },
         });
     }
-    return { atlasCard, atlasChat, atlasReply: { reasoning: reasoning(20), content: reply(20), user: userTurn(20) } };
+    return { atlasCard, atlasChat, atlasReply: { reasoning: reasoning(20), content: reply(20, true), user: userTurn(20) } };
 }
 
 /** A Session as the native host stores it, with each task's run record and event journal. */
@@ -241,9 +309,29 @@ export function perfSettings() {
     return settings;
 }
 
-/** The page's Web Host data: the fixture's arguments plus the dataset. */
+/** The page's Native Shell perf data: settings, presets, cards, chats, worldinfo, and studio fixtures. */
 export function pageData() {
-    return { settings: perfSettings(), theme: defaultTheme, extensions: systemExtensions, ...dataset() };
+    const presets = {
+        Default: buildPerfPreset(defaultOpenAiPreset),
+        Agent: buildPerfPreset(agentOpenAiPreset),
+    };
+    const workspaceKeys = {
+        'review-integrity': chatWorkspaceKey('review-integrity'),
+        'ledger-integrity': chatWorkspaceKey('ledger-integrity'),
+        'atlas-integrity': chatWorkspaceKey('atlas-integrity'),
+    };
+    return {
+        settings: perfSettings(),
+        theme: defaultTheme,
+        extensions: systemExtensions,
+        reviewCard: REVIEW_CARD_JSON,
+        presets,
+        workspaceKeys,
+        llmConnections: [PERF_LLM_CONNECTION],
+        mcpServers: [PERF_MCP_SERVER],
+        agentProfiles: PERF_AGENT_PROFILES,
+        ...dataset(),
+    };
 }
 
 const jsonl = records => records.map(record => JSON.stringify(record)).join('\n');
@@ -269,22 +357,61 @@ function cardPng(cardJson) {
     ]);
 }
 
+function buildReviewSettings(baseSettings) {
+    const settings = structuredClone(baseSettings);
+    Object.assign(settings, { firstRun: false, currentVersion: '2.3.0', active_character: 'Review.png', active_group: null });
+    settings.power_user = {
+        ...settings.power_user,
+        tokenizer: 0,
+        auto_load_chat: true,
+        theme_fallback: 'Dark Lite',
+        personas: { 'user-default.png': 'User' },
+        persona_descriptions: {
+            'user-default.png': { description: 'A saved persona.', position: 0, depth: 2, role: 0, lorebook: '', title: '' },
+        },
+    };
+    settings.oai_settings = {
+        ...settings.oai_settings,
+        chat_completion_source: 'custom',
+        custom_url: 'https://replay.invalid/v1',
+        custom_model: 'replay',
+    };
+    return settings;
+}
+
+const REVIEW_CARD_JSON = JSON.stringify({
+    spec: 'chara_card_v2', spec_version: '2.0',
+    name: 'Review', chat: 'review-chat',
+    description: '', personality: '', scenario: '', first_mes: 'Hello', mes_example: '',
+    create_date: '2026-01-01T12:00:00Z', creator: '', creator_notes: '', character_version: '',
+    tags: [], talkativeness: 0.5, fav: false,
+    alternate_greetings: [], system_prompt: '', post_history_instructions: '',
+    data: {
+        name: 'Review', description: '', personality: '', scenario: '', first_mes: 'Hello', mes_example: '',
+        creator: '', creator_notes: '', character_version: '', tags: [], alternate_greetings: [],
+        system_prompt: '', post_history_instructions: '',
+        extensions: { world: 'Review lore', talkativeness: 0.5, fav: false },
+    },
+}, null, 4);
+
 /** Writes the dataset under `root` in the native host's data directory layout. */
 export async function writeDataRoot(root) {
     const data = pageData();
-    const fixture = createWebHostFixture(data.settings, data.theme, data.extensions);
-    const get = url => JSON.parse(fixture.backend.handle({ method: 'POST', url, headers: {}, body: '{}' }).body);
     const { session, messages, runs } = data.assistant;
     const agent = '_tauritavern/agent-workspaces';
     const files = {
-        'default-user/settings.json': get('/api/settings/get').settings,
-        'default-user/characters/Review.png': cardPng(get('/api/characters/get').json_data),
+        'default-user/settings.json': JSON.stringify(buildReviewSettings(data.settings)),
+        'default-user/OpenAI Settings/Default.json': JSON.stringify(data.presets.Default, null, 4),
+        'default-user/OpenAI Settings/Agent.json': JSON.stringify(data.presets.Agent, null, 4),
+        'default-user/characters/Review.png': cardPng(REVIEW_CARD_JSON),
         'default-user/characters/Ledger.png': cardPng(data.ledgerCard),
         'default-user/characters/Atlas.png': cardPng(data.atlasCard),
         'default-user/chats/Review/review-chat.jsonl': jsonl(data.chat),
         'default-user/chats/Ledger/ledger-chat.jsonl': jsonl(data.ledgerChat),
         'default-user/chats/Atlas/atlas-chat.jsonl': jsonl(data.atlasChat),
         'default-user/worlds/Review lore.json': JSON.stringify(data.lore),
+        '_tauritavern/llm-connections/connections/perf-replay.json': JSON.stringify(PERF_LLM_CONNECTION, null, 2),
+        [`_tauritavern/mcp/registrations/${PERF_MCP_SERVER.id}.json`]: JSON.stringify(PERF_MCP_SERVER, null, 2),
         [`${agent}/sessions/${session.id}/session.json`]: JSON.stringify(session),
         [`${agent}/sessions/${session.id}/history.jsonl`]: appended(messages),
     };

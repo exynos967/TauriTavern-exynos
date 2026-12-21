@@ -3,7 +3,7 @@ import { afterEach, expect, test } from '@rstest/core';
 
 import { NativeShellApp } from '../NativeShellApp.tsx';
 import { createFloorMirrorMemo } from '../components/ChatWorkspace.tsx';
-import { createPreviewShellClient } from '../ipc/previewFixture.ts';
+import { createPreviewFixtureState, createPreviewShellClient } from '../ipc/previewFixture.ts';
 import { createNativeShellStore } from '../store/shellStore.ts';
 import type { NativeShellClient, NativeShellState } from '../types.ts';
 
@@ -373,4 +373,111 @@ test('R5-P2-01: createFloorMirrorMemo preserves committed snapshots across conti
     const afterFrame0 = document.querySelectorAll<HTMLIFrameElement>('iframe[title="TavernHelper sandboxed card"]')[0];
     expect(afterFrame0).toBe(initialFrame0);
     expect(afterFrame0?.dataset.ttR5Sentinel).toBe('floor0-alive');
+});
+
+test('P0-02: fresh-install emptyLibrary loop creates & imports characters, adds LLM route, chats, and recovers after remount', async () => {
+    const sharedState = createPreviewFixtureState({ emptyLibrary: true });
+    const firstMount = render(<NativeShellApp client={createPreviewShellClient({ state: sharedState })} />);
+    await waitFor(() => {
+        expect(screen.getByText('No characters available.')).toBeTruthy();
+        expect(screen.getByRole('button', { name: '+ New' }).hasAttribute('disabled')).toBe(false);
+        expect(screen.getByRole('button', { name: '+ Import' }).hasAttribute('disabled')).toBe(false);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '+ New' }));
+    const createDialog = await screen.findByRole('dialog');
+    fireEvent.change(within(createDialog).getByLabelText('Name *'), { target: { value: 'Seraphina' } });
+    fireEvent.change(within(createDialog).getByLabelText('First Message'), { target: { value: 'Welcome to the fresh studio!' } });
+    fireEvent.click(within(createDialog).getByRole('button', { name: 'Create Character' }));
+    await waitFor(() => { expect(screen.getByRole('heading', { level: 1, name: 'Seraphina' })).toBeTruthy(); });
+
+    fireEvent.click(screen.getByRole('button', { name: '+ Import' }));
+    const importDialog = await screen.findByRole('dialog');
+    const dt = new DataTransfer();
+    dt.items.add(new File([JSON.stringify({ spec: 'chara_card_v2', spec_version: '2.0', data: { name: 'Imported Iris', description: 'Imported card', first_mes: 'Hello from JSON card!' } })], 'imported-iris.json', { type: 'application/json' }));
+    const fileInput = within(importDialog).getByLabelText<HTMLInputElement>(/Character Card File/i);
+    fileInput.files = dt.files;
+    fireEvent.change(fileInput);
+    fireEvent.click(within(importDialog).getByRole('button', { name: 'Import Card' }));
+    await waitFor(() => { expect(screen.getByRole('heading', { level: 1, name: 'Imported Iris' })).toBeTruthy(); });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Agent & MCP Studio' }));
+    fireEvent.click(await screen.findByRole('button', { name: '+ New Connection' }));
+    fireEvent.change(screen.getByLabelText('Display Name *'), { target: { value: 'Fresh OpenAI' } });
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'openai' } });
+    fireEvent.change(screen.getByLabelText(/API Key/i), { target: { value: 'sk-fresh-123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Connection' }));
+    await waitFor(() => { expect(screen.getByRole('region', { name: 'Agent, MCP, and LLM Connections Studio' }).textContent).toContain('Fresh OpenAI'); });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Chat Workspace' }));
+    const connSelect = await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Active LLM connection' });
+    fireEvent.change(connSelect, { target: { value: 'fresh-openai' } });
+    expect(connSelect.value).toBe('fresh-openai');
+    fireEvent.click(screen.getByRole('button', { name: '+ New Chat' }));
+    await waitFor(() => { expect(screen.getByRole('status').textContent).toContain('1 floors'); });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Chat message composer' }), { target: { value: 'Fresh install roundtrip probe.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => { expect(screen.getByRole('status').textContent).toContain('3 floors'); });
+
+    firstMount.unmount();
+    const client2 = createPreviewShellClient({ state: sharedState });
+    render(<NativeShellApp client={client2} store={createNativeShellStore(client2)} />);
+    await waitFor(() => { expect(screen.getByRole('heading', { level: 1, name: 'Seraphina' })).toBeTruthy(); });
+    const library = screen.getByRole('complementary', { name: 'Character and Chat Library' });
+    expect(library.textContent).toContain('Imported Iris');
+    expect(within(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Active LLM connection' })).getByRole('option', { name: 'Fresh OpenAI' })).toBeTruthy();
+    fireEvent.click(within(library).getByRole('button', { name: /Imported Iris/ }));
+    await waitFor(() => {
+        expect(screen.getByRole('status').textContent).toContain('3 floors');
+        expect(screen.getByRole('log', { name: 'Chat message stream' }).textContent).toContain('Fresh install roundtrip probe.');
+    });
+});
+
+test('P1-04: TT-Sync v2 pair, Pull workspace reload, Push, error alert banner, inline Remove, and LAN server toggle work end-to-end', async () => {
+    const sharedState = createPreviewFixtureState({ emptyLibrary: true });
+    const baseClient = createPreviewShellClient({ state: sharedState });
+    let failNextPull = false;
+    const seenModes: string[] = [];
+    const wrappedClient: NativeShellClient = {
+        ...baseClient,
+        runTtSync: async (input) => {
+            seenModes.push(input.mode);
+            if (input.direction === 'pull' && failNextPull) throw new Error('TT-Sync relay 503 conflict');
+            if (input.direction === 'pull' && !sharedState.characters.some((c) => c.avatar === 'synced-nova.png')) {
+                sharedState.characters.push({ avatar: 'synced-nova.png', name: 'Synced Nova', description: 'Pulled from relay', firstMes: 'Synced greeting', tags: ['sync'], worldBook: null, chatCount: 0, dateAdded: Date.now() });
+            }
+            return baseClient.runTtSync(input);
+        },
+    };
+
+    render(<NativeShellApp client={wrappedClient} />);
+    await waitFor(() => { expect(screen.getByText('No characters available.')).toBeTruthy(); });
+    fireEvent.click(screen.getByRole('button', { name: 'Settings & Sync' }));
+    const ttRegion = await screen.findByRole('region', { name: 'TT-Sync v2 Cloud and Relay' });
+    fireEvent.change(within(ttRegion).getByLabelText('TT-Sync Pair URI'), { target: { value: 'ttsync://relay.example.com/pair?token=abc' } });
+    fireEvent.change(within(ttRegion).getByLabelText('Sync Mode'), { target: { value: 'Mirror' } });
+    fireEvent.click(within(ttRegion).getByRole('button', { name: 'Pair TT-Sync Server' }));
+    await waitFor(() => { expect(ttRegion.textContent).toContain('relay.example.com'); });
+
+    fireEvent.click(within(ttRegion).getByRole('button', { name: 'Pull' }));
+    fireEvent.click(await within(ttRegion).findByRole('button', { name: 'Confirm Mirror Pull' }));
+    await waitFor(() => { expect(within(ttRegion).getByRole('status').textContent).toContain('TT-Sync Pull completed'); });
+    fireEvent.click(within(ttRegion).getByRole('button', { name: 'Push' }));
+    fireEvent.click(await within(ttRegion).findByRole('button', { name: 'Confirm Mirror Push' }));
+    await waitFor(() => { expect(within(ttRegion).getByRole('status').textContent).toContain('TT-Sync Push completed'); });
+    expect(seenModes).toEqual(['Mirror', 'Mirror']);
+
+    failNextPull = true;
+    fireEvent.click(within(ttRegion).getByRole('button', { name: 'Pull' }));
+    fireEvent.click(await within(ttRegion).findByRole('button', { name: 'Confirm Mirror Pull' }));
+    await waitFor(() => { expect(within(ttRegion).getByRole('alert').textContent).toContain('TT-Sync relay 503 conflict'); });
+    fireEvent.click(within(ttRegion).getByRole('button', { name: 'Remove' }));
+    fireEvent.click(await within(ttRegion).findByRole('button', { name: 'Confirm Remove' }));
+    await waitFor(() => { expect(ttRegion.textContent).toContain('No TT-Sync v2 servers paired yet'); });
+
+    const lanRegion = screen.getByRole('region', { name: 'LAN Sync Operations' });
+    fireEvent.click(within(lanRegion).getByRole('button', { name: 'Start LAN Server' }));
+    await waitFor(() => { expect(within(lanRegion).getByRole('button', { name: 'Stop LAN Server' })).toBeTruthy(); });
+    fireEvent.click(screen.getByRole('button', { name: 'Chat Workspace' }));
+    await waitFor(() => { expect(screen.getByRole('heading', { level: 1, name: 'Synced Nova' })).toBeTruthy(); });
 });

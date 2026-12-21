@@ -4,6 +4,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use crate::dto::llm_connection_dto::SaveLlmConnectionSecretDto;
 use crate::errors::ApplicationError;
 use tt_domain::models::llm_connection::{
     LLM_CONNECTION_KIND, LLM_CONNECTION_SCHEMA_VERSION, LlmConnectionDefinition, LlmConnectionId,
@@ -11,7 +12,9 @@ use tt_domain::models::llm_connection::{
 };
 use tt_domain::models::vertex_ai::VertexAiAuthMode;
 use tt_ports::repositories::chat_completion_repository::ChatCompletionSource;
-use tt_ports::repositories::llm_connection_repository::LlmConnectionRepository;
+use tt_ports::repositories::llm_connection_repository::{
+    LlmConnectionRepository, LlmConnectionSecretWrite,
+};
 use tt_ports::repositories::settings_repository::SettingsRepository;
 
 use super::chat_completion_service::opencode;
@@ -192,11 +195,71 @@ impl LlmConnectionService {
         &self,
         connection: LlmConnectionDefinition,
     ) -> Result<(), ApplicationError> {
-        self.validate_connection(&connection)?;
-        self.repository
-            .save_connection(&connection)
+        self.save_connection_with_options(connection, false).await
+    }
+
+    pub async fn save_connection_with_options(
+        &self,
+        connection: LlmConnectionDefinition,
+        create_only: bool,
+    ) -> Result<(), ApplicationError> {
+        self.save_connection_with_secret(connection, create_only, None)
             .await
-            .map_err(ApplicationError::from)
+            .map(|_| ())
+    }
+
+    pub async fn save_connection_with_secret(
+        &self,
+        mut connection: LlmConnectionDefinition,
+        create_only: bool,
+        secret: Option<SaveLlmConnectionSecretDto>,
+    ) -> Result<LlmConnectionDefinition, ApplicationError> {
+        if let Some(secret_dto) = secret {
+            let trimmed_key = secret_dto.key.trim();
+            let trimmed_value = secret_dto.value.trim();
+            if trimmed_value.is_empty() {
+                return Err(ApplicationError::ValidationError(
+                    "llm_connection.secret_value_required: secret.value cannot be empty"
+                        .to_string(),
+                ));
+            }
+            connection.auth.secret_ref = None;
+            let source = self.validate_connection(&connection)?;
+            let expected_key = expected_secret_key(&connection, source)?;
+            if trimmed_key.is_empty() {
+                return Err(ApplicationError::ValidationError(
+                    "llm_connection.secret_key_required: secret.key cannot be empty".to_string(),
+                ));
+            }
+            if trimmed_key != expected_key {
+                return Err(ApplicationError::ValidationError(format!(
+                    "llm_connection.secret_key_mismatch: expected secret.key `{expected_key}` for source `{}`",
+                    source.key()
+                )));
+            }
+            let label = secret_dto
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| connection.display_name.trim())
+                .to_string();
+            let secret_write = LlmConnectionSecretWrite {
+                key: expected_key.to_string(),
+                value: trimmed_value.to_string(),
+                label,
+            };
+            self.repository
+                .save_connection_with_secret(&connection, create_only, Some(&secret_write))
+                .await
+                .map_err(ApplicationError::from)
+        } else {
+            self.validate_connection(&connection)?;
+            self.repository
+                .save_connection_with_secret(&connection, create_only, None)
+                .await
+                .map_err(ApplicationError::from)
+        }
     }
 
     pub async fn delete_connection(&self, connection_id: &str) -> Result<(), ApplicationError> {
@@ -1049,5 +1112,261 @@ mod tests {
         );
         assert!(payload.get("workers_ai_account_id").is_none());
         assert!(payload.get("nanogpt_payg_override").is_none());
+    }
+
+    #[derive(Default)]
+    struct MutableTestRepo {
+        items: std::sync::Mutex<std::collections::HashMap<String, LlmConnectionDefinition>>,
+    }
+
+    #[async_trait::async_trait]
+    impl tt_ports::repositories::llm_connection_repository::LlmConnectionRepository
+        for MutableTestRepo
+    {
+        async fn list_connections(
+            &self,
+        ) -> Result<
+            Vec<tt_domain::models::llm_connection::LlmConnectionSummary>,
+            tt_domain::errors::DomainError,
+        > {
+            Ok(self
+                .items
+                .lock()
+                .unwrap()
+                .values()
+                .map(LlmConnectionDefinition::summary)
+                .collect())
+        }
+
+        async fn load_connection(
+            &self,
+            id: &LlmConnectionId,
+        ) -> Result<Option<LlmConnectionDefinition>, tt_domain::errors::DomainError> {
+            Ok(self.items.lock().unwrap().get(id.as_str()).cloned())
+        }
+
+        async fn save_connection(
+            &self,
+            connection: &LlmConnectionDefinition,
+        ) -> Result<(), tt_domain::errors::DomainError> {
+            self.items
+                .lock()
+                .unwrap()
+                .insert(connection.id.as_str().to_string(), connection.clone());
+            Ok(())
+        }
+
+        async fn delete_connection(
+            &self,
+            id: &LlmConnectionId,
+        ) -> Result<(), tt_domain::errors::DomainError> {
+            self.items.lock().unwrap().remove(id.as_str());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn save_connection_with_options_create_only_rejects_duplicate_and_allows_upsert() {
+        let repo = std::sync::Arc::new(MutableTestRepo::default());
+        let service = LlmConnectionService::new(repo.clone(), TestSettingsRepository::new());
+
+        let initial = openrouter_connection();
+        service
+            .save_connection_with_options(initial.clone(), true)
+            .await
+            .expect("initial create_only save succeeds");
+
+        let mut duplicate = initial.clone();
+        duplicate.display_name = "Conflicting Overwrite".to_string();
+        let err = service
+            .save_connection_with_options(duplicate.clone(), true)
+            .await
+            .expect_err("duplicate create_only save must fail with Conflict");
+        assert!(
+            matches!(err, crate::errors::ApplicationError::Conflict(_)),
+            "expected ApplicationError::Conflict, got: {err:?}"
+        );
+
+        let unchanged = service
+            .load_connection("openrouter-main")
+            .await
+            .expect("load after rejected create")
+            .expect("connection still present");
+        assert_eq!(unchanged.display_name, "OpenRouter Main");
+
+        service
+            .save_connection_with_options(duplicate, false)
+            .await
+            .expect("upsert with create_only=false succeeds");
+        let updated = service
+            .load_connection("openrouter-main")
+            .await
+            .expect("load after upsert")
+            .expect("connection present");
+        assert_eq!(updated.display_name, "Conflicting Overwrite");
+    }
+
+    #[derive(Default)]
+    struct RecordingAtomicRepo {
+        calls: std::sync::Mutex<
+            Vec<(
+                LlmConnectionDefinition,
+                bool,
+                Option<tt_ports::repositories::llm_connection_repository::LlmConnectionSecretWrite>,
+            )>,
+        >,
+    }
+
+    #[async_trait::async_trait]
+    impl tt_ports::repositories::llm_connection_repository::LlmConnectionRepository
+        for RecordingAtomicRepo
+    {
+        async fn list_connections(
+            &self,
+        ) -> Result<
+            Vec<tt_domain::models::llm_connection::LlmConnectionSummary>,
+            tt_domain::errors::DomainError,
+        > {
+            Ok(Vec::new())
+        }
+
+        async fn load_connection(
+            &self,
+            _id: &LlmConnectionId,
+        ) -> Result<Option<LlmConnectionDefinition>, tt_domain::errors::DomainError> {
+            Ok(None)
+        }
+
+        async fn save_connection(
+            &self,
+            _connection: &LlmConnectionDefinition,
+        ) -> Result<(), tt_domain::errors::DomainError> {
+            Ok(())
+        }
+
+        async fn save_connection_with_secret(
+            &self,
+            connection: &LlmConnectionDefinition,
+            create_only: bool,
+            secret: Option<
+                &tt_ports::repositories::llm_connection_repository::LlmConnectionSecretWrite,
+            >,
+        ) -> Result<LlmConnectionDefinition, tt_domain::errors::DomainError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((connection.clone(), create_only, secret.cloned()));
+            Ok(connection.clone())
+        }
+
+        async fn delete_connection(
+            &self,
+            _id: &LlmConnectionId,
+        ) -> Result<(), tt_domain::errors::DomainError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn save_connection_with_secret_validates_before_touching_repository() {
+        let repo = std::sync::Arc::new(RecordingAtomicRepo::default());
+        let service = LlmConnectionService::new(repo.clone(), TestSettingsRepository::new());
+
+        // 1. Empty secret value rejects before calling repo.
+        let err = service
+            .save_connection_with_secret(
+                openrouter_connection(),
+                true,
+                Some(crate::dto::llm_connection_dto::SaveLlmConnectionSecretDto {
+                    key: "api_key_openrouter".to_string(),
+                    value: "   ".to_string(),
+                    label: None,
+                }),
+            )
+            .await
+            .expect_err("blank secret.value must fail validation");
+        assert!(err.to_string().contains("secret_value_required"));
+
+        // 2. Empty secret key rejects before calling repo.
+        let err = service
+            .save_connection_with_secret(
+                openrouter_connection(),
+                true,
+                Some(crate::dto::llm_connection_dto::SaveLlmConnectionSecretDto {
+                    key: "  ".to_string(),
+                    value: "sk-valid".to_string(),
+                    label: None,
+                }),
+            )
+            .await
+            .expect_err("blank secret.key must fail validation");
+        assert!(err.to_string().contains("secret_key_required"));
+
+        // 3. Mismatched secret key rejects before calling repo.
+        let err = service
+            .save_connection_with_secret(
+                openrouter_connection(),
+                true,
+                Some(crate::dto::llm_connection_dto::SaveLlmConnectionSecretDto {
+                    key: "api_key_openai".to_string(),
+                    value: "sk-valid".to_string(),
+                    label: Some("Wrong Slot".to_string()),
+                }),
+            )
+            .await
+            .expect_err("mismatched secret.key must fail validation");
+        assert!(err.to_string().contains("secret_key_mismatch"));
+
+        // 4. Invalid connection fields (custom without base_url) reject before calling repo.
+        let mut invalid_custom = custom_connection("openai_compat");
+        invalid_custom.endpoint.base_url = None;
+        let err = service
+            .save_connection_with_secret(
+                invalid_custom,
+                true,
+                Some(crate::dto::llm_connection_dto::SaveLlmConnectionSecretDto {
+                    key: "api_key_custom".to_string(),
+                    value: "sk-custom-valid".to_string(),
+                    label: Some("Custom".to_string()),
+                }),
+            )
+            .await
+            .expect_err("custom connection without base_url must fail validation");
+        assert!(err.to_string().contains("custom_base_url_required"));
+
+        assert_eq!(
+            repo.calls.lock().unwrap().len(),
+            0,
+            "repository must never be invoked when validation fails"
+        );
+
+        // 5. Valid atomic save clears stale auth.secret_ref, trims secret inputs, and defaults label to display_name.
+        service
+            .save_connection_with_secret(
+                openrouter_connection(),
+                true,
+                Some(crate::dto::llm_connection_dto::SaveLlmConnectionSecretDto {
+                    key: " api_key_openrouter ".to_string(),
+                    value: " sk-or-fresh ".to_string(),
+                    label: Some("   ".to_string()),
+                }),
+            )
+            .await
+            .expect("valid atomic save should delegate to repository");
+
+        let calls = repo.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].0.auth.secret_ref.is_none());
+        assert!(calls[0].1);
+        assert_eq!(
+            calls[0].2.as_ref(),
+            Some(
+                &tt_ports::repositories::llm_connection_repository::LlmConnectionSecretWrite {
+                    key: "api_key_openrouter".to_string(),
+                    value: "sk-or-fresh".to_string(),
+                    label: "OpenRouter Main".to_string(),
+                }
+            )
+        );
     }
 }

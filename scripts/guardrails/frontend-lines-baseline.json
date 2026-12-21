@@ -1,14 +1,9 @@
 {
   "version": 1,
   "createdAt": "2026-04-01",
-  "maxLinesByPath": {
-    "src/tauri/main/bootstrap.js": 500,
-    "src/tauri/main/context.js": 5,
-    "src/tauri/main/routes/chat-routes.js": 280
-  },
+  "maxLinesByPath": {},
   "notes": [
-    "这些文件是宿主层的关键聚合点，不再允许继续增长。",
-    "如需新增能力，请优先新增小文件（<= 500 行）并通过组合方式接入；不要继续往这些文件堆逻辑。",
-    "当完成拆分重构后，可更新本基线以反映新的、更小的文件布局。"
+    "Phase 4 切壳后宿主层旧聚合点（bootstrap.js / context.js / routes/chat-routes.js）已移除。",
+    "所有保留的宿主 JS 文件均受默认 500 行上限约束；如需新增能力，请优先新增小文件（<= 500 行）并通过组合方式接入。"
   ]
 }

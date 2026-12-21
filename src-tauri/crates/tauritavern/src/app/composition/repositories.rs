@@ -15,9 +15,8 @@ use tt_adapter_media::{
     MediaAvatarImageProcessor,
 };
 use tt_adapter_provider_http::{
-    HttpChatCompletionRepository, HttpCorsProxyRepository, HttpEmbeddingRepository,
-    HttpProviderMetadataRepository, HttpSearxngSearchRepository, HttpTextCompletionRepository,
-    HttpTranslateRepository, HttpTtsRepository,
+    HttpChatCompletionRepository, HttpEmbeddingRepository, HttpProviderMetadataRepository,
+    HttpTextCompletionRepository, HttpTranslateRepository, HttpTtsRepository,
 };
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_core::{
@@ -25,7 +24,7 @@ use tt_adapter_storage_core::{
     SqliteExtensionStoreRepository, SqliteGroupRepository, SqliteLlmConnectionRepository,
     SqliteMcpServerRepository, SqlitePresetRepository, SqlitePromptCacheRepository,
     SqliteQuickReplyRepository, SqliteScriptRepository, SqliteSecretRepository,
-    SqliteSettingsRepository, SqliteThemeRepository,
+    SqliteSettingsRepository,
 };
 use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed_with_progress;
 use tt_adapter_storage_userdata::{
@@ -49,8 +48,6 @@ use tt_ports::repositories::chat_completion_repository::ChatCompletionRepository
 use tt_ports::repositories::chat_repository::ChatRepository;
 use tt_ports::repositories::chat_state_repository::ChatStateRepository;
 use tt_ports::repositories::content_repository::ContentRepository;
-use tt_ports::repositories::cors_proxy_repository::CorsProxyRepository;
-use tt_ports::repositories::extension_repository::ExtensionRepository;
 use tt_ports::repositories::extension_store_repository::ExtensionStoreRepository;
 use tt_ports::repositories::grant_repository::GrantRepository;
 use tt_ports::repositories::group_chat_repository::GroupChatRepository;
@@ -63,13 +60,11 @@ use tt_ports::repositories::prompt_cache_repository::PromptCacheRepository;
 use tt_ports::repositories::provider_metadata_repository::ProviderMetadataRepository;
 use tt_ports::repositories::quick_reply_repository::QuickReplyRepository;
 use tt_ports::repositories::script_repository::ScriptRepository;
-use tt_ports::repositories::searxng_search_repository::SearxngSearchRepository;
 use tt_ports::repositories::secret_repository::SecretRepository;
 use tt_ports::repositories::settings_repository::SettingsRepository;
 use tt_ports::repositories::skill_repository::SkillRepository;
 use tt_ports::repositories::sprite_repository::SpriteRepository;
 use tt_ports::repositories::text_completion_repository::TextCompletionRepository;
-use tt_ports::repositories::theme_repository::ThemeRepository;
 use tt_ports::repositories::tokenizer_repository::TokenizerRepository;
 use tt_ports::repositories::translate_repository::TranslateRepository;
 use tt_ports::repositories::tts_repository::TtsRepository;
@@ -97,13 +92,11 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) sprite_repository: Arc<dyn SpriteRepository>,
     pub(in crate::app::composition) content_repository: Arc<dyn ContentRepository>,
     pub(in crate::app::composition) asset_repository: Arc<dyn AssetRepository>,
-    pub(in crate::app::composition) extension_repository: Arc<dyn ExtensionRepository>,
     pub(in crate::app::composition) extension_store_repository: Arc<dyn ExtensionStoreRepository>,
     pub(in crate::app::composition) avatar_repository: Arc<dyn AvatarRepository>,
     pub(in crate::app::composition) group_repository: Arc<dyn GroupRepository>,
     pub(in crate::app::composition) background_repository: Arc<dyn BackgroundRepository>,
     pub(in crate::app::composition) image_metadata_repository: Arc<dyn ImageMetadataRepository>,
-    pub(in crate::app::composition) theme_repository: Arc<dyn ThemeRepository>,
     pub(in crate::app::composition) preset_repository: Arc<dyn PresetRepository>,
     pub(in crate::app::composition) quick_reply_repository: Arc<dyn QuickReplyRepository>,
     pub(in crate::app::composition) script_repository: Arc<dyn ScriptRepository>,
@@ -122,8 +115,6 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) text_completion_repository: Arc<dyn TextCompletionRepository>,
     pub(in crate::app::composition) provider_metadata_repository:
         Arc<dyn ProviderMetadataRepository>,
-    pub(in crate::app::composition) searxng_search_repository: Arc<dyn SearxngSearchRepository>,
-    pub(in crate::app::composition) cors_proxy_repository: Arc<dyn CorsProxyRepository>,
     pub(in crate::app::composition) tokenizer_repository: Arc<dyn TokenizerRepository>,
     pub(in crate::app::composition) translate_repository: Arc<dyn TranslateRepository>,
     pub(in crate::app::composition) tts_repository: Arc<dyn TtsRepository>,
@@ -317,9 +308,6 @@ pub(super) async fn build(
         default_user_dir.join("characters"),
     ));
 
-    let extension_repository: Arc<dyn ExtensionRepository> =
-        extension_repository(environment, data_directory).await;
-
     let extension_store_repository = Arc::new(SqliteExtensionStoreRepository::new(
         Arc::clone(&sqlite_library),
         data_root.join("_tauritavern").join("extension-store"),
@@ -345,9 +333,6 @@ pub(super) async fn build(
             default_user_dir.clone(),
             data_directory.default_user().join("backgrounds"),
         ));
-
-    let theme_repository: Arc<dyn ThemeRepository> =
-        Arc::new(SqliteThemeRepository::new(Arc::clone(&sqlite_library)));
 
     let default_preset_resources = environment.bundled_resources.clone();
     let sqlite_preset_repository = Arc::new(SqlitePresetRepository::with_defaults(
@@ -412,10 +397,6 @@ pub(super) async fn build(
     let provider_metadata_repository: Arc<dyn ProviderMetadataRepository> = Arc::new(
         HttpProviderMetadataRepository::new(http_client_pool.clone()),
     );
-    let searxng_search_repository: Arc<dyn SearxngSearchRepository> =
-        Arc::new(HttpSearxngSearchRepository::new(http_client_pool.clone()));
-    let cors_proxy_repository: Arc<dyn CorsProxyRepository> =
-        Arc::new(HttpCorsProxyRepository::new(http_client_pool.clone()));
 
     let tokenizer_cache_dir = data_root.join("_cache").join("tokenizers");
     let tokenizer_repository: Arc<dyn TokenizerRepository> = Arc::new(
@@ -503,13 +484,11 @@ pub(super) async fn build(
         sprite_repository,
         content_repository,
         asset_repository,
-        extension_repository,
         extension_store_repository,
         avatar_repository,
         group_repository,
         background_repository,
         image_metadata_repository,
-        theme_repository,
         preset_repository,
         quick_reply_repository,
         script_repository,
@@ -526,8 +505,6 @@ pub(super) async fn build(
         chat_completion_repository,
         text_completion_repository,
         provider_metadata_repository,
-        searxng_search_repository,
-        cors_proxy_repository,
         tokenizer_repository,
         translate_repository,
         tts_repository,

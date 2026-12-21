@@ -5,13 +5,10 @@ import { init, parse } from 'es-module-lexer';
 const DEFAULT_BASELINE_PATH = 'scripts/guardrails/frontend-lines-baseline.json';
 const DEFAULT_MAX_FILE_LINES = 500;
 
-const OVER_MAX_WHITELIST = new Set([
-    'src/tauri/main/perf/perf-hud.js',
-]);
+const OVER_MAX_WHITELIST = new Set();
 
 const NATIVE_GLOBAL_OWNERS = new Set([
     'src/tauri-bridge.js',
-    'src/tauri/web-host/install.js',
     // Rust injects this classic script before the application ESM graph exists.
     'src/tauri/main/compat/android-speech-synthesis.js',
 ]);
@@ -75,8 +72,6 @@ function layerOf(posixRepoRelativePath) {
 
 function isInsideHostScope(posixRepoRelativePath) {
     return posixRepoRelativePath.startsWith('src/tauri/main/')
-        || posixRepoRelativePath === 'src/init.js'
-        || posixRepoRelativePath === 'src/tauri-main.js'
         || posixRepoRelativePath === 'src/tauri-bridge.js';
 }
 
@@ -242,10 +237,7 @@ async function main() {
         if (!NATIVE_GLOBAL_OWNERS.has(posixPath) && /\b(?:__TAURI__|__TAURI_INTERNALS__)\b/.test(text)) {
             contractErrors.push(`${posixPath}: use tauri-bridge.js instead of native globals`);
         }
-        const withoutRuntimeMarker = posixPath === 'src/init.js'
-            ? text.replace('window.__TAURI_RUNNING__ = true;', '')
-            : text;
-        if (/\b__TAURI_RUNNING__\b/.test(withoutRuntimeMarker)) {
+        if (/\b__TAURI_RUNNING__\b/.test(text)) {
             contractErrors.push(`${posixPath}: __TAURI_RUNNING__ is an external marker, not a host capability check`);
         }
     }
@@ -275,19 +267,6 @@ async function main() {
 
         if (layerOf(posixPath) === 'routes' && /\bwindow\b/.test(text)) {
             contractErrors.push(`${posixPath}: routes must not reference window (use adapters/services)`);
-        }
-
-        if (posixPath === 'src/tauri/main/routes/resource-routes.js') {
-            const forbiddenStaticRoutes = [
-                "router.get('/thumbnail'",
-                "router.get('/user/files/",
-                "router.get('/User%20Avatars/",
-                "router.get('/User Avatars/",
-            ];
-
-            if (forbiddenStaticRoutes.some((needle) => text.includes(needle))) {
-                contractErrors.push(`${posixPath}: static file/thumbnail endpoints must be served as browser resources (remove JS route handler)`);
-            }
         }
     }
 

@@ -16,7 +16,6 @@ const port = Number(devUrl.port);
 const reloadPath = '/__tauritavern_dev_reload';
 const reloadHost = process.env.TAURI_DEV_HOST || 'localhost';
 const reloadUrl = `http://${formatUrlHost(reloadHost)}:${port}${reloadPath}`;
-const devServiceWorkerBootstrap = `<script src="/dev-sw-bootstrap.js" data-dev-server-origin="${devUrl.origin}"></script>`;
 const rspackConfigs = createRspackConfigs('development');
 const bundleOutputRoots = rspackConfigs.map(config => config.output.path);
 
@@ -142,16 +141,12 @@ function injectDevRuntime(filePath, data) {
     }
 
     const html = data.toString('utf8');
-    const headTag = '<head>';
-    const headIndex = html.toLowerCase().indexOf(headTag);
-    const bootstrapIndex = headIndex === -1 ? 0 : headIndex + headTag.length;
-    const bootstrappedHtml = `${html.slice(0, bootstrapIndex)}${devServiceWorkerBootstrap}${html.slice(bootstrapIndex)}`;
-    const bodyIndex = bootstrappedHtml.toLowerCase().lastIndexOf('</body>');
+    const bodyIndex = html.toLowerCase().lastIndexOf('</body>');
     if (bodyIndex === -1) {
-        return Buffer.from(`${bootstrappedHtml}${reloadClientScript}`);
+        return Buffer.from(`${html}${reloadClientScript}`);
     }
 
-    return Buffer.from(`${bootstrappedHtml.slice(0, bodyIndex)}${reloadClientScript}${bootstrappedHtml.slice(bodyIndex)}`);
+    return Buffer.from(`${html.slice(0, bodyIndex)}${reloadClientScript}${html.slice(bodyIndex)}`);
 }
 
 function writeText(response, status, body) {

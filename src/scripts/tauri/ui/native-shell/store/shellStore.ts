@@ -2,8 +2,8 @@ import { createGenerationController } from './generationController.ts';
 import {
     appendWarnings, buildIsolatedChatContext, buildScopeBucketKey, createInitialState,
     deriveScriptRuntimeSnapshot, detectSandboxHtml, EMPTY_CHAT_RESET, isScriptExecutable,
-    normalizeChatMessages, normalizeScopeOption, resolveSwipeIndex, stripPng, toErrorMessage,
-    toScopedBucket,
+    loadAgentAndMcpData, loadBootstrapData, normalizeChatMessages, normalizeScopeOption, resolveSwipeIndex,
+    resolveTargetCharacterAvatar, stripPng, toErrorMessage, toScopedBucket,
 } from './storeHelpers.ts';
 import type {
     NativeChatMessage, NativeScriptItem, NativeShellClient, NativeShellState, NativeShellStore,
@@ -202,44 +202,23 @@ export function createNativeShellStore(client: NativeShellClient): NativeShellSt
         client,
         getSnapshot: () => state,
         subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-        bootstrap() {
-            if (bootstrapPromise) return bootstrapPromise;
-            if (state.bootstrapStatus === 'ready' || state.bootstrapStatus === 'degraded') return Promise.resolve();
+        bootstrap(options) {
+            if (bootstrapPromise) return options?.force ? bootstrapPromise.then(() => store.bootstrap({ force: true })) : bootstrapPromise;
+            if (!options?.force && (state.bootstrapStatus === 'ready' || state.bootstrapStatus === 'degraded')) return Promise.resolve();
+            const preserveReadyOnFail = Boolean(options?.force) && state.ready;
             bootstrapPromise = (async () => {
-                const warnings: string[] = [];
-                const soft = async <T,>(label: string, fn: () => Promise<T>, fallback: T): Promise<T> => {
-                    try { return await fn(); } catch (err) { warnings.push(`${label}: ${toErrorMessage(err)}`); return fallback; }
-                };
+                let warnings: string[] = [];
                 patch({ loading: true, bootstrapStatus: 'loading', bootstrapWarnings: [], error: null });
                 try {
-                    await client.waitForReady();
-                    const characters = await client.listCharacters();
-                    const [worldBooks, presets, globalVariables, agentProfiles, agentRuns, agentSessions, mcpServers, llmConnections, syncStatus, settings] = await Promise.all([
-                        soft('worldBooks', () => client.listWorldBooks(), []), soft('presets', () => client.listPresets(), []),
-                        soft('globalVariables', () => client.getGlobalVariables(), {}), soft('agentProfiles', () => client.listAgentProfiles(), []),
-                        soft('agentRuns', () => client.listAgentRuns(), []), soft('agentSessions', () => client.listAgentSessions(), []),
-                        soft('mcpServers', () => client.listMcpServers(), []), soft('llmConnections', () => client.listLlmConnections(), []),
-                        soft('syncStatus', () => client.getSyncStatus(), state.syncStatus), soft('settings', () => client.getSettings(), state.settings),
-                    ]);
-                    if (syncStatus.queryError) warnings.push(`sync: ${syncStatus.queryError}`);
-                    const firstChar = characters[0];
-                    const firstPreset = presets.find((p) => p.presetType === 'openai') ?? presets[0];
-                    const firstBook = (firstChar?.worldBook && worldBooks.some((b) => b.name === firstChar.worldBook)) ? firstChar.worldBook : (worldBooks[0]?.name ?? null);
-                    let worldBookError: string | null = null;
-                    const worldEntries = firstBook ? await client.listWorldEntries(firstBook).catch((err: unknown) => {
-                        worldBookError = toErrorMessage(err); warnings.push(`worldEntries(${firstBook}): ${worldBookError}`); return [];
-                    }) : [];
-                    patch({
-                        characters, worldBooks, selectedWorldBook: firstBook, worldBookError, worldEntries, presets,
-                        selectedPresetType: firstPreset?.presetType ?? 'openai', selectedPresetName: firstPreset?.name ?? null,
-                        selectedConnectionId: null, globalVariables, agentProfiles, agentRuns,
-                        agentSessions, selectedAgentSessionId: agentSessions[0]?.sessionId ?? null, mcpServers, llmConnections, syncStatus, settings,
-                    });
+                    const loaded = await loadBootstrapData(client, state);
+                    warnings = loaded.warnings;
+                    patch(loaded.initialPatch);
                     const rev = bumpSessionRevision();
-                    const chats = firstChar ? await soft('chats', () => client.listCharacterChats(firstChar.avatar), []) : [];
+                    const firstChar = loaded.firstChar;
+                    const chats = firstChar ? await loaded.soft('chats', () => client.listCharacterChats(firstChar.avatar), []) : [];
                     if (firstChar && sessionRevision === rev) patch({ selectedCharacterAvatar: firstChar.avatar, chats });
                     if (firstChar && chats[0]) { try { await hydrateChat(firstChar.avatar, chats[0].fileName, rev); } catch (err) { warnings.push(`chat(${chats[0].fileName}): ${toErrorMessage(err)}`); } }
-                    else if (sessionRevision === rev) { const scripts = await soft('scripts', () => client.listScripts(buildIsolatedContext(firstChar?.avatar ?? null, null, null, null)), []); if (sessionRevision === rev) updateScripts(scripts); }
+                    else if (sessionRevision === rev) { const scripts = await loaded.soft('scripts', () => client.listScripts(buildIsolatedContext(firstChar?.avatar ?? null, null, null, null)), []); if (sessionRevision === rev) updateScripts(scripts); }
                     const allWarnings = appendWarnings(state.bootstrapWarnings, warnings);
                     const status = allWarnings.length > 0 ? 'degraded' : 'ready';
                     patch({
@@ -247,7 +226,7 @@ export function createNativeShellStore(client: NativeShellClient): NativeShellSt
                         statusMessage: status === 'degraded' ? `Bootstrapped with ${allWarnings.length} warning(s)` : (client.mode === 'preview' ? 'Browser Preview Ready' : 'Native Rust IPC Connected'),
                     });
                 } catch (err) {
-                    patch({ ready: false, loading: false, bootstrapStatus: 'failed', bootstrapWarnings: appendWarnings(state.bootstrapWarnings, warnings), error: toErrorMessage(err) });
+                    patch({ ready: preserveReadyOnFail, loading: false, bootstrapStatus: 'failed', bootstrapWarnings: appendWarnings(state.bootstrapWarnings, warnings), error: toErrorMessage(err) });
                 } finally { bootstrapPromise = null; }
             })();
             return bootstrapPromise;
@@ -262,6 +241,25 @@ export function createNativeShellStore(client: NativeShellClient): NativeShellSt
         runSerializedChatMutation,
         setRuntimeHostStatus: (status) => patch({ runtimeHostStatus: { ...status, registeredToolIds: status.registeredToolIds.slice() } }),
         reportRuntimeWarning: (warning) => { const trimmed = warning.trim(); if (trimmed) patch({ bootstrapWarnings: appendWarnings(state.bootstrapWarnings, [trimmed]), statusMessage: trimmed }); },
+        refreshCharactersAndSelect: (avatar) => run(async () => {
+            const characters = await client.listCharacters();
+            const targetAvatar = resolveTargetCharacterAvatar(characters, avatar, state.selectedCharacterAvatar);
+            if (!targetAvatar) {
+                bumpSessionRevision();
+                patch({ ...EMPTY_CHAT_RESET, characters: [], selectedCharacterAvatar: null, chats: [], statusMessage: 'Character library updated' });
+                return;
+            }
+            patch({ characters });
+            if (targetAvatar !== state.selectedCharacterAvatar || !state.selectedChatFile) {
+                await store.selectCharacter(targetAvatar);
+            }
+        }),
+        refreshLlmConnections: () => run(async () => {
+            const llmConnections = await client.listLlmConnections();
+            const keepSelected = state.selectedConnectionId !== null && llmConnections.some((c) => c.id === state.selectedConnectionId);
+            patch({ llmConnections, ...(keepSelected ? {} : { selectedConnectionId: null }) });
+        }),
+        refreshSyncStatus: () => run(async () => patch({ syncStatus: await client.getSyncStatus() })),
         selectCharacter: (avatar) => run(async () => {
             const target = state.characters.find((c) => c.avatar === avatar);
             if (!target) throw new Error(`Character not found: ${avatar}`);
@@ -457,13 +455,10 @@ export function createNativeShellStore(client: NativeShellClient): NativeShellSt
                 else if (last?.role === 'assistant') await store.sendMessage('', { mode: 'continue' });
             }
         }),
-        async refreshAgentAndMcp() {
-            const [agentProfiles, agentRuns, agentSessions, mcpServers, llmConnections, syncStatus] = await Promise.all([
-                client.listAgentProfiles().catch(() => state.agentProfiles), client.listAgentRuns().catch(() => state.agentRuns),
-                client.listAgentSessions().catch(() => state.agentSessions), client.listMcpServers().catch(() => state.mcpServers),
-                client.listLlmConnections().catch(() => state.llmConnections), client.getSyncStatus().catch(() => state.syncStatus),
-            ]);
-            patch({ agentProfiles, agentRuns, agentSessions, mcpServers, llmConnections, syncStatus });
+        async refreshAgentAndMcp(options) {
+            const { patch: nextPatch, failures } = await loadAgentAndMcpData(client, state);
+            patch(nextPatch);
+            if (options?.strict && failures.length > 0) throw new Error(failures.join('; '));
         },
         createAgentSession: () => run(async () => {
             const session = await client.createAgentSession();

@@ -3,7 +3,7 @@ import { defineConfig } from '@rstest/core';
 import { pluginTestFrontend } from './tests/helpers/frontend-server.mjs';
 
 export default defineConfig({
-  include: ['{packages,src}/**/*.test.{ts,tsx}', 'tests/webview/*.test.mjs'],
+  include: ['src/scripts/tauri/ui/**/*.test.{ts,tsx}', 'tests/webview/*.test.mjs'],
   plugins: [pluginTestFrontend()],
   browser: { enabled: true, provider: 'playwright', headless: true, viewport: { width: 1280, height: 800 } },
   setupFiles: ['./tests/helpers/rstest-setup.mjs'],

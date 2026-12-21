@@ -1,12 +1,14 @@
 // @ts-check
 
 import { getCommandErrorMessage } from '../../../../scripts/util/command-error-utils.js';
-import { translateSillyTavern } from '../../adapters/st/sillytavern-i18n.js';
 import {
     asUpstreamFailureDetails,
     findUpstreamFailureDetails,
     upstreamFailureMessage,
 } from '../../kernel/upstream-failure.js';
+
+/** @param {string} key @param {string} [fallback] */
+const translateFallback = (key, fallback) => String(fallback ?? key ?? '');
 
 export { asUpstreamFailureDetails };
 
@@ -19,7 +21,7 @@ export function getUpstreamFailureDetails(error) {
 
 /** @returns {string} */
 export function translateApiErrorLabel() {
-    return `[${translateSillyTavern('API Error', 'API Error')}]`;
+    return `[${translateFallback('API Error', 'API Error')}]`;
 }
 
 /**
@@ -41,12 +43,12 @@ export function getUserFacingErrorMessage(error, fallbackMessage = 'Generation r
         return getCommandErrorMessage(error) || fallbackMessage;
     }
 
-    const lines = [upstreamFailureMessage(details, translateSillyTavern)];
+    const lines = [upstreamFailureMessage(details, translateFallback)];
 
     if (details.category === 'network') {
         lines.push(
             '',
-            translateSillyTavern(
+            translateFallback(
                 'tauritavern.error.network.action',
                 'Check your network, VPN, proxy, or custom endpoint address, then try again.',
             ),
@@ -56,7 +58,7 @@ export function getUserFacingErrorMessage(error, fallbackMessage = 'Generation r
     if (details.endpoint) {
         lines.push(
             '',
-            `${translateSillyTavern('tauritavern.error.network.endpoint_label', 'Endpoint')}: ${details.endpoint}`,
+            `${translateFallback('tauritavern.error.network.endpoint_label', 'Endpoint')}: ${details.endpoint}`,
         );
     }
 

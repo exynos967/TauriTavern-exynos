@@ -951,3 +951,97 @@ async fn character_card_writes_keep_the_order_of_keys_rust_does_not_own() {
         .expect("import character");
     assert_eq!(stored("Carol").await, both(exported_extensions));
 }
+
+#[tokio::test]
+async fn character_service_import_supports_json_png_and_uppercase_extensions_without_preserved_name()
+ {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let root = temp.path();
+    let service = character_service(root).await;
+
+    let cases = [
+        ("alpha.json", "Alpha Json", "Lowercase JSON card", false),
+        ("BETA.JSON", "Beta UpperJson", "Uppercase JSON card", false),
+        ("gamma.png", "Gamma Png", "Lowercase PNG card", true),
+        ("DELTA.PNG", "Delta UpperPng", "Uppercase PNG card", true),
+    ];
+
+    let mut imported_stems = Vec::new();
+    for (file_name, char_name, greeting, is_png) in cases {
+        let mut card = character_card(char_name, json!({ "importSource": file_name }));
+        card["first_mes"] = json!(greeting);
+        card["data"]["first_mes"] = json!(greeting);
+        let source_path = root.join(file_name);
+        let bytes = if is_png {
+            character_png(&card)
+        } else {
+            serde_json::to_vec(&card).expect("serialize character json")
+        };
+        fs::write(&source_path, bytes)
+            .await
+            .expect("write import card fixture");
+
+        let imported = service
+            .import_character(ImportCharacterDto {
+                file_path: source_path.to_string_lossy().to_string(),
+                preserve_file_name: None,
+            })
+            .await
+            .unwrap_or_else(|err| {
+                panic!("importing {file_name} with preserve_file_name=None failed: {err}")
+            });
+
+        assert_eq!(imported.character.name, char_name);
+        assert!(
+            imported.character.avatar.ends_with(".png"),
+            "stored avatar for {file_name} must normalize to .png, got {}",
+            imported.character.avatar
+        );
+        let stem = imported
+            .character
+            .avatar
+            .trim_end_matches(".png")
+            .to_string();
+
+        let fetched = service
+            .get_character(&stem)
+            .await
+            .expect("read imported character back from SQLite");
+        assert_eq!(fetched.name, char_name);
+        assert_eq!(fetched.avatar, format!("{stem}.png"));
+        let fetched_json: Value =
+            serde_json::from_str(&fetched.json_data.expect("fetched json_data from SQLite"))
+                .expect("parse fetched json_data");
+        assert_eq!(fetched_json.pointer("/data/name"), Some(&json!(char_name)));
+        assert_eq!(
+            fetched_json.pointer("/data/first_mes"),
+            Some(&json!(greeting))
+        );
+        assert_eq!(
+            fetched_json.pointer("/data/extensions/importSource"),
+            Some(&json!(file_name))
+        );
+
+        let stored = read_stored_card(root, &stem).await;
+        assert_eq!(stored.pointer("/data/name"), Some(&json!(char_name)));
+        assert_eq!(stored.pointer("/data/first_mes"), Some(&json!(greeting)));
+        assert_eq!(
+            stored.pointer("/data/extensions/importSource"),
+            Some(&json!(file_name))
+        );
+        assert_eq!(stored.pointer("/unknownTop/kept"), Some(&json!(true)));
+        imported_stems.push(stem);
+    }
+
+    let listed = service
+        .get_all_characters(false)
+        .await
+        .expect("list all imported characters");
+    assert_eq!(listed.len(), 4);
+    for stem in imported_stems {
+        assert!(
+            listed.iter().any(|c| c.avatar == format!("{stem}.png")),
+            "expected {stem}.png in get_all_characters"
+        );
+    }
+}

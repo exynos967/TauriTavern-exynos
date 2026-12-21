@@ -8,13 +8,16 @@ import { fileURLToPath } from "node:url";
 import { stageFrontendDist, verifyStagedFrontendDist } from "./stage-frontend-dist.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const srcBundleSentinel = path.join(repoRoot, "src", "dist", "app-importmap.js");
+const srcBundleSentinels = [
+    path.join(repoRoot, "src", "dist", "lib.react.bundle.js"),
+    path.join(repoRoot, "src", "scripts", "tauri", "ui", "native-shell", "dist", "native-shell.bundle.js"),
+];
 
 if (process.env.TAURITAVERN_SKIP_WEB_BUILD === "1") {
     console.log("Skipping frontend bundle build by request.");
     // Even when skipping Rspack (e.g. `pnpm web:build && build-portable --skip-web-build`),
     // ensure `dist-frontend` stays staged and verified when built bundles exist.
-    if (existsSync(srcBundleSentinel)) {
+    if (srcBundleSentinels.every((sentinel) => existsSync(sentinel))) {
         const stats = stageFrontendDist();
         const copiedMiB = (stats.copiedBytes / (1024 * 1024)).toFixed(2);
         const excludedMiB = (stats.excludedBytes / (1024 * 1024)).toFixed(2);

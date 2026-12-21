@@ -1,5 +1,4 @@
 use super::byte_reader_commands::ByteResource;
-use super::chat_api_commands::dispatch_chat_target;
 use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, ResourceId, Runtime, State, Webview};
@@ -22,6 +21,36 @@ use tt_ports::repositories::chat_repository::{
 
 const CHAT_BACKUP_DOWNLOAD_CHUNK_BYTES: usize = 512 * 1024;
 const CHAT_PAYLOAD_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+macro_rules! dispatch_chat_target {
+    (
+        $target:expr,
+        $services:expr,
+        $character_method:ident,
+        $group_method:ident,
+        $($arg:expr),+ $(,)?
+    ) => {
+        match $target {
+            ::tt_contracts::chat::ChatTarget::Character {
+                character_id,
+                file_name,
+            } => {
+                $services
+                    .library
+                    .chat_service
+                    .$character_method(character_id, file_name, $($arg),+)
+                    .await
+            }
+            ::tt_contracts::chat::ChatTarget::Group { chat_id } => {
+                $services
+                    .library
+                    .group_chat_service
+                    .$group_method(chat_id, $($arg),+)
+                    .await
+            }
+        }
+    };
+}
 
 #[tauri::command]
 pub async fn open_chat_payload_jsonl<R: Runtime>(

@@ -14,7 +14,7 @@
 
 | 资产 / 能力 | 兼容方式 | 目标承载层 |
 | --- | --- | --- |
-| 角色卡（PNG v1/v2/v3、JSON、内嵌世界书、正则、`tavern_helper`） | 导入/导出无损转换；运行态由 SQLite 主库承接 | `tt-adapter-st-import` + SQLite |
+| 角色卡（PNG v1/v2/v3、JSON、内嵌世界书、正则、`tavern_helper`） | 导入/导出无损转换；SQLite `characters` 承接索引与读/查/导出，保留磁盘 PNG 一致性以兼容 TT-Sync v2 | `tt-adapter-storage-userdata` + SQLite |
 | 世界书（Lorebook JSON、绿灯/蓝灯/递归/Sticky/Cooldown/InclusionGroup/向量/图） | SQLite 单条目主库 + FTS5/向量/SQLite 边表 + 导入导出 | `WorldInfoEngineService` |
 | 预设（OpenAI Preset `prompts[]`、`prompt_order[]`、动态 Marker、正则、脚本） | 迁入 SQLite；编译统一走 Rust `ContextCompiler` | `ContextCompilerService` |
 | 聊天记录（JSONL、多 Swipe、分支树） | SQLite + 不可变 DAG 分支状态树；JSONL 仅做导入导出 | `ChatStateService` |
@@ -45,10 +45,10 @@
 ```mermaid
 flowchart TB
     subgraph Import["导入与持久化边界"]
-        CardPNG["角色卡 PNG / JSON"] --> StImport["tt-adapter-st-import"]
+        CardPNG["角色卡 PNG / JSON"] --> StImport["tt-adapter-storage-core / tt-adapter-storage-userdata"]
         PresetFile["预设 JSON"] --> StImport
         WorldFile["世界书 JSON"] --> StImport
-        StImport --> DB["SQLite v7 主库: chats / chat_state_versions / world_books / world_entries / world_edges / presets / scripts"]
+        StImport --> DB["SQLite v8 主库: characters / chats / chat_state_versions / world_books / world_entries / world_edges / presets / scripts"]
     end
 
     subgraph RustEngine["Rust 唯一编译与执行核心"]
@@ -152,11 +152,11 @@ flowchart TB
 1. **`scripts` 表**：承载 `global` / `preset` / `character` 三级脚本树、`content_sha256`、`approved_sha256`、`button_enabled`、`buttons_json`、`data_json`、`export_with_json`。
 2. **`presets` 表**：迁出宿主的 `file_preset_repository.rs`，承载预设正文、`variables_json`、`regex_scripts_json` 与 `revision`，仅导入/导出时读写物理 `.json`。
 3. **`world_edges` 表**：将 `WorldInfoEngineService` 依赖 `TriviumDB` 维护的世界书实体图直接下沉为 SQLite 同事务边表，**彻底消灭跨库不一致、残留入边与内存脏表**；两套 `redb` 向量索引合并为按 `(namespace, model_id, dimension)` 分区的单一向量库。
-4. **角色卡 PNG 解耦（Phase 4）**：SQLite `characters` 成为权威真源，头像仅存纯图片 Blob Asset，导出角色卡 PNG 时由 `tt-adapter-st-import` 合成 `chara`/`ccv3` `tEXt` chunk。
+4. **角色卡 SQLite 索引与 PNG 解耦分期治理（TT-Sync v2 兼容 → Post-Phase-4 `ttsync` v3）**：`SqliteCharacterRepository`（`tt-adapter-storage-userdata`）已将 SQLite v8 `characters` 表作为索引化的读/查/导出存储，同时保留 `default-user/characters/*.png` 磁盘文件及内嵌 `chara`/`ccv3` `tEXt` 元数据一致性，**仅用于**维持与既有 TT-Sync v2（`ttsync-fs`）服务端的 100% 线协议兼容；纯图片 Blob Asset 头像解耦（停止运行态磁盘 PNG 元数据写入、仅在导出角色卡 PNG 时按需合成 `chara`/`ccv3` `tEXt` chunk）不纳入 Phase 4，而是作为 Post-Phase-4 `ttsync` v3 里程碑在结构化实体增量同步落地后与 `sqlite_sync_projection/` 一并推进与退役。
 
 ### 3.2 同步与分层治理
 
-- **Sync 协议演进分期治理（TT-Sync v2 兼容 → Post-Phase-4 v3 实体增量）**：由于 `ttsync-core` v2（`ManifestV2` / `SyncPath`）是与既有 TT-Sync v2 服务端共享的外部 `crates.io` 协议，Phase 2 交付以 SQLite 为权威真源的投影收敛（含 SQLite v8 `presets` 在模块化 `sqlite_sync_projection/` 中的收口），保持与现有 TT-Sync v2 服务端 100% 协议兼容；原生结构化实体增量同步协议（`ttsync` v3，届时可退役 `sqlite_sync_projection/`）作为 Post-Phase-4 协议演进独立推进。
+- **Sync 协议演进分期治理（TT-Sync v2 兼容 → Post-Phase-4 v3 实体增量）**：由于 `ttsync-core` v2（`ManifestV2` / `SyncPath`）是与既有 TT-Sync v2 服务端共享的外部 `crates.io` 协议，Phase 2–4 保持与现有 TT-Sync v2 服务端 100% 协议兼容：SQLite v8 实体通过模块化 `sqlite_sync_projection/` 完成投影收敛，角色卡则保留 `default-user/characters/*.png` 磁盘元数据一致性以兼容 `ttsync-fs`；原生结构化实体增量同步协议（`ttsync` v3，届时可退役 `sqlite_sync_projection/` 并完成角色卡纯 Blob Asset 头像解耦）作为 Post-Phase-4 协议演进独立推进。
 - **Provider Wire-Format 外移与 IR 收口**：将 `tt-application/src/services/chat_completion_service/payload/`（14,287 行）迁入外层 adapter，用 `tt-contracts::llm_ir::CanonicalMessage` 贯通编译 → 网关 → 供应商。
 - **God Service 拆分与命令收敛**：拆分 `context_compiler_service`、`world_info_engine_service`、`tavern_helper_service`；将 `AppServices`（57 字段）按领域分组；合并 4 套重复 `begin/append/finish/abort_*_commit` 分块上传命令。
 - **长尾协议配置化与裁剪**：OpenAI 兼容聚合站收敛为数据驱动 `ProviderProfile`；下线 AI Horde、内置 SD 仓储、冷门 TextCompletion、ST Extras Embedding 与冷门 TTS/翻译；外部生图（含 ComfyUI）通过 MCP 或受控本地端点对接。
@@ -179,32 +179,33 @@ flowchart LR
     P0["Phase 0: 立刻止血与打包瘦身"] --> P1["Phase 1: 原生三件套 95% 社区兼容"]
     P1 --> P2["Phase 2: Rust 后端纯化与 SQLite v7 收敛"]
     P2 --> P3["Phase 3: 并行建设 Native React 19 Shell"]
-    P3 --> P4["Phase 4: 切壳清旧与领域模型解绑"]
+    P3 --> P4["Phase 4: 切壳清旧与依赖/命令收口"]
 ```
 
-### Phase 0：立刻止血与构建止损
-1. **收口 `useNativeChatCompiler` 浪费与僵尸代码**：命中原生编译后跳过 `src/script.js` 旧 OpenAI 消息准备/故事串/Token 计数等重复预处理；清理 `src/scripts/openai.js` 零引用僵尸函数 `createAgentPromptSnapshot`（`createPromptAssemblyRuntime` 仍服务于 Legacy `prepareOpenAIMessages`，`assembleOpenAIChatCompletionPrompt` 等仍服务于 `tests/webview/{additional-parameters,preset-tool-entries,prefill-reasoning}.test.mjs`，留待 Phase 3/4 随旧前端壳一并退场）。
+### Phase 0：立刻止血与构建止损（✅ 已完成）
+1. **收口 `useNativeChatCompiler` 浪费与僵尸代码**：命中原生编译后跳过旧 OpenAI 重复预处理，清理零引用僵尸函数。
 2. **修补确定性状态脑裂与统一后端 GC**：
-   - 不可达分支状态 GC 收回 Rust 单 SQLite 事务计算（`prune_persisted_chat_states`），由后端在工作区非活跃门禁下校验 `stable_chat_id` 并跨共享工作区的全部已落盘聊天计算可达祖先闭包，替代旧并行清理路径；
-   - 切 Swipe（`loadFromSwipeId`）、新建 Swipe（`REGENERATE`）、删除 Swipe（`deleteSwipe`）与删除消息统一重投影分支状态（含 `variables` 与 `timed_world_info`），无状态分支显式回退根状态，投影失败回滚快照并阻断保存；
-   - 原生编译前在事件与扩展宏替换完成后统一等待并校验 `settings`/`metadata`/`chat` 在途保存结果；聊天提交回写 Rust 返回的 `ChatVariableProjection`；输出副作用固定目标聊天与消息快照并先确保消息落盘；`timedWorldInfo` 按 ST 有效扫描长度换算并纳入 Rust reconcile；
-   - 修复 `src/scripts/group-chats.js` `createGroup()` 的 `NaN` 漏洞与范围校验。
-3. **打包 staging 瘦身**：通过 `scripts/stage-frontend-dist.mjs` 与 `scripts/tauri-before-build.mjs` 将生产前端在临时目录校验后替换发布到 `dist-frontend/` 作为 `tauri.conf.json` 的 `frontendDist`，剔除 `*.test.*` 与未编译 `.ts`/`.tsx`/`.d.ts` 源码（`--skip-web-build` 时仍同步/校验 staging）。
-- **验收**：`pnpm run check` 全绿，安装包前端产物不再包含测试文件与未编译 TS 源码。
+   - 不可达分支状态 GC 收回 Rust 单 SQLite 事务计算（`prune_persisted_chat_states`）；
+   - 切 Swipe、新建 Swipe、删除 Swipe 与删除消息统一重投影分支状态（含 `variables` 与 `timed_world_info`），失败回滚快照并阻断保存；
+   - 原生编译前统一等待在途保存并回写 `ChatVariableProjection`。
+3. **打包 staging 瘦身**：通过 `scripts/stage-frontend-dist.mjs` 与 `scripts/tauri-before-build.mjs` 将生产前端在临时目录校验后原子替换发布到 `dist-frontend/`，剔除 `*.test.*` 与未编译 `.ts`/`.tsx`/`.d.ts` 源码。
 
-### Phase 1：原生三件套补齐至 95% 社区兼容
+### Phase 1：原生三件套补齐至 95% 社区兼容（✅ 已完成）
 1. **Async EJS + `@INJECT` 三模式**：`tt-adapter-prompt-template` 升级 `async` IIFE、`print`/`evalTemplate`/`define(fn)`、轻量 `_`、未启用世界书 `@INJECT`（`pos`/`target`/`regex`）与 `[GENERATE:BEFORE/AFTER]`；群聊/`continue`/`impersonate` 接入 Rust `ContextCompiler`。
 2. **Rust 变量宏 + 6 级作用域**：`tt-domain/src/macro_engine.rs` 实现 `{{get/format_*_variable::path}}`（YAML + 过滤 `$` 键）；`ChatStateService` 扩展 `preset`/`character`/`script` 作用域与负索引楼层。
-3. **Sandbox Local Sync Mirror + API 补齐**：升级 `sandbox-prelude.js` 同步镜像与乐观写队列；内置离线库（`_`/`YAML`/`zod`/`$`/`toastr`）与 importmap；补齐新版 `Worldbook` API、`getCurrentMessageId`、`updateVariablesWith`、双事件表与声明式 Overlay 槽位。
-4. **SQLite v7 `scripts` 表 + `Scoped Script Runtime`**：提取导入角色卡/预设中的 `tavern_helper`（对象/tuple/旧字段）；实现无头沙箱 iframe 管理器、哈希授权条与原生快捷按钮栏。
-- **验收**：覆盖 MVU 变量结算、多级脚本按钮、嵌套 `await getwi`、`@INJECT` 三模式、Swipe 分支变量回滚、越界 DOM 拦截的端到端测试全绿。
+3. **Sandbox Local Sync Mirror + API 补齐**：升级 `sandbox-prelude.js` 同步镜像与乐观写队列；内置离线库（`_`/`YAML`/`zod`/`$`/`DOMPurify`）与 importmap；补齐新版 `Worldbook` API、`getCurrentMessageId`、`updateVariablesWith`、双事件表与声明式 Overlay 槽位。
+4. **SQLite v7 `scripts` 表 + `Scoped Script Runtime`**：提取导入角色卡/预设中的 `tavern_helper`（对象/tuple/旧字段）；实现无头沙箱 iframe 管理器、SHA-256 哈希授权条与原生快捷按钮栏。
 
-### Phase 2：Rust 后端纯化与存储/同步收敛
+### Phase 2：Rust 后端纯化与存储/同步收敛（✅ 已完成）
 - SQLite 补齐 `presets`（v8）与 `world_edges`（v7）表（退役世界书 `TriviumDB` 依赖、合并双 `redb`）；Provider Wire-Format 外移与 `CanonicalMessage` 贯通；拆分三大 God Service、分组 `AppServices`、合并分块上传命令；TT-Sync 在保持 `ttsync-core` v2（`ManifestV2`/`SyncPath`）与现有服务端 100% 兼容的前提下完成 SQLite 权威投影收敛（含 v8 `presets` 在模块化 `sqlite_sync_projection/` 中的收口；原生实体增量 `ttsync` v3 协议留待 Post-Phase-4 演进）；长尾协议配置化与裁剪（下线内置 SD/Horde/冷门后端）。
-- **验收**：`pnpm run check:rust-boundaries`、`pnpm run test:rust`、`pnpm run test:perf` 通过且内存/延迟改善。
 
-### Phase 3：并行建设 Native React 19 Shell（双入口灰度验收）
-- 以独立入口并行落地全套原生 React 19 UI（聊天流/分支树/角色/世界书/预设/脚本/Agent/Assistant/MCP/设置），复跑 Phase 1 全部社区实卡测试集与多端实机体验验收。
+### Phase 3：并行建设 Native React 19 Shell（✅ 已完成）
+- 落地全套原生 React 19 + Strict TypeScript 工作区（虚拟化对话流/分支树/楼层沙箱/脚本栏/世界书/预设与 EJS 预览/脚本管理器/Agent & MCP/设置与同步）、强类型 `NativeShellClient` IPC 客户端与 `shellCommandBus` 内部命令直控，复跑社区实卡与契约测试集。
 
-### Phase 4：正式切壳、清旧与领域模型解绑
-- 切换默认入口为 Native Shell；删除 189.5k 老 JS、jQuery 生态、241 条假 HTTP 路由、404 importmap、旧 DOM 补丁与过期多端 Hack；后端清理旧假路由专属命令，将 ST JSONL/JSON/PNG 与 `JsonDocument` 彻底退回 `tt-adapter-st-import` 外层。
+### Phase 4：正式切壳、清旧与依赖/命令收口（✅ 已完成）
+- **默认入口切换与前端清旧**：`src/index.html` 切换为唯一 Native React 19 Shell SPA 入口；移除 SillyTavern 1.19 老前端壳、jQuery 生态、241 条假 HTTP `/api/*` 路由、404-entry `app-importmap.js`、开发态 Service Worker 注入与 `@tauritavern/app-use` RPA 包。
+- **构建与依赖极简化**：`rspack.config.js` 收敛为 `vendor-libs`（`lib.react`）与 `native-shell` 两项输出；`package.json` 生产依赖精简为 `react`、`react-dom`、`@tanstack/virtual-core`；删除 `scripts/build/` 旧构建辅助与 `patches/style-mod@4.1.3.patch`；`tsconfig.host.json`、`tsconfig.ui.json`、`eslint.config.js` 与前端守卫脚本全部对齐 Native Shell 边界。
+- **Rust 旧命令退役与兼容边界**：清理旧前端/假路由专属与 stub Tauri 命令；保持 100% SQLite v8、TT-Sync v2（含 `sqlite_sync_projection/` 与 `default-user/characters/*.png` 磁盘元数据一致性的 `ttsync-fs` 协议兼容）以及 PNG v1/v2/v3 / JSON / JSONL 导入导出兼容（由 `tt-adapter-storage-core` 与 `tt-adapter-storage-userdata` 外层编解码器承担）。
+
+### Post-Phase-4（`ttsync` v3 演进里程碑，待独立推进）
+- **原生实体增量同步（`ttsync` v3）与角色卡纯 Blob Asset 头像解耦**：待 `ttsync` v3 结构化实体同步协议落地后，退役 `sqlite_sync_projection/`，同步停止运行态对 `default-user/characters/*.png` 写入内嵌 `chara`/`ccv3` 元数据，使角色头像演进为纯图片 Blob Asset（仅在导出角色卡 PNG 时按需合成 `chara`/`ccv3` `tEXt` chunk）。

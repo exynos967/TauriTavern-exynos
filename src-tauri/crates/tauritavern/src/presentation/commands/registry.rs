@@ -1,8 +1,6 @@
 pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         super::window_layout_commands::get_window_snapshot,
-        super::window_layout_commands::set_drawer_bar_items,
-        super::window_layout_commands::capture_content_viewport,
         super::window_layout_commands::set_window_backdrop,
         // TriviumDB commands
         super::database_commands::database_handle,
@@ -60,8 +58,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::group_chat_commands::rename_group_chat,
         super::group_chat_commands::import_group_chat_payload,
         super::group_chat_commands::restore_group_chat_backup,
-        // Chat API commands (unified target-addressed character/group APIs)
-        super::chat_api_commands::chat_api_handle,
         // Unified branch/swipe ChatState commands
         super::chat_state_commands::chat_state_handle,
         // Extension store commands (global extension persistence)
@@ -147,16 +143,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::data_archive_commands::cancel_data_archive_job,
         super::data_archive_commands::save_export_data_archive,
         super::data_archive_commands::export_user_backup_archive,
-        // iOS file bridge commands
-        // Extension commands
-        super::extension_commands::get_extensions,
-        super::extension_commands::install_extension,
-        super::extension_commands::update_extension,
-        super::extension_commands::delete_extension,
-        super::extension_commands::get_extension_version,
-        super::extension_commands::get_extension_branches,
-        super::extension_commands::switch_extension_branch,
-        super::extension_commands::move_extension,
         // Sync commands (LAN sync, TT-Sync, automation, dataset catalog)
         super::sync_commands::sync_handle,
         super::sync_commands::sync_pairing_handle,
@@ -196,9 +182,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::background_commands::rename_background,
         super::background_commands::upload_background_from_path,
         super::image_metadata_commands::image_metadata_handle,
-        // Theme commands
-        super::theme_commands::save_theme,
-        super::theme_commands::delete_theme,
         // Preset commands
         super::preset_commands::save_preset,
         super::preset_commands::delete_preset,
@@ -251,20 +234,11 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::text_completion_commands::encode_text_completion_tokens,
         super::text_completion_commands::download_ollama_model,
         super::text_completion_commands::download_tabby_model,
-        // AI Horde commands
-        super::horde_commands::horde_handle,
         // Generation commands shared by every API family
         super::generation_commands::get_generation_notification_state,
         super::generation_commands::read_generation_stream,
         super::generation_commands::close_generation_stream,
         super::generation_commands::cancel_generation,
-        // SearXNG compatibility search
-        super::searxng_search_commands::search_searxng,
-        // CORS proxy compatibility
-        super::cors_proxy_commands::send_cors_proxy_request,
-        // Stable diffusion (local chain) commands
-        super::stable_diffusion_commands::sd_handle,
-        super::stable_diffusion_commands::cancel_sd_request,
         super::vector_commands::vector_handle,
         // Translate commands
         super::translate_commands::translate_text,
@@ -283,8 +257,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::bridge::get_client_version,
         #[cfg(any(dev, debug_assertions))]
         super::bridge::read_dev_web_resource,
-        super::resource_bridge_commands::read_frontend_template,
-        super::resource_bridge_commands::read_frontend_extension_template,
         super::bridge::get_notification_permission_state,
         super::bridge::request_notification_permission,
         super::bridge::show_system_notification,

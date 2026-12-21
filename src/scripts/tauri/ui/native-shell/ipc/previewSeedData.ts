@@ -1,19 +1,16 @@
+import type { PreviewChatBucket, PreviewFixtureState } from '../clientTypes.ts';
 import type {
-    NativeAgentProfileSummary, NativeAgentRunSummary, NativeAgentSessionSummary, NativeBranchStateNode,
-    NativeCharacterSummary, NativeChatMessage, NativeChatSummary, NativeCommitGenerationMessageInput,
-    NativeCompiledPiece, NativeEjsPreviewResult, NativeLlmConnectionSummary, NativeMcpServerSummary,
-    NativePresetSummary, NativeScriptItem, NativeSettingsSnapshot, NativeSyncStatus,
-    NativeWorldBookSummary, NativeWorldEntry, NativeWorldSearchHit, NativeWorldSearchMode,
+    LanSyncDeviceSummary, LlmConnectionConfig, NativeAgentProfileSummary, NativeAgentRunSummary,
+    NativeAgentSessionSummary, NativeBranchStateNode, NativeCharacterSummary, NativeChatMessage,
+    NativeCommitGenerationMessageInput, NativeCompiledPiece, NativeEjsPreviewResult,
+    NativeLlmConnectionSummary, NativeMcpServerSummary, NativePresetSummary, NativeScriptItem,
+    NativeSettingsSnapshot, NativeSyncStatus, NativeWorldBookSummary, NativeWorldEntry,
+    NativeWorldSearchHit, NativeWorldSearchMode, QuickReplySetItem, TtSyncServerSummary,
 } from '../types.ts';
-import { extractPresetNumbers, HTML_SANDBOX_RE, isRecord } from './mappers.ts';
+import { asStr, asStrArr, decodeJsonPayload, extractPresetNumbers, HTML_SANDBOX_RE, isRecord, stripPng } from './mappers.ts';
+import { buildV2CharacterCardJson, mapQuickReplySet, mapRegexScriptItem } from './managementClient.ts';
 
-export type PreviewChatBucket = {
-    summary: NativeChatSummary;
-    stableChatId: string;
-    workspaceKey: string;
-    messages: NativeChatMessage[];
-    states: NativeBranchStateNode[];
-};
+export type { PreviewChatBucket, PreviewFixtureState };
 
 export const PREVIEW_NOW_MS = Date.UTC(2026, 11, 20, 14, 30, 0);
 export const PREVIEW_STATUS_HUD_HTML = '<div class="tt-mvu-card" style="font-family:system-ui,sans-serif;background:linear-gradient(135deg,#131926,#1d2638);color:#e8edf7;border:1px solid #32415f;border-radius:12px;padding:12px 14px;"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;"><strong style="font-size:13px;">钟楼档案 · MVU 状态栏</strong><span style="font-size:11px;color:#8ab4ff;">黄昏 · 初雪</span></div><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;font-size:12px;"><div style="background:rgba(255,255,255,.04);padding:6px 8px;border-radius:8px;">好感度 <b>74</b></div><div style="background:rgba(255,255,255,.04);padding:6px 8px;border-radius:8px;">信赖度 <b>68</b></div><div style="background:rgba(255,255,255,.04);padding:6px 8px;border-radius:8px;">同步率 <b>92%</b></div></div><div style="margin-top:8px;font-size:11px;color:#9fb0cc;">持有线索：怀表钥匙 · 泛黄手记 · 钟楼密室图纸</div><script>document.currentScript?.parentElement?.setAttribute("data-mvu-ready","1");</script></div>';
@@ -71,37 +68,19 @@ export function parseRangeIndices(range: string, total: number): number[] {
     return Array.from({ length: total }, (_, i) => i);
 }
 
-export function validatePreviewGenerationCommit(
-    bucket: PreviewChatBucket,
-    input: NativeCommitGenerationMessageInput,
-): void {
-    if (!input.characterAvatar.trim() || !input.fileName.trim()) {
-        throw new Error('characterAvatar and fileName are required');
-    }
-    if (!input.content.trim()) {
-        throw new Error('Generated content cannot be empty');
-    }
+export function validatePreviewGenerationCommit(bucket: PreviewChatBucket, input: NativeCommitGenerationMessageInput): void {
+    if (!input.characterAvatar.trim() || !input.fileName.trim()) throw new Error('characterAvatar and fileName are required');
+    if (!input.content.trim()) throw new Error('Generated content cannot be empty');
     if (input.mode === 'chat') return;
-    if (input.mode !== 'continue' && input.mode !== 'regenerate') {
-        throw new Error(`Unsupported generation commit mode: '${String(input.mode)}'`);
-    }
-    if (input.targetMessageId === undefined || !Number.isInteger(input.targetMessageId)) {
-        throw new Error(`mode '${input.mode}' requires targetMessageId`);
-    }
+    if (input.mode !== 'continue' && input.mode !== 'regenerate') throw new Error(`Unsupported generation commit mode: '${String(input.mode)}'`);
+    if (input.targetMessageId === undefined || !Number.isInteger(input.targetMessageId)) throw new Error(`mode '${input.mode}' requires targetMessageId`);
     const target = bucket.messages[input.targetMessageId];
-    if (!target) {
-        throw new Error(`Target message ${input.targetMessageId} out of bounds (len=${bucket.messages.length})`);
-    }
-    if (target.role !== 'assistant' || target.isSystem) {
-        throw new Error(`Cannot ${input.mode} non-assistant floor #${input.targetMessageId}`);
-    }
+    if (!target) throw new Error(`Target message ${input.targetMessageId} out of bounds (len=${bucket.messages.length})`);
+    if (target.role !== 'assistant' || target.isSystem) throw new Error(`Cannot ${input.mode} non-assistant floor #${input.targetMessageId}`);
 }
 
 export function applyPreviewGenerationCommit(
-    bucket: PreviewChatBucket,
-    input: NativeCommitGenerationMessageInput,
-    effectiveStateId: string | null,
-    nextId: string,
+    bucket: PreviewChatBucket, input: NativeCommitGenerationMessageInput, effectiveStateId: string | null, nextId: string,
 ): { messageId: number; swipeId: number } {
     validatePreviewGenerationCommit(bucket, input);
     const trimmedReasoning = input.reasoning?.trim() || undefined;
@@ -109,17 +88,13 @@ export function applyPreviewGenerationCommit(
         const messageId = bucket.messages.length;
         bucket.messages.push({
             id: nextId, messageId, role: 'assistant', name: input.name, content: input.content,
-            ...(trimmedReasoning ? { reasoning: trimmedReasoning } : {}),
-            swipes: [input.content], swipeId: 0, swipeStateIds: [effectiveStateId],
-            swipeReasonings: [trimmedReasoning ?? null], sendDate: input.sendDate,
-            stateId: effectiveStateId, hasSandboxHtml: HTML_SANDBOX_RE.test(input.content),
+            ...(trimmedReasoning ? { reasoning: trimmedReasoning } : {}), swipes: [input.content], swipeId: 0,
+            swipeStateIds: [effectiveStateId], swipeReasonings: [trimmedReasoning ?? null],
+            sendDate: input.sendDate, stateId: effectiveStateId, hasSandboxHtml: HTML_SANDBOX_RE.test(input.content),
         });
-        bucket.summary.messageCount = bucket.messages.length;
-        bucket.summary.lastMessage = input.content.slice(0, 80);
-        bucket.summary.updatedAtMs = Date.now();
+        bucket.summary.messageCount = bucket.messages.length; bucket.summary.lastMessage = input.content.slice(0, 80); bucket.summary.updatedAtMs = Date.now();
         return { messageId, swipeId: 0 };
     }
-
     const idx = input.targetMessageId;
     if (idx === undefined) throw new Error(`mode '${input.mode}' requires targetMessageId`);
     const msg = bucket.messages[idx];
@@ -130,35 +105,19 @@ export function applyPreviewGenerationCommit(
     const swipeReasonings: Array<string | null> = Array.from({ length: swipes.length }, (_, i) => msg.swipeReasonings?.[i] ?? null);
     if (swipeStateIds[curSwipe] === null && msg.stateId) swipeStateIds[curSwipe] = msg.stateId;
     if (swipeReasonings[curSwipe] === null && msg.reasoning) swipeReasonings[curSwipe] = msg.reasoning;
-
-    let nextSwipeId: number;
-    let finalContent: string;
+    let nextSwipeId: number; let finalContent: string;
     if (input.mode === 'continue') {
-        finalContent = `${msg.content}${input.content}`;
-        swipes[curSwipe] = finalContent;
-        nextSwipeId = curSwipe;
+        finalContent = `${msg.content}${input.content}`; swipes[curSwipe] = finalContent; nextSwipeId = curSwipe;
         if (effectiveStateId) swipeStateIds[nextSwipeId] = effectiveStateId;
         if (trimmedReasoning) swipeReasonings[nextSwipeId] = trimmedReasoning;
     } else {
-        finalContent = input.content;
-        swipes.push(finalContent);
-        nextSwipeId = swipes.length - 1;
-        swipeStateIds.push(effectiveStateId);
-        swipeReasonings.push(trimmedReasoning ?? null);
+        finalContent = input.content; swipes.push(finalContent); nextSwipeId = swipes.length - 1;
+        swipeStateIds.push(effectiveStateId); swipeReasonings.push(trimmedReasoning ?? null);
     }
-
-    msg.content = finalContent;
-    msg.swipes = swipes;
-    msg.swipeId = nextSwipeId;
-    msg.swipeStateIds = swipeStateIds;
-    msg.swipeReasonings = swipeReasonings;
-    msg.sendDate = input.sendDate;
-    msg.hasSandboxHtml = HTML_SANDBOX_RE.test(finalContent);
-    if (effectiveStateId) msg.stateId = effectiveStateId;
-    else if (input.mode === 'regenerate') msg.stateId = null;
-    if (trimmedReasoning) msg.reasoning = trimmedReasoning;
-    else if (input.mode === 'regenerate') delete msg.reasoning;
-
+    msg.content = finalContent; msg.swipes = swipes; msg.swipeId = nextSwipeId; msg.swipeStateIds = swipeStateIds; msg.swipeReasonings = swipeReasonings;
+    msg.sendDate = input.sendDate; msg.hasSandboxHtml = HTML_SANDBOX_RE.test(finalContent);
+    if (effectiveStateId) msg.stateId = effectiveStateId; else if (input.mode === 'regenerate') msg.stateId = null;
+    if (trimmedReasoning) msg.reasoning = trimmedReasoning; else if (input.mode === 'regenerate') delete msg.reasoning;
     if (idx === bucket.messages.length - 1) bucket.summary.lastMessage = finalContent.slice(0, 80);
     bucket.summary.updatedAtMs = Date.now();
     return { messageId: idx, swipeId: nextSwipeId };
@@ -366,10 +325,147 @@ export function createInitialStudioFixtures(): {
         ],
         llmConnections: [
             { id: 'conn-claude', name: 'Anthropic Claude', source: 'claude', apiFormat: null, description: 'Primary narrative streaming profile', endpoint: null, statusLabel: 'Configured' },
-            { id: 'conn-deepseek', name: 'DeepSeek Direct', source: 'deepseek', apiFormat: 'openai', description: 'Reasoning and lore distillation', endpoint: null, statusLabel: 'Configured' },
-            { id: 'conn-ollama', name: 'Local Ollama', source: 'custom', apiFormat: 'openai_compatible', description: 'Offline local preview model', endpoint: null, statusLabel: 'Configured' },
+            { id: 'conn-deepseek', name: 'DeepSeek Direct', source: 'deepseek', apiFormat: null, description: 'Reasoning and lore distillation', endpoint: null, statusLabel: 'Configured' },
+            { id: 'conn-ollama', name: 'Local Ollama', source: 'custom', apiFormat: 'openai_compat', description: 'Offline local preview model', endpoint: 'http://127.0.0.1:11434/v1', statusLabel: 'Configured' },
+            { id: 'conn-vertex', name: 'Vertex AI Express', source: 'vertexai', apiFormat: null, description: 'Cloud Vertex route with advanced routing & sourceSpecific hints', endpoint: null, statusLabel: 'Configured' },
         ],
-        syncStatus: { lanRunning: true, deviceName: 'TauriTavern Studio', address: '192.168.1.42', port: 18443, syncMode: 'manual', pairedDevices: 2, ttSyncConfigured: true, lastSyncAtMs: PREVIEW_NOW_MS - 480_000, queryError: null },
+        syncStatus: { lanRunning: true, deviceName: 'TauriTavern Studio', address: '192.168.1.42', port: 18443, syncMode: 'Incremental', pairedDevices: 2, ttSyncConfigured: true, lastSyncAtMs: PREVIEW_NOW_MS - 480_000, queryError: null },
         settings: { perfProfile: 'auto', chatVirtualizationEnabled: true, coldSwipesEnabled: true, codemirrorEditorEnabled: true, generationNotificationsEnabled: true, allowKeysExposure: false },
     };
+}
+
+export function createInitialRegexStore(): Record<string, Record<string, unknown>[]> {
+    return {
+        global: [{ id: 'rx-global-ooc', scriptName: 'Hide OOC Brackets', findRegex: '/\\[OOC:[^\\]]*\\]/gi', replaceString: '', trimStrings: [], placement: [2], disabled: false, markdownOnly: true, promptOnly: false, runOnEdit: false, substituteRegex: 0, minDepth: null, maxDepth: null, scope: 'global' }],
+        preset: [{ id: 'rx-preset-heading', scriptName: 'Format Scene Heading', findRegex: '/^##\\s*(.+)$/gm', replaceString: '【$1】', trimStrings: [], placement: [2], disabled: false, markdownOnly: true, promptOnly: false, runOnEdit: false, substituteRegex: 0, minDepth: null, maxDepth: null, scope: 'preset' }],
+        scoped: [{ id: 'rx-char-relic', scriptName: 'Highlight Relics', findRegex: '/怀表钥匙/g', replaceString: '「怀表钥匙」', trimStrings: [], placement: [2], disabled: false, markdownOnly: true, promptOnly: false, runOnEdit: false, substituteRegex: 0, minDepth: null, maxDepth: null, scope: 'scoped' }],
+    };
+}
+
+export function createInitialQuickReplySets(): QuickReplySetItem[] {
+    const rawSets: Record<string, unknown>[] = [
+        { name: 'CombatQR', version: 2, disableSend: false, qrList: [{ id: 1, label: 'Strike', message: 'Slash!', showLabel: true, icon: 'fa-solid fa-dice-d20', contextList: [{ setName: 'CombatQR', isChained: true }], executeOnStartup: true, automationId: 'auto-combat-01' }, { id: 2, label: 'Inspect', message: '/getvar affection', showLabel: true }] },
+        { name: 'ClocktowerRP', version: 2, disableSend: false, qrList: [{ id: 1, label: '查看状态', message: '/echo 好感={{getvar::affection}}', showLabel: true }, { id: 2, label: '深入钟楼', message: '继续沿螺旋暗梯下行，排查发条室。', showLabel: true }] },
+    ];
+    return rawSets.map(mapQuickReplySet).filter((s): s is QuickReplySetItem => s !== null);
+}
+
+export function createPreviewFixtureState(options: { emptyLibrary?: boolean; longChatMessages?: number } = {}): PreviewFixtureState {
+    const empty = Boolean(options.emptyLibrary);
+    const fixtures = createInitialStudioFixtures();
+    const characters = empty ? [] : createInitialCharacters();
+    const chats = empty ? new Map<string, PreviewChatBucket>() : createInitialChats(options.longChatMessages);
+    const worldBooks = empty ? new Map<string, { meta: NativeWorldBookSummary; entries: NativeWorldEntry[] }>() : createInitialWorldBooks();
+    const characterCards = new Map<string, string>();
+    for (const c of characters) {
+        characterCards.set(c.avatar, buildV2CharacterCardJson({ name: c.name, description: c.description, firstMes: c.firstMes, tags: c.tags, ...(c.worldBook ? { primaryLorebook: c.worldBook } : {}) }));
+    }
+    const llmConnections = empty ? [] : fixtures.llmConnections;
+    const llmConnectionConfigs = new Map<string, LlmConnectionConfig>();
+    if (!empty) {
+        llmConnectionConfigs.set('conn-claude', { schemaVersion: 1, kind: 'tauritavern.llmConnection', id: 'conn-claude', displayName: 'Anthropic Claude', description: 'Primary narrative streaming profile', provider: { chatCompletionSource: 'claude' }, endpoint: {}, auth: { secretRef: { key: 'api_key_claude', id: 'sec-claude-1', labelSnapshot: 'Anthropic Claude' } }, routing: { reverseProxy: { url: 'https://claude-relay.local/v1' } }, capabilities: { streaming: 'supported', toolCalling: 'supported' } });
+        llmConnectionConfigs.set('conn-deepseek', { schemaVersion: 1, kind: 'tauritavern.llmConnection', id: 'conn-deepseek', displayName: 'DeepSeek Direct', description: 'Reasoning and lore distillation', provider: { chatCompletionSource: 'deepseek' }, endpoint: {}, auth: { secretRef: { key: 'api_key_deepseek', id: 'sec-deepseek-1', labelSnapshot: 'DeepSeek Direct' } } });
+        llmConnectionConfigs.set('conn-ollama', { schemaVersion: 1, kind: 'tauritavern.llmConnection', id: 'conn-ollama', displayName: 'Local Ollama', description: 'Offline local preview model', provider: { chatCompletionSource: 'custom', customApiFormat: 'openai_compat' }, endpoint: { baseUrl: 'http://127.0.0.1:11434/v1' }, auth: {}, adapterHints: { promptPostProcessing: 'merge', customIncludeHeaders: '{"X-Preview":"1"}', customIncludeBody: '{"seed":42}', customExcludeBody: '["frequency_penalty"]' }, capabilities: { streaming: 'supported', toolCalling: 'supported' } });
+        llmConnectionConfigs.set('conn-vertex', { schemaVersion: 1, kind: 'tauritavern.llmConnection', id: 'conn-vertex', displayName: 'Vertex AI Express', description: 'Cloud Vertex route with advanced routing & sourceSpecific hints', provider: { chatCompletionSource: 'vertexai' }, endpoint: { sourceSpecific: { vertexai_auth_mode: 'express', vertexai_region: 'us-central1', vertexai_express_project_id: 'tauritavern-demo' } }, auth: { secretRef: { key: 'api_key_vertexai', id: 'sec-vertex-1', labelSnapshot: 'Vertex AI Express' } }, routing: { reverseProxy: { preset: 'studio-gateway' } }, adapterHints: { promptPostProcessing: 'semi', customIncludeHeaders: '{"X-Vertex-Route":"preview"}' }, capabilities: { streaming: 'supported', toolCalling: 'supported' } });
+    }
+    const ttSyncServers: TtSyncServerSummary[] = empty ? [] : [{ serverDeviceId: 'tt-srv-studio-01', serverDeviceName: 'Studio Cloud Relay', baseUrl: 'https://sync.tauritavern.local', pairedAtMs: PREVIEW_NOW_MS - 86_400_000, lastSyncMs: PREVIEW_NOW_MS - 480_000 }];
+    const lanDevices: LanSyncDeviceSummary[] = empty ? [] : [
+        { deviceId: 'lan-dev-ipad', deviceName: 'iPad Pro Studio', lastKnownAddress: '192.168.1.58:18443', pairedAtMs: PREVIEW_NOW_MS - 86_400_000, lastSyncMs: PREVIEW_NOW_MS - 480_000 },
+        { deviceId: 'lan-dev-pixel', deviceName: 'Pixel 9 Pro', lastKnownAddress: '192.168.1.74:18443', pairedAtMs: PREVIEW_NOW_MS - 43_200_000, lastSyncMs: null },
+    ];
+    const scopeStore = new Map<string, { revision: number; variables: Record<string, unknown> }>([
+        ['global', { revision: 1, variables: empty ? {} : { studioLocale: 'zh-CN', diceSystem: 'd100', activeCampaign: '星渊钟楼' } }],
+    ]);
+    for (const bucket of chats.values()) {
+        const activeId = resolveActiveStateId(bucket.messages);
+        const node = bucket.states.find((s) => s.stateId === activeId) ?? bucket.states[bucket.states.length - 1];
+        scopeStore.set(`chat:${bucket.stableChatId}`, { revision: 1, variables: cloneValue(node?.variables ?? {}) });
+    }
+    return {
+        characters, characterCards, chats, worldBooks, rawWorldExtras: new Map(), scopeStore, chatRevisions: new Map(),
+        regexStore: empty ? { global: [], preset: [], scoped: [] } : createInitialRegexStore(),
+        quickReplySets: empty ? [] : createInitialQuickReplySets(),
+        presets: fixtures.presets, scripts: empty ? [] : fixtures.scripts,
+        agentProfiles: fixtures.agentProfiles, agentRuns: empty ? [] : fixtures.agentRuns,
+        agentSessions: empty ? [] : fixtures.agentSessions, mcpServers: fixtures.mcpServers,
+        llmConnections, llmConnectionConfigs,
+        secrets: empty ? {} : {
+            api_key_claude: [{ id: 'sec-claude-1', value: '*******k9a', label: 'Anthropic Claude', active: true }],
+            api_key_deepseek: [{ id: 'sec-deepseek-1', value: '*******d3f', label: 'DeepSeek Direct', active: true }],
+            api_key_vertexai: [{ id: 'sec-vertex-1', value: '*******v8q', label: 'Vertex AI Express', active: true }],
+        },
+        ttSyncServers, lanDevices,
+        syncStatus: empty
+            ? { lanRunning: false, deviceName: 'TauriTavern Studio', address: null, port: null, syncMode: 'Incremental', pairedDevices: 0, ttSyncConfigured: false, lastSyncAtMs: null, queryError: null, ttSyncServers: [], lanDevices: [] }
+            : { ...fixtures.syncStatus, ttSyncServers: cloneValue(ttSyncServers), lanDevices: cloneValue(lanDevices) },
+        settings: fixtures.settings, windowSnapshot: null, seq: 1,
+    };
+}
+
+export function slugifyPreviewAvatar(name: string, existing: NativeCharacterSummary[]): string {
+    const base = stripPng(name).trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff_-]+/gu, '-').replace(/^-+|-+$/gu, '') || 'character';
+    let candidate = `${base}.png`; let suffix = 1;
+    while (existing.some((c) => c.avatar === candidate)) { candidate = `${base}-${suffix}.png`; suffix += 1; }
+    return candidate;
+}
+
+export function parsePreviewCharacterBytes(fileName: string, bytes: Uint8Array, existing: NativeCharacterSummary[]): { summary: NativeCharacterSummary; cardJson: string } {
+    let rawJson = '';
+    const isPng = bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+    if (isPng) {
+        let pos = 8; const dec = new TextDecoder();
+        while (pos + 12 <= bytes.length) {
+            const len = (((bytes[pos] ?? 0) << 24) | ((bytes[pos + 1] ?? 0) << 16) | ((bytes[pos + 2] ?? 0) << 8) | (bytes[pos + 3] ?? 0)) >>> 0;
+            const type = dec.decode(bytes.subarray(pos + 4, pos + 8));
+            if (type === 'tEXt' && pos + 8 + len <= bytes.length) {
+                const body = bytes.subarray(pos + 8, pos + 8 + len); const nul = body.indexOf(0);
+                const key = nul > 0 ? dec.decode(body.subarray(0, nul)).toLowerCase() : '';
+                if ((key === 'ccv3' || key === 'chara') && nul >= 0) {
+                    try { rawJson = new TextDecoder().decode(Uint8Array.from(atob(dec.decode(body.subarray(nul + 1))), (ch) => ch.charCodeAt(0))); } catch { /* ignore */ }
+                    if (key === 'ccv3' && rawJson) break;
+                }
+            }
+            pos += 12 + len;
+        }
+    } else rawJson = new TextDecoder().decode(bytes);
+    const parsed = rawJson ? decodeJsonPayload(rawJson) : {};
+    const data = isRecord(parsed['data']) ? parsed['data'] : parsed;
+    const name = asStr(data['name'] ?? parsed['name']).trim() || fileName.replace(/\.(?:png|json)$/iu, '').trim() || 'Imported Character';
+    const ext = isRecord(data['extensions']) ? data['extensions'] : null;
+    const worldBook = typeof ext?.['world'] === 'string' && ext['world'].trim() ? ext['world'].trim() : null;
+    const summary: NativeCharacterSummary = {
+        avatar: slugifyPreviewAvatar(name, existing), name, description: asStr(data['description'] ?? parsed['description']),
+        firstMes: asStr(data['first_mes'] ?? parsed['first_mes']), tags: asStrArr(data['tags'] ?? parsed['tags']),
+        worldBook, chatCount: 0, dateAdded: Date.now(),
+    };
+    return { summary, cardJson: rawJson.trim().startsWith('{') ? rawJson : buildV2CharacterCardJson({ name, description: summary.description, firstMes: summary.firstMes, tags: summary.tags }) };
+}
+
+export function encodePreviewPngWithCard(cardJson: string): Uint8Array {
+    const enc = new TextEncoder(); const b64 = btoa(String.fromCharCode(...enc.encode(cardJson)));
+    const payload = enc.encode(`chara\0${b64}`); const chunk = new Uint8Array(12 + payload.length);
+    new DataView(chunk.buffer).setUint32(0, payload.length); chunk.set(enc.encode('tEXt'), 4); chunk.set(payload, 8);
+    const sig = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const iend = Uint8Array.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+    const out = new Uint8Array(sig.length + chunk.length + iend.length);
+    out.set(sig, 0); out.set(chunk, sig.length); out.set(iend, sig.length + chunk.length);
+    return out;
+}
+
+export function applyPreviewRegexRules(rules: Record<string, unknown>[], input: { text: string; placement?: number; isMarkdown?: boolean; isPrompt?: boolean; depth?: number }): string {
+    let text = input.text;
+    for (const raw of rules) {
+        const rule = mapRegexScriptItem(raw);
+        if (rule.disabled || !rule.findRegex) continue;
+        if (input.placement !== undefined && rule.placement.length > 0 && !rule.placement.includes(input.placement)) continue;
+        const isMd = Boolean(input.isMarkdown); const isPr = Boolean(input.isPrompt);
+        if (!((rule.markdownOnly && isMd) || (rule.promptOnly && isPr) || (!rule.markdownOnly && !rule.promptOnly && !isMd && !isPr))) continue;
+        if (input.depth !== undefined) {
+            if (rule.minDepth !== null && rule.minDepth >= -1 && input.depth < rule.minDepth) continue;
+            if (rule.maxDepth !== null && rule.maxDepth >= 0 && input.depth > rule.maxDepth) continue;
+        }
+        const m = /^\/(.*)\/([gimsuy]*)$/u.exec(rule.findRegex);
+        try { text = text.replace(m ? new RegExp(m[1] ?? '', m[2] ?? 'g') : new RegExp(rule.findRegex, 'gu'), rule.replaceString); } catch { /* skip */ }
+    }
+    return text;
 }
