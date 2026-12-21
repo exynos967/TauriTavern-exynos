@@ -14,9 +14,10 @@ use super::agent::{
     scan_chat_agent_runs_metadata, scan_chat_state_versions_metadata,
 };
 use super::non_negative_ms;
+use super::scripts::{project_script_scopes, read_script_scope_file, scan_script_scopes_metadata};
 use super::targets::{
-    NAMED_JSON_TABLES, NATIVE_SETTINGS, NamedJsonTable, SETTINGS_SECTIONS, SyncTarget,
-    parse_sync_target,
+    MCP_LEGACY_SYNC_PREFIX, MCP_ZERO_FORK_SYNC_PREFIX, NAMED_JSON_TABLES, NATIVE_SETTINGS,
+    NamedJsonTable, SETTINGS_SECTIONS, SyncTarget, parse_sync_target,
 };
 use super::world_info::{
     project_world_books, project_world_info_l1_overlays, read_world_book_file,
@@ -164,8 +165,9 @@ pub(super) fn project_selected_conn(
     project_chat_backups(conn, include_path, &mut files)?;
     project_settings_snapshots(conn, include_path, &mut files)?;
 
-    // 7. MCP servers & Extension KV
+    // 7. MCP servers, TavernHelper Scripts & Extension KV
     project_mcp_servers(conn, include_path, &mut files)?;
+    project_script_scopes(conn, include_path, &mut files)?;
     project_extension_kv(conn, include_path, &mut files)?;
 
     // 8. Chat-scoped Agent runs (session runs stay local per Sync.md)
@@ -507,16 +509,30 @@ fn project_settings_snapshots(
     Ok(())
 }
 
+fn resolve_mcp_sync_prefix(include_path: &(dyn Fn(&str) -> bool + Sync)) -> Option<&'static str> {
+    if include_path(&format!(
+        "{MCP_ZERO_FORK_SYNC_PREFIX}/registrations/_probe.json"
+    )) || include_path(&format!("{MCP_ZERO_FORK_SYNC_PREFIX}/catalogs/_probe.json"))
+    {
+        Some(MCP_ZERO_FORK_SYNC_PREFIX)
+    } else if include_path(&format!(
+        "{MCP_LEGACY_SYNC_PREFIX}/registrations/_probe.json"
+    )) || include_path(&format!("{MCP_LEGACY_SYNC_PREFIX}/catalogs/_probe.json"))
+    {
+        Some(MCP_LEGACY_SYNC_PREFIX)
+    } else {
+        None
+    }
+}
+
 fn project_mcp_servers(
     conn: &Connection,
     include_path: &(dyn Fn(&str) -> bool + Sync),
     files: &mut Vec<SyncProjectedFile>,
 ) -> Result<(), DomainError> {
-    if !include_path("_tauritavern/mcp/registrations/_probe.json")
-        && !include_path("_tauritavern/mcp/catalogs/_probe.json")
-    {
+    let Some(mcp_prefix) = resolve_mcp_sync_prefix(include_path) else {
         return Ok(());
-    }
+    };
     let mut stmt = conn
         .prepare(
             "SELECT id, raw_json, catalog_json, updated_at_ms
@@ -539,7 +555,7 @@ fn project_mcp_servers(
         push_if_included(
             files,
             include_path,
-            format!("_tauritavern/mcp/registrations/{id}.json"),
+            format!("{mcp_prefix}/registrations/{id}.json"),
             raw.into_bytes(),
             mtime,
         );
@@ -547,7 +563,7 @@ fn project_mcp_servers(
             push_if_included(
                 files,
                 include_path,
-                format!("_tauritavern/mcp/catalogs/{id}.json"),
+                format!("{mcp_prefix}/catalogs/{id}.json"),
                 cat.into_bytes(),
                 mtime,
             );
@@ -650,6 +666,7 @@ pub(super) fn scan_selected_metadata_conn(
     scan_chat_backups_metadata(conn, include_path, &mut entries)?;
     scan_settings_snapshots_metadata(conn, include_path, &mut entries)?;
     scan_mcp_servers_metadata(conn, include_path, &mut entries)?;
+    scan_script_scopes_metadata(conn, include_path, &mut entries)?;
     scan_extension_kv_metadata(conn, include_path, &mut entries)?;
 
     if any_agent_runs_included(include_path) {
@@ -973,11 +990,9 @@ fn scan_mcp_servers_metadata(
     include_path: &(dyn Fn(&str) -> bool + Sync),
     entries: &mut Vec<SyncProjectedEntry>,
 ) -> Result<(), DomainError> {
-    if !include_path("_tauritavern/mcp/registrations/_probe.json")
-        && !include_path("_tauritavern/mcp/catalogs/_probe.json")
-    {
+    let Some(mcp_prefix) = resolve_mcp_sync_prefix(include_path) else {
         return Ok(());
-    }
+    };
     let mut stmt = conn
         .prepare(
             "SELECT id, LENGTH(CAST(raw_json AS BLOB)), LENGTH(CAST(catalog_json AS BLOB)), updated_at_ms
@@ -1000,7 +1015,7 @@ fn scan_mcp_servers_metadata(
         push_meta_if_included(
             entries,
             include_path,
-            format!("_tauritavern/mcp/registrations/{id}.json"),
+            format!("{mcp_prefix}/registrations/{id}.json"),
             raw_len,
             mtime,
         );
@@ -1008,7 +1023,7 @@ fn scan_mcp_servers_metadata(
             push_meta_if_included(
                 entries,
                 include_path,
-                format!("_tauritavern/mcp/catalogs/{id}.json"),
+                format!("{mcp_prefix}/catalogs/{id}.json"),
                 cat_len,
                 mtime,
             );
@@ -1249,6 +1264,10 @@ pub(super) fn read_projected_file_conn(
             bytes: raw.into_bytes(),
             modified_ms: non_negative_ms(mtime),
         })),
+        SyncTarget::ScriptScope {
+            scope_kind,
+            owner_hash,
+        } => read_script_scope_file(conn, scope_kind, owner_hash),
         SyncTarget::ExtensionKv {
             namespace,
             table_name,

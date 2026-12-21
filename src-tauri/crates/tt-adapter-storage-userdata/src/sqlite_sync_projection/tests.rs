@@ -1311,10 +1311,10 @@ fn scan_selected_metadata_and_on_demand_read_match_full_projection_byte_for_byte
             .contains_key("_tauritavern/agent-workspaces/chats/ws1/runs/run-live/events.jsonl")
     );
 
-    // 3. MCP catalog was preserved despite arriving before registration.
+    // 3. MCP catalog was preserved despite arriving before registration (projected on canonical zero-fork path).
     assert_eq!(
         full_map
-            .get("_tauritavern/mcp/catalogs/srv1.json")
+            .get("_tauritavern/extension-store/.tauritavern/mcp/catalogs/srv1.json")
             .map(|x| x.2.as_slice()),
         Some(mcp_cat.as_slice())
     );
@@ -1348,4 +1348,271 @@ fn scan_selected_metadata_and_on_demand_read_match_full_projection_byte_for_byte
             true,
         )
         .expect("normalized presets apply cleanly on receiving peer");
+}
+
+#[test]
+fn scripts_and_mcp_zero_fork_sync_round_trip_preserves_device_local_approval_and_rejects_tampering()
+{
+    use tt_domain::models::script::compute_script_sha256;
+
+    let src_temp = tempfile::tempdir().expect("src tempdir");
+    let dst_temp = tempfile::tempdir().expect("dst tempdir");
+    let src_lib = SqliteLibrary::open(src_temp.path()).expect("open src sqlite");
+    let dst_lib = SqliteLibrary::open(dst_temp.path()).expect("open dst sqlite");
+    let src_proj = SqliteSyncProjection::new(Arc::clone(&src_lib));
+    let dst_proj = SqliteSyncProjection::new(Arc::clone(&dst_lib));
+
+    let global_code_v1 = "console.log('hello global v1');";
+    let global_sha_v1 = compute_script_sha256(global_code_v1);
+    let preset_owner = "My:Preset / 中文 V1";
+    let preset_code = "return 42;";
+    let preset_sha = compute_script_sha256(preset_code);
+    let char_owner = "Seraphina";
+
+    // Seed global script (approved on source), nested preset folder+script with special chars in owner_id,
+    // empty seeded character scope (must still sync seeded_at_ms!), and MCP registration+catalog.
+    src_lib
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO scripts (
+                    scope_kind, owner_id, id, parent_id, is_folder, name, enabled,
+                    content, content_sha256, approved_sha256, info, button_enabled,
+                    buttons_json, data_json, export_with_json, display_order, updated_at_ms
+                 ) VALUES
+                    ('global', '', 'g1', NULL, 0, 'Global Helper', 1, ?1, ?2, ?2, 'info', 1, '[{\"name\":\"Run\",\"visible\":true}]', '{\"counter\":1}', '{\"data\":true,\"button\":true}', 0, 5000),
+                    ('preset', ?3, 'folder-1', NULL, 1, 'Tools', 1, '', '', NULL, '', 1, '[]', '{}', '{\"data\":true,\"button\":true}', 0, 5100),
+                    ('preset', ?3, 'p1', 'folder-1', 0, 'Preset Tool', 1, ?4, ?5, ?5, '', 1, '[]', '{\"k\":\"v\"}', '{\"data\":true,\"button\":true}', 1, 5200)",
+                params![global_code_v1, global_sha_v1, preset_owner, preset_code, preset_sha],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed src scripts", e))?;
+            tx.execute(
+                "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
+                 VALUES ('character', ?1, 5300)",
+                params![char_owner],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed src seed state", e))?;
+            tx.execute(
+                "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
+                 VALUES ('srv-zero-fork', '{\"id\":\"srv-zero-fork\",\"name\":\"ZeroFork\"}', '{\"tools\":[\"search\"]}', 5400)",
+                [],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed src mcp", e))?;
+            Ok(())
+        })
+        .expect("seed source db");
+
+    // Restrict include filter strictly to upstream `extensions.store` prefix (`_tauritavern/extension-store/`).
+    let ext_store_only = |rel: &str| rel.starts_with("_tauritavern/extension-store/");
+
+    let scanned = src_proj
+        .scan_selected_metadata(&ext_store_only, true)
+        .expect("scan extensions.store metadata");
+    let projected = src_proj
+        .project_selected(&ext_store_only, true)
+        .expect("project extensions.store");
+    assert_eq!(scanned.len(), projected.len());
+    // 3 script scopes (global, preset, character) + 2 MCP files (registration + catalog) = 5 files.
+    assert_eq!(projected.len(), 5);
+
+    for entry in &scanned {
+        let on_demand = src_proj
+            .read_projected_file(&entry.relative_path, true)
+            .expect("on-demand read")
+            .expect("entry exists");
+        assert_eq!(on_demand.bytes.len() as u64, entry.size_bytes);
+        assert_eq!(on_demand.modified_ms, entry.modified_ms);
+        // Never leak source device `approved_sha256` into synced payloads.
+        let text = std::str::from_utf8(&on_demand.bytes).expect("utf8 json");
+        assert!(
+            !text.contains("approvedSha256") && !text.contains("approved_sha256"),
+            "sync payload must never contain device-local approval field: {}",
+            entry.relative_path
+        );
+    }
+
+    // Apply onto fresh receiver in reverse order (ensuring MCP catalog before registration works!).
+    let mutations: Vec<SyncProjectedMutation> = projected
+        .iter()
+        .rev()
+        .map(|f| SyncProjectedMutation::Upsert {
+            relative_path: f.relative_path.clone(),
+            bytes: f.bytes.clone(),
+            modified_ms: f.modified_ms,
+        })
+        .collect();
+    dst_proj
+        .apply_mutations(&mutations, true)
+        .expect("apply synced scripts + mcp on receiver");
+
+    let read_approval = |lib: &SqliteLibrary,
+                         scope: &str,
+                         owner: &str,
+                         id: &str|
+     -> Option<String> {
+        lib.with_read(|conn| {
+            conn.query_row(
+                "SELECT approved_sha256 FROM scripts WHERE scope_kind = ?1 AND owner_id = ?2 AND id = ?3",
+                params![scope, owner, id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read approval", e))
+        })
+        .unwrap()
+        .flatten()
+    };
+
+    // Receiver MUST NOT inherit source approvals (`approved_sha256` must be None).
+    assert_eq!(read_approval(&dst_lib, "global", "", "g1"), None);
+    assert_eq!(read_approval(&dst_lib, "preset", preset_owner, "p1"), None);
+
+    // Character seed-only scope was preserved on receiver.
+    let char_seeded: Option<i64> = dst_lib
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT seeded_at_ms FROM script_scope_seed_state WHERE scope_kind = 'character' AND owner_id = ?1",
+                params![char_owner],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read seed", e))
+        })
+        .unwrap();
+    assert_eq!(char_seeded, Some(5300));
+
+    // MCP registration + catalog both landed cleanly.
+    let mcp_row: (String, Option<String>) = dst_lib
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT raw_json, catalog_json FROM mcp_servers WHERE id = 'srv-zero-fork'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read mcp", e))
+        })
+        .unwrap();
+    assert!(mcp_row.0.contains("ZeroFork"));
+    assert_eq!(mcp_row.1.as_deref(), Some(r#"{"tools":["search"]}"#));
+
+    // Approve `g1` locally on receiver, then sync a metadata-only update (data changed, code unchanged):
+    // local approval MUST be preserved.
+    dst_lib
+        .with_tx(|tx| {
+            tx.execute(
+                "UPDATE scripts SET approved_sha256 = ?1 WHERE scope_kind = 'global' AND owner_id = '' AND id = 'g1'",
+                params![global_sha_v1],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("approve g1", e))?;
+            Ok(())
+        })
+        .unwrap();
+    src_lib
+        .with_tx(|tx| {
+            tx.execute(
+                "UPDATE scripts SET data_json = '{\"counter\":2}', updated_at_ms = 6000
+                 WHERE scope_kind = 'global' AND owner_id = '' AND id = 'g1'",
+                [],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("bump data", e))?;
+            Ok(())
+        })
+        .unwrap();
+    let global_v1_meta_update = src_proj
+        .read_projected_file(
+            "_tauritavern/extension-store/.tauritavern/scripts/global.json",
+            true,
+        )
+        .unwrap()
+        .expect("global file");
+    dst_proj
+        .apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: global_v1_meta_update.relative_path,
+                bytes: global_v1_meta_update.bytes,
+                modified_ms: global_v1_meta_update.modified_ms,
+            }],
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        read_approval(&dst_lib, "global", "", "g1"),
+        Some(global_sha_v1.clone()),
+        "metadata-only sync must keep local approval when script content is unchanged"
+    );
+
+    // Now change script source code on source and sync: receiver approval MUST be cleared!
+    let global_code_v2 = "console.log('changed code v2');";
+    let global_sha_v2 = compute_script_sha256(global_code_v2);
+    src_lib
+        .with_tx(|tx| {
+            tx.execute(
+                "UPDATE scripts SET content = ?1, content_sha256 = ?2, updated_at_ms = 7000
+                 WHERE scope_kind = 'global' AND owner_id = '' AND id = 'g1'",
+                params![global_code_v2, global_sha_v2],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("change code", e))?;
+            Ok(())
+        })
+        .unwrap();
+    let global_v2 = src_proj
+        .read_projected_file(
+            "_tauritavern/extension-store/.tauritavern/scripts/global.json",
+            true,
+        )
+        .unwrap()
+        .expect("global v2");
+    dst_proj
+        .apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: global_v2.relative_path,
+                bytes: global_v2.bytes,
+                modified_ms: global_v2.modified_ms,
+            }],
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        read_approval(&dst_lib, "global", "", "g1"),
+        None,
+        "code change must invalidate local approval"
+    );
+
+    // Tampered ownerId hash mismatch must fail fast without mutating SQLite.
+    let preset_path = format!(
+        "_tauritavern/extension-store/.tauritavern/scripts/preset/{}.json",
+        sha256_hex(preset_owner.as_bytes())
+    );
+    let tampered = br#"{"version":1,"scopeKind":"preset","ownerId":"DifferentOwner","scripts":[]}"#;
+    assert!(matches!(
+        dst_proj.apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: preset_path.clone(),
+                bytes: tampered.to_vec(),
+                modified_ms: 8000,
+            }],
+            true,
+        ),
+        Err(DomainError::InvalidData(_))
+    ));
+
+    // Mirror delete clears scoped scripts + seed state cleanly.
+    dst_proj
+        .apply_mutations(
+            &[SyncProjectedMutation::Delete {
+                relative_path: preset_path,
+            }],
+            true,
+        )
+        .unwrap();
+    let preset_count: i64 = dst_lib
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM scripts WHERE scope_kind = 'preset' AND owner_id = ?1",
+                params![preset_owner],
+                |r| r.get(0),
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count preset", e))
+        })
+        .unwrap();
+    assert_eq!(preset_count, 0);
 }

@@ -5,7 +5,13 @@ use tt_contracts::settings::{
     APPEARANCE_FILE, CORE_FILE, LAYOUT_FILE, PERSONA_STATE_FILE, PRESETS_FILE,
 };
 use tt_domain::models::preset::PresetType;
+use tt_domain::models::script::ScriptScopeKind;
 use tt_ports::sync::SyncProjectedMutation;
+
+use super::scripts::{SCRIPTS_SYNC_PREFIX, is_valid_owner_hash};
+
+pub(super) const MCP_ZERO_FORK_SYNC_PREFIX: &str = "_tauritavern/extension-store/.tauritavern/mcp";
+pub(super) const MCP_LEGACY_SYNC_PREFIX: &str = "_tauritavern/mcp";
 
 pub(super) const SETTINGS_SECTIONS: [(&str, &str); 5] = [
     ("core", CORE_FILE),
@@ -100,6 +106,10 @@ pub(super) enum SyncTarget<'a> {
     },
     McpCatalog {
         id: &'a str,
+    },
+    ScriptScope {
+        scope_kind: ScriptScopeKind,
+        owner_hash: Option<&'a str>,
     },
     ExtensionKv {
         namespace: &'a str,
@@ -286,12 +296,41 @@ pub(super) fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
         return None;
     }
 
-    if let Some(id) = json_stem_under(relative_path, "_tauritavern/mcp/registrations/") {
-        return Some(SyncTarget::McpRegistration { id });
+    for mcp_prefix in [MCP_ZERO_FORK_SYNC_PREFIX, MCP_LEGACY_SYNC_PREFIX] {
+        let reg_prefix = format!("{mcp_prefix}/registrations/");
+        if let Some(id) = json_stem_under(relative_path, &reg_prefix) {
+            return Some(SyncTarget::McpRegistration { id });
+        }
+        let cat_prefix = format!("{mcp_prefix}/catalogs/");
+        if let Some(id) = json_stem_under(relative_path, &cat_prefix) {
+            return Some(SyncTarget::McpCatalog { id });
+        }
     }
 
-    if let Some(id) = json_stem_under(relative_path, "_tauritavern/mcp/catalogs/") {
-        return Some(SyncTarget::McpCatalog { id });
+    if let Some(rest) = relative_path.strip_prefix(&format!("{SCRIPTS_SYNC_PREFIX}/")) {
+        if rest == "global.json" {
+            return Some(SyncTarget::ScriptScope {
+                scope_kind: ScriptScopeKind::Global,
+                owner_hash: None,
+            });
+        }
+        if let Some(hash) = json_stem_under(rest, "preset/")
+            && is_valid_owner_hash(hash)
+        {
+            return Some(SyncTarget::ScriptScope {
+                scope_kind: ScriptScopeKind::Preset,
+                owner_hash: Some(hash),
+            });
+        }
+        if let Some(hash) = json_stem_under(rest, "character/")
+            && is_valid_owner_hash(hash)
+        {
+            return Some(SyncTarget::ScriptScope {
+                scope_kind: ScriptScopeKind::Character,
+                owner_hash: Some(hash),
+            });
+        }
+        return None;
     }
 
     if let Some(rest) = relative_path.strip_prefix("_tauritavern/extension-store/") {
@@ -378,6 +417,8 @@ fn logical_mutation_key(relative_path: &str) -> String {
             let logical = file_name.strip_suffix(".zst").unwrap_or(file_name);
             format!("chat_backup:{logical}")
         }
+        Some(SyncTarget::McpRegistration { id }) => format!("mcp_registration:{id}"),
+        Some(SyncTarget::McpCatalog { id }) => format!("mcp_catalog:{id}"),
         _ => format!("path:{relative_path}"),
     }
 }

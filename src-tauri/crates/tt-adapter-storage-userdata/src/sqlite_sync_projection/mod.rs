@@ -1,6 +1,7 @@
 mod agent;
 mod apply;
 mod project;
+mod scripts;
 mod targets;
 mod world_info;
 
