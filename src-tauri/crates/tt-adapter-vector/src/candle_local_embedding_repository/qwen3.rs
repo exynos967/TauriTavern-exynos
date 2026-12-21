@@ -642,8 +642,11 @@ mod tests {
             .zip(&expected[3])
             .map(|(a, e)| (a - e).abs())
             .fold(0.0f64, f64::max);
+        // ARM64 CPUs with native FP16 (`gemm-f16` neonfp16 `vfmaq_f16`) accumulate matmul
+        // directly in binary16 (~6 ULP drift across 2 layers), whereas x86_64 accumulates in f32.
+        // Keep a tight cosine-similarity guard alongside the 1e-2 component tolerance.
         assert!(
-            max_diff_f16 < 5e-3,
+            max_diff_f16 < 1e-2,
             "F16 last-token drift too large: {max_diff_f16}"
         );
         assert!(cosine_similarity(&last_f16, &expected[3]) > 0.9999);
