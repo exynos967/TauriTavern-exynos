@@ -3,6 +3,10 @@ use async_trait::async_trait;
 use std::path::Path;
 use std::sync::Arc;
 use tt_contracts::byte_commit::CommitBegin;
+use tt_contracts::chat::{
+    AppendChatMessageRequest, ChatCommitResult, DeleteChatMessagesRequest, SwitchChatSwipeRequest,
+    UpdateChatMessageRequest, UpdateChatMetadataRequest,
+};
 use tt_domain::errors::DomainError;
 
 /// An opened chat file retained by the current page, independent of later path replacements.
@@ -22,6 +26,18 @@ pub trait ChatSwipeSource: Send + Sync {
         output: &Path,
         hash: bool,
     ) -> Result<RestoredChatPayload, DomainError>;
+
+    /// In-memory expansion of a staged payload without temporary disk roundtrips.
+    async fn restore_payload_bytes(
+        self: Arc<Self>,
+        source_id: u32,
+        input: Vec<u8>,
+    ) -> Result<Vec<u8>, DomainError> {
+        let _ = (source_id, input);
+        Err(DomainError::InternalError(
+            "In-memory cold swipe restore is not implemented for this swipe source".into(),
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -131,4 +147,54 @@ pub trait ChatCommitRepository: Send + Sync {
 
     /// Aborting an absent or already-consumed session is a successful no-op.
     async fn abort(&self, session_id: &str) -> Result<(), DomainError>;
+
+    /// Appends a single message row to an existing chat with mandatory CAS (`expected_revision >= 1`).
+    async fn append_chat_message(
+        &self,
+        _request: AppendChatMessageRequest,
+    ) -> Result<ChatCommitResult, DomainError> {
+        Err(DomainError::InternalError(
+            "append_chat_message is not implemented for this repository".into(),
+        ))
+    }
+
+    /// Updates a single message row in-place with mandatory CAS (`expected_revision >= 1`) and cold-swipe restore.
+    async fn update_chat_message(
+        &self,
+        _request: UpdateChatMessageRequest,
+    ) -> Result<ChatCommitResult, DomainError> {
+        Err(DomainError::InternalError(
+            "update_chat_message is not implemented for this repository".into(),
+        ))
+    }
+
+    /// Deletes selected message rows and compacts subsequent `msg_idx` values atomically with mandatory CAS (`expected_revision >= 1`).
+    async fn delete_chat_messages(
+        &self,
+        _request: DeleteChatMessagesRequest,
+    ) -> Result<ChatCommitResult, DomainError> {
+        Err(DomainError::InternalError(
+            "delete_chat_messages is not implemented for this repository".into(),
+        ))
+    }
+
+    /// Switches the active swipe on a single persisted message row directly from SQLite with mandatory CAS (`expected_revision >= 1`).
+    async fn switch_chat_swipe(
+        &self,
+        _request: SwitchChatSwipeRequest,
+    ) -> Result<ChatCommitResult, DomainError> {
+        Err(DomainError::InternalError(
+            "switch_chat_swipe is not implemented for this repository".into(),
+        ))
+    }
+
+    /// Directly updates chat header metadata (or a single extension namespace) in one O(1) call with mandatory CAS (`expected_revision >= 1`).
+    async fn update_chat_metadata(
+        &self,
+        _request: UpdateChatMetadataRequest,
+    ) -> Result<ChatCommitResult, DomainError> {
+        Err(DomainError::InternalError(
+            "update_chat_metadata is not implemented for this repository".into(),
+        ))
+    }
 }

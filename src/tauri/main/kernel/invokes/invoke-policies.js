@@ -7,6 +7,7 @@ const PROVIDER_METADATA_TIMEOUT_MS = 35_000;
 /** @type {ReadonlySet<string>} */
 const SETTINGS_WRITE_COMMANDS = new Set([
     'finish_settings_commit',
+    'commit_settings_sections',
     'restore_settings_snapshot',
     'save_preset',
     'delete_preset',
@@ -24,6 +25,29 @@ const SETTINGS_WRITE_COMMANDS = new Set([
     'upload_avatar',
     'update_avatar',
     'delete_avatar',
+]);
+
+/** @type {ReadonlySet<string>} */
+const PERSONAS_WRITE_COMMANDS = new Set([
+    'finish_settings_commit',
+    'commit_settings_sections',
+]);
+
+/** @type {ReadonlySet<string>} */
+const CHAT_WRITE_COMMANDS = new Set([
+    'finish_chat_commit',
+    'append_chat_message',
+    'update_chat_message',
+    'delete_chat_messages',
+    'switch_chat_swipe',
+    'update_chat_metadata',
+]);
+
+/** @type {readonly TauriInvokeCommand[]} */
+const CHAT_SUMMARY_COMMANDS = Object.freeze([
+    'list_recent_chat_summaries',
+    'list_recent_group_chat_summaries',
+    'get_character_chats_by_id',
 ]);
 
 /** @type {ReadonlySet<string>} */
@@ -104,6 +128,21 @@ export function getInvalidatedCacheCommands(command, args) {
 
     if (SETTINGS_WRITE_COMMANDS.has(normalized)) {
         targets.push('get_sillytavern_settings');
+    }
+
+    if (PERSONAS_WRITE_COMMANDS.has(normalized)) {
+        targets.push('get_personas');
+    }
+
+    if (CHAT_WRITE_COMMANDS.has(normalized)) {
+        targets.push(...CHAT_SUMMARY_COMMANDS);
+    }
+
+    if (normalized === 'chat_state_handle') {
+        const action = typeof args?.request?.action === 'string' ? args.request.action.trim() : '';
+        if (action === 'set_global_variables' || action === 'patch_global_variables') {
+            targets.push('get_sillytavern_settings');
+        }
     }
 
     if (TAURITAVERN_SETTINGS_WRITE_COMMANDS.has(normalized)) {

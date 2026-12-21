@@ -11,12 +11,28 @@ use tt_domain::models::chat_state::{
     project_state_to_chat_metadata, resolve_effective_state_id_for_swipe,
     seed_state_from_chat_metadata_with_chat_len,
 };
-use tt_domain::models::settings::revision::{GlobalVariablesUpdate, SettingsRevisionTransition};
+use tt_domain::models::settings::revision::{
+    GlobalVariablesUpdate, SettingsRevisionTransition, UserSettingsRevision,
+};
 use tt_ports::repositories::chat_state_repository::{
     AtomicOutputSideEffectCommit, AtomicOutputSideEffectOutcome, ChatStateBinding,
     ChatStateCommitOutcome, ChatStateRepository, OutputSideEffectRecord,
 };
 use tt_ports::repositories::settings_repository::SettingsRepository;
+
+/// Authoritative response returned by `ChatStateService::patch_global_variables`.
+/// Exposes both `transition` and top-level `previous`/`current` for revision compatibility,
+/// alongside the post-transaction merged `variables` map.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalVariablesPatchResultDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<UserSettingsRevision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<UserSettingsRevision>,
+    pub transition: Option<SettingsRevisionTransition>,
+    pub variables: Map<String, Value>,
+}
 
 /// Single source of truth for branch/swipe-aware chat state versions:
 /// chat/local variables, timed WorldInfo / scene working set, and Agent `persist/` manifests.
@@ -213,6 +229,9 @@ impl ChatStateService {
             || next_scene_working_set != effective_state.scene_working_set;
         let has_global_update = match &next_global_variables {
             Some(GlobalVariablesUpdate::Patch(ops)) => !ops.is_empty(),
+            Some(GlobalVariablesUpdate::PatchTopLevel { set, delete }) => {
+                !set.is_empty() || !delete.is_empty()
+            }
             Some(GlobalVariablesUpdate::ReplaceAll(_)) => true,
             None => false,
         };
@@ -397,12 +416,11 @@ impl ChatStateService {
     }
 
     pub async fn get_global_variables(&self) -> Result<Map<String, Value>, ApplicationError> {
-        let (vars, _) = self.get_global_variables_and_revision().await?;
-        Ok(vars)
+        Ok(self.settings_repository.load_global_variables().await?)
     }
 
     /// Reads both the authoritative global variable map AND the matching `UserSettingsRevision`
-    /// from one single `StoredUserSettings` snapshot (fail-fast, P1-R6-07).
+    /// from one single consistent read snapshot (fail-fast, P1-R6-07).
     pub async fn get_global_variables_and_revision(
         &self,
     ) -> Result<
@@ -412,15 +430,10 @@ impl ChatStateService {
         ),
         ApplicationError,
     > {
-        let stored = self.settings_repository.load_user_settings().await?;
-        let vars = stored
-            .settings
-            .get(&["extension_settings", "variables", "global"])
-            .map_err(|e| {
-                ApplicationError::ValidationError(format!("Invalid global variables: {e}"))
-            })?
-            .unwrap_or_default();
-        Ok((vars, stored.revision))
+        Ok(self
+            .settings_repository
+            .load_global_variables_and_revision()
+            .await?)
     }
 
     pub async fn set_global_variables(
@@ -432,6 +445,35 @@ impl ChatStateService {
             .commit_state_and_globals(None, None, Some(GlobalVariablesUpdate::ReplaceAll(vars)))
             .await?;
         Ok(outcome.settings_revision_transition)
+    }
+
+    /// Atomically applies literal top-level global-variable mutations (`set` and `delete`)
+    /// inside a single SQLite write transaction without splitting dotted/bracketed keys or
+    /// clobbering concurrent updates to disjoint keys.
+    pub async fn patch_global_variables(
+        &self,
+        set: Map<String, Value>,
+        delete: Vec<String>,
+    ) -> Result<GlobalVariablesPatchResultDto, ApplicationError> {
+        let outcome = self
+            .state_repository
+            .commit_state_and_globals(
+                None,
+                None,
+                Some(GlobalVariablesUpdate::PatchTopLevel { set, delete }),
+            )
+            .await?;
+        let transition = outcome.settings_revision_transition;
+        let variables = match outcome.global_variables {
+            Some(vars) => vars,
+            None => self.settings_repository.load_global_variables().await?,
+        };
+        Ok(GlobalVariablesPatchResultDto {
+            previous: transition.as_ref().map(|t| t.previous.clone()),
+            current: transition.as_ref().map(|t| t.current.clone()),
+            transition,
+            variables,
+        })
     }
 
     /// Projects the effective branch state into an ST `.jsonl` header's `chat_metadata` for export.

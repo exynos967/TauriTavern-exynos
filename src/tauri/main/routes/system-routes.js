@@ -1,4 +1,11 @@
 import { commandErrorResponse } from '../../../scripts/util/command-error-utils.js';
+import { flushGlobalVariables } from '../../../scripts/tauri/setting/global-variables-persistence.js';
+import { flushLifecycleState } from '../services/lifecycle/lifecycle-flush-service.js';
+
+async function flushBeforeBackup(reason) {
+    await flushLifecycleState(reason);
+    await flushGlobalVariables(reason);
+}
 
 export function registerSystemRoutes(router, context, { jsonResponse, ownedJsonResponse }) {
     const respondOwned = ownedJsonResponse ?? jsonResponse;
@@ -28,6 +35,7 @@ export function registerSystemRoutes(router, context, { jsonResponse, ownedJsonR
             return jsonResponse({ error: 'Bad request: User handle is required for backup' }, 400);
         }
         try {
+            await flushBeforeBackup('backup:users');
             const result = await context.safeInvoke('export_user_backup_archive', { handle });
             return jsonResponse({ ok: true, delivered: result.delivered, includes_secrets: result.includes_secrets });
         } catch (error) {

@@ -6,8 +6,9 @@ use tt_adapter_storage_core::sqlite::{
     PRESETS_REVISION_WATERMARK_KEY, exec, map_sqlite_error, next_monotonic_revision_in_tx,
     query_optional, raise_revision_watermark_in_tx,
 };
-use tt_adapter_storage_core::{preset_type_db_key, validate_preset_name};
+use tt_adapter_storage_core::{SqliteSettingsRepository, preset_type_db_key, validate_preset_name};
 use tt_domain::errors::DomainError;
+use tt_domain::json_document::JsonDocument;
 use tt_domain::models::preset::PresetType;
 
 use super::agent::{
@@ -70,6 +71,51 @@ pub(super) fn apply_upsert_in_tx(
         )));
     };
     match target {
+        SyncTarget::SettingsSection("core") => {
+            let raw = validate_utf8_json(relative_path, bytes)?;
+            let mut doc = JsonDocument::parse(raw.as_bytes()).map_err(|e| {
+                DomainError::InvalidData(format!(
+                    "Invalid JSON in sync payload {relative_path}: {e}"
+                ))
+            })?;
+            let had_global_key = doc
+                .get_raw("extension_settings")
+                .is_some_and(|r| r.get().contains("\"variables\""))
+                && doc
+                    .object_mut(&["extension_settings", "variables"])
+                    .map_err(|e| {
+                        DomainError::InvalidData(format!("Invalid variable settings: {e}"))
+                    })?
+                    .is_some_and(|vars| vars.get_raw("global").is_some());
+            let extracted_globals =
+                SqliteSettingsRepository::strip_global_variables_from_doc(&mut doc)?;
+            let stored_raw = if had_global_key {
+                String::from_utf8(doc.to_vec()).map_err(|e| {
+                    DomainError::InvalidData(format!(
+                        "Sync payload {relative_path} invalid UTF-8: {e}"
+                    ))
+                })?
+            } else {
+                raw
+            };
+            // Full-document sync semantics: whether remote `settings.json` carries a non-empty
+            // global map, an explicit `{}`, or omits `extension_settings.variables.global`,
+            // overwrite `global_variables_v1` authoritatively (and retire legacy
+            // `template_global_vars`) so stale local globals never linger or resurrect.
+            let synced_globals = extracted_globals.unwrap_or_default();
+            SqliteSettingsRepository::write_global_variables_raw_in_tx(
+                tx,
+                &synced_globals,
+                mtime_ms,
+            )?;
+            let hex = sha256_hex(stored_raw.as_bytes());
+            tx.execute(
+                "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["core", stored_raw, hex, mtime_ms],
+            )
+            .map_err(|e| map_sqlite_error("Apply sync settings_section", e))?;
+        }
         SyncTarget::SettingsSection(section) => {
             let raw = validate_utf8_json(relative_path, bytes)?;
             let hex = sha256_hex(raw.as_bytes());
@@ -329,6 +375,14 @@ pub(super) fn apply_delete_in_tx(
                 [section],
             )
             .map_err(|e| map_sqlite_error("Delete sync settings_section", e))?;
+            if section == "core" {
+                tx.execute(
+                    "DELETE FROM native_settings WHERE key = ?1",
+                    [SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY],
+                )
+                .map_err(|e| map_sqlite_error("Delete sync decoupled global variables", e))?;
+                SqliteSettingsRepository::clear_legacy_globals(tx)?;
+            }
         }
         SyncTarget::NativeSetting(key) => {
             tx.execute("DELETE FROM native_settings WHERE key = ?1", [key])

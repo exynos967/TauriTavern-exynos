@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+
+use serde_json::Value;
 
 use crate::errors::ApplicationError;
 use crate::services::embedding_service::EmbeddingSourceContext;
@@ -7,7 +9,7 @@ use tt_domain::models::world_info::{WorldBookMeta, WorldEntry, WorldEntryL1Sourc
 use tt_ports::repositories::vector_repository::{
     LocalEmbeddingModel, VectorMetadata, VectorRecord,
 };
-use tt_ports::repositories::world_info_repository::WorldBookReplaceMode;
+use tt_ports::repositories::world_info_repository::{RawWorldEntryInput, WorldBookReplaceMode};
 
 use super::WorldInfoEngineService;
 use super::helpers::{entry_embedding_text, entry_vector_hash, vector_collection_id};
@@ -50,6 +52,7 @@ impl WorldInfoEngineService {
     ) -> Result<WorldEntry, ApplicationError> {
         self.upsert_entry_with_revision(book_name, entry, None)
             .await
+            .map(|(saved, _)| saved)
     }
 
     pub async fn upsert_entry_with_revision(
@@ -57,12 +60,11 @@ impl WorldInfoEngineService {
         book_name: &str,
         entry: WorldEntry,
         expected_revision: Option<i64>,
-    ) -> Result<WorldEntry, ApplicationError> {
-        let (saved, _) = self
+    ) -> Result<(WorldEntry, i64), ApplicationError> {
+        Ok(self
             .world_info_repository
             .upsert_entry_with_revision(book_name, entry, expected_revision)
-            .await?;
-        Ok(saved)
+            .await?)
     }
 
     pub async fn upsert_entries_batch(
@@ -72,6 +74,7 @@ impl WorldInfoEngineService {
     ) -> Result<Vec<WorldEntry>, ApplicationError> {
         self.upsert_entries_batch_with_revision(book_name, entries, None)
             .await
+            .map(|(saved, _)| saved)
     }
 
     pub async fn upsert_entries_batch_with_revision(
@@ -79,12 +82,29 @@ impl WorldInfoEngineService {
         book_name: &str,
         entries: Vec<WorldEntry>,
         expected_revision: Option<i64>,
-    ) -> Result<Vec<WorldEntry>, ApplicationError> {
-        let (saved, _) = self
+    ) -> Result<(Vec<WorldEntry>, i64), ApplicationError> {
+        Ok(self
             .world_info_repository
             .upsert_entries_batch_with_revision(book_name, entries, expected_revision)
-            .await?;
-        Ok(saved)
+            .await?)
+    }
+
+    pub async fn upsert_raw_entries_with_revision(
+        &self,
+        book_name: &str,
+        entries: Vec<RawWorldEntryInput>,
+        original_data_entries: Option<BTreeMap<String, Value>>,
+        expected_revision: Option<i64>,
+    ) -> Result<(Vec<WorldEntry>, i64), ApplicationError> {
+        Ok(self
+            .world_info_repository
+            .upsert_raw_entries_with_revision(
+                book_name,
+                entries,
+                original_data_entries,
+                expected_revision,
+            )
+            .await?)
     }
 
     pub async fn replace_book_entries(
@@ -106,6 +126,7 @@ impl WorldInfoEngineService {
     ) -> Result<usize, ApplicationError> {
         self.delete_entries_with_revision(book_name, uids, None)
             .await
+            .map(|(deleted, _)| deleted)
     }
 
     pub async fn delete_entries_with_revision(
@@ -113,12 +134,22 @@ impl WorldInfoEngineService {
         book_name: &str,
         uids: &[i64],
         expected_revision: Option<i64>,
-    ) -> Result<usize, ApplicationError> {
-        let (deleted, _) = self
+    ) -> Result<(usize, i64), ApplicationError> {
+        self.delete_entries_with_options(book_name, uids, expected_revision, false)
+            .await
+    }
+
+    pub async fn delete_entries_with_options(
+        &self,
+        book_name: &str,
+        uids: &[i64],
+        expected_revision: Option<i64>,
+        sync_original_data: bool,
+    ) -> Result<(usize, i64), ApplicationError> {
+        Ok(self
             .world_info_repository
-            .delete_entries_with_revision(book_name, uids, expected_revision)
-            .await?;
-        Ok(deleted)
+            .delete_entries_with_options(book_name, uids, expected_revision, sync_original_data)
+            .await?)
     }
 
     /// Updates an entry's L1 summary card explicitly (manual user edit or explicit LLM polish).

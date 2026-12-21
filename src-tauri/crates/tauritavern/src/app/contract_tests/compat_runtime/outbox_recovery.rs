@@ -119,12 +119,13 @@ async fn outbox_recovery_re_delivers_settings_transition_on_combined_global_and_
     )
     .await;
 
-    let rev_before_outbox = fixture
+    let settings_before_outbox = fixture
         .settings_repository
         .load_user_settings()
         .await
-        .unwrap()
-        .revision;
+        .unwrap();
+    let rev_before_outbox = settings_before_outbox.revision;
+    let core_hash_before_outbox = settings_before_outbox.section_hashes.get("core").cloned();
     let flaky_char_repo = Arc::new(
         FaultInjectingCharacterRepo::new(fixture.character_repository.clone())
             .with_fail_write_card(1, "Transient card I/O fail"),
@@ -157,7 +158,10 @@ async fn outbox_recovery_re_delivers_settings_transition_on_combined_global_and_
         .settings_revision_transition
         .expect("outbox retry MUST re-deliver committed settings_revision_transition");
     assert_eq!(recovered_tr.previous, rev_before_outbox);
-    assert_ne!(recovered_tr.previous, recovered_tr.current);
+    assert_eq!(
+        recovered_tr.current, rev_before_outbox,
+        "decoupled global variable outbox write must keep settings_sections revision invariant"
+    );
     assert_eq!(
         recovered
             .next_global_variables
@@ -165,6 +169,23 @@ async fn outbox_recovery_re_delivers_settings_transition_on_combined_global_and_
             .and_then(|g| g.get("g_outbox")),
         Some(&json!(99))
     );
+    let settings_after_outbox = fixture
+        .settings_repository
+        .load_user_settings()
+        .await
+        .unwrap();
+    assert_eq!(settings_after_outbox.revision, rev_before_outbox);
+    assert_eq!(
+        settings_after_outbox.section_hashes.get("core").cloned(),
+        core_hash_before_outbox
+    );
+    assert_eq!(
+        read_decoupled_global_variables(&fixture.sqlite_library)
+            .await
+            .get("g_outbox"),
+        Some(&json!(99))
+    );
+    assert_core_section_excludes_global_variables(&fixture.sqlite_library).await;
 }
 
 #[tokio::test]
@@ -376,12 +397,16 @@ async fn outbox_recovery_merges_concurrent_preset_writes_and_retains_outbox_on_s
         flaky_preset.clone(),
     );
 
-    let rev_before_r6_outbox = fixture
+    let settings_before_r6_outbox = fixture
         .settings_repository
         .load_user_settings()
         .await
-        .unwrap()
-        .revision;
+        .unwrap();
+    let rev_before_r6_outbox = settings_before_r6_outbox.revision;
+    let core_hash_before_r6_outbox = settings_before_r6_outbox
+        .section_hashes
+        .get("core")
+        .cloned();
     let mut r6_outbox_req = default_output_side_effect_request(
         ws_char,
         ws_file,
@@ -417,20 +442,22 @@ async fn outbox_recovery_merges_concurrent_preset_writes_and_retains_outbox_on_s
     .await
     .unwrap();
 
-    // Attempt 2: Preset save SUCCEEDS, THEN real SQLite `settings_sections` read FAILS.
-    let saved_core_raw: String = fixture
+    // Attempt 2: Preset save SUCCEEDS, THEN real SQLite decoupled `global_variables_v1` read FAILS.
+    let globals_key =
+        tt_adapter_storage_core::SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY;
+    let saved_globals_raw: String = fixture
         .sqlite_library
-        .write_async(|conn| {
+        .write_async(move |conn| {
             let orig: String = conn
                 .query_row(
-                    "SELECT raw_json FROM settings_sections WHERE section = 'core'",
-                    [],
+                    "SELECT raw_json FROM native_settings WHERE key = ?1",
+                    [globals_key],
                     |r| r.get(0),
                 )
                 .unwrap();
             conn.execute(
-                "UPDATE settings_sections SET raw_json = '{\"extension_settings\":{\"variables\":{\"global\":\"corrupt\"}}}' WHERE section = 'core'",
-                [],
+                "UPDATE native_settings SET raw_json = '\"corrupt\"' WHERE key = ?1",
+                [globals_key],
             )
             .unwrap();
             Ok(orig)
@@ -448,8 +475,8 @@ async fn outbox_recovery_merges_concurrent_preset_writes_and_retains_outbox_on_s
         .sqlite_library
         .write_async(move |conn| {
             conn.execute(
-                "UPDATE settings_sections SET raw_json = ?1 WHERE section = 'core'",
-                [saved_core_raw],
+                "UPDATE native_settings SET raw_json = ?1 WHERE key = ?2",
+                [saved_globals_raw.as_str(), globals_key],
             )
             .unwrap();
             Ok(())
@@ -493,7 +520,27 @@ async fn outbox_recovery_merges_concurrent_preset_writes_and_retains_outbox_on_s
         .settings_revision_transition
         .expect("attempt 3 must recover committed settings_revision_transition");
     assert_eq!(tr.previous, rev_before_r6_outbox);
-    assert_ne!(tr.previous, tr.current);
+    assert_eq!(
+        tr.current, rev_before_r6_outbox,
+        "decoupled global variable outbox write must keep settings_sections revision invariant"
+    );
+    let settings_after_r6 = fixture
+        .settings_repository
+        .load_user_settings()
+        .await
+        .unwrap();
+    assert_eq!(settings_after_r6.revision, rev_before_r6_outbox);
+    assert_eq!(
+        settings_after_r6.section_hashes.get("core").cloned(),
+        core_hash_before_r6_outbox
+    );
+    assert_eq!(
+        read_decoupled_global_variables(&fixture.sqlite_library)
+            .await
+            .get("g_r6_out"),
+        Some(&json!(42))
+    );
+    assert_core_section_excludes_global_variables(&fixture.sqlite_library).await;
     assert_eq!(
         final_recovered
             .next_global_variables

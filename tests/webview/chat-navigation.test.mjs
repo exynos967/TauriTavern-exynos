@@ -31,6 +31,7 @@ let onPrune;
 const loads = [];
 const writes = [];
 const commitBegins = [];
+const granularCalls = [];
 const changed = [];
 const stateCopies = [];
 const sessions = new Map();
@@ -216,6 +217,181 @@ window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
             return;
         }
         case 'abort_chat_commit': sessions.delete(args.sessionId); return;
+        case 'update_chat_metadata': {
+            const fileName = args.target.fileName ?? args.target.chatId;
+            granularCalls.push({ command, fileName, expectedRevision: args.expectedRevision, namespace: args.namespace });
+            commitBegins.push({ fileName, kind: 'metadata', force: false, expectedRevision: args.expectedRevision });
+            if (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision < 1) {
+                throw { BadRequest: 'update_chat_metadata requires expectedRevision (>= 1)' };
+            }
+            if (!payloads.has(fileName)) throw { NotFound: 'Chat missing' };
+            if (payloadRevisions.has(fileName)) {
+                const currentRev = payloadRevisions.get(fileName);
+                if (args.expectedRevision !== currentRev) {
+                    throw { Conflict: `Chat revision conflict: expected ${args.expectedRevision}, current ${currentRev}` };
+                }
+            }
+            const metadata = JSON.parse(args.metadataJson);
+            const header = readHeader(fileName);
+            if (args.namespace != null) {
+                const extensions = (header.chat_metadata ??= {}).extensions ??= {};
+                if (metadata === null) delete extensions[args.namespace];
+                else extensions[args.namespace] = metadata;
+            } else {
+                checkIntegrity(fileName, metadata);
+                header.chat_metadata = metadata;
+            }
+            const original = payloads.get(fileName);
+            const newline = original.indexOf('\n');
+            payloads.set(fileName, JSON.stringify(header) + '\n' + (newline < 0 ? '' : original.slice(newline + 1)));
+            if (payloadRevisions.has(fileName)) {
+                const nextRev = payloadRevisions.get(fileName) + 1;
+                payloadRevisions.set(fileName, nextRev);
+                return { revision: nextRev };
+            }
+            return;
+        }
+        case 'append_chat_message': {
+            const fileName = args.target.fileName ?? args.target.chatId;
+            granularCalls.push({ command, fileName, expectedRevision: args.expectedRevision });
+            if (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision < 1) {
+                throw { BadRequest: 'append_chat_message requires expectedRevision (>= 1)' };
+            }
+            if (!payloads.has(fileName)) throw { NotFound: 'Chat missing' };
+            if (payloadRevisions.has(fileName)) {
+                const currentRev = payloadRevisions.get(fileName);
+                if (args.expectedRevision !== currentRev) {
+                    throw { Conflict: `Chat revision conflict: expected ${args.expectedRevision}, current ${currentRev}` };
+                }
+            }
+            const lines = payloads.get(fileName).split('\n').filter(Boolean);
+            if (args.metadataJson != null) {
+                const metadata = JSON.parse(args.metadataJson);
+                checkIntegrity(fileName, metadata);
+                const header = JSON.parse(lines[0]);
+                header.chat_metadata = metadata;
+                lines[0] = JSON.stringify(header);
+            }
+            lines.push(JSON.stringify(JSON.parse(args.messageJson)));
+            payloads.set(fileName, lines.join('\n'));
+            if (payloadRevisions.has(fileName)) {
+                const nextRev = payloadRevisions.get(fileName) + 1;
+                payloadRevisions.set(fileName, nextRev);
+                return { revision: nextRev };
+            }
+            return;
+        }
+        case 'update_chat_message': {
+            const fileName = args.target.fileName ?? args.target.chatId;
+            granularCalls.push({ command, fileName, msgIdx: args.msgIdx, expectedRevision: args.expectedRevision });
+            if (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision < 1) {
+                throw { BadRequest: 'update_chat_message requires expectedRevision (>= 1)' };
+            }
+            if (!payloads.has(fileName)) throw { NotFound: 'Chat missing' };
+            if (payloadRevisions.has(fileName)) {
+                const currentRev = payloadRevisions.get(fileName);
+                if (args.expectedRevision !== currentRev) {
+                    throw { Conflict: `Chat revision conflict: expected ${args.expectedRevision}, current ${currentRev}` };
+                }
+            }
+            const lines = payloads.get(fileName).split('\n').filter(Boolean);
+            if (args.metadataJson != null) {
+                const metadata = JSON.parse(args.metadataJson);
+                checkIntegrity(fileName, metadata);
+                const header = JSON.parse(lines[0]);
+                header.chat_metadata = metadata;
+                lines[0] = JSON.stringify(header);
+            }
+            lines[1 + args.msgIdx] = JSON.stringify(JSON.parse(args.messageJson));
+            payloads.set(fileName, lines.join('\n'));
+            if (payloadRevisions.has(fileName)) {
+                const nextRev = payloadRevisions.get(fileName) + 1;
+                payloadRevisions.set(fileName, nextRev);
+                return { revision: nextRev };
+            }
+            return;
+        }
+        case 'delete_chat_messages': {
+            const fileName = args.target.fileName ?? args.target.chatId;
+            granularCalls.push({ command, fileName, msgIndices: args.msgIndices, expectedRevision: args.expectedRevision });
+            if (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision < 1) {
+                throw { BadRequest: 'delete_chat_messages requires expectedRevision (>= 1)' };
+            }
+            if (!payloads.has(fileName)) throw { NotFound: 'Chat missing' };
+            if (payloadRevisions.has(fileName)) {
+                const currentRev = payloadRevisions.get(fileName);
+                if (args.expectedRevision !== currentRev) {
+                    throw { Conflict: `Chat revision conflict: expected ${args.expectedRevision}, current ${currentRev}` };
+                }
+            }
+            const deleteSet = new Set(args.msgIndices);
+            const lines = payloads.get(fileName).split('\n').filter(Boolean);
+            if (args.metadataJson != null) {
+                const metadata = JSON.parse(args.metadataJson);
+                checkIntegrity(fileName, metadata);
+                const header = JSON.parse(lines[0]);
+                header.chat_metadata = metadata;
+                lines[0] = JSON.stringify(header);
+            }
+            const nextLines = [lines[0], ...lines.slice(1).filter((_, idx) => !deleteSet.has(idx))];
+            payloads.set(fileName, nextLines.join('\n'));
+            if (payloadRevisions.has(fileName)) {
+                const nextRev = payloadRevisions.get(fileName) + 1;
+                payloadRevisions.set(fileName, nextRev);
+                return { revision: nextRev };
+            }
+            return;
+        }
+        case 'switch_chat_swipe': {
+            const fileName = args.target.fileName ?? args.target.chatId;
+            granularCalls.push({ command, fileName, msgIdx: args.msgIdx, swipeId: args.swipeId, expectedRevision: args.expectedRevision });
+            if (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision < 1) {
+                throw { BadRequest: 'switch_chat_swipe requires expectedRevision (>= 1)' };
+            }
+            if (!payloads.has(fileName)) throw { NotFound: 'Chat missing' };
+            if (payloadRevisions.has(fileName)) {
+                const currentRev = payloadRevisions.get(fileName);
+                if (args.expectedRevision !== currentRev) {
+                    throw { Conflict: `Chat revision conflict: expected ${args.expectedRevision}, current ${currentRev}` };
+                }
+            }
+            const lines = payloads.get(fileName).split('\n').filter(Boolean);
+            if (args.metadataJson != null) {
+                const metadata = JSON.parse(args.metadataJson);
+                checkIntegrity(fileName, metadata);
+                const header = JSON.parse(lines[0]);
+                header.chat_metadata = metadata;
+                lines[0] = JSON.stringify(header);
+            }
+            const msg = JSON.parse(lines[1 + args.msgIdx]);
+            msg.swipe_id = args.swipeId;
+            msg.mes = msg.swipes[args.swipeId];
+            const info = Array.isArray(msg.swipe_info) ? msg.swipe_info[args.swipeId] : null;
+            if (info && typeof info === 'object' && !Array.isArray(info)) {
+                if (info.send_date != null) msg.send_date = info.send_date;
+                else delete msg.send_date;
+                if (info.gen_started != null) msg.gen_started = info.gen_started;
+                else delete msg.gen_started;
+                if (info.gen_finished != null) msg.gen_finished = info.gen_finished;
+                else delete msg.gen_finished;
+                msg.extra = info.extra && typeof info.extra === 'object' && !Array.isArray(info.extra)
+                    ? structuredClone(info.extra)
+                    : {};
+            } else {
+                delete msg.send_date;
+                delete msg.gen_started;
+                delete msg.gen_finished;
+                msg.extra = {};
+            }
+            lines[1 + args.msgIdx] = JSON.stringify(msg);
+            payloads.set(fileName, lines.join('\n'));
+            if (payloadRevisions.has(fileName)) {
+                const nextRev = payloadRevisions.get(fileName) + 1;
+                payloadRevisions.set(fileName, nextRev);
+                return { revision: nextRev };
+            }
+            return;
+        }
         case 'plugin:resources|close':
             swipeSources.delete(args.rid);
             handles.delete(args.rid);
@@ -334,7 +510,7 @@ async function reset(kind) {
         id: 'review-group', name: 'Review Group', chat_id: storedChat,
         chats: [...payloads.keys()], members: [], disabled_members: [],
     }] : []);
-    loads.length = writes.length = commitBegins.length = changed.length = errors.length = 0;
+    loads.length = writes.length = commitBegins.length = granularCalls.length = changed.length = errors.length = 0;
     stateCopies.length = 0;
     fullSaveError = undefined;
     listReads = 0;
@@ -1135,4 +1311,509 @@ test('integrity overwrite prompt aborts recovery if the active chat session chan
         releasePrompt.resolve(null);
         Popup.show.input = originalInput;
     }
+});
+
+test('C2: saveMetadata skips eager full-chat structuredClone and message edit / append / swipe / delete invoke granular chat IPC', async () => {
+    await reset('character');
+    const integrity = crypto.randomUUID();
+    const initialRecords = [
+        { user_name: 'User', character_name: 'Review', chat_metadata: { integrity } },
+        { name: 'User', is_user: true, is_system: false, mes: 'hello', send_date: '2026-01-01T12:00:00Z', extra: {} },
+        {
+            name: 'Review',
+            is_user: false,
+            is_system: false,
+            mes: 'reply-0',
+            send_date: '2026-01-01T12:00:01Z',
+            swipe_id: 0,
+            swipes: ['reply-0', 'reply-1'],
+            swipe_info: [
+                { send_date: '2026-01-01T12:00:01Z', extra: {} },
+                { send_date: '2026-01-01T12:00:02Z', extra: {} },
+            ],
+            extra: {},
+        },
+    ];
+    payloads.set('target-chat', initialRecords.map(r => JSON.stringify(r)).join('\n'));
+    payloadRevisions.set('target-chat', 1);
+    await openExplicit('target-chat');
+
+    const transport = await load('scripts/chat-payload-transport.js');
+    const target = transport.buildCharacterChatTarget({ characterName: 'Review', avatarUrl: 'Review.png', fileName: 'target-chat' });
+    expect(transport.getActiveChatRevision(target)).toBe(1);
+
+    // 1. saveMetadata uses update_chat_metadata directly with ZERO full-chat structuredClone on messages.
+    const originalStructuredClone = window.structuredClone;
+    let messageCloneCount = 0;
+    window.structuredClone = (value, options) => {
+        if (value && typeof value === 'object' && ('mes' in value || 'swipes' in value)) {
+            messageCloneCount += 1;
+        }
+        return originalStructuredClone.call(window, value, options);
+    };
+    try {
+        main.chat_metadata.variables = { phase: 'c2' };
+        await main.saveMetadata();
+    } finally {
+        window.structuredClone = originalStructuredClone;
+    }
+    expect(messageCloneCount).toBe(0);
+    expect(commitBegins.filter(e => e.kind === 'payload')).toEqual([]);
+    expect(granularCalls.at(-1)).toEqual({
+        command: 'update_chat_metadata',
+        fileName: 'target-chat',
+        expectedRevision: 1,
+        namespace: undefined,
+    });
+    expect(payloadRevisions.get('target-chat')).toBe(2);
+    expect(transport.getActiveChatRevision(target)).toBe(2);
+    expect(readHeader('target-chat').chat_metadata.variables.phase).toBe('c2');
+
+    // 2. Single-message edit invokes update_chat_message with expectedRevision=2 -> 3.
+    main.chat[0].mes = 'edited-via-c2';
+    await main.saveChatMessageUpdate(0);
+    expect(granularCalls.at(-1)).toEqual({
+        command: 'update_chat_message',
+        fileName: 'target-chat',
+        msgIdx: 0,
+        expectedRevision: 2,
+    });
+    expect(payloadRevisions.get('target-chat')).toBe(3);
+    expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('edited-via-c2');
+
+    // 3. Existing-swipe switch (swipe right on msg 1 from 0 -> 1) invokes switch_chat_swipe with expectedRevision=3 -> 4.
+    await main.swipe(null, 'right', { forceMesId: 1, forceDuration: 0 });
+    const pendingSwipe = main.flushDebouncedChatSave();
+    expect(pendingSwipe).toBeTruthy();
+    await pendingSwipe;
+    expect(granularCalls.at(-1)).toEqual({
+        command: 'switch_chat_swipe',
+        fileName: 'target-chat',
+        msgIdx: 1,
+        swipeId: 1,
+        expectedRevision: 3,
+    });
+    expect(payloadRevisions.get('target-chat')).toBe(4);
+    const persistedSwiped = JSON.parse(payloads.get('target-chat').split('\n')[2]);
+    expect(persistedSwiped.swipe_id).toBe(1);
+    expect(persistedSwiped.mes).toBe('reply-1');
+
+    // 4. Appending a single user message invokes append_chat_message with expectedRevision=4 -> 5.
+    await main.sendMessageAsUser('appended-via-c2', '');
+    expect(granularCalls.at(-1)).toEqual({
+        command: 'append_chat_message',
+        fileName: 'target-chat',
+        expectedRevision: 4,
+    });
+    expect(payloadRevisions.get('target-chat')).toBe(5);
+    expect(payloads.get('target-chat').split('\n').length).toBe(4);
+    expect(JSON.parse(payloads.get('target-chat').split('\n')[3]).mes).toBe('appended-via-c2');
+
+    // 5. Deleting a single message invokes delete_chat_messages with expectedRevision=5 -> 6.
+    await main.deleteMessage(2);
+    const pendingDelete = main.flushDebouncedChatSave();
+    expect(pendingDelete).toBeTruthy();
+    await pendingDelete;
+    expect(granularCalls.at(-1)).toEqual({
+        command: 'delete_chat_messages',
+        fileName: 'target-chat',
+        msgIndices: [2],
+        expectedRevision: 5,
+    });
+    expect(payloadRevisions.get('target-chat')).toBe(6);
+    expect(payloads.get('target-chat').split('\n').length).toBe(3);
+    expect(commitBegins.filter(e => e.kind === 'payload')).toEqual([]);
+
+    // 6. Unsupported granular command falls back cleanly to full payload commit.
+    const prevInvoke = window.__TAURI_INTERNALS__.invoke;
+    let unsupportedAttempts = 0;
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        if (command === 'update_chat_message') {
+            unsupportedAttempts += 1;
+            throw { Unsupported: 'Legacy stub without update_chat_message' };
+        }
+        return prevInvoke(command, args, options);
+    };
+    try {
+        main.chat[0].mes = 'fallback-after-unsupported';
+        await main.saveChatMessageUpdate(0);
+        expect(unsupportedAttempts).toBe(1);
+        expect(commitBegins.filter(e => e.kind === 'payload').length).toBe(1);
+        expect(payloadRevisions.get('target-chat')).toBe(7);
+        expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('fallback-after-unsupported');
+    } finally {
+        window.__TAURI_INTERNALS__.invoke = prevInvoke;
+    }
+
+    // 7. 409 Conflict on a granular op is NEVER swallowed or silently downgraded to full commit.
+    payloadRevisions.set('target-chat', 99);
+    const { Popup, POPUP_RESULT } = await load('scripts/popup.js');
+    const originalConfirm = Popup.show.confirm;
+    Popup.show.confirm = async () => POPUP_RESULT.NEGATIVE;
+    try {
+        main.chat[0].mes = 'stale-granular-edit';
+        await expect(() => main.saveChatMessageUpdate(0)).rejects.toSatisfy(error => error?.code === 'conflict' && error?.status === 409);
+        expect(commitBegins.filter(e => e.kind === 'payload').length).toBe(1);
+        expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('fallback-after-unsupported');
+    } finally {
+        Popup.show.confirm = originalConfirm;
+    }
+});
+
+test('C2: mock-tauri-host supports incremental chat, commit_settings_sections, and world_info_engine_handle CAS', async () => {
+    // 1. Settings sections: get_sillytavern_settings returns 5 section_hashes; disjoint commit succeeds and stale hash conflicts.
+    const decoder = new TextDecoder();
+    const initialBytes = await hostInvoke('get_sillytavern_settings');
+    const initialSettingsResp = JSON.parse(decoder.decode(initialBytes));
+    const rev0 = initialSettingsResp.tauritavern_settings_revision;
+    expect(Object.keys(rev0.section_hashes).sort()).toEqual(['appearance', 'core', 'layout', 'persona_state', 'presets']);
+
+    const appCommit = await hostInvoke('commit_settings_sections', {
+        request: {
+            sections: { appearance: { power_user: { theme: 'MockDark' } } },
+            expectedSectionHashes: { appearance: rev0.section_hashes.appearance },
+        },
+    });
+    const rev1 = appCommit.tauritavern_settings_revision;
+    expect(rev1.section_hashes.appearance).not.toBe(rev0.section_hashes.appearance);
+    expect(rev1.section_hashes.layout).toBe(rev0.section_hashes.layout);
+
+    await expect(hostInvoke('commit_settings_sections', {
+        request: {
+            sections: { appearance: { power_user: { theme: 'Stale' } } },
+            expectedSectionHashes: { appearance: rev0.section_hashes.appearance },
+        },
+    })).rejects.toMatchObject({ Conflict: expect.stringMatching(/appearance/) });
+
+    // 2. World info engine incremental upsert_raw_entries & delete_entries enforce expectedRevision and bump revision.
+    const openedWi = await hostInvoke('open_world_info_json', { dto: { name: 'Review lore' } });
+    expect(openedWi.revision).toBe(1);
+    await hostInvoke('plugin:resources|close', { rid: openedWi.readerId });
+
+    const upserted = await hostInvoke('world_info_engine_handle', {
+        request: {
+            action: 'upsert_raw_entries',
+            bookName: 'Review lore',
+            expectedRevision: 1,
+            entries: [{ entryKey: '1', rawEntry: { uid: 1, key: ['C2'], content: 'Incremental lore' } }],
+        },
+    });
+    expect(upserted.revision).toBe(2);
+    expect(upserted.entries).toHaveLength(1);
+
+    await expect(hostInvoke('world_info_engine_handle', {
+        request: {
+            action: 'delete_entries',
+            bookName: 'Review lore',
+            uids: [1],
+            expectedRevision: 1,
+        },
+    })).rejects.toMatchObject({ Conflict: expect.stringMatching(/revision conflict/i) });
+
+    const deletedWi = await hostInvoke('world_info_engine_handle', {
+        request: {
+            action: 'delete_entries',
+            bookName: 'Review lore',
+            uids: [1],
+            expectedRevision: 2,
+        },
+    });
+    expect(deletedWi).toEqual({ deleted: 1, revision: 3 });
+
+    // 3. Chat incremental ops on mock-tauri-host enforce expectedRevision and advance monotonic revision.
+    const chatTarget = { kind: 'character', characterId: 'Review', fileName: 'review-chat' };
+    const openedChat = await hostInvoke('open_chat_payload_jsonl', { target: chatTarget, allowNotFound: false });
+    expect(openedChat.revision).toBe(1);
+    await hostInvoke('plugin:resources|close', { rid: openedChat.readerId });
+
+    const appended = await hostInvoke('append_chat_message', {
+        target: chatTarget,
+        messageJson: JSON.stringify({
+            name: 'Review',
+            is_user: false,
+            mes: 'v0',
+            swipe_id: 0,
+            swipes: ['v0', 'v1'],
+            swipe_info: [{ extra: {} }, { extra: { swiped: true } }],
+            extra: {},
+        }),
+        expectedRevision: 1,
+    });
+    expect(appended.revision).toBe(2);
+
+    const switched = await hostInvoke('switch_chat_swipe', {
+        target: chatTarget,
+        msgIdx: 1,
+        swipeId: 1,
+        expectedRevision: 2,
+    });
+    expect(switched.revision).toBe(3);
+
+    const updated = await hostInvoke('update_chat_message', {
+        target: chatTarget,
+        msgIdx: 1,
+        messageJson: JSON.stringify({ name: 'Review', is_user: false, mes: 'v1-edited', extra: {} }),
+        expectedRevision: 3,
+    });
+    expect(updated.revision).toBe(4);
+
+    const metaUpdated = await hostInvoke('update_chat_metadata', {
+        target: chatTarget,
+        metadataJson: JSON.stringify({ integrity: 'review-integrity', variables: { ok: true } }),
+        expectedRevision: 4,
+    });
+    expect(metaUpdated.revision).toBe(5);
+
+    await expect(hostInvoke('delete_chat_messages', {
+        target: chatTarget,
+        msgIndices: [1],
+        expectedRevision: 4,
+    })).rejects.toMatchObject({ Conflict: expect.stringMatching(/revision conflict/i) });
+
+    const deletedChatMsg = await hostInvoke('delete_chat_messages', {
+        target: chatTarget,
+        msgIndices: [1],
+        expectedRevision: 5,
+    });
+    expect(deletedChatMsg.revision).toBe(6);
+
+    // 4. C2-R1-02 (mock-tauri-host): all 5 granular chat commands reject missing, null, 0, and -1 expectedRevision with zero mutation.
+    const beforeInvalidOpen = await hostInvoke('open_chat_payload_jsonl', { target: chatTarget, allowNotFound: false });
+    expect(beforeInvalidOpen.revision).toBe(6);
+    await hostInvoke('plugin:resources|close', { rid: beforeInvalidOpen.readerId });
+    for (const badRev of [undefined, null, 0, -1]) {
+        const revField = badRev === undefined ? {} : { expectedRevision: badRev };
+        await expect(hostInvoke('append_chat_message', {
+            target: chatTarget,
+            messageJson: JSON.stringify({ name: 'Review', is_user: false, mes: 'clobber' }),
+            ...revField,
+        })).rejects.toMatchObject({ BadRequest: expect.stringMatching(/expectedRevision/i) });
+        await expect(hostInvoke('update_chat_message', {
+            target: chatTarget,
+            msgIdx: 0,
+            messageJson: JSON.stringify({ name: 'Review', is_user: false, mes: 'clobber' }),
+            ...revField,
+        })).rejects.toMatchObject({ BadRequest: expect.stringMatching(/expectedRevision/i) });
+        await expect(hostInvoke('delete_chat_messages', {
+            target: chatTarget,
+            msgIndices: [0],
+            ...revField,
+        })).rejects.toMatchObject({ BadRequest: expect.stringMatching(/expectedRevision/i) });
+        await expect(hostInvoke('switch_chat_swipe', {
+            target: chatTarget,
+            msgIdx: 0,
+            swipeId: 0,
+            ...revField,
+        })).rejects.toMatchObject({ BadRequest: expect.stringMatching(/expectedRevision/i) });
+        await expect(hostInvoke('update_chat_metadata', {
+            target: chatTarget,
+            metadataJson: JSON.stringify({ integrity: 'review-integrity', clobber: true }),
+            ...revField,
+        })).rejects.toMatchObject({ BadRequest: expect.stringMatching(/expectedRevision/i) });
+    }
+    const afterInvalidOpen = await hostInvoke('open_chat_payload_jsonl', { target: chatTarget, allowNotFound: false });
+    expect(afterInvalidOpen.revision).toBe(6);
+    await hostInvoke('plugin:resources|close', { rid: afterInvalidOpen.readerId });
+});
+
+test('C2-R1-03 & C2-R1-04: in-place chat_metadata mutations persist atomically via granular IPC and pure message saves preserve metadata failure state', async () => {
+    await reset('character');
+    const integrity = crypto.randomUUID();
+    const initialRecords = [
+        { user_name: 'User', character_name: 'Review', chat_metadata: { integrity } },
+        { name: 'User', is_user: true, is_system: false, mes: 'msg-0', send_date: '2026-01-01T12:00:00Z', extra: {} },
+        { name: 'Review', is_user: false, is_system: false, mes: 'msg-1', send_date: '2026-01-01T12:00:01Z', extra: {} },
+    ];
+    payloads.set('meta-track-chat', initialRecords.map(r => JSON.stringify(r)).join('\n'));
+    payloadRevisions.set('meta-track-chat', 1);
+    await openExplicit('meta-track-chat');
+
+    // C2-R1-03 part 1: In-place chat_metadata mutation during message edit (e.g. tainted = true)
+    // is detected via content fingerprint and persisted atomically with update_chat_message.
+    expect(main.chat_metadata.tainted).toBeUndefined();
+    main.chat[0].mes = 'msg-0-edited';
+    main.chat_metadata.tainted = true;
+    main.chat_metadata.syncTag = 'from-edit';
+    await main.saveChatMessageUpdate(0);
+    expect(commitBegins.filter(e => e.kind === 'payload')).toEqual([]);
+    expect(granularCalls.at(-1).command).toBe('update_chat_message');
+    expect(readHeader('meta-track-chat').chat_metadata.tainted).toBe(true);
+    expect(readHeader('meta-track-chat').chat_metadata.syncTag).toBe('from-edit');
+
+    // Immediately reload and verify persisted metadata survived 100%.
+    await openExplicit('meta-track-chat');
+    expect(main.chat[0].mes).toBe('msg-0-edited');
+    expect(main.chat_metadata.tainted).toBe(true);
+    expect(main.chat_metadata.syncTag).toBe('from-edit');
+
+    // C2-R1-03 part 2: Deleting a message after another in-place metadata change persists atomically
+    // and survives immediate reload.
+    main.chat_metadata.deletedTag = 'from-delete';
+    await main.deleteMessage(1);
+    const pendingDel = main.flushDebouncedChatSave();
+    expect(pendingDel).toBeTruthy();
+    await pendingDel;
+    expect(granularCalls.at(-1).command).toBe('delete_chat_messages');
+    expect(readHeader('meta-track-chat').chat_metadata.tainted).toBe(true);
+    expect(readHeader('meta-track-chat').chat_metadata.deletedTag).toBe('from-delete');
+
+    await openExplicit('meta-track-chat');
+    expect(main.chat.length).toBe(1);
+    expect(main.chat_metadata.tainted).toBe(true);
+    expect(main.chat_metadata.deletedTag).toBe('from-delete');
+
+    // C2-R1-04: After saveMetadata fails, a subsequent PURE message granular save (no metadata change)
+    // succeeds WITHOUT clearing the tracked metadata failure in failedChatSavesByScope.
+    const prevInvoke = window.__TAURI_INTERNALS__.invoke;
+    const seenArgs = [];
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+        seenArgs.push({ command, args });
+        if (command === 'update_chat_metadata') {
+            throw { InternalServerError: 'Injected metadata write failure C2-R1-04' };
+        }
+        return prevInvoke(command, args, options);
+    };
+    try {
+        await expect(() => main.saveMetadata()).rejects.toThrow(/Injected metadata write failure C2-R1-04/);
+
+        // Pure message edit (chat_metadata unchanged relative to baseline -> omits metadataJson, scope='message').
+        main.chat[0].mes = 'msg-0-pure-edit';
+        await main.saveChatMessageUpdate(0);
+        const lastUpdateCall = seenArgs.findLast(c => c.command === 'update_chat_message');
+        expect(lastUpdateCall).toBeTruthy();
+        expect('metadataJson' in lastUpdateCall.args).toBe(false);
+        expect(JSON.parse(payloads.get('meta-track-chat').split('\n')[1]).mes).toBe('msg-0-pure-edit');
+    } finally {
+        window.__TAURI_INTERNALS__.invoke = prevInvoke;
+    }
+
+    // Flushing pending/failed saves MUST still surface the preserved metadata failure!
+    await expect(() => main.flushAllPendingChatSaves()).rejects.toThrow(/Injected metadata write failure C2-R1-04/);
+});
+
+test('C2-R1-12: switch_chat_swipe clears send_date identically across frontend, mock host, and reload when missing or null', async () => {
+    await reset('character');
+    const integrity = crypto.randomUUID();
+    const initialRecords = [
+        { user_name: 'User', character_name: 'Review', chat_metadata: { integrity } },
+        {
+            name: 'Review',
+            is_user: false,
+            is_system: false,
+            mes: 'no-info-0',
+            send_date: '2026-01-01T10:00:00Z',
+            swipe_id: 0,
+            swipes: ['no-info-0', 'no-info-1'],
+            extra: {},
+        },
+        {
+            name: 'Review',
+            is_user: false,
+            is_system: false,
+            mes: 'with-info-0',
+            send_date: '2026-01-02T10:00:00Z',
+            gen_started: '2026-01-02T09:59:50Z',
+            gen_finished: '2026-01-02T10:00:00Z',
+            swipe_id: 0,
+            swipes: ['with-info-0', 'missing-send-date', 'null-send-date', 'valid-send-date'],
+            swipe_info: [
+                { send_date: '2026-01-02T10:00:00Z', gen_started: '2026-01-02T09:59:50Z', gen_finished: '2026-01-02T10:00:00Z', extra: { tag: 0 } },
+                { extra: { tag: 1 } },
+                { send_date: null, gen_started: null, gen_finished: null, extra: { tag: 2 } },
+                { send_date: '2026-01-05T10:00:00Z', extra: { tag: 3 } },
+            ],
+            extra: { tag: 0 },
+        },
+    ];
+    payloads.set('swipe-date-chat', initialRecords.map(r => JSON.stringify(r)).join('\n'));
+    payloadRevisions.set('swipe-date-chat', 1);
+    await openExplicit('swipe-date-chat');
+
+    // Case 1: Message without swipe_info -> switching swipe 0 -> 1 drops send_date everywhere.
+    await main.swipe(null, 'right', { forceMesId: 0, forceDuration: 0, source: 'swipe_picker' });
+    await main.flushDebouncedChatSave();
+    expect(main.chat[0].mes).toBe('no-info-1');
+    expect(main.chat[0].send_date).toBeUndefined();
+    expect(Object.hasOwn(main.chat[0], 'send_date')).toBe(false);
+    const persisted0 = JSON.parse(payloads.get('swipe-date-chat').split('\n')[1]);
+    expect(Object.hasOwn(persisted0, 'send_date')).toBe(false);
+
+    // Case 2: swipe_info exists without send_date -> drops send_date/gen_started/gen_finished.
+    await main.swipe(null, 'right', { forceMesId: 1, forceDuration: 0 });
+    await main.flushDebouncedChatSave();
+    expect(main.chat[1].mes).toBe('missing-send-date');
+    expect(main.chat[1].send_date).toBeUndefined();
+    expect(Object.hasOwn(main.chat[1], 'send_date')).toBe(false);
+    expect(Object.hasOwn(main.chat[1], 'gen_started')).toBe(false);
+    expect(Object.hasOwn(main.chat[1], 'gen_finished')).toBe(false);
+    const persisted1 = JSON.parse(payloads.get('swipe-date-chat').split('\n')[2]);
+    expect(Object.hasOwn(persisted1, 'send_date')).toBe(false);
+    expect(Object.hasOwn(persisted1, 'gen_started')).toBe(false);
+    expect(Object.hasOwn(persisted1, 'gen_finished')).toBe(false);
+
+    // Case 3: swipe_info has send_date: null -> drops send_date identically.
+    await main.swipe(null, 'right', { forceMesId: 1, forceDuration: 0 });
+    await main.flushDebouncedChatSave();
+    expect(main.chat[1].mes).toBe('null-send-date');
+    expect(main.chat[1].send_date).toBeUndefined();
+    expect(Object.hasOwn(main.chat[1], 'send_date')).toBe(false);
+    const persisted2 = JSON.parse(payloads.get('swipe-date-chat').split('\n')[2]);
+    expect(Object.hasOwn(persisted2, 'send_date')).toBe(false);
+
+    // Reload and verify 100% parity with live state.
+    await openExplicit('swipe-date-chat');
+    expect(main.chat[0].mes).toBe('no-info-1');
+    expect(main.chat[0].send_date).toBeUndefined();
+    expect(main.chat[1].mes).toBe('null-send-date');
+    expect(main.chat[1].send_date).toBeUndefined();
+    expect(main.chat[1].extra).toEqual({ tag: 2 });
+
+    // Also verify mock-tauri-host directly for missing/null send_date projection parity.
+    const hostTarget = { kind: 'character', characterId: 'Review', fileName: 'review-chat' };
+    const openedHost = await hostInvoke('open_chat_payload_jsonl', { target: hostTarget, allowNotFound: false });
+    await hostInvoke('plugin:resources|close', { rid: openedHost.readerId });
+    const added = await hostInvoke('append_chat_message', {
+        target: hostTarget,
+        messageJson: JSON.stringify({
+            name: 'Review',
+            is_user: false,
+            mes: 'host-s0',
+            send_date: '2026-03-01',
+            swipe_id: 0,
+            swipes: ['host-s0', 'host-s1-no-date', 'host-s2-null-date'],
+            swipe_info: [{ send_date: '2026-03-01', extra: {} }, { extra: {} }, { send_date: null, extra: {} }],
+            extra: {},
+        }),
+        expectedRevision: openedHost.revision,
+    });
+    const sw1 = await hostInvoke('switch_chat_swipe', {
+        target: hostTarget,
+        msgIdx: 1,
+        swipeId: 1,
+        expectedRevision: added.revision,
+    });
+    const readHostLines = async () => {
+        const opened = await hostInvoke('open_chat_payload_jsonl', { target: hostTarget, allowNotFound: false });
+        const chunks = [];
+        while (true) {
+            const chunk = await hostInvoke('read_bytes', { rid: opened.readerId, maxBytes: 65536 });
+            if (!chunk || chunk.byteLength === 0) break;
+            chunks.push(new Uint8Array(chunk));
+        }
+        await hostInvoke('plugin:resources|close', { rid: opened.readerId });
+        return decodeFrames(chunks).split('\n').filter(Boolean).map(line => JSON.parse(line));
+    };
+    const hostAfter1 = await readHostLines();
+    expect(hostAfter1[2].mes).toBe('host-s1-no-date');
+    expect(Object.hasOwn(hostAfter1[2], 'send_date')).toBe(false);
+
+    await hostInvoke('switch_chat_swipe', {
+        target: hostTarget,
+        msgIdx: 1,
+        swipeId: 2,
+        expectedRevision: sw1.revision,
+    });
+    const hostAfter2 = await readHostLines();
+    expect(hostAfter2[2].mes).toBe('host-s2-null-date');
+    expect(Object.hasOwn(hostAfter2[2], 'send_date')).toBe(false);
 });

@@ -11,6 +11,7 @@ use tt_domain::models::settings::{ChatBackupSettings, SettingsSnapshot, TauriTav
 
 pub struct SettingsCommitResult {
     pub revision: UserSettingsRevision,
+    pub section_hashes: BTreeMap<String, String>,
     pub personas: Personas,
 }
 
@@ -18,6 +19,7 @@ pub struct SettingsCommitResult {
 pub struct StoredUserSettings {
     pub settings: JsonDocument,
     pub revision: UserSettingsRevision,
+    pub section_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -85,6 +87,51 @@ pub trait SettingsRepository: Send + Sync {
         expected_size: u64,
     ) -> Result<SettingsCommitResult, DomainError>;
     async fn abort_commit(&self, session_id: &str) -> Result<(), DomainError>;
+
+    /// Atomically persists a subset of user settings sections, validating optimistic-lock hashes
+    /// only for the submitted sections so concurrent edits to disjoint sections never conflict.
+    async fn commit_sections(
+        &self,
+        _sections: BTreeMap<String, JsonDocument>,
+        _expected_section_hashes: BTreeMap<String, String>,
+    ) -> Result<SettingsCommitResult, DomainError> {
+        Err(DomainError::InternalError(
+            "commit_sections is not supported by this SettingsRepository".to_string(),
+        ))
+    }
+
+    /// Reads the authoritative decoupled global variables map without acquiring a write lock or
+    /// merging unrelated settings sections.
+    async fn load_global_variables(
+        &self,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, DomainError> {
+        let stored = self.load_user_settings().await?;
+        stored
+            .settings
+            .get(&["extension_settings", "variables", "global"])
+            .map_err(|e| DomainError::InvalidData(format!("Invalid global variables: {e}")))
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Reads the authoritative decoupled global variables map together with the current settings
+    /// revision from a single consistent snapshot.
+    async fn load_global_variables_and_revision(
+        &self,
+    ) -> Result<
+        (
+            serde_json::Map<String, serde_json::Value>,
+            UserSettingsRevision,
+        ),
+        DomainError,
+    > {
+        let stored = self.load_user_settings().await?;
+        let vars = stored
+            .settings
+            .get(&["extension_settings", "variables", "global"])
+            .map_err(|e| DomainError::InvalidData(format!("Invalid global variables: {e}")))?
+            .unwrap_or_default();
+        Ok((vars, stored.revision))
+    }
 
     async fn create_snapshot(&self, settings: JsonDocument) -> Result<String, DomainError>;
     async fn get_snapshots(&self) -> Result<Vec<SettingsSnapshot>, DomainError>;

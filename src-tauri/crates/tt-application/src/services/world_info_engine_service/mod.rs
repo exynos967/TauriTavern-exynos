@@ -18,6 +18,7 @@ use tt_ports::repositories::vector_repository::VectorRepository;
 use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
 pub use helpers::{build_l0_catalog, parse_worldinfo_ref};
+pub use tt_ports::repositories::world_info_repository::RawWorldEntryInput;
 pub use types::{
     InjectedWorldEntry, L0_CATALOG_HARD_TOKEN_CAP, L0_DIRECT_ENTRY_LIMIT, MAX_CATALOG_PAGE_LIMIT,
     MAX_SEARCH_TOP_K, MAX_WORLDINFO_ENTRIES_PER_READ, MAX_WORLDINFO_ENTRY_READ_CHARS,

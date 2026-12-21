@@ -9,7 +9,10 @@ import { registerLifecycleFlushHandler } from '../tauri/main/services/lifecycle/
 import {
     commitWorldInfoText,
     deleteWorldInfoByName,
+    deleteWorldInfoEntries,
+    isUnsupportedCommandError,
     readWorldInfoDocument,
+    upsertWorldInfoRawEntries,
 } from '../tauri/main/services/world-info/world-info-ipc.js';
 import {
     clearTrackedWorldInfoRevision,
@@ -21,8 +24,11 @@ export const WORLD_INFO_CONFLICT_CODE = 'world_info_conflict';
 
 /** Working documents, including edits awaiting persistence. API reads still read disk. */
 export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: false });
+/** Last loaded or persisted full-document baseline per book, isolating incremental fallback commits. */
+const committedDocs = new Map();
 const reads = new Map();
-const dirty = new Map();
+/** Per-book FIFO queue of pending (and currently in-flight at head) save mutations. */
+const pendingQueues = new Map();
 /**
  * Books paused due to optimistic-locking 409 Conflict.
  * Automatic debounced saves are halted for entries in this map until the user
@@ -36,8 +42,72 @@ function getConflictListeners() {
     return (conflictListeners ??= new Set());
 }
 let revision = 0;
+let queueSequence = 0;
 // Serialize document writes and deletes.
 let writes = Promise.resolve();
+
+function getPendingQueue(name) {
+    return pendingQueues.get(name);
+}
+
+function getHeadPending(name) {
+    const queue = pendingQueues.get(name);
+    return queue && queue.length > 0 ? queue[0] : undefined;
+}
+
+function getTailPending(name) {
+    const queue = pendingQueues.get(name);
+    return queue && queue.length > 0 ? queue[queue.length - 1] : undefined;
+}
+
+function getLatestNonForcePending(name) {
+    const queue = pendingQueues.get(name);
+    if (!queue) return undefined;
+    for (let i = queue.length - 1; i >= 0; i--) {
+        if (!queue[i].force) return queue[i];
+    }
+    return undefined;
+}
+
+function enqueuePendingEntry(name, entry) {
+    let queue = pendingQueues.get(name);
+    if (!queue) {
+        queue = [];
+        pendingQueues.set(name, queue);
+    }
+    queue.push(entry);
+}
+
+function removePendingEntry(name, targetEntry) {
+    const queue = pendingQueues.get(name);
+    if (!queue) return;
+    const index = queue.indexOf(targetEntry);
+    if (index >= 0) {
+        queue.splice(index, 1);
+    }
+    if (queue.length === 0) {
+        pendingQueues.delete(name);
+    }
+}
+
+function dropNonForcePendingEntries(name, { preserveInFlight = false } = {}) {
+    const queue = pendingQueues.get(name);
+    if (!queue) return;
+    const retained = queue.filter((item) => item.force || (preserveInFlight && item.inFlight));
+    if (retained.length === 0) {
+        pendingQueues.delete(name);
+    } else if (retained.length !== queue.length) {
+        pendingQueues.set(name, retained);
+    }
+}
+
+function freezePendingSnapshot(entry) {
+    if (!entry || entry.snapshotFrozen) return;
+    if (entry.data !== undefined) {
+        entry.data = structuredClone(entry.data);
+    }
+    entry.snapshotFrozen = true;
+}
 
 const PASSIVE_CONFLICT_FLUSH_REASONS = new Set([
     'worldinfo_debounced_save',
@@ -157,7 +227,10 @@ export async function loadWorldInfo(name) {
         } catch (error) {
             throw worldInfoOperationError(error, name, 'read');
         }
-        if (reads.get(name) === pending) worldInfoCache.set(name, data);
+        if (reads.get(name) === pending) {
+            worldInfoCache.set(name, data);
+            committedDocs.set(name, structuredClone(data));
+        }
         return data;
     })();
     reads.set(name, pending);
@@ -182,9 +255,9 @@ export async function prefetchWorldInfos(names) {
 }
 
 function resolveLatestLocalDataForConflict(name, entry) {
-    const latestDirty = dirty.get(name);
-    if (latestDirty && latestDirty.revision > entry.revision && latestDirty.data !== undefined) {
-        return structuredClone(latestDirty.data);
+    const latestPending = getTailPending(name);
+    if (latestPending && latestPending.revision > entry.revision && latestPending.data !== undefined) {
+        return structuredClone(latestPending.data);
     }
     if (worldInfoCache.has(name)) {
         const cached = worldInfoCache.get(name);
@@ -195,37 +268,383 @@ function resolveLatestLocalDataForConflict(name, entry) {
     return entry.data !== undefined ? structuredClone(entry.data) : undefined;
 }
 
-async function persist(name, entry) {
-    // Capture once, when this operation starts, before transport can yield.
-    const body = JSON.stringify({ name, data: entry.data });
-    const expectedRevision = resolveExpectedRevisionForEntry(name, entry);
-    let result;
-    try {
-        result = await commitWorldInfoText(
+function normalizeOriginalEntryUid(uid) {
+    if (uid === undefined || uid === null) return null;
+    const key = String(uid).trim();
+    return key === '' ? null : key;
+}
+
+function matchesOriginalWorldEntry(entry, targetKey) {
+    if (!entry || typeof entry !== 'object') return false;
+    const rawId = entry.uid ?? entry.id;
+    return rawId !== undefined && rawId !== null && String(rawId).trim() === targetKey;
+}
+
+function findOriginalWorldEntryObjectKey(entries, targetKey) {
+    if (Object.hasOwn(entries, targetKey)) {
+        return targetKey;
+    }
+    for (const [entryKey, entry] of Object.entries(entries)) {
+        if (matchesOriginalWorldEntry(entry, targetKey)) {
+            return entryKey;
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Looks up the mutable entry inside `data.originalData.entries` matching `uid`,
+ * supporting plain-object maps (`{ "17": {...} }`) as well as arrays with numeric/string
+ * `uid` or `id` fields (`[{ uid: 17 }]`, `[{ uid: "17" }]`, `[{ id: 17 }]`, `[{ id: "17" }]`).
+ */
+export function getOriginalWorldEntry(data, uid) {
+    const targetKey = normalizeOriginalEntryUid(uid);
+    const entries = data?.originalData?.entries;
+    if (targetKey === null || !entries || typeof entries !== 'object') {
+        return undefined;
+    }
+    if (Array.isArray(entries)) {
+        return entries.find((entry) => matchesOriginalWorldEntry(entry, targetKey));
+    }
+    const key = findOriginalWorldEntryObjectKey(entries, targetKey);
+    if (key === undefined) return undefined;
+    const match = entries[key];
+    return (match && typeof match === 'object') ? match : undefined;
+}
+
+/**
+ * Deletes every entry inside `data.originalData.entries` matching `uid`,
+ * consistently handling both plain-object maps and array representations.
+ */
+export function deleteOriginalWorldEntry(data, uid) {
+    const targetKey = normalizeOriginalEntryUid(uid);
+    const entries = data?.originalData?.entries;
+    if (targetKey === null || !entries || typeof entries !== 'object') {
+        return;
+    }
+    if (Array.isArray(entries)) {
+        for (let i = entries.length - 1; i >= 0; i--) {
+            if (matchesOriginalWorldEntry(entries[i], targetKey)) {
+                entries.splice(i, 1);
+            }
+        }
+        return;
+    }
+    if (Object.hasOwn(entries, targetKey)) {
+        delete entries[targetKey];
+    }
+    for (const [entryKey, entry] of Object.entries(entries)) {
+        if (matchesOriginalWorldEntry(entry, targetKey)) {
+            delete entries[entryKey];
+        }
+    }
+}
+
+function extractOriginalDataEntries(data, entryKeys) {
+    const origEntries = data?.originalData?.entries;
+    if (!origEntries || typeof origEntries !== 'object') {
+        return undefined;
+    }
+    const patch = {};
+    let count = 0;
+    if (Array.isArray(origEntries)) {
+        for (const key of entryKeys) {
+            const normalizedKey = normalizeOriginalEntryUid(key);
+            const rawUid = normalizeOriginalEntryUid(data.entries?.[key]?.uid);
+            const match = origEntries.find((item) => (
+                (normalizedKey !== null && matchesOriginalWorldEntry(item, normalizedKey))
+                || (rawUid !== null && rawUid !== normalizedKey && matchesOriginalWorldEntry(item, rawUid))
+            ));
+            if (match !== undefined) {
+                patch[key] = structuredClone(match);
+                count++;
+            }
+        }
+    } else {
+        for (const key of entryKeys) {
+            const normalizedKey = normalizeOriginalEntryUid(key);
+            const rawUid = normalizeOriginalEntryUid(data.entries?.[key]?.uid);
+            let matchedKey = Object.hasOwn(origEntries, key) ? key : undefined;
+            if (matchedKey === undefined && normalizedKey !== null) {
+                matchedKey = findOriginalWorldEntryObjectKey(origEntries, normalizedKey);
+            }
+            if (matchedKey === undefined && rawUid !== null && rawUid !== normalizedKey) {
+                matchedKey = findOriginalWorldEntryObjectKey(origEntries, rawUid);
+            }
+            if (matchedKey !== undefined) {
+                const candidate = origEntries[matchedKey];
+                if (candidate && typeof candidate === 'object') {
+                    patch[matchedKey] = structuredClone(candidate);
+                    count++;
+                }
+            }
+        }
+    }
+    return count > 0 ? patch : undefined;
+}
+
+function captureIncrementalEntrySnapshots(entry, data, upsertKeys) {
+    if (!entry || entry.mode !== 'incremental') return;
+    entry.upsertSnapshots ??= new Map();
+    entry.originalDataSnapshots ??= new Map();
+    const entriesMap = data?.entries;
+    for (const key of upsertKeys ?? []) {
+        if (entriesMap && Object.hasOwn(entriesMap, key) && entriesMap[key] && typeof entriesMap[key] === 'object') {
+            entry.upsertSnapshots.set(key, structuredClone(entriesMap[key]));
+            const origPatch = extractOriginalDataEntries(data, [key]);
+            if (origPatch) {
+                const [patchKey] = Object.keys(origPatch);
+                entry.originalDataSnapshots.set(key, patchKey !== undefined
+                    ? { patchKey, value: structuredClone(origPatch[patchKey]) }
+                    : null);
+            } else {
+                entry.originalDataSnapshots.set(key, null);
+            }
+        }
+    }
+}
+
+function buildIncrementalPlan(entry) {
+    const deleteUids = [...entry.deleteUids.values()];
+    const rawEntries = [];
+    const entriesMap = entry.data?.entries;
+    const originalDataPatch = {};
+    let originalDataCount = 0;
+    const fallbackOriginalKeys = [];
+    for (const key of entry.upsertKeys) {
+        const snap = entry.upsertSnapshots?.get(key);
+        const source = snap !== undefined
+            ? snap
+            : (entriesMap && Object.hasOwn(entriesMap, key) ? entriesMap[key] : undefined);
+        if (!source || typeof source !== 'object') {
+            return null;
+        }
+        rawEntries.push({
+            entryKey: key,
+            rawEntry: structuredClone(source),
+        });
+        if (entry.originalDataSnapshots?.has(key)) {
+            const origSnap = entry.originalDataSnapshots.get(key);
+            if (origSnap && origSnap.patchKey !== undefined) {
+                originalDataPatch[origSnap.patchKey] = structuredClone(origSnap.value);
+                originalDataCount++;
+            }
+        } else {
+            fallbackOriginalKeys.push(key);
+        }
+    }
+    if (deleteUids.length === 0 && rawEntries.length === 0) {
+        return null;
+    }
+    if (fallbackOriginalKeys.length > 0) {
+        const fallbackPatch = extractOriginalDataEntries(entry.data, fallbackOriginalKeys);
+        if (fallbackPatch) {
+            for (const [patchKey, value] of Object.entries(fallbackPatch)) {
+                originalDataPatch[patchKey] = value;
+                originalDataCount++;
+            }
+        }
+    }
+    return {
+        deleteUids,
+        syncOriginalData: Boolean(entry.syncOriginalDataOnDelete),
+        rawEntries,
+        originalDataEntries: originalDataCount > 0 ? originalDataPatch : undefined,
+    };
+}
+
+function mergeFailedEntryIntoPending(failedEntry, pendingEntry, { deleteCompleted = false } = {}) {
+    if (pendingEntry.mode === 'full') return;
+    if (failedEntry.mode === 'full') {
+        pendingEntry.mode = 'full';
+        pendingEntry.upsertKeys.clear();
+        pendingEntry.deleteUids.clear();
+        pendingEntry.upsertSnapshots?.clear();
+        pendingEntry.originalDataSnapshots?.clear();
+        pendingEntry.syncOriginalDataOnDelete = false;
+        return;
+    }
+    if (!deleteCompleted) {
+        for (const [key, uid] of failedEntry.deleteUids) {
+            if (!pendingEntry.upsertKeys.has(key)) {
+                pendingEntry.deleteUids.set(key, uid);
+            }
+        }
+        if (failedEntry.syncOriginalDataOnDelete) {
+            pendingEntry.syncOriginalDataOnDelete = true;
+        }
+    }
+    pendingEntry.upsertSnapshots ??= new Map();
+    pendingEntry.originalDataSnapshots ??= new Map();
+    if (!pendingEntry.fallbackBaseData && failedEntry.fallbackBaseData) {
+        pendingEntry.fallbackBaseData = structuredClone(failedEntry.fallbackBaseData);
+    }
+    for (const key of failedEntry.upsertKeys) {
+        if (!pendingEntry.deleteUids.has(key)) {
+            const alreadyInPending = pendingEntry.upsertKeys.has(key);
+            pendingEntry.upsertKeys.add(key);
+            if (!alreadyInPending) {
+                if (failedEntry.upsertSnapshots?.has(key)) {
+                    pendingEntry.upsertSnapshots.set(key, structuredClone(failedEntry.upsertSnapshots.get(key)));
+                }
+                if (failedEntry.originalDataSnapshots?.has(key)) {
+                    const origSnap = failedEntry.originalDataSnapshots.get(key);
+                    pendingEntry.originalDataSnapshots.set(key, origSnap ? structuredClone(origSnap) : null);
+                }
+            }
+        }
+    }
+}
+
+function materializeFullDataForFallback(name, entry) {
+    if (entry.mode !== 'incremental') {
+        return entry.data;
+    }
+    // Always reconstruct incremental fallback payloads from the last committed baseline
+    // (when known) plus this entry's enqueue-time snapshots, never trusting `entry.data`
+    // after `snapshotFrozen` because a later incompatible edit may have mutated the shared
+    // document before `freezePendingSnapshot` ran.
+    const base = committedDocs.has(name)
+        ? structuredClone(committedDocs.get(name))
+        : structuredClone(entry.fallbackBaseData ?? entry.data);
+    base.entries ??= {};
+    for (const [key, uid] of entry.deleteUids) {
+        delete base.entries[key];
+        if (entry.syncOriginalDataOnDelete) {
+            deleteOriginalWorldEntry(base, uid);
+        }
+    }
+    for (const [key, snap] of entry.upsertSnapshots ?? []) {
+        base.entries[key] = structuredClone(snap);
+        const origSnap = entry.originalDataSnapshots?.get(key);
+        if (origSnap && base.originalData?.entries) {
+            const origEntries = base.originalData.entries;
+            if (Array.isArray(origEntries)) {
+                const targetKey = normalizeOriginalEntryUid(origSnap.patchKey);
+                const idx = targetKey !== null
+                    ? origEntries.findIndex((item) => matchesOriginalWorldEntry(item, targetKey))
+                    : -1;
+                if (idx >= 0) origEntries[idx] = structuredClone(origSnap.value);
+                else origEntries.push(structuredClone(origSnap.value));
+            } else if (typeof origEntries === 'object') {
+                origEntries[origSnap.patchKey] = structuredClone(origSnap.value);
+            }
+        }
+    }
+    return base;
+}
+
+async function executeIncrementalPlan(name, entry, plan, progress) {
+    let latestResult = undefined;
+
+    const fallbackToFullCommit = async () => {
+        const body = JSON.stringify({ name, data: materializeFullDataForFallback(name, entry) });
+        return commitWorldInfoText(
             invoke,
             body,
-            expectedRevision === undefined ? undefined : { expectedRevision },
+            progress.currentExpectedRevision === undefined
+                ? undefined
+                : { expectedRevision: progress.currentExpectedRevision },
         );
+    };
+
+    if (plan.deleteUids.length > 0) {
+        try {
+            latestResult = await deleteWorldInfoEntries(invoke, name, plan.deleteUids, {
+                expectedRevision: progress.currentExpectedRevision,
+                syncOriginalData: plan.syncOriginalData,
+            });
+        } catch (error) {
+            if (isUnsupportedCommandError(error)) {
+                return fallbackToFullCommit();
+            }
+            throw error;
+        }
+        progress.deleteCompleted = true;
+        const baseline = committedDocs.get(name);
+        if (baseline) {
+            baseline.entries ??= {};
+            for (const uid of plan.deleteUids) {
+                delete baseline.entries[String(uid)];
+                if (plan.syncOriginalData) {
+                    deleteOriginalWorldEntry(baseline, uid);
+                }
+            }
+        }
+        if (Number.isSafeInteger(latestResult?.revision)) {
+            recordWorldInfoRevision(name, latestResult.revision);
+            progress.currentExpectedRevision = latestResult.revision;
+        } else {
+            clearTrackedWorldInfoRevision(name);
+            progress.currentExpectedRevision = undefined;
+        }
+    }
+
+    if (plan.rawEntries.length > 0) {
+        try {
+            latestResult = await upsertWorldInfoRawEntries(invoke, name, plan.rawEntries, {
+                expectedRevision: progress.currentExpectedRevision,
+                originalDataEntries: plan.originalDataEntries,
+            });
+        } catch (error) {
+            if (isUnsupportedCommandError(error)) {
+                return fallbackToFullCommit();
+            }
+            throw error;
+        }
+    }
+
+    return latestResult;
+}
+
+async function persist(name, entry) {
+    entry.inFlight = true;
+    // Capture once, when this operation starts, before transport can yield.
+    const expectedRevision = resolveExpectedRevisionForEntry(name, entry);
+    const incrementalPlan = (!entry.force && entry.mode === 'incremental')
+        ? buildIncrementalPlan(entry)
+        : null;
+    const fullBody = incrementalPlan === null ? JSON.stringify({ name, data: entry.data }) : null;
+    const progress = {
+        deleteCompleted: false,
+        currentExpectedRevision: expectedRevision,
+    };
+    let result;
+    try {
+        if (incrementalPlan !== null) {
+            result = await executeIncrementalPlan(name, entry, incrementalPlan, progress);
+        } else {
+            result = await commitWorldInfoText(
+                invoke,
+                fullBody,
+                expectedRevision === undefined ? undefined : { expectedRevision },
+            );
+        }
     } catch (error) {
+        entry.inFlight = false;
         const wrapped = worldInfoOperationError(error, name, 'save');
         if (isWorldInfoConflictError(wrapped)) {
             // Preserve any newer in-flight edit (including via a different object reference)
-            // before parking the conflict and removing absorbed non-force dirty entries.
-            const latestDirty = dirty.get(name);
+            // before parking the conflict and removing absorbed non-force pending entries.
             const latestLocalData = resolveLatestLocalDataForConflict(name, entry);
-            if (latestDirty && !latestDirty.force) {
-                dirty.delete(name);
+            const queue = getPendingQueue(name);
+            const trailingForceEntries = queue
+                ? queue.filter((item) => item.force && item.revision > entry.revision)
+                : [];
+            dropNonForcePendingEntries(name);
+            if (entry.force) {
+                removePendingEntry(name, entry);
             }
             const existingConflict = conflictedBooks.get(name);
             const nextLocalVersion = (existingConflict?.localVersion ?? 0) + 1;
-            if (latestDirty && latestDirty.force && latestDirty.revision > entry.revision) {
-                latestDirty.capturedConflictVersion = nextLocalVersion;
+            for (const forceItem of trailingForceEntries) {
+                forceItem.capturedConflictVersion = nextLocalVersion;
             }
             const conflictRecord = {
                 name,
                 operation: 'save',
                 detectedAt: Date.now(),
-                expectedRevision,
+                expectedRevision: progress.currentExpectedRevision,
                 localData: latestLocalData,
                 localVersion: nextLocalVersion,
                 error: wrapped,
@@ -233,16 +652,52 @@ async function persist(name, entry) {
             };
             conflictedBooks.set(name, conflictRecord);
             notifyWorldInfoConflict(conflictRecord, { phase: 'detected', reason: 'conflict' });
-        } else if (entry.force && conflictedBooks.has(name) && dirty.get(name)?.revision === entry.revision) {
-            dirty.delete(name);
+        } else if (entry.force && conflictedBooks.has(name)) {
+            removePendingEntry(name, entry);
+        } else {
+            if (progress.deleteCompleted) {
+                if (entry.mode === 'incremental') {
+                    entry.deleteUids.clear();
+                    entry.syncOriginalDataOnDelete = false;
+                }
+                if (entry.expectedRevision !== undefined) {
+                    if (Number.isSafeInteger(progress.currentExpectedRevision)) {
+                        entry.expectedRevision = progress.currentExpectedRevision;
+                    } else {
+                        delete entry.expectedRevision;
+                    }
+                }
+            }
+            const queue = getPendingQueue(name);
+            const nextEntry = queue && queue[0] === entry ? queue[1] : undefined;
+            const canMergeIntoNext = Boolean(
+                nextEntry
+                && !entry.force
+                && !nextEntry.force
+                && (nextEntry.expectedRevision === undefined || nextEntry.expectedRevision === entry.expectedRevision),
+            );
+            if (canMergeIntoNext) {
+                mergeFailedEntryIntoPending(entry, nextEntry, { deleteCompleted: progress.deleteCompleted });
+                if (nextEntry.expectedRevision === undefined && Number.isSafeInteger(entry.expectedRevision)) {
+                    nextEntry.expectedRevision = entry.expectedRevision;
+                }
+                removePendingEntry(name, entry);
+            }
         }
         throw wrapped;
     }
+    entry.inFlight = false;
     if (Number.isSafeInteger(result?.revision)) {
         recordWorldInfoRevision(name, result.revision);
     } else {
         clearTrackedWorldInfoRevision(name);
     }
+    committedDocs.set(
+        name,
+        entry.mode === 'incremental'
+            ? materializeFullDataForFallback(name, entry)
+            : structuredClone(entry.data),
+    );
 
     const currentConflict = conflictedBooks.get(name);
     const capturedConflictVersion = entry.capturedConflictVersion ?? 0;
@@ -253,22 +708,27 @@ async function persist(name, entry) {
     );
     conflictedBooks.delete(name);
 
-    const activeDirty = dirty.get(name);
-    const isSameDirtyEntry = activeDirty?.revision === entry.revision;
-    if (isSameDirtyEntry) {
-        dirty.delete(name);
-    }
+    removePendingEntry(name, entry);
 
     if (hasNewerConflictEdit) {
-        const activeDirtyCoversConflict = !isSameDirtyEntry
-            && Boolean(activeDirty)
-            && (activeDirty.capturedConflictVersion ?? 0) >= currentConflict.localVersion;
-        if (!activeDirtyCoversConflict) {
+        const remainingQueue = getPendingQueue(name);
+        const remainingCoversConflict = Boolean(
+            remainingQueue?.some((item) => (item.capturedConflictVersion ?? 0) >= currentConflict.localVersion),
+        );
+        if (!remainingCoversConflict) {
             const followUpData = structuredClone(currentConflict.localData);
-            dirty.set(name, {
+            enqueuePendingEntry(name, {
                 data: followUpData,
                 revision: ++revision,
+                queueSeq: ++queueSequence,
                 force: false,
+                capturedConflictVersion: currentConflict.localVersion,
+                mode: 'full',
+                upsertKeys: new Set(),
+                deleteUids: new Map(),
+                syncOriginalDataOnDelete: false,
+                inFlight: false,
+                snapshotFrozen: true,
             });
             worldInfoCache.set(name, structuredClone(followUpData));
             saveDebounced();
@@ -313,33 +773,49 @@ export async function flushWorldInfoSaves(reason = 'worldinfo_flush', names = nu
     const skipConflicted = Boolean(options?.skipConflicted) || PASSIVE_CONFLICT_FLUSH_REASONS.has(reason);
     const failures = [];
     const failedBooks = new Set();
-    const dirtyTargets = names === null ? [...dirty.keys()] : names;
+    // Normalize `names` once so one-shot iterables (generators, Map.keys(), etc.) are never
+    // exhausted before `collectConflictedTargets` inspects the same target set.
+    const normalizedNames = names === null
+        ? null
+        : [...new Set(Array.from(names, (rawName) => String(rawName ?? '')).filter(Boolean))];
+    const dirtyTargets = normalizedNames === null
+        ? [...pendingQueues.keys()]
+        : normalizedNames;
     for (const name of dirtyTargets) {
+        const targetQueueSeq = getTailPending(name)?.queueSeq;
+        if (targetQueueSeq === undefined) continue;
         try {
-            const data = await enqueueWrite(() => {
-                const entry = dirty.get(name);
-                if (!entry) return undefined;
-                if (conflictedBooks.has(name) && !entry.force) {
-                    const conflict = conflictedBooks.get(name);
-                    if (conflict && entry.data !== undefined) {
-                        conflict.localData = structuredClone(entry.data);
-                        conflict.localVersion = (conflict.localVersion ?? 0) + 1;
+            while (true) {
+                const step = await enqueueWrite(async () => {
+                    const entry = getHeadPending(name);
+                    if (!entry || entry.queueSeq > targetQueueSeq) {
+                        return { done: true, data: undefined };
                     }
-                    dirty.delete(name);
-                    return undefined;
-                }
-                return persist(name, entry);
-            });
-            // Observers can save again; do not hold the write queue while awaiting them.
-            if (data !== undefined) await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
+                    if (conflictedBooks.has(name) && !entry.force) {
+                        const conflict = conflictedBooks.get(name);
+                        const latestNonForce = getLatestNonForcePending(name);
+                        if (conflict && latestNonForce?.data !== undefined) {
+                            conflict.localData = structuredClone(latestNonForce.data);
+                            conflict.localVersion = (conflict.localVersion ?? 0) + 1;
+                        }
+                        dropNonForcePendingEntries(name);
+                        return { done: false, data: undefined };
+                    }
+                    const data = await persist(name, entry);
+                    return { done: false, data };
+                });
+                if (step.done) break;
+                // Observers can save again; do not hold the write queue while awaiting them.
+                if (step.data !== undefined) await eventSource.emit(event_types.WORLDINFO_UPDATED, name, step.data);
+            }
         } catch (error) {
-            failedBooks.add(String(name ?? ''));
+            failedBooks.add(name);
             failures.push(error);
         }
     }
 
     if (!skipConflicted) {
-        for (const conflict of collectConflictedTargets(names)) {
+        for (const conflict of collectConflictedTargets(normalizedNames)) {
             if (failedBooks.has(conflict.name)) continue;
             notifyWorldInfoConflict(conflict, { phase: 'blocked', reason });
             failures.push(conflict.error);
@@ -352,7 +828,7 @@ export async function flushWorldInfoSaves(reason = 'worldinfo_flush', names = nu
     }
 }
 
-export async function saveWorldInfo(name, data, immediately = false, options = {}) {
+async function queueWorldInfoMutation(name, data, mutation, immediately = false, options = {}) {
     name = String(name ?? '');
     if (name === '' || !data) return;
 
@@ -369,10 +845,7 @@ export async function saveWorldInfo(name, data, immediately = false, options = {
         // Keep the user's latest local edits safe without re-entering the 409 retry livelock.
         existingConflict.localData = structuredClone(data);
         existingConflict.localVersion = (existingConflict.localVersion ?? 0) + 1;
-        const latestDirty = dirty.get(name);
-        if (latestDirty && !latestDirty.force) {
-            dirty.delete(name);
-        }
+        dropNonForcePendingEntries(name);
         if (immediately) {
             notifyWorldInfoConflict(existingConflict, { phase: 'blocked', reason: 'worldinfo_immediate_save' });
             reportSaveError(existingConflict.error);
@@ -381,14 +854,106 @@ export async function saveWorldInfo(name, data, immediately = false, options = {
         return;
     }
 
+    if (force) {
+        // A forced full-document overwrite supersedes any queued (non-in-flight) non-force edits.
+        dropNonForcePendingEntries(name, { preserveInFlight: true });
+    }
+
     const capturedConflictVersion = Number.isSafeInteger(options?.capturedConflictVersion)
         ? options.capturedConflictVersion
         : (existingConflict?.localVersion ?? 0);
-    const entry = { data, revision: ++revision, force, capturedConflictVersion };
-    if (explicitExpectedRevision !== undefined) {
-        entry.expectedRevision = explicitExpectedRevision;
+    const tail = getTailPending(name);
+    const canCoalesce = Boolean(
+        tail
+        && !tail.inFlight
+        && !tail.force
+        && !force
+        && (explicitExpectedRevision === undefined || tail.expectedRevision === explicitExpectedRevision),
+    );
+
+    if (canCoalesce) {
+        const promoteToFull = mutation.kind === 'full' || tail.mode === 'full';
+        if (promoteToFull) {
+            tail.mode = 'full';
+            tail.upsertKeys.clear();
+            tail.deleteUids.clear();
+            tail.upsertSnapshots?.clear();
+            tail.originalDataSnapshots?.clear();
+            tail.fallbackBaseData = undefined;
+            tail.syncOriginalDataOnDelete = false;
+        } else {
+            for (const key of mutation.upsertKeys ?? []) {
+                tail.deleteUids.delete(key);
+                tail.upsertKeys.add(key);
+            }
+            for (const [key, uid] of mutation.deleteUids ?? []) {
+                tail.upsertKeys.delete(key);
+                tail.upsertSnapshots?.delete(key);
+                tail.originalDataSnapshots?.delete(key);
+                tail.deleteUids.set(key, uid);
+            }
+            if (mutation.syncOriginalDataOnDelete) {
+                tail.syncOriginalDataOnDelete = true;
+            }
+            captureIncrementalEntrySnapshots(tail, data, mutation.upsertKeys);
+        }
+        const shouldFreeze = promoteToFull || Number.isSafeInteger(tail.expectedRevision);
+        tail.data = shouldFreeze ? structuredClone(data) : data;
+        tail.snapshotFrozen = shouldFreeze;
+        tail.revision = ++revision;
+        tail.capturedConflictVersion = Math.max(tail.capturedConflictVersion ?? 0, capturedConflictVersion);
+    } else {
+        if (tail) {
+            freezePendingSnapshot(tail);
+        }
+        const mode = (force || mutation.kind === 'full') ? 'full' : 'incremental';
+        const upsertKeys = new Set();
+        const deleteUids = new Map();
+        const upsertSnapshots = new Map();
+        const originalDataSnapshots = new Map();
+        let syncOriginalDataOnDelete = false;
+        if (mode === 'incremental') {
+            for (const key of mutation.upsertKeys ?? []) {
+                deleteUids.delete(key);
+                upsertKeys.add(key);
+            }
+            for (const [key, uid] of mutation.deleteUids ?? []) {
+                upsertKeys.delete(key);
+                deleteUids.set(key, uid);
+            }
+            if (mutation.syncOriginalDataOnDelete) {
+                syncOriginalDataOnDelete = true;
+            }
+        }
+        const shouldFreeze = mode === 'full' || explicitExpectedRevision !== undefined;
+        const fallbackBaseData = (mode === 'incremental' && !committedDocs.has(name))
+            ? structuredClone(data)
+            : undefined;
+        const entry = {
+            data: shouldFreeze ? structuredClone(data) : data,
+            fallbackBaseData,
+            revision: ++revision,
+            queueSeq: ++queueSequence,
+            force,
+            capturedConflictVersion,
+            mode,
+            upsertKeys,
+            deleteUids,
+            upsertSnapshots,
+            originalDataSnapshots,
+            syncOriginalDataOnDelete,
+            inFlight: false,
+            snapshotFrozen: shouldFreeze,
+        };
+        if (mode === 'incremental') {
+            captureIncrementalEntrySnapshots(entry, data, mutation.upsertKeys);
+        }
+        if (explicitExpectedRevision !== undefined) {
+            entry.expectedRevision = explicitExpectedRevision;
+        }
+        enqueuePendingEntry(name, entry);
     }
-    dirty.set(name, entry);
+
     if (immediately) {
         try {
             await flushWorldInfoSaves('worldinfo_immediate_save', [name]);
@@ -401,12 +966,89 @@ export async function saveWorldInfo(name, data, immediately = false, options = {
     }
 }
 
+export async function saveWorldInfo(name, data, immediately = false, options = {}) {
+    return queueWorldInfoMutation(name, data, { kind: 'full' }, immediately, options);
+}
+
+export async function saveWorldInfoEntry(name, data, uid, immediately = false, options = {}) {
+    name = String(name ?? '');
+    if (name === '' || !data) return;
+    if (options?.force) {
+        return saveWorldInfo(name, data, immediately, options);
+    }
+    const key = String(uid ?? '');
+    if (key === '' || !data.entries || !Object.hasOwn(data.entries, key)) {
+        return saveWorldInfo(name, data, immediately, options);
+    }
+    return queueWorldInfoMutation(
+        name,
+        data,
+        { kind: 'incremental', upsertKeys: [key] },
+        immediately,
+        options,
+    );
+}
+
+export async function saveWorldInfoEntries(name, data, uids, immediately = false, options = {}) {
+    name = String(name ?? '');
+    if (name === '' || !data) return;
+    if (options?.force) {
+        return saveWorldInfo(name, data, immediately, options);
+    }
+    const keys = [];
+    const seen = new Set();
+    for (const rawUid of uids ?? []) {
+        const key = String(rawUid ?? '');
+        if (key !== '' && !seen.has(key)) {
+            seen.add(key);
+            keys.push(key);
+        }
+    }
+    if (keys.length === 0) return;
+    if (!data.entries || keys.some((key) => !Object.hasOwn(data.entries, key))) {
+        return saveWorldInfo(name, data, immediately, options);
+    }
+    return queueWorldInfoMutation(
+        name,
+        data,
+        { kind: 'incremental', upsertKeys: keys },
+        immediately,
+        options,
+    );
+}
+
+export async function deleteWorldInfoEntryMutation(name, data, uid, immediately = false, options = {}) {
+    name = String(name ?? '');
+    if (name === '' || !data) return;
+    if (options?.force) {
+        return saveWorldInfo(name, data, immediately, options);
+    }
+    const key = String(uid ?? '');
+    const numericUid = Number(uid);
+    if (key === '' || !Number.isSafeInteger(numericUid)) {
+        return saveWorldInfo(name, data, immediately, options);
+    }
+    const syncOriginalData = options?.syncOriginalData ?? true;
+    return queueWorldInfoMutation(
+        name,
+        data,
+        {
+            kind: 'incremental',
+            deleteUids: [[key, numericUid]],
+            syncOriginalDataOnDelete: Boolean(syncOriginalData),
+        },
+        immediately,
+        options,
+    );
+}
+
 /** Discard the working document, pending edits, and any paused conflict state. */
 export function discardWorldInfoDocument(name) {
     name = String(name ?? '');
-    dirty.delete(name);
+    pendingQueues.delete(name);
     reads.delete(name);
     worldInfoCache.delete(name);
+    committedDocs.delete(name);
     conflictedBooks.delete(name);
     clearTrackedWorldInfoRevision(name);
 }
@@ -433,17 +1075,17 @@ export async function forceOverwriteWorldInfo(name, dataOverride = undefined) {
     name = String(name ?? '');
     if (name === '') return undefined;
     const conflict = conflictedBooks.get(name);
-    const latestDirty = dirty.get(name);
+    const latestPending = getTailPending(name);
     const capturedConflictVersion = conflict?.localVersion ?? 0;
     const conflictHasNewerEdit = Boolean(
         conflict
         && conflict.localData !== undefined
-        && conflict.localVersion > (latestDirty?.capturedConflictVersion ?? 0),
+        && conflict.localVersion > (latestPending?.capturedConflictVersion ?? 0),
     );
     const localDocument = dataOverride
         ?? (conflictHasNewerEdit
             ? structuredClone(conflict.localData)
-            : (latestDirty?.data !== undefined ? structuredClone(latestDirty.data) : undefined))
+            : (latestPending?.data !== undefined ? structuredClone(latestPending.data) : undefined))
         ?? (conflict?.localData !== undefined ? structuredClone(conflict.localData) : undefined)
         ?? worldInfoCache.get(name);
     if (!localDocument) {
@@ -472,21 +1114,21 @@ export function deleteWorldInfoDocument(name, options = {}) {
         } catch (error) {
             const wrapped = worldInfoOperationError(error, name, 'delete');
             if (isWorldInfoConflictError(wrapped)) {
-                const latestDirty = dirty.get(name);
+                const latestPending = getTailPending(name);
                 const existingConflict = conflictedBooks.get(name);
-                const localCopy = latestDirty?.data !== undefined
-                    ? structuredClone(latestDirty.data)
+                const localCopy = latestPending?.data !== undefined
+                    ? structuredClone(latestPending.data)
                     : (worldInfoCache.has(name)
                         ? worldInfoCache.get(name)
                         : (existingConflict?.localData !== undefined
                             ? structuredClone(existingConflict.localData)
                             : undefined));
-                if (latestDirty && !latestDirty.force) {
-                    dirty.delete(name);
-                }
+                const queue = getPendingQueue(name);
+                const forceEntries = queue ? queue.filter((item) => item.force) : [];
+                dropNonForcePendingEntries(name);
                 const nextLocalVersion = (existingConflict?.localVersion ?? 0) + 1;
-                if (latestDirty && latestDirty.force) {
-                    latestDirty.capturedConflictVersion = nextLocalVersion;
+                for (const forceItem of forceEntries) {
+                    forceItem.capturedConflictVersion = nextLocalVersion;
                 }
                 const conflictRecord = {
                     name,
@@ -526,6 +1168,6 @@ for (const event of [
 }
 
 registerLifecycleFlushHandler('world-info', reason => {
-    if (!dirty.size) return Promise.resolve();
+    if (!pendingQueues.size) return Promise.resolve();
     return flushWorldInfoSaves(reason, null, { skipConflicted: true }).catch(reportSaveError);
 });

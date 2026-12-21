@@ -1,11 +1,15 @@
 import { createSettings } from './settings.js';
 import { createReadCommands } from './commands/read.js';
-import { createChatCommands } from './commands/chat.js';
+import { createChatCommands, createChatRevisionState } from './commands/chat.js';
 import { createResources } from './protocols/resources.js';
-import { createSettingsCommits } from './protocols/settings-commit.js';
+import { createSettingsCommits, handleChatStateGlobalVariables } from './protocols/settings-commit.js';
 import { createBackend } from './backend.js';
 import { createChatCommits } from './protocols/chat-commit.js';
-import { createWorldInfoCommits } from './protocols/world-info-commit.js';
+import {
+    createWorldInfoCommits,
+    createWorldInfoEngineHandler,
+    createWorldInfoState,
+} from './protocols/world-info-commit.js';
 import { createWriteCommands } from './commands/write.js';
 import { createGenerationCommands } from './protocols/generation.js';
 import { createExtensionCommands } from './commands/extensions.js';
@@ -31,13 +35,15 @@ export function installMockTauriHost({ identity, backend, store }) {
     const settings = createSettings(part('settings'), async () => (await loadDefaults()).settings);
     const st = createBackend(backend);
     const resources = createResources();
+    const chatRevisions = createChatRevisionState();
+    const worldInfoState = createWorldInfoState(st);
     const commands = {
-        ...createReadCommands(st, resources),
-        ...createChatCommands(st, resources),
+        ...createReadCommands(st, resources, worldInfoState),
+        ...createChatCommands(st, resources, chatRevisions),
         ...resources.commands,
         ...createSettingsCommits(st),
-        ...createChatCommits(st),
-        ...createWorldInfoCommits(st),
+        ...createChatCommits(st, chatRevisions),
+        ...createWorldInfoCommits(st, worldInfoState),
         ...createWriteCommands(st),
         ...createGenerationCommands(st, settings),
         ...createExtensionCommands(st, fetchResource, loadDefaults),
@@ -102,19 +108,12 @@ export function installMockTauriHost({ identity, backend, store }) {
                     return unsupported(`tavern_helper_handle:${request?.action}`);
             }
         },
-        world_info_engine_handle: ({ request }) => {
-            switch (request?.action) {
-                case 'get_book_meta': return { revision: 0 };
-                case 'list_books':
-                case 'list_entries':
-                case 'list_catalog':
-                case 'search':
-                case 'read_entries':
-                    return [];
-                default:
-                    return unsupported(`world_info_engine_handle:${request?.action}`);
-            }
+        chat_state_handle: ({ request }) => {
+            const handled = handleChatStateGlobalVariables(st, request);
+            if (handled !== undefined) return handled;
+            return unsupported(`chat_state_handle:${request?.action}`);
         },
+        world_info_engine_handle: createWorldInfoEngineHandler(st, worldInfoState),
     };
     const unsupported = (name) => { throw { Unsupported: `Mock Tauri host does not support ${name}` }; };
     let callbackId = 0;

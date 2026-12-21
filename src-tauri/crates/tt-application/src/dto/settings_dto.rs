@@ -122,6 +122,54 @@ pub struct UpdateModelSettingsDto {
     pub claude: Option<UpdateClaudeModelSettingsDto>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSettingsRevisionDto {
+    pub hash_algorithm: String,
+    pub settings_hash: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub section_hashes: BTreeMap<String, String>,
+}
+
+impl UserSettingsRevisionDto {
+    pub fn from_parts(
+        revision: tt_domain::models::settings::revision::UserSettingsRevision,
+        section_hashes: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            hash_algorithm: revision.hash_algorithm,
+            settings_hash: revision.settings_hash,
+            section_hashes,
+        }
+    }
+
+    pub fn into_domain(self) -> tt_domain::models::settings::revision::UserSettingsRevision {
+        tt_domain::models::settings::revision::UserSettingsRevision {
+            hash_algorithm: self.hash_algorithm,
+            settings_hash: self.settings_hash,
+        }
+    }
+}
+
+impl From<tt_domain::models::settings::revision::UserSettingsRevision> for UserSettingsRevisionDto {
+    fn from(revision: tt_domain::models::settings::revision::UserSettingsRevision) -> Self {
+        Self {
+            hash_algorithm: revision.hash_algorithm,
+            settings_hash: revision.settings_hash,
+            section_hashes: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitSettingsSectionsRequestDto {
+    #[serde(default)]
+    pub sections: BTreeMap<String, serde_json::Value>,
+    pub expected_section_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub persona_updates: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettingsSaveResultDto {
     pub result: String,
@@ -130,7 +178,7 @@ pub struct UserSettingsSaveResultDto {
     pub persona_errors: std::collections::BTreeMap<String, String>,
 }
 
-pub use tt_domain::models::settings::revision::UserSettingsRevision as UserSettingsRevisionDto;
+pub type CommitSettingsSectionsResultDto = UserSettingsSaveResultDto;
 
 /// Already encoded legacy /api/settings/get response. The cache shares these bytes.
 #[derive(Clone)]

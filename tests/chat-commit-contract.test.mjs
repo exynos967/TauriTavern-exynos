@@ -1,24 +1,38 @@
 import { installHostIdentity, HOSTS } from './helpers/host-identity.mjs';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import {
     acceptActiveChatRevision,
+    appendChatMessageCommit,
     captureActiveChatRevisionSession,
     clearActiveChatRevision,
     commitChatMetadata,
     commitChatMetadataExtension,
     commitChatPayload,
+    deleteChatMessagesCommit,
     discardPayloadRevision,
     getActiveChatRevision,
     getPayloadRevision,
     isActiveChatRevisionSession,
+    switchChatSwipeCommit,
+    updateChatMessageCommit,
+    updateChatMetadataDirect,
 } from '../src/scripts/tauri/chat/commit.js';
 import {
+    appendChatMessageCommit as transportAppendChatMessageCommit,
+    deleteChatMessagesCommit as transportDeleteChatMessagesCommit,
     loadCharacterChatPayload,
     loadGroupChatPayload,
     saveCharacterChatMetadata,
     saveCharacterChatPayload,
+    switchChatSwipeCommit as transportSwitchChatSwipeCommit,
+    updateChatMessageCommit as transportUpdateChatMessageCommit,
+    updateChatMetadataDirect as transportUpdateChatMetadataDirect,
 } from '../src/scripts/tauri/chat/transport.js';
 import { jsonResponse } from '../src/tauri/main/http-utils.js';
 import { stripJsonl } from '../src/tauri/main/kernel/chat-utils.js';
@@ -783,4 +797,631 @@ test('R3-03: queued saves freeze session identity across same-chat reload and ch
         clearActiveChatRevision();
         restore();
     }
+});
+
+test('C2: 5 granular incremental chat helpers chain revisions, snapshot synchronously, and map 409 Conflict', async () => {
+    const target = { kind: 'character', characterId: 'Alice', fileName: 'GranularStory' };
+    clearActiveChatRevision();
+
+    // Verify transport.js re-exports all 5 helpers directly.
+    assert.equal(transportAppendChatMessageCommit, appendChatMessageCommit);
+    assert.equal(transportUpdateChatMessageCommit, updateChatMessageCommit);
+    assert.equal(transportDeleteChatMessagesCommit, deleteChatMessagesCommit);
+    assert.equal(transportSwitchChatSwipeCommit, switchChatSwipeCommit);
+    assert.equal(transportUpdateChatMetadataDirect, updateChatMetadataDirect);
+
+    let currentRevision = 1;
+    const calls = [];
+    const encoder = new TextEncoder();
+    const streams = new Map();
+    let nextRid = 500;
+    const releaseAppend = Promise.withResolvers();
+    let delayNextAppend = false;
+
+    const restore = installRuntime(HOSTS.macos, async (command, args) => {
+        if (command === 'open_chat_payload_jsonl') {
+            const rid = nextRid++;
+            streams.set(rid, [
+                encoder.encode('{"chat_metadata":{"integrity":"gran-c2"}}\n{"mes":"m0"}\n'),
+                new Uint8Array(0),
+            ]);
+            return { readerId: rid, revision: currentRevision };
+        }
+        if (command === 'read_bytes') {
+            return streams.get(args.rid).shift();
+        }
+        if (command === 'plugin:resources|close') {
+            streams.delete(args.rid);
+            return;
+        }
+        if (delayNextAppend && command === 'append_chat_message') {
+            delayNextAppend = false;
+            await releaseAppend.promise;
+        }
+        calls.push({ command, args });
+        if (args.expectedRevision !== undefined && args.expectedRevision !== currentRevision) {
+            throw { Conflict: `Chat revision conflict: expected ${args.expectedRevision}, current ${currentRevision}` };
+        }
+        currentRevision += 1;
+        return { revision: currentRevision };
+    });
+
+    try {
+        const loaded = await loadCharacterChatPayload({ characterName: 'Alice', fileName: 'GranularStory' });
+        acceptActiveChatRevision(target, loaded);
+        assert.equal(getActiveChatRevision(target), 1);
+
+        // 1. appendChatMessageCommit snapshots message synchronously before async IPC.
+        delayNextAppend = true;
+        const mutableMessage = { name: 'You', is_user: true, mes: 'snapshot-v1' };
+        const pendingAppend = appendChatMessageCommit({ target, message: mutableMessage });
+        mutableMessage.mes = 'mutated-after-call';
+        releaseAppend.resolve();
+        const r1 = await pendingAppend;
+        assert.equal(r1.revision, 2);
+        assert.equal(getActiveChatRevision(target), 2);
+        assert.equal(calls.at(-1).command, 'append_chat_message');
+        assert.equal(calls.at(-1).args.expectedRevision, 1);
+        assert.equal(JSON.parse(calls.at(-1).args.messageJson).mes, 'snapshot-v1');
+
+        // 2. updateChatMessageCommit advances 2 -> 3.
+        const r2 = await updateChatMessageCommit({
+            target,
+            msgIdx: 1,
+            message: { name: 'You', is_user: true, mes: 'edited-v2' },
+        });
+        assert.equal(r2.revision, 3);
+        assert.equal(getActiveChatRevision(target), 3);
+        assert.equal(calls.at(-1).command, 'update_chat_message');
+        assert.equal(calls.at(-1).args.msgIdx, 1);
+        assert.equal(calls.at(-1).args.expectedRevision, 2);
+
+        // 3. switchChatSwipeCommit advances 3 -> 4.
+        const r3 = await switchChatSwipeCommit({ target, msgIdx: 0, swipeId: 2 });
+        assert.equal(r3.revision, 4);
+        assert.equal(getActiveChatRevision(target), 4);
+        assert.equal(calls.at(-1).command, 'switch_chat_swipe');
+        assert.deepEqual(
+            { msgIdx: calls.at(-1).args.msgIdx, swipeId: calls.at(-1).args.swipeId, expectedRevision: calls.at(-1).args.expectedRevision },
+            { msgIdx: 0, swipeId: 2, expectedRevision: 3 },
+        );
+
+        // 4. deleteChatMessagesCommit advances 4 -> 5.
+        const r4 = await deleteChatMessagesCommit({ target, msgIndices: [1] });
+        assert.equal(r4.revision, 5);
+        assert.equal(getActiveChatRevision(target), 5);
+        assert.equal(calls.at(-1).command, 'delete_chat_messages');
+        assert.deepEqual(calls.at(-1).args.msgIndices, [1]);
+        assert.equal(calls.at(-1).args.expectedRevision, 4);
+
+        // 5. updateChatMetadataDirect advances 5 -> 6 (with and without namespace).
+        const r5 = await updateChatMetadataDirect({
+            target,
+            chatMetadata: { integrity: 'gran-c2', variables: { score: 7 } },
+        });
+        assert.equal(r5.revision, 6);
+        assert.equal(getActiveChatRevision(target), 6);
+        assert.equal(calls.at(-1).command, 'update_chat_metadata');
+        assert.equal(calls.at(-1).args.expectedRevision, 5);
+        assert.equal('namespace' in calls.at(-1).args, false);
+
+        const r6 = await updateChatMetadataDirect({
+            target,
+            chatMetadata: { enabled: true },
+            namespace: 'extNs',
+        });
+        assert.equal(r6.revision, 7);
+        assert.equal(getActiveChatRevision(target), 7);
+        assert.equal(calls.at(-1).args.namespace, 'extNs');
+        assert.equal(calls.at(-1).args.expectedRevision, 6);
+
+        // Simulate concurrent writer advancing disk revision to 10 -> ALL 5 helpers must reject with 409 Conflict
+        // and leave active session revision pinned at 7.
+        currentRevision = 10;
+        const staleCalls = [
+            () => appendChatMessageCommit({ target, message: { mes: 'stale' } }),
+            () => updateChatMessageCommit({ target, msgIdx: 0, message: { mes: 'stale' } }),
+            () => deleteChatMessagesCommit({ target, msgIndices: [0] }),
+            () => switchChatSwipeCommit({ target, msgIdx: 0, swipeId: 0 }),
+            () => updateChatMetadataDirect({ target, chatMetadata: { integrity: 'gran-c2' } }),
+        ];
+        for (const fn of staleCalls) {
+            await assert.rejects(
+                fn,
+                (error) => error?.code === 'conflict' && error?.status === 409 && /Conflict:/.test(error.message),
+            );
+            assert.equal(getActiveChatRevision(target), 7);
+        }
+
+        // Frozen revisionSession handle chains revisions independently of active chat session.
+        currentRevision = 7;
+        const frozen = captureActiveChatRevisionSession(target);
+        assert.ok(frozen);
+        const r7 = await updateChatMetadataDirect({
+            target,
+            chatMetadata: { integrity: 'gran-c2', note: 'frozen' },
+            revisionSession: frozen,
+        });
+        assert.equal(r7.revision, 8);
+        assert.equal(frozen.getExpectedRevision(), 8);
+
+        // Optional metadataJson / chatMetadata on 4 message helpers: omitted when absent,
+        // synchronously snapshotted when provided.
+        assert.equal('metadataJson' in calls.find(c => c.command === 'append_chat_message').args, false);
+        assert.equal('metadataJson' in calls.find(c => c.command === 'update_chat_message').args, false);
+        assert.equal('metadataJson' in calls.find(c => c.command === 'switch_chat_swipe').args, false);
+        assert.equal('metadataJson' in calls.find(c => c.command === 'delete_chat_messages').args, false);
+
+        const liveMeta = { integrity: 'gran-c2', tainted: true, note: 'before-await' };
+        const r8 = await updateChatMessageCommit({
+            target,
+            msgIdx: 0,
+            message: { mes: 'with-meta' },
+            chatMetadata: liveMeta,
+            revisionSession: frozen,
+        });
+        liveMeta.note = 'mutated-after-call';
+        assert.equal(r8.revision, 9);
+        assert.deepEqual(JSON.parse(calls.at(-1).args.metadataJson), {
+            integrity: 'gran-c2',
+            tainted: true,
+            note: 'before-await',
+        });
+
+        // C2-R1-02: ALL 5 granular helpers reject missing or non-positive expectedRevision
+        // BEFORE invoking IPC, even when an active session revision exists.
+        const countBeforeInvalid = calls.length;
+        for (const invalidRev of [0, -1, null]) {
+            const invalidCalls = [
+                () => appendChatMessageCommit({ target, message: { mes: 'x' }, expectedRevision: invalidRev }),
+                () => updateChatMessageCommit({ target, msgIdx: 0, message: { mes: 'x' }, expectedRevision: invalidRev }),
+                () => deleteChatMessagesCommit({ target, msgIndices: [0], expectedRevision: invalidRev }),
+                () => switchChatSwipeCommit({ target, msgIdx: 0, swipeId: 0, expectedRevision: invalidRev }),
+                () => updateChatMetadataDirect({ target, chatMetadata: { integrity: 'gran-c2' }, expectedRevision: invalidRev }),
+            ];
+            for (const fn of invalidCalls) {
+                await assert.rejects(fn, /expectedRevision/i);
+            }
+        }
+        clearActiveChatRevision();
+        for (const fn of [
+            () => appendChatMessageCommit({ target, message: { mes: 'x' } }),
+            () => updateChatMessageCommit({ target, msgIdx: 0, message: { mes: 'x' } }),
+            () => deleteChatMessagesCommit({ target, msgIndices: [0] }),
+            () => switchChatSwipeCommit({ target, msgIdx: 0, swipeId: 0 }),
+            () => updateChatMetadataDirect({ target, chatMetadata: { integrity: 'gran-c2' } }),
+        ]) {
+            await assert.rejects(fn, /expectedRevision/i);
+        }
+        assert.equal(calls.length, countBeforeInvalid);
+    } finally {
+        clearActiveChatRevision();
+        restore();
+    }
+});
+
+test('C2: saveGroupMetadata builds fallbackPayload lazily inside recover (zero eager freezeChatMessagesSnapshot on happy path)', async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const source = fs.readFileSync(path.join(repoRoot, 'src/scripts/group-chats.js'), 'utf8');
+    const fnStart = source.indexOf('export function saveGroupMetadata(');
+    assert.ok(fnStart >= 0, 'saveGroupMetadata function must exist in src/scripts/group-chats.js');
+    const nextFnStart = source.indexOf('\nasync function saveGroupChatUnsafe(', fnStart);
+    assert.ok(nextFnStart > fnStart, 'saveGroupChatUnsafe must follow saveGroupMetadata');
+
+    const fnCode = source.slice(fnStart, nextFnStart).replace(/^export\s+/, '');
+    let freezeCalls = 0;
+    let recoveredPayload = null;
+    let metadataSaved = null;
+    let triggerRecover = false;
+
+    const sandbox = {
+        groups: [{ id: 'grp-1', chat_id: 'group-chat-1' }],
+        chat: [{ mes: 'm0' }, { mes: 'm1' }],
+        console,
+        structuredClone,
+        CHAT_COMMIT_REASON: { MUTATION: 'mutation' },
+        t: (strings) => strings[0],
+        persistedChatMetadata: () => ({ integrity: 'g-1', note: 'v1' }),
+        captureVariableProjectionCommitContext: () => ({ chatRef: { kind: 'group', chatId: 'group-chat-1' } }),
+        tryCaptureGroupRevisionSession: () => ({ sessionToken: 1, targetKey: 'group:group-chat-1' }),
+        freezeChatMessagesSnapshot: (messages) => {
+            freezeCalls += 1;
+            return messages.map(m => structuredClone(m));
+        },
+        enqueueChatSave: (fn) => fn(),
+        runChatSave: async ({ save, recover }) => {
+            if (triggerRecover) {
+                return await recover();
+            }
+            return await save();
+        },
+        saveGroupChatMetadata: async (args) => {
+            metadataSaved = args;
+            return { revision: 2 };
+        },
+        saveGroupChatUnsafe: async (_groupId, _shouldSave, _force, _reason, pinned) => {
+            recoveredPayload = pinned.payload;
+            return { revision: 3 };
+        },
+        applyCommittedVariableProjection: () => {},
+    };
+
+    const saveGroupMetadata = vm.runInNewContext(`(${fnCode})`, sandbox);
+
+    // Happy path: metadata save succeeds -> ZERO calls to freezeChatMessagesSnapshot!
+    triggerRecover = false;
+    const happyResult = await saveGroupMetadata('grp-1');
+    assert.equal(happyResult.revision, 2);
+    assert.equal(freezeCalls, 0);
+    assert.deepEqual(metadataSaved.chatMetadata, { integrity: 'g-1', note: 'v1' });
+    assert.equal(recoveredPayload, null);
+
+    // Recovery path: recover() runs -> freezeChatMessagesSnapshot called lazily exactly once!
+    triggerRecover = true;
+    const recoverResult = await saveGroupMetadata('grp-1');
+    assert.equal(recoverResult.revision, 3);
+    assert.equal(freezeCalls, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(recoveredPayload)), [
+        { chat_metadata: { integrity: 'g-1', note: 'v1' }, user_name: 'unused', character_name: 'unused' },
+        { mes: 'm0' },
+        { mes: 'm1' },
+    ]);
+});
+
+test('C2-R1-02 / C2-R1-03 / C2-R1-12: mock-tauri-host enforces required CAS, atomic metadataJson, and swipe send_date clearing', () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const chatCmdSrc = fs
+        .readFileSync(path.join(repoRoot, 'tests/helpers/mock-tauri-host/commands/chat.js'), 'utf8')
+        .replace(/^import .*$/gm, '')
+        .replace(/\bexport\s+/g, '');
+    const byteCommitSrc = fs
+        .readFileSync(path.join(repoRoot, 'tests/helpers/mock-tauri-host/protocols/byte-commit.js'), 'utf8')
+        .replace(/^import .*$/gm, '')
+        .replace(/\bexport\s+/g, '');
+    const chatCommitSrc = fs
+        .readFileSync(path.join(repoRoot, 'tests/helpers/mock-tauri-host/protocols/chat-commit.js'), 'utf8')
+        .replace(/^import .*$/gm, '')
+        .replace(/\bexport\s+/g, '');
+
+    const sandbox = {
+        Map,
+        Set,
+        JSON,
+        Error,
+        Number,
+        Object,
+        Array,
+        TextEncoder,
+        TextDecoder,
+        Uint8Array,
+        structuredClone,
+        characterAvatarFileNameFromStem: stem => `${stem}.png`,
+    };
+    vm.runInNewContext(`${byteCommitSrc}\n${chatCmdSrc}\n${chatCommitSrc}`, sandbox);
+
+    const store = new Map();
+    const keyOf = addr => `${addr.avatar_url}::${addr.file_name}`;
+    const initialChat = [
+        { user_name: 'You', character_name: 'Alice', chat_metadata: { integrity: 'host-int-1' } },
+        {
+            name: 'Alice',
+            is_user: false,
+            mes: 's0',
+            send_date: '2026-01-01',
+            gen_started: 'gs0',
+            gen_finished: 'gf0',
+            swipe_id: 0,
+            swipes: ['s0', 's1-no-date', 's2-null-date'],
+            swipe_info: [
+                { send_date: '2026-01-01', gen_started: 'gs0', gen_finished: 'gf0', extra: { k: 0 } },
+                { extra: { k: 1 } },
+                { send_date: null, gen_started: null, gen_finished: null, extra: { k: 2 } },
+            ],
+            extra: { k: 0 },
+        },
+        {
+            name: 'Alice',
+            is_user: false,
+            mes: 'no-info-0',
+            send_date: '2026-01-02',
+            swipe_id: 0,
+            swipes: ['no-info-0', 'no-info-1'],
+        },
+    ];
+    store.set('Alice.png::Story', structuredClone(initialChat));
+
+    let saveCount = 0;
+    const backend = {
+        json(endpoint, body) {
+            assert.equal(endpoint, '/api/chats/get');
+            return structuredClone(store.get(keyOf(body)) ?? {});
+        },
+        request(endpoint, rawBody) {
+            assert.equal(endpoint, '/api/chats/save');
+            saveCount += 1;
+            const body = JSON.parse(rawBody);
+            store.set(keyOf(body), structuredClone(body.chat));
+        },
+    };
+    const revisions = sandbox.createChatRevisionState();
+    const commits = sandbox.createChatCommits(backend, revisions);
+    const target = { kind: 'character', characterId: 'Alice', fileName: 'Story' };
+
+    // 1. C2-R1-02: Missing, null, 0, -1 expectedRevision rejected on ALL 5 commands with zero saves.
+    for (const badRev of [undefined, null, 0, -1]) {
+        const revArg = badRev === undefined ? {} : { expectedRevision: badRev };
+        assert.throws(
+            () => commits.append_chat_message({ target, messageJson: '{"mes":"bad"}', ...revArg }),
+            err => typeof err?.BadRequest === 'string' && /expectedRevision/i.test(err.BadRequest),
+        );
+        assert.throws(
+            () => commits.update_chat_message({ target, msgIdx: 0, messageJson: '{"mes":"bad"}', ...revArg }),
+            err => typeof err?.BadRequest === 'string' && /expectedRevision/i.test(err.BadRequest),
+        );
+        assert.throws(
+            () => commits.delete_chat_messages({ target, msgIndices: [0], ...revArg }),
+            err => typeof err?.BadRequest === 'string' && /expectedRevision/i.test(err.BadRequest),
+        );
+        assert.throws(
+            () => commits.switch_chat_swipe({ target, msgIdx: 0, swipeId: 1, ...revArg }),
+            err => typeof err?.BadRequest === 'string' && /expectedRevision/i.test(err.BadRequest),
+        );
+        assert.throws(
+            () => commits.update_chat_metadata({ target, metadataJson: '{"integrity":"host-int-1"}', ...revArg }),
+            err => typeof err?.BadRequest === 'string' && /expectedRevision/i.test(err.BadRequest),
+        );
+    }
+    assert.equal(saveCount, 0);
+    assert.equal(revisions.getRevision(target, true), 1);
+
+    // 2. C2-R1-03: Optional metadataJson persists atomically & rejects integrity mismatch without saving.
+    assert.throws(
+        () => commits.update_chat_message({
+            target,
+            msgIdx: 0,
+            messageJson: '{"mes":"should-not-write"}',
+            metadataJson: JSON.stringify({ integrity: 'wrong-int', tainted: true }),
+            expectedRevision: 1,
+        }),
+        err => err?.BadRequest === 'integrity',
+    );
+    assert.equal(saveCount, 0);
+
+    const r1 = commits.append_chat_message({
+        target,
+        messageJson: JSON.stringify({ name: 'You', is_user: true, mes: 'appended' }),
+        metadataJson: JSON.stringify({ integrity: 'host-int-1', tainted: true, tag: 'atomic' }),
+        expectedRevision: 1,
+    });
+    assert.equal(r1.revision, 2);
+    assert.deepEqual(store.get('Alice.png::Story')[0].chat_metadata, {
+        integrity: 'host-int-1',
+        tainted: true,
+        tag: 'atomic',
+    });
+
+    // 3. C2-R1-12: switch_chat_swipe clears send_date for missing swipe_info, missing send_date, and send_date: null.
+    const r2 = commits.switch_chat_swipe({ target, msgIdx: 0, swipeId: 1, expectedRevision: 2 });
+    assert.equal(r2.revision, 3);
+    const m0After1 = store.get('Alice.png::Story')[1];
+    assert.equal(m0After1.mes, 's1-no-date');
+    assert.equal(Object.hasOwn(m0After1, 'send_date'), false);
+    assert.equal(Object.hasOwn(m0After1, 'gen_started'), false);
+    assert.equal(Object.hasOwn(m0After1, 'gen_finished'), false);
+
+    const r3 = commits.switch_chat_swipe({ target, msgIdx: 0, swipeId: 2, expectedRevision: 3 });
+    assert.equal(r3.revision, 4);
+    const m0After2 = store.get('Alice.png::Story')[1];
+    assert.equal(m0After2.mes, 's2-null-date');
+    assert.equal(Object.hasOwn(m0After2, 'send_date'), false);
+
+    const r4 = commits.switch_chat_swipe({ target, msgIdx: 1, swipeId: 1, expectedRevision: 4 });
+    assert.equal(r4.revision, 5);
+    const m1After1 = store.get('Alice.png::Story')[2];
+    assert.equal(m1After1.mes, 'no-info-1');
+    assert.equal(Object.hasOwn(m1After1, 'send_date'), false);
+    assert.deepEqual(m1After1.extra, {});
+});
+
+test('C2-R1-03, C2-R1-04 & C2-R1-12: script.js metadata fingerprint, scoped failure tracking, and syncSwipeToMes parity', async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const scriptSrc = fs.readFileSync(path.join(repoRoot, 'src/script.js'), 'utf8');
+
+    const extractBetween = (startMarker, endMarker) => {
+        const start = scriptSrc.indexOf(startMarker);
+        assert.ok(start >= 0, `Missing marker: ${startMarker}`);
+        const end = scriptSrc.indexOf(endMarker, start);
+        assert.ok(end > start, `Missing end marker: ${endMarker}`);
+        return scriptSrc.slice(start, end).replace(/\bexport\s+/g, '');
+    };
+
+    const queueBlock = extractBetween('export function replaceChatContents(', 'let firstRun = false;');
+    const syncSwipeBlock = extractBetween('export function syncSwipeToMes(', 'function saveImageToMessage(');
+    const flushBlock = extractBetween('export async function flushAllPendingChatSaves()', 'export function freezeChatMessagesSnapshot(');
+    const granularBlock = extractBetween('function canUseGranularChatCommit(', 'function scheduleDebouncedGranularChatSave(');
+
+    const activeTarget = {
+        kind: 'character',
+        character: { name: 'Alice', avatar: 'Alice.png', date_last_chat: 0 },
+        group: null,
+        characterName: 'Alice',
+        avatarUrl: 'Alice.png',
+        fileName: 'Story',
+        chatId: null,
+        target: { kind: 'character', characterId: 'Alice', fileName: 'Story' },
+        chatRef: { kind: 'character', characterId: 'Alice', fileName: 'Story' },
+    };
+    const activeSession = {
+        sessionToken: 1,
+        targetKey: 'character:Alice:Story',
+        getExpectedRevision: () => 2,
+        advanceRevision: () => {},
+    };
+
+    let cancelMetaCalls = 0;
+    const sandbox = {
+        console,
+        Map,
+        Set,
+        Promise,
+        Number,
+        Object,
+        Array,
+        JSON,
+        Date,
+        Error,
+        structuredClone,
+        SWIPE_STATE: { NONE: 0 },
+        CHAT_COMMIT_REASON: { MUTATION: 'mutation' },
+        t: strings => strings[0],
+        chat: [{ name: 'Alice', mes: 'm0', is_user: false }],
+        chat_metadata: { integrity: 'fp-1' },
+        completedChatSaveSeq: 0,
+        bumpActiveChatSessionEpoch: () => {},
+        acceptActiveChatRevision: () => {},
+        clearActiveChatRevision: () => {},
+        acceptColdChatPayload: () => {},
+        invalidateMessageDepths: () => {},
+        tryGetActiveChatRef: () => activeTarget.chatRef,
+        captureActiveChatRevisionSession: () => activeSession,
+        isActiveChatRevisionSession: s => s === activeSession,
+        getActiveChatRevision: () => 2,
+        persistedChatMetadata: (overrides) => {
+            const m = { ...sandbox.chat_metadata, ...overrides };
+            delete m.lastInContextMessageId;
+            return m;
+        },
+        setProjectedChatStateId: (meta, id) => {
+            meta.extensions ??= {};
+            meta.extensions.tauritavern = { ...meta.extensions.tauritavern, projectedStateId: id };
+        },
+        projectTimedWorldInfoToMetadata: () => {},
+        flushDebouncedChatSave: () => null,
+        cancelDebouncedChatSave: () => {},
+        cancelDebouncedMetadataSave: () => { cancelMetaCalls += 1; },
+        isMatchingPendingChatSaveKind: () => true,
+        captureVariableProjectionCommitContext: () => ({ chatRef: activeTarget.chatRef }),
+        freezeChatMessagesSnapshot: msgs => msgs.map(m => structuredClone(m)),
+        saveCharacterChatPayload: async () => ({ revision: 3 }),
+        saveGroupChatPayload: async () => ({ revision: 3 }),
+        saveChatConditional: async () => { throw new Error('unexpected full fallback'); },
+        runChatSave: async ({ save }) => await save(),
+        isUnsupportedChatCommandError: () => false,
+        applyCommittedVariableProjection: () => {},
+        getCurrentChatId: () => 'Story',
+        captureItemizedPromptsSaveSnapshot: () => [],
+        saveItemizedPrompts: async () => {},
+        saveTokenCache: async () => {},
+    };
+
+    vm.runInNewContext(`${queueBlock}\n${syncSwipeBlock}\n${flushBlock}\n${granularBlock}`, sandbox);
+
+    // Seed loaded chat baseline -> trackedChatMetadataSnapshotJson = '{"integrity":"fp-1"}'
+    sandbox.replaceChatContents(sandbox.chat, { chatTarget: activeTarget.target });
+
+    // C2-R1-03: In-place chat_metadata mutation (`tainted = true`) is detected and passed as metadataJson,
+    // AND a concurrent mutation while the async commit is in flight is NOT swallowed when the commit completes!
+    sandbox.chat_metadata.tainted = true;
+    const seenMetaArgs = [];
+    const inflight = Promise.withResolvers();
+    const editPromise = sandbox.runGranularChatSave({
+        activeTarget,
+        runCommit: async (_session, metadataJson) => {
+            seenMetaArgs.push(metadataJson);
+            await inflight.promise;
+            return { revision: 3 };
+        },
+    });
+    // Wait a microtask so runCommit starts, then mutate chat_metadata concurrently.
+    await Promise.resolve();
+    sandbox.chat_metadata.concurrentNote = 'must-not-be-lost';
+    inflight.resolve();
+    await editPromise;
+    assert.equal(cancelMetaCalls, 1);
+    assert.deepEqual(JSON.parse(seenMetaArgs[0]), { integrity: 'fp-1', tainted: true });
+
+    // Next granular save MUST still detect `concurrentNote` because baseline advanced only to the committed snapshot!
+    await sandbox.runGranularChatSave({
+        activeTarget,
+        runCommit: async (_session, metadataJson) => {
+            seenMetaArgs.push(metadataJson);
+            return { revision: 4 };
+        },
+    });
+    assert.deepEqual(JSON.parse(seenMetaArgs[1]), {
+        integrity: 'fp-1',
+        tainted: true,
+        concurrentNote: 'must-not-be-lost',
+    });
+
+    // C2-R1-04: Metadata save fails -> subsequent PURE message save (no metadata change, no metadataJson)
+    // succeeds WITHOUT clearing the tracked metadata failure!
+    const metaErr = new Error('metadata write failed C2-R1-04');
+    await assert.rejects(
+        () => sandbox.enqueueChatSave(async () => { throw metaErr; }, {
+            scope: 'metadata',
+            chatRef: activeTarget.chatRef,
+            revisionSession: activeSession,
+            committedMetadata: structuredClone(sandbox.persistedChatMetadata()),
+        }),
+        /metadata write failed C2-R1-04/,
+    );
+
+    await sandbox.runGranularChatSave({
+        activeTarget,
+        runCommit: async (_session, metadataJson) => {
+            seenMetaArgs.push(metadataJson);
+            return { revision: 5 };
+        },
+    });
+    assert.equal(seenMetaArgs[2], undefined, 'pure message save must omit metadataJson');
+    await assert.rejects(
+        () => sandbox.flushAllPendingChatSaves(),
+        err => err === metaErr,
+    );
+
+    // C2-R1-12: syncSwipeToMes deletes send_date/gen_started/gen_finished when missing or null.
+    const msgNoInfo = {
+        mes: 's0',
+        send_date: '2026-01-01',
+        gen_started: 'gs0',
+        gen_finished: 'gf0',
+        swipe_id: 0,
+        swipes: ['s0', 's1'],
+    };
+    assert.equal(sandbox.syncSwipeToMes(null, 1, msgNoInfo), true);
+    assert.equal(msgNoInfo.mes, 's1');
+    assert.equal(Object.hasOwn(msgNoInfo, 'send_date'), false);
+    assert.equal(Object.hasOwn(msgNoInfo, 'gen_started'), false);
+    assert.equal(Object.hasOwn(msgNoInfo, 'gen_finished'), false);
+    assert.deepEqual(msgNoInfo.extra, {});
+
+    const msgWithInfo = {
+        mes: 'a0',
+        send_date: '2026-02-01',
+        gen_started: 't0s',
+        gen_finished: 't0f',
+        swipe_id: 0,
+        swipes: ['a0', 'a1-missing', 'a2-null', 'a3-valid'],
+        swipe_info: [
+            { send_date: '2026-02-01', gen_started: 't0s', gen_finished: 't0f', extra: { i: 0 } },
+            { extra: { i: 1 } },
+            { send_date: null, gen_started: null, gen_finished: null, extra: { i: 2 } },
+            { send_date: '2026-02-04', extra: { i: 3 } },
+        ],
+    };
+    assert.equal(sandbox.syncSwipeToMes(null, 1, msgWithInfo), true);
+    assert.equal(Object.hasOwn(msgWithInfo, 'send_date'), false);
+    assert.equal(Object.hasOwn(msgWithInfo, 'gen_started'), false);
+    assert.equal(Object.hasOwn(msgWithInfo, 'gen_finished'), false);
+    assert.deepEqual(msgWithInfo.extra, { i: 1 });
+
+    assert.equal(sandbox.syncSwipeToMes(null, 3, msgWithInfo), true);
+    assert.equal(msgWithInfo.send_date, '2026-02-04');
+
+    assert.equal(sandbox.syncSwipeToMes(null, 2, msgWithInfo), true);
+    assert.equal(Object.hasOwn(msgWithInfo, 'send_date'), false);
+    assert.equal(Object.hasOwn(msgWithInfo, 'gen_started'), false);
+    assert.equal(Object.hasOwn(msgWithInfo, 'gen_finished'), false);
+    assert.deepEqual(msgWithInfo.extra, { i: 2 });
 });

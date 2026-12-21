@@ -14,6 +14,10 @@ use sha2::{Digest, Sha256};
 use crate::chat_jsonl::RecordPrefix;
 use crate::sqlite::{SqliteLibrary, query_vec};
 use tt_contracts::byte_commit::CommitBegin;
+use tt_contracts::chat::{
+    AppendChatMessageRequest, ChatCommitResult, DeleteChatMessagesRequest, SwitchChatSwipeRequest,
+    UpdateChatMessageRequest, UpdateChatMetadataRequest,
+};
 use tt_domain::errors::DomainError;
 use tt_ports::byte_reader::ByteReader;
 use tt_ports::repositories::chat_commit_repository::{
@@ -97,6 +101,32 @@ impl SqliteSwipeSource {
                 ))
             })
     }
+
+    pub(super) fn restore_payload_bytes(
+        &self,
+        source_id: u32,
+        input: &[u8],
+    ) -> Result<Vec<u8>, DomainError> {
+        let mut out = Vec::with_capacity(input.len() + 256);
+        let mut prefix = RecordPrefix::default();
+        let mut is_header = true;
+
+        for raw_line in input.split(|&b| b == b'\n') {
+            let range = prefix.normalize(raw_line);
+            if range.is_empty() {
+                continue;
+            }
+            let rec = &raw_line[range];
+            if is_header {
+                is_header = false;
+                out.extend_from_slice(rec);
+            } else {
+                restore_cold_record(rec, source_id, self, &mut out)?;
+            }
+            out.push(b'\n');
+        }
+        Ok(out)
+    }
 }
 
 fn parse_fields(input: &[u8]) -> Result<Fields<'_>, DomainError> {
@@ -174,25 +204,11 @@ fn project_cold_message(
     Ok(())
 }
 
-fn restore_cold_record(
-    line_bytes: &[u8],
-    source_id: u32,
-    source: &SqliteSwipeSource,
+fn restore_cold_fields_from_original(
+    fields: &Fields<'_>,
+    orig_raw: &str,
     output: &mut Vec<u8>,
 ) -> Result<(), DomainError> {
-    let fields = parse_fields(line_bytes)?;
-    let Some(cold_raw) = fields.get(COLD_KEY) else {
-        output.extend_from_slice(line_bytes);
-        return Ok(());
-    };
-    let cold: ColdReference = serde_json::from_str(cold_raw.get())
-        .map_err(|e| DomainError::InvalidData(format!("Invalid cold swipe reference: {e}")))?;
-    if cold.source_id != source_id {
-        return Err(DomainError::InvalidData(
-            "Cold swipe reference belongs to a different source".to_string(),
-        ));
-    }
-    let orig_raw = source.original_record(cold.record)?;
     let orig_fields = parse_fields(orig_raw.as_bytes())?;
     let Some((_, orig_swipes, orig_info)) = swipe_arrays(&orig_fields) else {
         return Err(DomainError::InvalidData(
@@ -235,9 +251,49 @@ fn restore_cold_record(
         restored_info.push(i);
     }
 
-    write_message_with_swipes(output, &fields, &restored_swipes, &restored_info, None)
+    write_message_with_swipes(output, fields, &restored_swipes, &restored_info, None)
         .map_err(|e| DomainError::InternalError(format!("Restore cold swipe failed: {e}")))?;
     Ok(())
+}
+
+/// Restores unloaded `tt_swipe_cold` slots on a single incoming message JSON directly from
+/// the existing persisted SQLite `raw_json` row in-memory.
+pub(super) fn restore_cold_record_from_existing(
+    incoming_raw: &str,
+    existing_raw: &str,
+) -> Result<String, DomainError> {
+    let fields = parse_fields(incoming_raw.as_bytes())?;
+    let Some(cold_raw) = fields.get(COLD_KEY) else {
+        return Ok(incoming_raw.to_owned());
+    };
+    let _: ColdReference = serde_json::from_str(cold_raw.get())
+        .map_err(|e| DomainError::InvalidData(format!("Invalid cold swipe reference: {e}")))?;
+    let mut out = Vec::with_capacity(incoming_raw.len() + existing_raw.len());
+    restore_cold_fields_from_original(&fields, existing_raw, &mut out)?;
+    String::from_utf8(out)
+        .map_err(|e| DomainError::InternalError(format!("Restored cold record UTF-8 error: {e}")))
+}
+
+fn restore_cold_record(
+    line_bytes: &[u8],
+    source_id: u32,
+    source: &SqliteSwipeSource,
+    output: &mut Vec<u8>,
+) -> Result<(), DomainError> {
+    let fields = parse_fields(line_bytes)?;
+    let Some(cold_raw) = fields.get(COLD_KEY) else {
+        output.extend_from_slice(line_bytes);
+        return Ok(());
+    };
+    let cold: ColdReference = serde_json::from_str(cold_raw.get())
+        .map_err(|e| DomainError::InvalidData(format!("Invalid cold swipe reference: {e}")))?;
+    if cold.source_id != source_id {
+        return Err(DomainError::InvalidData(
+            "Cold swipe reference belongs to a different source".to_string(),
+        ));
+    }
+    let orig_raw = source.original_record(cold.record)?;
+    restore_cold_fields_from_original(&fields, orig_raw, output)
 }
 
 #[async_trait]
@@ -281,6 +337,7 @@ impl ChatSwipeSource for SqliteSwipeSource {
         tokio::task::spawn_blocking(move || {
             let raw = std::fs::read(&input)
                 .map_err(|e| DomainError::InternalError(format!("Read cold restore input: {e}")))?;
+            let restored = Self::restore_payload_bytes(&self, source_id, &raw)?;
             let out_file = OpenOptions::new()
                 .create(true)
                 .truncate(true)
@@ -290,44 +347,36 @@ impl ChatSwipeSource for SqliteSwipeSource {
                     DomainError::InternalError(format!("Create cold restore output: {e}"))
                 })?;
             let mut writer = BufWriter::new(out_file);
-            let mut hasher = hash.then(Sha256::new);
-            let mut prefix = RecordPrefix::default();
-            let mut line_buf = Vec::new();
-            let mut total_size = 0u64;
-            let mut is_header = true;
-
-            for raw_line in raw.split(|&b| b == b'\n') {
-                let range = prefix.normalize(raw_line);
-                if range.is_empty() {
-                    continue;
-                }
-                let rec = &raw_line[range];
-                line_buf.clear();
-                if is_header {
-                    is_header = false;
-                    line_buf.extend_from_slice(rec);
-                } else {
-                    restore_cold_record(rec, source_id, &self, &mut line_buf)?;
-                }
-                line_buf.push(b'\n');
-                writer.write_all(&line_buf).map_err(|e| {
-                    DomainError::InternalError(format!("Write cold restore output: {e}"))
-                })?;
-                if let Some(ref mut h) = hasher {
-                    h.update(&line_buf);
-                }
-                total_size += line_buf.len() as u64;
-            }
+            writer.write_all(&restored).map_err(|e| {
+                DomainError::InternalError(format!("Write cold restore output: {e}"))
+            })?;
             writer.flush().map_err(|e| {
                 DomainError::InternalError(format!("Flush cold restore output: {e}"))
             })?;
+            let sha256 = hash.then(|| {
+                let mut h = Sha256::new();
+                h.update(&restored);
+                h.finalize().into()
+            });
             Ok(RestoredChatPayload {
-                size: total_size,
-                sha256: hasher.map(|h| h.finalize().into()),
+                size: restored.len() as u64,
+                sha256,
             })
         })
         .await
         .map_err(|e| DomainError::InternalError(format!("Restore payload task failed: {e}")))?
+    }
+
+    async fn restore_payload_bytes(
+        self: Arc<Self>,
+        source_id: u32,
+        input: Vec<u8>,
+    ) -> Result<Vec<u8>, DomainError> {
+        tokio::task::spawn_blocking(move || Self::restore_payload_bytes(&self, source_id, &input))
+            .await
+            .map_err(|e| {
+                DomainError::InternalError(format!("Restore payload bytes task failed: {e}"))
+            })?
     }
 }
 
@@ -470,8 +519,6 @@ impl ChatCommitRepository for SqliteChatRepository {
                 let expected_revision = session.metadata.expected_revision;
                 let (kind, owner_key, stem) = Self::target_keys(&target)?;
                 let op = session.metadata.operation;
-                let temp_in = session.stage.path().to_path_buf();
-                let temp_out = session.stage.publish_path();
                 let bytes = session
                     .stage
                     .take_bytes_async(|e| DomainError::InternalError(e.to_string()))
@@ -482,22 +529,7 @@ impl ChatCommitRepository for SqliteChatRepository {
                         force,
                         cold_source: Some(cold),
                     } => {
-                        if let Some(parent) = temp_in.parent() {
-                            let _ = tokio::fs::create_dir_all(parent).await;
-                        }
-                        tokio::fs::write(&temp_in, &bytes).await.map_err(|e| {
-                            DomainError::InternalError(format!("Write cold stage input: {e}"))
-                        })?;
-                        let res = cold
-                            .source
-                            .restore_payload(cold.id, &temp_in, &temp_out, false)
-                            .await;
-                        let _ = tokio::fs::remove_file(&temp_in).await;
-                        let _ = res?;
-                        let restored = tokio::fs::read(&temp_out).await.map_err(|e| {
-                            DomainError::InternalError(format!("Read cold restored bytes: {e}"))
-                        })?;
-                        let _ = tokio::fs::remove_file(&temp_out).await;
+                        let restored = cold.source.restore_payload_bytes(cold.id, bytes).await?;
                         (
                             restored,
                             ChatCommitOperation::Payload {
@@ -569,5 +601,40 @@ impl ChatCommitRepository for SqliteChatRepository {
 
     async fn abort(&self, session_id: &str) -> Result<(), DomainError> {
         self.commits.abort(session_id).await
+    }
+
+    async fn append_chat_message(
+        &self,
+        request: AppendChatMessageRequest,
+    ) -> Result<ChatCommitResult, DomainError> {
+        self.append_chat_message_internal(request).await
+    }
+
+    async fn update_chat_message(
+        &self,
+        request: UpdateChatMessageRequest,
+    ) -> Result<ChatCommitResult, DomainError> {
+        self.update_chat_message_internal(request).await
+    }
+
+    async fn delete_chat_messages(
+        &self,
+        request: DeleteChatMessagesRequest,
+    ) -> Result<ChatCommitResult, DomainError> {
+        self.delete_chat_messages_internal(request).await
+    }
+
+    async fn switch_chat_swipe(
+        &self,
+        request: SwitchChatSwipeRequest,
+    ) -> Result<ChatCommitResult, DomainError> {
+        self.switch_chat_swipe_internal(request).await
+    }
+
+    async fn update_chat_metadata(
+        &self,
+        request: UpdateChatMetadataRequest,
+    ) -> Result<ChatCommitResult, DomainError> {
+        self.update_chat_metadata_direct_internal(request).await
     }
 }

@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::fs;
 
@@ -17,15 +18,15 @@ use tt_adapter_storage_core::repositories::list_sorted_world_names;
 use tt_adapter_storage_core::sillytavern_sorting::compare_sillytavern_name;
 use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
 use tt_adapter_storage_core::sqlite::world_info_sql::{
-    WORLD_ENTRY_SELECT_COLUMNS, decode_world_entry_row, list_world_books_meta_conn,
-    read_world_book_meta, read_world_entries_for_book, read_world_entry_by_uid,
-    rebuild_book_world_edges_in_tx, reconstruct_world_book_json_from_conn,
+    WORLD_ENTRY_SELECT_COLUMNS, decode_world_entry_row, delete_entries_with_revision_in_tx,
+    list_world_books_meta_conn, read_world_book_meta, read_world_entries_for_book,
+    read_world_entry_by_uid, rebuild_book_world_edges_in_tx, reconstruct_world_book_json_from_conn,
     reconstruct_world_book_json_with_revision_from_conn, replace_book_entries_with_revision_in_tx,
-    upsert_single_entries_with_revision_in_tx,
+    upsert_raw_entries_with_revision_in_tx, upsert_single_entries_with_revision_in_tx,
 };
 use tt_adapter_storage_core::sqlite::{
-    SqliteLibrary, WORLD_BOOKS_REVISION_WATERMARK_KEY, map_sqlite_error,
-    next_monotonic_revision_in_tx, now_epoch_ms, query_vec, raise_revision_watermark_in_tx,
+    SqliteLibrary, WORLD_BOOKS_REVISION_WATERMARK_KEY, map_sqlite_error, now_epoch_ms, query_vec,
+    raise_revision_watermark_in_tx,
 };
 use tt_contracts::byte_commit::CommitBegin;
 use tt_contracts::world_info::WorldInfoListItem;
@@ -37,7 +38,7 @@ use tt_domain::models::world_info::{
 };
 use tt_domain::text_search::normalize_search_query;
 use tt_ports::repositories::world_info_repository::{
-    WorldBookReplaceMode, WorldEdge, WorldEntryFtsHit, WorldInfoRepository,
+    RawWorldEntryInput, WorldBookReplaceMode, WorldEdge, WorldEntryFtsHit, WorldInfoRepository,
 };
 
 /// Minimal valid 1x1 transparent PNG used when exporting standalone worldbooks as PNG
@@ -588,6 +589,29 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
             .await
     }
 
+    async fn upsert_raw_entries_with_revision(
+        &self,
+        book_name: &str,
+        entries: Vec<RawWorldEntryInput>,
+        original_data_entries: Option<BTreeMap<String, Value>>,
+        expected_revision: Option<i64>,
+    ) -> Result<(Vec<WorldEntry>, i64), DomainError> {
+        let db_name = Self::normalize_world_db_name(book_name)?;
+        let now = now_epoch_ms();
+        self.library
+            .tx_async(move |tx| {
+                upsert_raw_entries_with_revision_in_tx(
+                    tx,
+                    &db_name,
+                    entries,
+                    original_data_entries,
+                    now,
+                    expected_revision,
+                )
+            })
+            .await
+    }
+
     async fn replace_book_entries(
         &self,
         book_name: &str,
@@ -634,7 +658,18 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
         uids: &[i64],
         expected_revision: Option<i64>,
     ) -> Result<(usize, i64), DomainError> {
-        if uids.is_empty() && expected_revision.is_none() {
+        self.delete_entries_with_options(book_name, uids, expected_revision, false)
+            .await
+    }
+
+    async fn delete_entries_with_options(
+        &self,
+        book_name: &str,
+        uids: &[i64],
+        expected_revision: Option<i64>,
+        sync_original_data: bool,
+    ) -> Result<(usize, i64), DomainError> {
+        if uids.is_empty() && expected_revision.is_none() && book_name.is_empty() {
             return Ok((0, 0));
         }
         let db_name = Self::normalize_world_db_name(book_name)?;
@@ -642,77 +677,14 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
         let now = now_epoch_ms();
         self.library
             .tx_async(move |tx| {
-                let existing_meta = read_world_book_meta(tx, &db_name)?;
-                let current_revision = existing_meta.as_ref().map(|m| m.revision).unwrap_or(0);
-                if let Some(expected) = expected_revision
-                    && expected != current_revision
-                {
-                    return Err(DomainError::Conflict(format!(
-                        "World book `{db_name}` revision conflict: expected revision {expected}, current revision {current_revision}"
-                    )));
-                }
-                let Some(meta) = existing_meta else {
-                    return Ok((0, 0));
-                };
-                if uids_owned.is_empty() {
-                    return Ok((0, current_revision));
-                }
-                let mut removed = 0usize;
-                let mut removed_keys = std::collections::HashSet::<String>::new();
-                for uid in &uids_owned {
-                    let keys: Vec<String> = query_vec(
-                        tx,
-                        "SELECT entry_key FROM world_entries WHERE book_name = ?1 AND uid = ?2",
-                        params![&db_name, uid],
-                        |r| r.get(0),
-                        [
-                            "Prepare lookup deleted world_entry key",
-                            "Query deleted world_entry key",
-                            "Read deleted world_entry key",
-                        ],
-                    )?;
-                    for k in keys {
-                        removed_keys.insert(k);
-                    }
-                    removed += tx
-                        .execute(
-                            "DELETE FROM world_entries WHERE book_name = ?1 AND uid = ?2",
-                            params![&db_name, uid],
-                        )
-                        .map_err(|e| map_sqlite_error("Delete world_entry by uid", e))?;
-                }
-                let mut next_revision = current_revision;
-                if removed > 0 {
-                    next_revision = next_monotonic_revision_in_tx(
-                        tx,
-                        WORLD_BOOKS_REVISION_WATERMARK_KEY,
-                        current_revision,
-                    )?;
-                    let next_order: Vec<String> = meta
-                        .entry_key_order
-                        .into_iter()
-                        .filter(|k| !removed_keys.contains(k))
-                        .collect();
-                    let order_json = serde_json::to_string(&next_order).map_err(|e| {
-                        DomainError::InternalError(format!("Serialize entry_key_order: {e}"))
-                    })?;
-                    let count: i64 = tx
-                        .query_row(
-                            "SELECT COUNT(*) FROM world_entries WHERE book_name = ?1",
-                            [&db_name],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| map_sqlite_error("Count remaining world_entries", e))?;
-                    tx.execute(
-                        "UPDATE world_books
-                         SET entry_key_order_json = ?1, entry_count = ?2, revision = ?3, updated_at_ms = ?4
-                         WHERE name = ?5",
-                        params![order_json, count, next_revision, now, &db_name],
-                    )
-                    .map_err(|e| map_sqlite_error("Update world_books after delete_entries", e))?;
-                    rebuild_book_world_edges_in_tx(tx, &db_name, now)?;
-                }
-                Ok((removed, next_revision))
+                delete_entries_with_revision_in_tx(
+                    tx,
+                    &db_name,
+                    &uids_owned,
+                    now,
+                    expected_revision,
+                    sync_original_data,
+                )
             })
             .await
     }

@@ -2,8 +2,11 @@ use std::collections::HashSet;
 
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Params, params};
 use tt_adapter_storage_core::sqlite::{map_sqlite_error, query_optional};
-use tt_adapter_storage_core::{ALL_PRESET_TYPES, preset_type_db_key, validate_preset_name};
+use tt_adapter_storage_core::{
+    ALL_PRESET_TYPES, SqliteSettingsRepository, preset_type_db_key, validate_preset_name,
+};
 use tt_domain::errors::DomainError;
+use tt_domain::json_document::JsonDocument;
 use tt_domain::models::preset::PresetType;
 use tt_ports::sync::{SyncProjectedEntry, SyncProjectedFile};
 
@@ -113,6 +116,18 @@ pub(super) fn project_selected_conn(
     // 1. Settings sections (each section independently selectable per Sync.md)
     for (section, rel) in SETTINGS_SECTIONS {
         let path = format!("default-user/{rel}");
+        if section == "core" {
+            if include_path(&path)
+                && let Some((bytes, updated_at_ms)) = project_core_settings_for_sync(conn)?
+            {
+                files.push(SyncProjectedFile {
+                    relative_path: path,
+                    bytes,
+                    modified_ms: non_negative_ms(updated_at_ms),
+                });
+            }
+            continue;
+        }
         project_single_json(
             conn,
             "SELECT raw_json, updated_at_ms FROM settings_sections WHERE section = ?1",
@@ -184,6 +199,40 @@ pub(super) fn project_selected_conn(
     }
 
     Ok(files)
+}
+
+/// Projects `default-user/settings.json` (`core` section) merged with the authoritative
+/// global variables (following the unified 3-tier precedence across `global_variables_v1`,
+/// legacy `settings_sections.core`, and `template_global_vars`) so `ttsync-server 2.6.0`
+/// sees the exact SillyTavern `settings.json` wire format without protocol changes.
+fn project_core_settings_for_sync(
+    conn: &Connection,
+) -> Result<Option<(Vec<u8>, i64)>, DomainError> {
+    let core_row = query_optional(
+        conn,
+        "SELECT raw_json, updated_at_ms FROM settings_sections WHERE section = 'core'",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        "Project settings_section core",
+    )?;
+    let authoritative_globals =
+        SqliteSettingsRepository::read_authoritative_global_variables_on_conn(conn)?;
+    match (core_row, authoritative_globals) {
+        (None, None) => Ok(None),
+        (Some((raw, updated_at_ms)), None) => Ok(Some((raw.into_bytes(), updated_at_ms))),
+        (None, Some((globals, globals_ts))) => {
+            let mut doc = JsonDocument::default();
+            SqliteSettingsRepository::merge_global_variables_into_doc(&mut doc, &globals)?;
+            Ok(Some((doc.to_vec(), globals_ts)))
+        }
+        (Some((raw, core_ts)), Some((globals, globals_ts))) => {
+            let mut doc = JsonDocument::parse(raw.as_bytes()).map_err(|e| {
+                DomainError::InvalidData(format!("Invalid settings core JSON: {e}"))
+            })?;
+            SqliteSettingsRepository::merge_global_variables_into_doc(&mut doc, &globals)?;
+            Ok(Some((doc.to_vec(), core_ts.max(globals_ts))))
+        }
+    }
 }
 
 fn project_single_json(
@@ -623,6 +672,18 @@ pub(super) fn scan_selected_metadata_conn(
 
     for (section, rel) in SETTINGS_SECTIONS {
         let path = format!("default-user/{rel}");
+        if section == "core" {
+            if include_path(&path)
+                && let Some((bytes, updated_at_ms)) = project_core_settings_for_sync(conn)?
+            {
+                entries.push(SyncProjectedEntry {
+                    relative_path: path,
+                    size_bytes: bytes.len() as u64,
+                    modified_ms: non_negative_ms(updated_at_ms),
+                });
+            }
+            continue;
+        }
         scan_single_json_meta(
             conn,
             "SELECT LENGTH(CAST(raw_json AS BLOB)), updated_at_ms FROM settings_sections WHERE section = ?1",
@@ -1081,6 +1142,13 @@ pub(super) fn read_projected_file_conn(
         return Ok(None);
     };
     match target {
+        SyncTarget::SettingsSection("core") => Ok(project_core_settings_for_sync(conn)?.map(
+            |(bytes, updated_at_ms)| SyncProjectedFile {
+                relative_path: relative_path.to_owned(),
+                bytes,
+                modified_ms: non_negative_ms(updated_at_ms),
+            },
+        )),
         SyncTarget::SettingsSection(section) => read_single_json_file(
             conn,
             "SELECT raw_json, updated_at_ms FROM settings_sections WHERE section = ?1",

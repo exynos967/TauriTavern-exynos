@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
@@ -7,9 +7,9 @@ use tt_domain::errors::DomainError;
 use tt_domain::models::agent::AgentChatRef;
 use tt_domain::models::chat_state::{
     ChatStateVersion, chat_variables_edited, chat_workspace_key, collect_reachable_state_ids,
-    extract_message_state_id, extract_timed_world_info_from_chat_metadata, is_system_message,
-    project_chat_variables, seed_state_from_chat_metadata_with_chat_len, set_message_state_id,
-    try_set_swipe_message_vars, try_set_swipe_state_id, validate_message_swipe_index,
+    extract_message_state_id, extract_timed_world_info_from_chat_metadata, project_chat_variables,
+    seed_state_from_chat_metadata_with_chat_len, set_message_state_id, try_set_swipe_message_vars,
+    try_set_swipe_state_id, validate_message_swipe_index,
 };
 use tt_ports::repositories::chat_state_repository::ChatStateBinding;
 use uuid::Uuid;
@@ -360,36 +360,45 @@ impl SqliteChatRepository {
         let watermark = meta
             .pointer("/extensions/tauritavern/projectedStateId")
             .and_then(Value::as_str);
-        let mut stmt = tx.prepare_cached("SELECT msg_idx, raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx DESC")
-            .map_err(|e| map_sqlite_error("Prepare active chat branch", e))?;
-        let mut rows = stmt
-            .query_map([id], |row| {
-                Ok((row.get::<_, i64>(0)? as usize, row.get::<_, String>(1)?))
-            })
-            .map_err(|e| map_sqlite_error("Load active chat branch", e))?;
-        let Some((index, raw)) = rows
-            .next()
-            .transpose()
-            .map_err(|e| map_sqlite_error("Read chat tail", e))?
+        // Fetch only the tail message via the `(chat_id, msg_idx)` index in O(1).
+        let Some((index_i64, raw)): Option<(i64, String)> = query_optional(
+            tx,
+            "SELECT msg_idx, raw_json FROM chat_messages
+             WHERE chat_id = ?1
+             ORDER BY msg_idx DESC
+             LIMIT 1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+            "Read chat tail",
+        )?
         else {
             return Ok(None);
         };
+        let index = index_i64.max(0) as usize;
         let mut last = parse(&raw)?;
         let swipe = last["swipe_id"].as_u64().unwrap_or(0) as usize;
         let mut pointer = extract_message_state_id(&last);
-        // Count non-system messages to match ST `WorldInfoTimedEffects` `coreChat.length`.
-        let mut scan_message_count: usize = usize::from(!is_system_message(&last));
-        for row in rows {
-            let (_, record) = row.map_err(|e| map_sqlite_error("Read chat branch", e))?;
-            let parsed = parse(&record)?;
-            if !is_system_message(&parsed) {
-                scan_message_count += 1;
-            }
-            if pointer.is_none()
-                && record.contains("stateId")
-                && let Some(sid) = extract_message_state_id(&parsed)
-            {
-                pointer = Some(sid);
+        if pointer.is_none() {
+            // Walk backwards only over rows whose raw JSON mentions a state pointer and stop on the
+            // first valid active-swipe match, avoiding full-chat JSON deserialization.
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT raw_json FROM chat_messages
+                     WHERE chat_id = ?1 AND msg_idx < ?2
+                       AND (INSTR(raw_json, 'stateId') > 0 OR INSTR(raw_json, 'persistStateId') > 0)
+                     ORDER BY msg_idx DESC",
+                )
+                .map_err(|e| map_sqlite_error("Prepare active chat state pointer scan", e))?;
+            let rows = stmt
+                .query_map(params![id, index_i64], |row| row.get::<_, String>(0))
+                .map_err(|e| map_sqlite_error("Scan active chat state pointers", e))?;
+            for row in rows {
+                let record = row.map_err(|e| map_sqlite_error("Read chat branch pointer", e))?;
+                let parsed = parse(&record)?;
+                if let Some(sid) = extract_message_state_id(&parsed) {
+                    pointer = Some(sid);
+                    break;
+                }
             }
         }
         let effective = pointer.as_deref().map(load).transpose()?.flatten();
@@ -400,7 +409,23 @@ impl SqliteChatRepository {
             .flatten();
         let vars = meta.get("variables").and_then(Value::as_object);
         let vars_edited = chat_variables_edited(vars, projected.as_ref(), effective.as_ref());
-        let scan_len = Some(scan_message_count);
+        // Count effective timed WorldInfo scan messages in SQL only when timed WorldInfo metadata
+        // is present, matching ST `coreChat.length` (excluding ordinary `is_system: true` rows,
+        // keeping legacy `is_system: true` rows with non-empty `extra.tool_invocations`, and
+        // excluding `role: "tool"` results whose owning assistant message is hidden).
+        let needs_timed_scan_len = meta
+            .get("timed_world_info")
+            .and_then(Value::as_object)
+            .is_some()
+            || meta
+                .get("timedWorldInfo")
+                .and_then(Value::as_object)
+                .is_some();
+        let scan_len = if needs_timed_scan_len {
+            Some(Self::count_timed_scan_messages_in_tx(tx, id)?)
+        } else {
+            None
+        };
         let incoming_timed = extract_timed_world_info_from_chat_metadata(&meta, scan_len);
         let timed_edited = incoming_timed.as_ref().is_some_and(|timed| {
             let base = projected.as_ref().or(effective.as_ref());
@@ -482,5 +507,135 @@ impl SqliteChatRepository {
             swipe_id: swipe,
             pointer_written,
         }))
+    }
+
+    /// Computes `coreChat.length` for timed WorldInfo reconciliation with O(1) SQL fast-path on
+    /// ordinary chats and minimal-column projection when tool messages or legacy `tool_invocations`
+    /// exist.
+    fn count_timed_scan_messages_in_tx(
+        tx: &Transaction<'_>,
+        chat_id: i64,
+    ) -> Result<usize, DomainError> {
+        let has_tool_activity: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM chat_messages
+                     WHERE chat_id = ?1
+                       AND (
+                           role = 'tool'
+                           OR INSTR(raw_json, 'tool_invocations') > 0
+                       )
+                 )",
+                [chat_id],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .map_err(|e| map_sqlite_error("Check chat tool activity for timed scan count", e))?;
+
+        if !has_tool_activity {
+            let count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM chat_messages
+                     WHERE chat_id = ?1
+                       AND role != 'system'
+                       AND (
+                           INSTR(raw_json, 'is_system') = 0
+                           OR json_type(raw_json, '$.is_system') IS NOT 'true'
+                       )",
+                    [chat_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("Count non-system chat messages", e))?;
+            return Ok(count.max(0) as usize);
+        }
+
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT
+                     role,
+                     CASE
+                         WHEN INSTR(raw_json, 'is_user') > 0
+                         THEN json_type(raw_json, '$.is_user') = 'true'
+                         ELSE 0
+                     END AS is_user_flag,
+                     CASE
+                         WHEN INSTR(raw_json, 'is_system') > 0
+                         THEN json_type(raw_json, '$.is_system') = 'true'
+                         ELSE 0
+                     END AS is_system_flag,
+                     CASE
+                         WHEN role = 'tool'
+                              AND INSTR(raw_json, 'tool_call_id') > 0
+                              AND json_type(raw_json, '$.tool_call_id') = 'text'
+                         THEN json_extract(raw_json, '$.tool_call_id')
+                         ELSE NULL
+                     END AS tool_call_id,
+                     CASE
+                         WHEN INSTR(raw_json, 'tool_calls') > 0
+                              AND json_type(raw_json, '$.tool_calls') = 'array'
+                         THEN json_extract(raw_json, '$.tool_calls')
+                         ELSE NULL
+                     END AS tool_calls_json,
+                     CASE
+                         WHEN INSTR(raw_json, 'tool_invocations') > 0
+                              AND json_type(raw_json, '$.extra.tool_invocations') = 'array'
+                              AND json_array_length(raw_json, '$.extra.tool_invocations') > 0
+                         THEN 1
+                         ELSE 0
+                     END AS has_tool_invocations
+                 FROM chat_messages
+                 WHERE chat_id = ?1
+                 ORDER BY msg_idx ASC",
+            )
+            .map_err(|e| map_sqlite_error("Prepare tool-aware timed scan count", e))?;
+
+        let rows = stmt
+            .query_map([chat_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            })
+            .map_err(|e| map_sqlite_error("Query tool-aware timed scan rows", e))?;
+
+        let mut hidden_tool_owners: HashMap<String, bool> = HashMap::new();
+        let mut count: usize = 0;
+
+        for row in rows {
+            let (role, is_user, is_system, tool_call_id, tool_calls_json, has_tool_invocations) =
+                row.map_err(|e| map_sqlite_error("Read tool-aware timed scan row", e))?;
+
+            if role == "tool" {
+                let owner_hidden = tool_call_id
+                    .as_deref()
+                    .and_then(|id| hidden_tool_owners.get(id))
+                    .copied()
+                    .unwrap_or(false);
+                if !owner_hidden {
+                    count += 1;
+                }
+                continue;
+            }
+
+            if !is_user
+                && let Some(raw_calls) = tool_calls_json
+                && let Ok(Value::Array(calls)) = serde_json::from_str::<Value>(&raw_calls)
+            {
+                for call in calls {
+                    if let Some(call_id) = call.get("id").and_then(Value::as_str) {
+                        hidden_tool_owners.insert(call_id.to_owned(), is_system);
+                    }
+                }
+            }
+
+            if !is_system || has_tool_invocations {
+                count += 1;
+            }
+        }
+
+        Ok(count)
     }
 }

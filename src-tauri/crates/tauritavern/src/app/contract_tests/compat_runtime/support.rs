@@ -1428,3 +1428,53 @@ pub(super) fn try_lock_host_variable_scope_now(scope_key: &str) -> Option<OwnedM
         Poll::Pending => None,
     }
 }
+
+pub(super) async fn read_decoupled_global_variables(
+    library: &Arc<tt_adapter_storage_core::sqlite::SqliteLibrary>,
+) -> serde_json::Map<String, Value> {
+    library
+        .read_async(|conn| {
+            let entry =
+                tt_adapter_storage_core::SqliteSettingsRepository::read_global_variables_entry_on_conn(
+                    conn,
+                )?;
+            Ok(entry.expect("native_settings['global_variables_v1'] must exist").0)
+        })
+        .await
+        .expect("read decoupled global_variables_v1")
+}
+
+pub(super) async fn assert_core_section_excludes_global_variables(
+    library: &Arc<tt_adapter_storage_core::sqlite::SqliteLibrary>,
+) {
+    let raw_core: Option<String> = library
+        .read_async(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT raw_json FROM settings_sections WHERE section = 'core'")
+                .map_err(|e| tt_domain::errors::DomainError::InternalError(e.to_string()))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| tt_domain::errors::DomainError::InternalError(e.to_string()))?;
+            match rows
+                .next()
+                .map_err(|e| tt_domain::errors::DomainError::InternalError(e.to_string()))?
+            {
+                Some(row) => row
+                    .get(0)
+                    .map(Some)
+                    .map_err(|e| tt_domain::errors::DomainError::InternalError(e.to_string())),
+                None => Ok(None),
+            }
+        })
+        .await
+        .expect("read raw settings_sections.core");
+    if let Some(raw_core) = raw_core {
+        let parsed: Value = serde_json::from_str(&raw_core).expect("parse raw core JSON");
+        assert!(
+            parsed
+                .pointer("/extension_settings/variables/global")
+                .is_none(),
+            "settings_sections.core must remain decoupled from variables.global: {raw_core}"
+        );
+    }
+}

@@ -737,7 +737,12 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false, commitReas
             commitContext,
             revisionSession,
         }),
-        { scope: 'full', chatRef, revisionSession },
+        {
+            scope: 'full',
+            chatRef,
+            revisionSession,
+            committedMetadata: snapshotPayload?.[0]?.chat_metadata,
+        },
     );
 }
 
@@ -748,9 +753,10 @@ export function saveGroupMetadata(groupId) {
     const chatRef = chatId ? { kind: 'group', chatId } : commitContext.chatRef;
     const revisionSession = tryCaptureGroupRevisionSession(chatId);
     const metadataSnapshot = structuredClone(persistedChatMetadata());
-    const fallbackPayload = chatId
-        ? [{ chat_metadata: metadataSnapshot, user_name: 'unused', character_name: 'unused' }, ...freezeChatMessagesSnapshot(chat)]
-        : null;
+    const buildFallbackPayload = () => [
+        { chat_metadata: metadataSnapshot, user_name: 'unused', character_name: 'unused' },
+        ...freezeChatMessagesSnapshot(chat),
+    ];
     return enqueueChatSave(async () => {
         if (!chatId) {
             console.warn('Group not found for metadata save', groupId);
@@ -766,14 +772,19 @@ export function saveGroupMetadata(groupId) {
             }),
             recover: () => saveGroupChatUnsafe(groupId, true, true, CHAT_COMMIT_REASON.MUTATION, {
                 chatId,
-                payload: fallbackPayload,
+                payload: buildFallbackPayload(),
                 commitContext,
                 revisionSession,
             }),
         });
         applyCommittedVariableProjection(projection, commitContext);
         return projection;
-    }, { scope: 'metadata', chatRef, revisionSession });
+    }, {
+        scope: 'metadata',
+        chatRef,
+        revisionSession,
+        committedMetadata: metadataSnapshot,
+    });
 }
 
 async function saveGroupChatUnsafe(groupId, shouldSaveGroup, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION, pinned = null) {

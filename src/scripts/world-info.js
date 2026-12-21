@@ -1,10 +1,13 @@
 import { getPageForItem, initPagination } from './pagination.js';
 import { Fuse } from '../lib.js';
 import {
+    deleteOriginalWorldEntry,
     flushWorldInfoSaves,
     forceOverwriteWorldInfo,
     deleteWorldInfoDocument,
+    deleteWorldInfoEntryMutation,
     discardWorldInfoDocument,
+    getOriginalWorldEntry,
     getWorldInfoConflict,
     hasWorldInfoConflict,
     isWorldInfoConflictError,
@@ -14,6 +17,8 @@ import {
     prefetchWorldInfos,
     reloadWorldInfoFromDisk,
     saveWorldInfo,
+    saveWorldInfoEntries,
+    saveWorldInfoEntry,
     worldInfoCache,
 } from './world-info-persistence.js';
 
@@ -52,14 +57,18 @@ import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tau
 import { ensureJQueryUiLoaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
 
 export {
+    deleteWorldInfoEntryMutation,
     flushWorldInfoSaves,
     forceOverwriteWorldInfo,
+    getOriginalWorldEntry,
     getWorldInfoConflict,
     hasWorldInfoConflict,
     isWorldInfoConflictError,
     listWorldInfoConflicts,
     loadWorldInfo,
     saveWorldInfo,
+    saveWorldInfoEntries,
+    saveWorldInfoEntry,
     worldInfoCache,
 };
 
@@ -244,7 +253,7 @@ function ensureWorldEntriesListDelegation(listEl) {
         rowEl.classList.toggle('disabledWIEntry', !isActive);
         this.classList.toggle('fa-toggle-off', !isActive);
         this.classList.toggle('fa-toggle-on', isActive);
-        await saveWorldInfo(name, data);
+        await saveWorldInfoEntry(name, data, uid);
     });
 
     $list.on('click.ttWiList', '.duplicate_entry_button', async function () {
@@ -254,7 +263,7 @@ function ensureWorldEntriesListDelegation(listEl) {
         const { name, data, entry } = state;
         const entryDup = duplicateWorldInfoEntry(data, entry.uid);
         if (entryDup) {
-            await saveWorldInfo(name, data);
+            await saveWorldInfoEntry(name, data, entryDup.uid);
             updateEditor(entryDup.uid);
         }
     });
@@ -268,7 +277,7 @@ function ensureWorldEntriesListDelegation(listEl) {
         const deleted = await deleteWorldInfoEntry(data, entry.uid);
         if (!deleted) return;
         deleteWIOriginalDataValue(data, entry.uid);
-        await saveWorldInfo(name, data);
+        await deleteWorldInfoEntryMutation(name, data, entry.uid);
         updateEditor(navigation_option.previous);
     });
 
@@ -1963,7 +1972,7 @@ function registerWorldInfoSlashCommands() {
             entry.content = content;
         }
 
-        await saveWorldInfo(file, data);
+        await saveWorldInfoEntry(file, data, entry.uid);
         reloadEditor(file);
 
         return String(entry.uid);
@@ -2070,7 +2079,7 @@ function registerWorldInfoSlashCommands() {
                 }
         }
 
-        await saveWorldInfo(file, data);
+        await saveWorldInfoEntry(file, data, uid);
         reloadEditor(file);
         return '';
     }
@@ -3129,18 +3138,18 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
     });
 
     $('#world_backfill_memos').off('click').on('click', async () => {
-        let counter = 0;
+        const updatedUids = [];
         for (const entry of Object.values(data.entries)) {
             if (!entry.comment && Array.isArray(entry.key) && entry.key.length > 0) {
                 entry.comment = entry.key.join(', ').slice(0, MAX_COMMENT_LENGTH);
                 setWIOriginalDataValue(data, entry.uid, 'comment', entry.comment);
-                counter++;
+                updatedUids.push(entry.uid);
             }
         }
 
-        if (counter > 0) {
-            toastr.info(`Backfilled ${counter} titles`);
-            await saveWorldInfo(name, data);
+        if (updatedUids.length > 0) {
+            toastr.info(`Backfilled ${updatedUids.length} titles`);
+            await saveWorldInfoEntries(name, data, updatedUids);
             updateEditor(navigation_option.previous);
         }
     });
@@ -3243,7 +3252,7 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
         const entries = Object.values(data.entries);
         sortWorldInfoEntries(entries);
 
-        let updated = 0;
+        const updatedUids = [];
         entries.forEach((entry, index) => {
             const newOrder = ascending
                 ? start + index * step
@@ -3252,12 +3261,12 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
 
             entry.order = newOrder;
             setWIOriginalDataValue(data, entry.uid, 'order', entry.order);
-            updated++;
+            updatedUids.push(entry.uid);
         });
 
-        if (updated > 0) {
-            toastr.info(t`Updated ${updated} Order values`, t`Apply Current Sorting`);
-            await saveWorldInfo(name, data, true);
+        if (updatedUids.length > 0) {
+            toastr.info(t`Updated ${updatedUids.length} Order values`, t`Apply Current Sorting`);
+            await saveWorldInfoEntries(name, data, updatedUids, true);
             updateEditor(navigation_option.previous);
         } else {
             toastr.info(t`All values up to date`, t`Apply Current Sorting`);
@@ -3313,6 +3322,7 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
             stop: async function (_event, _ui) {
                 const firstEntryUid = worldEntriesList.find('.world_entry').first().data('uid');
                 const minDisplayIndex = data?.entries[firstEntryUid]?.displayIndex ?? 0;
+                const updatedUids = [];
                 worldEntriesList.find('.world_entry').each(function (index) {
                     const uid = $(this).data('uid');
 
@@ -3326,11 +3336,14 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
 
                     item.displayIndex = minDisplayIndex + index;
                     setWIOriginalDataValue(data, uid, 'extensions.display_index', item.displayIndex);
+                    updatedUids.push(uid);
                 });
 
                 console.table(Object.keys(data.entries).map(uid => data.entries[uid]).map(x => ({ uid: x.uid, key: x.key.join(','), displayIndex: x.displayIndex })));
 
-                await saveWorldInfo(name, data);
+                if (updatedUids.length > 0) {
+                    await saveWorldInfoEntries(name, data, updatedUids);
+                }
             },
         });
     };
@@ -3421,27 +3434,14 @@ export function setWIOriginalDataValue(data, uid, key, value) {
     if (original) setValueByPath(original, key, value);
 }
 
-function getOriginalWorldEntry(data, uid) {
-    const entries = data.originalData?.entries;
-    return Array.isArray(entries) ? entries.find(entry => entry.uid === uid) : undefined;
-}
-
 /**
  * Deletes the original data entry corresponding to the given uid from the provided data object
  *
  * @param {object} data - The data object containing the original data entries
- * @param {string} uid - The unique identifier of the data entry to be deleted
+ * @param {string | number} uid - The unique identifier of the data entry to be deleted
  */
 export function deleteWIOriginalDataValue(data, uid) {
-    if (data.originalData && Array.isArray(data.originalData.entries)) {
-        // Non-strict equality is used here to allow for both string and number comparisons
-        // @eslint-disable-next-line eqeqeq
-        const originalIndex = data.originalData.entries.findIndex(x => x.uid == uid);
-
-        if (originalIndex >= 0) {
-            data.originalData.entries.splice(originalIndex, 1);
-        }
-    }
+    deleteOriginalWorldEntry(data, uid);
 }
 
 /** @typedef {import('./utils.js').Select2Option} Select2Option */
@@ -3647,7 +3647,7 @@ function enableKeysInputHelper({ template, entry, entryPropName, originalDataVal
             if (!noSave) {
                 data.entries[uid][entryPropName] = keys;
                 setWIOriginalDataValue(data, uid, originalDataValueName, data.entries[uid][entryPropName]);
-                await saveWorldInfo(name, data);
+                await saveWorldInfoEntry(name, data, uid);
             }
             $(this).toggleClass('empty', !data.entries[uid][entryPropName].length);
             // Update the commentInput's placeholder for primary keys
@@ -3687,7 +3687,7 @@ function enableKeysInputHelper({ template, entry, entryPropName, originalDataVal
             if (!noSave) {
                 data.entries[uid][entryPropName] = splitKeywordsAndRegexes(value);
                 setWIOriginalDataValue(data, uid, originalDataValueName, data.entries[uid][entryPropName]);
-                await saveWorldInfo(name, data);
+                await saveWorldInfoEntry(name, data, uid);
                 $(this).toggleClass('empty', !data.entries[uid][entryPropName].length);
             }
             // Update the commentInput's placeholder for primary keys
@@ -3721,7 +3721,7 @@ function handleMatchCheckboxHelper({ template, entry, fieldName, data, name }) {
         const value = $(this).prop('checked');
         data.entries[uid][fieldName] = value;
         setWIOriginalDataValue(data, uid, key, data.entries[uid][fieldName]);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     const initialValue = !!entry[fieldName];
     if (checkBoxElem[0]) checkBoxElem[0].checked = initialValue;
@@ -3833,7 +3833,7 @@ function handleCharacterFilterChangeHelper({ characterFilter, data, entry, name 
             );
         }
         setWIOriginalDataValue(data, uid, 'character_filter', data.entries[uid].characterFilter);
-        await saveWorldInfo(name, data);
+        await saveWorldInfoEntry(name, data, uid);
     });
 }
 
@@ -3853,7 +3853,7 @@ function handleProbabilityToggleHelper({ probabilityToggle, data, entry, name, p
         const value = $(this).prop('checked');
         data.entries[uid].useProbability = value;
         const probabilityContainer = $(this).closest('.world_entry').find('.probabilityContainer');
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
         value ? probabilityContainer.show() : probabilityContainer.hide();
         if (value && data.entries[uid].probability === null) {
             data.entries[uid].probability = 100;
@@ -3890,7 +3890,7 @@ function handleBooleanSelectHelper({ selectElem, entry, entryKey, data, name }) 
         const value = $(this).val();
         data.entries[uid][entryKey] = value === 'null' ? null : value === 'true';
         setWIOriginalDataValue(data, uid, extKey, data.entries[uid][entryKey]);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     const initialStr = (entry[entryKey] === null || entry[entryKey] === undefined) ? 'null' : entry[entryKey] ? 'true' : 'false';
     if (selectElem[0]) selectElem[0].value = initialStr;
@@ -3928,7 +3928,7 @@ function handleNumberInputHelper({ inputElem, entry, entryKey, data, name, min, 
         }
         data.entries[uid][entryKey] = !isNaN(value) ? value : null;
         setWIOriginalDataValue(data, uid, extKey, data.entries[uid][entryKey]);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     let initialRaw = entry[entryKey] ?? (clamp ? min : '');
     let value = Number(initialRaw);
@@ -4004,7 +4004,7 @@ async function onWorldEntryHeaderInput(_, { noSave = false, skipReset = false } 
     applyHeaderControlValue(state, this, getOriginalWorldEntry(data, entry.uid));
     if (this === comment && !skipReset) fitTitles([comment]);
     if (this === position || this === order) updatePosOrdDisplayHelper({ displayEl: positionDisplayEl, data, uid: entry.uid });
-    if (!noSave) await saveWorldInfo(name, data);
+    if (!noSave) await saveWorldInfoEntry(name, data, entry.uid);
 }
 
 /**
@@ -4069,7 +4069,7 @@ function openWorldEntryEditor(state) {
         const value = $(this).prop('checked');
         const commentContainer = $(this).closest('.world_entry').find('.commentContainer');
         data.entries[uid].addMemo = value;
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
         value ? commentContainer.show() : commentContainer.hide();
     });
     if (commentToggle[0]) commentToggle[0].checked = true;
@@ -4085,7 +4085,7 @@ function openWorldEntryEditor(state) {
         const value = Number($(this).val());
         data.entries[uid].selectiveLogic = !isNaN(value) ? value : world_info_logic.AND_ANY;
         setWIOriginalDataValue(data, uid, 'selectiveLogic', data.entries[uid].selectiveLogic);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     const initialLogic = !isNaN(Number(entry.selectiveLogic)) ? Number(entry.selectiveLogic) : world_info_logic.AND_ANY;
     if (selectiveLogicDropdown[0]) selectiveLogicDropdown[0].value = String(initialLogic);
@@ -4100,7 +4100,7 @@ function openWorldEntryEditor(state) {
         const value = $(this).prop('checked');
         data.entries[uid].selective = value;
         setWIOriginalDataValue(data, uid, 'selective', data.entries[uid].selective);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
         const keysecondary = $(this).closest('.world_entry').find('.keysecondary');
         value ? keysecondary.show() : keysecondary.hide();
     });
@@ -4136,7 +4136,7 @@ function openWorldEntryEditor(state) {
             }
         }
         setWIOriginalDataValue(data, uid, 'character_filter', data.entries[uid].characterFilter);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     if (characterExclusionInput[0]) characterExclusionInput[0].checked = isExcludeInitial;
 
@@ -4179,7 +4179,7 @@ function openWorldEntryEditor(state) {
         const value = $(this).val();
         data.entries[uid].content = value;
         setWIOriginalDataValue(data, uid, 'content', data.entries[uid].content);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
         if (!skipCount) countTokensDebounced(counter, value);
     });
     contentInput[0].value = entry.content ?? '';
@@ -4193,7 +4193,7 @@ function openWorldEntryEditor(state) {
         const value = $(this).val();
         data.entries[uid].outletName = value;
         setWIOriginalDataValue(data, uid, 'extensions.outlet_name', data.entries[uid].outletName);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     outletNameInput[0].value = entry.outletName ?? '';
     outletNameInput.one('focus', () => createEntryInputAutocomplete(outletNameInput, getOutletNameCallback(data), { allowMultiple: true }));
@@ -4217,7 +4217,7 @@ function openWorldEntryEditor(state) {
         }
         data.entries[uid].scanDepth = !isEmpty && !isNaN(value) && value >= 0 && value <= MAX_SCAN_DEPTH ? Math.floor(value) : null;
         setWIOriginalDataValue(data, uid, 'extensions.scan_depth', data.entries[uid].scanDepth);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     scanDepthInput[0].value = entry.scanDepth === null || entry.scanDepth === undefined ? '' : String(entry.scanDepth);
 
@@ -4229,7 +4229,7 @@ function openWorldEntryEditor(state) {
         const value = String($(this).val()).trim();
         data.entries[uid].group = value;
         setWIOriginalDataValue(data, uid, 'extensions.group', data.entries[uid].group);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     groupInput[0].value = entry.group ?? '';
     groupInput.one('focus', () => createEntryInputAutocomplete(groupInput, getInclusionGroupCallback(data), { allowMultiple: true }));
@@ -4242,7 +4242,7 @@ function openWorldEntryEditor(state) {
         const value = $(this).prop('checked');
         data.entries[uid].groupOverride = value;
         setWIOriginalDataValue(data, uid, 'extensions.group_override', data.entries[uid].groupOverride);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     if (groupOverrideInput[0]) groupOverrideInput[0].checked = Boolean(entry.groupOverride);
 
@@ -4283,7 +4283,7 @@ function openWorldEntryEditor(state) {
         headerEl.classList.toggle('tt-wi-delay-recursion', Boolean(toggled));
         data.entries[uid].delayUntilRecursion = value;
         setWIOriginalDataValue(data, uid, 'extensions.delay_until_recursion', data.entries[uid].delayUntilRecursion);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     const hasDelayUntilRecursion = Boolean(entry.delayUntilRecursion);
     if (delayUntilRecursionInput[0]) delayUntilRecursionInput[0].checked = hasDelayUntilRecursion;
@@ -4297,7 +4297,7 @@ function openWorldEntryEditor(state) {
                     : false;
         data.entries[uid].delayUntilRecursion = value;
         setWIOriginalDataValue(data, uid, 'extensions.delay_until_recursion', data.entries[uid].delayUntilRecursion);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     delayUntilRecursionLevelInput[0].value = ['number', 'string'].includes(typeof entry.delayUntilRecursion) ? String(entry.delayUntilRecursion) : '';
 
@@ -4322,7 +4322,7 @@ function openWorldEntryEditor(state) {
         const value = $(this).val();
         data.entries[uid].automationId = value;
         setWIOriginalDataValue(data, uid, 'extensions.automation_id', data.entries[uid].automationId);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     automationIdInput[0].value = entry.automationId ?? '';
     automationIdInput.one('focus', () => createEntryInputAutocomplete(automationIdInput, getAutomationIdCallback(data)));
@@ -4335,7 +4335,7 @@ function openWorldEntryEditor(state) {
         const value = $(this).val();
         data.entries[uid].triggers = Array.isArray(value) ? value : [];
         setWIOriginalDataValue(data, uid, 'extensions.triggers', data.entries[uid].triggers);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     const initialTriggers = Array.isArray(entry.triggers) ? entry.triggers : [];
     const triggerSet = new Set(initialTriggers);
@@ -4377,7 +4377,7 @@ function openWorldEntryEditor(state) {
         const value = $(this).prop('checked');
         data.entries[uid].ignoreBudget = value;
         setWIOriginalDataValue(data, uid, 'extensions.ignore_budget', data.entries[uid].ignoreBudget);
-        !noSave && await saveWorldInfo(name, data);
+        !noSave && await saveWorldInfoEntry(name, data, uid);
     });
     if (ignoreBudgetInput[0]) ignoreBudgetInput[0].checked = Boolean(entry.ignoreBudget);
 
@@ -6767,10 +6767,12 @@ export async function moveWorldInfoEntry(sourceName, targetName, uid, { deleteOr
             console.debug(`[WI Move] Removed entry UID ${entryUidString} from source '${sourceName}'.`);
         }
 
-        await saveWorldInfo(targetName, targetData, true);
+        await saveWorldInfoEntry(targetName, targetData, newUid, true);
         console.debug(`[WI Move] Saved target lorebook '${targetName}'.`);
-        await saveWorldInfo(sourceName, sourceData, true);
-        console.debug(`[WI Move] Saved source lorebook '${sourceName}'.`);
+        if (deleteOriginal) {
+            await deleteWorldInfoEntryMutation(sourceName, sourceData, entryUidString, true);
+            console.debug(`[WI Move] Saved source lorebook '${sourceName}'.`);
+        }
 
         console.log(`[WI Move] ${entryToMove.comment} ${deleteOriginal ? 'moved' : 'copied'} successfully to '${targetName}'.`);
 

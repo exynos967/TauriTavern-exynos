@@ -730,3 +730,347 @@ test('P1-R3-02: edits made while forceOverwriteWorldInfo is in flight are preser
     expect(remote.get('ForceRaceBook').data.entries[0].content).toBe('edit F');
     expect(persistence.hasWorldInfoConflict('ForceRaceBook')).toBe(false);
 });
+
+test('C2: incremental single-entry coalescing, delete mutation, chained revisions, and 409 conflict + force overwrite recovery', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const persistence = await load('scripts/world-info-persistence.js');
+
+    const remote = new Map([
+        ['IncBook', {
+            data: {
+                entries: {
+                    0: { uid: 0, key: ['a'], comment: 'Alpha', content: 'v1-0', disable: false },
+                    1: { uid: 1, key: ['b'], comment: 'Beta', content: 'v1-1', disable: false },
+                },
+                originalData: {
+                    name: 'IncBook',
+                    entries: [
+                        { uid: 0, keys: ['a'], comment: 'Alpha', content: 'v1-0', enabled: true },
+                        { uid: 1, keys: ['b'], comment: 'Beta', content: 'v1-1', enabled: true },
+                    ],
+                },
+            },
+            revision: 1,
+        }],
+    ]);
+    const fullCommits = [];
+    const engineCalls = [];
+    let forceGate = null;
+
+    stubWindowInvoke(window, {
+        ...createWorldInfoOpenHandlers(({ dto }) => {
+            const book = remote.get(dto.name);
+            if (!book) return null;
+            return { bytes: encodeJson(book.data), revision: book.revision };
+        }),
+        ...createByteCommitHandlers('world_info', async ({ metadata, text }) => {
+            const { name, data } = JSON.parse(text);
+            fullCommits.push({ name, expectedRevision: metadata?.expectedRevision, entries: structuredClone(data.entries) });
+            if (forceGate && metadata?.expectedRevision === undefined) {
+                const gate = forceGate;
+                forceGate = null;
+                gate.started.resolve();
+                await gate.release.promise;
+            }
+            const current = remote.get(name)?.revision ?? 0;
+            if (metadata?.expectedRevision !== undefined && metadata.expectedRevision !== current) {
+                throw { Conflict: `Full commit conflict: expected ${metadata.expectedRevision}, current ${current}` };
+            }
+            const nextRev = current + 1;
+            remote.set(name, { data, revision: nextRev });
+            return { revision: nextRev };
+        }),
+        world_info_engine_handle: ({ request }) => {
+            engineCalls.push(structuredClone(request));
+            const book = remote.get(request.bookName);
+            const current = book?.revision ?? 0;
+            if (request.expectedRevision !== undefined && request.expectedRevision !== current) {
+                throw { Conflict: `Engine conflict: expected ${request.expectedRevision}, current ${current}` };
+            }
+            if (request.action === 'upsert_raw_entries') {
+                const nextRev = current + 1;
+                for (const item of request.entries) {
+                    book.data.entries[item.entryKey] = structuredClone(item.rawEntry);
+                }
+                if (request.originalDataEntries && Array.isArray(book.data.originalData?.entries)) {
+                    for (const [key, val] of Object.entries(request.originalDataEntries)) {
+                        const idx = book.data.originalData.entries.findIndex(e => String(e.uid) === key);
+                        if (idx >= 0) book.data.originalData.entries[idx] = structuredClone(val);
+                    }
+                }
+                book.revision = nextRev;
+                return { entries: request.entries.map(i => i.rawEntry), revision: nextRev };
+            }
+            if (request.action === 'delete_entries') {
+                const nextRev = current + 1;
+                let deleted = 0;
+                for (const uid of request.uids) {
+                    if (Object.hasOwn(book.data.entries, String(uid))) {
+                        delete book.data.entries[String(uid)];
+                        deleted++;
+                    }
+                    if (request.syncOriginalData && Array.isArray(book.data.originalData?.entries)) {
+                        const idx = book.data.originalData.entries.findIndex(e => e.uid === uid);
+                        if (idx >= 0) book.data.originalData.entries.splice(idx, 1);
+                    }
+                }
+                book.revision = nextRev;
+                return { deleted, revision: nextRev };
+            }
+            throw { Unsupported: `Unexpected action ${request.action}` };
+        },
+    });
+
+    // 1. Load book (establishes revision 1) and simulate rapid keystrokes on entry 0 -> coalesces into 1 upsert_raw_entries, 0 full commits!
+    const doc = await persistence.loadWorldInfo('IncBook');
+    doc.entries[0].content = 'typing-1';
+    doc.originalData.entries[0].content = 'typing-1';
+    await persistence.saveWorldInfoEntry('IncBook', doc, 0, false);
+    doc.entries[0].content = 'typing-12';
+    doc.originalData.entries[0].content = 'typing-12';
+    await persistence.saveWorldInfoEntry('IncBook', doc, 0, false);
+    doc.entries[0].content = 'typing-123';
+    doc.originalData.entries[0].content = 'typing-123';
+    await persistence.saveWorldInfoEntry('IncBook', doc, 0, false);
+
+    await persistence.flushWorldInfoSaves();
+    expect(fullCommits.length).toBe(0);
+    expect(engineCalls.length).toBe(1);
+    expect(engineCalls[0].action).toBe('upsert_raw_entries');
+    expect(engineCalls[0].expectedRevision).toBe(1);
+    expect(engineCalls[0].entries).toHaveLength(1);
+    expect(engineCalls[0].entries[0].entryKey).toBe('0');
+    expect(engineCalls[0].entries[0].rawEntry.content).toBe('typing-123');
+    expect(engineCalls[0].originalDataEntries['0'].content).toBe('typing-123');
+    expect(remote.get('IncBook').revision).toBe(2);
+
+    // 2. Consecutive edit advances revision 2 -> 3 cleanly with 0 full commits.
+    doc.entries[1].comment = 'Beta Updated';
+    await persistence.saveWorldInfoEntry('IncBook', doc, 1, true);
+    expect(fullCommits.length).toBe(0);
+    expect(engineCalls.length).toBe(2);
+    expect(engineCalls[1].action).toBe('upsert_raw_entries');
+    expect(engineCalls[1].expectedRevision).toBe(2);
+    expect(remote.get('IncBook').revision).toBe(3);
+
+    // 3. Edit entry 1 then delete entry 1 before flush: coalesced delete removes pending upsert for uid 1!
+    doc.entries[1].content = 'doomed';
+    await persistence.saveWorldInfoEntry('IncBook', doc, 1, false);
+    delete doc.entries[1];
+    doc.originalData.entries = doc.originalData.entries.filter(e => e.uid !== 1);
+    await persistence.deleteWorldInfoEntryMutation('IncBook', doc, 1, false);
+
+    await persistence.flushWorldInfoSaves();
+    expect(fullCommits.length).toBe(0);
+    expect(engineCalls.length).toBe(3);
+    expect(engineCalls[2]).toEqual({
+        action: 'delete_entries',
+        bookName: 'IncBook',
+        uids: [1],
+        expectedRevision: 3,
+        syncOriginalData: true,
+    });
+    expect(remote.get('IncBook').revision).toBe(4);
+    expect(remote.get('IncBook').data.entries[1]).toBeUndefined();
+    expect(remote.get('IncBook').data.originalData.entries.map(e => e.uid)).toEqual([0]);
+
+    // 4. 409 conflict on incremental single-entry edit pauses auto-save (NEVER falls back or swallows 409!)
+    //    and forceOverwriteWorldInfo preserves in-flight single-entry edits!
+    remote.get('IncBook').revision = 5; // external concurrent edit
+    doc.entries[0].content = 'conflict-draft-1';
+    await expect(persistence.saveWorldInfoEntry('IncBook', doc, 0, true)).rejects.toThrow(/409/);
+    expect(fullCommits.length).toBe(0);
+    expect(persistence.hasWorldInfoConflict('IncBook')).toBe(true);
+
+    // Single-entry edit while parked updates conflict localData without issuing backend IPC.
+    const callsAtConflict = engineCalls.length;
+    doc.entries[0].content = 'conflict-draft-2';
+    await persistence.saveWorldInfoEntry('IncBook', doc, 0, false);
+    await persistence.flushWorldInfoSaves('worldinfo_debounced_save');
+    expect(engineCalls.length).toBe(callsAtConflict);
+    expect(persistence.getWorldInfoConflict('IncBook').localData.entries[0].content).toBe('conflict-draft-2');
+
+    // Start forceOverwriteWorldInfo (paused in flight), then submit another single-entry edit mid-flight!
+    const activeForceGate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+    forceGate = activeForceGate;
+    const forcePromise = persistence.forceOverwriteWorldInfo('IncBook');
+    await activeForceGate.started.promise;
+
+    doc.entries[0].content = 'in-flight-entry-edit';
+    await persistence.saveWorldInfoEntry('IncBook', doc, 0, false);
+
+    activeForceGate.release.resolve();
+    const afterForce = await forcePromise;
+    expect(afterForce.entries[0].content).toBe('in-flight-entry-edit');
+    expect(remote.get('IncBook').revision).toBe(6);
+    expect(persistence.hasWorldInfoConflict('IncBook')).toBe(false);
+
+    // Flushing persists the in-flight single-entry edit cleanly onto the new revision 6 -> 7!
+    await persistence.flushWorldInfoSaves();
+    expect(remote.get('IncBook').data.entries[0].content).toBe('in-flight-entry-edit');
+    expect(remote.get('IncBook').revision).toBe(7);
+
+    // 5. Mixed delete + upsert in the SAME debounced window chains returned revisions (7 -> 8 -> 9) with 0 full commits!
+    const fullBeforeMixed = fullCommits.length;
+    const engineBeforeMixed = engineCalls.length;
+    doc.entries[2] = { uid: 2, key: ['c'], comment: 'Gamma', content: 'gamma-body', disable: false };
+    await persistence.saveWorldInfoEntry('IncBook', doc, 2, false);
+    delete doc.entries[0];
+    await persistence.deleteWorldInfoEntryMutation('IncBook', doc, 0, false);
+    await persistence.flushWorldInfoSaves();
+    expect(fullCommits.length).toBe(fullBeforeMixed);
+    expect(engineCalls.slice(engineBeforeMixed)).toEqual([
+        {
+            action: 'delete_entries',
+            bookName: 'IncBook',
+            uids: [0],
+            expectedRevision: 7,
+            syncOriginalData: true,
+        },
+        {
+            action: 'upsert_raw_entries',
+            bookName: 'IncBook',
+            entries: [{ entryKey: '2', rawEntry: { uid: 2, key: ['c'], comment: 'Gamma', content: 'gamma-body', disable: false } }],
+            expectedRevision: 8,
+        },
+    ]);
+    expect(remote.get('IncBook').revision).toBe(9);
+
+    // 6. Pending whole-book saveWorldInfo is NOT downgraded by a subsequent saveWorldInfoEntry,
+    //    and a subsequent whole-book saveWorldInfo promotes pending incremental edits to full commit!
+    doc.entries[2].content = 'via-full';
+    await persistence.saveWorldInfo('IncBook', doc, false);
+    doc.entries[2].comment = 'Gamma Full+Inc';
+    await persistence.saveWorldInfoEntry('IncBook', doc, 2, false);
+    await persistence.flushWorldInfoSaves();
+    expect(fullCommits.length).toBe(fullBeforeMixed + 1);
+    expect(fullCommits.at(-1).expectedRevision).toBe(9);
+    expect(remote.get('IncBook').revision).toBe(10);
+
+    doc.entries[2].content = 'promoted-to-full';
+    await persistence.saveWorldInfoEntry('IncBook', doc, 2, false);
+    await persistence.saveWorldInfo('IncBook', doc, false);
+    await persistence.flushWorldInfoSaves();
+    expect(fullCommits.length).toBe(fullBeforeMixed + 2);
+    expect(fullCommits.at(-1).expectedRevision).toBe(10);
+    expect(remote.get('IncBook').revision).toBe(11);
+});
+
+test('C2-R1-07: world-info.js originalData helpers maintain object, numeric uid, string uid, and id-only arrays consistently', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const worldInfo = await load('scripts/world-info.js');
+
+    const cases = [
+        {
+            name: 'DomOrigObj',
+            originalEntries: {
+                17: { uid: 17, content: 'old-17', enabled: true },
+                18: { uid: 18, content: 'old-18', enabled: true },
+            },
+            verifyEdited(doc) {
+                expect(Array.isArray(doc.originalData.entries)).toBe(false);
+                expect(doc.originalData.entries['17'].content).toBe('new-17');
+                expect(doc.originalData.entries['17'].enabled).toBe(false);
+            },
+            verifyDeleted(doc) {
+                expect(Array.isArray(doc.originalData.entries)).toBe(false);
+                expect(Object.hasOwn(doc.originalData.entries, '17')).toBe(false);
+                expect(doc.originalData.entries['18'].content).toBe('old-18');
+            },
+        },
+        {
+            name: 'DomOrigArrNumUid',
+            originalEntries: [
+                { uid: 17, content: 'old-17', enabled: true },
+                { uid: 18, content: 'old-18', enabled: true },
+            ],
+            verifyEdited(doc) {
+                expect(Array.isArray(doc.originalData.entries)).toBe(true);
+                expect(doc.originalData.entries[0].content).toBe('new-17');
+                expect(doc.originalData.entries[0].enabled).toBe(false);
+            },
+            verifyDeleted(doc) {
+                expect(doc.originalData.entries.map(e => e.uid)).toEqual([18]);
+            },
+        },
+        {
+            name: 'DomOrigArrStrUid',
+            originalEntries: [
+                { uid: '17', content: 'old-17', enabled: true },
+                { uid: '18', content: 'old-18', enabled: true },
+            ],
+            verifyEdited(doc) {
+                expect(Array.isArray(doc.originalData.entries)).toBe(true);
+                expect(doc.originalData.entries[0].content).toBe('new-17');
+                expect(doc.originalData.entries[0].enabled).toBe(false);
+            },
+            verifyDeleted(doc) {
+                expect(doc.originalData.entries.map(e => e.uid)).toEqual(['18']);
+            },
+        },
+        {
+            name: 'DomOrigArrNumId',
+            originalEntries: [
+                { id: 17, content: 'old-17', enabled: true },
+                { id: 18, content: 'old-18', enabled: true },
+            ],
+            verifyEdited(doc) {
+                expect(Array.isArray(doc.originalData.entries)).toBe(true);
+                expect(doc.originalData.entries[0].content).toBe('new-17');
+                expect(doc.originalData.entries[0].enabled).toBe(false);
+            },
+            verifyDeleted(doc) {
+                expect(doc.originalData.entries.map(e => e.id)).toEqual([18]);
+            },
+        },
+    ];
+
+    const engineCalls = [];
+    stubWindowInvoke(window, {
+        world_info_engine_handle: ({ request }) => {
+            engineCalls.push(structuredClone(request));
+            return { entries: request.entries ?? [], deleted: request.uids?.length ?? 0, revision: engineCalls.length + 1 };
+        },
+    });
+
+    for (const item of cases) {
+        const doc = {
+            entries: {
+                17: { uid: 17, key: ['a'], content: 'old-17', disable: false },
+                18: { uid: 18, key: ['b'], content: 'old-18', disable: false },
+            },
+            originalData: {
+                name: item.name,
+                entries: structuredClone(item.originalEntries),
+            },
+        };
+
+        doc.entries[17].content = 'new-17';
+        doc.entries[17].disable = true;
+        worldInfo.setWIOriginalDataValue(doc, 17, 'content', 'new-17');
+        worldInfo.setWIOriginalDataValue(doc, '17', 'enabled', false);
+        item.verifyEdited(doc);
+
+        await worldInfo.saveWorldInfoEntry(item.name, doc, 17, true);
+        const upsertCall = engineCalls.at(-1);
+        expect(upsertCall.action).toBe('upsert_raw_entries');
+        expect(upsertCall.originalDataEntries['17'].content).toBe('new-17');
+        expect(upsertCall.originalDataEntries['17'].enabled).toBe(false);
+
+        delete doc.entries[17];
+        worldInfo.deleteWIOriginalDataValue(doc, 17);
+        item.verifyDeleted(doc);
+
+        await worldInfo.deleteWorldInfoEntryMutation(item.name, doc, 17, true);
+        const deleteCall = engineCalls.at(-1);
+        expect(deleteCall.action).toBe('delete_entries');
+        expect(deleteCall.uids).toEqual([17]);
+        expect(deleteCall.syncOriginalData).toBe(true);
+    }
+});

@@ -759,12 +759,13 @@ async fn rebind_global_worldbooks_preserves_unrelated_settings_and_emits_revisio
         .expect("rebind must return SettingsRevisionTransition");
     assert_ne!(tr1.previous, tr1.current);
 
-    let after_rebind = fixture
+    let stored_after_rebind = fixture
         .settings_repository
         .load_user_settings()
         .await
-        .unwrap()
-        .settings;
+        .unwrap();
+    let after_rebind = stored_after_rebind.settings;
+    let core_hash_after_rebind = stored_after_rebind.section_hashes.get("core").cloned();
     assert_eq!(
         after_rebind
             .get::<Vec<String>>(&["world_info_settings", "world_info", "globalSelect"])
@@ -786,7 +787,8 @@ async fn rebind_global_worldbooks_preserves_unrelated_settings_and_emits_revisio
         vec!["GlobalLoreBook".to_string()]
     );
 
-    // P1-R3-08: Subsequent global variable write chains SettingsRevisionTransition cleanly.
+    // P1-R3-08 + Phase C2 decoupling: Subsequent global variable write persists into decoupled
+    // `native_settings['global_variables_v1']` while keeping `settings_sections.core` hash invariant.
     let global_write = th
         .replace_variables(
             &TavernChatContextDto::default(),
@@ -802,5 +804,32 @@ async fn rebind_global_worldbooks_preserves_unrelated_settings_and_emits_revisio
         .settings_revision_transition
         .expect("global variable write must return SettingsRevisionTransition");
     assert_eq!(tr2.previous, tr1.current);
-    assert_ne!(tr2.previous, tr2.current);
+    assert_eq!(
+        tr2.current, tr1.current,
+        "decoupled global variable write must keep settings_sections revision invariant"
+    );
+    let stored_after_global = fixture
+        .settings_repository
+        .load_user_settings()
+        .await
+        .unwrap();
+    assert_eq!(stored_after_global.revision, tr1.current);
+    assert_eq!(
+        stored_after_global.section_hashes.get("core").cloned(),
+        core_hash_after_rebind
+    );
+    assert_eq!(
+        stored_after_global
+            .settings
+            .get::<i64>(&["extension_settings", "variables", "global", "day"])
+            .unwrap(),
+        Some(42)
+    );
+    assert_eq!(
+        read_decoupled_global_variables(&fixture.sqlite_library)
+            .await
+            .get("day"),
+        Some(&json!(42))
+    );
+    assert_core_section_excludes_global_variables(&fixture.sqlite_library).await;
 }

@@ -926,8 +926,9 @@ async fn context_compiler_ejs_opt_out_extension_prompt_positions_and_chat_global
     );
     assert!(compiled.history_end_index <= compiled.messages.len());
 
-    // 2. Global variable convergence: writing via ChatStateService persists into core settings
-    // `extension_settings.variables.global` and reports the exact settings revision transition.
+    // 2. Global variable convergence: writing via ChatStateService persists into decoupled
+    // `native_settings['global_variables_v1']` while keeping `settings_sections.core` hash
+    // invariant and still surfacing through merged `load_user_settings()`.
     let initial_settings = fixture
         .settings_repository
         .load_user_settings()
@@ -959,7 +960,10 @@ async fn context_compiler_ejs_opt_out_extension_prompt_positions_and_chat_global
         .settings_revision_transition
         .expect("global var write must emit settings revision transition");
     assert_eq!(rev_transition.previous, initial_settings.revision);
-    assert_ne!(rev_transition.current, initial_settings.revision);
+    assert_eq!(
+        rev_transition.current, initial_settings.revision,
+        "decoupled global variable write must keep settings_sections revision invariant"
+    );
 
     let global_vars = fixture
         .chat_state_service
@@ -972,13 +976,24 @@ async fn context_compiler_ejs_opt_out_extension_prompt_positions_and_chat_global
         .settings_repository
         .load_user_settings()
         .await
-        .expect("load core settings");
+        .expect("load merged settings");
     assert_eq!(stored_settings.revision, rev_transition.current);
+    assert_eq!(
+        stored_settings.section_hashes.get("core"),
+        initial_settings.section_hashes.get("core")
+    );
     let shared_day: Option<Value> = stored_settings
         .settings
         .get(&["extension_settings", "variables", "global", "shared_day"])
-        .expect("read shared_day from core settings");
+        .expect("read shared_day from merged settings");
     assert_eq!(shared_day, Some(json!(17)));
+    assert_eq!(
+        read_decoupled_global_variables(&fixture.sqlite_library)
+            .await
+            .get("shared_day"),
+        Some(&json!(17))
+    );
+    assert_core_section_excludes_global_variables(&fixture.sqlite_library).await;
 
     // 3. Chat/Local convergence: editing `chat_metadata.variables` via ChatCommitService::finish
     // (external ST plugin mutation with stale projectedStateId watermark) reconciles a new state version.

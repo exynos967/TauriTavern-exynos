@@ -27,6 +27,63 @@ pub struct ChatCommitResult {
     pub projection: Option<ChatVariableProjection>,
 }
 
+/// Request to append a single chat message to an existing chat with required CAS revision guard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppendChatMessageRequest {
+    pub target: ChatTarget,
+    pub message_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_json: Option<String>,
+    pub expected_revision: i64,
+}
+
+/// Request to update a single chat message row by 0-based `msg_idx` with required CAS revision guard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateChatMessageRequest {
+    pub target: ChatTarget,
+    pub msg_idx: usize,
+    pub message_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_json: Option<String>,
+    pub expected_revision: i64,
+}
+
+/// Request to delete one or more chat messages by 0-based `msg_idx` and compact subsequent indices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteChatMessagesRequest {
+    pub target: ChatTarget,
+    pub msg_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_json: Option<String>,
+    pub expected_revision: i64,
+}
+
+/// Request to switch the active swipe on a single persisted chat message directly in SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchChatSwipeRequest {
+    pub target: ChatTarget,
+    pub msg_idx: usize,
+    pub swipe_id: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_json: Option<String>,
+    pub expected_revision: i64,
+}
+
+/// Request to update a chat's header metadata (or a single extension namespace) directly in one call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateChatMetadataRequest {
+    pub target: ChatTarget,
+    pub metadata_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub expected_revision: i64,
+}
+
 /// Unified locator for character and group chat payloads across ports, application, and IPC.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]

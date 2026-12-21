@@ -51,12 +51,18 @@ pub enum GlobalVariableOp {
 }
 
 /// Atomic global-variable update applied inside the SQLite settings write transaction.
-/// `Patch` replays only mutated keys against the latest persisted map so concurrent updates to
-/// disjoint global keys are never clobbered by a stale pre-computation snapshot.
+/// - `Patch` replays dot/bracket-path operations against the latest persisted map (for native
+///   template/macro writes) so concurrent updates to disjoint keys are never clobbered.
+/// - `PatchTopLevel` replays literal top-level key mutations (`insert` / `remove` without
+///   dot/bracket path splitting) for frontend ST global variable synchronization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GlobalVariablesUpdate {
     ReplaceAll(Map<String, Value>),
     Patch(Vec<GlobalVariableOp>),
+    PatchTopLevel {
+        set: Map<String, Value>,
+        delete: Vec<String>,
+    },
 }
 
 /// Authoritative outcome of writing global variables inside the SQLite settings transaction.

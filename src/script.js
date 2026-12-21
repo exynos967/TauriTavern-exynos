@@ -41,6 +41,7 @@ import {
     initializeColdSwipes,
     coldSwipesEnabled,
     acceptActiveChatRevision,
+    getActiveChatRevision,
     captureActiveChatRevisionSession,
     isActiveChatRevisionSession,
     clearActiveChatRevision,
@@ -50,12 +51,23 @@ import {
     hydrateMessageSwipes,
     readColdSwipeRecord,
     buildCharacterChatTarget,
+    buildGroupChatTarget,
+    resolveCharacterDirectoryId,
     loadCharacterChatPayload,
     loadGroupChatPayload,
     normalizeChatFileName,
     saveCharacterChatPayload,
     saveCharacterChatMetadata,
+    saveGroupChatPayload,
 } from './scripts/chat-payload-transport.js';
+import {
+    appendChatMessageCommit,
+    deleteChatMessagesCommit,
+    switchChatSwipeCommit,
+    updateChatMessageCommit,
+    updateChatMetadataDirect,
+} from './scripts/tauri/chat/transport.js';
+import { extractErrorText } from './scripts/util/command-error-utils.js';
 import { getActiveChatSnapshot } from './tauri/main/adapters/st/active-chat-ref.js';
 import { chatCompletionSources, textCompletionTypes } from './tauri/main/adapters/st/host-availability.js';
 import { composeAuthorsNote, extension_prompt_roles, extension_prompt_types, isWorldInfoInjection } from './scripts/extension-prompts.js';
@@ -661,6 +673,7 @@ export function replaceChatContents(messages, { chatTarget = undefined, preserve
         chat[index] = messages[index];
     }
     chat.length = messages.length;
+    captureTrackedChatMetadataBaseline();
 }
 
 /**
@@ -669,10 +682,52 @@ export function replaceChatContents(messages, { chatTarget = undefined, preserve
 export let swipeState = SWIPE_STATE.NONE;
 let chatSaveTimeout;
 let pendingChatSaveTask = null;
+/** @type {{ kind: 'full' } | { kind: 'update', msgIdx: number } | { kind: 'delete', msgIndices: number[] } | { kind: 'swipe', msgIdx: number, swipeId: number } | null} */
+let pendingChatSaveKind = null;
+/** JSON fingerprint of the last loaded or persisted `persistedChatMetadata()` baseline. */
+let trackedChatMetadataSnapshotJson = null;
 let importFlashTimeout;
 export let isChatSaving = false;
 let chatSaveQueue = Promise.resolve();
 let pendingChatSaveTasks = 0;
+
+function serializePersistedChatMetadataSnapshot(metadata = persistedChatMetadata()) {
+    try {
+        const text = JSON.stringify(metadata);
+        return typeof text === 'string' && text[0] === '{' ? text : null;
+    } catch {
+        return null;
+    }
+}
+
+function captureTrackedChatMetadataBaseline(metadata = persistedChatMetadata()) {
+    trackedChatMetadataSnapshotJson = serializePersistedChatMetadataSnapshot(metadata);
+}
+
+function buildCommittedMetadataBaseline(committedMetadata, projection) {
+    const source = committedMetadata && typeof committedMetadata === 'object'
+        ? committedMetadata
+        : persistedChatMetadata();
+    let base;
+    try {
+        base = structuredClone(source);
+    } catch {
+        const fallbackJson = serializePersistedChatMetadataSnapshot(source);
+        if (fallbackJson === null) {
+            return null;
+        }
+        base = JSON.parse(fallbackJson);
+    }
+    delete base.lastInContextMessageId;
+    if (projection && typeof projection === 'object' && typeof projection.stateId === 'string' && projection.stateId) {
+        if (projection.variables && typeof projection.variables === 'object' && !Array.isArray(projection.variables)) {
+            base.variables = structuredClone(projection.variables);
+        }
+        setProjectedChatStateId(base, projection.stateId);
+        projectTimedWorldInfoToMetadata(base, projection.timedWorldInfo);
+    }
+    return serializePersistedChatMetadataSnapshot(base);
+}
 
 function updateChatSaveBusyFlag() {
     isChatSaving = pendingChatSaveTasks > 0;
@@ -691,6 +746,8 @@ function updateChatSaveBusyFlag() {
  */
 /** @type {Map<string, unknown>} */
 const failedChatSavesByScope = new Map();
+/** @type {Set<number>} */
+const failedChatSaveSessionTokens = new Set();
 /** @type {Set<Promise<unknown>>} */
 const activeTrackedChatSaves = new Set();
 
@@ -707,14 +764,31 @@ function serializeChatRefKey(chatRef) {
     return 'anonymous';
 }
 
-function chatSaveFailureKey(chatRef, scope) {
-    return `${serializeChatRefKey(chatRef)}::${scope === 'metadata' ? 'metadata' : 'full'}`;
+function normalizeChatSaveScope(scope) {
+    if (scope === 'metadata') return 'metadata';
+    if (scope === 'message') return 'message';
+    return 'full';
 }
 
-export function enqueueChatSave(task, { trackFailure = true, scope = 'full', chatRef = undefined, revisionSession = undefined } = {}) {
+function chatSaveFailureKey(chatRef, scope) {
+    return `${serializeChatRefKey(chatRef)}::${normalizeChatSaveScope(scope)}`;
+}
+
+export function enqueueChatSave(
+    task,
+    {
+        trackFailure = true,
+        scope = 'full',
+        chatRef = undefined,
+        revisionSession = undefined,
+        includesMetadata = undefined,
+        committedMetadata = undefined,
+        saveOutcome = undefined,
+    } = {},
+) {
     pendingChatSaveTasks += 1;
     updateChatSaveBusyFlag();
-    const resolvedScope = scope === 'metadata' ? 'metadata' : 'full';
+    const resolvedScope = normalizeChatSaveScope(scope);
     const resolvedChatRef = chatRef === undefined ? tryGetActiveChatRef() : chatRef;
     const resolvedRevisionSession = revisionSession === undefined
         ? captureActiveChatRevisionSession(resolvedChatRef)
@@ -727,14 +801,42 @@ export function enqueueChatSave(task, { trackFailure = true, scope = 'full', cha
             try {
                 const result = await task(resolvedRevisionSession);
                 if (trackFailure) {
-                    if (resolvedScope === 'full') {
+                    const effectiveScope = saveOutcome?.fullFallbackCommitted ? 'full' : resolvedScope;
+                    const effectiveIncludesMetadata = Boolean(
+                        saveOutcome?.fullFallbackCommitted
+                        || includesMetadata
+                        || effectiveScope === 'full'
+                        || effectiveScope === 'metadata',
+                    );
+                    if (effectiveScope === 'full' || effectiveScope === 'message') {
                         completedChatSaveSeq += 1;
                     }
-                    // A full save covers both message history and metadata for this exact chat;
-                    // a metadata-only save ONLY clears metadata failures for this exact chat and
-                    // must never clear a previously failed full chat save or another chat's failure.
+                    if (
+                        effectiveIncludesMetadata
+                        && (!resolvedRevisionSession || isActiveChatRevisionSession(resolvedRevisionSession))
+                    ) {
+                        const nextBaseline = buildCommittedMetadataBaseline(
+                            saveOutcome?.committedMetadata ?? committedMetadata,
+                            result,
+                        );
+                        if (nextBaseline !== null) {
+                            trackedChatMetadataSnapshotJson = nextBaseline;
+                        }
+                    }
+                    // Scope failure clearing semantics:
+                    // - 'full' covers both message history and metadata -> clears full, message, metadata.
+                    // - 'message' with metadataJson atomically covers message + metadata -> clears message, metadata.
+                    // - pure 'message' (no metadataJson) -> ONLY clears message, NEVER clears metadata or full.
+                    // - 'metadata' -> ONLY clears metadata, NEVER clears full or message.
                     failedChatSavesByScope.delete(failureKey);
-                    if (resolvedScope === 'full') {
+                    if (effectiveScope === 'full') {
+                        failedChatSavesByScope.delete(chatSaveFailureKey(resolvedChatRef, 'full'));
+                        failedChatSavesByScope.delete(chatSaveFailureKey(resolvedChatRef, 'message'));
+                        failedChatSavesByScope.delete(chatSaveFailureKey(resolvedChatRef, 'metadata'));
+                        if (resolvedRevisionSession?.sessionToken != null) {
+                            failedChatSaveSessionTokens.delete(resolvedRevisionSession.sessionToken);
+                        }
+                    } else if (effectiveScope === 'message' && effectiveIncludesMetadata) {
                         failedChatSavesByScope.delete(chatSaveFailureKey(resolvedChatRef, 'metadata'));
                     }
                 }
@@ -742,6 +844,12 @@ export function enqueueChatSave(task, { trackFailure = true, scope = 'full', cha
             } catch (error) {
                 if (trackFailure) {
                     failedChatSavesByScope.set(failureKey, error);
+                    if (
+                        (resolvedScope === 'full' || resolvedScope === 'message')
+                        && resolvedRevisionSession?.sessionToken != null
+                    ) {
+                        failedChatSaveSessionTokens.add(resolvedRevisionSession.sessionToken);
+                    }
                 }
                 throw error;
             } finally {
@@ -2447,6 +2555,7 @@ export function cancelDebouncedChatSave() {
         chatSaveTimeout = null;
     }
     pendingChatSaveTask = null;
+    pendingChatSaveKind = null;
 }
 
 /**
@@ -2566,7 +2675,10 @@ export async function deleteMessage(id, swipeDeletionIndex = undefined, askConfi
     chat_metadata.tainted = true;
 
     updateViewMessageIds();
-    saveChatDebounced();
+    scheduleDebouncedGranularChatSave(
+        { kind: 'delete', msgIndices: [index] },
+        () => saveChatMessageDelete([index]),
+    );
     void cleanupDeletedMessageStates([deletedMessage], undefined, sessionGuard);
 
     if (this_edit_mes_id === index) {
@@ -4971,6 +5083,9 @@ class StreamingProcessor {
                 this.abortController.abort();
                 return -1;
             }
+            this.appendedNewMessage = Boolean(replyRes?.appendedNewMessage);
+            this.saveSeqBeforeReply = replyRes?.saveSeqBeforeReply ?? completedChatSaveSeq;
+            this.chatLengthAfterReply = replyRes?.chatLengthAfterReply ?? chat.length;
             const resolvedTarget = replyRes?.targetMessage ?? null;
             messageId = resolvedTarget ? chat.indexOf(resolvedTarget) : -1;
             if (messageId < 0) {
@@ -5244,9 +5359,20 @@ class StreamingProcessor {
                 return;
             }
 
-            await saveChatConditional(this.type === 'impersonate'
+            const streamCommitReason = this.type === 'impersonate'
                 ? CHAT_COMMIT_REASON.MUTATION
-                : CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
+                : CHAT_COMMIT_REASON.GENERATION_CHECKPOINT;
+            const canUseGranularReplySave = this.type !== 'impersonate'
+                && Boolean(capturedMessage)
+                && chat.length === this.chatLengthAfterReply
+                && completedChatSaveSeq === this.saveSeqBeforeReply;
+            if (canUseGranularReplySave && this.appendedNewMessage && messageId === chat.length - 1 && chat[messageId] === capturedMessage) {
+                await saveChatMessageAppend(capturedMessage, streamCommitReason);
+            } else if (canUseGranularReplySave && !this.appendedNewMessage && chat[messageId] === capturedMessage) {
+                await saveChatMessageUpdate(messageId, streamCommitReason);
+            } else {
+                await saveChatConditional(streamCommitReason);
+            }
 
             const isAborted = this.isStopped || this.abortController.signal.aborted;
             if (this.abortedBySessionChange || !isSameActiveChatSession(sessionGuard)) {
@@ -7578,6 +7704,9 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         let persistedCheckpoint = false;
         let abortedBySessionChange = false;
         let savedTargetMessage = null;
+        let appendedNewMessage = false;
+        let saveSeqBeforeReply = -1;
+        let chatLengthAfterReply = -1;
         if (isImpersonate) {
             $('#send_textarea').val(getMessage)[0].dispatchEvent(new Event('input', { bubbles: true }));
             await eventSource.emit(event_types.IMPERSONATE_READY, getMessage);
@@ -7587,9 +7716,9 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         } else {
             // Without streaming we'll be having a full message on continuation. Treat it as a last chunk.
             if (originalType !== 'continue') {
-                ({ type, getMessage, persistedCheckpoint = false, abortedBySessionChange = false, targetMessage: savedTargetMessage = null } = await saveReply({ type, getMessage, title, swipes, reasoning, imageUrls, reasoningSignature, native, providerReplay, promptCache, hasToolCalls, compiledTurnState, generationSessionGuard: turnSessionGuard, abortSignal: generationAbortSignal }));
+                ({ type, getMessage, persistedCheckpoint = false, abortedBySessionChange = false, targetMessage: savedTargetMessage = null, appendedNewMessage = false, saveSeqBeforeReply = -1, chatLengthAfterReply = -1 } = await saveReply({ type, getMessage, title, swipes, reasoning, imageUrls, reasoningSignature, native, providerReplay, promptCache, hasToolCalls, compiledTurnState, generationSessionGuard: turnSessionGuard, abortSignal: generationAbortSignal }));
             } else {
-                ({ type, getMessage, persistedCheckpoint = false, abortedBySessionChange = false, targetMessage: savedTargetMessage = null } = await saveReply({ type: 'appendFinal', getMessage, title, swipes, reasoning: promptReasoning.formatContinuation(reasoning), imageUrls, reasoningSignature, native, providerReplay, promptCache, hasToolCalls, compiledTurnState, generationSessionGuard: turnSessionGuard, abortSignal: generationAbortSignal }));
+                ({ type, getMessage, persistedCheckpoint = false, abortedBySessionChange = false, targetMessage: savedTargetMessage = null, appendedNewMessage = false, saveSeqBeforeReply = -1, chatLengthAfterReply = -1 } = await saveReply({ type: 'appendFinal', getMessage, title, swipes, reasoning: promptReasoning.formatContinuation(reasoning), imageUrls, reasoningSignature, native, providerReplay, promptCache, hasToolCalls, compiledTurnState, generationSessionGuard: turnSessionGuard, abortSignal: generationAbortSignal }));
             }
             if (abortedBySessionChange || !isSameActiveChatSession(generationSessionGuard)) {
                 unblockGeneration(type);
@@ -7672,9 +7801,22 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         }
         console.debug('Chat save called by /Generate');
         if (!persistedCheckpoint || isImpersonate) {
-            await saveChatConditional(isImpersonate
+            const genCommitReason = isImpersonate
                 ? CHAT_COMMIT_REASON.MUTATION
-                : CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
+                : CHAT_COMMIT_REASON.GENERATION_CHECKPOINT;
+            const canUseGranularReplySave = !isImpersonate
+                && !persistedCheckpoint
+                && Boolean(savedTargetMessage)
+                && chat.length === chatLengthAfterReply
+                && completedChatSaveSeq === saveSeqBeforeReply;
+            const savedTargetIdx = canUseGranularReplySave ? chat.indexOf(savedTargetMessage) : -1;
+            if (canUseGranularReplySave && appendedNewMessage && savedTargetIdx === chat.length - 1) {
+                await saveChatMessageAppend(savedTargetMessage, genCommitReason);
+            } else if (canUseGranularReplySave && !appendedNewMessage && savedTargetIdx >= 0) {
+                await saveChatMessageUpdate(savedTargetIdx, genCommitReason);
+            } else {
+                await saveChatConditional(genCommitReason);
+            }
         }
         unblockGeneration(type);
         streamingProcessor = null;
@@ -8323,7 +8465,7 @@ export async function sendMessageAsUser(messageText, messageBias, insertAt = nul
         let chat_id;
         await withChatSurfaceStructureMutation(async () => {
             chat.push(message);
-            await saveChatConditional(commitReason);
+            await saveChatMessageAppend(message, commitReason);
             if (!isSameActiveChatSession(guard)) return;
             chat_id = (chat.length - 1);
             await eventSource.emit(event_types.MESSAGE_SENT, chat_id);
@@ -9091,6 +9233,8 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
 
     let oldMessage = '';
     let targetMessage = lastMessage;
+    let appendedNewMessage = false;
+    const saveSeqBeforeReply = completedChatSaveSeq;
     let capturedSwipeId = lastMessage ? Number(lastMessage.swipe_id ?? 0) : 0;
     let capturedContent = null;
     let capturedSwipeMeta = null;
@@ -9285,6 +9429,7 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         const emitMessageEvents = !fromStreaming && shouldEmitCharacterMessageEvents(newMessage, hasToolCalls);
         await withChatSurfaceStructureMutation(async () => {
             chat.push(newMessage);
+            appendedNewMessage = true;
             emitMessageEvents && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
             if (isSameActiveChatSession(sessionGuard)) {
                 addOneMessage(chat[chat_id], { transient: fromStreaming });
@@ -9389,7 +9534,16 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         return { type, getMessage, persistedCheckpoint: false, abortedBySessionChange: true };
     }
 
-    return { type, getMessage, persistedCheckpoint, abortedBySessionChange: false, targetMessage: item };
+    return {
+        type,
+        getMessage,
+        persistedCheckpoint,
+        abortedBySessionChange: false,
+        targetMessage: item,
+        appendedNewMessage,
+        saveSeqBeforeReply,
+        chatLengthAfterReply: chat.length,
+    };
 }
 
 let branchStateProjectionEpoch = 0;
@@ -10056,16 +10210,20 @@ export function ensureSwipes(message) {
         updated = true;
     }
 
-    /** @type {() => SwipeInfo} */
-    const createSwipeInfo = () => ({
-        send_date: message.send_date,
-        gen_started: message.gen_started,
-        gen_finished: message.gen_finished,
-        extra: {},
-    });
+    /** @type {(index: number) => SwipeInfo} */
+    const createSwipeInfo = (index) => (index === message.swipe_id
+        ? {
+            send_date: message.send_date,
+            gen_started: message.gen_started,
+            gen_finished: message.gen_finished,
+            extra: {},
+        }
+        : {
+            extra: {},
+        });
 
     if (!Array.isArray(message.swipe_info)) {
-        message.swipe_info = message.swipes.map(_ => createSwipeInfo());
+        message.swipe_info = message.swipes.map((_, index) => createSwipeInfo(index));
         updated = true;
     }
 
@@ -10078,7 +10236,7 @@ export function ensureSwipes(message) {
         if (!message.swipe_info[i] || typeof message.swipe_info[i] !== 'object') {
             updated = true;
             console.warn('The message had missing or invalid swipe_info for a swipe. It has been backfilled.', message);
-            message.swipe_info[i] = createSwipeInfo();
+            message.swipe_info[i] = createSwipeInfo(i);
         }
     }
 
@@ -10186,10 +10344,10 @@ export function syncSwipeToMes(messageId = null, swipeId = null, targetMessage =
         return false;
     }
 
-    // Backfill swipe_info if missing.
+    // Backfill swipe_info if missing without copying another swipe's send_date.
     if (!Array.isArray(targetMessage.swipe_info)) {
         targetMessage.swipe_info = targetMessage.swipes.map(_ => ({
-            send_date: targetMessage.send_date,
+            send_date: void 0,
             gen_started: void 0,
             gen_finished: void 0,
             extra: {},
@@ -10203,15 +10361,30 @@ export function syncSwipeToMes(messageId = null, swipeId = null, targetMessage =
     }
 
     const targetSwipeInfo = targetMessage?.swipe_info?.[targetSwipeId];
-    if (typeof targetSwipeInfo !== 'object') {
+    const hasSwipeInfoObject = Boolean(targetSwipeInfo && typeof targetSwipeInfo === 'object' && !Array.isArray(targetSwipeInfo));
+    if (!hasSwipeInfoObject) {
         console.warn(`[syncSwipeToMes] Invalid swipe info: ${targetSwipeId}`);
     }
 
     targetMessage.mes = targetMessage.swipes[targetSwipeId];
-    targetMessage.send_date = targetSwipeInfo?.send_date;
-    targetMessage.gen_started = targetSwipeInfo?.gen_started;
-    targetMessage.gen_finished = targetSwipeInfo?.gen_finished;
-    targetMessage.extra = structuredClone(targetSwipeInfo?.extra) ?? {};
+    if (hasSwipeInfoObject && targetSwipeInfo.send_date != null) {
+        targetMessage.send_date = targetSwipeInfo.send_date;
+    } else {
+        delete targetMessage.send_date;
+    }
+    if (hasSwipeInfoObject && targetSwipeInfo.gen_started != null) {
+        targetMessage.gen_started = targetSwipeInfo.gen_started;
+    } else {
+        delete targetMessage.gen_started;
+    }
+    if (hasSwipeInfoObject && targetSwipeInfo.gen_finished != null) {
+        targetMessage.gen_finished = targetSwipeInfo.gen_finished;
+    } else {
+        delete targetMessage.gen_finished;
+    }
+    targetMessage.extra = (hasSwipeInfoObject && targetSwipeInfo.extra && typeof targetSwipeInfo.extra === 'object' && !Array.isArray(targetSwipeInfo.extra))
+        ? structuredClone(targetSwipeInfo.extra)
+        : {};
 
     return true;
 }
@@ -10540,6 +10713,7 @@ export function saveChatDebounced() {
     const selectedGroup = selected_group;
 
     cancelDebouncedChatSave();
+    pendingChatSaveKind = { kind: 'full' };
 
     pendingChatSaveTask = async () => {
         if (selectedGroup !== selected_group) {
@@ -10561,6 +10735,7 @@ export function saveChatDebounced() {
         const task = pendingChatSaveTask;
         chatSaveTimeout = null;
         pendingChatSaveTask = null;
+        pendingChatSaveKind = null;
         await task?.();
     }, DEFAULT_SAVE_EDIT_TIMEOUT);
 }
@@ -10574,10 +10749,11 @@ export function flushDebouncedChatSave() {
     clearTimeout(chatSaveTimeout);
     chatSaveTimeout = null;
     pendingChatSaveTask = null;
+    pendingChatSaveKind = null;
     return task();
 }
 
-async function flushAllPendingChatSaves() {
+export async function flushAllPendingChatSaves() {
     /** @type {Set<Promise<unknown>>} */
     const watched = new Set(activeTrackedChatSaves);
     const flushed = flushDebouncedChatSave();
@@ -10615,6 +10791,7 @@ async function flushAllPendingChatSaves() {
         const activeRef = tryGetActiveChatRef();
         const preferredKeys = [
             chatSaveFailureKey(activeRef, 'full'),
+            chatSaveFailureKey(activeRef, 'message'),
             chatSaveFailureKey(activeRef, 'metadata'),
         ];
         for (const key of preferredKeys) {
@@ -10648,6 +10825,381 @@ function tryCaptureCharacterRevisionSession({ characterName, avatarUrl, fileName
     } catch {
         return null;
     }
+}
+
+function isUnsupportedChatCommandError(error) {
+    if (!error) return false;
+    if (error?.code === 'conflict' || error?.status === 409 || error?.code === 'integrity') {
+        return false;
+    }
+    let current = error;
+    for (let depth = 0; depth < 5 && current !== null && current !== undefined; depth += 1) {
+        if (typeof current === 'object' && Object.hasOwn(current, 'Unsupported')) {
+            return true;
+        }
+        if (typeof current === 'object' && 'cause' in current) {
+            current = current.cause;
+        } else {
+            break;
+        }
+    }
+    const text = extractErrorText(error);
+    return /(unexpected ipc command|command .* not found|unknown command|not supported|not implemented)/i.test(text);
+}
+
+function freezeSingleChatMessage(message) {
+    try {
+        return structuredClone(message);
+    } catch {
+        return JSON.parse(JSON.stringify(message));
+    }
+}
+
+function isMatchingPendingChatSaveKind(existing, next) {
+    if (!existing || !next || existing.kind !== next.kind) {
+        return false;
+    }
+    if (existing.kind === 'update' || existing.kind === 'swipe') {
+        return existing.msgIdx === next.msgIdx;
+    }
+    return false;
+}
+
+function tryResolveActiveChatTarget() {
+    if (selected_group) {
+        const group = groups.find(x => x.id == selected_group) ?? null;
+        const chatId = group?.chat_id ?? null;
+        if (!chatId) {
+            return null;
+        }
+        try {
+            return {
+                kind: 'group',
+                group,
+                character: null,
+                characterName: null,
+                avatarUrl: null,
+                fileName: null,
+                chatId,
+                target: buildGroupChatTarget(chatId),
+                chatRef: { kind: 'group', chatId },
+            };
+        } catch {
+            return null;
+        }
+    }
+    if (this_chid === undefined) {
+        return null;
+    }
+    const character = characters[this_chid] ?? null;
+    const fileName = character?.chat ?? null;
+    if (!fileName) {
+        return null;
+    }
+    try {
+        return {
+            kind: 'character',
+            group: null,
+            character,
+            characterName: character.name,
+            avatarUrl: character.avatar,
+            fileName,
+            chatId: null,
+            target: buildCharacterChatTarget({
+                characterName: character.name,
+                avatarUrl: character.avatar,
+                fileName,
+            }),
+            chatRef: {
+                kind: 'character',
+                characterId: resolveCharacterDirectoryId(character.name, character.avatar),
+                fileName: normalizeChatFileName(fileName),
+            },
+        };
+    } catch {
+        return null;
+    }
+}
+
+function canUseGranularChatCommit(activeTarget, { allowedPendingKind = null } = {}) {
+    if (!activeTarget) {
+        return false;
+    }
+    const activeRevision = getActiveChatRevision(activeTarget.target);
+    if (!Number.isSafeInteger(activeRevision) || activeRevision <= 0) {
+        return false;
+    }
+    const activeSession = captureActiveChatRevisionSession(activeTarget.target);
+    if (!activeSession || failedChatSaveSessionTokens.has(activeSession.sessionToken)) {
+        return false;
+    }
+    if (chatSaveTimeout && pendingChatSaveTask) {
+        if (!allowedPendingKind || !isMatchingPendingChatSaveKind(pendingChatSaveKind, allowedPendingKind)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+async function runGranularChatSave({ activeTarget, commitReason = CHAT_COMMIT_REASON.MUTATION, runCommit, allowedPendingKind = null }) {
+    if (!canUseGranularChatCommit(activeTarget, { allowedPendingKind })) {
+        return await saveChatConditional(commitReason);
+    }
+
+    const pinnedMetadata = structuredClone(persistedChatMetadata());
+    const currentMetadataJson = serializePersistedChatMetadataSnapshot(pinnedMetadata);
+    if (currentMetadataJson === null) {
+        return await saveChatConditional(commitReason);
+    }
+
+    cancelDebouncedChatSave();
+
+    const revisionSession = captureActiveChatRevisionSession(activeTarget.target);
+    if (!revisionSession) {
+        return await saveChatConditional(commitReason);
+    }
+
+    const metadataChanged = currentMetadataJson !== trackedChatMetadataSnapshotJson;
+    const metadataJsonToCommit = metadataChanged ? currentMetadataJson : undefined;
+    if (metadataChanged) {
+        cancelDebouncedMetadataSave();
+    }
+
+    const pinnedChatSnapshot = chat.slice();
+    const commitContext = captureVariableProjectionCommitContext(pinnedChatSnapshot);
+    const buildFallbackPayload = () => [
+        {
+            chat_metadata: pinnedMetadata,
+            user_name: 'unused',
+            character_name: 'unused',
+        },
+        ...freezeChatMessagesSnapshot(pinnedChatSnapshot),
+    ];
+
+    const commitFullFallback = async ({ force, session }) => {
+        const payload = buildFallbackPayload();
+        if (activeTarget.kind === 'group') {
+            return await saveGroupChatPayload({
+                id: activeTarget.chatId,
+                payload,
+                force,
+                commitReason,
+                revisionSession: session,
+            });
+        }
+        return await saveCharacterChatPayload({
+            characterName: activeTarget.characterName,
+            avatarUrl: activeTarget.avatarUrl,
+            fileName: activeTarget.fileName,
+            payload,
+            force,
+            commitReason,
+            revisionSession: session,
+        });
+    };
+
+    const saveOutcome = {
+        fullFallbackCommitted: false,
+        committedMetadata: metadataChanged ? pinnedMetadata : null,
+    };
+
+    const savePromise = enqueueChatSave(async () => {
+        if (activeTarget.character) {
+            activeTarget.character.date_last_chat = Date.now();
+        } else if (activeTarget.group) {
+            activeTarget.group.date_last_chat = Date.now();
+        }
+        const projection = await runChatSave({
+            title: activeTarget.kind === 'group' ? t`Group Chat could not be saved` : t`Chat could not be saved`,
+            revisionSession,
+            save: async () => {
+                try {
+                    return await runCommit(revisionSession, metadataJsonToCommit);
+                } catch (error) {
+                    if (!isUnsupportedChatCommandError(error)) {
+                        throw error;
+                    }
+                    saveOutcome.fullFallbackCommitted = true;
+                    saveOutcome.committedMetadata = pinnedMetadata;
+                    return await commitFullFallback({ force: false, session: revisionSession });
+                }
+            },
+            recover: () => {
+                saveOutcome.fullFallbackCommitted = true;
+                saveOutcome.committedMetadata = pinnedMetadata;
+                return commitFullFallback({ force: true, session: revisionSession });
+            },
+        });
+        applyCommittedVariableProjection(projection, commitContext);
+        return projection;
+    }, {
+        scope: 'message',
+        includesMetadata: metadataChanged,
+        committedMetadata: metadataChanged ? pinnedMetadata : undefined,
+        saveOutcome,
+        chatRef: activeTarget.chatRef,
+        revisionSession,
+    });
+
+    const chatId = getCurrentChatId();
+    const itemizedPromptsSnapshot = captureItemizedPromptsSaveSnapshot(chatId);
+    const postSavePromise = enqueueChatSave(() => saveItemizedPrompts(chatId, {
+        entriesSnapshot: itemizedPromptsSnapshot,
+        cloneFromActive: false,
+    }), { trackFailure: false });
+
+    await Promise.all([savePromise, postSavePromise, saveTokenCache()]);
+}
+
+function scheduleDebouncedGranularChatSave(kind, runGranular) {
+    const chid = this_chid;
+    const selectedGroup = selected_group;
+    const activeTarget = tryResolveActiveChatTarget();
+
+    if (!canUseGranularChatCommit(activeTarget, { allowedPendingKind: kind })) {
+        saveChatDebounced();
+        return;
+    }
+
+    cancelDebouncedChatSave();
+    pendingChatSaveKind = kind;
+    pendingChatSaveTask = async () => {
+        if (selectedGroup !== selected_group) {
+            console.warn('Chat save timeout triggered, but group changed. Aborting.');
+            return;
+        }
+
+        if (chid !== this_chid) {
+            console.warn('Chat save timeout triggered, but chid changed. Aborting.');
+            return;
+        }
+
+        console.debug('Granular chat save timeout triggered');
+        await runGranular();
+        console.debug('Chat saved');
+    };
+
+    chatSaveTimeout = setTimeout(async () => {
+        const task = pendingChatSaveTask;
+        chatSaveTimeout = null;
+        pendingChatSaveTask = null;
+        pendingChatSaveKind = null;
+        await task?.();
+    }, DEFAULT_SAVE_EDIT_TIMEOUT);
+}
+
+/**
+ * Incrementally persists a single edited message via `update_chat_message`,
+ * falling back cleanly to `saveChatConditional()` when incremental guards do not hold.
+ * @param {number} msgIdx
+ * @param {string} [commitReason]
+ */
+export async function saveChatMessageUpdate(msgIdx, commitReason = CHAT_COMMIT_REASON.MUTATION) {
+    if (!Number.isSafeInteger(msgIdx) || msgIdx < 0 || msgIdx >= chat.length || !chat[msgIdx] || typeof chat[msgIdx] !== 'object') {
+        return await saveChatConditional(commitReason);
+    }
+    const activeTarget = tryResolveActiveChatTarget();
+    const frozenMessage = freezeSingleChatMessage(chat[msgIdx]);
+    return await runGranularChatSave({
+        activeTarget,
+        commitReason,
+        allowedPendingKind: { kind: 'update', msgIdx },
+        runCommit: (session, metadataJson) => updateChatMessageCommit({
+            target: activeTarget.target,
+            msgIdx,
+            message: frozenMessage,
+            metadataJson,
+            commitReason,
+            revisionSession: session,
+        }),
+    });
+}
+
+/**
+ * Incrementally persists one or more deleted message indices via `delete_chat_messages`,
+ * falling back cleanly to `saveChatConditional()` when incremental guards do not hold.
+ * @param {number[]} msgIndices
+ * @param {string} [commitReason]
+ */
+export async function saveChatMessageDelete(msgIndices, commitReason = CHAT_COMMIT_REASON.MUTATION) {
+    if (!Array.isArray(msgIndices) || msgIndices.length === 0 || !msgIndices.every(i => Number.isSafeInteger(i) && i >= 0)) {
+        return await saveChatConditional(commitReason);
+    }
+    const normalizedIndices = Array.from(new Set(msgIndices)).sort((a, b) => a - b);
+    const activeTarget = tryResolveActiveChatTarget();
+    return await runGranularChatSave({
+        activeTarget,
+        commitReason,
+        allowedPendingKind: null,
+        runCommit: (session, metadataJson) => deleteChatMessagesCommit({
+            target: activeTarget.target,
+            msgIndices: normalizedIndices,
+            metadataJson,
+            commitReason,
+            revisionSession: session,
+        }),
+    });
+}
+
+/**
+ * Incrementally persists switching to an existing swipe via `switch_chat_swipe`,
+ * falling back cleanly to `saveChatConditional()` when incremental guards do not hold.
+ * @param {number} msgIdx
+ * @param {number} swipeId
+ * @param {string} [commitReason]
+ */
+export async function saveChatSwipeSwitch(msgIdx, swipeId, commitReason = CHAT_COMMIT_REASON.MUTATION) {
+    if (
+        !Number.isSafeInteger(msgIdx)
+        || msgIdx < 0
+        || msgIdx >= chat.length
+        || !Number.isSafeInteger(swipeId)
+        || swipeId < 0
+        || !Array.isArray(chat[msgIdx]?.swipes)
+        || swipeId >= chat[msgIdx].swipes.length
+    ) {
+        return await saveChatConditional(commitReason);
+    }
+    const activeTarget = tryResolveActiveChatTarget();
+    return await runGranularChatSave({
+        activeTarget,
+        commitReason,
+        allowedPendingKind: { kind: 'swipe', msgIdx, swipeId },
+        runCommit: (session, metadataJson) => switchChatSwipeCommit({
+            target: activeTarget.target,
+            msgIdx,
+            swipeId,
+            metadataJson,
+            commitReason,
+            revisionSession: session,
+        }),
+    });
+}
+
+/**
+ * Incrementally persists a single newly appended message via `append_chat_message`,
+ * falling back cleanly to `saveChatConditional()` when incremental guards do not hold.
+ * @param {object} message
+ * @param {string} [commitReason]
+ */
+export async function saveChatMessageAppend(message, commitReason = CHAT_COMMIT_REASON.MUTATION) {
+    if (!message || typeof message !== 'object' || message.tt_swipe_cold || chat[chat.length - 1] !== message) {
+        return await saveChatConditional(commitReason);
+    }
+    const activeTarget = tryResolveActiveChatTarget();
+    const frozenMessage = freezeSingleChatMessage(message);
+    return await runGranularChatSave({
+        activeTarget,
+        commitReason,
+        allowedPendingKind: null,
+        runCommit: (session, metadataJson) => appendChatMessageCommit({
+            target: activeTarget.target,
+            message: frozenMessage,
+            metadataJson,
+            commitReason,
+            revisionSession: session,
+        }),
+    });
 }
 
 /**
@@ -10723,7 +11275,12 @@ export async function saveChat(...args) {
 
     return enqueueChatSave(
         () => saveChatUnsafe({ ...options, pinned }),
-        { scope: 'full', chatRef: pinnedChatRef, revisionSession: pinnedRevisionSession },
+        {
+            scope: 'full',
+            chatRef: pinnedChatRef,
+            revisionSession: pinnedRevisionSession,
+            committedMetadata: pinnedPayload[0].chat_metadata,
+        },
     );
 }
 
@@ -11702,7 +12259,7 @@ function updateMessage(div) {
 
     setMessageText(messageId, text);
 
-    return { mesBlock, text, mes, bias };
+    return { mesBlock, text, mes, bias, messageId };
 }
 
 function setMessageText(messageId, text) {
@@ -11772,7 +12329,7 @@ function restoreMessageEditFocus(element, ownedFocus) {
 }
 
 function messageEditAuto(div) {
-    const { mesBlock, text, mes, bias } = updateMessage(div);
+    const { mesBlock, text, mes, bias, messageId } = updateMessage(div);
 
     mesBlock.find('.mes_text').val('');
     mesBlock.find('.mes_text').val(messageFormatting(
@@ -11786,7 +12343,10 @@ function messageEditAuto(div) {
     ));
     mesBlock.find('.mes_bias').empty();
     mesBlock.find('.mes_bias').append(messageFormatting(bias, '', false, false, -1, {}, false));
-    saveChatDebounced();
+    scheduleDebouncedGranularChatSave(
+        { kind: 'update', msgIdx: messageId },
+        () => saveChatMessageUpdate(messageId),
+    );
 }
 
 /**
@@ -11998,6 +12558,7 @@ async function messageEditDone(div) {
     const element = div.closest('.mes')[0];
     const ownedFocus = element.contains(document.activeElement);
     const { mesBlock, bias } = updateMessage(div);
+    const editedMessage = chat[messageId];
 
     await eventSource.emit(event_types.MESSAGE_EDITED, messageId);
     const mes = chat[messageId];
@@ -12018,7 +12579,11 @@ async function messageEditDone(div) {
 
     await finalizeMessageContent(messageId, event_types.MESSAGE_UPDATED);
     try {
-        await saveChatConditional();
+        if (chat[messageId] === editedMessage) {
+            await saveChatMessageUpdate(messageId);
+        } else {
+            await saveChatConditional();
+        }
     } finally {
         showSwipeButtons();
         restoreMessageEditFocus(element, ownedFocus);
@@ -13226,37 +13791,65 @@ export async function saveMetadata() {
         avatarUrl: pinnedAvatarUrl,
         fileName: pinnedFileName,
     });
-    const fallbackPayload = [
-        { chat_metadata: pinnedMetadata, user_name: 'unused', character_name: 'unused' },
-        ...freezeChatMessagesSnapshot(pinnedChatSnapshot),
-    ];
     return enqueueChatSave(async () => {
         const projection = await runChatSave({
             title: t`Chat could not be saved`,
             revisionSession,
-            save: () => saveCharacterChatMetadata({
-                characterName: pinnedCharacterName,
-                avatarUrl: pinnedAvatarUrl,
-                fileName: pinnedFileName,
-                chatMetadata: pinnedMetadata,
-                revisionSession,
-            }),
-            recover: () => saveChatUnsafe({
-                force: true,
-                pinned: {
-                    character,
+            save: async () => {
+                const target = buildCharacterChatTarget({
                     characterName: pinnedCharacterName,
                     avatarUrl: pinnedAvatarUrl,
                     fileName: pinnedFileName,
-                    payload: fallbackPayload,
-                    commitContext,
+                });
+                const activeRevision = getActiveChatRevision(target);
+                if (Number.isSafeInteger(activeRevision) && activeRevision >= 1) {
+                    try {
+                        return await updateChatMetadataDirect({
+                            target,
+                            chatMetadata: pinnedMetadata,
+                            revisionSession,
+                        });
+                    } catch (error) {
+                        if (!isUnsupportedChatCommandError(error)) {
+                            throw error;
+                        }
+                    }
+                }
+                return await saveCharacterChatMetadata({
+                    characterName: pinnedCharacterName,
+                    avatarUrl: pinnedAvatarUrl,
+                    fileName: pinnedFileName,
+                    chatMetadata: pinnedMetadata,
                     revisionSession,
-                },
-            }),
+                });
+            },
+            recover: () => {
+                const fallbackPayload = [
+                    { chat_metadata: pinnedMetadata, user_name: 'unused', character_name: 'unused' },
+                    ...freezeChatMessagesSnapshot(pinnedChatSnapshot),
+                ];
+                return saveChatUnsafe({
+                    force: true,
+                    pinned: {
+                        character,
+                        characterName: pinnedCharacterName,
+                        avatarUrl: pinnedAvatarUrl,
+                        fileName: pinnedFileName,
+                        payload: fallbackPayload,
+                        commitContext,
+                        revisionSession,
+                    },
+                });
+            },
         });
         applyCommittedVariableProjection(projection, commitContext);
         return projection;
-    }, { scope: 'metadata', chatRef: commitContext.chatRef, revisionSession });
+    }, {
+        scope: 'metadata',
+        chatRef: commitContext.chatRef,
+        revisionSession,
+        committedMetadata: pinnedMetadata,
+    });
 }
 
 export async function saveChatConditional(commitReason = CHAT_COMMIT_REASON.MUTATION) {
@@ -13940,6 +14533,17 @@ export async function swipe(event, direction, { source, repeated, message = chat
         return;
     }
 
+    // Preserve knowledge of unrelated pending edits before cancelling debounced timer.
+    const hadUnrelatedPendingDebouncedSave = Boolean(
+        chatSaveTimeout
+        && pendingChatSaveTask
+        && !isMatchingPendingChatSaveKind(pendingChatSaveKind, { kind: 'swipe', msgIdx: mesId }),
+    );
+    const hadPersistedSwipes = Array.isArray(chat[mesId]?.swipes)
+        && chat[mesId].swipes.length > 1
+        && typeof chat[mesId].swipe_id === 'number';
+    const originalSwipeCount = hadPersistedSwipes ? chat[mesId].swipes.length : 0;
+
     // Cancel pending save to prevent accidental swipe_id overwrites.
     cancelDebouncedChatSave();
 
@@ -14055,7 +14659,21 @@ export async function swipe(event, direction, { source, repeated, message = chat
         } else if (source != SWIPE_SOURCE.BACK && !skipSave) {
             // Avoid scheduling a redundant debounced save when generation already committed a checkpoint.
             if (!generation || completedChatSaveSeq === saveSeqBeforeGen) {
-                saveChatDebounced();
+                const isExistingSwipeSwitch = !generation
+                    && !hadUnrelatedPendingDebouncedSave
+                    && source !== SWIPE_SOURCE.DELETE
+                    && hadPersistedSwipes
+                    && clampedId !== originalSwipeId
+                    && clampedId >= 0
+                    && clampedId < originalSwipeCount;
+                if (isExistingSwipeSwitch) {
+                    scheduleDebouncedGranularChatSave(
+                        { kind: 'swipe', msgIdx: mesId, swipeId: clampedId },
+                        () => saveChatSwipeSwitch(mesId, clampedId),
+                    );
+                } else {
+                    saveChatDebounced();
+                }
             }
         }
 
@@ -15871,7 +16489,8 @@ jQuery(async function () {
                 }
                 reconcileMountedChatSurface();
                 chat_metadata.tainted = true;
-                const saved = saveChatConditional();
+                const deletedIndices = Array.from({ length: deletedMessages.length }, (_, offset) => deleteFrom + offset);
+                const saved = saveChatMessageDelete(deletedIndices);
                 void cleanupDeletedMessageStates(deletedMessages, saved, sessionGuard);
                 await saved;
                 setChatScrollTop(getChatScrollHeight());

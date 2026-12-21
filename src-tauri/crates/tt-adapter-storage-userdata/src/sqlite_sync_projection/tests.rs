@@ -2367,3 +2367,315 @@ fn agent_runs_projects_only_chat_scoped_terminal_statuses_across_full_enum() {
         }
     }
 }
+
+#[test]
+fn decoupled_global_variables_sync_roundtrip_preserves_settings_json_wire_format() {
+    use tt_adapter_storage_core::SqliteSettingsRepository;
+    use tt_domain::models::settings::revision::GlobalVariablesUpdate;
+
+    let src_dir = tempfile::tempdir().expect("src tempdir");
+    let dst_dir = tempfile::tempdir().expect("dst tempdir");
+    let src_lib = SqliteLibrary::open(src_dir.path()).expect("open src sqlite");
+    let dst_lib = SqliteLibrary::open(dst_dir.path()).expect("open dst sqlite");
+    let src_proj = SqliteSyncProjection::new(Arc::clone(&src_lib));
+    let dst_proj = SqliteSyncProjection::new(Arc::clone(&dst_lib));
+
+    // Seed clean core section + decoupled `global_variables_v1` on source node.
+    src_lib
+        .with_tx(|tx| {
+            let core = r#"{"extension_settings":{"other":"keep"}}"#;
+            tx.execute(
+                "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                 VALUES ('core', ?1, ?2, 1000)",
+                params![core, sha256_hex(core.as_bytes())],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed core", e))?;
+            let mut vars = serde_json::Map::new();
+            vars.insert("world_day".to_string(), serde_json::json!(42));
+            SqliteSettingsRepository::write_global_variables_in_tx(
+                tx,
+                GlobalVariablesUpdate::ReplaceAll(vars),
+                2500,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // `project_selected`, `scan_selected_metadata`, and `read_projected_file` agree byte-for-byte
+    // and report `max(core_ts, globals_ts) == 2500`.
+    let projected = src_proj
+        .project_selected(&|rel| rel == "default-user/settings.json", true)
+        .unwrap();
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0].modified_ms, 2500);
+    let scanned = src_proj
+        .scan_selected_metadata(&|rel| rel == "default-user/settings.json", true)
+        .unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].size_bytes, projected[0].bytes.len() as u64);
+    assert_eq!(scanned[0].modified_ms, 2500);
+    let read_on_demand = src_proj
+        .read_projected_file("default-user/settings.json", true)
+        .unwrap()
+        .expect("on-demand read");
+    assert_eq!(read_on_demand.bytes, projected[0].bytes);
+    assert_eq!(read_on_demand.modified_ms, 2500);
+
+    let wire: serde_json::Value = serde_json::from_slice(&projected[0].bytes).unwrap();
+    assert_eq!(wire["extension_settings"]["other"], "keep");
+    assert_eq!(
+        wire["extension_settings"]["variables"]["global"]["world_day"],
+        42
+    );
+
+    // Applying synced `default-user/settings.json` onto destination node decouples `variables.global`
+    // into `native_settings['global_variables_v1']` while stripping it from `settings_sections.core`.
+    dst_proj
+        .apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: "default-user/settings.json".to_string(),
+                bytes: projected[0].bytes.clone(),
+                modified_ms: projected[0].modified_ms,
+            }],
+            true,
+        )
+        .unwrap();
+
+    let (dst_core_raw, dst_globals) = dst_lib
+        .with_read(|conn| {
+            let core: String = conn
+                .query_row(
+                    "SELECT raw_json FROM settings_sections WHERE section = 'core'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| {
+                    tt_adapter_storage_core::sqlite::map_sqlite_error("read dst core", e)
+                })?;
+            let globals = SqliteSettingsRepository::read_global_variables_on_conn(conn)?;
+            Ok((core, globals))
+        })
+        .unwrap();
+    let dst_core_val: serde_json::Value = serde_json::from_str(&dst_core_raw).unwrap();
+    assert!(
+        dst_core_val
+            .pointer("/extension_settings/variables/global")
+            .is_none(),
+        "destination settings_sections.core must strip synced variables.global"
+    );
+    assert_eq!(dst_core_val["extension_settings"]["other"], "keep");
+    assert_eq!(dst_globals.get("world_day"), Some(&serde_json::json!(42)));
+}
+
+#[test]
+fn c2_r1_11_sync_projects_legacy_template_globals_and_applies_all_three_core_overwrite_semantics() {
+    use tt_adapter_storage_core::SqliteSettingsRepository;
+
+    // Part A: Pre-lazy-migration `template_global_vars` (without reading settings first!)
+    // MUST be included in `project_selected`, `scan_selected_metadata`, and `read_projected_file`.
+    let legacy_dir = tempfile::tempdir().expect("legacy tempdir");
+    let legacy_lib = SqliteLibrary::open(legacy_dir.path()).expect("open legacy sqlite");
+    let legacy_proj = SqliteSyncProjection::new(Arc::clone(&legacy_lib));
+
+    legacy_lib
+        .with_tx(|tx| {
+            let core = r#"{"extension_settings":{"other":"keep","variables":{"global":{}}}}"#;
+            tx.execute(
+                "INSERT OR REPLACE INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                 VALUES ('core', ?1, ?2, 1000)",
+                params![core, sha256_hex(core.as_bytes())],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed legacy core", e))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                 VALUES ('template_global_vars', '{\"legacy_var\":\"preserved\",\"a.b\":5}', 3200)",
+                [],
+            )
+            .map_err(|e| {
+                tt_adapter_storage_core::sqlite::map_sqlite_error("seed template_global_vars", e)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let projected = legacy_proj
+        .project_selected(&|rel| rel == "default-user/settings.json", true)
+        .unwrap();
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0].modified_ms, 3200);
+    let scanned = legacy_proj
+        .scan_selected_metadata(&|rel| rel == "default-user/settings.json", true)
+        .unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].size_bytes, projected[0].bytes.len() as u64);
+    assert_eq!(scanned[0].modified_ms, 3200);
+    let on_demand = legacy_proj
+        .read_projected_file("default-user/settings.json", true)
+        .unwrap()
+        .expect("on-demand legacy settings.json");
+    assert_eq!(on_demand.bytes, projected[0].bytes);
+    assert_eq!(on_demand.modified_ms, 3200);
+
+    let wire: serde_json::Value = serde_json::from_slice(&projected[0].bytes).unwrap();
+    assert_eq!(wire["extension_settings"]["other"], "keep");
+    assert_eq!(
+        wire["extension_settings"]["variables"]["global"]["legacy_var"],
+        "preserved"
+    );
+    assert_eq!(wire["extension_settings"]["variables"]["global"]["a.b"], 5);
+
+    // Part B: Verify `apply_upsert_in_tx` for `default-user/settings.json` across ALL 3 remote shapes:
+    // (1) non-empty `variables.global`, (2) explicit empty `{}`, (3) missing `variables.global` field.
+    let dst_dir = tempfile::tempdir().expect("dst tempdir");
+    let dst_lib = SqliteLibrary::open(dst_dir.path()).expect("open dst sqlite");
+    let dst_proj = SqliteSyncProjection::new(Arc::clone(&dst_lib));
+
+    let read_dst_state = || -> (serde_json::Value, serde_json::Map<String, serde_json::Value>, bool) {
+        dst_lib
+            .with_read(|conn| {
+                let core_raw: String = conn
+                    .query_row(
+                        "SELECT raw_json FROM settings_sections WHERE section = 'core'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read core", e))?;
+                let globals = SqliteSettingsRepository::read_global_variables_on_conn(conn)?;
+                let has_legacy: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM native_settings WHERE key = 'template_global_vars'",
+                        [],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("check legacy", e))?
+                    .is_some();
+                Ok((serde_json::from_str(&core_raw).unwrap(), globals, has_legacy))
+            })
+            .unwrap()
+    };
+
+    // Seed stale `template_global_vars` on destination before remote sync arrives.
+    dst_lib
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                 VALUES ('template_global_vars', '{\"stale_legacy\":99}', 500)",
+                [],
+            )
+            .map_err(|e| {
+                tt_adapter_storage_core::sqlite::map_sqlite_error("seed stale legacy", e)
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Case 1: Remote core contains non-empty `variables.global` -> decoupled & overrides stale legacy.
+    dst_proj
+        .apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: "default-user/settings.json".to_string(),
+                bytes: br#"{"extension_settings":{"other":"v1","variables":{"global":{"remote_key":"ok"}}}}"#.to_vec(),
+                modified_ms: 4_000,
+            }],
+            true,
+        )
+        .unwrap();
+    let (core1, globals1, legacy1) = read_dst_state();
+    assert!(
+        core1
+            .pointer("/extension_settings/variables/global")
+            .is_none()
+    );
+    assert_eq!(core1["extension_settings"]["other"], "v1");
+    assert_eq!(globals1.get("remote_key"), Some(&serde_json::json!("ok")));
+    assert!(globals1.get("stale_legacy").is_none());
+    assert!(!legacy1);
+
+    // Case 2: Remote core explicitly carries empty `variables.global: {}` -> clears old globals & blocks resurrection.
+    dst_lib
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                 VALUES ('template_global_vars', '{\"zombie\":1}', 500)",
+                [],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed zombie", e))?;
+            Ok(())
+        })
+        .unwrap();
+    dst_proj
+        .apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: "default-user/settings.json".to_string(),
+                bytes: br#"{"extension_settings":{"other":"v2","variables":{"global":{}}}}"#
+                    .to_vec(),
+                modified_ms: 5_000,
+            }],
+            true,
+        )
+        .unwrap();
+    let (core2, globals2, legacy2) = read_dst_state();
+    assert!(
+        core2
+            .pointer("/extension_settings/variables/global")
+            .is_none()
+    );
+    assert_eq!(core2["extension_settings"]["other"], "v2");
+    assert!(
+        globals2.is_empty(),
+        "explicit empty global map must clear old globals"
+    );
+    assert!(!legacy2, "legacy template_global_vars must be retired");
+
+    // Re-seed non-empty globals + zombie legacy row, then test Case 3.
+    dst_proj
+        .apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: "default-user/settings.json".to_string(),
+                bytes: br#"{"extension_settings":{"other":"v2b","variables":{"global":{"keep_until_cleared":1}}}}"#.to_vec(),
+                modified_ms: 5_500,
+            }],
+            true,
+        )
+        .unwrap();
+    dst_lib
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                 VALUES ('template_global_vars', '{\"zombie2\":2}', 500)",
+                [],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed zombie2", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Case 3: Remote full `settings.json` omits `extension_settings.variables.global` ->
+    // clears local `global_variables_v1` to `{}` and retires `template_global_vars` (no leftover/resurrection).
+    dst_proj
+        .apply_mutations(
+            &[SyncProjectedMutation::Upsert {
+                relative_path: "default-user/settings.json".to_string(),
+                bytes: br#"{"extension_settings":{"other":"v3"}}"#.to_vec(),
+                modified_ms: 6_000,
+            }],
+            true,
+        )
+        .unwrap();
+    let (core3, globals3, legacy3) = read_dst_state();
+    assert!(
+        core3
+            .pointer("/extension_settings/variables/global")
+            .is_none()
+    );
+    assert_eq!(core3["extension_settings"]["other"], "v3");
+    assert!(
+        globals3.is_empty(),
+        "omitted variables.global in full synced settings.json must clear stale local globals"
+    );
+    assert!(
+        !legacy3,
+        "omitted variables.global must retire legacy template_global_vars"
+    );
+}

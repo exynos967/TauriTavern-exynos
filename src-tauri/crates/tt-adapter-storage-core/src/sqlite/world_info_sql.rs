@@ -2,18 +2,22 @@
 //! Shared by schema migration, archive export, `SqliteWorldInfoRepository`, flat migration,
 //! and sync projection to avoid duplicating the 35-column mapping across adapters.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde_json::Value;
 use tt_domain::errors::DomainError;
+use tt_domain::json_document::JsonDocument;
 use tt_domain::models::world_info::codec::{
-    parse_world_book_json, serialize_world_book_json, sync_entry_fields_into_extra_raw,
+    parse_single_world_entry, parse_world_book_json, serialize_world_book_json,
+    sync_entry_fields_into_extra_raw,
 };
-use tt_domain::models::world_info::distill::refresh_entry_derived_fields;
+use tt_domain::models::world_info::distill::{refresh_entry_derived_fields, sha256_hex};
 use tt_domain::models::world_info::{
     SelectiveLogic, WorldBookMeta, WorldEntry, WorldEntryCharacterFilter, WorldEntryL1Source,
     build_book_graph_edges,
 };
+use tt_ports::repositories::world_info_repository::{RawWorldEntryInput, WorldBookReplaceMode};
 
 use super::{
     WORLD_BOOKS_REVISION_WATERMARK_KEY, map_sqlite_error, next_monotonic_revision_in_tx,
@@ -171,6 +175,272 @@ pub fn read_world_entry_by_uid(
         decode_world_entry_row,
         "Read world_entry by uid",
     )
+}
+
+pub fn read_world_entry_by_key(
+    conn: &Connection,
+    book_name: &str,
+    entry_key: &str,
+) -> Result<Option<WorldEntry>, DomainError> {
+    let sql = format!(
+        "SELECT {WORLD_ENTRY_SELECT_COLUMNS} FROM world_entries WHERE book_name = ?1 AND entry_key = ?2 LIMIT 1"
+    );
+    query_optional(
+        conn,
+        &sql,
+        params![book_name, entry_key],
+        decode_world_entry_row,
+        "Read world_entry by key",
+    )
+}
+
+struct ExistingEntryL1 {
+    content_sha256: String,
+    l1_card: String,
+    l1_source: String,
+    l1_content_sha256: String,
+}
+
+fn read_existing_entry_l1(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    entry_key: &str,
+) -> Result<Option<ExistingEntryL1>, DomainError> {
+    tx.query_row(
+        "SELECT content_sha256, l1_card, l1_source, l1_content_sha256
+         FROM world_entries WHERE book_name = ?1 AND entry_key = ?2",
+        params![book_name, entry_key],
+        |r| {
+            Ok(ExistingEntryL1 {
+                content_sha256: r.get(0)?,
+                l1_card: r.get(1)?,
+                l1_source: r.get(2)?,
+                l1_content_sha256: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| map_sqlite_error("Read existing world_entry L1", e))
+}
+
+fn json_id_as_string(value: &Value) -> Option<String> {
+    if let Some(n) = value.as_i64() {
+        return Some(n.to_string());
+    }
+    if let Some(n) = value.as_u64() {
+        return Some(n.to_string());
+    }
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn entry_original_id_string(elem: &Value) -> Option<String> {
+    elem.get("uid")
+        .filter(|v| !v.is_null())
+        .and_then(json_id_as_string)
+        .or_else(|| {
+            elem.get("id")
+                .filter(|v| !v.is_null())
+                .and_then(json_id_as_string)
+        })
+}
+
+fn array_entry_matches_key_or_id(elem: &Value, key: &str, id_hint: Option<&str>) -> bool {
+    let Some(elem_id) = entry_original_id_string(elem) else {
+        return false;
+    };
+    let trimmed_key = key.trim();
+    (!trimmed_key.is_empty() && elem_id == trimmed_key)
+        || id_hint.is_some_and(|hint| elem_id == hint)
+}
+
+fn patch_book_meta_original_data_entries(
+    book_meta_raw: &str,
+    patch: &BTreeMap<String, Value>,
+) -> Result<String, DomainError> {
+    if patch.is_empty() {
+        return Ok(book_meta_raw.to_owned());
+    }
+    let base = if book_meta_raw.trim().is_empty() {
+        "{}"
+    } else {
+        book_meta_raw
+    };
+    let mut root = JsonDocument::parse(base.as_bytes()).map_err(|error| {
+        DomainError::InvalidData(format!("World book metadata is invalid JSON: {error}"))
+    })?;
+
+    let existing_entries_raw = root
+        .object_mut(&["originalData"])
+        .map_err(|error| {
+            DomainError::InvalidData(format!("World book originalData is invalid JSON: {error}"))
+        })?
+        .and_then(|orig| orig.get_raw("entries"));
+
+    if existing_entries_raw.is_none() && patch.values().all(Value::is_null) {
+        return Ok(book_meta_raw.to_owned());
+    }
+
+    let is_array = existing_entries_raw
+        .as_ref()
+        .is_some_and(|raw| raw.get().trim_start().starts_with('['));
+
+    if is_array {
+        let orig = root
+            .object_mut(&["originalData"])
+            .map_err(|error| {
+                DomainError::InvalidData(format!(
+                    "World book originalData is invalid JSON: {error}"
+                ))
+            })?
+            .expect("originalData object exists");
+        let entries_raw = orig
+            .get_raw("entries")
+            .expect("originalData.entries array exists");
+        let mut arr: Vec<Value> = serde_json::from_str(entries_raw.get()).map_err(|error| {
+            DomainError::InvalidData(format!(
+                "World book originalData.entries array is invalid JSON: {error}"
+            ))
+        })?;
+        for (key, val) in patch {
+            let id_hint = entry_original_id_string(val);
+            if val.is_null() {
+                arr.retain(|elem| !array_entry_matches_key_or_id(elem, key, id_hint.as_deref()));
+            } else if let Some(idx) = arr
+                .iter()
+                .position(|elem| array_entry_matches_key_or_id(elem, key, id_hint.as_deref()))
+            {
+                arr[idx] = val.clone();
+            } else {
+                arr.push(val.clone());
+            }
+        }
+        orig.set("entries", &Value::Array(arr));
+    } else {
+        let entries_obj = root
+            .object_entry(&["originalData", "entries"])
+            .map_err(|error| {
+                DomainError::InvalidData(format!(
+                    "World book originalData.entries is invalid JSON: {error}"
+                ))
+            })?;
+        for (key, val) in patch {
+            let id_hint = entry_original_id_string(val);
+            let matched_key = if entries_obj.get_raw(key).is_some() {
+                key.clone()
+            } else {
+                entries_obj
+                    .iter_raw()
+                    .into_iter()
+                    .find_map(|(existing_key, raw)| {
+                        serde_json::from_str::<Value>(raw.get())
+                            .ok()
+                            .filter(|parsed| {
+                                array_entry_matches_key_or_id(parsed, key, id_hint.as_deref())
+                            })
+                            .map(|_| existing_key)
+                    })
+                    .unwrap_or_else(|| key.clone())
+            };
+            if val.is_null() {
+                entries_obj.remove(&matched_key);
+                if matched_key != *key {
+                    entries_obj.remove(key);
+                }
+            } else {
+                entries_obj.set(&matched_key, val);
+            }
+        }
+    }
+
+    Ok(root.to_string())
+}
+
+fn delete_book_meta_original_data_entries(
+    book_meta_raw: &str,
+    removed_keys: &HashSet<String>,
+    removed_uids: &[i64],
+) -> Result<Option<String>, DomainError> {
+    if book_meta_raw.trim().is_empty() || (removed_keys.is_empty() && removed_uids.is_empty()) {
+        return Ok(None);
+    }
+    let mut root = JsonDocument::parse(book_meta_raw.as_bytes()).map_err(|error| {
+        DomainError::InvalidData(format!("World book metadata is invalid JSON: {error}"))
+    })?;
+    let Some(orig) = root.object_mut(&["originalData"]).map_err(|error| {
+        DomainError::InvalidData(format!("World book originalData is invalid JSON: {error}"))
+    })?
+    else {
+        return Ok(None);
+    };
+    let Some(entries_raw) = orig.get_raw("entries") else {
+        return Ok(None);
+    };
+
+    let mut all_keys: HashSet<String> = removed_keys
+        .iter()
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .collect();
+    for key in removed_keys {
+        all_keys.insert(key.clone());
+    }
+    for uid in removed_uids {
+        all_keys.insert(uid.to_string());
+    }
+
+    let trimmed = entries_raw.get().trim_start();
+    if trimmed.starts_with('[') {
+        let mut arr: Vec<Value> = serde_json::from_str(entries_raw.get()).map_err(|error| {
+            DomainError::InvalidData(format!(
+                "World book originalData.entries array is invalid JSON: {error}"
+            ))
+        })?;
+        let before = arr.len();
+        arr.retain(|elem| !entry_original_id_string(elem).is_some_and(|id| all_keys.contains(&id)));
+        if arr.len() == before {
+            return Ok(None);
+        }
+        orig.set("entries", &Value::Array(arr));
+        return Ok(Some(root.to_string()));
+    }
+
+    if trimmed.starts_with('{')
+        && let Some(entries_obj) = orig.object_mut(&["entries"]).map_err(|error| {
+            DomainError::InvalidData(format!(
+                "World book originalData.entries object is invalid JSON: {error}"
+            ))
+        })?
+    {
+        let keys_to_remove: Vec<String> = entries_obj
+            .iter_raw()
+            .into_iter()
+            .filter_map(|(k, raw)| {
+                if all_keys.contains(&k) || all_keys.contains(k.trim()) {
+                    return Some(k);
+                }
+                let matches_value = serde_json::from_str::<Value>(raw.get())
+                    .ok()
+                    .and_then(|parsed| entry_original_id_string(&parsed))
+                    .is_some_and(|id| all_keys.contains(&id));
+                matches_value.then_some(k)
+            })
+            .collect();
+        if keys_to_remove.is_empty() {
+            return Ok(None);
+        }
+        for key in &keys_to_remove {
+            entries_obj.remove(key);
+        }
+        return Ok(Some(root.to_string()));
+    }
+
+    Ok(None)
 }
 
 /// Reconstructs a full lossless SillyTavern WorldInfo JSON document directly from
@@ -627,6 +897,7 @@ pub fn upsert_single_entries_with_revision_in_tx(
     }
     let next_revision =
         next_monotonic_revision_in_tx(tx, WORLD_BOOKS_REVISION_WATERMARK_KEY, current_revision)?;
+    let had_existing_book = existing_meta.is_some();
     let meta = match existing_meta {
         Some(meta) => meta,
         None => {
@@ -659,13 +930,28 @@ pub fn upsert_single_entries_with_revision_in_tx(
             entry.entry_key = entry.uid.to_string();
         }
         entry.updated_at_ms = updated_at_ms;
+        // Preserve existing user/LLM-authored L1 card whenever L2 content hash is unchanged
+        // and the caller did not explicitly provide an authored L1 summary.
+        let caller_explicit_l1 =
+            entry.l1_source != WorldEntryL1Source::Auto && !entry.l1_card.trim().is_empty();
+        if !caller_explicit_l1
+            && had_existing_book
+            && let Some(prev) = read_existing_entry_l1(tx, book_name, &entry.entry_key)?
+            && prev.content_sha256 == sha256_hex(&entry.content)
+            && prev.l1_source != "auto"
+            && !prev.l1_card.trim().is_empty()
+        {
+            entry.l1_card = prev.l1_card;
+            entry.l1_source = WorldEntryL1Source::parse_str(&prev.l1_source);
+            entry.l1_content_sha256 = prev.l1_content_sha256;
+        }
         refresh_entry_derived_fields(&mut entry, true);
         sync_entry_fields_into_extra_raw(&mut entry)?;
         upsert_world_entry_row_in_tx(tx, &entry)?;
         if key_set.insert(entry.entry_key.clone()) {
             key_order.push(entry.entry_key.clone());
         }
-        let reloaded = read_world_entry_by_uid(tx, book_name, entry.uid)?.unwrap_or(entry);
+        let reloaded = read_world_entry_by_key(tx, book_name, &entry.entry_key)?.unwrap_or(entry);
         saved.push(reloaded);
     }
 
@@ -691,7 +977,237 @@ pub fn upsert_single_entries_with_revision_in_tx(
     Ok((saved, next_revision))
 }
 
-use tt_ports::repositories::world_info_repository::WorldBookReplaceMode;
+/// Atomically parses and upserts raw SillyTavern WorldInfo entries inside an active SQLite write
+/// transaction with optional optimistic locking (`expected_revision`) and atomic patching of
+/// `book_meta_raw["originalData"]["entries"]`. Preserves user/LLM-authored L1 cards whenever
+/// `content_sha256` is unchanged and invalidates them when content changes.
+pub fn upsert_raw_entries_with_revision_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    entries: Vec<RawWorldEntryInput>,
+    original_data_entries: Option<BTreeMap<String, Value>>,
+    updated_at_ms: i64,
+    expected_revision: Option<i64>,
+) -> Result<(Vec<WorldEntry>, i64), DomainError> {
+    let existing_meta = read_world_book_meta(tx, book_name)?;
+    let current_revision = existing_meta.as_ref().map(|m| m.revision).unwrap_or(0);
+    if let Some(expected) = expected_revision
+        && expected != current_revision
+    {
+        return Err(DomainError::Conflict(format!(
+            "World book `{book_name}` revision conflict: expected revision {expected}, current revision {current_revision}"
+        )));
+    }
+
+    let has_original_patch = original_data_entries
+        .as_ref()
+        .is_some_and(|map| !map.is_empty());
+    if entries.is_empty() && !has_original_patch {
+        return Ok((Vec::new(), current_revision));
+    }
+
+    let mut parsed_entries = Vec::with_capacity(entries.len());
+    for (idx, item) in entries.into_iter().enumerate() {
+        let entry_key = if item.entry_key.trim().is_empty() {
+            item.raw_entry
+                .get("uid")
+                .and_then(Value::as_i64)
+                .map(|uid| uid.to_string())
+                .ok_or_else(|| {
+                    DomainError::InvalidData("Raw world entry requires a non-empty entryKey".into())
+                })?
+        } else {
+            item.entry_key
+        };
+        let raw_json = serde_json::to_string(&item.raw_entry).map_err(|error| {
+            DomainError::InvalidData(format!("Invalid raw world entry '{entry_key}': {error}"))
+        })?;
+        let parsed =
+            parse_single_world_entry(book_name, &entry_key, idx as i64, &raw_json, updated_at_ms)?;
+        parsed_entries.push(parsed);
+    }
+
+    let had_existing_book = existing_meta.is_some();
+    let mut meta = match existing_meta {
+        Some(meta) => meta,
+        None => {
+            tx.execute(
+                "INSERT INTO world_books
+                    (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
+                 VALUES (?1, ?2, '{}', '[]', 0, 0, ?3)",
+                params![book_name, book_name, updated_at_ms],
+            )
+            .map_err(|e| map_sqlite_error("Create world_books shell for raw entry upsert", e))?;
+            WorldBookMeta {
+                name: book_name.to_owned(),
+                display_name: book_name.to_owned(),
+                book_meta_raw: "{}".to_owned(),
+                entry_key_order: Vec::new(),
+                entry_count: 0,
+                revision: 0,
+                updated_at_ms,
+            }
+        }
+    };
+
+    if let Some(patch) = original_data_entries.as_ref().filter(|m| !m.is_empty()) {
+        meta.book_meta_raw = patch_book_meta_original_data_entries(&meta.book_meta_raw, patch)?;
+    }
+
+    let mut key_order = meta.entry_key_order;
+    let mut key_set: HashSet<String> = key_order.iter().cloned().collect();
+    let mut saved = Vec::with_capacity(parsed_entries.len());
+
+    for mut entry in parsed_entries {
+        if had_existing_book
+            && let Some(prev) = read_existing_entry_l1(tx, book_name, &entry.entry_key)?
+            && prev.content_sha256 == entry.content_sha256
+            && prev.l1_source != "auto"
+            && !prev.l1_card.trim().is_empty()
+            && !entry.is_short()
+        {
+            entry.l1_card = prev.l1_card;
+            entry.l1_source = WorldEntryL1Source::parse_str(&prev.l1_source);
+            entry.l1_content_sha256 = prev.l1_content_sha256;
+        }
+        upsert_world_entry_row_in_tx(tx, &entry)?;
+        if key_set.insert(entry.entry_key.clone()) {
+            key_order.push(entry.entry_key.clone());
+        }
+        let reloaded = read_world_entry_by_key(tx, book_name, &entry.entry_key)?.unwrap_or(entry);
+        saved.push(reloaded);
+    }
+
+    let next_revision =
+        next_monotonic_revision_in_tx(tx, WORLD_BOOKS_REVISION_WATERMARK_KEY, current_revision)?;
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM world_entries WHERE book_name = ?1",
+            [book_name],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_sqlite_error("Count world_entries after raw upsert", e))?;
+    let order_json = serde_json::to_string(&key_order)
+        .map_err(|e| DomainError::InternalError(format!("Serialize entry_key_order_json: {e}")))?;
+    tx.execute(
+        "UPDATE world_books
+         SET book_meta_raw = ?1, entry_key_order_json = ?2, entry_count = ?3, revision = ?4, updated_at_ms = ?5
+         WHERE name = ?6",
+        params![
+            meta.book_meta_raw,
+            order_json,
+            count,
+            next_revision,
+            updated_at_ms,
+            book_name
+        ],
+    )
+    .map_err(|e| map_sqlite_error("Update world_books after raw entry upsert", e))?;
+
+    rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
+
+    Ok((saved, next_revision))
+}
+
+/// Atomically deletes target entry UIDs inside an active SQLite write transaction, validating
+/// `expected_revision`, optionally pruning matching entries from `book_meta_raw["originalData"]["entries"]`,
+/// updating `entry_key_order_json`/`entry_count`/monotonic `revision`, and rebuilding derived edges.
+pub fn delete_entries_with_revision_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    uids: &[i64],
+    updated_at_ms: i64,
+    expected_revision: Option<i64>,
+    sync_original_data: bool,
+) -> Result<(usize, i64), DomainError> {
+    let existing_meta = read_world_book_meta(tx, book_name)?;
+    let current_revision = existing_meta.as_ref().map(|m| m.revision).unwrap_or(0);
+    if let Some(expected) = expected_revision
+        && expected != current_revision
+    {
+        return Err(DomainError::Conflict(format!(
+            "World book `{book_name}` revision conflict: expected revision {expected}, current revision {current_revision}"
+        )));
+    }
+    let Some(meta) = existing_meta else {
+        return Ok((0, 0));
+    };
+    if uids.is_empty() {
+        return Ok((0, current_revision));
+    }
+
+    let mut removed = 0usize;
+    let mut removed_keys = HashSet::<String>::new();
+    for uid in uids {
+        let keys: Vec<String> = query_vec(
+            tx,
+            "SELECT entry_key FROM world_entries WHERE book_name = ?1 AND uid = ?2",
+            params![book_name, uid],
+            |r| r.get(0),
+            [
+                "Prepare lookup deleted world_entry key",
+                "Query deleted world_entry key",
+                "Read deleted world_entry key",
+            ],
+        )?;
+        for key in keys {
+            removed_keys.insert(key);
+        }
+        removed += tx
+            .execute(
+                "DELETE FROM world_entries WHERE book_name = ?1 AND uid = ?2",
+                params![book_name, uid],
+            )
+            .map_err(|e| map_sqlite_error("Delete world_entry by uid", e))?;
+    }
+
+    let updated_book_meta_raw = if sync_original_data {
+        delete_book_meta_original_data_entries(&meta.book_meta_raw, &removed_keys, uids)?
+    } else {
+        None
+    };
+
+    let mut next_revision = current_revision;
+    if removed > 0 || updated_book_meta_raw.is_some() {
+        next_revision = next_monotonic_revision_in_tx(
+            tx,
+            WORLD_BOOKS_REVISION_WATERMARK_KEY,
+            current_revision,
+        )?;
+        let next_order: Vec<String> = meta
+            .entry_key_order
+            .into_iter()
+            .filter(|k| !removed_keys.contains(k))
+            .collect();
+        let order_json = serde_json::to_string(&next_order)
+            .map_err(|e| DomainError::InternalError(format!("Serialize entry_key_order: {e}")))?;
+        let count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM world_entries WHERE book_name = ?1",
+                [book_name],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("Count remaining world_entries", e))?;
+        let next_meta_raw = updated_book_meta_raw.unwrap_or(meta.book_meta_raw);
+        tx.execute(
+            "UPDATE world_books
+             SET book_meta_raw = ?1, entry_key_order_json = ?2, entry_count = ?3, revision = ?4, updated_at_ms = ?5
+             WHERE name = ?6",
+            params![
+                next_meta_raw,
+                order_json,
+                count,
+                next_revision,
+                updated_at_ms,
+                book_name
+            ],
+        )
+        .map_err(|e| map_sqlite_error("Update world_books after delete_entries", e))?;
+        rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
+    }
+
+    Ok((removed, next_revision))
+}
 
 /// Atomically replaces all entries in `book_name` inside a single SQLite write transaction.
 /// Enforces `CreateOnly` / `ReplaceOnly` / `Upsert` INSIDE the same write transaction so
@@ -873,5 +1389,310 @@ mod tests {
             prune_orphan_world_edges_for_book_in_tx(&tx, "LegacyBook").expect("noop pre-v8"),
             0
         );
+    }
+
+    #[test]
+    fn c2_r1_07_original_data_formats_stay_consistent_across_edit_delete_reread_full_save_and_export()
+     {
+        use serde_json::json;
+        use tt_domain::models::world_info::codec::world_info_to_character_book;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        let cases: Vec<(&str, Value, Value, bool)> = vec![
+            (
+                "ObjMapBook",
+                json!({
+                    "17": { "uid": 17, "content": "v1-17", "enabled": true },
+                    "18": { "uid": 18, "content": "v1-18", "enabled": true }
+                }),
+                json!({ "uid": 17, "content": "v2-17", "enabled": false }),
+                false,
+            ),
+            (
+                "ArrNumUidBook",
+                json!([
+                    { "uid": 17, "content": "v1-17", "enabled": true },
+                    { "uid": 18, "content": "v1-18", "enabled": true }
+                ]),
+                json!({ "uid": 17, "content": "v2-17", "enabled": false }),
+                true,
+            ),
+            (
+                "ArrStrUidBook",
+                json!([
+                    { "uid": "17", "content": "v1-17", "enabled": true },
+                    { "uid": "18", "content": "v1-18", "enabled": true }
+                ]),
+                json!({ "uid": "17", "content": "v2-17", "enabled": false }),
+                true,
+            ),
+            (
+                "ArrNumIdBook",
+                json!([
+                    { "id": 17, "content": "v1-17", "enabled": true },
+                    { "id": 18, "content": "v1-18", "enabled": true }
+                ]),
+                json!({ "id": 17, "content": "v2-17", "enabled": false }),
+                true,
+            ),
+            (
+                "ArrStrIdBook",
+                json!([
+                    { "id": "17", "content": "v1-17", "enabled": true },
+                    { "id": "18", "content": "v1-18", "enabled": true }
+                ]),
+                json!({ "id": "17", "content": "v2-17", "enabled": false }),
+                true,
+            ),
+            (
+                "ObjAliasKeyBook",
+                json!({
+                    "alias_17": { "uid": 17, "content": "v1-17", "enabled": true },
+                    "alias_18": { "uid": 18, "content": "v1-18", "enabled": true }
+                }),
+                json!({ "uid": 17, "content": "v2-17", "enabled": false }),
+                false,
+            ),
+        ];
+
+        for (book_name, initial_orig_entries, patched_orig_17, is_array) in cases {
+            let initial_doc = json!({
+                "entries": {
+                    "17": { "uid": 17, "key": ["alpha"], "content": "v1-17", "disable": false },
+                    "18": { "uid": 18, "key": ["beta"], "content": "v1-18", "disable": false }
+                },
+                "originalData": {
+                    "name": book_name,
+                    "extensions": { "origin": "test" },
+                    "entries": initial_orig_entries
+                }
+            });
+            let initial_bytes = serde_json::to_vec(&initial_doc).expect("serialize initial");
+
+            // 1. Seed initial book in SQLite.
+            let rev1 = library
+                .with_tx(|tx| {
+                    let (_, rev) = upsert_world_book_from_json_with_revision_in_tx(
+                        tx,
+                        book_name,
+                        &initial_bytes,
+                        100,
+                        Some(0),
+                    )?;
+                    Ok(rev)
+                })
+                .expect("seed book");
+
+            // 2. Incremental upsert of entry 17 + originalData patch.
+            let rev2 = library
+                .with_tx(|tx| {
+                    let mut patch = BTreeMap::new();
+                    patch.insert("17".to_owned(), patched_orig_17.clone());
+                    let (_, rev) = upsert_raw_entries_with_revision_in_tx(
+                        tx,
+                        book_name,
+                        vec![RawWorldEntryInput {
+                            entry_key: "17".to_owned(),
+                            raw_entry: json!({
+                                "uid": 17,
+                                "key": ["alpha"],
+                                "content": "v2-17",
+                                "disable": true
+                            }),
+                        }],
+                        Some(patch),
+                        200,
+                        Some(rev1),
+                    )?;
+                    Ok(rev)
+                })
+                .expect("incremental upsert");
+
+            // 3. Re-read reconstructed JSON from SQLite and verify BOTH `entries` and `originalData.entries`.
+            let after_edit_bytes = library
+                .with_tx(|conn| reconstruct_world_book_json_from_conn(conn, book_name))
+                .expect("reconstruct after edit")
+                .expect("book exists");
+            let after_edit: Value =
+                serde_json::from_slice(&after_edit_bytes).expect("parse reconstructed");
+            assert_eq!(after_edit["entries"]["17"]["content"], "v2-17");
+            assert_eq!(after_edit["entries"]["17"]["disable"], true);
+            assert_eq!(after_edit["entries"]["18"]["content"], "v1-18");
+
+            let orig_entries = &after_edit["originalData"]["entries"];
+            if is_array {
+                let arr = orig_entries
+                    .as_array()
+                    .expect("originalData array preserved");
+                assert_eq!(
+                    arr.len(),
+                    2,
+                    "{book_name}: array count unchanged after edit"
+                );
+                assert_eq!(arr[0]["content"], "v2-17", "{book_name}: entry 17 updated");
+                assert_eq!(arr[0]["enabled"], false, "{book_name}: enabled updated");
+                assert_eq!(
+                    arr[1]["content"], "v1-18",
+                    "{book_name}: entry 18 untouched"
+                );
+            } else {
+                let obj = orig_entries
+                    .as_object()
+                    .expect("originalData object preserved");
+                assert_eq!(
+                    obj.len(),
+                    2,
+                    "{book_name}: object key count unchanged after edit"
+                );
+                let key_17 = if book_name == "ObjAliasKeyBook" {
+                    "alias_17"
+                } else {
+                    "17"
+                };
+                assert_eq!(
+                    obj[key_17]["content"], "v2-17",
+                    "{book_name}: entry 17 updated"
+                );
+                assert_eq!(
+                    obj[key_17]["enabled"], false,
+                    "{book_name}: enabled updated"
+                );
+            }
+
+            // 4. Full-save roundtrip and export consistency check.
+            let rev3 = library
+                .with_tx(|tx| {
+                    let (_, rev) = upsert_world_book_from_json_with_revision_in_tx(
+                        tx,
+                        book_name,
+                        &after_edit_bytes,
+                        250,
+                        Some(rev2),
+                    )?;
+                    Ok(rev)
+                })
+                .expect("full save roundtrip");
+            let exported_after_edit =
+                world_info_to_character_book(book_name, &after_edit).expect("export after edit");
+            let exported_entries = exported_after_edit["entries"]
+                .as_array()
+                .expect("exported entries array");
+            assert_eq!(exported_entries.len(), 2);
+            assert!(
+                exported_entries
+                    .iter()
+                    .any(|e| e["id"] == 17 && e["content"] == "v2-17" && e["enabled"] == false),
+                "{book_name}: export reflects edited entry 17"
+            );
+
+            // 5. Incremental delete of entry 17 with `sync_original_data = true`.
+            library
+                .with_tx(|tx| {
+                    let (deleted, _) = delete_entries_with_revision_in_tx(
+                        tx,
+                        book_name,
+                        &[17],
+                        300,
+                        Some(rev3),
+                        true,
+                    )?;
+                    assert_eq!(deleted, 1, "{book_name}: deleted 1 row");
+                    Ok(())
+                })
+                .expect("delete entry 17");
+
+            // 6. Re-read and export after delete: entry 17 must be absent in both `entries` and `originalData.entries`.
+            let after_delete_bytes = library
+                .with_tx(|conn| reconstruct_world_book_json_from_conn(conn, book_name))
+                .expect("reconstruct after delete")
+                .expect("book exists");
+            let after_delete: Value =
+                serde_json::from_slice(&after_delete_bytes).expect("parse reconstructed delete");
+            assert!(after_delete["entries"].get("17").is_none());
+            assert_eq!(after_delete["entries"]["18"]["content"], "v1-18");
+
+            let orig_after_del = &after_delete["originalData"]["entries"];
+            if is_array {
+                let arr = orig_after_del
+                    .as_array()
+                    .expect("originalData array preserved after delete");
+                assert_eq!(arr.len(), 1, "{book_name}: only entry 18 remains");
+                assert_eq!(arr[0]["content"], "v1-18");
+            } else {
+                let obj = orig_after_del
+                    .as_object()
+                    .expect("originalData object preserved after delete");
+                assert_eq!(obj.len(), 1, "{book_name}: only entry 18 remains");
+                let key_18 = if book_name == "ObjAliasKeyBook" {
+                    "alias_18"
+                } else {
+                    "18"
+                };
+                assert_eq!(obj[key_18]["content"], "v1-18");
+            }
+
+            let exported_after_del =
+                world_info_to_character_book(book_name, &after_delete).expect("export after del");
+            let exported_del_entries = exported_after_del["entries"]
+                .as_array()
+                .expect("exported entries after delete");
+            assert_eq!(exported_del_entries.len(), 1);
+            assert_eq!(exported_del_entries[0]["id"], 18);
+            assert_eq!(exported_del_entries[0]["content"], "v1-18");
+        }
+
+        // 7. Book without `originalData` stays cleanly without `originalData` across edit & delete.
+        let no_orig_doc = json!({
+            "entries": {
+                "17": { "uid": 17, "key": ["k"], "content": "plain-17", "disable": false },
+                "18": { "uid": 18, "key": ["m"], "content": "plain-18", "disable": false }
+            }
+        });
+        let rev1 = library
+            .with_tx(|tx| {
+                let (_, rev) = upsert_world_book_from_json_with_revision_in_tx(
+                    tx,
+                    "NoOrigBook",
+                    &serde_json::to_vec(&no_orig_doc).expect("serialize"),
+                    100,
+                    Some(0),
+                )?;
+                Ok(rev)
+            })
+            .expect("seed no-orig");
+        let rev2 = library
+            .with_tx(|tx| {
+                let (_, rev) = upsert_raw_entries_with_revision_in_tx(
+                    tx,
+                    "NoOrigBook",
+                    vec![RawWorldEntryInput {
+                        entry_key: "17".to_owned(),
+                        raw_entry: json!({ "uid": 17, "key": ["k"], "content": "plain-17-v2", "disable": false }),
+                    }],
+                    None,
+                    200,
+                    Some(rev1),
+                )?;
+                Ok(rev)
+            })
+            .expect("upsert no-orig");
+        library
+            .with_tx(|tx| {
+                delete_entries_with_revision_in_tx(tx, "NoOrigBook", &[17], 300, Some(rev2), true)?;
+                Ok(())
+            })
+            .expect("delete no-orig");
+        let no_orig_after: Value = serde_json::from_slice(
+            &library
+                .with_tx(|conn| reconstruct_world_book_json_from_conn(conn, "NoOrigBook"))
+                .expect("reconstruct no-orig")
+                .expect("exists"),
+        )
+        .expect("parse");
+        assert!(no_orig_after.get("originalData").is_none());
+        assert!(no_orig_after["entries"].get("17").is_none());
+        assert_eq!(no_orig_after["entries"]["18"]["content"], "plain-18");
     }
 }

@@ -320,3 +320,515 @@ async fn settings_get_preset_body_and_revision_stay_snapshot_consistent_under_co
     writer.await.unwrap();
     reader.await.unwrap();
 }
+
+#[tokio::test]
+async fn commit_settings_sections_allows_disjoint_concurrent_writes_and_rejects_stale_section() {
+    use std::collections::BTreeMap;
+    use tt_application::dto::settings_dto::{
+        CommitSettingsSectionsRequestDto, UserSettingsRevisionDto,
+    };
+    use tt_application::errors::ApplicationError;
+
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let (_library, service) = settings_service(temp.path());
+
+    commit(
+        &service,
+        r#"{"power_user":{"theme":"Default","movingUI":false},"firstRun":false,"extension_settings":{"foo":"bar"}}"#,
+    )
+    .await;
+
+    let initial_resp: Value =
+        serde_json::from_slice(&service.get_sillytavern_settings().await.unwrap().bytes).unwrap();
+    let initial_rev: UserSettingsRevisionDto =
+        serde_json::from_value(initial_resp["tauritavern_settings_revision"].clone())
+            .expect("parse initial revision");
+    assert_eq!(initial_rev.section_hashes.len(), 5);
+    for key in ["appearance", "presets", "layout", "persona_state", "core"] {
+        assert!(
+            initial_rev.section_hashes.contains_key(key),
+            "missing section hash for {key}"
+        );
+    }
+
+    // Window A updates ONLY `appearance` using initial section hashes.
+    let appearance_result = service
+        .commit_sections(CommitSettingsSectionsRequestDto {
+            sections: BTreeMap::from([(
+                "appearance".to_string(),
+                json!({ "power_user": { "theme": "Midnight" } }),
+            )]),
+            expected_section_hashes: BTreeMap::from([(
+                "appearance".to_string(),
+                initial_rev.section_hashes["appearance"].clone(),
+            )]),
+            persona_updates: None,
+        })
+        .await
+        .expect("appearance section commit succeeds");
+    assert_eq!(appearance_result.result, "ok");
+    assert_ne!(
+        appearance_result
+            .tauritavern_settings_revision
+            .section_hashes["appearance"],
+        initial_rev.section_hashes["appearance"]
+    );
+    assert_eq!(
+        appearance_result
+            .tauritavern_settings_revision
+            .section_hashes["layout"],
+        initial_rev.section_hashes["layout"],
+        "unrelated layout section hash must remain untouched"
+    );
+
+    // Window B concurrently updates ONLY `layout` using the STILL-initial `layout` hash -> NO 409!
+    let layout_result = service
+        .commit_sections(CommitSettingsSectionsRequestDto {
+            sections: BTreeMap::from([(
+                "layout".to_string(),
+                json!({ "firstRun": false, "power_user": { "movingUI": true } }),
+            )]),
+            expected_section_hashes: BTreeMap::from([(
+                "layout".to_string(),
+                initial_rev.section_hashes["layout"].clone(),
+            )]),
+            persona_updates: None,
+        })
+        .await
+        .expect("concurrent disjoint layout section commit must not conflict");
+    assert_ne!(
+        layout_result.tauritavern_settings_revision.section_hashes["layout"],
+        initial_rev.section_hashes["layout"]
+    );
+    assert_eq!(
+        layout_result.tauritavern_settings_revision.section_hashes["appearance"],
+        appearance_result
+            .tauritavern_settings_revision
+            .section_hashes["appearance"],
+        "layout commit must preserve appearance section"
+    );
+
+    // Stale `appearance` hash returns Conflict with 0 mutation!
+    let stale_err = service
+        .commit_sections(CommitSettingsSectionsRequestDto {
+            sections: BTreeMap::from([(
+                "appearance".to_string(),
+                json!({ "power_user": { "theme": "Clobbered" } }),
+            )]),
+            expected_section_hashes: BTreeMap::from([(
+                "appearance".to_string(),
+                initial_rev.section_hashes["appearance"].clone(),
+            )]),
+            persona_updates: None,
+        })
+        .await
+        .expect_err("stale appearance hash must conflict");
+    assert!(matches!(stale_err, ApplicationError::Conflict(_)));
+
+    // Unknown section name returns ValidationError.
+    let invalid_err = service
+        .commit_sections(CommitSettingsSectionsRequestDto {
+            sections: BTreeMap::from([("bogus".to_string(), json!({}))]),
+            expected_section_hashes: BTreeMap::new(),
+            persona_updates: None,
+        })
+        .await
+        .expect_err("unknown section name must fail validation");
+    assert!(matches!(invalid_err, ApplicationError::ValidationError(_)));
+
+    // Final merged settings contain BOTH Midnight (appearance) and movingUI:true (layout), not Clobbered.
+    let merged: Value = serde_json::from_str(&read_settings(&service).await).unwrap();
+    assert_eq!(merged["power_user"]["theme"], "Midnight");
+    assert_eq!(merged["power_user"]["movingUI"], true);
+    assert_eq!(merged["extension_settings"]["foo"], "bar");
+}
+
+#[tokio::test]
+async fn decoupled_global_variables_do_not_change_core_hash_and_project_into_settings_and_sync() {
+    use std::collections::BTreeMap;
+    use tt_adapter_storage_userdata::{SqliteAgentRepository, SqliteSyncProjection};
+    use tt_application::dto::settings_dto::{
+        CommitSettingsSectionsRequestDto, UserSettingsRevisionDto,
+    };
+    use tt_application::services::chat_state_service::ChatStateService;
+    use tt_ports::sync::SyncPrimaryStorageProjection;
+
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+    let settings_repo = Arc::new(SqliteSettingsRepository::new(
+        Arc::clone(&library),
+        temp.path().join("default-user"),
+        JsonDocument::parse(
+            br#"{"power_user":{"theme":"Default"},"extension_settings":{"variables":{"global":{"seeded":1}},"other":"keep"}}"#,
+        )
+        .unwrap(),
+        Default::default(),
+        Arc::default(),
+        4 * 1024 * 1024,
+    ));
+    let service = SettingsService::new(
+        Arc::new(FileAvatarRepository::new(
+            temp.path().join("default-user/User Avatars"),
+        )),
+        settings_repo.clone(),
+        Arc::new(HttpClientPool::new("TauriTavern contract tests")),
+        Arc::new(SqliteChatRepository::new(
+            Arc::clone(&library),
+            Default::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        )),
+        Arc::new(GenerationRuntime::new(None, true)),
+    );
+    let agent_repo = Arc::new(SqliteAgentRepository::new(
+        Arc::clone(&library),
+        temp.path().join("_tauritavern/agent-workspaces"),
+    ));
+    let chat_state_service = ChatStateService::new(agent_repo, settings_repo.clone());
+
+    // Initial load transparently migrates legacy default `variables.global` into `native_settings['global_variables_v1']`.
+    let resp0: Value =
+        serde_json::from_slice(&service.get_sillytavern_settings().await.unwrap().bytes).unwrap();
+    let rev0: UserSettingsRevisionDto =
+        serde_json::from_value(resp0["tauritavern_settings_revision"].clone()).unwrap();
+    let settings0: Value = serde_json::from_str(resp0["settings"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        settings0["extension_settings"]["variables"]["global"]["seeded"],
+        1
+    );
+
+    // Raw `settings_sections.core` has stripped `variables.global`.
+    let raw_core: String = library
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT raw_json FROM settings_sections WHERE section = 'core'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| tt_domain::errors::DomainError::InternalError(e.to_string()))
+        })
+        .unwrap();
+    let parsed_raw_core: Value = serde_json::from_str(&raw_core).unwrap();
+    assert!(
+        parsed_raw_core
+            .pointer("/extension_settings/variables/global")
+            .is_none(),
+        "settings_sections.core must not store variables.global: {raw_core}"
+    );
+
+    // Native `set_global_variables` writes to `global_variables_v1` WITHOUT changing `core` SHA-256 or composite `settings_hash`!
+    let mut next_globals = serde_json::Map::new();
+    next_globals.insert("seeded".to_string(), json!(1));
+    next_globals.insert("gold".to_string(), json!(999));
+    let transition = chat_state_service
+        .set_global_variables(next_globals)
+        .await
+        .expect("set_global_variables succeeds")
+        .expect("transition returned");
+    assert_eq!(transition.previous, transition.current);
+    assert_eq!(transition.current.settings_hash, rev0.settings_hash);
+
+    // Settings response cache invalidates immediately and returns updated `variables.global` with UNCHANGED hashes!
+    let resp1: Value =
+        serde_json::from_slice(&service.get_sillytavern_settings().await.unwrap().bytes).unwrap();
+    let rev1: UserSettingsRevisionDto =
+        serde_json::from_value(resp1["tauritavern_settings_revision"].clone()).unwrap();
+    assert_eq!(rev1.settings_hash, rev0.settings_hash);
+    assert_eq!(rev1.section_hashes["core"], rev0.section_hashes["core"]);
+    let settings1: Value = serde_json::from_str(resp1["settings"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        settings1["extension_settings"]["variables"]["global"]["gold"],
+        999
+    );
+
+    // Sync projection for `default-user/settings.json` ALSO includes updated `variables.global`!
+    let projection = SqliteSyncProjection::new(Arc::clone(&library));
+    let synced_core = projection
+        .read_projected_file("default-user/settings.json", true)
+        .unwrap()
+        .expect("settings.json projected");
+    let synced_json: Value = serde_json::from_slice(&synced_core.bytes).unwrap();
+    assert_eq!(
+        synced_json["extension_settings"]["variables"]["global"]["gold"],
+        999
+    );
+
+    // Concurrent frontend `core` section commit using pre-write `rev0` succeeds with ZERO 409
+    // AND strips any stale `variables.global` without clobbering `gold = 999`!
+    let core_commit = service
+        .commit_sections(CommitSettingsSectionsRequestDto {
+            sections: BTreeMap::from([(
+                "core".to_string(),
+                json!({
+                    "extension_settings": {
+                        "other": "updated",
+                        "variables": { "global": { "stale": true } }
+                    }
+                }),
+            )]),
+            expected_section_hashes: BTreeMap::from([(
+                "core".to_string(),
+                rev0.section_hashes["core"].clone(),
+            )]),
+            persona_updates: None,
+        })
+        .await
+        .expect("concurrent core save after native global var write must NOT 409");
+    assert_ne!(
+        core_commit.tauritavern_settings_revision.section_hashes["core"],
+        rev0.section_hashes["core"]
+    );
+
+    let after_core_save: Value = serde_json::from_str(&read_settings(&service).await).unwrap();
+    assert_eq!(after_core_save["extension_settings"]["other"], "updated");
+    assert_eq!(
+        after_core_save["extension_settings"]["variables"]["global"]["gold"], 999,
+        "settings save must never clobber decoupled global variables"
+    );
+    assert!(
+        after_core_save["extension_settings"]["variables"]["global"]
+            .get("stale")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn c2_r1_02_commit_settings_sections_requires_expected_hash_for_every_submitted_section() {
+    use std::collections::BTreeMap;
+    use tt_application::dto::settings_dto::{
+        CommitSettingsSectionsRequestDto, UserSettingsRevisionDto,
+    };
+    use tt_application::errors::ApplicationError;
+    use tt_domain::errors::DomainError;
+    use tt_ports::repositories::settings_repository::SettingsRepository;
+
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let (library, service) = settings_service(temp.path());
+    let repo = SqliteSettingsRepository::new(
+        Arc::clone(&library),
+        temp.path().join("default-user"),
+        JsonDocument::default(),
+        Default::default(),
+        Arc::default(),
+        4 * 1024 * 1024,
+    );
+
+    commit(
+        &service,
+        r#"{"power_user":{"theme":"Default","movingUI":false},"firstRun":false}"#,
+    )
+    .await;
+
+    let initial_resp: Value =
+        serde_json::from_slice(&service.get_sillytavern_settings().await.unwrap().bytes).unwrap();
+    let initial_rev: UserSettingsRevisionDto =
+        serde_json::from_value(initial_resp["tauritavern_settings_revision"].clone()).unwrap();
+
+    // 1. JSON missing `expectedSectionHashes` completely fails DTO deserialization!
+    let missing_field = serde_json::from_value::<CommitSettingsSectionsRequestDto>(json!({
+        "sections": { "appearance": { "power_user": { "theme": "Clobber" } } }
+    }));
+    assert!(
+        missing_field.is_err(),
+        "CommitSettingsSectionsRequestDto must reject omitted expectedSectionHashes"
+    );
+
+    // 2. Empty `expected_section_hashes` while submitting a section fails with ValidationError.
+    let err_empty = service
+        .commit_sections(CommitSettingsSectionsRequestDto {
+            sections: BTreeMap::from([(
+                "appearance".to_string(),
+                json!({ "power_user": { "theme": "ClobberEmpty" } }),
+            )]),
+            expected_section_hashes: BTreeMap::new(),
+            persona_updates: None,
+        })
+        .await
+        .expect_err("empty expected_section_hashes must be rejected");
+    assert!(matches!(err_empty, ApplicationError::ValidationError(_)));
+
+    // 3. Submitting two sections (`appearance` + `layout`) while providing expected hash for only
+    // `appearance` fails with ValidationError and modifies NEITHER section in DB!
+    let err_partial = service
+        .commit_sections(CommitSettingsSectionsRequestDto {
+            sections: BTreeMap::from([
+                (
+                    "appearance".to_string(),
+                    json!({ "power_user": { "theme": "PartialClobber" } }),
+                ),
+                (
+                    "layout".to_string(),
+                    json!({ "firstRun": false, "power_user": { "movingUI": true } }),
+                ),
+            ]),
+            expected_section_hashes: BTreeMap::from([(
+                "appearance".to_string(),
+                initial_rev.section_hashes["appearance"].clone(),
+            )]),
+            persona_updates: None,
+        })
+        .await
+        .expect_err("partial expected_section_hashes must be rejected");
+    assert!(matches!(err_partial, ApplicationError::ValidationError(_)));
+
+    // 4. Whitespace-only expected hash fails with ValidationError.
+    let err_blank = service
+        .commit_sections(CommitSettingsSectionsRequestDto {
+            sections: BTreeMap::from([(
+                "appearance".to_string(),
+                json!({ "power_user": { "theme": "BlankHash" } }),
+            )]),
+            expected_section_hashes: BTreeMap::from([(
+                "appearance".to_string(),
+                "   ".to_string(),
+            )]),
+            persona_updates: None,
+        })
+        .await
+        .expect_err("blank expected hash must be rejected");
+    assert!(matches!(err_blank, ApplicationError::ValidationError(_)));
+
+    // 5. Direct repository call also enforces non-empty expected hash for every section.
+    let repo_err = repo
+        .commit_sections(
+            BTreeMap::from([(
+                "appearance".to_string(),
+                JsonDocument::parse(br#"{"power_user":{"theme":"DirectRepoBypass"}}"#).unwrap(),
+            )]),
+            BTreeMap::new(),
+        )
+        .await
+        .err()
+        .expect("repository commit_sections must also reject missing expected hash");
+    assert!(matches!(repo_err, DomainError::InvalidData(_)));
+
+    // Verify DB had ZERO mutations across all rejected attempts!
+    let after: Value = serde_json::from_str(&read_settings(&service).await).unwrap();
+    assert_eq!(after["power_user"]["theme"], "Default");
+    assert_eq!(after["power_user"]["movingUI"], false);
+}
+
+#[tokio::test]
+async fn c2_r1_08_patch_global_variables_preserves_disjoint_keys_and_literal_dotted_names() {
+    use tt_adapter_storage_userdata::SqliteAgentRepository;
+    use tt_application::dto::settings_dto::UserSettingsRevisionDto;
+    use tt_application::services::chat_state_service::ChatStateService;
+    use tt_domain::models::settings::revision::{GlobalVariableOp, GlobalVariablesUpdate};
+    use tt_ports::repositories::chat_state_repository::ChatStateRepository;
+
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let library = SqliteLibrary::open(temp.path()).expect("open sqlite library");
+    let settings_repo = Arc::new(SqliteSettingsRepository::new(
+        Arc::clone(&library),
+        temp.path().join("default-user"),
+        JsonDocument::parse(br#"{"extension_settings":{"other":"keep"}}"#).unwrap(),
+        Default::default(),
+        Arc::default(),
+        4 * 1024 * 1024,
+    ));
+    let service = SettingsService::new(
+        Arc::new(FileAvatarRepository::new(
+            temp.path().join("default-user/User Avatars"),
+        )),
+        settings_repo.clone(),
+        Arc::new(HttpClientPool::new("TauriTavern contract tests")),
+        Arc::new(SqliteChatRepository::new(
+            Arc::clone(&library),
+            Default::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        )),
+        Arc::new(GenerationRuntime::new(None, true)),
+    );
+    let agent_repo = Arc::new(SqliteAgentRepository::new(
+        Arc::clone(&library),
+        temp.path().join("_tauritavern/agent-workspaces"),
+    ));
+    let chat_state_service = ChatStateService::new(agent_repo.clone(), settings_repo.clone());
+
+    let resp0: Value =
+        serde_json::from_slice(&service.get_sillytavern_settings().await.unwrap().bytes).unwrap();
+    let rev0: UserSettingsRevisionDto =
+        serde_json::from_value(resp0["tauritavern_settings_revision"].clone()).unwrap();
+
+    // Order 1: Native dot-path write sets `b = 2`, then frontend `patch_global_variables` sets `a = 1`
+    // and literal dotted/bracketed keys `"foo.bar"` & `"arr[0].hp"` without splitting them!
+    agent_repo
+        .commit_state_and_globals(
+            None,
+            None,
+            Some(GlobalVariablesUpdate::Patch(vec![GlobalVariableOp::Set {
+                key: "b".to_string(),
+                value: json!(2),
+            }])),
+        )
+        .await
+        .expect("native write b=2");
+
+    let mut set_map = serde_json::Map::new();
+    set_map.insert("a".to_string(), json!(1));
+    set_map.insert("foo.bar".to_string(), json!("literal-dot"));
+    set_map.insert("arr[0].hp".to_string(), json!(77));
+    let patch_res = chat_state_service
+        .patch_global_variables(set_map, Vec::new())
+        .await
+        .expect("patch_global_variables succeeds");
+    assert_eq!(patch_res.variables.get("a"), Some(&json!(1)));
+    assert_eq!(patch_res.variables.get("b"), Some(&json!(2)));
+    assert_eq!(
+        patch_res.variables.get("foo.bar"),
+        Some(&json!("literal-dot"))
+    );
+    assert_eq!(patch_res.variables.get("arr[0].hp"), Some(&json!(77)));
+    assert!(
+        patch_res.variables.get("foo").is_none(),
+        "PatchTopLevel must NOT split dotted keys into nested objects"
+    );
+    assert!(
+        patch_res.variables.get("arr").is_none(),
+        "PatchTopLevel must NOT split bracketed keys into nested objects"
+    );
+
+    // Order 2: Frontend `patch_global_variables` deletes `"foo.bar"` and sets `"c": 3`,
+    // then native write sets `"d": 4` -> all disjoint keys survive!
+    let mut set_map2 = serde_json::Map::new();
+    set_map2.insert("c".to_string(), json!(3));
+    let patch_res2 = chat_state_service
+        .patch_global_variables(set_map2, vec!["foo.bar".to_string()])
+        .await
+        .expect("second patch succeeds");
+    assert!(patch_res2.variables.get("foo.bar").is_none());
+    assert_eq!(patch_res2.variables.get("arr[0].hp"), Some(&json!(77)));
+    assert_eq!(patch_res2.variables.get("c"), Some(&json!(3)));
+
+    agent_repo
+        .commit_state_and_globals(
+            None,
+            None,
+            Some(GlobalVariablesUpdate::Patch(vec![GlobalVariableOp::Set {
+                key: "d".to_string(),
+                value: json!(4),
+            }])),
+        )
+        .await
+        .expect("native write d=4");
+
+    let final_globals = chat_state_service
+        .get_global_variables()
+        .await
+        .expect("read final globals");
+    assert_eq!(final_globals.get("a"), Some(&json!(1)));
+    assert_eq!(final_globals.get("b"), Some(&json!(2)));
+    assert_eq!(final_globals.get("c"), Some(&json!(3)));
+    assert_eq!(final_globals.get("d"), Some(&json!(4)));
+    assert_eq!(final_globals.get("arr[0].hp"), Some(&json!(77)));
+    assert!(final_globals.get("foo.bar").is_none());
+
+    // `patch_global_variables` must NOT modify `settings_sections.core` SHA-256 or composite `settings_hash`!
+    let resp1: Value =
+        serde_json::from_slice(&service.get_sillytavern_settings().await.unwrap().bytes).unwrap();
+    let rev1: UserSettingsRevisionDto =
+        serde_json::from_value(resp1["tauritavern_settings_revision"].clone()).unwrap();
+    assert_eq!(rev1.settings_hash, rev0.settings_hash);
+    assert_eq!(rev1.section_hashes["core"], rev0.section_hashes["core"]);
+}

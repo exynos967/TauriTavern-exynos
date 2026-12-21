@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use tt_contracts::byte_commit::CommitBegin;
@@ -17,6 +19,15 @@ pub enum WorldBookReplaceMode {
     ReplaceOnly,
     /// Create the book if missing, or replace its entries atomically if it exists.
     Upsert,
+}
+
+/// One raw SillyTavern WorldInfo entry object keyed by its `entries` map key for
+/// lossless incremental upsert.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawWorldEntryInput {
+    pub entry_key: String,
+    pub raw_entry: Value,
 }
 
 /// One lexical search match returned by `world_entries_fts` (or short-query `INSTR` fallback).
@@ -185,6 +196,37 @@ pub trait WorldInfoRepository: Send + Sync {
         Ok((self.upsert_entries_batch(book_name, entries).await?, 0))
     }
 
+    /// Atomically parses and upserts raw SillyTavern WorldInfo entries, preserving unknown entry
+    /// fields and unchanged authored L1 cards, optionally patching `book_meta_raw["originalData"]["entries"]`,
+    /// and enforcing `expected_revision` inside the same write transaction.
+    async fn upsert_raw_entries_with_revision(
+        &self,
+        book_name: &str,
+        entries: Vec<RawWorldEntryInput>,
+        _original_data_entries: Option<BTreeMap<String, Value>>,
+        expected_revision: Option<i64>,
+    ) -> Result<(Vec<WorldEntry>, i64), DomainError> {
+        let mut parsed = Vec::with_capacity(entries.len());
+        for (idx, item) in entries.into_iter().enumerate() {
+            let raw_json = serde_json::to_string(&item.raw_entry).map_err(|error| {
+                DomainError::InvalidData(format!(
+                    "Invalid raw world entry '{}': {error}",
+                    item.entry_key
+                ))
+            })?;
+            let entry = tt_domain::models::world_info::codec::parse_single_world_entry(
+                book_name,
+                &item.entry_key,
+                idx as i64,
+                &raw_json,
+                0,
+            )?;
+            parsed.push(entry);
+        }
+        self.upsert_entries_batch_with_revision(book_name, parsed, expected_revision)
+            .await
+    }
+
     /// Atomically replaces every entry in `book_name` inside a single SQLite write transaction
     /// honoring `mode` (`CreateOnly`, `ReplaceOnly`, or `Upsert`) inside the same transaction.
     /// If any entry fails validation or persistence, the whole transaction rolls back cleanly.
@@ -217,6 +259,17 @@ pub trait WorldInfoRepository: Send + Sync {
         _expected_revision: Option<i64>,
     ) -> Result<(usize, i64), DomainError> {
         Ok((self.delete_entries(book_name, uids).await?, 0))
+    }
+
+    async fn delete_entries_with_options(
+        &self,
+        book_name: &str,
+        uids: &[i64],
+        expected_revision: Option<i64>,
+        _sync_original_data: bool,
+    ) -> Result<(usize, i64), DomainError> {
+        self.delete_entries_with_revision(book_name, uids, expected_revision)
+            .await
     }
 
     async fn update_entry_l1(

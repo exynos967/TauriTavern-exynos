@@ -1,5 +1,6 @@
 mod backups;
 mod commit_and_swipes;
+mod granular_ops;
 mod state_projection;
 mod trait_impls;
 

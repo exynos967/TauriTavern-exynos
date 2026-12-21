@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,9 @@ use tt_application::dto::world_info_dto::{
     DeleteWorldInfoDto, GetWorldInfoDto, ImportWorldInfoDto, ImportWorldInfoResponseDto,
     NormalizeWorldInfoNameDto, NormalizeWorldInfoNameResponseDto, WorldInfoCommitResultDto,
 };
-use tt_application::services::world_info_engine_service::{WorldCatalogQuery, WorldEntryReadSpec};
+use tt_application::services::world_info_engine_service::{
+    RawWorldEntryInput, WorldCatalogQuery, WorldEntryReadSpec, WorldInfoEngineService,
+};
 use tt_contracts::byte_commit::CommitBegin;
 use tt_contracts::world_info::{WorldBookSummaryDto, WorldInfoSearchMode};
 use tt_domain::models::world_info::{WorldEntry, WorldEntryL1Source};
@@ -228,11 +230,21 @@ pub enum WorldInfoEngineRequest {
         #[serde(default)]
         expected_revision: Option<i64>,
     },
+    UpsertRawEntries {
+        book_name: String,
+        entries: Vec<RawWorldEntryInput>,
+        #[serde(default)]
+        original_data_entries: Option<BTreeMap<String, Value>>,
+        #[serde(default)]
+        expected_revision: Option<i64>,
+    },
     DeleteEntries {
         book_name: String,
         uids: Vec<i64>,
         #[serde(default)]
         expected_revision: Option<i64>,
+        #[serde(default)]
+        sync_original_data: Option<bool>,
     },
     UpdateEntryL1 {
         book_name: String,
@@ -289,12 +301,44 @@ fn default_search_top_k() -> usize {
     10
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertWorldEntryResponse {
+    #[serde(flatten)]
+    entry: WorldEntry,
+    revision: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertWorldEntriesResponse {
+    entries: Vec<WorldEntry>,
+    revision: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteWorldEntriesResponse {
+    deleted: usize,
+    revision: i64,
+}
+
 #[tauri::command]
 pub async fn world_info_engine_handle(
     request: WorldInfoEngineRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let engine = &app_state.services.runtime.world_info_engine_service;
+    execute_world_info_engine_request(
+        request,
+        &app_state.services.runtime.world_info_engine_service,
+    )
+    .await
+}
+
+pub(crate) async fn execute_world_info_engine_request(
+    request: WorldInfoEngineRequest,
+    engine: &WorldInfoEngineService,
+) -> Result<Value, CommandError> {
     match request {
         WorldInfoEngineRequest::ListBooks => {
             log_command("world_info_engine_handle:list_books");
@@ -352,36 +396,69 @@ pub async fn world_info_engine_handle(
             entry,
             expected_revision,
         } => {
-            run_json_command(
-                "world_info_engine_handle:upsert_entry",
-                "Failed to upsert world entry",
-                engine.upsert_entry_with_revision(&book_name, *entry, expected_revision),
-            )
-            .await
+            log_command("world_info_engine_handle:upsert_entry");
+            let (saved, revision) = engine
+                .upsert_entry_with_revision(&book_name, *entry, expected_revision)
+                .await
+                .map_err(map_command_error("Failed to upsert world entry"))?;
+            to_json_value(UpsertWorldEntryResponse {
+                entry: saved,
+                revision,
+            })
         }
         WorldInfoEngineRequest::UpsertEntriesBatch {
             book_name,
             entries,
             expected_revision,
         } => {
-            run_json_command(
-                "world_info_engine_handle:upsert_entries_batch",
-                "Failed to batch upsert world entries",
-                engine.upsert_entries_batch_with_revision(&book_name, entries, expected_revision),
-            )
-            .await
+            log_command("world_info_engine_handle:upsert_entries_batch");
+            let (saved, revision) = engine
+                .upsert_entries_batch_with_revision(&book_name, entries, expected_revision)
+                .await
+                .map_err(map_command_error("Failed to batch upsert world entries"))?;
+            to_json_value(UpsertWorldEntriesResponse {
+                entries: saved,
+                revision,
+            })
+        }
+        WorldInfoEngineRequest::UpsertRawEntries {
+            book_name,
+            entries,
+            original_data_entries,
+            expected_revision,
+        } => {
+            log_command("world_info_engine_handle:upsert_raw_entries");
+            let (saved, revision) = engine
+                .upsert_raw_entries_with_revision(
+                    &book_name,
+                    entries,
+                    original_data_entries,
+                    expected_revision,
+                )
+                .await
+                .map_err(map_command_error("Failed to upsert raw world entries"))?;
+            to_json_value(UpsertWorldEntriesResponse {
+                entries: saved,
+                revision,
+            })
         }
         WorldInfoEngineRequest::DeleteEntries {
             book_name,
             uids,
             expected_revision,
+            sync_original_data,
         } => {
-            run_json_command(
-                "world_info_engine_handle:delete_entries",
-                "Failed to delete world entries",
-                engine.delete_entries_with_revision(&book_name, &uids, expected_revision),
-            )
-            .await
+            log_command("world_info_engine_handle:delete_entries");
+            let (deleted, revision) = engine
+                .delete_entries_with_options(
+                    &book_name,
+                    &uids,
+                    expected_revision,
+                    sync_original_data.unwrap_or(false),
+                )
+                .await
+                .map_err(map_command_error("Failed to delete world entries"))?;
+            to_json_value(DeleteWorldEntriesResponse { deleted, revision })
         }
         WorldInfoEngineRequest::UpdateEntryL1 {
             book_name,

@@ -9,7 +9,9 @@ use tt_domain::models::preset::PresetType;
 use tt_domain::models::settings::repair::repair_prompt_manager_settings;
 
 use crate::preset_file_naming::canonical_preset_file_stem;
-use crate::repositories::{ALL_PRESET_TYPES, preset_type_db_key, validate_preset_name};
+use crate::repositories::{
+    ALL_PRESET_TYPES, SqliteSettingsRepository, preset_type_db_key, validate_preset_name,
+};
 
 use super::migration::sha256_hex;
 use super::{SqliteLibrary, map_sqlite_error};
@@ -121,7 +123,7 @@ const SECTION_KEYS: [&str; 5] = ["appearance", "presets", "layout", "persona_sta
 /// via thin export codecs without creating temporary flat shadow files on disk.
 ///
 /// Returned entries are `(relative_path_inside_user_dir, utf8_or_binary_bytes)`:
-/// - `settings.json` (merged from `settings_sections` + prompt-manager repair + personas)
+/// - `settings.json` (merged from `settings_sections` + decoupled `global_variables_v1` + prompt-manager repair + personas)
 /// - `tauritavern-settings.json` & `settings/dynamic-theme.json` (from `native_settings`)
 /// - `chats/<owner_key>/<file_name>.jsonl`
 /// - `chats/<owner_key>/.tauritavern/<owner_identity>/<namespace>/<entry_key>.json`
@@ -166,7 +168,12 @@ pub fn export_user_structured_files(
                 })?;
             }
         }
-        if has_any_section {
+        let authoritative_globals =
+            SqliteSettingsRepository::read_authoritative_global_variables_on_conn(conn)?;
+        if let Some((ref globals, _)) = authoritative_globals {
+            SqliteSettingsRepository::merge_global_variables_into_doc(&mut settings_doc, globals)?;
+        }
+        if has_any_section || authoritative_globals.is_some() {
             repair_prompt_manager_settings(&mut settings_doc);
             insert_personas(&mut settings_doc, &personas)?;
             files.push(("settings.json".to_owned(), settings_doc.to_pretty_vec()));
@@ -814,5 +821,227 @@ mod tests {
                 "expected InvalidData for case {label}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn exports_settings_json_with_decoupled_global_variables() {
+        use serde_json::{Map, Value, json};
+
+        use crate::repositories::SqliteSettingsRepository;
+
+        // 1. Standard case: `settings_sections` (without `variables.global`) + decoupled `global_variables_v1`.
+        // Also verifies authoritative `global_variables_v1` overrides any stale `variables.global` in `core`.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                     VALUES ('appearance', '{\"theme\":\"Cobalt\"}', 'h1', 100),
+                            ('core', '{\"extension_settings\":{\"other\":\"kept\",\"variables\":{\"global\":{\"stale\":true}}}}', 'h2', 100)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed settings_sections", e))?;
+                let mut globals = Map::new();
+                globals.insert("gold".to_string(), json!(420));
+                globals.insert("nested".to_string(), json!({ "flag": true }));
+                SqliteSettingsRepository::write_global_variables_raw_in_tx(tx, &globals, 200)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let exported: BTreeMap<String, Vec<u8>> =
+            export_user_structured_files(&library, temp.path(), false, empty_personas)
+                .expect("export structured files")
+                .into_iter()
+                .collect();
+        let settings_bytes = exported
+            .get("settings.json")
+            .expect("settings.json must be exported");
+        let settings_json: Value =
+            serde_json::from_slice(settings_bytes).expect("valid exported settings.json");
+        assert_eq!(settings_json["theme"], "Cobalt");
+        assert_eq!(settings_json["extension_settings"]["other"], "kept");
+        assert_eq!(
+            settings_json["extension_settings"]["variables"]["global"]["gold"],
+            420
+        );
+        assert_eq!(
+            settings_json["extension_settings"]["variables"]["global"]["nested"]["flag"],
+            true
+        );
+        assert!(
+            settings_json["extension_settings"]["variables"]["global"]
+                .get("stale")
+                .is_none(),
+            "authoritative global_variables_v1 must override stale core globals"
+        );
+
+        // 2. Decoupled globals present even when `settings_sections` is empty still exports `settings.json`.
+        let temp_only_globals = tempfile::tempdir().expect("tempdir");
+        let library_only_globals =
+            SqliteLibrary::open(temp_only_globals.path()).expect("open sqlite");
+        library_only_globals
+            .with_tx(|tx| {
+                let mut globals = Map::new();
+                globals.insert("solo".to_string(), json!("preserved"));
+                SqliteSettingsRepository::write_global_variables_raw_in_tx(tx, &globals, 300)?;
+                Ok(())
+            })
+            .unwrap();
+        let exported_only_globals: BTreeMap<String, Vec<u8>> = export_user_structured_files(
+            &library_only_globals,
+            temp_only_globals.path(),
+            false,
+            empty_personas,
+        )
+        .expect("export globals-only structured files")
+        .into_iter()
+        .collect();
+        let solo_json: Value = serde_json::from_slice(
+            exported_only_globals
+                .get("settings.json")
+                .expect("settings.json must be exported when global_variables_v1 exists"),
+        )
+        .expect("valid globals-only settings.json");
+        assert_eq!(
+            solo_json["extension_settings"]["variables"]["global"]["solo"],
+            "preserved"
+        );
+
+        // 3. Corrupt `global_variables_v1` row fails fast with InvalidData.
+        library_only_globals
+            .with_write(|conn| {
+                conn.execute(
+                    "UPDATE native_settings SET raw_json = '\"corrupt\"' WHERE key = ?1",
+                    [SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY],
+                )
+                .map_err(|e| map_sqlite_error("corrupt global_variables_v1", e))?;
+                Ok(())
+            })
+            .unwrap();
+        let err = export_user_structured_files(
+            &library_only_globals,
+            temp_only_globals.path(),
+            false,
+            empty_personas,
+        )
+        .expect_err("corrupt global_variables_v1 must fail export");
+        assert!(
+            matches!(err, DomainError::InvalidData(_)),
+            "expected InvalidData on corrupt global_variables_v1, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn exports_legacy_template_global_vars_before_lazy_migration_without_resurrection() {
+        use serde_json::Value;
+
+        use crate::repositories::SqliteSettingsRepository;
+
+        // 1. Pre-lazy-migration DB: `settings_sections.core` has empty `{}` globals and
+        // `native_settings['template_global_vars']` has legacy data (`global_variables_v1` absent).
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO settings_sections (section, raw_json, sha256, updated_at_ms)
+                     VALUES ('core', '{\"extension_settings\":{\"other\":\"keep\",\"variables\":{\"global\":{}}}}', 'h1', 100)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed core", e))?;
+                tx.execute(
+                    "INSERT INTO native_settings (key, raw_json, updated_at_ms)
+                     VALUES ('template_global_vars', '{\"legacy_flag\":true,\"dot.key\":7}', 500)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed template_global_vars", e))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let exported: BTreeMap<String, Vec<u8>> =
+            export_user_structured_files(&library, temp.path(), false, empty_personas)
+                .expect("export pre-migration legacy globals")
+                .into_iter()
+                .collect();
+        let settings_json: Value = serde_json::from_slice(
+            exported
+                .get("settings.json")
+                .expect("settings.json must be exported"),
+        )
+        .expect("valid settings.json");
+        assert_eq!(settings_json["extension_settings"]["other"], "keep");
+        assert_eq!(
+            settings_json["extension_settings"]["variables"]["global"]["legacy_flag"],
+            true
+        );
+        assert_eq!(
+            settings_json["extension_settings"]["variables"]["global"]["dot.key"],
+            7
+        );
+
+        // 2. Once `global_variables_v1` exists (even as `{}`), stale `template_global_vars` must NOT resurrect.
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO native_settings (key, raw_json, updated_at_ms)
+                     VALUES (?1, '{}', 900)",
+                    [SqliteSettingsRepository::GLOBAL_VARIABLES_NATIVE_KEY],
+                )
+                .map_err(|e| map_sqlite_error("seed empty global_variables_v1", e))?;
+                Ok(())
+            })
+            .unwrap();
+        let exported_empty: BTreeMap<String, Vec<u8>> =
+            export_user_structured_files(&library, temp.path(), false, empty_personas)
+                .expect("export after explicit empty global_variables_v1")
+                .into_iter()
+                .collect();
+        let empty_json: Value = serde_json::from_slice(
+            exported_empty
+                .get("settings.json")
+                .expect("settings.json must be exported"),
+        )
+        .expect("valid settings.json");
+        assert_eq!(
+            empty_json["extension_settings"]["variables"]["global"],
+            serde_json::json!({})
+        );
+
+        // 3. Only `template_global_vars` present (no `settings_sections` rows at all) still exports `settings.json`.
+        let temp_only_legacy = tempfile::tempdir().expect("tempdir");
+        let lib_only_legacy = SqliteLibrary::open(temp_only_legacy.path()).expect("open sqlite");
+        lib_only_legacy
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO native_settings (key, raw_json, updated_at_ms)
+                     VALUES ('template_global_vars', '{\"orphan\":123}', 600)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("seed orphan template_global_vars", e))?;
+                Ok(())
+            })
+            .unwrap();
+        let exported_orphan: BTreeMap<String, Vec<u8>> = export_user_structured_files(
+            &lib_only_legacy,
+            temp_only_legacy.path(),
+            false,
+            empty_personas,
+        )
+        .expect("export orphan template_global_vars")
+        .into_iter()
+        .collect();
+        let orphan_json: Value = serde_json::from_slice(
+            exported_orphan
+                .get("settings.json")
+                .expect("settings.json must be exported for orphan template_global_vars"),
+        )
+        .expect("valid orphan settings.json");
+        assert_eq!(
+            orphan_json["extension_settings"]["variables"]["global"]["orphan"],
+            123
+        );
     }
 }

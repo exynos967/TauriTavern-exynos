@@ -166,10 +166,17 @@ export function createLifecycleFlushService({
 let defaultService;
 
 function getDefaultService() {
-    defaultService ??= createLifecycleFlushService({
-        windowObject: window,
-        documentObject: document,
-    });
+    if (!defaultService) {
+        const noopTarget = {
+            addEventListener() {},
+            removeEventListener() {},
+            visibilityState: 'visible',
+        };
+        defaultService = createLifecycleFlushService({
+            windowObject: typeof window !== 'undefined' ? window : noopTarget,
+            documentObject: typeof document !== 'undefined' ? document : /** @type {any} */ (noopTarget),
+        });
+    }
     return defaultService;
 }
 

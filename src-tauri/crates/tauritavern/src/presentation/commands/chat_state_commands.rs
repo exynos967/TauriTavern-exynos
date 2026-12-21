@@ -57,6 +57,12 @@ pub enum ChatStateRequest {
     SetGlobalVariables {
         variables: Map<String, Value>,
     },
+    PatchGlobalVariables {
+        #[serde(default)]
+        set: Map<String, Value>,
+        #[serde(default)]
+        delete: Vec<String>,
+    },
 }
 
 #[tauri::command]
@@ -169,6 +175,14 @@ pub async fn chat_state_handle(
                 "chat_state_handle:set_global_variables",
                 "Failed to set global variables",
                 service.set_global_variables(variables),
+            )
+            .await
+        }
+        ChatStateRequest::PatchGlobalVariables { set, delete } => {
+            run_json_command(
+                "chat_state_handle:patch_global_variables",
+                "Failed to patch global variables",
+                service.patch_global_variables(set, delete),
             )
             .await
         }

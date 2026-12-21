@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tt_domain::models::persona::{Personas, insert_personas};
+use tt_domain::json_document::JsonDocument;
+use tt_domain::models::persona::{Persona, Personas, insert_personas, take_personas};
 use tt_ports::repositories::avatar_repository::AvatarRepository;
 
 use crate::dto::settings_dto::{
-    SettingsJsonDto, SettingsSnapshotDto, SillyTavernSettingsResponseDto, TauriTavernSettingsDto,
+    CommitSettingsSectionsRequestDto, CommitSettingsSectionsResultDto, SettingsJsonDto,
+    SettingsSnapshotDto, SillyTavernSettingsResponseDto, TauriTavernSettingsDto,
     UpdateAgentSettingsDto, UpdateAppUpdateSettingsDto, UpdateChatBackupSettingsDto,
     UpdateTauriTavernSettingsDto, UserSettingsRevisionDto, UserSettingsSaveResultDto,
 };
@@ -381,7 +383,10 @@ impl SettingsService {
         &self,
         expected: Option<UserSettingsRevisionDto>,
     ) -> Result<CommitBegin, ApplicationError> {
-        Ok(self.settings_repository.begin_commit(expected).await?)
+        Ok(self
+            .settings_repository
+            .begin_commit(expected.map(UserSettingsRevisionDto::into_domain))
+            .await?)
     }
 
     pub async fn append_commit(
@@ -415,13 +420,70 @@ impl SettingsService {
                 "partial"
             }
             .into(),
-            tauritavern_settings_revision: result.revision,
+            tauritavern_settings_revision: UserSettingsRevisionDto::from_parts(
+                result.revision,
+                result.section_hashes,
+            ),
             persona_errors,
         })
     }
 
     pub async fn abort_commit(&self, session_id: &str) -> Result<(), ApplicationError> {
         Ok(self.settings_repository.abort_commit(session_id).await?)
+    }
+
+    pub async fn commit_sections(
+        &self,
+        request: CommitSettingsSectionsRequestDto,
+    ) -> Result<CommitSettingsSectionsResultDto, ApplicationError> {
+        let mut section_docs = BTreeMap::new();
+        for (name, value) in request.sections {
+            if !value.is_object() {
+                return Err(ApplicationError::ValidationError(format!(
+                    "Settings section '{name}' must be a JSON object"
+                )));
+            }
+            let has_expected_hash = request
+                .expected_section_hashes
+                .get(&name)
+                .is_some_and(|hash| !hash.trim().is_empty());
+            if !has_expected_hash {
+                return Err(ApplicationError::ValidationError(format!(
+                    "Missing or empty expectedSectionHashes entry for settings section '{name}'"
+                )));
+            }
+            let doc = JsonDocument::from_serialize(&value).map_err(|error| {
+                ApplicationError::ValidationError(format!(
+                    "Invalid settings section '{name}': {error}"
+                ))
+            })?;
+            section_docs.insert(name, doc);
+        }
+        let explicit_personas = parse_persona_updates(request.persona_updates)?;
+
+        let _guard = self.user_settings_save_lock.lock().await;
+        self.clear_sillytavern_settings_cache().await;
+        let result = self
+            .settings_repository
+            .commit_sections(section_docs, request.expected_section_hashes)
+            .await?;
+
+        let mut personas = result.personas;
+        personas.extend(explicit_personas);
+        let persona_errors = self.save_personas(&personas).await;
+        Ok(CommitSettingsSectionsResultDto {
+            result: if persona_errors.is_empty() {
+                "ok"
+            } else {
+                "partial"
+            }
+            .into(),
+            tauritavern_settings_revision: UserSettingsRevisionDto::from_parts(
+                result.revision,
+                result.section_hashes,
+            ),
+            persona_errors,
+        })
     }
 
     async fn save_personas(&self, personas: &Personas) -> BTreeMap<String, String> {
@@ -481,10 +543,14 @@ impl SettingsService {
             let StoredUserSettings {
                 mut settings,
                 revision,
+                section_hashes,
             } = self.settings_repository.load_user_settings().await?;
             insert_personas(&mut settings, &self.avatars.get_personas().await?)?;
 
-            Ok::<_, ApplicationError>((settings.to_string(), revision))
+            Ok::<_, ApplicationError>((
+                settings.to_string(),
+                UserSettingsRevisionDto::from_parts(revision, section_hashes),
+            ))
         };
 
         let presets_snapshot = async {
@@ -581,6 +647,57 @@ pub(crate) async fn snapshot_user_settings(
     let mut settings = settings_repository.load_user_settings().await?.settings;
     insert_personas(&mut settings, &avatars.get_personas().await?)?;
     Ok(settings_repository.create_snapshot(settings).await?)
+}
+
+fn parse_persona_updates(value: Option<serde_json::Value>) -> Result<Personas, ApplicationError> {
+    let Some(value) = value else {
+        return Ok(Personas::new());
+    };
+    if value.is_null() {
+        return Ok(Personas::new());
+    }
+    let Some(map) = value.as_object() else {
+        return Err(ApplicationError::ValidationError(
+            "personaUpdates must be a JSON object".to_string(),
+        ));
+    };
+    if map.is_empty() {
+        return Ok(Personas::new());
+    }
+
+    let is_st_projection = map
+        .keys()
+        .all(|key| key == "personas" || key == "persona_descriptions")
+        && map.get("personas").is_none_or(|v| {
+            v.as_object()
+                .is_some_and(|inner| inner.values().all(serde_json::Value::is_string))
+        })
+        && map
+            .get("persona_descriptions")
+            .is_none_or(serde_json::Value::is_object);
+    if is_st_projection {
+        let mut wrapper = JsonDocument::from_serialize(&serde_json::json!({
+            "power_user": value
+        }))
+        .map_err(|error| {
+            ApplicationError::ValidationError(format!("Invalid personaUpdates: {error}"))
+        })?;
+        return Ok(take_personas(&mut wrapper)?.unwrap_or_default());
+    }
+
+    let mut personas = Personas::new();
+    for (id, entry) in map {
+        if !entry.is_object() {
+            return Err(ApplicationError::ValidationError(format!(
+                "Invalid persona update for '{id}': expected JSON object"
+            )));
+        }
+        let persona: Persona = serde_json::from_value(entry.clone()).map_err(|error| {
+            ApplicationError::ValidationError(format!("Invalid persona update for '{id}': {error}"))
+        })?;
+        personas.insert(id.clone(), persona);
+    }
+    Ok(personas)
 }
 
 fn validate_agent_retention_settings(
@@ -937,6 +1054,7 @@ mod tests {
                     hash_algorithm: String::new(),
                     settings_hash: String::new(),
                 },
+                section_hashes: BTreeMap::new(),
             })
         }
 

@@ -1,9 +1,29 @@
 import { sha256 } from '/lib.js';
 import { personaRecords } from '/tauri/main/kernel/persona-projection.js';
 import { characterAvatarFileNameFromStem } from '/tauri/main/services/characters/character-identity.js';
+import {
+    SETTINGS_SECTION_KEYS,
+    canonicalSectionJson,
+    partitionSettingsIntoSections,
+} from '../protocols/settings-sections.js';
 
 export function settingsRevision(settings) {
-    return { hash_algorithm: 'mock-tauri-host-settings-sha256-v1', settings_hash: sha256(settings) };
+    let parsed = {};
+    try {
+        parsed = typeof settings === 'string' ? JSON.parse(settings) : (settings ?? {});
+    } catch {
+        parsed = {};
+    }
+    const sections = partitionSettingsIntoSections(parsed);
+    const section_hashes = {};
+    for (const key of SETTINGS_SECTION_KEYS) {
+        section_hashes[key] = sha256(canonicalSectionJson(sections[key]));
+    }
+    return {
+        hash_algorithm: 'mock-tauri-host-settings-sha256-v1',
+        settings_hash: sha256(typeof settings === 'string' ? settings : JSON.stringify(parsed)),
+        section_hashes,
+    };
 }
 
 function characterDto(character) {
@@ -19,7 +39,7 @@ export function readCharacter({ json }, name) {
 
 const WORLD_INFO_READ_CHUNK_BYTES = 4 * 1024 * 1024;
 
-export function createReadCommands(backend, resources) {
+export function createReadCommands(backend, resources, worldInfoState = null) {
     const { json } = backend;
     return {
         get_client_version: () => json('/version', undefined, 'GET'),
@@ -66,7 +86,8 @@ export function createReadCommands(backend, resources) {
         get_world_info: ({ dto }) => new TextEncoder().encode(JSON.stringify(json('/api/worldinfo/get', dto))),
         open_world_info_json: ({ dto }) => {
             const bytes = new TextEncoder().encode(JSON.stringify(json('/api/worldinfo/get', dto)));
-            return { readerId: resources.open(bytes, WORLD_INFO_READ_CHUNK_BYTES), revision: 0 };
+            const revision = worldInfoState ? worldInfoState.getRevision(dto.name) : 0;
+            return { readerId: resources.open(bytes, WORLD_INFO_READ_CHUNK_BYTES), revision };
         },
     };
 }

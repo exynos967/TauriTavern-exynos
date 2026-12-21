@@ -34,6 +34,8 @@
     "src/scripts/tauri/setting/setting-panel/**/*.js",
     "src/scripts/tauri/generation-params/**/*.js",
     "src/scripts/tauri/setting/oled-background.js",
+    "src/scripts/tauri/setting/global-variables-persistence.js",
+    "src/scripts/tauri/setting/settings-sections.js",
     "src/scripts/tauri/regex/**/*.js",
     "src/scripts/tauritavern/agent/**/*.js",
     "src/scripts/util/**/*.js"

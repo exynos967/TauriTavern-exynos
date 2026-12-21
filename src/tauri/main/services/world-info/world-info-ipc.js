@@ -64,12 +64,17 @@ function hasUnsupportedVariant(value) {
  * @param {unknown} error
  * @returns {boolean}
  */
-function isUnsupportedCommandError(error) {
-    if (hasUnsupportedVariant(error)) {
-        return true;
-    }
-    if (typeof error === 'object' && error !== null && 'cause' in error) {
-        return hasUnsupportedVariant(/** @type {{ cause?: unknown }} */ (error).cause);
+export function isUnsupportedCommandError(error) {
+    let current = error;
+    for (let depth = 0; depth < 5 && current !== null && current !== undefined; depth++) {
+        if (hasUnsupportedVariant(current)) {
+            return true;
+        }
+        if (typeof current === 'object' && 'cause' in current) {
+            current = /** @type {{ cause?: unknown }} */ (current).cause;
+        } else {
+            break;
+        }
     }
     return false;
 }
@@ -168,4 +173,66 @@ export function deleteWorldInfoByName(invokeFn, name, options = {}) {
     const hasExpectedRevision = typeof expectedRevision === 'number' && Number.isSafeInteger(expectedRevision);
     const dto = hasExpectedRevision ? { name, expectedRevision } : { name };
     return invokeFn('delete_world_info', { dto });
+}
+
+/**
+ * Incrementally upserts one or more raw SillyTavern WorldInfo entries via
+ * `world_info_engine_handle` (`upsert_raw_entries`), enforcing optional optimistic
+ * locking (`expectedRevision`) and atomically patching `originalData.entries` when supplied.
+ *
+ * @param {(command: any, args?: any, options?: any) => Promise<any>} invokeFn
+ * @param {string} bookName
+ * @param {Array<{ entryKey: string, rawEntry: Record<string, unknown> }>} entries
+ * @param {{ expectedRevision?: number, originalDataEntries?: Record<string, unknown> }} [options]
+ * @returns {Promise<{ entries: any[], revision: number }>}
+ */
+export function upsertWorldInfoRawEntries(invokeFn, bookName, entries, options = {}) {
+    /** @type {Record<string, unknown>} */
+    const request = {
+        action: 'upsert_raw_entries',
+        bookName,
+        entries,
+    };
+    const expectedRevision = options?.expectedRevision;
+    if (typeof expectedRevision === 'number' && Number.isSafeInteger(expectedRevision)) {
+        request.expectedRevision = expectedRevision;
+    }
+    const originalDataEntries = options?.originalDataEntries;
+    if (
+        originalDataEntries
+        && typeof originalDataEntries === 'object'
+        && !Array.isArray(originalDataEntries)
+        && Object.keys(originalDataEntries).length > 0
+    ) {
+        request.originalDataEntries = originalDataEntries;
+    }
+    return invokeFn('world_info_engine_handle', { request });
+}
+
+/**
+ * Incrementally deletes one or more WorldInfo entries by UID via
+ * `world_info_engine_handle` (`delete_entries`), validating optional `expectedRevision`
+ * and optionally pruning matching entries from `book_meta_raw.originalData.entries`.
+ *
+ * @param {(command: any, args?: any, options?: any) => Promise<any>} invokeFn
+ * @param {string} bookName
+ * @param {number[]} uids
+ * @param {{ expectedRevision?: number, syncOriginalData?: boolean }} [options]
+ * @returns {Promise<{ deleted: number, revision: number }>}
+ */
+export function deleteWorldInfoEntries(invokeFn, bookName, uids, options = {}) {
+    /** @type {Record<string, unknown>} */
+    const request = {
+        action: 'delete_entries',
+        bookName,
+        uids,
+    };
+    const expectedRevision = options?.expectedRevision;
+    if (typeof expectedRevision === 'number' && Number.isSafeInteger(expectedRevision)) {
+        request.expectedRevision = expectedRevision;
+    }
+    if (typeof options?.syncOriginalData === 'boolean') {
+        request.syncOriginalData = options.syncOriginalData;
+    }
+    return invokeFn('world_info_engine_handle', { request });
 }

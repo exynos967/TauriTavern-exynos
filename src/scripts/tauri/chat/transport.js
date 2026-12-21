@@ -6,9 +6,14 @@ import {
 } from '../../../tauri/main/services/characters/character-identity.js';
 import { createByteStreamService } from '../../../tauri/main/services/files/byte-stream-service.js';
 import {
+    appendChatMessageCommit,
     attachPayloadRevision,
     commitChatMetadata,
     commitChatPayload,
+    deleteChatMessagesCommit,
+    switchChatSwipeCommit,
+    updateChatMessageCommit,
+    updateChatMetadataDirect,
 } from './commit.js';
 import { jsonlStreamToPayload } from './jsonl.js';
 import { loadColdChatPayload } from './cold-swipes.js';
@@ -124,3 +129,11 @@ export async function saveGroupChatMetadata({ id, chatMetadata, expectedRevision
         revisionSession,
     });
 }
+
+export {
+    appendChatMessageCommit,
+    updateChatMessageCommit,
+    deleteChatMessagesCommit,
+    switchChatSwipeCommit,
+    updateChatMetadataDirect,
+};

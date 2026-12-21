@@ -34,7 +34,7 @@ use tt_domain::models::preset::PresetType;
 use tt_domain::models::settings::repair::repair_prompt_manager_settings;
 use tt_domain::models::settings::revision::{
     GlobalVariablesUpdate, GlobalVariablesWriteResult, SettingsRevisionTransition,
-    UserSettingsRevision, try_apply_global_variable_ops,
+    UserSettingsRevision, try_apply_global_variable_ops, validate_variable_payload_size,
 };
 use tt_domain::models::settings::{
     ChatBackupSettings, DynamicThemeSettings, SettingsSnapshot, TauriTavernSettings,
@@ -48,6 +48,7 @@ const REVISION_ALGORITHM: &str = "tt-user-settings-sections-sha256-v2";
 const SECTION_KEYS: [&str; 5] = ["appearance", "presets", "layout", "persona_state", "core"];
 const PERSONA_STATE_INDEX: usize = 3;
 const CORE_INDEX: usize = 4;
+const LEGACY_TEMPLATE_GLOBAL_VARS_KEY: &str = "template_global_vars";
 const MAX_SETTINGS_SNAPSHOTS: i64 = 50;
 
 const FS_PRESET_DIRECTORIES: &[&str] = &[
@@ -63,6 +64,7 @@ const FS_PRESET_DIRECTORIES: &[&str] = &[
 ];
 
 type DefaultSettingsLoader = Arc<dyn Fn() -> Result<JsonDocument, DomainError> + Send + Sync>;
+type GlobalVariablesMap = serde_json::Map<String, Value>;
 
 struct SqlitePresetSnapshotRow {
     preset_type: String,
@@ -181,6 +183,12 @@ impl SqliteSettingsRepository {
         self.commit_sessions.cleanup_orphans().await;
     }
 
+    pub const GLOBAL_VARIABLES_NATIVE_KEY: &'static str = "global_variables_v1";
+
+    fn section_index(name: &str) -> Option<usize> {
+        SECTION_KEYS.iter().position(|&key| key == name)
+    }
+
     fn compute_revision(texts: &[Vec<u8>; 5]) -> UserSettingsRevision {
         let mut digests = [0u8; 32 * 5];
         let (slots, _) = digests.as_chunks_mut::<32>();
@@ -191,6 +199,165 @@ impl SqliteSettingsRepository {
             hash_algorithm: REVISION_ALGORITHM.into(),
             settings_hash: sha256_hex(&digests),
         }
+    }
+
+    fn compute_section_hashes(texts: &[Vec<u8>; 5]) -> BTreeMap<String, String> {
+        SECTION_KEYS
+            .iter()
+            .zip(texts)
+            .map(|(key, text)| ((*key).to_string(), sha256_hex(text)))
+            .collect()
+    }
+
+    /// Removes `extension_settings.variables.global` from `doc` without perturbing unrelated
+    /// keys or raw escapes, returning the extracted map if a non-null global map was present.
+    pub fn strip_global_variables_from_doc(
+        doc: &mut JsonDocument,
+    ) -> Result<Option<serde_json::Map<String, Value>>, DomainError> {
+        if !doc
+            .get_raw("extension_settings")
+            .is_some_and(|raw| raw.get().contains("\"variables\""))
+        {
+            return Ok(None);
+        }
+        let Some(variables) = doc
+            .object_mut(&["extension_settings", "variables"])
+            .map_err(|e| DomainError::InvalidData(format!("Invalid variable settings: {e}")))?
+        else {
+            return Ok(None);
+        };
+        if variables.get_raw("global").is_none() {
+            return Ok(None);
+        }
+        let extracted = variables
+            .get::<Option<serde_json::Map<String, Value>>>(&["global"])
+            .map_err(|e| DomainError::InvalidData(format!("Invalid global variables: {e}")))?
+            .flatten();
+        variables.remove("global");
+        Ok(extracted)
+    }
+
+    /// Merges the authoritative decoupled global variables map into `extension_settings.variables.global`.
+    pub fn merge_global_variables_into_doc(
+        doc: &mut JsonDocument,
+        vars: &serde_json::Map<String, Value>,
+    ) -> Result<(), DomainError> {
+        doc.object_entry(&["extension_settings", "variables"])
+            .map_err(|e| DomainError::InvalidData(format!("Invalid variable settings: {e}")))?
+            .set("global", &Value::Object(vars.clone()));
+        Ok(())
+    }
+
+    /// Reads the authoritative decoupled `global_variables_v1` row (and its `updated_at_ms`),
+    /// returning `Ok(None)` when the row has not been created yet.
+    pub fn read_global_variables_entry_on_conn(
+        conn: &rusqlite::Connection,
+    ) -> Result<Option<(GlobalVariablesMap, i64)>, DomainError> {
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT raw_json, updated_at_ms FROM native_settings WHERE key = ?1",
+                [Self::GLOBAL_VARIABLES_NATIVE_KEY],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Read decoupled global variables", e))?;
+        match row {
+            Some((raw, updated_at_ms)) => {
+                let vars: serde_json::Map<String, Value> =
+                    serde_json::from_str(&raw).map_err(|e| {
+                        DomainError::InvalidData(format!("Invalid global variables: {e}"))
+                    })?;
+                Ok(Some((vars, updated_at_ms)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Reads the authoritative global variables map and its `updated_at_ms` using the unified
+    /// 3-tier precedence across normal reads, ZIP backup export, and sync projection:
+    /// 1. `native_settings['global_variables_v1']` (strictly authoritative even when `{}`)
+    /// 2. Non-empty `extension_settings.variables.global` in `settings_sections['core']`
+    /// 3. Legacy `native_settings['template_global_vars']`
+    /// 4. Empty `extension_settings.variables.global: {}` in `settings_sections['core']`
+    pub fn read_authoritative_global_variables_on_conn(
+        conn: &rusqlite::Connection,
+    ) -> Result<Option<(GlobalVariablesMap, i64)>, DomainError> {
+        if let Some(entry) = Self::read_global_variables_entry_on_conn(conn)? {
+            return Ok(Some(entry));
+        }
+        let legacy_core: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT raw_json, updated_at_ms FROM settings_sections WHERE section = 'core'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Read legacy core global variables", e))?;
+        let mut empty_core_fallback: Option<(GlobalVariablesMap, i64)> = None;
+        if let Some((raw_core, core_ts)) = legacy_core {
+            let doc = JsonDocument::parse(raw_core.as_bytes())
+                .map_err(|e| DomainError::InvalidData(format!("Invalid core settings: {e}")))?;
+            if let Some(vars) = doc
+                .get::<Option<serde_json::Map<String, Value>>>(&[
+                    "extension_settings",
+                    "variables",
+                    "global",
+                ])
+                .map_err(|e| DomainError::InvalidData(format!("Invalid global variables: {e}")))?
+                .flatten()
+            {
+                if !vars.is_empty() {
+                    return Ok(Some((vars, core_ts)));
+                }
+                empty_core_fallback = Some((vars, core_ts));
+            }
+        }
+        let legacy_template: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT raw_json, updated_at_ms FROM native_settings WHERE key = ?1",
+                [LEGACY_TEMPLATE_GLOBAL_VARS_KEY],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Read legacy template global variables", e))?;
+        if let Some((raw, template_ts)) = legacy_template {
+            let vars: serde_json::Map<String, Value> = serde_json::from_str(&raw).map_err(|e| {
+                DomainError::InvalidData(format!("Invalid legacy global variables: {e}"))
+            })?;
+            return Ok(Some((vars, template_ts)));
+        }
+        Ok(empty_core_fallback)
+    }
+
+    /// Reads the authoritative global variables map with transparent fallback to legacy
+    /// `settings_sections.core` / `template_global_vars` before lazy migration runs.
+    pub fn read_global_variables_on_conn(
+        conn: &rusqlite::Connection,
+    ) -> Result<serde_json::Map<String, Value>, DomainError> {
+        Ok(Self::read_authoritative_global_variables_on_conn(conn)?
+            .map(|(vars, _)| vars)
+            .unwrap_or_default())
+    }
+
+    /// Persists the authoritative decoupled global variables map into `native_settings` without
+    /// modifying `settings_sections.core` or altering settings section hashes.
+    pub fn write_global_variables_raw_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        vars: &serde_json::Map<String, Value>,
+        now: i64,
+    ) -> Result<(), DomainError> {
+        validate_variable_payload_size(vars)?;
+        let raw = serde_json::to_string(vars)
+            .map_err(|e| DomainError::InvalidData(format!("Serialize global variables: {e}")))?;
+        write_native_setting(
+            tx,
+            Self::GLOBAL_VARIABLES_NATIVE_KEY,
+            &raw,
+            now,
+            "Persist decoupled global variables",
+        )?;
+        Self::clear_legacy_globals(tx)?;
+        Ok(())
     }
 
     fn read_stored_texts(conn: &rusqlite::Connection) -> Result<[Vec<u8>; 5], DomainError> {
@@ -241,48 +408,40 @@ impl SqliteSettingsRepository {
         update: GlobalVariablesUpdate,
         now: i64,
     ) -> Result<GlobalVariablesWriteResult, DomainError> {
-        let mut texts = Self::read_stored_texts(tx)?;
-        let previous = Self::compute_revision(&texts);
-        let raw_core = if texts[CORE_INDEX].is_empty() {
-            b"{}".as_slice()
-        } else {
-            &texts[CORE_INDEX]
-        };
-        let mut core = JsonDocument::parse(raw_core)
-            .map_err(|e| DomainError::InvalidData(format!("Invalid core settings: {e}")))?;
+        let texts = Self::read_stored_texts(tx)?;
+        let revision = Self::compute_revision(&texts);
         let merged_globals = match update {
             GlobalVariablesUpdate::ReplaceAll(vars) => vars,
             GlobalVariablesUpdate::Patch(ops) => {
-                let mut live: serde_json::Map<String, Value> = core
-                    .get(&["extension_settings", "variables", "global"])
-                    .map_err(|e| {
-                        DomainError::InvalidData(format!("Invalid global variables: {e}"))
-                    })?
-                    .unwrap_or_default();
+                let mut live = Self::read_global_variables_on_conn(tx)?;
                 try_apply_global_variable_ops(&mut live, &ops)?;
                 live
             }
+            GlobalVariablesUpdate::PatchTopLevel { set, delete } => {
+                let mut live = Self::read_global_variables_on_conn(tx)?;
+                for key in delete {
+                    live.remove(&key);
+                }
+                for (key, value) in set {
+                    live.insert(key, value);
+                }
+                live
+            }
         };
-        core.object_entry(&["extension_settings", "variables"])
-            .map_err(|e| DomainError::InvalidData(format!("Invalid variable settings: {e}")))?
-            .set("global", &Value::Object(merged_globals.clone()));
-        let next_bytes = core.to_vec();
-        if next_bytes != texts[CORE_INDEX] {
-            Self::persist_section_in_tx(tx, SECTION_KEYS[CORE_INDEX], &next_bytes, now)?;
-            texts[CORE_INDEX] = next_bytes;
-        }
-        Self::clear_legacy_globals(tx)?;
-        let current = Self::compute_revision(&texts);
+        Self::write_global_variables_raw_in_tx(tx, &merged_globals, now)?;
         Ok(GlobalVariablesWriteResult {
-            transition: SettingsRevisionTransition { previous, current },
+            transition: SettingsRevisionTransition {
+                previous: revision.clone(),
+                current: revision,
+            },
             merged_globals,
         })
     }
 
-    fn clear_legacy_globals(tx: &rusqlite::Transaction<'_>) -> Result<(), DomainError> {
+    pub fn clear_legacy_globals(tx: &rusqlite::Transaction<'_>) -> Result<(), DomainError> {
         tx.execute(
-            "DELETE FROM native_settings WHERE key = 'template_global_vars'",
-            [],
+            "DELETE FROM native_settings WHERE key = ?1",
+            [LEGACY_TEMPLATE_GLOBAL_VARS_KEY],
         )
         .map_err(|e| map_sqlite_error("Retire legacy global variables", e))?;
         Ok(())
@@ -309,6 +468,7 @@ impl SqliteSettingsRepository {
         tx: &rusqlite::Transaction<'_>,
         mut settings: JsonDocument,
         expected: Option<&UserSettingsRevision>,
+        persist_globals_to_native: bool,
     ) -> Result<SettingsCommitResult, DomainError> {
         let mut current_texts = Self::read_stored_texts(tx)?;
         if let Some(expected_rev) = expected {
@@ -325,10 +485,14 @@ impl SqliteSettingsRepository {
         if report.changed() {
             tracing::warn!("Repaired SillyTavern PromptManager settings: {report}");
         }
-        let split = UserSettingsSections::split(settings)
+        let mut split = UserSettingsSections::split(settings)
             .map_err(|e| DomainError::InvalidData(format!("Invalid settings: {e}")))?
             .into_files();
+        let extracted_globals = Self::strip_global_variables_from_doc(&mut split[CORE_INDEX])?;
         let now = now_epoch_ms();
+        if persist_globals_to_native && let Some(vars) = extracted_globals {
+            Self::write_global_variables_raw_in_tx(tx, &vars, now)?;
+        }
         for (idx, doc) in split.iter().enumerate() {
             let next_bytes = doc.to_vec();
             if next_bytes != current_texts[idx] {
@@ -339,6 +503,95 @@ impl SqliteSettingsRepository {
 
         Ok(SettingsCommitResult {
             revision: Self::compute_revision(&current_texts),
+            section_hashes: Self::compute_section_hashes(&current_texts),
+            personas,
+        })
+    }
+
+    fn commit_sections_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        sections: BTreeMap<String, JsonDocument>,
+        expected_section_hashes: BTreeMap<String, String>,
+    ) -> Result<SettingsCommitResult, DomainError> {
+        for key in sections.keys().chain(expected_section_hashes.keys()) {
+            if Self::section_index(key).is_none() {
+                return Err(DomainError::InvalidData(format!(
+                    "Unknown settings section: {key}"
+                )));
+            }
+        }
+        for section_name in sections.keys() {
+            let has_expected_hash = expected_section_hashes
+                .get(section_name)
+                .is_some_and(|hash| !hash.trim().is_empty());
+            if !has_expected_hash {
+                return Err(DomainError::InvalidData(format!(
+                    "Missing or empty expectedSectionHashes entry for settings section '{section_name}'"
+                )));
+            }
+        }
+
+        let mut current_texts = Self::read_stored_texts(tx)?;
+        let current_section_hashes = Self::compute_section_hashes(&current_texts);
+        let current_revision = Self::compute_revision(&current_texts);
+
+        for section_name in sections.keys() {
+            let expected_hash = expected_section_hashes
+                .get(section_name)
+                .map(String::as_str)
+                .expect("validated non-empty expected section hash");
+            let actual_hash = current_section_hashes
+                .get(section_name)
+                .map(String::as_str)
+                .unwrap_or("");
+            if actual_hash != expected_hash {
+                let conflict_details = serde_json::json!({
+                    "section": section_name,
+                    "currentRevision": {
+                        "hash_algorithm": current_revision.hash_algorithm,
+                        "settings_hash": current_revision.settings_hash,
+                        "section_hashes": current_section_hashes,
+                    }
+                });
+                return Err(DomainError::Conflict(format!(
+                    "Settings section '{section_name}' changed since it was loaded ({conflict_details})"
+                )));
+            }
+        }
+
+        let mut prepared = Vec::<(usize, Vec<u8>)>::with_capacity(sections.len());
+        let mut personas = Personas::new();
+        for (section_name, mut doc) in sections {
+            let idx = Self::section_index(&section_name).expect("validated section key");
+            if let Some(extracted_personas) = take_personas(&mut doc)? {
+                personas.extend(extracted_personas);
+            }
+            if section_name == "presets" {
+                let report = repair_prompt_manager_settings(&mut doc);
+                if report.changed() {
+                    tracing::warn!("Repaired SillyTavern PromptManager settings: {report}");
+                }
+            }
+            if section_name == "core" {
+                let _ = Self::strip_global_variables_from_doc(&mut doc)?;
+                doc = UserSettingsSections::split(doc)
+                    .map_err(|e| DomainError::InvalidData(format!("Invalid core section: {e}")))?
+                    .core;
+            }
+            prepared.push((idx, doc.to_vec()));
+        }
+
+        let now = now_epoch_ms();
+        for (idx, next_bytes) in prepared {
+            if next_bytes != current_texts[idx] {
+                Self::persist_section_in_tx(tx, SECTION_KEYS[idx], &next_bytes, now)?;
+                current_texts[idx] = next_bytes;
+            }
+        }
+
+        Ok(SettingsCommitResult {
+            revision: Self::compute_revision(&current_texts),
+            section_hashes: Self::compute_section_hashes(&current_texts),
             personas,
         })
     }
@@ -872,7 +1125,7 @@ impl SettingsRepository for SqliteSettingsRepository {
     async fn save_user_settings(&self, settings: JsonDocument) -> Result<Personas, DomainError> {
         self.library
             .tx_async(move |tx| {
-                let result = Self::replace_user_in_tx(tx, settings, None)?;
+                let result = Self::replace_user_in_tx(tx, settings, None, true)?;
                 Ok(result.personas)
             })
             .await
@@ -917,48 +1170,63 @@ impl SettingsRepository for SqliteSettingsRepository {
                         migrated = true;
                     }
                 }
-                let legacy: Option<String> = tx
+
+                // Transparent lazy migration & decoupling of `extension_settings.variables.global`
+                // using the single authoritative 3-tier reader shared with export & sync projection.
+                let has_decoupled_row = Self::read_global_variables_entry_on_conn(tx)?.is_some();
+                let authoritative_globals =
+                    Self::read_authoritative_global_variables_on_conn(tx)?.map(|(vars, _)| vars);
+                let has_legacy_template: bool = tx
                     .query_row(
-                        "SELECT raw_json FROM native_settings WHERE key = 'template_global_vars'",
-                        [],
-                        |row| row.get(0),
+                        "SELECT 1 FROM native_settings WHERE key = ?1",
+                        [LEGACY_TEMPLATE_GLOBAL_VARS_KEY],
+                        |_| Ok(()),
                     )
                     .optional()
-                    .map_err(|e| map_sqlite_error("Load legacy global variables", e))?;
-                if let Some(raw) = legacy {
-                    let core = &mut split_sections[CORE_INDEX];
-                    let globals = core
-                        .get::<serde_json::Map<String, Value>>(&[
-                            "extension_settings",
-                            "variables",
-                            "global",
-                        ])
-                        .map_err(|e| DomainError::InvalidData(format!("Invalid globals: {e}")))?;
-                    if globals.is_none_or(|vars| vars.is_empty()) {
-                        let vars: serde_json::Map<String, Value> = serde_json::from_str(&raw)
-                            .map_err(|e| {
-                                DomainError::InvalidData(format!("Invalid legacy globals: {e}"))
-                            })?;
-                        core.object_entry(&["extension_settings", "variables"])
-                            .map_err(|e| {
-                                DomainError::InvalidData(format!("Invalid variable settings: {e}"))
-                            })?
-                            .set("global", &Value::Object(vars));
-                        migrated = true;
+                    .map_err(|e| map_sqlite_error("Check legacy global variables", e))?
+                    .is_some();
+
+                let core = &mut split_sections[CORE_INDEX];
+                let core_had_global_key = core
+                    .get_raw("extension_settings")
+                    .is_some_and(|raw| raw.get().contains("\"variables\""))
+                    && core
+                        .object_mut(&["extension_settings", "variables"])
+                        .map_err(|e| {
+                            DomainError::InvalidData(format!("Invalid variable settings: {e}"))
+                        })?
+                        .is_some_and(|vars| vars.get_raw("global").is_some());
+                if core_had_global_key {
+                    migrated = true;
+                    let _ = Self::strip_global_variables_from_doc(core)?;
+                }
+
+                if !has_decoupled_row {
+                    if let Some(ref vars) = authoritative_globals {
+                        Self::write_global_variables_raw_in_tx(tx, vars, now)?;
+                    } else if has_legacy_template {
+                        Self::clear_legacy_globals(tx)?;
                     }
+                } else if has_legacy_template {
                     Self::clear_legacy_globals(tx)?;
                 }
+
                 if migrated {
                     let bytes = split_sections[CORE_INDEX].to_vec();
                     Self::persist_section_in_tx(tx, SECTION_KEYS[CORE_INDEX], &bytes, now)?;
                     texts[CORE_INDEX] = bytes;
                 }
 
+                let revision = Self::compute_revision(&texts);
+                let section_hashes = Self::compute_section_hashes(&texts);
                 let mut merged = UserSettingsSections::from_files(split_sections)
                     .into_settings()
                     .map_err(|e| {
                         DomainError::InvalidData(format!("Invalid settings merge: {e}"))
                     })?;
+                if let Some(vars) = authoritative_globals {
+                    Self::merge_global_variables_into_doc(&mut merged, &vars)?;
+                }
                 let report = repair_prompt_manager_settings(&mut merged);
                 if report.changed() {
                     tracing::warn!("Repaired SillyTavern PromptManager settings: {report}");
@@ -966,7 +1234,8 @@ impl SettingsRepository for SqliteSettingsRepository {
 
                 Ok(StoredUserSettings {
                     settings: merged,
-                    revision: Self::compute_revision(&texts),
+                    revision,
+                    section_hashes,
                 })
             })
             .await
@@ -982,6 +1251,7 @@ impl SettingsRepository for SqliteSettingsRepository {
                     UserSettingsSections::from_files(default_files.each_ref().map(|text| {
                         JsonDocument::parse(text).expect("default sections are objects")
                     }));
+                let default_globals = Self::strip_global_variables_from_doc(&mut sections.core)?;
                 let extension_settings = sections
                     .core
                     .object_entry(&["extension_settings"])
@@ -1003,6 +1273,15 @@ impl SettingsRepository for SqliteSettingsRepository {
                 sections.layout.set("firstRun", &Value::Bool(false));
 
                 let now = now_epoch_ms();
+                if let Some(vars) = default_globals {
+                    Self::write_global_variables_raw_in_tx(tx, &vars, now)?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM native_settings WHERE key = ?1",
+                        [Self::GLOBAL_VARIABLES_NATIVE_KEY],
+                    )
+                    .map_err(|e| map_sqlite_error("Reset decoupled global variables", e))?;
+                }
                 for (idx, doc) in sections.into_files().into_iter().enumerate() {
                     if idx != PERSONA_STATE_INDEX {
                         Self::persist_section_in_tx(tx, SECTION_KEYS[idx], &doc.to_vec(), now)?;
@@ -1049,7 +1328,7 @@ impl SettingsRepository for SqliteSettingsRepository {
                 let doc = JsonDocument::parse(&bytes)
                     .map_err(|e| DomainError::InvalidData(format!("Invalid settings JSON: {e}")))?;
                 library
-                    .tx_async(move |tx| Self::replace_user_in_tx(tx, doc, expected.as_ref()))
+                    .tx_async(move |tx| Self::replace_user_in_tx(tx, doc, expected.as_ref(), false))
                     .await
             })
             .await
@@ -1057,6 +1336,34 @@ impl SettingsRepository for SqliteSettingsRepository {
 
     async fn abort_commit(&self, session_id: &str) -> Result<(), DomainError> {
         self.commit_sessions.abort(session_id).await
+    }
+
+    async fn commit_sections(
+        &self,
+        sections: BTreeMap<String, JsonDocument>,
+        expected_section_hashes: BTreeMap<String, String>,
+    ) -> Result<SettingsCommitResult, DomainError> {
+        self.library
+            .tx_async(move |tx| Self::commit_sections_in_tx(tx, sections, expected_section_hashes))
+            .await
+    }
+
+    async fn load_global_variables(&self) -> Result<serde_json::Map<String, Value>, DomainError> {
+        self.library
+            .read_async(Self::read_global_variables_on_conn)
+            .await
+    }
+
+    async fn load_global_variables_and_revision(
+        &self,
+    ) -> Result<(serde_json::Map<String, Value>, UserSettingsRevision), DomainError> {
+        self.library
+            .read_async(|conn| {
+                let vars = Self::read_global_variables_on_conn(conn)?;
+                let texts = Self::read_stored_texts(conn)?;
+                Ok((vars, Self::compute_revision(&texts)))
+            })
+            .await
     }
 
     async fn create_snapshot(&self, settings: JsonDocument) -> Result<String, DomainError> {
@@ -1221,6 +1528,30 @@ impl SettingsRepository for SqliteSettingsRepository {
                     }
                     hasher.update([0xffu8]);
                 }
+
+                // 1c. Decoupled (or pre-migration legacy) global variables stored in `native_settings`
+                for key in [
+                    Self::GLOBAL_VARIABLES_NATIVE_KEY,
+                    LEGACY_TEMPLATE_GLOBAL_VARS_KEY,
+                ] {
+                    if let Some((raw_json, updated_at_ms)) = conn
+                        .query_row(
+                            "SELECT raw_json, updated_at_ms FROM native_settings WHERE key = ?1",
+                            [key],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                        )
+                        .optional()
+                        .map_err(|e| {
+                            map_sqlite_error("Query decoupled global variables signature", e)
+                        })?
+                    {
+                        hasher.update(key.as_bytes());
+                        hasher.update([0u8]);
+                        hasher.update(sha256_hex(raw_json.as_bytes()).as_bytes());
+                        hasher.update(updated_at_ms.to_le_bytes());
+                    }
+                }
+                hasher.update([0xffu8]);
 
                 // 2. Remaining filesystem directories & physical User Avatars
                 // Once legacy flat presets are migrated into SQLite v8, only `movingUI` remains

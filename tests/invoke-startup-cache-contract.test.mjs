@@ -2,7 +2,7 @@ import { installHostIdentity } from './helpers/host-identity.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createInvokeBroker } from '../src/tauri/main/brokers/invoke-broker.js';
-import { createHostInvokePolicies } from '../src/tauri/main/kernel/invokes/invoke-policies.js';
+import { createHostInvokePolicies, getInvalidatedCacheCommands } from '../src/tauri/main/kernel/invokes/invoke-policies.js';
 import { createInvokeService } from '../src/tauri/main/services/invokes/invoke-service.js';
 import { jsonResponse, textResponse } from '../src/tauri/main/http-utils.js';
 import { createRouteRegistry } from '../src/tauri/main/router.js';
@@ -247,6 +247,84 @@ test('tauritavern settings and direct tauri-bridge writes invalidate host Invoke
         captureSettingsSaveState({ extension_settings: { variables: { global: {} } } }, revA);
         advanceSettingsRevisionAfterNativeGlobalWrite({ previous: revA, current: revB }, { score: 1 });
         assert.equal((await service.safeInvoke('get_sillytavern_settings')).rev, 4);
+    } finally {
+        if (prevWindow === undefined) delete globalThis.window;
+        else globalThis.window = prevWindow;
+    }
+});
+
+test('C2 incremental settings, global-variable, and chat mutation commands invalidate host caches', async () => {
+    // 1. commit_settings_sections matches finish_settings_commit invalidations (settings + personas).
+    assert.deepEqual(
+        getInvalidatedCacheCommands('commit_settings_sections'),
+        getInvalidatedCacheCommands('finish_settings_commit'),
+    );
+    assert.deepEqual(
+        getInvalidatedCacheCommands('commit_settings_sections'),
+        ['get_sillytavern_settings', 'get_personas'],
+    );
+
+    // 2. chat_state_handle:set_global_variables invalidates get_sillytavern_settings; reads do not.
+    assert.deepEqual(
+        getInvalidatedCacheCommands('chat_state_handle', { request: { action: 'set_global_variables', variables: {} } }),
+        ['get_sillytavern_settings'],
+    );
+    assert.deepEqual(
+        getInvalidatedCacheCommands('chat_state_handle', { request: { action: 'get_state' } }),
+        [],
+    );
+
+    // 3. All 5 incremental chat mutation commands match finish_chat_commit invalidation rules.
+    const expectedChatTargets = getInvalidatedCacheCommands('finish_chat_commit');
+    assert.ok(expectedChatTargets.length > 0, 'finish_chat_commit must declare chat summary invalidations');
+    for (const cmd of [
+        'append_chat_message',
+        'update_chat_message',
+        'delete_chat_messages',
+        'switch_chat_swipe',
+        'update_chat_metadata',
+    ]) {
+        assert.deepEqual(getInvalidatedCacheCommands(cmd), expectedChatTargets, `${cmd} must match finish_chat_commit`);
+    }
+
+    // 4. End-to-end broker cache invalidation via invokeService and direct tauri-bridge invoke.
+    let stSettingsRev = 0;
+    const rawInvoke = async (command) => {
+        if (command === 'get_sillytavern_settings') return { rev: ++stSettingsRev };
+        return { ok: true };
+    };
+    const service = createInvokeService({
+        policies: createHostInvokePolicies(),
+        invoke: rawInvoke,
+    });
+
+    assert.equal((await service.safeInvoke('get_sillytavern_settings')).rev, 1);
+    assert.equal((await service.safeInvoke('get_sillytavern_settings')).rev, 1);
+    await service.invokeTransport('commit_settings_sections', { request: { sections: {} } });
+    assert.equal((await service.safeInvoke('get_sillytavern_settings')).rev, 2);
+
+    await service.safeInvoke('chat_state_handle', { request: { action: 'get_state' } });
+    assert.equal((await service.safeInvoke('get_sillytavern_settings')).rev, 2);
+    await service.safeInvoke('chat_state_handle', { request: { action: 'set_global_variables', variables: { a: 1 } } });
+    assert.equal((await service.safeInvoke('get_sillytavern_settings')).rev, 3);
+
+    const prevWindow = globalThis.window;
+    globalThis.window = /** @type {any} */ ({
+        __TAURI_INTERNALS__: { invoke: rawInvoke },
+        __TAURITAVERN__: {
+            invoke: {
+                safeInvoke: service.safeInvoke,
+                invalidate: service.invalidateInvoke,
+                invalidateAll: service.invalidateInvokeAll,
+            },
+        },
+    });
+    try {
+        await bridgeInvoke('commit_settings_sections', { request: { sections: {} } });
+        assert.equal((await service.safeInvoke('get_sillytavern_settings')).rev, 4);
+
+        await bridgeInvoke('chat_state_handle', { request: { action: 'set_global_variables', variables: { a: 2 } } });
+        assert.equal((await service.safeInvoke('get_sillytavern_settings')).rev, 5);
     } finally {
         if (prevWindow === undefined) delete globalThis.window;
         else globalThis.window = prevWindow;

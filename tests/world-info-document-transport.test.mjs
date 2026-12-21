@@ -9,8 +9,10 @@ import { createInvokeService } from '../src/tauri/main/services/invokes/invoke-s
 import {
     commitWorldInfoText,
     deleteWorldInfoByName,
+    deleteWorldInfoEntries,
     readWorldInfoDocument,
     readWorldInfoDocumentWithRevision,
+    upsertWorldInfoRawEntries,
 } from '../src/tauri/main/services/world-info/world-info-ipc.js';
 import {
     clearTrackedWorldInfoRevision,
@@ -363,4 +365,98 @@ test('readWorldInfoDocumentWithRevision falls back to get_world_info on wrapped 
     } finally {
         clearTrackedWorldInfoRevision(bookName);
     }
+});
+
+test('C2: upsertWorldInfoRawEntries and deleteWorldInfoEntries forward incremental payloads, revisions, and propagate 409 conflicts', async () => {
+    const seenRequests = [];
+    let currentRevision = 4;
+
+    const invoke = async (command, args) => {
+        assert.equal(command, 'world_info_engine_handle');
+        const req = args?.request;
+        seenRequests.push(req);
+        if (req.expectedRevision !== undefined && req.expectedRevision !== currentRevision) {
+            throw { Conflict: `World book revision conflict: expected ${req.expectedRevision}, current ${currentRevision}` };
+        }
+        if (req.action === 'upsert_raw_entries') {
+            currentRevision += 1;
+            return {
+                entries: req.entries.map((item) => ({
+                    uid: item.rawEntry.uid,
+                    entryKey: item.entryKey,
+                    content: item.rawEntry.content,
+                })),
+                revision: currentRevision,
+            };
+        }
+        if (req.action === 'delete_entries') {
+            currentRevision += 1;
+            return {
+                deleted: req.uids.length,
+                revision: currentRevision,
+            };
+        }
+        throw new Error(`Unexpected action ${req.action}`);
+    };
+
+    // 1. Upsert raw entry with expectedRevision & originalDataEntries.
+    const upsertRes = await upsertWorldInfoRawEntries(
+        invoke,
+        'LoreBook',
+        [{ entryKey: '0', rawEntry: { uid: 0, key: ['dragon'], content: 'Fire', displayIndex: 2 } }],
+        {
+            expectedRevision: 4,
+            originalDataEntries: { 0: { uid: 0, keys: ['dragon'], content: 'Fire' } },
+        },
+    );
+    assert.equal(upsertRes.revision, 5);
+    assert.equal(upsertRes.entries.length, 1);
+    assert.deepEqual(seenRequests[0], {
+        action: 'upsert_raw_entries',
+        bookName: 'LoreBook',
+        entries: [{ entryKey: '0', rawEntry: { uid: 0, key: ['dragon'], content: 'Fire', displayIndex: 2 } }],
+        expectedRevision: 4,
+        originalDataEntries: { 0: { uid: 0, keys: ['dragon'], content: 'Fire' } },
+    });
+
+    // 2. Empty originalDataEntries is omitted cleanly from payload.
+    const upsertNoOrig = await upsertWorldInfoRawEntries(
+        invoke,
+        'LoreBook',
+        [{ entryKey: '1', rawEntry: { uid: 1, content: 'Ice' } }],
+        { expectedRevision: 5, originalDataEntries: {} },
+    );
+    assert.equal(upsertNoOrig.revision, 6);
+    assert.equal(Object.hasOwn(seenRequests[1], 'originalDataEntries'), false);
+
+    // 3. Stale expectedRevision on upsert rejects with 409 Conflict.
+    await assert.rejects(
+        () => upsertWorldInfoRawEntries(
+            invoke,
+            'LoreBook',
+            [{ entryKey: '0', rawEntry: { uid: 0, content: 'Stale' } }],
+            { expectedRevision: 5 },
+        ),
+        (error) => commandErrorStatus(error) === 409,
+    );
+
+    // 4. Delete entries forwards syncOriginalData & expectedRevision and returns { deleted, revision }.
+    const deleteRes = await deleteWorldInfoEntries(invoke, 'LoreBook', [0, 1], {
+        expectedRevision: 6,
+        syncOriginalData: true,
+    });
+    assert.deepEqual(deleteRes, { deleted: 2, revision: 7 });
+    assert.deepEqual(seenRequests.at(-1), {
+        action: 'delete_entries',
+        bookName: 'LoreBook',
+        uids: [0, 1],
+        expectedRevision: 6,
+        syncOriginalData: true,
+    });
+
+    // 5. Stale expectedRevision on delete rejects with 409 Conflict.
+    await assert.rejects(
+        () => deleteWorldInfoEntries(invoke, 'LoreBook', [0], { expectedRevision: 6 }),
+        (error) => commandErrorStatus(error) === 409,
+    );
 });

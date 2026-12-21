@@ -1,6 +1,7 @@
 import { callGenericPopup, POPUP_RESULT, POPUP_TYPE } from '../../../popup.js';
 import { getCurrentLocale, translate } from '../../../i18n.js';
 import { canScanQrCode, scanQrCodeWithBackCancellation } from '../../../../tauri/main/services/barcode-scanner/barcode-scanner-service.js';
+import { flushLifecycleState } from '../../../../tauri/main/services/lifecycle/lifecycle-flush-service.js';
 import { invoke, listen, writeClipboardText } from '../../../../tauri-bridge.js';
 import { isCommandCancelled } from '../../../util/command-error-utils.js';
 import {
@@ -242,6 +243,10 @@ function ensureArray(value, commandName) {
 
 function createSyncClient() {
     const syncInvoke = (action, fields = {}) => invoke('sync_handle', { request: { action, ...fields } });
+    const flushedSyncInvoke = async (reason, action, fields = {}) => {
+        await flushLifecycleState(reason);
+        return syncInvoke(action, fields);
+    };
     const pairingInvoke = (action, fields = {}) => invoke('sync_pairing_handle', {
         request: { action, ...fields, locale: getCurrentLocale() },
     });
@@ -289,15 +294,15 @@ function createSyncClient() {
         setDeviceName: (name) => syncInvoke('lan_set_device_name', { name }),
         requestLanPairing: (pairUri) => pairingInvoke('lan_request_pairing', { pairUri }),
         removeLanDevice: (deviceId) => syncInvoke('lan_remove_device', { deviceId }),
-        pullLanDevice: (deviceId, options) => syncInvoke('lan_sync_from_device', { deviceId, options }),
-        pushLanDevice: (deviceId, options) => syncInvoke('lan_push_to_device', { deviceId, options }),
+        pullLanDevice: (deviceId, options) => flushedSyncInvoke('sync:lan-pull', 'lan_sync_from_device', { deviceId, options }),
+        pushLanDevice: (deviceId, options) => flushedSyncInvoke('sync:lan-push', 'lan_push_to_device', { deviceId, options }),
         setLanSyncMode: (mode, persist) => syncInvoke('lan_set_sync_mode', { mode, persist }),
         clearLanSyncModeOverride: () => syncInvoke('lan_clear_sync_mode_override'),
         setOverwritePolicy: (overwritePolicy) => syncInvoke('lan_set_overwrite_policy', { overwritePolicy }),
         pairTtSync: (pairUri) => pairingInvoke('tt_pair', { pairUri }),
         removeTtSyncServer: (serverDeviceId) => syncInvoke('tt_remove_server', { serverDeviceId }),
-        pullTtSyncServer: (serverDeviceId, mode, options) => syncInvoke('tt_pull', { serverDeviceId, mode, options }),
-        pushTtSyncServer: (serverDeviceId, mode, options) => syncInvoke('tt_push', { serverDeviceId, mode, options }),
+        pullTtSyncServer: (serverDeviceId, mode, options) => flushedSyncInvoke('sync:tt-pull', 'tt_pull', { serverDeviceId, mode, options }),
+        pushTtSyncServer: (serverDeviceId, mode, options) => flushedSyncInvoke('sync:tt-push', 'tt_push', { serverDeviceId, mode, options }),
         updateAutomationConfig: (config, syncSelection) => syncInvoke('automation_update_config', {
             config: serializeAutomationConfig(config, syncSelection),
         }).then(normalizeAutomationConfig),

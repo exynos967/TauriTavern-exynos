@@ -260,6 +260,333 @@ function serializeJson(value) {
     return text;
 }
 
+function serializeChatMessageObject(message) {
+    const text = serializeJson(message);
+    if (text[0] !== '{') {
+        throw new Error('Chat message must serialize to a JSON object');
+    }
+    return text;
+}
+
+function serializeOptionalMetadataArg({ chatMetadata = undefined, metadataJson = undefined } = {}) {
+    if (metadataJson !== undefined && metadataJson !== null) {
+        if (typeof metadataJson !== 'string' || metadataJson.trimStart()[0] !== '{') {
+            throw new Error('Chat metadata JSON must be a serialized JSON object');
+        }
+        return { metadataJson };
+    }
+    if (chatMetadata !== undefined) {
+        const text = serializeJson(chatMetadata);
+        if (text[0] !== '{') {
+            throw new Error('Chat metadata must serialize to a JSON object');
+        }
+        return { metadataJson: text };
+    }
+    return {};
+}
+
+function assertNonNegativeSafeInteger(value, label) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+        throw new Error(`${label} must be a non-negative safe integer`);
+    }
+}
+
+function resolveRevisionBinding({
+    target,
+    expectedRevision = undefined,
+    force = false,
+    payload = undefined,
+    useActiveSessionRevision = true,
+    revisionSession = undefined,
+}) {
+    const targetKey = revisionKeyForTarget(target);
+    const payloadEntry = payload && typeof payload === 'object' ? payloadRevisions.get(payload) : undefined;
+    const hasMatchingPayloadRevision = Boolean(
+        payloadEntry && targetKey && payloadEntry.targetKey === targetKey && isValidRevision(payloadEntry.revision),
+    );
+    const hasExplicitRevisionSession = revisionSession !== undefined;
+    const hasMatchingRevisionSession = Boolean(
+        !hasMatchingPayloadRevision
+        && isRevisionSessionHandle(revisionSession)
+        && targetKey
+        && revisionSession.targetKey === targetKey,
+    );
+    const boundActiveSession = !hasExplicitRevisionSession
+        && useActiveSessionRevision
+        && !hasMatchingPayloadRevision
+        && activeChatSession
+        && targetKey
+        && activeChatSession.targetKey === targetKey
+        ? activeChatSession
+        : null;
+
+    let resolvedExpectedRevision;
+    if (expectedRevision !== undefined) {
+        resolvedExpectedRevision = expectedRevision;
+    } else if (force) {
+        resolvedExpectedRevision = undefined;
+    } else if (hasMatchingPayloadRevision) {
+        resolvedExpectedRevision = payloadEntry.revision;
+    } else if (hasMatchingRevisionSession) {
+        resolvedExpectedRevision = revisionSession.getExpectedRevision();
+    } else if (boundActiveSession) {
+        resolvedExpectedRevision = boundActiveSession.revision;
+    }
+
+    return {
+        targetKey,
+        payload,
+        payloadEntry,
+        hasMatchingPayloadRevision,
+        hasMatchingRevisionSession,
+        revisionSession,
+        boundActiveSession,
+        expectedRevision: resolvedExpectedRevision,
+    };
+}
+
+function advanceRevisionBinding(binding, result) {
+    const nextRevision = isValidRevision(result?.revision) ? result.revision : undefined;
+    if (binding.hasMatchingRevisionSession) {
+        binding.revisionSession.advanceRevision(nextRevision);
+    } else if (binding.boundActiveSession) {
+        binding.boundActiveSession.revision = nextRevision;
+    } else if (binding.hasMatchingPayloadRevision && binding.payload && typeof binding.payload === 'object') {
+        payloadRevisions.set(binding.payload, {
+            target: binding.payloadEntry.target,
+            targetKey: binding.targetKey,
+            revision: nextRevision,
+        });
+    }
+}
+
+async function invokeDirectChatMutation({
+    command,
+    target,
+    args,
+    commitReason = 'mutation',
+    expectedRevision = undefined,
+    useActiveSessionRevision = true,
+    revisionSession = undefined,
+}) {
+    const binding = resolveRevisionBinding({
+        target,
+        expectedRevision,
+        useActiveSessionRevision,
+        revisionSession,
+    });
+    if (!Number.isSafeInteger(binding.expectedRevision) || binding.expectedRevision < 1) {
+        throw Object.assign(
+            new Error(`${command} requires expectedRevision (>= 1)`),
+            { code: 'bad_request' },
+        );
+    }
+    const invokeArgs = {
+        target,
+        ...args,
+        ...(commitReason === undefined ? {} : { commitReason }),
+        expectedRevision: binding.expectedRevision,
+    };
+    const result = await invokeChatCommit(command, invokeArgs);
+    advanceRevisionBinding(binding, result);
+    return result;
+}
+
+/**
+ * Appends a single message row to an existing chat via direct optimistic-locked IPC.
+ * Captures the serialized message JSON (and optional metadata JSON) synchronously before awaiting transport.
+ * @param {{
+ *   target: object,
+ *   message: object,
+ *   chatMetadata?: object,
+ *   metadataJson?: string,
+ *   commitReason?: string,
+ *   expectedRevision?: number,
+ *   useActiveSessionRevision?: boolean,
+ *   revisionSession?: ChatRevisionSessionHandle | null,
+ * }} options
+ */
+export async function appendChatMessageCommit({
+    target,
+    message,
+    chatMetadata = undefined,
+    metadataJson = undefined,
+    commitReason = 'mutation',
+    expectedRevision = undefined,
+    useActiveSessionRevision = true,
+    revisionSession = undefined,
+}) {
+    const messageJson = serializeChatMessageObject(message);
+    const metadataArg = serializeOptionalMetadataArg({ chatMetadata, metadataJson });
+    return invokeDirectChatMutation({
+        command: 'append_chat_message',
+        target,
+        args: { messageJson, ...metadataArg },
+        commitReason,
+        expectedRevision,
+        useActiveSessionRevision,
+        revisionSession,
+    });
+}
+
+/**
+ * Updates a single persisted chat message row by 0-based `msgIdx` via direct optimistic-locked IPC.
+ * Captures the serialized message JSON (and optional metadata JSON) synchronously before awaiting transport.
+ * @param {{
+ *   target: object,
+ *   msgIdx: number,
+ *   message: object,
+ *   chatMetadata?: object,
+ *   metadataJson?: string,
+ *   commitReason?: string,
+ *   expectedRevision?: number,
+ *   useActiveSessionRevision?: boolean,
+ *   revisionSession?: ChatRevisionSessionHandle | null,
+ * }} options
+ */
+export async function updateChatMessageCommit({
+    target,
+    msgIdx,
+    message,
+    chatMetadata = undefined,
+    metadataJson = undefined,
+    commitReason = 'mutation',
+    expectedRevision = undefined,
+    useActiveSessionRevision = true,
+    revisionSession = undefined,
+}) {
+    assertNonNegativeSafeInteger(msgIdx, 'msgIdx');
+    const messageJson = serializeChatMessageObject(message);
+    const metadataArg = serializeOptionalMetadataArg({ chatMetadata, metadataJson });
+    return invokeDirectChatMutation({
+        command: 'update_chat_message',
+        target,
+        args: { msgIdx, messageJson, ...metadataArg },
+        commitReason,
+        expectedRevision,
+        useActiveSessionRevision,
+        revisionSession,
+    });
+}
+
+/**
+ * Deletes one or more persisted chat messages by 0-based `msgIndices` and compacts subsequent rows.
+ * @param {{
+ *   target: object,
+ *   msgIndices: number[],
+ *   chatMetadata?: object,
+ *   metadataJson?: string,
+ *   commitReason?: string,
+ *   expectedRevision?: number,
+ *   useActiveSessionRevision?: boolean,
+ *   revisionSession?: ChatRevisionSessionHandle | null,
+ * }} options
+ */
+export async function deleteChatMessagesCommit({
+    target,
+    msgIndices,
+    chatMetadata = undefined,
+    metadataJson = undefined,
+    commitReason = 'mutation',
+    expectedRevision = undefined,
+    useActiveSessionRevision = true,
+    revisionSession = undefined,
+}) {
+    if (!Array.isArray(msgIndices) || msgIndices.length === 0) {
+        throw new Error('msgIndices must be a non-empty array');
+    }
+    const normalizedIndices = msgIndices.map((idx) => {
+        assertNonNegativeSafeInteger(idx, 'msgIdx');
+        return idx;
+    });
+    const metadataArg = serializeOptionalMetadataArg({ chatMetadata, metadataJson });
+    return invokeDirectChatMutation({
+        command: 'delete_chat_messages',
+        target,
+        args: { msgIndices: normalizedIndices, ...metadataArg },
+        commitReason,
+        expectedRevision,
+        useActiveSessionRevision,
+        revisionSession,
+    });
+}
+
+/**
+ * Switches the active swipe on a single persisted chat message directly in SQLite.
+ * @param {{
+ *   target: object,
+ *   msgIdx: number,
+ *   swipeId: number,
+ *   chatMetadata?: object,
+ *   metadataJson?: string,
+ *   commitReason?: string,
+ *   expectedRevision?: number,
+ *   useActiveSessionRevision?: boolean,
+ *   revisionSession?: ChatRevisionSessionHandle | null,
+ * }} options
+ */
+export async function switchChatSwipeCommit({
+    target,
+    msgIdx,
+    swipeId,
+    chatMetadata = undefined,
+    metadataJson = undefined,
+    commitReason = 'mutation',
+    expectedRevision = undefined,
+    useActiveSessionRevision = true,
+    revisionSession = undefined,
+}) {
+    assertNonNegativeSafeInteger(msgIdx, 'msgIdx');
+    assertNonNegativeSafeInteger(swipeId, 'swipeId');
+    const metadataArg = serializeOptionalMetadataArg({ chatMetadata, metadataJson });
+    return invokeDirectChatMutation({
+        command: 'switch_chat_swipe',
+        target,
+        args: { msgIdx, swipeId, ...metadataArg },
+        commitReason,
+        expectedRevision,
+        useActiveSessionRevision,
+        revisionSession,
+    });
+}
+
+/**
+ * Updates chat header metadata (or a single extension namespace) in one direct O(1) IPC call.
+ * Captures the serialized metadata JSON synchronously before awaiting transport.
+ * @param {{
+ *   target: object,
+ *   chatMetadata: any,
+ *   namespace?: string | null,
+ *   commitReason?: string,
+ *   expectedRevision?: number,
+ *   useActiveSessionRevision?: boolean,
+ *   revisionSession?: ChatRevisionSessionHandle | null,
+ * }} options
+ */
+export async function updateChatMetadataDirect({
+    target,
+    chatMetadata,
+    namespace = undefined,
+    commitReason = 'mutation',
+    expectedRevision = undefined,
+    useActiveSessionRevision = true,
+    revisionSession = undefined,
+}) {
+    const metadataJson = serializeJson(chatMetadata);
+    return invokeDirectChatMutation({
+        command: 'update_chat_metadata',
+        target,
+        args: {
+            metadataJson,
+            ...(namespace === undefined || namespace === null ? {} : { namespace }),
+        },
+        commitReason,
+        expectedRevision,
+        useActiveSessionRevision,
+        revisionSession,
+    });
+}
+
 export async function commitChatPayload({
     target,
     payload,
@@ -296,43 +623,18 @@ async function commitChatRecords({
     useActiveSessionRevision = true,
     revisionSession = undefined,
 }) {
-    const targetKey = revisionKeyForTarget(target);
-    const payloadEntry = payload && typeof payload === 'object' ? payloadRevisions.get(payload) : undefined;
-    const hasMatchingPayloadRevision = Boolean(
-        payloadEntry && targetKey && payloadEntry.targetKey === targetKey && isValidRevision(payloadEntry.revision),
-    );
-    const hasExplicitRevisionSession = revisionSession !== undefined;
-    const hasMatchingRevisionSession = Boolean(
-        !hasMatchingPayloadRevision
-        && isRevisionSessionHandle(revisionSession)
-        && targetKey
-        && revisionSession.targetKey === targetKey,
-    );
-    const boundActiveSession = !hasExplicitRevisionSession
-        && useActiveSessionRevision
-        && !hasMatchingPayloadRevision
-        && activeChatSession
-        && targetKey
-        && activeChatSession.targetKey === targetKey
-        ? activeChatSession
-        : null;
+    const binding = resolveRevisionBinding({
+        target,
+        expectedRevision,
+        force,
+        payload,
+        useActiveSessionRevision,
+        revisionSession,
+    });
 
-    let resolvedExpectedRevision;
-    if (isValidRevision(expectedRevision)) {
-        resolvedExpectedRevision = expectedRevision;
-    } else if (force) {
-        resolvedExpectedRevision = undefined;
-    } else if (hasMatchingPayloadRevision) {
-        resolvedExpectedRevision = payloadEntry.revision;
-    } else if (hasMatchingRevisionSession) {
-        resolvedExpectedRevision = revisionSession.getExpectedRevision();
-    } else if (boundActiveSession) {
-        resolvedExpectedRevision = boundActiveSession.revision;
-    }
-
-    const beginArgs = resolvedExpectedRevision === undefined
+    const beginArgs = binding.expectedRevision === undefined
         ? { target, operation }
-        : { target, operation, expectedRevision: resolvedExpectedRevision };
+        : { target, operation, expectedRevision: binding.expectedRevision };
     const result = await commitBytes({
         begin: () => invokeChatCommit('begin_chat_commit', beginArgs),
         frames: maxChunkBytes => jsonlRecordsToByteChunks(records, { maxChunkBytes }),
@@ -345,18 +647,6 @@ async function commitChatRecords({
         abort: sessionId => invokeChatCommit('abort_chat_commit', { sessionId }),
     });
 
-    const nextRevision = isValidRevision(result?.revision) ? result.revision : undefined;
-    if (hasMatchingRevisionSession) {
-        revisionSession.advanceRevision(nextRevision);
-    } else if (boundActiveSession) {
-        boundActiveSession.revision = nextRevision;
-    } else if (hasMatchingPayloadRevision && payload && typeof payload === 'object') {
-        payloadRevisions.set(payload, {
-            target: payloadEntry.target,
-            targetKey,
-            revision: nextRevision,
-        });
-    }
-
+    advanceRevisionBinding(binding, result);
     return result;
 }

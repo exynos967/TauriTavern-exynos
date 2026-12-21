@@ -1,4 +1,12 @@
+import { commandErrorResponse } from '../../../scripts/util/command-error-utils.js';
+import { flushGlobalVariables } from '../../../scripts/tauri/setting/global-variables-persistence.js';
 import { getInvalidatedCacheCommands } from '../kernel/invokes/invoke-policies.js';
+import { flushLifecycleState } from '../services/lifecycle/lifecycle-flush-service.js';
+
+async function flushBeforeExport(reason) {
+    await flushLifecycleState(reason);
+    await flushGlobalVariables(reason);
+}
 
 function parseJobId(value) {
     const jobId = String(value || '').trim();
@@ -26,6 +34,12 @@ export function registerExtensionRoutes(router, context, responses) {
     });
 
     router.post('/api/extensions/data-migration/export', async () => {
+        try {
+            await flushBeforeExport('backup:data-migration-export');
+        } catch (error) {
+            const resolved = commandErrorResponse(error);
+            return jsonResponse({ error: resolved.body }, resolved.status);
+        }
         const jobId = parseJobId(await context.safeInvoke('start_export_data_archive'));
         if (!jobId) {
             return jsonResponse({ error: 'Export job id is missing' }, 500);

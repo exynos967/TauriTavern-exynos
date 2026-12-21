@@ -91,6 +91,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::settings_commands::append_settings_commit_chunk,
         super::settings_commands::finish_settings_commit,
         super::settings_commands::abort_settings_commit,
+        super::settings_commands::commit_settings_sections,
         super::settings_commands::get_sillytavern_settings,
         super::settings_commands::create_settings_snapshot,
         super::settings_commands::get_settings_snapshots,
@@ -166,6 +167,11 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::chat_commit_commands::append_chat_commit_chunk,
         super::chat_commit_commands::finish_chat_commit,
         super::chat_commit_commands::abort_chat_commit,
+        super::chat_commit_commands::append_chat_message,
+        super::chat_commit_commands::update_chat_message,
+        super::chat_commit_commands::delete_chat_messages,
+        super::chat_commit_commands::switch_chat_swipe,
+        super::chat_commit_commands::update_chat_metadata,
         // File commands
         super::file_commands::user_file_handle,
         // Image commands

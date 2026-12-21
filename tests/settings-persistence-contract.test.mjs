@@ -1,3 +1,4 @@
+import { registerHooks } from 'node:module';
 import { installHostIdentity } from './helpers/host-identity.mjs';
 import { createByteCommitHandlers } from './helpers/ipc-commit-stub.mjs';
 import test from 'node:test';
@@ -6,11 +7,25 @@ import {
     advanceSettingsRevisionAfterNativeGlobalWrite,
     applyPersonaSnapshot,
     captureSettingsSaveState,
+    createDebouncedGlobalVariablesPersister,
+    flushGlobalVariables,
     getCommittedSettingsGlobalVariables,
     isSettingsConflictError,
     mergeGlobalVariablesThreeWay,
+    reconcileNativeSettingsWrite,
+    registerGlobalVariablesFlusher,
     saveSettingsSnapshot,
 } from '../src/scripts/tauri/setting/settings-persistence.js';
+import {
+    SETTINGS_SECTION_KEYS,
+    diffDirtySections,
+    partitionSettingsIntoSections,
+} from '../src/scripts/tauri/setting/settings-sections.js';
+import { jsonResponse } from '../src/tauri/main/http-utils.js';
+import { createRouteRegistry } from '../src/tauri/main/router.js';
+import { registerExtensionRoutes } from '../src/tauri/main/routes/extensions-routes.js';
+import { registerSystemRoutes } from '../src/tauri/main/routes/system-routes.js';
+import { createLifecycleFlushService, TAURI_GRACEFUL_EXIT_EVENT } from '../src/tauri/main/services/lifecycle/lifecycle-flush-service.js';
 
 test.beforeEach(t => t.after(installHostIdentity()));
 
@@ -355,4 +370,1142 @@ test('P1-R3-08: advanceSettingsRevisionAfterNativeGlobalWrite(transition, null) 
     // Next JS save carries drained rev3 without 409!
     await saveSettingsSnapshot(settings, {});
     assert.deepEqual(seenRevisions, [rev1, rev3]);
+});
+
+function createSectionedHostMock(initialSectionHashes) {
+    const serverHashes = { ...initialSectionHashes };
+    const sectionRequests = [];
+    const chunkedRequests = [];
+    const handlers = createByteCommitHandlers('settings', ({ metadata, text }) => {
+        chunkedRequests.push({ metadata, body: JSON.parse(text) });
+        return {
+            result: 'ok',
+            tauritavern_settings_revision: {
+                hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+                settings_hash: `chunked-${chunkedRequests.length}`,
+                section_hashes: { ...serverHashes },
+            },
+        };
+    });
+    let seq = 0;
+
+    return {
+        serverHashes,
+        sectionRequests,
+        chunkedRequests,
+        install({ rejectUnsupported = false } = {}) {
+            globalThis.window = {
+                __TAURI_INTERNALS__: {
+                    invoke: async (command, args, options) => {
+                        if (command === 'commit_settings_sections') {
+                            if (rejectUnsupported) {
+                                throw new Error('Unexpected IPC command: commit_settings_sections');
+                            }
+                            const req = args.request;
+                            sectionRequests.push(structuredClone(req));
+                            if (!req.expectedSectionHashes || typeof req.expectedSectionHashes !== 'object') {
+                                throw { BadRequest: 'expectedSectionHashes is required' };
+                            }
+                            for (const sectionName of Object.keys(req.sections || {})) {
+                                const expected = req.expectedSectionHashes[sectionName];
+                                if (typeof expected !== 'string' || !expected.trim()) {
+                                    throw {
+                                        BadRequest: `Missing expectedSectionHashes for '${sectionName}'`,
+                                    };
+                                }
+                                if (expected !== serverHashes[sectionName]) {
+                                    throw {
+                                        Conflict: `Settings section '${sectionName}' changed since it was loaded`,
+                                    };
+                                }
+                            }
+                            seq += 1;
+                            for (const sectionName of Object.keys(req.sections || {})) {
+                                serverHashes[sectionName] = `${sectionName}-hash-${seq}`;
+                            }
+                            return {
+                                result: 'ok',
+                                tauritavern_settings_revision: {
+                                    hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+                                    settings_hash: `composite-${seq}`,
+                                    section_hashes: { ...serverHashes },
+                                },
+                                persona_errors: {},
+                            };
+                        }
+                        if (Object.prototype.hasOwnProperty.call(handlers, command)) {
+                            return handlers[command](args, options);
+                        }
+                        throw new Error(`Unexpected IPC command: ${command}`);
+                    },
+                },
+            };
+        },
+    };
+}
+
+test('C2: partitionSettingsIntoSections mirrors settings_fields.rs and strips personas & variables.global without mutating input', () => {
+    const input = {
+        background: 'forest.png',
+        main_api: 'openai',
+        username: 'Hero',
+        firstRun: false,
+        customRoot: 'keep-in-core',
+        power_user: {
+            theme: 'Midnight',
+            instruct: { preset: 'ChatML' },
+            default_persona: 'alice.png',
+            movingUI: true,
+            personas: { 'alice.png': 'Alice' },
+            persona_descriptions: { 'alice.png': { description: 'Desc' } },
+            unknownPowerUserKey: 42,
+        },
+        accountStorage: {
+            Characters_PerPage: 25,
+            customStorageKey: 'stay-core',
+        },
+        extension_settings: {
+            connectionManager: {
+                selectedProfile: 'prof-1',
+                profiles: [{ id: 'prof-1' }],
+            },
+            variables: {
+                global: { gold: 500 },
+                customMeta: true,
+            },
+            otherExt: { enabled: true },
+        },
+    };
+    const snapshotBefore = JSON.stringify(input);
+    const sections = partitionSettingsIntoSections(input);
+
+    assert.equal(JSON.stringify(input), snapshotBefore, 'input payload must never be mutated');
+    assert.deepEqual(Object.keys(sections), [...SETTINGS_SECTION_KEYS]);
+    assert.deepEqual(sections.appearance, {
+        background: 'forest.png',
+        power_user: { theme: 'Midnight' },
+    });
+    assert.deepEqual(sections.presets, {
+        main_api: 'openai',
+        power_user: { instruct: { preset: 'ChatML' } },
+        extension_settings: { connectionManager: { selectedProfile: 'prof-1' } },
+    });
+    assert.deepEqual(sections.persona_state, {
+        username: 'Hero',
+        power_user: { default_persona: 'alice.png' },
+    });
+    assert.deepEqual(sections.layout, {
+        firstRun: false,
+        power_user: { movingUI: true },
+        accountStorage: { Characters_PerPage: 25 },
+    });
+    assert.deepEqual(sections.core, {
+        customRoot: 'keep-in-core',
+        power_user: { unknownPowerUserKey: 42 },
+        accountStorage: { customStorageKey: 'stay-core' },
+        extension_settings: {
+            connectionManager: { profiles: [{ id: 'prof-1' }] },
+            variables: { customMeta: true },
+            otherExt: { enabled: true },
+        },
+    });
+    assert.equal(sections.core.extension_settings.variables.global, undefined);
+    assert.equal(sections.core.power_user.personas, undefined);
+    assert.equal(sections.core.power_user.persona_descriptions, undefined);
+
+    const { dirtySections } = diffDirtySections(sections, {
+        appearance: JSON.stringify(sections.appearance),
+        presets: JSON.stringify(sections.presets),
+        layout: JSON.stringify(sections.layout),
+        persona_state: JSON.stringify(sections.persona_state),
+        core: JSON.stringify(sections.core),
+    });
+    assert.deepEqual(dirtySections, {});
+});
+
+test('C2: editing a single appearance field sends ONLY appearance, unchanged save is 0-IPC no-op, concurrent layout never conflicts, and stale appearance yields 409', async () => {
+    const initialHashes = {
+        appearance: 'app-0',
+        presets: 'pre-0',
+        layout: 'lay-0',
+        persona_state: 'per-0',
+        core: 'cor-0',
+    };
+    const settings = {
+        firstRun: false,
+        main_api: 'openai',
+        power_user: { theme: 'Default', movingUI: false, personas: {}, persona_descriptions: {} },
+        extension_settings: { variables: { global: { score: 1 } }, custom: 'v1' },
+    };
+    captureSettingsSaveState(settings, {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'composite-0',
+        section_hashes: initialHashes,
+    });
+
+    const host = createSectionedHostMock(initialHashes);
+    host.install();
+
+    // 1. Unchanged save short-circuits cleanly with 0 IPC calls!
+    const noopResult = await saveSettingsSnapshot(settings, {});
+    assert.deepEqual(noopResult.personaErrors, {});
+    assert.equal(host.sectionRequests.length, 0);
+    assert.equal(host.chunkedRequests.length, 0);
+
+    // 2. Editing ONLY variables.global does NOT dirty core (global vars are decoupled!).
+    settings.extension_settings.variables.global.score = 99;
+    await saveSettingsSnapshot(settings, {});
+    assert.equal(host.sectionRequests.length, 0);
+
+    // 3. Simulate a concurrent `layout` write on the server from another window.
+    host.serverHashes.layout = 'lay-concurrent-99';
+
+    // 4. Editing a single `appearance` field sends ONLY `sections: { appearance }` and succeeds despite concurrent layout change!
+    settings.power_user.theme = 'Aurora';
+    await saveSettingsSnapshot(settings, {});
+    assert.equal(host.sectionRequests.length, 1);
+    assert.deepEqual(Object.keys(host.sectionRequests[0].sections), ['appearance']);
+    assert.deepEqual(host.sectionRequests[0].sections.appearance, { power_user: { theme: 'Aurora' } });
+    assert.deepEqual(host.sectionRequests[0].expectedSectionHashes, { appearance: 'app-0' });
+    assert.equal(host.sectionRequests[0].personaUpdates, undefined);
+
+    // 5. Immediate repeat save is again a 0-IPC no-op (baseline advanced cleanly!).
+    await saveSettingsSnapshot(settings, {});
+    assert.equal(host.sectionRequests.length, 1);
+
+    // 6. Stale `appearance` hash on server returns 409 SettingsConflictError and NEVER falls back to chunked commit!
+    host.serverHashes.appearance = 'app-external-conflict';
+    settings.power_user.theme = 'StaleOverride';
+    await assert.rejects(
+        () => saveSettingsSnapshot(settings, {}),
+        err => isSettingsConflictError(err) && /appearance/.test(err.message),
+    );
+    assert.equal(host.chunkedRequests.length, 0, '409 Conflict must never fall back to chunked commit');
+
+    // 7. Legacy host stub without `commit_settings_sections` falls back cleanly to chunked commit!
+    host.install({ rejectUnsupported: true });
+    await saveSettingsSnapshot(settings, {});
+    assert.equal(host.chunkedRequests.length, 1);
+    assert.equal(host.chunkedRequests[0].body.power_user.theme, 'StaleOverride');
+
+    // Compatibility export stays wired for bootstrap.js.
+    assert.equal(typeof reconcileNativeSettingsWrite, 'function');
+    assert.equal(
+        /** @type {any} */ (globalThis).__tauritavernSettingsPersistence?.reconcileNativeSettingsWrite,
+        reconcileNativeSettingsWrite,
+    );
+});
+
+test('C2: liveVariables.global routes mutations through debounced chat_state_handle:patch_global_variables instead of full settings save', async () => {
+    // Part A: Direct persister unit test (coalescing + in-flight trailing flush + non-Tauri fallback).
+    const ipcCalls = [];
+    let fallbackCount = 0;
+    const liveStore = { hp: 10 };
+    const serverStore = { hp: 10 };
+
+    // Outside Tauri -> safely invokes fallbackSave.
+    delete globalThis.window;
+    const outsidePersister = createDebouncedGlobalVariablesPersister({
+        getVariables: () => liveStore,
+        fallbackSave: () => { fallbackCount += 1; },
+        delayMs: 5,
+    });
+    outsidePersister.recordSet('hp', 11);
+    assert.equal(fallbackCount, 1);
+
+    // Inside Tauri -> coalesces rapid key-level edits into `chat_state_handle:patch_global_variables`.
+    const inFlightGate = Promise.withResolvers();
+    globalThis.window = {
+        __TAURI_INTERNALS__: {
+            invoke: async (command, args) => {
+                ipcCalls.push({ command, args: structuredClone(args) });
+                if (ipcCalls.length === 1) {
+                    await inFlightGate.promise;
+                }
+                for (const key of args.request.delete ?? []) delete serverStore[key];
+                Object.assign(serverStore, args.request.set ?? {});
+                return {
+                    previous: { hash_algorithm: 'sha256', settings_hash: 'h0' },
+                    current: { hash_algorithm: 'sha256', settings_hash: 'h0' },
+                    transition: {
+                        previous: { hash_algorithm: 'sha256', settings_hash: 'h0' },
+                        current: { hash_algorithm: 'sha256', settings_hash: 'h0' },
+                    },
+                    variables: structuredClone(serverStore),
+                };
+            },
+        },
+    };
+    const tauriPersister = createDebouncedGlobalVariablesPersister({
+        getVariables: () => liveStore,
+        fallbackSave: () => { fallbackCount += 1; },
+        delayMs: 10,
+    });
+    liveStore.hp = 20;
+    tauriPersister.recordSet('hp', 20);
+    liveStore.mp = 5;
+    tauriPersister.recordSet('mp', 5);
+    const firstFlush = tauriPersister.flush();
+    // Mutate again while first flush is in flight -> triggers exactly one trailing delta flush!
+    liveStore.mp = 9;
+    tauriPersister.recordSet('mp', 9);
+    const trailingFlush = tauriPersister.flush();
+    inFlightGate.resolve();
+    await Promise.all([firstFlush, trailingFlush]);
+
+    assert.equal(fallbackCount, 1, 'Tauri runtime must not call fallback saveSettingsDebounced');
+    assert.equal(ipcCalls.length, 2);
+    assert.equal(ipcCalls[0].command, 'chat_state_handle');
+    assert.deepEqual(ipcCalls[0].args.request, {
+        action: 'patch_global_variables',
+        set: { hp: 20, mp: 5 },
+        delete: [],
+    });
+    assert.deepEqual(ipcCalls[1].args.request, {
+        action: 'patch_global_variables',
+        set: { mp: 9 },
+        delete: [],
+    });
+
+    // Part B: Load real `src/scripts/variables/scopes.js` with stubbed ST browser dependencies
+    // and assert `liveVariables.global.set()` / `.del()` dispatch `chat_state_handle:patch_global_variables`
+    // without EVER calling `saveSettingsDebounced()`!
+    const realScopeCalls = [];
+    let settingsSaveCalls = 0;
+    let notifyGlobalCalls = 0;
+    const sharedExtensionSettings = { variables: { global: { seeded: 'yes' } } };
+    const backendGlobals = { seeded: 'yes', concurrentNative: 'untouched' };
+    globalThis.__c2ScopesTestState = {
+        sharedExtensionSettings,
+        onSaveSettings: () => { settingsSaveCalls += 1; },
+        onNotifyGlobal: () => { notifyGlobalCalls += 1; },
+    };
+    globalThis.window = {
+        __TAURI_INTERNALS__: {
+            invoke: async (command, args) => {
+                realScopeCalls.push({ command, args: structuredClone(args) });
+                for (const key of args.request.delete ?? []) delete backendGlobals[key];
+                Object.assign(backendGlobals, args.request.set ?? {});
+                return { variables: structuredClone(backendGlobals) };
+            },
+        },
+    };
+
+    const hook = registerHooks({
+        resolve(specifier, context, nextResolve) {
+            if (context.parentURL?.includes('/src/scripts/variables/scopes.js')) {
+                if (specifier === '../../script.js') return { url: 'tt-mock:script.js', shortCircuit: true };
+                if (specifier === '../extensions.js') return { url: 'tt-mock:extensions.js', shortCircuit: true };
+                if (specifier === '../utils.js') return { url: 'tt-mock:utils.js', shortCircuit: true };
+            }
+            return nextResolve(specifier, context);
+        },
+        load(url, context, nextLoad) {
+            if (url === 'tt-mock:script.js') {
+                return {
+                    format: 'module',
+                    shortCircuit: true,
+                    source: `
+                        export const chat_metadata = { variables: {} };
+                        export const notifyLocalVariablesMutated = () => {};
+                        export const notifyGlobalVariablesMutated = () => globalThis.__c2ScopesTestState.onNotifyGlobal();
+                        export const saveSettingsDebounced = () => globalThis.__c2ScopesTestState.onSaveSettings();
+                    `,
+                };
+            }
+            if (url === 'tt-mock:extensions.js') {
+                return {
+                    format: 'module',
+                    shortCircuit: true,
+                    source: `
+                        export const extension_settings = globalThis.__c2ScopesTestState.sharedExtensionSettings;
+                        export const saveMetadataDebounced = () => {};
+                    `,
+                };
+            }
+            if (url === 'tt-mock:utils.js') {
+                return {
+                    format: 'module',
+                    shortCircuit: true,
+                    source: 'export const convertValueType = (v) => v;',
+                };
+            }
+            return nextLoad(url, context);
+        },
+    });
+    try {
+        const { liveVariables } = await import(`../src/scripts/variables/scopes.js?c2test=${Date.now()}`);
+        liveVariables.global.set('quest.stage', 'cleared');
+        liveVariables.global.inc('counter');
+        liveVariables.global.del('seeded');
+        assert.equal(notifyGlobalCalls, 3);
+        assert.equal(settingsSaveCalls, 0, 'liveVariables.global must NOT call saveSettingsDebounced in Tauri');
+
+        // Explicit flush drains immediately without waiting for debounce timer!
+        await flushGlobalVariables('test');
+        assert.equal(settingsSaveCalls, 0);
+        assert.equal(realScopeCalls.length, 1);
+        assert.equal(realScopeCalls[0].command, 'chat_state_handle');
+        assert.deepEqual(realScopeCalls[0].args.request, {
+            action: 'patch_global_variables',
+            set: { 'quest.stage': 'cleared', counter: 1 },
+            delete: ['seeded'],
+        });
+        assert.deepEqual(sharedExtensionSettings.variables.global, {
+            'quest.stage': 'cleared',
+            counter: 1,
+            concurrentNative: 'untouched',
+        });
+    } finally {
+        hook.deregister();
+        delete globalThis.__c2ScopesTestState;
+    }
+});
+
+test('C2-R1-01: partial section commit never advances uncommitted section hashes and preserves 409 conflict protection across windows', async () => {
+    const initialHashes = {
+        appearance: 'app-0',
+        presets: 'pre-0',
+        layout: 'lay-0',
+        persona_state: 'per-0',
+        core: 'cor-0',
+    };
+    const serverSections = {
+        appearance: { power_user: { theme: 'Default' } },
+        layout: { firstRun: false, power_user: { movingUI: false, sort_order: 'asc' } },
+    };
+    const host = createSectionedHostMock(initialHashes);
+    host.install();
+
+    // Window A loads layout=L0 (`movingUI: false, sort_order: 'asc'`), appearance=A0.
+    const windowASettings = {
+        firstRun: false,
+        power_user: { theme: 'Default', movingUI: false, sort_order: 'asc', personas: {}, persona_descriptions: {} },
+        extension_settings: {},
+    };
+    captureSettingsSaveState(windowASettings, {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'composite-0',
+        section_hashes: initialHashes,
+    });
+
+    // Window B modifies `layout` (`movingUI: true`) and commits on server -> L1!
+    serverSections.layout.power_user.movingUI = true;
+    host.serverHashes.layout = 'lay-window-b-1';
+
+    // Window A modifies ONLY `appearance` and commits -> succeeds, server returns ALL 5 hashes including `lay-window-b-1`!
+    windowASettings.power_user.theme = 'Night';
+    await saveSettingsSnapshot(windowASettings, {});
+    assert.equal(host.sectionRequests.length, 1);
+    assert.deepEqual(Object.keys(host.sectionRequests[0].sections), ['appearance']);
+    assert.deepEqual(host.sectionRequests[0].expectedSectionHashes, { appearance: 'app-0' });
+
+    // Even if a native transition carries remote `section_hashes` with `lay-window-b-1`,
+    // `applyRevisionFromTransition` must NEVER advance local uncommitted `sectionHashes.layout`!
+    advanceSettingsRevisionAfterNativeGlobalWrite({
+        previous: { hash_algorithm: 'tt-user-settings-sections-sha256-v2', settings_hash: 'composite-0' },
+        current: {
+            hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+            settings_hash: 'composite-native',
+            section_hashes: { ...host.serverHashes },
+        },
+    }, null);
+
+    // Window A now modifies another `layout` field on top of its stale L0 (`movingUI: false`) and commits:
+    // MUST still send `expectedSectionHashes.layout === 'lay-0'` and hit 409 SettingsConflictError!
+    windowASettings.power_user.sort_order = 'desc';
+    await assert.rejects(
+        () => saveSettingsSnapshot(windowASettings, {}),
+        err => isSettingsConflictError(err) && /layout/.test(err.message),
+    );
+    assert.equal(host.sectionRequests.length, 2);
+    assert.deepEqual(host.sectionRequests[1].expectedSectionHashes, { layout: 'lay-0' });
+    assert.equal(serverSections.layout.power_user.movingUI, true, 'Window B layout edit must remain intact');
+
+    // Window A can still commit another `appearance` edit because `appearance` WAS advanced to its new hash!
+    windowASettings.power_user.sort_order = 'asc';
+    windowASettings.power_user.theme = 'Sunrise';
+    await saveSettingsSnapshot(windowASettings, {});
+    assert.equal(host.sectionRequests.length, 3);
+    assert.deepEqual(Object.keys(host.sectionRequests[2].sections), ['appearance']);
+    assert.equal(host.sectionRequests[2].expectedSectionHashes.appearance, 'appearance-hash-1');
+});
+
+test('C2-R1-02 (Settings): incomplete local sectionHashes safely degrades to full CAS commit and mock-tauri-host rejects missing expectedSectionHashes', async () => {
+    const partialHashes = {
+        appearance: 'app-0',
+        presets: 'pre-0',
+        // `layout` intentionally absent!
+        persona_state: 'per-0',
+        core: 'cor-0',
+    };
+    const settings = {
+        firstRun: false,
+        power_user: { theme: 'Default', movingUI: false, personas: {}, persona_descriptions: {} },
+        extension_settings: {},
+    };
+    const loadedRev = {
+        hash_algorithm: 'tt-user-settings-sections-sha256-v2',
+        settings_hash: 'composite-0',
+        section_hashes: partialHashes,
+    };
+    captureSettingsSaveState(settings, loadedRev);
+
+    const host = createSectionedHostMock({ ...partialHashes, layout: 'lay-0' });
+    host.install();
+
+    // Dirty `layout` (whose hash is missing locally): MUST NOT send `commit_settings_sections`
+    // with missing hash; MUST degrade cleanly to chunked `commitSettingsSnapshot` WITH `expectedRevision`!
+    settings.power_user.movingUI = true;
+    await saveSettingsSnapshot(settings, {});
+    assert.equal(host.sectionRequests.length, 0, 'must never invoke commit_settings_sections without expected hash');
+    assert.equal(host.chunkedRequests.length, 1, 'must fall back to full CAS commit');
+    assert.deepEqual(host.chunkedRequests[0].metadata.expectedRevision, loadedRev);
+
+    // Direct verification of strict `expectedSectionHashes` enforcement in `commit_settings_sections` mock protocol.
+    const stored = {
+        settings: JSON.stringify({ power_user: { theme: 'Default', movingUI: false }, firstRun: false }),
+    };
+    let saveCalls = 0;
+    const mockHostBackend = {
+        json: (url) => {
+            assert.equal(url, '/api/settings/get');
+            return { ...stored };
+        },
+        request: (url, body) => {
+            assert.equal(url, '/api/settings/save');
+            saveCalls += 1;
+            stored.settings = body;
+            return { status: 200, body: '{}' };
+        },
+    };
+    // Verify protocol module behavior directly through a focused stub import hook for `/lib.js` and `/tauri/...`.
+    const protoHook = registerHooks({
+        resolve(specifier, context, nextResolve) {
+            if (specifier === '/lib.js') return { url: 'tt-proto-mock:lib.js', shortCircuit: true };
+            if (specifier.startsWith('/tauri/')) {
+                return { url: new URL(`../src${specifier}`, import.meta.url).href, shortCircuit: true };
+            }
+            return nextResolve(specifier, context);
+        },
+        load(url, context, nextLoad) {
+            if (url === 'tt-proto-mock:lib.js') {
+                return {
+                    format: 'module',
+                    shortCircuit: true,
+                    source: 'export const sha256 = (s) => `sha:${String(s).length}:${String(s).slice(0, 24)}`;',
+                };
+            }
+            return nextLoad(url, context);
+        },
+    });
+    try {
+        const { createSettingsCommits, handleChatStateGlobalVariables } = await import(
+            `./helpers/mock-tauri-host/protocols/settings-commit.js?c2r102=${Date.now()}`
+        );
+        const commits = createSettingsCommits(mockHostBackend);
+        assert.throws(
+            () => commits.commit_settings_sections({
+                request: { sections: { appearance: { power_user: { theme: 'Clobber' } } } },
+            }),
+            err => Boolean(err?.BadRequest),
+        );
+        assert.throws(
+            () => commits.commit_settings_sections({
+                request: {
+                    sections: { appearance: { power_user: { theme: 'Clobber' } } },
+                    expectedSectionHashes: {},
+                },
+            }),
+            err => Boolean(err?.BadRequest),
+        );
+        assert.throws(
+            () => commits.commit_settings_sections({
+                request: {
+                    sections: { appearance: { power_user: { theme: 'Clobber' } } },
+                    expectedSectionHashes: { appearance: '   ' },
+                },
+            }),
+            err => Boolean(err?.BadRequest),
+        );
+        assert.equal(saveCalls, 0, 'rejected commit_settings_sections must leave storage untouched');
+
+        // Also verify mock `handleChatStateGlobalVariables` supports literal top-level `patch_global_variables`.
+        const patched = handleChatStateGlobalVariables(mockHostBackend, {
+            action: 'patch_global_variables',
+            set: { 'dot.key': 1, keep: 'ok' },
+            delete: [],
+        });
+        assert.deepEqual(patched.variables, { 'dot.key': 1, keep: 'ok' });
+        const patched2 = handleChatStateGlobalVariables(mockHostBackend, {
+            action: 'patch_global_variables',
+            set: { b: 2 },
+            delete: ['dot.key'],
+        });
+        assert.deepEqual(patched2.variables, { keep: 'ok', b: 2 });
+    } finally {
+        protoHook.deregister();
+    }
+});
+
+test('C2-R1-08 (Frontend): debounced key-level patch preserves disjoint native keys in BOTH completion orders and handles dotted names literally', async () => {
+    // Order 1: Native write (`b: 2`) commits before frontend debounced patch (`a: 1`, `foo.bar: "x"`).
+    {
+        const serverGlobals = { init: true };
+        const liveGlobals = { init: true };
+        globalThis.window = {
+            __TAURI_INTERNALS__: {
+                invoke: async (_cmd, args) => {
+                    for (const k of args.request.delete ?? []) delete serverGlobals[k];
+                    Object.assign(serverGlobals, args.request.set ?? {});
+                    return { variables: structuredClone(serverGlobals) };
+                },
+            },
+        };
+        const persister = createDebouncedGlobalVariablesPersister({
+            getVariables: () => liveGlobals,
+            delayMs: 20,
+        });
+        liveGlobals.a = 1;
+        liveGlobals['foo.bar'] = 'x';
+        persister.recordSet('a', 1);
+        persister.recordSet('foo.bar', 'x');
+        // Concurrent native write lands on server BEFORE frontend flush executes.
+        serverGlobals.b = 2;
+
+        await persister.flush();
+        assert.deepEqual(serverGlobals, { init: true, a: 1, 'foo.bar': 'x', b: 2 });
+        assert.deepEqual(liveGlobals, { init: true, a: 1, 'foo.bar': 'x', b: 2 });
+    }
+
+    // Order 2: Frontend patch (`a: 1`) commits on server FIRST, then native write (`b: 2`) commits
+    // on server SECOND AND reconciles into `liveGlobals` BEFORE frontend's delayed IPC response returns!
+    {
+        const serverGlobals = { init: true };
+        const liveGlobals = { init: true };
+        const responseGate = Promise.withResolvers();
+        globalThis.window = {
+            __TAURI_INTERNALS__: {
+                invoke: async (_cmd, args) => {
+                    for (const k of args.request.delete ?? []) delete serverGlobals[k];
+                    Object.assign(serverGlobals, args.request.set ?? {});
+                    const snapshotAtCommit = structuredClone(serverGlobals);
+                    await responseGate.promise;
+                    return { variables: snapshotAtCommit };
+                },
+            },
+        };
+        const persister = createDebouncedGlobalVariablesPersister({
+            getVariables: () => liveGlobals,
+            delayMs: 20,
+        });
+        liveGlobals.a = 1;
+        persister.recordSet('a', 1);
+        const flushPromise = persister.flush();
+
+        // Wait a microtask so server committed `{ init: true, a: 1 }` and response is paused on the wire.
+        await Promise.resolve();
+        // Native write now commits `{ b: 2 }` on server AND updates `liveGlobals.b = 2` in JS first!
+        serverGlobals.b = 2;
+        liveGlobals.b = 2;
+
+        // Delayed frontend response (`{ init: true, a: 1 }`) now settles: MUST NOT clobber `liveGlobals.b`!
+        responseGate.resolve();
+        await flushPromise;
+        assert.deepEqual(serverGlobals, { init: true, a: 1, b: 2 });
+        assert.deepEqual(liveGlobals, { init: true, a: 1, b: 2 });
+    }
+});
+
+test('C2-R1-09 (Frontend): failed global variable saves retain dirty keys for retry and block exit/backup/export until flushed', async () => {
+    const serverGlobals = { old: 'keep' };
+    const liveGlobals = { old: 'keep' };
+    let shouldFail = true;
+    let patchAttempts = 0;
+    const firstAttemptGate = Promise.withResolvers();
+
+    globalThis.window = {
+        __TAURI_INTERNALS__: {
+            invoke: async (_cmd, args) => {
+                patchAttempts += 1;
+                if (patchAttempts === 1) {
+                    await firstAttemptGate.promise;
+                }
+                if (shouldFail) {
+                    throw new Error('SQLite busy');
+                }
+                for (const k of args.request.delete ?? []) delete serverGlobals[k];
+                Object.assign(serverGlobals, args.request.set ?? {});
+                return { variables: structuredClone(serverGlobals) };
+            },
+        },
+    };
+
+    const persister = createDebouncedGlobalVariablesPersister({
+        getVariables: () => liveGlobals,
+        delayMs: 5,
+    });
+    const unregister = registerGlobalVariablesFlusher(() => persister.flush());
+
+    try {
+        // 1. Trigger a set + delete; while attempt #1 is in flight, update `a` to a newer value (`2`)!
+        liveGlobals.a = 1;
+        delete liveGlobals.old;
+        persister.recordSet('a', 1);
+        persister.recordDelete('old');
+        const failingFlush = persister.flush();
+        liveGlobals.a = 2;
+        persister.recordSet('a', 2);
+
+        firstAttemptGate.resolve();
+        await assert.rejects(() => failingFlush, /SQLite busy/);
+
+        // Dirty keys MUST be retained AND newer `a = 2` must NOT be overwritten by failed older `a = 1`!
+        assert.equal(persister.hasDirty(), true);
+        assert.match(String(persister.getLastError()), /SQLite busy/);
+
+        // 2. Lifecycle exit handler MUST block window destruction while global variables fail to flush!
+        let exitHandler = null;
+        let windowDestroyed = false;
+        const fakeWindow = { addEventListener() {}, removeEventListener() {} };
+        const fakeDoc = { addEventListener() {}, removeEventListener() {}, visibilityState: 'visible' };
+        const lifecycle = createLifecycleFlushService({
+            windowObject: /** @type {any} */ (fakeWindow),
+            documentObject: /** @type {any} */ (fakeDoc),
+            listen: async (event, handler) => {
+                if (event === TAURI_GRACEFUL_EXIT_EVENT) exitHandler = handler;
+                return () => {};
+            },
+            getCurrentWindow: () => ({
+                destroy: async () => { windowDestroyed = true; },
+            }),
+            logger: { error() {} },
+        });
+        lifecycle.register('global-variables', reason => flushGlobalVariables(reason), { priority: -110 });
+        lifecycle.install();
+        await Promise.resolve();
+        assert.equal(typeof exitHandler, 'function');
+
+        await exitHandler();
+        assert.equal(windowDestroyed, false, 'failing global-variable flush must keep app open on exit');
+
+        // 3. `/api/users/backup` and `/api/extensions/data-migration/export` MUST block while flush fails!
+        const invokedArchiveCommands = [];
+        const router = createRouteRegistry();
+        const mockRouteCtx = {
+            safeInvoke: async (command) => {
+                invokedArchiveCommands.push(command);
+                return command === 'start_export_data_archive' ? 'job-1' : { delivered: true, includes_secrets: false };
+            },
+        };
+        registerSystemRoutes(router, mockRouteCtx, { jsonResponse });
+        registerExtensionRoutes(router, mockRouteCtx, { jsonResponse });
+
+        const backupBlocked = await router.handle({
+            method: 'POST',
+            path: '/api/users/backup',
+            url: new URL('http://localhost/api/users/backup'),
+            body: { handle: 'default-user' },
+        });
+        assert.equal(backupBlocked.status, 500);
+        const exportBlocked = await router.handle({
+            method: 'POST',
+            path: '/api/extensions/data-migration/export',
+            url: new URL('http://localhost/api/extensions/data-migration/export'),
+            body: {},
+        });
+        assert.equal(exportBlocked.status, 500);
+        assert.deepEqual(invokedArchiveCommands, [], 'backup/export IPC must NOT run when flush fails');
+
+        // 4. Once persistence recovers, backup/export/exit drain retained dirty keys (`a: 2`, delete `old`) cleanly!
+        shouldFail = false;
+        const backupOk = await router.handle({
+            method: 'POST',
+            path: '/api/users/backup',
+            url: new URL('http://localhost/api/users/backup'),
+            body: { handle: 'default-user' },
+        });
+        assert.equal(backupOk.status, 200);
+        assert.deepEqual(serverGlobals, { a: 2 });
+        assert.equal(persister.hasDirty(), false);
+        assert.deepEqual(invokedArchiveCommands, ['export_user_backup_archive']);
+
+        // Export route also drains newly added dirty global variables before invoking `start_export_data_archive`!
+        liveGlobals.exportedKey = 'ready';
+        persister.recordSet('exportedKey', 'ready');
+        const exportOk = await router.handle({
+            method: 'POST',
+            path: '/api/extensions/data-migration/export',
+            url: new URL('http://localhost/api/extensions/data-migration/export'),
+            body: {},
+        });
+        assert.equal(exportOk.status, 200);
+        assert.deepEqual(serverGlobals, { a: 2, exportedKey: 'ready' });
+        assert.equal(persister.hasDirty(), false);
+        assert.deepEqual(invokedArchiveCommands, ['export_user_backup_archive', 'start_export_data_archive']);
+
+        // Now exit succeeds cleanly and destroys window!
+        await exitHandler();
+        assert.equal(windowDestroyed, true);
+        lifecycle.uninstall();
+    } finally {
+        unregister();
+    }
+});
+
+test('C2-R2-01 (P1-01/P1-02): missing uncommitted section hash cannot advance composite revision to authorize stale full fallback', async () => {
+    const baseSettings = {
+        firstRun: false,
+        main_api: 'openai',
+        power_user: {
+            theme: 'Dark',
+            movingUI: false,
+            sort_order: 'asc',
+            personas: {},
+            persona_descriptions: {},
+            default_persona: '',
+        },
+        extension_settings: { variables: { global: {} } },
+        oai_settings: { temp_openai: 0.7 },
+    };
+
+    const serverState = structuredClone(baseSettings);
+    const computeSectionHashes = (doc) => {
+        const parts = partitionSettingsIntoSections(doc);
+        return Object.fromEntries(
+            SETTINGS_SECTION_KEYS.map(key => [key, `sha:${JSON.stringify(parts[key])}`]),
+        );
+    };
+    let serverComposite = 'rev-R0';
+    let serverHashes = computeSectionHashes(serverState);
+
+    // Step 1: Window A loads composite revision R0, but `layout` hash is missing from section_hashes.
+    const partialHashesAtR0 = { ...serverHashes };
+    delete partialHashesAtR0.layout;
+    captureSettingsSaveState(structuredClone(baseSettings), {
+        hash_algorithm: 'sha256',
+        settings_hash: serverComposite,
+        section_hashes: partialHashesAtR0,
+    });
+
+    // Step 2: Window B updates `layout` remotely -> server advances to R1.
+    serverState.power_user.movingUI = true;
+    serverHashes = computeSectionHashes(serverState);
+    serverComposite = 'rev-R1';
+
+    const recordedInvokes = [];
+    const byteCommits = createByteCommitHandlers('settings', ({ metadata, text }) => {
+        const expectedComposite = metadata?.expectedRevision?.settings_hash;
+        if (expectedComposite !== serverComposite) {
+            throw { Conflict: `settings revision conflict: expected ${expectedComposite}, current ${serverComposite}` };
+        }
+        const incoming = JSON.parse(text);
+        Object.assign(serverState, incoming);
+        serverHashes = computeSectionHashes(serverState);
+        serverComposite = 'rev-OVERWRITTEN';
+        return {
+            tauritavern_settings_revision: {
+                hash_algorithm: 'sha256',
+                settings_hash: serverComposite,
+                section_hashes: { ...serverHashes },
+            },
+            persona_errors: {},
+        };
+    });
+
+    globalThis.window = {
+        __TAURI_INTERNALS__: {
+            invoke: async (command, args, options) => {
+                recordedInvokes.push({ command, args: structuredClone(args) });
+                if (Object.hasOwn(byteCommits, command)) {
+                    return byteCommits[command](args, options);
+                }
+                if (command === 'commit_settings_sections') {
+                    const { sections, expectedSectionHashes } = args.request;
+                    for (const [secKey, secBody] of Object.entries(sections)) {
+                        if (!expectedSectionHashes?.[secKey]) {
+                            throw { BadRequest: `Missing expected hash for ${secKey}` };
+                        }
+                        if (expectedSectionHashes[secKey] !== serverHashes[secKey]) {
+                            throw { Conflict: `Section conflict on ${secKey}` };
+                        }
+                        if (secKey === 'appearance') {
+                            serverState.power_user.theme = secBody.power_user.theme;
+                        }
+                    }
+                    serverHashes = computeSectionHashes(serverState);
+                    serverComposite = 'rev-R2';
+                    return {
+                        tauritavern_settings_revision: {
+                            hash_algorithm: 'sha256',
+                            settings_hash: serverComposite,
+                            section_hashes: { ...serverHashes },
+                        },
+                        persona_errors: {},
+                    };
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            },
+        },
+    };
+
+    // Step 3: Window A edits ONLY `appearance` -> succeeds incrementally and receives R2 from server.
+    const windowADoc = structuredClone(baseSettings);
+    windowADoc.power_user.theme = 'Light';
+    await saveSettingsSnapshot(windowADoc);
+    assert.equal(serverState.power_user.theme, 'Light');
+    assert.equal(serverState.power_user.movingUI, true, 'Window B layout edit remains intact');
+
+    // Step 4: Window A edits `layout` (which had no local hash) -> falls back to full commit.
+    // Composite revision MUST still be R0 (NOT R2), so full commit MUST fail with 409!
+    windowADoc.power_user.sort_order = 'desc';
+    await assert.rejects(
+        () => saveSettingsSnapshot(windowADoc),
+        err => isSettingsConflictError(err),
+        'full fallback after missing-hash section commit must hit 409 instead of silently overwriting Window B',
+    );
+    assert.equal(
+        serverState.power_user.movingUI,
+        true,
+        'Window B layout edit MUST NOT be overwritten by stale Window A full fallback',
+    );
+    const fullBegin = recordedInvokes.find(item => item.command === 'begin_settings_commit');
+    assert.ok(fullBegin, 'missing-hash dirty section must fall back to full commit');
+    assert.equal(
+        fullBegin.args.expectedRevision.settings_hash,
+        'rev-R0',
+        'composite settingsRevision must NOT advance when any uncommitted section hash was unknown',
+    );
+});
+
+test('C2-R2-03 (P1-06): Tauri invoke unavailable retains dirty keys, blocks flush/backup, and retries cleanly after recovery', async () => {
+    const liveGlobals = { old: 'keep' };
+    const serverGlobals = { old: 'keep' };
+    let fallbackCalled = 0;
+
+    // Simulate real browser/WebView runtime where window exists but __TAURI_INTERNALS__.invoke is unavailable.
+    globalThis.window = {};
+
+    const persister = createDebouncedGlobalVariablesPersister({
+        getVariables: () => liveGlobals,
+        fallbackSave: () => { fallbackCalled += 1; },
+        delayMs: 5,
+    });
+    const unregister = registerGlobalVariablesFlusher(() => persister.flush());
+    try {
+        liveGlobals.a = 1;
+        persister.recordSet('a', 1);
+        delete liveGlobals.old;
+        persister.recordDelete('old');
+
+        // 1. Flush MUST reject with Tauri invoke unavailable, retain dirty keys, and never silently call fallbackSave.
+        await assert.rejects(() => persister.flush(), /Tauri invoke is unavailable/i);
+        assert.equal(fallbackCalled, 0, 'production window runtime must never swallow invoke unavailability into fallbackSave');
+        assert.equal(persister.hasDirty(), true, 'dirty keys must stay retained when invoke is unavailable');
+        assert.match(String(persister.getLastError()), /Tauri invoke is unavailable/i);
+
+        // 2. Backup route barrier MUST be blocked while invoke is unavailable.
+        const invokedArchiveCommands = [];
+        const router = createRouteRegistry();
+        registerSystemRoutes(router, {
+            safeInvoke: async (command) => {
+                invokedArchiveCommands.push(command);
+                return { delivered: true, includes_secrets: false };
+            },
+        }, { jsonResponse });
+        const blocked = await router.handle({
+            method: 'POST',
+            path: '/api/users/backup',
+            url: new URL('http://localhost/api/users/backup'),
+            body: { handle: 'default-user' },
+        });
+        assert.equal(blocked.status, 500);
+        assert.deepEqual(invokedArchiveCommands, []);
+
+        // 3. Once __TAURI_INTERNALS__.invoke recovers, retry flushes every retained dirty key!
+        globalThis.window = {
+            __TAURI_INTERNALS__: {
+                invoke: async (command, args) => {
+                    assert.equal(command, 'chat_state_handle');
+                    assert.equal(args.request.action, 'patch_global_variables');
+                    for (const key of args.request.delete ?? []) delete serverGlobals[key];
+                    for (const [k, v] of Object.entries(args.request.set ?? {})) {
+                        Object.defineProperty(serverGlobals, k, {
+                            value: structuredClone(v),
+                            writable: true,
+                            enumerable: true,
+                            configurable: true,
+                        });
+                    }
+                    return { variables: JSON.parse(JSON.stringify(serverGlobals)) };
+                },
+            },
+        };
+
+        const recovered = await router.handle({
+            method: 'POST',
+            path: '/api/users/backup',
+            url: new URL('http://localhost/api/users/backup'),
+            body: { handle: 'default-user' },
+        });
+        assert.equal(recovered.status, 200);
+        assert.equal(persister.hasDirty(), false);
+        assert.deepEqual(serverGlobals, { a: 1 });
+        assert.deepEqual(invokedArchiveCommands, ['export_user_backup_archive']);
+    } finally {
+        unregister();
+    }
+});
+
+test('C2-R2-05 (P1-06): special literal global-variable keys (__proto__, constructor, toString) survive set, retry, reconciliation, delete, and reload without prototype mutation', async () => {
+    const liveGlobals = {};
+    let persistedSettingsJson = JSON.stringify({ extension_settings: { variables: { global: {} } } });
+    const applyLiteralServerPatch = (request) => {
+        // Mirror Rust JSON deserialization + BTreeMap literal key patch + JSON re-serialization.
+        const wireRequest = JSON.parse(JSON.stringify(request));
+        const doc = JSON.parse(persistedSettingsJson);
+        const live = doc.extension_settings.variables.global;
+        for (const key of wireRequest.delete ?? []) delete live[key];
+        for (const [k, v] of Object.entries(wireRequest.set ?? {})) {
+            Object.defineProperty(live, k, {
+                value: v,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
+        }
+        persistedSettingsJson = JSON.stringify(doc);
+        return { variables: JSON.parse(JSON.stringify(live)) };
+    };
+
+    let shouldFailOnce = true;
+    const rawPayloads = [];
+    const transport = async (command, args) => {
+        assert.equal(command, 'chat_state_handle');
+        assert.equal(Object.getPrototypeOf(args.request.set), Object.prototype, 'patch set must not mutate prototype');
+        rawPayloads.push(JSON.stringify(args.request));
+        if (shouldFailOnce) {
+            shouldFailOnce = false;
+            throw new Error('transient disk error');
+        }
+        return applyLiteralServerPatch(args.request);
+    };
+
+    const persister = createDebouncedGlobalVariablesPersister({
+        getVariables: () => liveGlobals,
+        invokeTransport: transport,
+        delayMs: 5,
+    });
+
+    // Set special literal keys on live map via defineProperty (matching scopes.js).
+    for (const [k, v] of [['__proto__', 'proto-val'], ['constructor', 'ctor-val'], ['toString', 'str-val']]) {
+        Object.defineProperty(liveGlobals, k, { value: v, writable: true, enumerable: true, configurable: true });
+        persister.recordSet(k, v);
+    }
+
+    // 1. Failed flush must retain `__proto__` / `constructor` / `toString` cleanly.
+    await assert.rejects(() => persister.flush(), /transient disk error/);
+    assert.equal(persister.hasDirty(), true);
+
+    // 2. Retry succeeds, wire JSON preserves own `__proto__`, prototype stays intact, and reconciliation preserves own data properties!
+    await persister.flush();
+    assert.equal(persister.hasDirty(), false);
+    assert.match(rawPayloads[0], /"__proto__":"proto-val"/);
+    assert.match(rawPayloads[1], /"__proto__":"proto-val"/);
+    assert.equal(Object.getPrototypeOf(liveGlobals), Object.prototype);
+    assert.equal(Object.hasOwn(liveGlobals, '__proto__'), true);
+    assert.equal(liveGlobals['__proto__'], 'proto-val');
+    assert.equal(liveGlobals.constructor, 'ctor-val');
+    assert.equal(liveGlobals.toString, 'str-val');
+
+    // Simulate reload from persisted JSON snapshot.
+    const reloaded = JSON.parse(persistedSettingsJson).extension_settings.variables.global;
+    assert.equal(Object.getPrototypeOf(reloaded), Object.prototype);
+    assert.equal(Object.hasOwn(reloaded, '__proto__'), true);
+    assert.equal(reloaded['__proto__'], 'proto-val');
+    assert.equal(reloaded.constructor, 'ctor-val');
+    assert.equal(reloaded.toString, 'str-val');
+
+    // 3. Delete `__proto__` cleanly removes it from server & live map.
+    delete liveGlobals['__proto__'];
+    persister.recordDelete('__proto__');
+    await persister.flush();
+    const reloadedAfterDelete = JSON.parse(persistedSettingsJson).extension_settings.variables.global;
+    assert.equal(Object.hasOwn(reloadedAfterDelete, '__proto__'), false);
+    assert.equal(reloadedAfterDelete.constructor, 'ctor-val');
+    assert.equal(Object.hasOwn(liveGlobals, '__proto__'), false);
+    assert.equal(Object.getPrototypeOf(liveGlobals), Object.prototype);
+
+    // 4. Verify real `scopes.js` `liveVariables.global` handles `__proto__` / `constructor` / `toString` end-to-end.
+    const sharedExtensionSettings = { variables: { global: {} } };
+    globalThis.__c2R205ScopesState = { sharedExtensionSettings };
+    const scopeWirePayloads = [];
+    globalThis.window = {
+        __TAURI_INTERNALS__: {
+            invoke: async (_command, args) => {
+                scopeWirePayloads.push(JSON.stringify(args.request));
+                return applyLiteralServerPatch(args.request);
+            },
+        },
+    };
+    const hook = registerHooks({
+        resolve(specifier, context, nextResolve) {
+            if (context.parentURL?.includes('/src/scripts/variables/scopes.js')) {
+                if (specifier === '../../script.js') return { url: 'tt-mock-r205:script.js', shortCircuit: true };
+                if (specifier === '../extensions.js') return { url: 'tt-mock-r205:extensions.js', shortCircuit: true };
+                if (specifier === '../utils.js') return { url: 'tt-mock-r205:utils.js', shortCircuit: true };
+            }
+            return nextResolve(specifier, context);
+        },
+        load(url, context, nextLoad) {
+            if (url === 'tt-mock-r205:script.js') {
+                return {
+                    format: 'module',
+                    shortCircuit: true,
+                    source: `
+                        export const chat_metadata = { variables: {} };
+                        export const notifyLocalVariablesMutated = () => {};
+                        export const notifyGlobalVariablesMutated = () => {};
+                    `,
+                };
+            }
+            if (url === 'tt-mock-r205:extensions.js') {
+                return {
+                    format: 'module',
+                    shortCircuit: true,
+                    source: `
+                        export const extension_settings = globalThis.__c2R205ScopesState.sharedExtensionSettings;
+                        export const saveMetadataDebounced = () => {};
+                    `,
+                };
+            }
+            if (url === 'tt-mock-r205:utils.js') {
+                return {
+                    format: 'module',
+                    shortCircuit: true,
+                    source: 'export const convertValueType = (v) => v;',
+                };
+            }
+            return nextLoad(url, context);
+        },
+    });
+    try {
+        const { liveVariables } = await import(`../src/scripts/variables/scopes.js?c2r205=${Date.now()}`);
+        assert.equal(liveVariables.global.has('toString'), false, 'inherited prototype properties must not report has()=true');
+        assert.equal(liveVariables.global.get('toString'), '', 'inherited prototype properties must not leak through get()');
+        liveVariables.global.set('__proto__', 'from-scope');
+        assert.equal(liveVariables.global.has('__proto__'), true);
+        assert.equal(liveVariables.global.get('__proto__'), 'from-scope');
+        assert.equal(Object.getPrototypeOf(sharedExtensionSettings.variables.global), Object.prototype);
+        await flushGlobalVariables('c2-r2-05');
+        assert.equal(scopeWirePayloads.length, 1);
+        assert.match(scopeWirePayloads[0], /"__proto__":"from-scope"/);
+        liveVariables.global.del('__proto__');
+        assert.equal(liveVariables.global.has('__proto__'), false);
+        await flushGlobalVariables('c2-r2-05-del');
+        assert.equal(Object.hasOwn(JSON.parse(persistedSettingsJson).extension_settings.variables.global, '__proto__'), false);
+    } finally {
+        hook.deregister();
+        delete globalThis.__c2R205ScopesState;
+    }
 });

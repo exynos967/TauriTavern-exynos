@@ -279,12 +279,13 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
     );
 
     // Different swipe_id on the same message creates a distinct idempotency key and applies once.
-    let rev_before_swipe1 = fixture
+    let settings_before_swipe1 = fixture
         .settings_repository
         .load_user_settings()
         .await
-        .expect("load settings rev before swipe 1")
-        .revision;
+        .expect("load settings rev before swipe 1");
+    let rev_before_swipe1 = settings_before_swipe1.revision;
+    let core_hash_before_swipe1 = settings_before_swipe1.section_hashes.get("core").cloned();
     let mut swipe1_req = output_req;
     swipe1_req.swipe_id = 1;
     swipe1_req.parent_state_id = first.state_id.clone();
@@ -301,22 +302,35 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
         .as_ref()
         .expect("global variable mutation must return settings revision transition");
     assert_eq!(swipe1_rev.previous, rev_before_swipe1);
-    assert_ne!(swipe1_rev.current, rev_before_swipe1);
-    let rev_after_swipe1 = fixture
+    assert_eq!(
+        swipe1_rev.current, rev_before_swipe1,
+        "decoupled global variable write must keep settings_sections revision invariant"
+    );
+    let settings_after_swipe1 = fixture
         .settings_repository
         .load_user_settings()
         .await
-        .expect("load settings rev after swipe 1")
-        .revision;
+        .expect("load settings rev after swipe 1");
+    let rev_after_swipe1 = settings_after_swipe1.revision;
     assert_eq!(swipe1_rev.current, rev_after_swipe1);
+    assert_eq!(
+        settings_after_swipe1.section_hashes.get("core").cloned(),
+        core_hash_before_swipe1
+    );
     let global_after_swipe1 = fixture
         .chat_state_service
         .get_global_variables()
         .await
         .expect("read global vars after swipe 1");
     assert_eq!(global_after_swipe1.get("world_day"), Some(&json!(9)));
+    assert_eq!(
+        read_decoupled_global_variables(&fixture.sqlite_library)
+            .await
+            .get("world_day"),
+        Some(&json!(9))
+    );
 
-    // Atomic compiled-context commit persists both branch state and globals in one transaction.
+    // Atomic compiled-context commit persists both branch state and decoupled globals in one transaction.
     let mut compiled_vars = Map::new();
     compiled_vars.insert("turn_flag".to_string(), json!("committed"));
     let mut compiled_globals = global_after_swipe1.clone();
@@ -337,15 +351,19 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
         .as_ref()
         .expect("compiled context global write must return settings revision transition");
     assert_eq!(committed_rev.previous, rev_after_swipe1);
-    assert_ne!(committed_rev.current, rev_after_swipe1);
     assert_eq!(
-        committed_rev.current,
-        fixture
-            .settings_repository
-            .load_user_settings()
-            .await
-            .expect("load settings rev after compiled commit")
-            .revision
+        committed_rev.current, rev_after_swipe1,
+        "decoupled global variable write must keep settings_sections revision invariant"
+    );
+    let settings_after_compiled = fixture
+        .settings_repository
+        .load_user_settings()
+        .await
+        .expect("load settings rev after compiled commit");
+    assert_eq!(committed_rev.current, settings_after_compiled.revision);
+    assert_eq!(
+        settings_after_compiled.section_hashes.get("core").cloned(),
+        core_hash_before_swipe1
     );
     let committed = committed_outcome
         .state
@@ -363,6 +381,13 @@ async fn prompt_template_five_scopes_readonly_preview_and_single_commit_idempote
             .get("world_day"),
         Some(&json!(10))
     );
+    assert_eq!(
+        read_decoupled_global_variables(&fixture.sqlite_library)
+            .await
+            .get("world_day"),
+        Some(&json!(10))
+    );
+    assert_core_section_excludes_global_variables(&fixture.sqlite_library).await;
 }
 
 #[tokio::test]

@@ -14,8 +14,9 @@ use crate::presentation::commands::keys_exposure::ensure_keys_exposure_consent;
 use crate::presentation::commands::request_proxy::ensure_request_proxy_consent;
 use crate::presentation::errors::CommandError;
 use tt_application::dto::settings_dto::{
-    RequestProxySettingsDto, SettingsSnapshotDto, TauriTavernSettingsDto,
-    UpdateTauriTavernSettingsDto, UserSettingsRevisionDto, UserSettingsSaveResultDto,
+    CommitSettingsSectionsRequestDto, CommitSettingsSectionsResultDto, RequestProxySettingsDto,
+    SettingsSnapshotDto, TauriTavernSettingsDto, UpdateTauriTavernSettingsDto,
+    UserSettingsRevisionDto, UserSettingsSaveResultDto,
 };
 use tt_application::services::host_resource_service::HostResourceService;
 use tt_contracts::byte_commit::CommitBegin;
@@ -214,6 +215,22 @@ pub async fn abort_settings_commit(
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<(), CommandError> {
     abort_commit(&*app_state.services.library.settings_service, &session_id).await
+}
+
+#[tauri::command]
+pub async fn commit_settings_sections(
+    request: CommitSettingsSectionsRequestDto,
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<CommitSettingsSectionsResultDto, CommandError> {
+    log_command("commit_settings_sections");
+
+    app_state
+        .services
+        .library
+        .settings_service
+        .commit_sections(request)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
