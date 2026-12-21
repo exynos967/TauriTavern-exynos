@@ -1,9 +1,20 @@
 export { payloadToJsonl, jsonlToPayload } from './tauri/chat/jsonl.js';
-export { commitChatMetadataExtension } from './tauri/chat/commit.js';
+export {
+    commitChatMetadataExtension,
+    acceptActiveChatRevision,
+    getActiveChatRevision,
+    captureActiveChatRevisionSession,
+    isActiveChatRevisionSession,
+    clearActiveChatRevision,
+    getPayloadRevision,
+    discardPayloadRevision,
+} from './tauri/chat/commit.js';
 export {
     CHAT_COMMIT_REASON,
     normalizeChatFileName,
     resolveCharacterDirectoryId,
+    buildCharacterChatTarget,
+    buildGroupChatTarget,
     loadCharacterChatPayload,
     saveCharacterChatPayload,
     saveCharacterChatMetadata,

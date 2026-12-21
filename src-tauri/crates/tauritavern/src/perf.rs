@@ -65,8 +65,6 @@ fn replayed(call: &Call) -> bool {
                 | "start_text_completion_stream"
                 | "encode_text_completion_tokens"
                 | "download_ollama_model"
-                | "download_tabby_model"
-                | "horde_handle"
                 | "read_generation_stream"
                 | "close_generation_stream"
                 | "get_generation_notification_state"

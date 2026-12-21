@@ -395,7 +395,7 @@ export function createTavernHelperWorldbookAndScriptApi({ safeInvoke, emitEvent,
             return res;
         },
         /**
-         * @param {{ scope: TauriTavernScriptScopeKind; ownerId?: string; id: string; expectedSha256?: string } | TauriTavernScriptScopeKind} keyOrScope
+         * @param {{ scope: TauriTavernScriptScopeKind; ownerId?: string; id: string; expectedSha256?: string; locale?: string } | TauriTavernScriptScopeKind} keyOrScope
          * @param {string} [ownerIdOrSha]
          * @param {string} [id]
          * @param {string} [expectedSha256]
@@ -405,8 +405,11 @@ export function createTavernHelperWorldbookAndScriptApi({ safeInvoke, emitEvent,
             const sha = keyOrScope && typeof keyOrScope === 'object'
                 ? String(keyOrScope.expectedSha256 ?? ownerIdOrSha ?? '')
                 : String(expectedSha256 ?? '');
+            const explicitLocale = keyOrScope && typeof keyOrScope === 'object' && typeof keyOrScope.locale === 'string' ? keyOrScope.locale.trim() : '';
+            const stLocale = /** @type {any} */ (globalThis).SillyTavern?.getContext?.()?.getCurrentLocale?.();
+            const locale = explicitLocale || String((typeof stLocale === 'string' && stLocale.trim()) || globalThis.document?.documentElement?.lang?.trim() || globalThis.navigator?.language?.trim() || '').toLowerCase();
             const res = await safeInvoke('tavern_helper_handle', {
-                request: { action: 'approve_script', scope: key.scope, ownerId: key.ownerId, id: key.id, expectedSha256: sha },
+                request: { action: 'approve_script', scope: key.scope, ownerId: key.ownerId, id: key.id, expectedSha256: sha, locale },
             });
             emitScriptScopeChanged({ scope: key.scope, ownerId: key.ownerId });
             return res;

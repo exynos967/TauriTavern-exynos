@@ -1043,7 +1043,6 @@ impl ScriptRepository for SqliteScriptRepository {
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::Connection;
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -1076,21 +1075,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v6_to_v7_and_isolates_duplicate_script_ids_across_owners() {
+    async fn isolates_duplicate_script_ids_across_owners_strips_self_approval_and_cascades_folder_delete()
+     {
         let dir = tempdir().unwrap();
-        let db_dir = dir.path().join("_tauritavern");
-        std::fs::create_dir_all(&db_dir).unwrap();
-        let db_path = db_dir.join("library.db");
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 INSERT INTO schema_meta VALUES ('schema_version', '6');
-                 PRAGMA user_version = 6;",
-            )
-            .unwrap();
-        }
-
         let library = Arc::new(SqliteLibrary::open(dir.path()).unwrap());
         let repo = SqliteScriptRepository::new(Arc::clone(&library));
 

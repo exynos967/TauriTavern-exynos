@@ -1,16 +1,13 @@
-// The frontend layer: runs the built frontend in Playwright's pinned headless Chromium, embedded through the Web
-// Host, and counts the engine work, host traffic and JavaScript allocations each scenario step causes, and the
+// The frontend layer: runs the built frontend in Playwright's pinned headless Chromium, embedded through the mock
+// Tauri host, and counts the engine work, host traffic and JavaScript allocations each scenario step causes, and the
 // host calls the backend layer replays.
 import { createServer } from 'node:http';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { frontendRoot } from '../helpers/frontend-content.mjs';
 import { CONTENT_TYPES, frontendFile } from '../helpers/frontend-server.mjs';
 import { pageData } from './dataset.mjs';
-
-const fixtureFile = fileURLToPath(new URL('../helpers/web-host-fixture.mjs', import.meta.url));
 
 function bootstrap() {
     const data = pageData();
@@ -145,10 +142,10 @@ function bootstrap() {
 </script>
 <script type="application/json" id="perf-data">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>
 <script type="module">
-import { installWebHost } from '/tauri/web-host/install.js';
-import { createWebHostFixture } from '/__perf/web-host-fixture.mjs';
+import { installMockTauriHost } from '/__test/mock-host/install.js';
+import { createMockTauriFixture } from '/__test/mock-host/fixture.mjs';
 const data = JSON.parse(document.getElementById('perf-data').textContent);
-const fixture = createWebHostFixture(data.settings, data.theme, data.extensions);
+const fixture = createMockTauriFixture(data.settings, data.theme, data.extensions);
 fixture.chatFiles.set('review-chat', data.chat.map(record => JSON.stringify(record)).join('\\n'));
 fixture.chatFiles.set('ledger-chat', data.ledgerChat.map(record => JSON.stringify(record)).join('\\n'));
 fixture.chatFiles.set('atlas-chat', data.atlasChat.map(record => JSON.stringify(record)).join('\\n'));
@@ -220,7 +217,7 @@ function streamReply() {
         },
     });
 }
-installWebHost({
+installMockTauriHost({
     identity: { platform: 'windows', kind: 'desktop' },
     backend: { handle(request) {
         const characters = handleCharacters(request);
@@ -427,7 +424,7 @@ async function serve() {
     async function resource(pathname) {
         if (pathname === '/') return { type: 'text/html', body: index };
         if (USER_DATA.test(pathname)) return pathname.endsWith('.css') ? { type: 'text/css', body: '' } : { type: 'image/png', body: EMPTY_PNG };
-        const file = pathname === '/__perf/web-host-fixture.mjs' ? fixtureFile : frontendFile(pathname);
+        const file = frontendFile(pathname);
         if (!file) throw new Error(`No frontend file at ${pathname}`);
         return { type: CONTENT_TYPES[path.extname(file)] ?? 'application/octet-stream', body: await readFile(file) };
     }
@@ -688,7 +685,7 @@ async function openFrontend({ allocations = false } = {}) {
     }
 
     // Every allocation in the step counts once, including objects already collected, except allocations whose
-    // nearest script is the page's harness, the Web Host or its fixture: they stand in for the native host.
+    // nearest script is the page's harness, the mock Tauri host or its fixture: they stand in for the native host.
     async function allocatedBytes(step) {
         await cdp.send('HeapProfiler.startSampling', {
             samplingInterval: 1, includeObjectsCollectedByMajorGC: true, includeObjectsCollectedByMinorGC: true,
@@ -706,7 +703,7 @@ async function openFrontend({ allocations = false } = {}) {
                 const { url } = frames.get(id);
                 if (url) {
                     const { pathname } = new URL(url);
-                    return pathname === '/' || pathname.startsWith('/tauri/web-host/') || pathname.startsWith('/__perf/');
+                    return pathname === '/' || pathname.startsWith('/__test/mock-host/') || pathname.startsWith('/__perf/');
                 }
             }
             return false;

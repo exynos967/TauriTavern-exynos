@@ -731,4 +731,70 @@ mod tests {
             Some(2)
         );
     }
+
+    #[test]
+    fn matches_world_entries_by_uid_entry_key_comment_keys_and_regex() {
+        let mut entry = WorldEntry::new_default("Lore", 42, 0);
+        entry.entry_key = "entry_42_key".to_string();
+        entry.comment = "Dragon Lair".to_string();
+        entry.keys = vec!["Silver Key".to_string(), "Obsidian Gate".to_string()];
+
+        // Empty / whitespace-only queries never match.
+        assert!(!match_world_entry_by_query(&entry, "", false, ""));
+        assert!(!match_world_entry_by_query(&entry, "   ", false, ""));
+        assert!(!match_world_entry_by_query(&entry, "   ", true, "i"));
+
+        // UID matches (with trimming) and rejects non-matching UIDs.
+        assert!(match_world_entry_by_query(&entry, "42", false, ""));
+        assert!(match_world_entry_by_query(&entry, "  42  ", false, ""));
+        assert!(!match_world_entry_by_query(&entry, "43", false, ""));
+
+        // Exact `entry_key` match is case-sensitive.
+        assert!(match_world_entry_by_query(
+            &entry,
+            "entry_42_key",
+            false,
+            ""
+        ));
+        assert!(!match_world_entry_by_query(
+            &entry,
+            "ENTRY_42_KEY",
+            false,
+            ""
+        ));
+
+        // Comment and keys match case-insensitively.
+        assert!(match_world_entry_by_query(&entry, "dragon lair", false, ""));
+        assert!(match_world_entry_by_query(&entry, "DRAGON LAIR", false, ""));
+        assert!(match_world_entry_by_query(&entry, "silver key", false, ""));
+        assert!(match_world_entry_by_query(
+            &entry,
+            "OBSIDIAN GATE",
+            false,
+            ""
+        ));
+        assert!(!match_world_entry_by_query(&entry, "Golden Key", false, ""));
+
+        // Regex matching across comment, entry_key, and keys with case sensitivity & flags.
+        assert!(match_world_entry_by_query(&entry, "^Dragon.*$", true, ""));
+        assert!(!match_world_entry_by_query(&entry, "^dragon.*$", true, ""));
+        assert!(match_world_entry_by_query(&entry, "^dragon.*$", true, "i"));
+        assert!(match_world_entry_by_query(&entry, "^dragon.*$", true, "I"));
+        assert!(match_world_entry_by_query(
+            &entry,
+            "entry_\\d+_key",
+            true,
+            ""
+        ));
+        assert!(match_world_entry_by_query(
+            &entry,
+            "obsidian\\s+gate",
+            true,
+            "i"
+        ));
+        assert!(!match_world_entry_by_query(&entry, "phoenix", true, "i"));
+
+        // Invalid regex returns false without panicking.
+        assert!(!match_world_entry_by_query(&entry, "[unclosed", true, "i"));
+    }
 }

@@ -14,8 +14,9 @@ use crate::preset_file_naming::load_named_preset_files_strict_io;
 use crate::sillytavern_sorting::sort_strings_sillytavern_name;
 use crate::sqlite::migration::sha256_hex;
 use crate::sqlite::{
-    SqliteLibrary, exec, exec_or_not_found, map_sqlite_error, now_epoch_ms, query_optional,
-    query_vec,
+    PRESETS_REVISION_WATERMARK_KEY, SqliteLibrary, exec, map_sqlite_error,
+    next_monotonic_revision_in_tx, now_epoch_ms, query_optional, query_vec,
+    raise_revision_watermark_in_tx,
 };
 
 /// All supported preset types migrated and managed in the unified SQLite `presets` table.
@@ -33,6 +34,14 @@ pub const ALL_PRESET_TYPES: [PresetType; 8] = [
 /// Canonical database key stored in `presets.preset_type`.
 pub fn preset_type_db_key(preset_type: &PresetType) -> &'static str {
     preset_type.directory_name()
+}
+
+/// Maps a stored `presets.preset_type` database key back to its canonical [`PresetType`].
+pub fn preset_type_from_db_key(key: &str) -> Option<PresetType> {
+    ALL_PRESET_TYPES
+        .iter()
+        .find(|candidate| preset_type_db_key(candidate) == key)
+        .cloned()
 }
 
 pub const META_LEGACY_PRESETS_MIGRATED: &str = "presets_legacy_files_migrated_v8";
@@ -217,12 +226,24 @@ impl SqlitePresetRepository {
             .tx_async(move |tx| {
                 let mut imported = 0usize;
                 for (type_key, name, raw_json, digest) in staged {
+                    let existing: Option<i64> = query_optional(
+                        tx,
+                        "SELECT 1 FROM presets WHERE preset_type = ?1 AND name = ?2 LIMIT 1",
+                        params![type_key, &name],
+                        |row| row.get(0),
+                        "Check existing preset before legacy migration",
+                    )?;
+                    if existing.is_some() {
+                        continue;
+                    }
+                    let next_revision =
+                        next_monotonic_revision_in_tx(tx, PRESETS_REVISION_WATERMARK_KEY, 0)?;
                     let affected = exec(
                         tx,
-                        "INSERT OR IGNORE INTO presets
+                        "INSERT INTO presets
                             (preset_type, name, raw_json, sha256, revision, updated_at_ms)
-                         VALUES (?1, ?2, ?3, ?4, 1, ?5)",
-                        params![type_key, name, raw_json, digest, now],
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![type_key, name, raw_json, digest, next_revision, now],
                         "Import legacy preset into SQLite",
                     )?;
                     imported += affected;
@@ -263,19 +284,32 @@ impl SqlitePresetRepository {
         let digest = sha256_hex(raw_json.as_bytes());
         let raw_json = raw_json.to_owned();
         let now = now_epoch_ms();
-        let affected = library
+        let inserted = library
             .tx_async(move |tx| {
-                exec(
+                let existing: Option<i64> = query_optional(
                     tx,
-                    "INSERT OR IGNORE INTO presets
+                    "SELECT 1 FROM presets WHERE preset_type = ?1 AND name = ?2 LIMIT 1",
+                    params![&type_key, &name],
+                    |row| row.get(0),
+                    "Check existing preset before seeding default",
+                )?;
+                if existing.is_some() {
+                    return Ok(false);
+                }
+                let next_revision =
+                    next_monotonic_revision_in_tx(tx, PRESETS_REVISION_WATERMARK_KEY, 0)?;
+                let affected = exec(
+                    tx,
+                    "INSERT INTO presets
                         (preset_type, name, raw_json, sha256, revision, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, 1, ?5)",
-                    params![type_key, name, raw_json, digest, now],
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![type_key, name, raw_json, digest, next_revision, now],
                     "Seed default preset into SQLite",
-                )
+                )?;
+                Ok(affected > 0)
             })
             .await?;
-        Ok(affected > 0)
+        Ok(inserted)
     }
 
     fn map_content_type(content_type: &ContentType) -> Option<PresetType> {
@@ -299,8 +333,20 @@ impl PresetRepository for SqlitePresetRepository {
         &self,
         name: &str,
         preset_type: &PresetType,
-        mut preset: JsonDocument,
+        preset: JsonDocument,
     ) -> Result<(), DomainError> {
+        self.save_preset_with_revision(name, preset_type, preset, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn save_preset_with_revision(
+        &self,
+        name: &str,
+        preset_type: &PresetType,
+        mut preset: JsonDocument,
+        expected_revision: Option<i64>,
+    ) -> Result<i64, DomainError> {
         let name = validate_preset_name(name)?.to_owned();
         let type_key = preset_type_db_key(preset_type).to_owned();
 
@@ -319,20 +365,40 @@ impl PresetRepository for SqlitePresetRepository {
         let now = now_epoch_ms();
 
         self.library
-            .write_async(move |conn| {
-                conn.execute(
+            .tx_async(move |tx| {
+                let existing_revision: Option<i64> = query_optional(
+                    tx,
+                    "SELECT revision FROM presets WHERE preset_type = ?1 AND name = ?2",
+                    params![&type_key, &name],
+                    |row| row.get(0),
+                    "Failed to read existing preset revision",
+                )?;
+                let current_revision = existing_revision.unwrap_or(0);
+                if let Some(expected) = expected_revision
+                    && expected != current_revision
+                {
+                    return Err(DomainError::Conflict(format!(
+                        "Preset `{type_key}/{name}` revision conflict: expected revision {expected}, current revision {current_revision}"
+                    )));
+                }
+                let next_revision = next_monotonic_revision_in_tx(
+                    tx,
+                    PRESETS_REVISION_WATERMARK_KEY,
+                    current_revision,
+                )?;
+                tx.execute(
                     "INSERT INTO presets
                         (preset_type, name, raw_json, sha256, revision, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, 1, ?5)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT(preset_type, name) DO UPDATE SET
                         raw_json = excluded.raw_json,
                         sha256 = excluded.sha256,
-                        revision = presets.revision + 1,
+                        revision = excluded.revision,
                         updated_at_ms = excluded.updated_at_ms",
-                    params![type_key, name, raw_json, digest, now],
+                    params![type_key, name, raw_json, digest, next_revision, now],
                 )
                 .map_err(|error| map_sqlite_error("Failed to save preset", error))?;
-                Ok(())
+                Ok(next_revision)
             })
             .await
     }
@@ -342,14 +408,32 @@ impl PresetRepository for SqlitePresetRepository {
         let type_key = preset_type_db_key(preset_type).to_owned();
 
         self.library
-            .write_async(move |conn| {
-                exec_or_not_found(
-                    conn,
+            .tx_async(move |tx| {
+                let existing_revision: Option<i64> = query_optional(
+                    tx,
+                    "SELECT revision FROM presets WHERE preset_type = ?1 AND name = ?2",
+                    params![&type_key, &name],
+                    |row| row.get(0),
+                    "Failed to read existing preset revision before delete",
+                )?;
+                let Some(existing_revision) = existing_revision else {
+                    return Err(DomainError::NotFound(format!("Preset not found: {name}")));
+                };
+                raise_revision_watermark_in_tx(
+                    tx,
+                    PRESETS_REVISION_WATERMARK_KEY,
+                    existing_revision,
+                )?;
+                let affected = exec(
+                    tx,
                     "DELETE FROM presets WHERE preset_type = ?1 AND name = ?2",
                     params![type_key, &name],
                     "Failed to delete preset",
-                    || format!("Preset not found: {name}"),
-                )
+                )?;
+                if affected == 0 {
+                    return Err(DomainError::NotFound(format!("Preset not found: {name}")));
+                }
+                Ok(())
             })
             .await
     }
@@ -381,30 +465,61 @@ impl PresetRepository for SqlitePresetRepository {
         name: &str,
         preset_type: &PresetType,
     ) -> Result<Option<JsonDocument>, DomainError> {
+        self.get_preset_with_revision(name, preset_type)
+            .await
+            .map(|opt| opt.map(|(doc, _)| doc))
+    }
+
+    async fn get_preset_with_revision(
+        &self,
+        name: &str,
+        preset_type: &PresetType,
+    ) -> Result<Option<(JsonDocument, i64)>, DomainError> {
         let name = validate_preset_name(name)?.to_owned();
         let type_key = preset_type_db_key(preset_type).to_owned();
         let lookup_name = name.clone();
 
-        let raw_json = self
+        let row = self
             .library
             .read_async(move |conn| {
                 query_optional(
                     conn,
-                    "SELECT raw_json FROM presets WHERE preset_type = ?1 AND name = ?2",
+                    "SELECT raw_json, revision FROM presets WHERE preset_type = ?1 AND name = ?2",
                     params![type_key, lookup_name],
-                    |row| row.get::<_, String>(0),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
                     "Failed to read preset",
                 )
             })
             .await?;
 
-        raw_json
-            .map(|text| {
-                JsonDocument::parse(text.as_bytes()).map_err(|error| {
-                    DomainError::InvalidData(format!("Invalid preset JSON for '{name}': {error}"))
-                })
+        row.map(|(text, revision)| {
+            let doc = JsonDocument::parse(text.as_bytes()).map_err(|error| {
+                DomainError::InvalidData(format!("Invalid preset JSON for '{name}': {error}"))
+            })?;
+            Ok((doc, revision))
+        })
+        .transpose()
+    }
+
+    async fn get_preset_revision(
+        &self,
+        name: &str,
+        preset_type: &PresetType,
+    ) -> Result<Option<i64>, DomainError> {
+        let name = validate_preset_name(name)?.to_owned();
+        let type_key = preset_type_db_key(preset_type).to_owned();
+
+        self.library
+            .read_async(move |conn| {
+                query_optional(
+                    conn,
+                    "SELECT revision FROM presets WHERE preset_type = ?1 AND name = ?2",
+                    params![type_key, name],
+                    |row| row.get::<_, i64>(0),
+                    "Failed to read preset revision",
+                )
             })
-            .transpose()
+            .await
     }
 
     async fn get_default_preset(
@@ -919,5 +1034,204 @@ mod tests {
                 .any(|entry| entry.contains("BadUtf8.json")),
             "{skipped_entries:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn optimistic_locking_increments_and_rejects_stale_preset_writes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open library");
+        let repo = SqlitePresetRepository::new(library);
+
+        // Creating with non-zero expected_revision fails fast without creating a row.
+        let err = repo
+            .save_preset_with_revision(
+                "Guarded",
+                &PresetType::OpenAI,
+                doc(r#"{"temperature":0.5}"#),
+                Some(2),
+            )
+            .await
+            .expect_err("non-zero expected_revision on missing preset must fail");
+        assert!(matches!(err, DomainError::Conflict(_)));
+        assert_eq!(
+            repo.get_preset_revision("Guarded", &PresetType::OpenAI)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Creating with expected_revision = Some(0) succeeds at revision 1.
+        let rev1 = repo
+            .save_preset_with_revision(
+                "Guarded",
+                &PresetType::OpenAI,
+                doc(r#"{"temperature":0.7}"#),
+                Some(0),
+            )
+            .await
+            .expect("create with expected_revision=0");
+        assert_eq!(rev1, 1);
+
+        let (loaded, loaded_rev) = repo
+            .get_preset_with_revision("Guarded", &PresetType::OpenAI)
+            .await
+            .unwrap()
+            .expect("preset exists");
+        assert_eq!(loaded_rev, 1);
+        assert_eq!(loaded.get::<f64>(&["temperature"]).unwrap(), Some(0.7));
+
+        // Matching expected_revision = Some(1) advances to revision 2.
+        let rev2 = repo
+            .save_preset_with_revision(
+                "Guarded",
+                &PresetType::OpenAI,
+                doc(r#"{"temperature":1.2}"#),
+                Some(1),
+            )
+            .await
+            .expect("update with matching revision");
+        assert_eq!(rev2, 2);
+
+        // Stale expected_revision = Some(1) fails with Conflict and leaves revision 2 intact.
+        let conflict = repo
+            .save_preset_with_revision(
+                "Guarded",
+                &PresetType::OpenAI,
+                doc(r#"{"temperature":9.9}"#),
+                Some(1),
+            )
+            .await
+            .expect_err("stale revision must fail with Conflict");
+        assert!(matches!(conflict, DomainError::Conflict(_)));
+
+        let (after_conflict, rev_after) = repo
+            .get_preset_with_revision("Guarded", &PresetType::OpenAI)
+            .await
+            .unwrap()
+            .expect("preset preserved");
+        assert_eq!(rev_after, 2);
+        assert_eq!(
+            after_conflict.get::<f64>(&["temperature"]).unwrap(),
+            Some(1.2)
+        );
+
+        // Legacy callers passing None remain backward compatible.
+        let rev3 = repo
+            .save_preset_with_revision(
+                "Guarded",
+                &PresetType::OpenAI,
+                doc(r#"{"temperature":0.85}"#),
+                None,
+            )
+            .await
+            .expect("unconditional save with None");
+        assert_eq!(rev3, 3);
+    }
+
+    #[tokio::test]
+    async fn delete_and_recreate_preset_monotonic_revision_blocks_stale_aba_writes() {
+        // R3-04: Deleting a preset and recreating it with the same name must allocate a strictly
+        // greater revision (> deleted revision) so stale windows holding the pre-delete revision
+        // cannot pass CAS on the recreated preset.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open library");
+        let repo = SqlitePresetRepository::new(Arc::clone(&library));
+
+        let rev1 = repo
+            .save_preset_with_revision(
+                "AbaPreset",
+                &PresetType::OpenAI,
+                doc(r#"{"temperature":0.7,"marker":"original-v1"}"#),
+                Some(0),
+            )
+            .await
+            .expect("create original preset");
+        assert_eq!(rev1, 1);
+
+        repo.delete_preset("AbaPreset", &PresetType::OpenAI)
+            .await
+            .expect("delete preset");
+
+        let recreated_rev = repo
+            .save_preset_with_revision(
+                "AbaPreset",
+                &PresetType::OpenAI,
+                doc(r#"{"temperature":1.15,"marker":"recreated-v2"}"#),
+                Some(0),
+            )
+            .await
+            .expect("recreate preset with expected_revision=0");
+        assert!(
+            recreated_rev > rev1,
+            "recreated preset must receive strictly higher revision than {rev1}, got {recreated_rev}"
+        );
+
+        // Stale window holding rev1 from before deletion must be rejected with Conflict (409).
+        let aba_err = repo
+            .save_preset_with_revision(
+                "AbaPreset",
+                &PresetType::OpenAI,
+                doc(r#"{"temperature":0.1,"marker":"stale-aba-clobber"}"#),
+                Some(rev1),
+            )
+            .await
+            .expect_err("stale pre-delete revision must fail with Conflict");
+        assert!(matches!(aba_err, DomainError::Conflict(_)));
+
+        let (stored_doc, stored_rev) = repo
+            .get_preset_with_revision("AbaPreset", &PresetType::OpenAI)
+            .await
+            .unwrap()
+            .expect("recreated preset remains intact");
+        assert_eq!(stored_rev, recreated_rev);
+        assert_eq!(
+            stored_doc.get::<String>(&["marker"]).unwrap().as_deref(),
+            Some("recreated-v2")
+        );
+
+        // Upgraded-DB edge case: pre-watermark row at revision 4 deleted without watermark must
+        // raise watermark so recreation gets revision > 4 and blocks stale expected_revision=4.
+        library
+            .with_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM schema_meta WHERE key = ?1",
+                    [PRESETS_REVISION_WATERMARK_KEY],
+                )
+                .map_err(|e| map_sqlite_error("clear preset watermark", e))?;
+                tx.execute(
+                    "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+                     VALUES (?1, 'LegacyRev4', '{\"name\":\"LegacyRev4\"}', 'deadbeef', 4, 100)",
+                    [preset_type_db_key(&PresetType::OpenAI)],
+                )
+                .map_err(|e| map_sqlite_error("seed pre-watermark preset", e))?;
+                Ok(())
+            })
+            .unwrap();
+        repo.delete_preset("LegacyRev4", &PresetType::OpenAI)
+            .await
+            .expect("delete pre-watermark rev4 preset");
+        let rev_after_legacy = repo
+            .save_preset_with_revision(
+                "LegacyRev4",
+                &PresetType::OpenAI,
+                doc(r#"{"marker":"recreated-legacy"}"#),
+                Some(0),
+            )
+            .await
+            .expect("recreate LegacyRev4");
+        assert!(
+            rev_after_legacy > 4,
+            "recreated pre-watermark preset must exceed deleted rev 4, got {rev_after_legacy}"
+        );
+        assert!(matches!(
+            repo.save_preset_with_revision(
+                "LegacyRev4",
+                &PresetType::OpenAI,
+                doc(r#"{"marker":"stale-4"}"#),
+                Some(4),
+            )
+            .await,
+            Err(DomainError::Conflict(_))
+        ));
     }
 }

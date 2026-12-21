@@ -18,7 +18,6 @@
 | [数据目录](DataDirectorySelection.md) | 桌面目录选择与迁移 |
 | [原生模型 API](NativeApiFormats.md) | Responses、Claude、Gemini 等格式 |
 | [文本补全](TextCompletion.md) | 自建服务器与云服务的类型、路由、生成与出错呈现 |
-| [AI Horde](Horde.md) | 众包网络的文本生成、路由与轮询 |
 | [预设工具条目](PresetToolEntries.md) | 工具定义、调用与响应条目，`fields` 与工具清单 |
 | [iOS 策略](iOSPolicy.md) | 平台能力与分发设置 |
 | [角色身份](CharacterIdentityContract.md) | 角色、聊天目录、重命名与世界书绑定 |
@@ -31,5 +30,4 @@
 | [MCP](MCP.md) | 服务器、工具目录与模型调用 |
 | [向量 API](VectorApi.md) | 索引、embedding 与查询 |
 | [自有界面](FirstPartyUI.md) | React、TypeScript 与构建流程 |
-| [Web Host](WebHost.md) | 浏览器嵌入方（Tavern Studio）使用的宿主实现 |
 | [性能基线](PerfBaseline.md) | 前后端工作量的计量、基线与新增场景 |

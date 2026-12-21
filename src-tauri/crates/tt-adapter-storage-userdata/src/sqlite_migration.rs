@@ -25,6 +25,7 @@ use tt_adapter_storage_core::sqlite::schema::{
 };
 use tt_adapter_storage_core::sqlite::world_info_sql::{
     reconstruct_world_book_json_from_conn, upsert_world_book_from_json_in_tx,
+    upsert_world_book_from_json_with_revision_in_tx,
 };
 use tt_adapter_storage_core::sqlite::{
     SqliteLibrary, exec, map_sqlite_error, mark_migration_completed_in_tx, set_meta_in_tx,
@@ -573,6 +574,24 @@ pub fn upsert_world_info_in_tx(
     updated_at_ms: i64,
 ) -> Result<usize, DomainError> {
     upsert_world_book_from_json_in_tx(tx, name, raw_bytes, updated_at_ms)
+}
+
+/// Inserts or incrementally updates a world info document with optional optimistic locking
+/// (`expected_revision`) inside an active SQLite write transaction, returning `(entry_count, new_revision)`.
+pub fn upsert_world_info_with_revision_in_tx(
+    tx: &Transaction<'_>,
+    name: &str,
+    raw_bytes: &[u8],
+    updated_at_ms: i64,
+    expected_revision: Option<i64>,
+) -> Result<(usize, i64), DomainError> {
+    upsert_world_book_from_json_with_revision_in_tx(
+        tx,
+        name,
+        raw_bytes,
+        updated_at_ms,
+        expected_revision,
+    )
 }
 
 pub fn migrate_userdata_flat_data_in_tx(

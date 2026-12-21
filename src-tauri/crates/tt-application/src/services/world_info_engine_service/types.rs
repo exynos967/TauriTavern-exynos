@@ -12,10 +12,6 @@ use tt_domain::models::world_info::matcher::{GreenLightConfig, GreenLightScanCon
 use tt_domain::models::world_info::{WorldBookScope, WorldEntry};
 use tt_ports::repositories::vector_repository::LocalEmbeddingModel;
 
-/// Legacy reserved `tt_*` namespace name retained for IPC security boundary checks that reject
-/// external database requests targeting system-reserved namespaces.
-pub const WORLDINFO_GRAPH_NAMESPACE: &str = "tt_worldinfo_graph";
-
 /// Hard token cap for the L0 catalog injected into the frozen `StaticPrefix`.
 pub const L0_CATALOG_HARD_TOKEN_CAP: usize = 2_000;
 /// Above this entry count, L0 catalog aggregates by `(book, inclusion_group)` to stay within budget.

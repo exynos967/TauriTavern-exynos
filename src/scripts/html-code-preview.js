@@ -17,6 +17,9 @@ const RESTORE_ICON_CLASS = 'fa-down-left-and-up-right-to-center';
 const HTML_ROOT_PATTERN = /<\s*html[\s>]/i;
 const DOCTYPE_PATTERN = /<!doctype\b/i;
 const SCRIPT_PATTERN = /<\s*script\b/i;
+const STYLE_ELEMENT_PATTERN = /<\s*style(?:\s[^>]*)?>[\s\S]*?<\s*\/\s*style\s*>/gi;
+const STYLED_HTML_BLOCK_PATTERN = /<\s*(?:div|section|article|main|table|header|footer|nav|aside|body|svg|form|details|fieldset|figure)(?=[\s/>])/i;
+const NON_PREVIEW_CODE_LANGUAGE_PATTERN = /\blanguage-(?:css|scss|sass|less|txt|text|plaintext)\b/i;
 /** @type {WeakMap<HTMLElement, PreviewExpansionState>} */
 const previewExpansionStates = new WeakMap();
 /** @type {HTMLElement | null} */
@@ -33,18 +36,34 @@ let activeExpandedPreview = null;
  */
 
 /**
+ * Returns true if the snippet pairs a complete `<style>...</style>` block with
+ * HTML layout elements outside the style body (common in community status cards).
+ * @param {string} sourceCode
+ * @returns {boolean}
+ */
+function hasStyledHtmlCardSnippet(sourceCode) {
+    STYLE_ELEMENT_PATTERN.lastIndex = 0;
+    if (!STYLE_ELEMENT_PATTERN.test(sourceCode)) {
+        return false;
+    }
+    const outsideStyle = sourceCode.replace(STYLE_ELEMENT_PATTERN, '');
+    return STYLED_HTML_BLOCK_PATTERN.test(outsideStyle);
+}
+
+/**
  * Returns true if the snippet should be rendered as an interactive frontend preview.
  * @param {string} sourceCode
  * @returns {boolean}
  */
-function isInteractiveHtmlSnippet(sourceCode) {
+export function isInteractiveHtmlSnippet(sourceCode) {
     if (!sourceCode || typeof sourceCode !== 'string') {
         return false;
     }
 
     return HTML_ROOT_PATTERN.test(sourceCode)
         || DOCTYPE_PATTERN.test(sourceCode)
-        || SCRIPT_PATTERN.test(sourceCode);
+        || SCRIPT_PATTERN.test(sourceCode)
+        || hasStyledHtmlCardSnippet(sourceCode);
 }
 
 /**
@@ -768,6 +787,9 @@ export function createHtmlCodePreviewParticipant({
             for (const codeBlock of content.querySelectorAll('pre code')) {
                 const preBlock = codeBlock.parentElement;
                 if (!(preBlock instanceof HTMLElement) || !preBlock.matches('pre')) {
+                    continue;
+                }
+                if (NON_PREVIEW_CODE_LANGUAGE_PATTERN.test(codeBlock.className)) {
                     continue;
                 }
                 if (!isInteractiveHtmlSnippet(codeBlock.textContent ?? '')) {

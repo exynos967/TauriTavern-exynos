@@ -163,9 +163,11 @@ fn parse_leading_digits(value: &str) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::{
-        normalize_openai_reasoning_effort, should_forward_openai_reasoning_effort,
-        supports_openai_xhigh_reasoning_effort,
+        normalize_openai_reasoning_effort, prepare_openai_reasoning_request,
+        should_forward_openai_reasoning_effort, supports_openai_xhigh_reasoning_effort,
     };
 
     #[test]
@@ -231,5 +233,75 @@ mod tests {
                 "{model} should preserve xhigh below max"
             );
         }
+    }
+
+    #[test]
+    fn prepare_openai_reasoning_request_strips_or_keeps_sampling_by_model_none_support() {
+        for requested in ["none", "min"] {
+            let mut payload = json!({
+                "model": "gpt-6.3-astra",
+                "reasoning_effort": requested,
+                "temperature": 0.7,
+                "top_p": 0.9,
+            })
+            .as_object()
+            .cloned()
+            .expect("payload must be object");
+
+            prepare_openai_reasoning_request(&mut payload);
+
+            assert_eq!(
+                payload.get("reasoning_effort").and_then(Value::as_str),
+                Some("low"),
+                "gpt-6.3-astra must map {requested} to low"
+            );
+            assert!(
+                payload.get("temperature").is_none(),
+                "gpt-6.3-astra must strip temperature on {requested}"
+            );
+            assert!(
+                payload.get("top_p").is_none(),
+                "gpt-6.3-astra must strip top_p on {requested}"
+            );
+        }
+
+        let mut sol_none = json!({
+            "model": "gpt-6-sol",
+            "reasoning_effort": "none",
+            "temperature": 0.7,
+            "top_p": 0.9,
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        prepare_openai_reasoning_request(&mut sol_none);
+        assert_eq!(
+            sol_none.get("reasoning_effort").and_then(Value::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            sol_none.get("temperature").and_then(Value::as_f64),
+            Some(0.7)
+        );
+        assert_eq!(sol_none.get("top_p").and_then(Value::as_f64), Some(0.9));
+
+        let mut sol_low = json!({
+            "model": "gpt-6-sol",
+            "reasoning_effort": "low",
+            "temperature": 0.7,
+            "top_p": 0.9,
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        prepare_openai_reasoning_request(&mut sol_low);
+        assert_eq!(
+            sol_low.get("reasoning_effort").and_then(Value::as_str),
+            Some("low")
+        );
+        assert!(sol_low.get("temperature").is_none());
+        assert!(sol_low.get("top_p").is_none());
     }
 }

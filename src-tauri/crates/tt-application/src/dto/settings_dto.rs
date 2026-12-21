@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tt_domain::models::settings::{
@@ -158,6 +160,8 @@ pub struct SillyTavernSettingsResponseDto {
     pub context: Vec<Box<RawValue>>,
     pub sysprompt: Vec<Box<RawValue>>,
     pub reasoning: Vec<Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preset_revisions: BTreeMap<String, BTreeMap<String, i64>>,
     pub enable_extensions: bool,
     pub enable_extensions_auto_update: bool,
     pub enable_accounts: bool,

@@ -1,10 +1,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::dto::world_info_dto::WorldInfoJsonDto;
+use crate::dto::world_info_dto::{WorldInfoCommitResultDto, WorldInfoJsonDto};
 use crate::errors::ApplicationError;
 use tt_contracts::byte_commit::CommitBegin;
 use tt_domain::models::world_info::{sanitize_world_info_import_name, sanitize_world_info_name};
+use tt_ports::byte_reader::{ByteReader, VecByteReader};
 use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
 pub struct WorldInfoService {
@@ -36,6 +37,23 @@ impl WorldInfoService {
         Ok(WorldInfoJsonDto { bytes })
     }
 
+    pub async fn open_world_info_json(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Box<dyn ByteReader>, i64)>, ApplicationError> {
+        let opened = self
+            .world_info_repository
+            .read_world_info_json_with_revision(name)
+            .await?;
+
+        Ok(opened.map(|(bytes, revision)| {
+            (
+                Box::new(VecByteReader::new(bytes)) as Box<dyn ByteReader>,
+                revision,
+            )
+        }))
+    }
+
     pub fn normalize_world_info_name(
         &self,
         name: &str,
@@ -57,7 +75,17 @@ impl WorldInfoService {
     }
 
     pub async fn begin_commit(&self) -> Result<CommitBegin, ApplicationError> {
-        Ok(self.world_info_repository.begin_commit().await?)
+        self.begin_commit_with_expected_revision(None).await
+    }
+
+    pub async fn begin_commit_with_expected_revision(
+        &self,
+        expected_revision: Option<i64>,
+    ) -> Result<CommitBegin, ApplicationError> {
+        Ok(self
+            .world_info_repository
+            .begin_commit_with_expected_revision(expected_revision)
+            .await?)
     }
 
     pub async fn append_commit(
@@ -77,10 +105,21 @@ impl WorldInfoService {
         session_id: &str,
         expected_size: u64,
     ) -> Result<(), ApplicationError> {
-        self.world_info_repository
-            .finish_commit(session_id, expected_size)
+        self.finish_commit_with_revision(session_id, expected_size)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn finish_commit_with_revision(
+        &self,
+        session_id: &str,
+        expected_size: u64,
+    ) -> Result<WorldInfoCommitResultDto, ApplicationError> {
+        let revision = self
+            .world_info_repository
+            .finish_commit_with_revision(session_id, expected_size)
             .await?;
-        Ok(())
+        Ok(WorldInfoCommitResultDto { revision })
     }
 
     pub async fn abort_commit(&self, session_id: &str) -> Result<(), ApplicationError> {
@@ -88,7 +127,17 @@ impl WorldInfoService {
     }
 
     pub async fn delete_world_info(&self, name: &str) -> Result<(), ApplicationError> {
-        self.world_info_repository.delete_world_info(name).await?;
+        self.delete_world_info_with_revision(name, None).await
+    }
+
+    pub async fn delete_world_info_with_revision(
+        &self,
+        name: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<(), ApplicationError> {
+        self.world_info_repository
+            .delete_world_info_with_revision(name, expected_revision)
+            .await?;
         Ok(())
     }
 

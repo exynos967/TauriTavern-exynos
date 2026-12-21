@@ -226,19 +226,19 @@ export function sanitizeToastRequest(raw) {
     return { level, message, title, options: safeOptions };
 }
 
-/** @param {unknown} rawReq @param {((req: import('./sandbox-host-controller.js').TavernHelperToastRequest) => void) | undefined} [onToast] */
+/** @param {unknown} rawReq @param {((req: import('./sandbox-host-controller.js').TavernHelperToastRequest) => unknown) | undefined} [onToast] @returns {unknown} */
 export function dispatchHostToast(rawReq, onToast) {
     const safeReq = sanitizeToastRequest(rawReq);
-    if (typeof onToast === 'function') { onToast(safeReq); return; }
+    if (typeof onToast === 'function') return onToast(safeReq);
     const hostToastr = /** @type {any} */ (globalThis.window)?.toastr;
-    if (!hostToastr) return;
+    if (!hostToastr) return undefined;
     const msg = safeReq.message ?? '', title = safeReq.title ?? '', opts = safeReq.options ?? { escapeHtml: true };
     switch (safeReq.level) {
-        case 'clear': if (typeof hostToastr.clear === 'function') hostToastr.clear(); return;
-        case 'success': if (typeof hostToastr.success === 'function') hostToastr.success(msg, title, opts); return;
-        case 'warning': if (typeof hostToastr.warning === 'function') hostToastr.warning(msg, title, opts); return;
-        case 'error': if (typeof hostToastr.error === 'function') hostToastr.error(msg, title, opts); return;
-        default: if (typeof hostToastr.info === 'function') hostToastr.info(msg, title, opts);
+        case 'clear': return typeof hostToastr.clear === 'function' ? hostToastr.clear() : undefined;
+        case 'success': return typeof hostToastr.success === 'function' ? hostToastr.success(msg, title, opts) : undefined;
+        case 'warning': return typeof hostToastr.warning === 'function' ? hostToastr.warning(msg, title, opts) : undefined;
+        case 'error': return typeof hostToastr.error === 'function' ? hostToastr.error(msg, title, opts) : undefined;
+        default: return typeof hostToastr.info === 'function' ? hostToastr.info(msg, title, opts) : undefined;
     }
 }
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use serde_json::value::RawValue;
 use tt_contracts::byte_commit::CommitBegin;
@@ -25,6 +27,26 @@ impl SettingsAggregateSignature {
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
+}
+
+/// Point-in-time consistent snapshot of all SQLite-backed preset collections (merged with
+/// any unmigrated legacy flat preset files) together with their matching authoritative
+/// optimistic-locking `preset_revisions`.
+#[derive(Debug, Default)]
+pub struct PresetsSettingsSnapshot {
+    pub koboldai_settings: Vec<String>,
+    pub koboldai_setting_names: Vec<String>,
+    pub novelai_settings: Vec<String>,
+    pub novelai_setting_names: Vec<String>,
+    pub openai_settings: Vec<String>,
+    pub openai_setting_names: Vec<String>,
+    pub textgen_settings: Vec<String>,
+    pub textgen_setting_names: Vec<String>,
+    pub instruct_presets: Vec<Box<RawValue>>,
+    pub context_presets: Vec<Box<RawValue>>,
+    pub sysprompt_presets: Vec<Box<RawValue>>,
+    pub reasoning_presets: Vec<Box<RawValue>>,
+    pub preset_revisions: BTreeMap<String, BTreeMap<String, i64>>,
 }
 
 #[async_trait]
@@ -84,6 +106,19 @@ pub trait SettingsRepository: Send + Sync {
     async fn get_novelai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError>;
     async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError>;
     async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError>;
+
+    /// Authoritative optimistic-locking revisions for presets grouped by canonical API ID
+    /// (`PresetType::to_api_id()`) and preset name (`0` for unmigrated legacy flat files).
+    async fn get_preset_revisions(
+        &self,
+    ) -> Result<BTreeMap<String, BTreeMap<String, i64>>, DomainError> {
+        Ok(BTreeMap::new())
+    }
+
+    /// Reads all preset payloads together with their authoritative `preset_revisions` from a
+    /// single consistent snapshot so preset bodies and revisions can never diverge across
+    /// concurrent writes.
+    async fn get_presets_snapshot(&self) -> Result<PresetsSettingsSnapshot, DomainError>;
 
     async fn get_world_names(&self) -> Result<Vec<String>, DomainError>;
 

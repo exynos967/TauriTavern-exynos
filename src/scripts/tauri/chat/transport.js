@@ -5,7 +5,11 @@ import {
     hasCharacterAvatarIdentity,
 } from '../../../tauri/main/services/characters/character-identity.js';
 import { createByteStreamService } from '../../../tauri/main/services/files/byte-stream-service.js';
-import { commitChatMetadata, commitChatPayload } from './commit.js';
+import {
+    attachPayloadRevision,
+    commitChatMetadata,
+    commitChatPayload,
+} from './commit.js';
 import { jsonlStreamToPayload } from './jsonl.js';
 import { loadColdChatPayload } from './cold-swipes.js';
 
@@ -34,7 +38,7 @@ export function resolveCharacterDirectoryId(characterName, avatarUrl) {
     return String(characterName || '').trim();
 }
 
-function characterTarget({ characterName, avatarUrl, fileName }) {
+export function buildCharacterChatTarget({ characterName, avatarUrl, fileName }) {
     const characterId = resolveCharacterDirectoryId(characterName, avatarUrl);
     const normalizedFile = normalizeChatFileName(fileName);
     if (!characterId || !normalizedFile.trim()) {
@@ -43,7 +47,7 @@ function characterTarget({ characterName, avatarUrl, fileName }) {
     return { kind: 'character', characterId, fileName: normalizedFile };
 }
 
-function groupTarget(id) {
+export function buildGroupChatTarget(id) {
     const chatId = normalizeChatFileName(id);
     if (!chatId.trim()) {
         throw new Error('Invalid group chat target');
@@ -52,32 +56,71 @@ function groupTarget(id) {
 }
 
 async function loadChatPayload(target, allowNotFound) {
-    const rid = await invoke('open_chat_payload_jsonl', { target, allowNotFound });
-    return rid === null ? [] : jsonlStreamToPayload(createByteStream(rid));
+    const opened = await invoke('open_chat_payload_jsonl', { target, allowNotFound });
+    if (opened === null || opened === undefined) {
+        const payload = [];
+        attachPayloadRevision(payload, target, 0);
+        return payload;
+    }
+    const rid = typeof opened === 'object' ? opened.readerId : opened;
+    const revision = typeof opened === 'object' && Number.isSafeInteger(opened.revision) && opened.revision >= 0
+        ? opened.revision
+        : undefined;
+    const payload = await jsonlStreamToPayload(createByteStream(rid));
+    attachPayloadRevision(payload, target, revision);
+    return payload;
 }
 
 export async function loadCharacterChatPayload({ characterName, avatarUrl, fileName, allowNotFound = false, coldSwipes = false }) {
-    const target = characterTarget({ characterName, avatarUrl, fileName });
+    const target = buildCharacterChatTarget({ characterName, avatarUrl, fileName });
     return coldSwipes ? loadColdChatPayload(target, allowNotFound) : loadChatPayload(target, allowNotFound);
 }
 
-export async function saveCharacterChatPayload({ characterName, avatarUrl, fileName, payload, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION }) {
-    return await commitChatPayload({ target: characterTarget({ characterName, avatarUrl, fileName }), payload, force, commitReason });
+export async function saveCharacterChatPayload({ characterName, avatarUrl, fileName, payload, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION, expectedRevision = undefined, useActiveSessionRevision = true, revisionSession = undefined }) {
+    return await commitChatPayload({
+        target: buildCharacterChatTarget({ characterName, avatarUrl, fileName }),
+        payload,
+        force,
+        commitReason,
+        expectedRevision,
+        useActiveSessionRevision,
+        revisionSession,
+    });
 }
 
-export async function saveCharacterChatMetadata({ characterName, avatarUrl, fileName, chatMetadata }) {
-    return await commitChatMetadata({ target: characterTarget({ characterName, avatarUrl, fileName }), chatMetadata });
+export async function saveCharacterChatMetadata({ characterName, avatarUrl, fileName, chatMetadata, expectedRevision = undefined, useActiveSessionRevision = true, revisionSession = undefined }) {
+    return await commitChatMetadata({
+        target: buildCharacterChatTarget({ characterName, avatarUrl, fileName }),
+        chatMetadata,
+        expectedRevision,
+        useActiveSessionRevision,
+        revisionSession,
+    });
 }
 
 export async function loadGroupChatPayload({ id, allowNotFound = false, coldSwipes = false }) {
-    const target = groupTarget(id);
+    const target = buildGroupChatTarget(id);
     return coldSwipes ? loadColdChatPayload(target, allowNotFound) : loadChatPayload(target, allowNotFound);
 }
 
-export async function saveGroupChatPayload({ id, payload, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION }) {
-    return await commitChatPayload({ target: groupTarget(id), payload, force, commitReason });
+export async function saveGroupChatPayload({ id, payload, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION, expectedRevision = undefined, useActiveSessionRevision = true, revisionSession = undefined }) {
+    return await commitChatPayload({
+        target: buildGroupChatTarget(id),
+        payload,
+        force,
+        commitReason,
+        expectedRevision,
+        useActiveSessionRevision,
+        revisionSession,
+    });
 }
 
-export async function saveGroupChatMetadata({ id, chatMetadata }) {
-    return await commitChatMetadata({ target: groupTarget(id), chatMetadata });
+export async function saveGroupChatMetadata({ id, chatMetadata, expectedRevision = undefined, useActiveSessionRevision = true, revisionSession = undefined }) {
+    return await commitChatMetadata({
+        target: buildGroupChatTarget(id),
+        chatMetadata,
+        expectedRevision,
+        useActiveSessionRevision,
+        revisionSession,
+    });
 }

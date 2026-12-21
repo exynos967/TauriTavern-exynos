@@ -374,10 +374,10 @@ test('P1-R3-11: generate & triggerSlash broadcast authoritative committedScopes 
     assert.equal('revision' in mirrorEvents[0], false, 'must never fabricate fake local JS revision counter');
 });
 
-test('P1-R4-08 & P1-R4-04: triggerSlash replays settingsRevisionTransitions [A->B, B->C] in order and variable IPC emits camelCase-only DTOs', async () => {
+test('P1-R4-08: triggerSlash replays chained settingsRevisionTransitions [A->B, B->C] in order', async () => {
     let trackedHash = 'hash-A';
     const transitionLog = [];
-    const { api, invocations } = createTavernHelperHarness((cmd, args) => {
+    const { api } = createTavernHelperHarness((cmd, args) => {
         if (cmd === 'tavern_helper_handle' && args.request.action === 'trigger_slash') {
             return {
                 pipe: 'done',
@@ -403,9 +403,6 @@ test('P1-R4-08 & P1-R4-04: triggerSlash replays settingsRevisionTransitions [A->
                 ],
             };
         }
-        if (cmd === 'tavern_helper_handle') {
-            return { scope: args.request.option?.scope ?? 'chat', scopeKey: 'script:["character","Hero","S1"]', revision: 1, variables: {} };
-        }
         throw new Error(`unexpected command: ${cmd}`);
     });
 
@@ -420,8 +417,16 @@ test('P1-R4-08 & P1-R4-04: triggerSlash replays settingsRevisionTransitions [A->
     assert.equal(transitionLog.length, 2);
     assert.equal(transitionLog[0].reconciledGlobals, null);
     assert.deepEqual(transitionLog[1].reconciledGlobals, { step: 'C' });
+});
 
-    // P1-R4-04: API variable IPC normalizes mixed snake_case/camelCase options to canonical camelCase-only DTOs
+test('P1-R4-04: variable IPC normalizes mixed snake_case/camelCase options to canonical camelCase-only DTOs', async () => {
+    const { api, invocations } = createTavernHelperHarness((cmd, args) => {
+        if (cmd === 'tavern_helper_handle') {
+            return { scope: args.request.option?.scope ?? 'chat', scopeKey: 'script:["character","Hero","S1"]', revision: 1, variables: {} };
+        }
+        throw new Error(`unexpected command: ${cmd}`);
+    });
+
     const mixedOpt = {
         type: 'script',
         script_scope_kind: 'character',
@@ -438,7 +443,7 @@ test('P1-R4-08 & P1-R4-04: triggerSlash replays settingsRevisionTransitions [A->
     await api.tavernHelper.insertVariables({}, { x: 3 }, mixedOpt);
     await api.tavernHelper.deleteVariable({}, 'x', mixedOpt);
 
-    const varReqs = invocations.slice(1).map((i) => i.args.request.option);
+    const varReqs = invocations.map((i) => i.args.request.option);
     assert.equal(varReqs.length, 5);
     for (const opt of varReqs) {
         assert.deepEqual(opt, {

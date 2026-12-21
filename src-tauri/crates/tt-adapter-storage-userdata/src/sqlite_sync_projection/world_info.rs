@@ -5,7 +5,10 @@ use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Transaction, params}
 use tt_adapter_storage_core::sqlite::world_info_sql::{
     list_world_books_meta_conn, read_world_book_meta, read_world_entries_for_book,
 };
-use tt_adapter_storage_core::sqlite::{exec, map_sqlite_error, query_optional};
+use tt_adapter_storage_core::sqlite::{
+    WORLD_BOOKS_REVISION_WATERMARK_KEY, exec, map_sqlite_error, query_optional,
+    raise_revision_watermark_in_tx,
+};
 use tt_domain::errors::DomainError;
 use tt_domain::models::world_info::codec::serialize_world_book_json;
 use tt_domain::models::world_info::distill::build_l1_card;
@@ -414,6 +417,15 @@ pub(super) fn apply_world_info_delete_in_tx(
     tx: &Transaction<'_>,
     name: &str,
 ) -> Result<(), DomainError> {
+    if let Some(existing_revision) = query_optional(
+        tx,
+        "SELECT revision FROM world_books WHERE name = ?1",
+        [name],
+        |row| row.get::<_, i64>(0),
+        "Read sync world_book revision before delete",
+    )? {
+        raise_revision_watermark_in_tx(tx, WORLD_BOOKS_REVISION_WATERMARK_KEY, existing_revision)?;
+    }
     exec(
         tx,
         "DELETE FROM world_books WHERE name = ?1",

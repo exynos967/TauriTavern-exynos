@@ -1,5 +1,10 @@
 import { invoke } from '../../../tauri-bridge.js';
 import { createByteStreamService } from '../../../tauri/main/services/files/byte-stream-service.js';
+import {
+    acceptPendingPayloadRevision,
+    attachPayloadRevision,
+    discardPayloadRevision,
+} from './commit.js';
 import { jsonlStreamToPayload } from './jsonl.js';
 
 const { createByteStream } = createByteStreamService({ invoke });
@@ -29,23 +34,32 @@ export function releaseCurrentSwipeSource() {
     closeSource(previous);
 }
 
-export function acceptColdChatPayload(payload) {
+export function acceptColdChatPayload(payload, target = undefined) {
     const next = pendingSources.get(payload);
     pendingSources.delete(payload);
     const previous = currentSource;
     currentSource = next;
     if (previous !== next) closeSource(previous);
+    acceptPendingPayloadRevision(payload, target);
 }
 
 export function discardColdChatPayload(payload) {
     const source = pendingSources.get(payload);
     pendingSources.delete(payload);
     closeSource(source);
+    discardPayloadRevision(payload);
 }
 
 export async function loadColdChatPayload(target, allowNotFound) {
     const opened = await invoke('open_cold_chat', { target, allowNotFound });
-    if (!opened) return [];
+    if (!opened) {
+        const payload = [];
+        attachPayloadRevision(payload, target, 0);
+        return payload;
+    }
+    const revision = Number.isSafeInteger(opened.revision) && opened.revision >= 0
+        ? opened.revision
+        : undefined;
     try {
         const payload = await jsonlStreamToPayload(createByteStream(opened.readerId));
         if (payload.some((record, index) => index > 0 && record.tt_swipe_cold)) {
@@ -53,6 +67,7 @@ export async function loadColdChatPayload(target, allowNotFound) {
         } else {
             closeSource(opened.sourceId);
         }
+        attachPayloadRevision(payload, target, revision);
         return payload;
     } catch (error) {
         closeSource(opened.sourceId);

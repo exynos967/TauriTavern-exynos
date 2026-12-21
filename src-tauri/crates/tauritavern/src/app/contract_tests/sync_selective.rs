@@ -9,7 +9,9 @@ use tt_adapter_storage_core::sqlite::migration::{
 use tt_adapter_storage_core::sqlite::rusqlite::params;
 use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
 use tt_adapter_storage_userdata::SqliteSyncProjection;
-use tt_adapter_sync::sync::lan::server::spawn_lan_sync_server_with_projection;
+use tt_adapter_sync::sync::lan::server::{
+    LanSyncServerHandle, spawn_lan_sync_server_with_projection,
+};
 use tt_adapter_sync::{
     InfrastructureSyncJobExecutor, LanPeerDiscovery, LanPeerStore, TtSyncRuntime,
 };
@@ -75,18 +77,107 @@ struct SqliteTestDatabaseAccess {
 
 #[async_trait]
 impl DatabaseFileAccess for SqliteTestDatabaseAccess {
-    async fn prepare_sync(&self, receiving: bool) -> Result<DatabaseMaintenanceGuard, DomainError> {
+    async fn prepare_sync(
+        &self,
+        _receiving: bool,
+    ) -> Result<DatabaseMaintenanceGuard, DomainError> {
         match &self.library {
             Some(library) => {
-                let guard = library
-                    .try_prepare_maintenance_async(receiving, true)
-                    .await?;
+                // Match production `composition/services/mod.rs`: selective Sync reads/mutates
+                // SQLite through `SqliteSyncProjection` without tearing down live connections.
+                let guard = library.try_acquire_maintenance_lock()?;
                 Ok(DatabaseMaintenanceGuard::new(vec![guard]))
             }
             None => Ok(DatabaseMaintenanceGuard::new(vec![
                 Arc::new(tokio::sync::RwLock::new(())).write_owned().await,
             ])),
         }
+    }
+}
+
+struct PairedTtSyncServer {
+    handle: LanSyncServerHandle,
+    server_device_id: DeviceId,
+}
+
+async fn spawn_paired_tt_sync_server(
+    server_root: &Path,
+    server_name: &str,
+    events: Arc<dyn SyncHostEvents>,
+    clients: &[(&Arc<TtSyncRuntime>, &str)],
+) -> PairedTtSyncServer {
+    let server_store = LanPeerStore::new(server_root.join("default-user"), HostPlatform::Windows);
+    let server_id = server_store
+        .load_or_create_identity()
+        .await
+        .expect("server id");
+
+    for (client_runtime, client_name) in clients {
+        let client_id = client_runtime
+            .store
+            .load_or_create_identity()
+            .await
+            .expect("client id");
+        let pubkey = URL_SAFE_NO_PAD
+            .decode(ttsync_core::crypto::device_pubkey_b64url(&client_id.ed25519_seed).unwrap())
+            .unwrap();
+        server_store
+            .upsert_paired_device(LanSyncPairedDevice {
+                platform: None,
+                grant: PeerGrant {
+                    device_id: client_id.device_id,
+                    device_name: (*client_name).to_string(),
+                    public_key: pubkey,
+                    permissions: Permissions {
+                        read: true,
+                        write: true,
+                        mirror_delete: true,
+                    },
+                    paired_at_ms: 1,
+                    last_sync_ms: None,
+                },
+                base_url: "https://127.0.0.1:1".to_string(),
+                spki_sha256: "client".to_string(),
+            })
+            .await
+            .expect("register client on server");
+    }
+
+    let handle = spawn_lan_sync_server_with_projection(
+        "127.0.0.1:0".parse().unwrap(),
+        server_root.to_path_buf(),
+        server_store,
+        Arc::new(NoopLanInbound),
+        events,
+        Arc::new(SqliteTestDatabaseAccess { library: None }),
+        None,
+    )
+    .await
+    .expect("spawn TT-Sync transfer server");
+
+    let paired_server = TtSyncPairedServer {
+        server_device_id: server_id.device_id.clone(),
+        server_device_name: server_name.to_string(),
+        base_url: format!("https://127.0.0.1:{}", handle.addr.port()),
+        spki_sha256: handle.spki_sha256.clone(),
+        permissions: Permissions {
+            read: true,
+            write: true,
+            mirror_delete: true,
+        },
+        paired_at_ms: 1,
+        last_sync_ms: None,
+    };
+    for (client_runtime, _) in clients {
+        client_runtime
+            .upsert_paired_server(paired_server.clone())
+            .await
+            .expect("pair client with TT-Sync server");
+    }
+
+    PairedTtSyncServer {
+        handle,
+        server_device_id: server_id.device_id,
     }
 }
 
@@ -282,76 +373,17 @@ async fn tt_sync_selective_chats_transfers_chats_without_secrets_and_preserves_r
 
     let (exec_a, _, tt_a) = make_executor(&device_a_root, Arc::clone(&lib_a), events.clone());
     let (exec_b, _, tt_b) = make_executor(&device_b_root, Arc::clone(&lib_b), events.clone());
-    let id_a = tt_a.store.load_or_create_identity().await.expect("id A");
-    let id_b = tt_b.store.load_or_create_identity().await.expect("id B");
+    let epoch_a_before = lib_a.reopen_epoch();
+    let epoch_b_before = lib_b.reopen_epoch();
 
     // Start a real TT-Sync v2 transfer server backed by `server_root` (no SQLite projection on server).
-    let server_store = LanPeerStore::new(server_root.join("default-user"), HostPlatform::Windows);
-    let server_id = server_store
-        .load_or_create_identity()
-        .await
-        .expect("server id");
-    for (dev_id, seed, name) in [
-        (&id_a.device_id, &id_a.ed25519_seed, "Device A"),
-        (&id_b.device_id, &id_b.ed25519_seed, "Device B"),
-    ] {
-        let pubkey = URL_SAFE_NO_PAD
-            .decode(ttsync_core::crypto::device_pubkey_b64url(seed).unwrap())
-            .unwrap();
-        server_store
-            .upsert_paired_device(LanSyncPairedDevice {
-                platform: None,
-                grant: PeerGrant {
-                    device_id: dev_id.clone(),
-                    device_name: name.to_string(),
-                    public_key: pubkey,
-                    permissions: Permissions {
-                        read: true,
-                        write: true,
-                        mirror_delete: true,
-                    },
-                    paired_at_ms: 1,
-                    last_sync_ms: None,
-                },
-                base_url: "https://127.0.0.1:1".to_string(),
-                spki_sha256: "client".to_string(),
-            })
-            .await
-            .expect("register client on server");
-    }
-
-    let server_handle = spawn_lan_sync_server_with_projection(
-        "127.0.0.1:0".parse().unwrap(),
-        server_root.clone(),
-        server_store,
-        Arc::new(NoopLanInbound),
+    let paired_server = spawn_paired_tt_sync_server(
+        &server_root,
+        "Test TT-Sync",
         events.clone(),
-        Arc::new(SqliteTestDatabaseAccess { library: None }),
-        None,
+        &[(&tt_a, "Device A"), (&tt_b, "Device B")],
     )
-    .await
-    .expect("spawn TT-Sync transfer server");
-
-    let base_url = format!("https://127.0.0.1:{}", server_handle.addr.port());
-    let paired_server = TtSyncPairedServer {
-        server_device_id: server_id.device_id.clone(),
-        server_device_name: "Test TT-Sync".to_string(),
-        base_url,
-        spki_sha256: server_handle.spki_sha256.clone(),
-        permissions: Permissions {
-            read: true,
-            write: true,
-            mirror_delete: true,
-        },
-        paired_at_ms: 1,
-        last_sync_ms: None,
-    };
-    tt_a.upsert_paired_server(paired_server.clone())
-        .await
-        .expect("pair A");
-    tt_b.upsert_paired_server(paired_server)
-        .await
-        .expect("pair B");
+    .await;
 
     let chats_only = DatasetSelection::new(
         DATASET_POLICY_VERSION,
@@ -363,7 +395,7 @@ async fn tt_sync_selective_chats_transfers_chats_without_secrets_and_preserves_r
         .execute(SyncJob {
             id: "tt-push-chats".to_string(),
             endpoint: SyncEndpointRef::RemoteServer {
-                server_device_id: server_id.device_id.clone(),
+                server_device_id: paired_server.server_device_id.clone(),
             },
             intent: SyncIntent::ReplicateLocalToRemote,
             execution: SyncExecutionKind::DirectPush,
@@ -404,7 +436,7 @@ async fn tt_sync_selective_chats_transfers_chats_without_secrets_and_preserves_r
         .execute(SyncJob {
             id: "tt-pull-chats".to_string(),
             endpoint: SyncEndpointRef::RemoteServer {
-                server_device_id: server_id.device_id.clone(),
+                server_device_id: paired_server.server_device_id,
             },
             intent: SyncIntent::PullToLocal,
             execution: SyncExecutionKind::Pull,
@@ -424,6 +456,16 @@ async fn tt_sync_selective_chats_transfers_chats_without_secrets_and_preserves_r
         pull_report.outcome,
         SyncJobOutcome::Completed { ref summary } if summary.files_total == 2
     ));
+    assert_eq!(
+        lib_a.reopen_epoch(),
+        epoch_a_before,
+        "push sync must keep Device A SQLite connections open"
+    );
+    assert_eq!(
+        lib_b.reopen_epoch(),
+        epoch_b_before,
+        "pull sync must keep Device B SQLite connections open"
+    );
 
     // Verify Device B received chats + KV into SQLite while keeping local settings & secrets intact.
     let b_state = read_node_state(&lib_b);
@@ -452,7 +494,7 @@ async fn tt_sync_selective_chats_transfers_chats_without_secrets_and_preserves_r
         "SQLite sync commit must not leave flat shadow chat files on disk"
     );
 
-    server_handle.shutdown();
+    paired_server.handle.shutdown();
 }
 
 #[tokio::test]
@@ -557,6 +599,8 @@ async fn lan_sync_selective_chats_and_independent_settings_preserve_secrets_and_
         .expect("pair A on B");
 
     // 1. Peer B pulls ONLY `chat.character.history` from Peer A over LAN Sync.
+    let epoch_a_before = lib_a.reopen_epoch();
+    let epoch_b_before = lib_b.reopen_epoch();
     let report = exec_b
         .execute(SyncJob {
             id: "lan-pull-chats".to_string(),
@@ -584,6 +628,8 @@ async fn lan_sync_selective_chats_and_independent_settings_preserve_secrets_and_
         report.outcome,
         SyncJobOutcome::Completed { ref summary } if summary.files_total == 2
     ));
+    assert_eq!(lib_a.reopen_epoch(), epoch_a_before);
+    assert_eq!(lib_b.reopen_epoch(), epoch_b_before);
 
     let b_state = read_node_state(&lib_b);
     assert_eq!(b_state.core, r#"{"marker":"PeerB-core"}"#);
@@ -959,72 +1005,15 @@ async fn sync_job_coordinator_reconcile_preserves_retained_legacy_unverified_fil
 
     let (exec_a, _, tt_a) = make_executor(&device_a_root, Arc::clone(&lib_a), events.clone());
     let (exec_b, _, tt_b) = make_executor(&device_b_root, Arc::clone(&lib_b), events.clone());
-    let id_a = tt_a.store.load_or_create_identity().await.expect("id A");
-    let id_b = tt_b.store.load_or_create_identity().await.expect("id B");
+    let epoch_b_before = lib_b.reopen_epoch();
 
-    let server_store = LanPeerStore::new(server_root.join("default-user"), HostPlatform::Windows);
-    let server_id = server_store
-        .load_or_create_identity()
-        .await
-        .expect("server id");
-    for (dev_id, seed, name) in [
-        (&id_a.device_id, &id_a.ed25519_seed, "Device A"),
-        (&id_b.device_id, &id_b.ed25519_seed, "Device B"),
-    ] {
-        let pubkey = URL_SAFE_NO_PAD
-            .decode(ttsync_core::crypto::device_pubkey_b64url(seed).unwrap())
-            .unwrap();
-        server_store
-            .upsert_paired_device(LanSyncPairedDevice {
-                platform: None,
-                grant: PeerGrant {
-                    device_id: dev_id.clone(),
-                    device_name: name.to_string(),
-                    public_key: pubkey,
-                    permissions: Permissions {
-                        read: true,
-                        write: true,
-                        mirror_delete: true,
-                    },
-                    paired_at_ms: 1,
-                    last_sync_ms: None,
-                },
-                base_url: "https://127.0.0.1:1".to_string(),
-                spki_sha256: "client".to_string(),
-            })
-            .await
-            .unwrap();
-    }
-
-    let server_handle = spawn_lan_sync_server_with_projection(
-        "127.0.0.1:0".parse().unwrap(),
-        server_root.clone(),
-        server_store,
-        Arc::new(NoopLanInbound),
+    let paired_server = spawn_paired_tt_sync_server(
+        &server_root,
+        "Test TT-Sync",
         events.clone(),
-        Arc::new(SqliteTestDatabaseAccess { library: None }),
-        None,
+        &[(&tt_a, "Device A"), (&tt_b, "Device B")],
     )
-    .await
-    .expect("spawn TT-Sync server");
-
-    let paired_server = TtSyncPairedServer {
-        server_device_id: server_id.device_id.clone(),
-        server_device_name: "Test TT-Sync".to_string(),
-        base_url: format!("https://127.0.0.1:{}", server_handle.addr.port()),
-        spki_sha256: server_handle.spki_sha256.clone(),
-        permissions: Permissions {
-            read: true,
-            write: true,
-            mirror_delete: true,
-        },
-        paired_at_ms: 1,
-        last_sync_ms: None,
-    };
-    tt_a.upsert_paired_server(paired_server.clone())
-        .await
-        .unwrap();
-    tt_b.upsert_paired_server(paired_server).await.unwrap();
+    .await;
 
     let settings_only =
         DatasetSelection::new(DATASET_POLICY_VERSION, vec!["settings.core".to_string()]);
@@ -1032,7 +1021,7 @@ async fn sync_job_coordinator_reconcile_preserves_retained_legacy_unverified_fil
         .execute(SyncJob {
             id: "push-settings-only".to_string(),
             endpoint: SyncEndpointRef::RemoteServer {
-                server_device_id: server_id.device_id.clone(),
+                server_device_id: paired_server.server_device_id.clone(),
             },
             intent: SyncIntent::ReplicateLocalToRemote,
             execution: SyncExecutionKind::DirectPush,
@@ -1063,7 +1052,7 @@ async fn sync_job_coordinator_reconcile_preserves_retained_legacy_unverified_fil
     let pull_report = coordinator_b
         .run(SyncJobRequest {
             endpoint: SyncEndpointRef::RemoteServer {
-                server_device_id: server_id.device_id,
+                server_device_id: paired_server.server_device_id,
             },
             intent: SyncIntent::PullToLocal,
             origin: SyncOrigin::Manual,
@@ -1083,6 +1072,11 @@ async fn sync_job_coordinator_reconcile_preserves_retained_legacy_unverified_fil
         pull_report.result
     );
     assert_eq!(reconcile_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        lib_b.reopen_epoch(),
+        epoch_b_before,
+        "selective TT-Sync pull + reconcile must keep live SQLite connections open"
+    );
 
     // Assert before and after full restart: selected settings updated, SQLite chat B and
     // unselected appearance/secrets untouched, both retained flat files intact byte-for-byte.
@@ -1128,7 +1122,7 @@ async fn sync_job_coordinator_reconcile_preserves_retained_legacy_unverified_fil
             .is_none()
     );
     check_b(&restarted_b);
-    drop(server_handle);
+    drop(paired_server.handle);
 }
 
 #[tokio::test]
@@ -1180,73 +1174,17 @@ async fn tt_sync_zero_fork_extensions_store_syncs_tavern_helper_scripts_and_mcp_
 
     let (exec_a, _, tt_a) = make_executor(&device_a_root, Arc::clone(&lib_a), events.clone());
     let (exec_b, _, tt_b) = make_executor(&device_b_root, Arc::clone(&lib_b), events.clone());
-    let id_a = tt_a.store.load_or_create_identity().await.expect("id A");
-    let id_b = tt_b.store.load_or_create_identity().await.expect("id B");
-
-    let server_store = LanPeerStore::new(server_root.join("default-user"), HostPlatform::Windows);
-    let server_id = server_store
-        .load_or_create_identity()
-        .await
-        .expect("server id");
-    for (dev_id, seed, name) in [
-        (&id_a.device_id, &id_a.ed25519_seed, "Device A"),
-        (&id_b.device_id, &id_b.ed25519_seed, "Device B"),
-    ] {
-        let pubkey = URL_SAFE_NO_PAD
-            .decode(ttsync_core::crypto::device_pubkey_b64url(seed).unwrap())
-            .unwrap();
-        server_store
-            .upsert_paired_device(LanSyncPairedDevice {
-                platform: None,
-                grant: PeerGrant {
-                    device_id: dev_id.clone(),
-                    device_name: name.to_string(),
-                    public_key: pubkey,
-                    permissions: Permissions {
-                        read: true,
-                        write: true,
-                        mirror_delete: true,
-                    },
-                    paired_at_ms: 1,
-                    last_sync_ms: None,
-                },
-                base_url: "https://127.0.0.1:1".to_string(),
-                spki_sha256: "client".to_string(),
-            })
-            .await
-            .unwrap();
-    }
+    let epoch_a_before = lib_a.reopen_epoch();
+    let epoch_b_before = lib_b.reopen_epoch();
 
     // Unmodified disk-backed TT-Sync v2.6.0 server (no projection, upstream dataset policy).
-    let server_handle = spawn_lan_sync_server_with_projection(
-        "127.0.0.1:0".parse().unwrap(),
-        server_root.clone(),
-        server_store,
-        Arc::new(NoopLanInbound),
+    let paired_server = spawn_paired_tt_sync_server(
+        &server_root,
+        "Upstream TT-Sync 2.6.0",
         events,
-        Arc::new(SqliteTestDatabaseAccess { library: None }),
-        None,
+        &[(&tt_a, "Device A"), (&tt_b, "Device B")],
     )
-    .await
-    .expect("spawn unmodified TT-Sync server");
-
-    let paired_server = TtSyncPairedServer {
-        server_device_id: server_id.device_id.clone(),
-        server_device_name: "Upstream TT-Sync 2.6.0".to_string(),
-        base_url: format!("https://127.0.0.1:{}", server_handle.addr.port()),
-        spki_sha256: server_handle.spki_sha256.clone(),
-        permissions: Permissions {
-            read: true,
-            write: true,
-            mirror_delete: true,
-        },
-        paired_at_ms: 1,
-        last_sync_ms: None,
-    };
-    tt_a.upsert_paired_server(paired_server.clone())
-        .await
-        .unwrap();
-    tt_b.upsert_paired_server(paired_server).await.unwrap();
+    .await;
 
     // Standard upstream `extensions.store` dataset (enabled in `tauritavern.default`).
     let selection =
@@ -1255,7 +1193,7 @@ async fn tt_sync_zero_fork_extensions_store_syncs_tavern_helper_scripts_and_mcp_
         .execute(SyncJob {
             id: "push-ext-store".to_string(),
             endpoint: SyncEndpointRef::RemoteServer {
-                server_device_id: server_id.device_id.clone(),
+                server_device_id: paired_server.server_device_id.clone(),
             },
             intent: SyncIntent::ReplicateLocalToRemote,
             execution: SyncExecutionKind::DirectPush,
@@ -1276,7 +1214,7 @@ async fn tt_sync_zero_fork_extensions_store_syncs_tavern_helper_scripts_and_mcp_
         .execute(SyncJob {
             id: "pull-ext-store".to_string(),
             endpoint: SyncEndpointRef::RemoteServer {
-                server_device_id: server_id.device_id,
+                server_device_id: paired_server.server_device_id,
             },
             intent: SyncIntent::PullToLocal,
             execution: SyncExecutionKind::Pull,
@@ -1292,6 +1230,8 @@ async fn tt_sync_zero_fork_extensions_store_syncs_tavern_helper_scripts_and_mcp_
         })
         .await
         .expect("pull extensions.store from unmodified TT-Sync server to B");
+    assert_eq!(lib_a.reopen_epoch(), epoch_a_before);
+    assert_eq!(lib_b.reopen_epoch(), epoch_b_before);
 
     // Verify scripts (with device-local approved_sha256 stripped), MCP server+catalog, and extension_kv all arrived on B.
     lib_b
@@ -1347,5 +1287,5 @@ async fn tt_sync_zero_fork_extensions_store_syncs_tavern_helper_scripts_and_mcp_
         })
         .unwrap();
 
-    drop(server_handle);
+    drop(paired_server.handle);
 }

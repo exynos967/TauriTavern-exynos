@@ -66,8 +66,21 @@ function resolveEntries() {
         if (!(control instanceof HTMLElement) || !control.closest(PANEL_SCOPE)) continue;
         const block = control.closest('[data-source], .range-block, .inline-drawer');
         if (!(block instanceof HTMLElement)) continue;
-        const kind = isCheckbox ? 'toggle' : presetKey in PAYLOAD_KEYS ? 'request' : 'local';
-        const key = kind === 'request' ? PAYLOAD_KEYS[presetKey] : kind === 'toggle' ? settingsKey : presetKey;
+        const payloadKey = Object.hasOwn(PAYLOAD_KEYS, presetKey) ? PAYLOAD_KEYS[presetKey] : undefined;
+        /** @type {'request' | 'toggle' | 'local'} */
+        let kind;
+        /** @type {string} */
+        let key;
+        if (isCheckbox) {
+            kind = 'toggle';
+            key = settingsKey;
+        } else if (payloadKey !== undefined) {
+            kind = 'request';
+            key = payloadKey;
+        } else {
+            kind = 'local';
+            key = presetKey;
+        }
         found.push({ param: { kind, scope: scopeOf(block), key, settingsKey }, block, control });
     }
     for (const { key, controlId } of DRAWERS) {
@@ -85,7 +98,8 @@ function resolveEntries() {
     for (const entry of found) {
         if (kept.some(other => other.block.contains(entry.block))) continue;
         for (let i = kept.length - 1; i >= 0; i--) {
-            if (entry.block.contains(kept[i].block)) kept.splice(i, 1);
+            const existing = kept[i];
+            if (existing && entry.block.contains(existing.block)) kept.splice(i, 1);
         }
         kept.push(entry);
     }
@@ -187,8 +201,11 @@ function fieldTypeOf({ control }) {
         return { type: 'text' };
     }
     if (control instanceof HTMLInputElement && control.type !== 'checkbox') {
-        const bound = (/** @type {string} */ raw) => (raw === '' ? undefined : Number(raw));
-        return { type: 'number', min: bound(control.min), max: bound(control.max) };
+        /** @type {{ type: 'number', min?: number, max?: number }} */
+        const field = { type: 'number' };
+        if (control.min !== '') field.min = Number(control.min);
+        if (control.max !== '') field.max = Number(control.max);
+        return field;
     }
     return { type: 'boolean' };
 }

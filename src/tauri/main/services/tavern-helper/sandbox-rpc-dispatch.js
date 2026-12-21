@@ -1,12 +1,7 @@
 // @ts-check
 
-import {
-    TavernHelperSandboxViolationError,
-    deriveCharacterKey,
-    dispatchHostToast,
-    normalizeVariableOptionForIpc,
-    resolveCanonicalScopeKey,
-} from './protocol.js';
+import { TavernHelperSandboxViolationError, deriveCharacterKey, dispatchHostToast, normalizeVariableOptionForIpc, resolveCanonicalScopeKey } from './protocol.js';
+import { safeInvokeHostCallback, safeReportSandboxError } from './sandbox-host-helpers.js';
 
 export { deriveCharacterKey };
 
@@ -214,7 +209,8 @@ function formatVariableRpcResult(rawRes, context, option) {
  *   isDisposed: () => boolean;
  *   withSuppressedEcho: (fn: () => void) => void;
  *   pushContextSnapshot: () => Promise<void>;
- *   onToast?: ((req: import('./sandbox-host-controller.js').TavernHelperToastRequest) => void) | undefined;
+ *   onToast?: ((req: import('./sandbox-host-controller.js').TavernHelperToastRequest) => unknown) | undefined;
+ *   reportError?: ((context: string, error: unknown) => void) | undefined;
  *   onPopup?: ((req: import('./sandbox-host-controller.js').TavernHelperPopupRequest) => Promise<unknown>) | undefined;
  *   onOverlayRequest?: ((req: import('./sandbox-host-controller.js').TavernHelperOverlaySlotRequest) => unknown) | undefined;
  *   onOverlayClose?: (() => unknown) | undefined;
@@ -234,6 +230,7 @@ export function createSandboxRpcDispatcher(deps) {
         getHostPort, isDisposed, withSuppressedEcho, pushContextSnapshot, onToast, onPopup,
         onOverlayRequest, onOverlayClose, onOverlaySlotChange, onAudio, onReplaceScriptButtons,
         onGetScriptTrees, onReplaceScriptTrees, allowScriptManagementScopes, onSaveChat, onSaveMetadata,
+        reportError = safeReportSandboxError,
     } = deps;
 
     /** @returns {TauriTavernHelperChatContext} */
@@ -248,11 +245,17 @@ export function createSandboxRpcDispatcher(deps) {
     /**
      * @param {string} method
      * @param {Record<string, any>} params
+     * @param {{ deferPostWrite?: (task: Promise<unknown>) => void }} [rpcOptions]
      */
-    return async function dispatchRpc(method, params) {
+    return async function dispatchRpc(method, params, rpcOptions) {
         const context = resolveContext();
+        const syncContextAfterWrite = () => {
+            const syncTask = pushContextSnapshot();
+            if (typeof rpcOptions?.deferPostWrite === 'function') { rpcOptions.deferPostWrite(syncTask); return undefined; }
+            return syncTask;
+        };
 
-        if (method === 'toast') { dispatchHostToast(params, onToast); return { ok: true }; }
+        if (method === 'toast') { safeInvokeHostCallback('onToast', () => dispatchHostToast(params, onToast), reportError); return { ok: true }; }
         if (method === 'callGenericPopup') {
             if (typeof params.content !== 'string') {
                 throw new TavernHelperSandboxViolationError('callGenericPopup only accepts plain text content; DOM nodes are forbidden.', { operation: 'callGenericPopup' });
@@ -441,9 +444,9 @@ export function createSandboxRpcDispatcher(deps) {
                 if (typeof bridge.replaceCharacter !== 'function') throw new Error('replaceCharacter is unavailable on TavernHelper bridge');
                 return bridge.replaceCharacter(context, params.character, resolveCharacterTarget(context, params.characterName) || null);
             case 'getChatMessages': return bridge.getChatMessages(context, params.range, params.options);
-            case 'setChatMessages': { const res = await bridge.setChatMessages(context, params.messages ?? []); await pushContextSnapshot(); return res; }
-            case 'createChatMessages': { const res = await bridge.createChatMessages(context, params.messages ?? []); await pushContextSnapshot(); return res; }
-            case 'deleteChatMessages': { const res = await bridge.deleteChatMessages(context, params.ids ?? []); await pushContextSnapshot(); return res; }
+            case 'setChatMessages': { const res = await bridge.setChatMessages(context, params.messages ?? []); const sync = syncContextAfterWrite(); if (sync) await sync; return res; }
+            case 'createChatMessages': { const res = await bridge.createChatMessages(context, params.messages ?? []); const sync = syncContextAfterWrite(); if (sync) await sync; return res; }
+            case 'deleteChatMessages': { const res = await bridge.deleteChatMessages(context, params.ids ?? []); const sync = syncContextAfterWrite(); if (sync) await sync; return res; }
             case 'getLastMessageId': return bridge.getLastMessageId(context);
             case 'getTavernRegexes': return bridge.getTavernRegexes(context, params.query);
             case 'replaceTavernRegexes': return bridge.replaceTavernRegexes(context, params.scope ?? 'global', params.regexes ?? []);
@@ -483,7 +486,7 @@ export function createSandboxRpcDispatcher(deps) {
             }
             case 'triggerSlash': {
                 const res = await bridge.triggerSlash(context, params.command);
-                if (res?.mutatedChat) await pushContextSnapshot();
+                if (res?.mutatedChat) { const sync = syncContextAfterWrite(); if (sync) await sync; }
                 return res;
             }
             default:

@@ -144,6 +144,26 @@ test('sync progress renders the initial state and applies partial updates', () =
     }));
     expect(container.querySelector('.tt-sync-progress-hint')?.textContent)
         .toBe('Transfer finished; applying changes to local database...');
+
+    act(() => handle.update({
+        payload: { direction: 'Pull', phase: 'Deleting', files_done: 10, files_total: 10 },
+    }));
+    expect(container.querySelector('.tt-sync-progress-hint')?.textContent)
+        .toBe('Transfer finished; applying changes to local database...');
+
+    // Below 100%, empty 0/0 counts, and Scanning phase never display a finalizing hint.
+    for (const noHintPayload of [
+        { direction: 'Push', phase: 'Uploading', files_done: 39, files_total: 40 },
+        { direction: 'Pull', phase: 'Downloading', files_done: 1, files_total: 2 },
+        { direction: 'Pull', phase: 'Deleting', files_done: 9, files_total: 10 },
+        { direction: 'Push', phase: 'Uploading', files_done: 0, files_total: 0 },
+        { direction: 'Pull', phase: 'Downloading', files_done: 0, files_total: 0 },
+        { direction: 'Pull', phase: 'Deleting', files_done: 0, files_total: 0 },
+        { direction: 'Pull', phase: 'Scanning', files_done: 40, files_total: 40 },
+    ]) {
+        act(() => handle.update({ payload: noHintPayload }));
+        expect(container.querySelector('.tt-sync-progress-hint')).toBeNull();
+    }
 });
 
 test('sync progress renders defaults for an empty snapshot', () => {

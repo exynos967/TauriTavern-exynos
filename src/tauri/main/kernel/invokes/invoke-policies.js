@@ -4,6 +4,147 @@ import { fnv1a32 } from '../hash-utils.js';
 
 const PROVIDER_METADATA_TIMEOUT_MS = 35_000;
 
+/** @type {ReadonlySet<string>} */
+const SETTINGS_WRITE_COMMANDS = new Set([
+    'finish_settings_commit',
+    'restore_settings_snapshot',
+    'save_preset',
+    'delete_preset',
+    'restore_preset',
+    'save_theme',
+    'delete_theme',
+    'save_quick_reply_set',
+    'delete_quick_reply_set',
+    'finish_world_info_commit',
+    'delete_world_info',
+    'import_world_info',
+    'adopt_character_lorebook',
+    'resolve_character_lorebook_adoption',
+    'import_character',
+    'upload_avatar',
+    'update_avatar',
+    'delete_avatar',
+]);
+
+/** @type {ReadonlySet<string>} */
+const EXTENSION_WRITE_COMMANDS = new Set([
+    'install_extension',
+    'delete_extension',
+    'move_extension',
+    'update_extension',
+    'switch_extension_branch',
+]);
+
+/** @type {ReadonlySet<string>} */
+const TAURITAVERN_SETTINGS_WRITE_COMMANDS = new Set([
+    'update_tauritavern_settings',
+    'set_keys_exposure',
+    'set_request_proxy',
+]);
+
+/** @type {ReadonlySet<string>} */
+const SECRET_WRITE_ACTIONS = new Set(['write', 'delete', 'rotate', 'rename']);
+
+/** @type {ReadonlySet<string>} */
+const PROVIDER_CREDITS_SECRET_KEYS = new Set(['api_key_openrouter', 'api_key_nanogpt']);
+
+/** @type {ReadonlySet<string>} */
+const SYNC_READ_ONLY_ACTIONS = new Set([
+    'get_dataset_catalog',
+    'lan_get_status',
+    'lan_get_pairing_info',
+    'lan_discover_devices',
+    'lan_list_devices',
+    'automation_get_config',
+    'automation_get_status',
+    'tt_list_servers',
+]);
+
+/** @type {ReadonlySet<string>} */
+const SYNC_DATA_IMPORT_ACTIONS = new Set(['lan_sync_from_device', 'tt_pull']);
+
+/** @type {readonly TauriInvokeCommand[]} */
+const FULL_DATA_IMPORT_INVALIDATIONS = Object.freeze([
+    'get_sillytavern_settings',
+    'secret_handle',
+    'get_extensions',
+    'get_tauritavern_settings',
+    'get_openrouter_credits',
+    'get_nanogpt_credits',
+]);
+
+/** @type {readonly TauriInvokeCommand[]} */
+const PROVIDER_CREDITS_COMMANDS = Object.freeze([
+    'get_openrouter_credits',
+    'get_nanogpt_credits',
+]);
+
+/**
+ * Resolve all cached read commands that must be invalidated after a write command executes.
+ * Kept alongside `createHostInvokePolicies` as a single source of truth for TTL cache invalidation.
+ *
+ * @param {TauriInvokeCommand | string} command
+ * @param {any} [args]
+ * @returns {readonly TauriInvokeCommand[]}
+ */
+export function getInvalidatedCacheCommands(command, args) {
+    const normalized = String(command || '').trim();
+    if (!normalized) {
+        return [];
+    }
+
+    if (normalized === 'import_data_archive_from_picker') {
+        return FULL_DATA_IMPORT_INVALIDATIONS;
+    }
+
+    if (normalized === 'sync_handle') {
+        const action = typeof args?.request?.action === 'string' ? args.request.action.trim() : '';
+        if (action && SYNC_READ_ONLY_ACTIONS.has(action)) {
+            return [];
+        }
+        if (!action || SYNC_DATA_IMPORT_ACTIONS.has(action)) {
+            return FULL_DATA_IMPORT_INVALIDATIONS;
+        }
+        return ['get_sillytavern_settings', 'get_tauritavern_settings'];
+    }
+
+    /** @type {TauriInvokeCommand[]} */
+    const targets = [];
+
+    if (SETTINGS_WRITE_COMMANDS.has(normalized)) {
+        targets.push('get_sillytavern_settings');
+    }
+
+    if (EXTENSION_WRITE_COMMANDS.has(normalized)) {
+        targets.push('get_extensions');
+    }
+
+    if (TAURITAVERN_SETTINGS_WRITE_COMMANDS.has(normalized)) {
+        targets.push('get_tauritavern_settings');
+    }
+
+    if (normalized === 'set_keys_exposure') {
+        targets.push('secret_handle');
+    }
+
+    if (normalized === 'set_request_proxy') {
+        targets.push(...PROVIDER_CREDITS_COMMANDS);
+    }
+
+    if (normalized === 'secret_handle') {
+        const action = typeof args?.request?.action === 'string' ? args.request.action.trim() : '';
+        if (SECRET_WRITE_ACTIONS.has(action)) {
+            targets.push('secret_handle');
+            const key = typeof args?.request?.dto?.key === 'string' ? args.request.dto.key.trim() : '';
+            if (action !== 'rename' && PROVIDER_CREDITS_SECRET_KEYS.has(key)) {
+                targets.push(...PROVIDER_CREDITS_COMMANDS);
+            }
+        }
+    }
+
+    return targets;
+}
+
 /**
  * @typedef {import('./tauri-commands.js').TauriInvokeCommand} TauriInvokeCommand
  *

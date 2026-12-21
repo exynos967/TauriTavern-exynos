@@ -462,6 +462,11 @@ mod tests {
             ("gemini-4-carbon", RequestedReasoningEffort::Max, "high"),
             (
                 "gemini-4-hydrogen",
+                RequestedReasoningEffort::Minimal,
+                "low",
+            ),
+            (
+                "gemini-4-hydrogen",
                 RequestedReasoningEffort::XHigh,
                 "xhigh",
             ),
@@ -477,6 +482,66 @@ mod tests {
                 map_gemini_thinking_control(&model, 8000, effort)
                     .expect("known Gemini effort should map"),
                 Some(GeminiThinkingControl::Level(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_helium_handles_casing_prefixes_fixed_sampling_and_all_minimal_to_xhigh_levels() {
+        for raw_model in [
+            "gemini-helium",
+            "models/Gemini-Helium",
+            "google/GEMINI-HELIUM-preview",
+        ] {
+            let model = GeminiModel::parse(raw_model).expect("gemini-helium variant must parse");
+            assert!(model.is_gemini3_or_later(), "{raw_model} must be Gemini 3+");
+            assert!(
+                model.has_fixed_sampling(),
+                "{raw_model} must have fixed sampling"
+            );
+
+            for (effort, expected) in [
+                (RequestedReasoningEffort::Auto, None),
+                (
+                    RequestedReasoningEffort::Minimal,
+                    Some(GeminiThinkingControl::Level("minimal")),
+                ),
+                (
+                    RequestedReasoningEffort::Low,
+                    Some(GeminiThinkingControl::Level("low")),
+                ),
+                (
+                    RequestedReasoningEffort::Medium,
+                    Some(GeminiThinkingControl::Level("medium")),
+                ),
+                (
+                    RequestedReasoningEffort::High,
+                    Some(GeminiThinkingControl::Level("high")),
+                ),
+                (
+                    RequestedReasoningEffort::XHigh,
+                    Some(GeminiThinkingControl::Level("xhigh")),
+                ),
+                (
+                    RequestedReasoningEffort::Max,
+                    Some(GeminiThinkingControl::Level("xhigh")),
+                ),
+            ] {
+                assert_eq!(
+                    map_gemini_thinking_control(&model, 8000, effort)
+                        .expect("effort should map cleanly"),
+                    expected,
+                    "{raw_model} {effort:?}"
+                );
+            }
+
+            let error = map_gemini_thinking_control(&model, 8000, RequestedReasoningEffort::None)
+                .expect_err("none should fail locally");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Unsupported Gemini reasoning_effort"),
+                "{raw_model}: {error}"
             );
         }
     }

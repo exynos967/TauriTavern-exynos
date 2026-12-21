@@ -1,16 +1,19 @@
 import { expect, test } from '@rstest/core';
 import { importFrontend } from '../helpers/frontend.mjs';
 
-const { createHtmlCodePreviewParticipant } = await importFrontend('scripts/html-code-preview.js');
+const { createHtmlCodePreviewParticipant, isInteractiveHtmlSnippet } = await importFrontend('scripts/html-code-preview.js');
 
-function createMessageWithFrontendCode() {
+function createMessageWithFrontendCode(source = '<html><body>preview</body></html>', codeClass = '') {
     const message = document.createElement('div');
     message.classList.add('mes');
     const content = document.createElement('div');
     content.classList.add('mes_text');
     const pre = document.createElement('pre');
     const code = document.createElement('code');
-    code.textContent = '<html><body>preview</body></html>';
+    if (codeClass) {
+        code.className = codeClass;
+    }
+    code.textContent = source;
     pre.append(code);
     content.append(pre);
     message.append(content);
@@ -65,4 +68,57 @@ test('code preview source or target lease cleanup collapses relocation and repea
     }
     expect(document.querySelectorAll('iframe')).toHaveLength(0);
     expect(source.pre.parentElement).toBe(source.content);
+});
+
+test('isInteractiveHtmlSnippet detects full HTML, scripted snippets, and pure <style> + HTML cards while rejecting CSS and plain text', () => {
+    // Positive cases: existing roots and community <style> + HTML layout cards.
+    expect(isInteractiveHtmlSnippet('<!DOCTYPE html><div>hi</div>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<html lang="zh"><body>card</body></html>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<div>hud</div><script>console.log(1)</script>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<style>.card { color: red; }</style><div class="card">HP: 100</div>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<style type="text/css">section { padding: 8px; }</style>\n<section>Status</section>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<style>.x{}</style><article>Story</article>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<style>.x{}</style><main>Sheet</main>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<style>table{width:100%}</style><table><tr><td>1</td></tr></table>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<style>header{font-weight:700}</style><header>Title</header>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<style>body{margin:0}</style><body><p>Body</p></body>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<style>svg{width:40px}</style><svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>')).toBe(true);
+    expect(isInteractiveHtmlSnippet('<div class="card">Order reversed</div><style>.card{border:1px solid #fff}</style>')).toBe(true);
+
+    // Negative cases: ordinary CSS demos, plain text, comments inside <style>, unstyled HTML snippets.
+    expect(isInteractiveHtmlSnippet('')).toBe(false);
+    expect(isInteractiveHtmlSnippet('plain text without markup')).toBe(false);
+    expect(isInteractiveHtmlSnippet('.card { display: flex; color: red; }\ndiv.panel { margin: 8px; }')).toBe(false);
+    expect(isInteractiveHtmlSnippet('<style>.card { color: red; } div { padding: 4px; }</style>')).toBe(false);
+    expect(isInteractiveHtmlSnippet('<style>/* <div>not rendered</div> */ .a { color: blue; }</style>')).toBe(false);
+    expect(isInteractiveHtmlSnippet('Use <style> and <div> tags to format status cards.')).toBe(false);
+    expect(isInteractiveHtmlSnippet('<div class="note">Plain HTML example without style or script</div>')).toBe(false);
+});
+
+test('prepareContent claims styled HTML cards and skips explicit CSS or plaintext code blocks', () => {
+    const participant = createHtmlCodePreviewParticipant({
+        decorateCodeBlocks() {},
+        releaseCodeBlocks() {},
+        isEnabled: () => true,
+        isSuppressed: () => false,
+        shouldReplaceLastMessageByDefault: () => false,
+    });
+
+    const collectClaims = (source, codeClass = '') => {
+        const msg = createMessageWithFrontendCode(source, codeClass);
+        const claimed = [];
+        participant.prepareContent(
+            { mesid: 0, content: msg.content },
+            { claim: (runtimeSource) => claimed.push(runtimeSource) },
+        );
+        return claimed;
+    };
+
+    const styledCard = '<style>.hud { padding: 8px; }</style><div class="hud">HP 100/100</div>';
+    expect(collectClaims(styledCard)).toHaveLength(1);
+    expect(collectClaims(styledCard, 'language-html')).toHaveLength(1);
+    expect(collectClaims(styledCard, 'language-css')).toHaveLength(0);
+    expect(collectClaims(styledCard, 'language-plaintext')).toHaveLength(0);
+    expect(collectClaims('.hud { color: red; }', 'language-css')).toHaveLength(0);
+    expect(collectClaims('Just a normal text block', 'language-text')).toHaveLength(0);
 });

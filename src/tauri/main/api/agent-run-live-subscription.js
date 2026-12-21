@@ -8,11 +8,17 @@ import { reportAsyncError, requireRunId } from './api-helpers.js';
  * closed once, when the subscriber unsubscribes or the stream ends; closing it ends the stream. The Channel is created
  * only for the stream call: the host ends every Channel it receives, which unregisters its callback.
  * @param {{
- *   safeInvoke: (command: string, args?: any) => Promise<any>;
- *   channelFactory?: (onmessage: (update: any) => void) => any;
+ *   safeInvoke: import('../context/types.js').TauriMainContext['safeInvoke'];
+ *   channelFactory?: (onmessage: (update: TauriTavernAgentRunLiveUpdate) => void) => unknown;
  * }} deps
+ * @returns {TauriTavernAgentApi['subscribeLiveProjection']}
  */
 export function createAgentRunLiveSubscribe({ safeInvoke, channelFactory = createChannel }) {
+    /**
+     * @param {string} runId
+     * @param {(update: TauriTavernAgentRunLiveUpdate) => void} handler
+     * @param {{ onError?: ((error: unknown) => void) | undefined }} [options]
+     */
     return function subscribeLiveProjection(runId, handler, options = {}) {
         const normalizedRunId = requireRunId(runId);
         if (typeof handler !== 'function') {
@@ -25,6 +31,7 @@ export function createAgentRunLiveSubscribe({ safeInvoke, channelFactory = creat
         let rid = null;
         /** @type {Promise<void> | null} */
         let closing = null;
+        /** @param {TauriTavernAgentRunLiveUpdate} update */
         const deliver = (update) => {
             if (!active) {
                 return;
@@ -68,6 +75,10 @@ export function createAgentRunLiveSubscribe({ safeInvoke, channelFactory = creat
     };
 }
 
+/**
+ * @param {unknown} error
+ * @param {((error: unknown) => void) | undefined} onError
+ */
 function reportError(error, onError) {
     if (typeof onError === 'function') {
         try {

@@ -16,7 +16,9 @@ use tt_ports::repositories::agent_run_repository::{
     AgentRunEventReadQuery, AgentRunListCursor, AgentRunListQuery, AgentRunRepository,
     AgentRunStorageEntryStats, AgentRunStorageStats, event_belongs_to_invocation,
 };
-use tt_ports::repositories::settings_repository::{SettingsAggregateSignature, SettingsRepository};
+use tt_ports::repositories::settings_repository::{
+    PresetsSettingsSnapshot, SettingsAggregateSignature, SettingsRepository,
+};
 
 pub(crate) struct TestSettingsRepository {
     tauritavern_settings: Mutex<TauriTavernSettings>,
@@ -178,6 +180,10 @@ impl SettingsRepository for TestSettingsRepository {
 
     async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
         Err(unused_settings_method("get_textgen_settings"))
+    }
+
+    async fn get_presets_snapshot(&self) -> Result<PresetsSettingsSnapshot, DomainError> {
+        Err(unused_settings_method("get_presets_snapshot"))
     }
 
     async fn get_world_names(&self) -> Result<Vec<String>, DomainError> {

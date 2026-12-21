@@ -539,13 +539,15 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use tempfile::TempDir;
-    use tt_adapter_storage_core::SqliteSettingsRepository;
     use tt_adapter_storage_core::commit_stage::PageGeneration;
+    use tt_adapter_storage_core::{ALL_PRESET_TYPES, SqliteSettingsRepository};
     use tt_domain::json_document::JsonDocument;
     use tt_domain::models::settings::TauriTavernSettings;
+    use tt_ports::repositories::preset_repository::PresetRepository;
     use tt_ports::repositories::quick_reply_repository::QuickReplyRepository;
     use tt_ports::repositories::settings_repository::SettingsRepository;
     use tt_ports::repositories::theme_repository::ThemeRepository;
+    use tt_ports::repositories::world_info_repository::WorldInfoRepository;
 
     struct RepoBundledResources {
         repo_root: PathBuf,
@@ -657,6 +659,52 @@ mod tests {
             !user_dir.join("worlds").exists(),
             "fresh install should not create duplicate flat worlds directory"
         );
+
+        // Verify default Presets are seeded into SQLite `presets` with no flat preset dirs created.
+        let preset_repo = SqlitePresetRepository::new(Arc::clone(&library));
+        for (preset_type, expected_name) in [
+            (PresetType::OpenAI, "Default"),
+            (PresetType::OpenAI, "Agent"),
+            (PresetType::Kobold, "Neutral"),
+            (PresetType::TextGen, "Default"),
+            (PresetType::Context, "Default"),
+            (PresetType::Instruct, "Alpaca"),
+            (PresetType::SysPrompt, "Blank"),
+            (PresetType::Reasoning, "DeepSeek"),
+        ] {
+            assert!(
+                preset_repo
+                    .preset_exists(expected_name, &preset_type)
+                    .await
+                    .expect("check seeded preset"),
+                "expected bundled preset `{}/{expected_name}` in SQLite",
+                preset_type.directory_name()
+            );
+        }
+        let expected_preset_count = repo
+            .get_content_index()
+            .await
+            .expect("read content index")
+            .iter()
+            .filter(|item| {
+                FileContentRepository::preset_type_for_content(&item.content_type).is_some()
+            })
+            .count() as i64;
+        let actual_preset_count: i64 = library
+            .read_async(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM presets", [], |row| row.get(0))
+                    .map_err(|e| map_sqlite_error("count seeded presets", e))
+            })
+            .await
+            .expect("count seeded presets");
+        assert_eq!(actual_preset_count, expected_preset_count);
+        for preset_type in &ALL_PRESET_TYPES {
+            assert!(
+                !user_dir.join(preset_type.directory_name()).exists(),
+                "fresh install should not create duplicate flat preset directory `{}`",
+                preset_type.directory_name()
+            );
+        }
     }
 
     #[tokio::test]
@@ -750,6 +798,10 @@ mod tests {
             .delete_quick_reply_set("Default")
             .await
             .expect("delete Default QR");
+        SqliteWorldInfoRepository::new(Arc::clone(&library), Arc::default(), 4 * 1024 * 1024)
+            .delete_world_info("Eldoria")
+            .await
+            .expect("delete Eldoria worldbook");
 
         repo.copy_default_content_to_user("default-user")
             .await
@@ -766,6 +818,14 @@ mod tests {
                 .expect("list qr")
                 .is_empty(),
             "deleted quick reply must not be resurrected"
+        );
+        assert!(
+            settings
+                .get_world_names()
+                .await
+                .expect("list worlds")
+                .is_empty(),
+            "deleted Eldoria worldbook must not be resurrected"
         );
     }
 
@@ -809,6 +869,96 @@ mod tests {
                 .await
                 .expect("list worlds")
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_non_empty_table_backfill_only_backfills_empty_tables() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let data_root = tmp.path().to_path_buf();
+        let user_dir = data_root.join("default-user");
+        let library = Arc::new(SqliteLibrary::open(&data_root).expect("open sqlite library"));
+        let resources = Arc::new(RepoBundledResources::new());
+        let repo = FileContentRepository::new(
+            resources.clone() as Arc<dyn BundledResources>,
+            data_root.clone(),
+            user_dir.clone(),
+        )
+        .with_sqlite_presets(Arc::clone(&library));
+
+        // Pre-populate `themes` with a custom theme while leaving `quick_replies` and `world_books` empty.
+        SqliteThemeRepository::seed_theme_if_absent_in_library(
+            &library,
+            r#"{"name":"MyCustomTheme","blur_strength":7}"#,
+        )
+        .await
+        .expect("seed custom theme");
+
+        // Record content.log and place orphaned flat files for all three tables on disk.
+        let index_items = repo.get_content_index().await.expect("read index");
+        let user_log: Vec<String> = index_items
+            .iter()
+            .filter(|i| i.content_type.scope() == ContentScope::User)
+            .map(|i| i.filename.clone())
+            .collect();
+        std::fs::create_dir_all(user_dir.join("themes")).expect("mkdir themes");
+        std::fs::create_dir_all(user_dir.join("QuickReplies")).expect("mkdir QuickReplies");
+        std::fs::create_dir_all(user_dir.join("worlds")).expect("mkdir worlds");
+        std::fs::write(user_dir.join("content.log"), user_log.join("\n")).expect("write log");
+        std::fs::write(
+            user_dir.join("themes/Dark Lite.json"),
+            resources
+                .read_bytes("default/content/themes/Dark Lite.json")
+                .expect("read Dark Lite"),
+        )
+        .expect("write Dark Lite flat file");
+        std::fs::write(
+            user_dir.join("QuickReplies/Default.json"),
+            resources
+                .read_bytes("default/content/presets/quick-replies/Default.json")
+                .expect("read Default QR"),
+        )
+        .expect("write Default QR flat file");
+        std::fs::write(
+            user_dir.join("worlds/Eldoria.json"),
+            resources
+                .read_bytes("default/content/Eldoria.json")
+                .expect("read Eldoria"),
+        )
+        .expect("write Eldoria flat file");
+
+        repo.copy_default_content_to_user("default-user")
+            .await
+            .expect("run partial backfill");
+
+        let settings = build_settings_repo(Arc::clone(&library), user_dir);
+        let themes = settings.get_themes().await.expect("list themes");
+        assert_eq!(
+            themes.len(),
+            1,
+            "non-empty themes table must not backfill orphaned Dark Lite flat file"
+        );
+        let theme_val: serde_json::Value =
+            serde_json::from_str(themes[0].get()).expect("parse theme");
+        assert_eq!(theme_val["name"], "MyCustomTheme");
+
+        let quick_replies = settings
+            .get_quick_reply_presets()
+            .await
+            .expect("list quick replies");
+        assert_eq!(
+            quick_replies.len(),
+            1,
+            "empty quick_replies table should backfill orphaned Default.json"
+        );
+        let qr_val: serde_json::Value =
+            serde_json::from_str(quick_replies[0].get()).expect("parse qr");
+        assert_eq!(qr_val["name"], "Default");
+
+        assert_eq!(
+            settings.get_world_names().await.expect("list worlds"),
+            vec!["Eldoria".to_string()],
+            "empty world_books table should backfill orphaned Eldoria.json"
         );
     }
 }

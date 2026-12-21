@@ -24,26 +24,83 @@ import { restoreHostPresentation } from './agent-chat-presentation-checkpoint.js
  * @typedef {{ kind: 'character'; characterId: string; fileName: string }} CharacterChatRef
  * @typedef {{ kind: 'group'; chatId: string }} GroupChatRef
  * @typedef {CharacterChatRef | GroupChatRef} ChatRef
+ * @typedef {import('../context/types.js').TauriMainContext['safeInvoke']} SafeInvoke
+ * @typedef {import('./agent-chat-commit-bridge.js').HostCommitBridgeState} HostCommitBridgeState
+ * @typedef {import('./agent-chat-message.js').HostChatScript} HostChatScript
+ * @typedef {import('./agent-chat-presentation-checkpoint.js').RestoredHostPresentation} RestoredHostPresentation
+ * @typedef {{
+ *   presentation?: TauriTavernAgentRunPresentation | undefined;
+ *   stream?: boolean | undefined;
+ *   startWithEmptyPersist?: boolean | undefined;
+ *   hostPresentation?: boolean | undefined;
+ *   [key: string]: unknown;
+ * }} AgentRunOptionsInput
+ * @typedef {{
+ *   chatRef?: TauriTavernChatRef | undefined;
+ *   stableChatId?: string | undefined;
+ *   generationType?: string | undefined;
+ *   profileId?: string | null | undefined;
+ *   profile_id?: string | null | undefined;
+ *   persistBaseStateId?: string | null | undefined;
+ *   promptSnapshot?: unknown;
+ *   frozenRunInputSnapshot?: unknown;
+ *   generationIntent?: unknown;
+ *   presentation?: TauriTavernAgentRunPresentation | undefined;
+ *   options?: AgentRunOptionsInput | undefined;
+ * }} StartPromptSnapshotRunInput
+ * @typedef {{
+ *   chatRef?: TauriTavernChatRef | undefined;
+ *   stableChatId?: string | undefined;
+ *   generationType?: string | undefined;
+ *   generateOptions?: Record<string, unknown> | undefined;
+ *   profileId?: string | null | undefined;
+ *   persistBaseStateId?: string | null | undefined;
+ *   generationIntent?: unknown;
+ *   presentation?: TauriTavernAgentRunPresentation | undefined;
+ *   options?: AgentRunOptionsInput | undefined;
+ * }} StartLegacyGenerateRunInput
+ * @typedef {{
+ *   ensureModelTargetConnection?: boolean | undefined;
+ *   runProfile?: TauriTavernAgentProfileDefinition | null | undefined;
+ * }} StartRunInternalOptions
+ * @typedef {{
+ *   chatRef: TauriTavernChatRef | null | undefined;
+ *   stableChatId: string;
+ *   generationType?: string | undefined;
+ *   options?: AgentRunOptionsInput | undefined;
+ * }} RunBridgeDto
  */
 
 /**
- * @param {{ safeInvoke: (command: string, args?: any) => Promise<any>; loadScript?: () => Promise<any> }} deps
+ * @param {{ safeInvoke: SafeInvoke; loadScript?: () => Promise<HostChatScript> }} deps
  */
 export function createAgentApi({ safeInvoke, loadScript = () => import('../../../script.js') }) {
-    const runHandle = createActionHandle(safeInvoke, 'agent_run_handle');
+    const invokeAny = /** @type {(command: string, args?: any) => Promise<any>} */ (safeInvoke);
+    const runHandle = createActionHandle(invokeAny, 'agent_run_handle');
     const profiles = createAgentProfilesApi({ safeInvoke });
     const runtime = createAgentRunRuntimeApi({ safeInvoke });
     const subscribeLiveProjection = createAgentRunLiveSubscribe({ safeInvoke });
+    /** @type {Map<string, HostCommitBridgeState>} */
     const commitBridges = new Map();
 
+    /** @param {Pick<TauriTavernAgentRunHandle, 'runId' | 'afterSeq'>} run */
     function subscribeRunEvents(run) {
         return createSharedRunEventSubscribe(run.runId, runtime.subscribe, run.afterSeq);
     }
 
+    /**
+     * @param {StartPromptSnapshotRunInput} input
+     * @returns {Promise<TauriTavernAgentRunHandle>}
+     */
     async function startRunWithPromptSnapshot(input) {
         return startRunWithPromptSnapshotInternal(input, { ensureModelTargetConnection: true });
     }
 
+    /**
+     * @param {StartPromptSnapshotRunInput} input
+     * @param {StartRunInternalOptions} [internalOptions]
+     * @returns {Promise<TauriTavernAgentRunHandle>}
+     */
     async function startRunWithPromptSnapshotInternal(input, { ensureModelTargetConnection, runProfile = null } = {}) {
         const dto = await normalizePromptSnapshotRunInput(input, {
             safeInvoke,
@@ -51,12 +108,16 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
             runProfile,
         });
         const chatLength = (await loadScript()).chat.length;
+        /** @type {TauriTavernAgentRunHandle} */
         let handle;
         try {
             handle = await runHandle('start_run', dto);
         } catch (error) {
+            const errorMessage = typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string'
+                ? error.message
+                : '';
             // Only a missing inherited version can be replaced by an explicit empty start.
-            if (!/^(?:Bad request: |Not found: )?agent\.(?:persist_state_missing|persistent_state_not_found):/u.test(error.message)) {
+            if (!/^(?:Bad request: |Not found: )?agent\.(?:persist_state_missing|persistent_state_not_found):/u.test(errorMessage)) {
                 throw error;
             }
             if (!await confirmEmptyAgentPersist()) {
@@ -70,6 +131,12 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         return handle;
     }
 
+    /**
+     * @param {TauriTavernAgentRunHandle} handle
+     * @param {RunBridgeDto} dto
+     * @param {RestoredHostPresentation | null} [presentation]
+     * @param {number | null | undefined} [chatLength]
+     */
     function attachRunBridges(handle, dto, presentation = null, chatLength = presentation?.chatLength) {
         const hostSubscribe = subscribeRunEvents(handle);
         const commitBridge = attachHostCommitBridge({
@@ -77,15 +144,15 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
             chatRef: dto.chatRef,
             stableChatId: dto.stableChatId,
             generationType: dto.generationType,
-            safeInvoke,
+            safeInvoke: invokeAny,
             readWorkspaceFile: runtime.readWorkspaceFile,
             readModelTurn: runtime.readModelTurn,
             subscribe: hostSubscribe,
             loadScript,
             presentation,
             chatLength,
-            finishPresentation: async dto => {
-                await runHandle('finish_run_presentation', dto);
+            finishPresentation: async finishDto => {
+                await runHandle('finish_run_presentation', finishDto);
                 commitBridges.delete(handle.runId);
             },
             subscribeLiveProjection: dto.options?.stream !== false
@@ -96,6 +163,10 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         commitBridges.set(handle.runId, commitBridge);
     }
 
+    /**
+     * @param {string} runId
+     * @returns {Promise<TauriTavernAgentRunCheckpoint>}
+     */
     async function readCheckpoint(runId) {
         if (typeof runId !== 'string' || !runId.trim()) throw new Error('runId is required');
         runId = runId.trim();
@@ -104,21 +175,34 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         return runHandle('read_run_checkpoint', { runId });
     }
 
+    /**
+     * @param {{
+     *   runId?: string | undefined;
+     *   checkpoint?: TauriTavernAgentRunCheckpoint | null | undefined;
+     *   revisionGuidance?: string | null | undefined;
+     * }} [input]
+     * @returns {Promise<TauriTavernAgentRunHandle>}
+     */
     async function resume({ runId, checkpoint = null, revisionGuidance = null } = {}) {
-        runId = String(runId || '').trim();
-        checkpoint ??= await readCheckpoint(runId);
-        if (checkpoint.run.sessionId) throw new Error('agent.session_resume_unsupported: Session runs cannot be resumed');
-        if (checkpoint.run.runId !== runId) throw new Error('agent.resume_checkpoint_mismatch: checkpoint belongs to another run');
-        const revision = revisionGuidance !== null;
-        if (checkpoint.blockedReason || (!revision && checkpoint.nextStep === 'finished')) {
-            throw new Error(`agent.resume_unavailable: ${checkpoint.blockedReason || 'this run has already finished'}`);
+        const normalizedRunId = String(runId || '').trim();
+        const resolvedCheckpoint = checkpoint ?? await readCheckpoint(normalizedRunId);
+        if ('sessionId' in resolvedCheckpoint.run && resolvedCheckpoint.run.sessionId) {
+            throw new Error('agent.session_resume_unsupported: Session runs cannot be resumed');
         }
-        const presentation = await restoreHostPresentation(runId, checkpoint.presentation, await loadScript(), revision);
+        if (resolvedCheckpoint.run.runId !== normalizedRunId) {
+            throw new Error('agent.resume_checkpoint_mismatch: checkpoint belongs to another run');
+        }
+        const revision = revisionGuidance !== null;
+        if (resolvedCheckpoint.blockedReason || (!revision && resolvedCheckpoint.nextStep === 'finished')) {
+            throw new Error(`agent.resume_unavailable: ${resolvedCheckpoint.blockedReason || 'this run has already finished'}`);
+        }
+        const presentation = await restoreHostPresentation(normalizedRunId, resolvedCheckpoint.presentation, await loadScript(), revision);
         const chatRef = window.__TAURITAVERN__?.api?.chat?.current?.ref?.();
         const stableChatId = await resolveStableChatId(chatRef);
+        /** @type {TauriTavernAgentRunHandle} */
         const handle = await runHandle('resume_run', {
-            runId,
-            expectedTerminalSeq: checkpoint.terminalSeq,
+            runId: normalizedRunId,
+            expectedTerminalSeq: resolvedCheckpoint.terminalSeq,
             chatRef,
             stableChatId,
             hostPresentation: true,
@@ -133,6 +217,10 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         return handle;
     }
 
+    /**
+     * @param {StartLegacyGenerateRunInput} [input]
+     * @returns {Promise<TauriTavernAgentRunHandle>}
+     */
     async function startRunFromLegacyGenerate(input = {}) {
         if (!isPlainObject(input)) {
             throw new Error('Agent startRunFromLegacyGenerate input must be an object');
@@ -159,10 +247,12 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         });
     }
 
+    /** @param {unknown} input */
     async function copyChatPersistentStates(input) {
         return runHandle('copy_chat_persistent_states', input);
     }
 
+    /** @param {Pick<TauriTavernAgentRunHandle, 'runId'>} handle */
     async function settleChatPresentation({ runId }) {
         const bridge = commitBridges.get(runId);
         if (bridge) await settleHostCommitBridge(bridge);
@@ -188,17 +278,28 @@ export function createAgentApi({ safeInvoke, loadScript = () => import('../../..
         settleChatPresentation,
         profiles,
         sessions: createAgentSessionsApi({ safeInvoke }),
-        tools: createAgentToolsApi({ safeInvoke }),
+        tools: createAgentToolsApi({ safeInvoke: invokeAny }),
         listRuns: runtime.listRuns,
     };
 }
 
+/**
+ * @param {StartPromptSnapshotRunInput} input
+ * @param {{
+ *   safeInvoke: SafeInvoke;
+ *   ensureModelTargetConnection?: boolean | undefined;
+ *   runProfile?: TauriTavernAgentProfileDefinition | null | undefined;
+ * }} deps
+ */
 async function normalizePromptSnapshotRunInput(input, { safeInvoke, ensureModelTargetConnection = true, runProfile = null }) {
     if (!input || typeof input !== 'object') {
         throw new Error('Agent startRunWithPromptSnapshot input is required');
     }
 
-    const { chatRef, stableChatId } = await resolveRequiredChatIdentity(input);
+    const { chatRef, stableChatId } = await resolveRequiredChatIdentity({
+        ...(input.chatRef !== undefined ? { chatRef: input.chatRef } : {}),
+        ...(input.stableChatId !== undefined ? { stableChatId: input.stableChatId } : {}),
+    });
 
     const options = normalizeAgentRunOptions(input.options, input.presentation);
     let resolvedRunProfile = runProfile;
@@ -218,9 +319,17 @@ async function normalizePromptSnapshotRunInput(input, { safeInvoke, ensureModelT
     };
 }
 
+/**
+ * @param {unknown} profileId
+ * @param {SafeInvoke} safeInvoke
+ * @returns {Promise<TauriTavernAgentProfileDefinition>}
+ */
 async function loadRunProfile(profileId, safeInvoke) {
     const resolvedProfileId = normalizeOptionalString(profileId) || DEFAULT_AGENT_PROFILE_ID;
-    const result = await createActionHandle(safeInvoke, 'agent_profile_handle')('load_profile', {
+    const result = await createActionHandle(
+        /** @type {(command: string, args?: any) => Promise<any>} */ (safeInvoke),
+        'agent_profile_handle',
+    )('load_profile', {
         profileId: resolvedProfileId,
     });
     const profile = result?.profile;
@@ -230,13 +339,24 @@ async function loadRunProfile(profileId, safeInvoke) {
     return profile;
 }
 
+/**
+ * @param {unknown} profileId
+ * @param {SafeInvoke} safeInvoke
+ * @returns {Promise<TauriTavernAgentProfileDefinition>}
+ */
 async function ensureRunProfileModelTargetConnection(profileId, safeInvoke) {
     const profile = await loadRunProfile(profileId, safeInvoke);
     await ensureModelTargetLlmConnectionForProfile(profile);
     return profile;
 }
 
+/**
+ * @param {unknown} base
+ * @param {unknown} patch
+ * @returns {Record<string, unknown>}
+ */
 function mergePlainObject(base, patch) {
+    /** @type {Record<string, unknown>} */
     const output = isPlainObject(base) ? { ...base } : {};
     if (!isPlainObject(patch)) {
         return output;

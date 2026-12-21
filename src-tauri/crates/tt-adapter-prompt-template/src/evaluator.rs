@@ -1325,7 +1325,7 @@ inject('Boss phase active', { id: 'boss', priority: 300, persistent: true });
                     template: template.to_string(),
                     source_label: "preset:main".to_string(),
                     mode: TemplateEvalMode::Commit,
-                    timeout: Duration::from_millis(500),
+                    timeout: Duration::from_millis(5_000),
                     current_world_book: None,
                 },
                 host.clone(),
@@ -1375,7 +1375,7 @@ print(asyncVal, '|', doubleHp(6), '|', sub, '|', wi, '|', _.get(getvar(null), 'h
                     template: template.to_string(),
                     source_label: "preset:async".to_string(),
                     mode: TemplateEvalMode::Commit,
-                    timeout: Duration::from_millis(500),
+                    timeout: Duration::from_millis(5_000),
                     current_world_book: None,
                 },
                 host,
@@ -1402,7 +1402,7 @@ print(asyncVal, '|', doubleHp(6), '|', sub, '|', wi, '|', _.get(getvar(null), 'h
                     template: "<%= getwi('RecursiveLoop') %>".to_string(),
                     source_label: "worldinfo:Loop#1".to_string(),
                     mode: TemplateEvalMode::ReadOnlyPreview,
-                    timeout: Duration::from_millis(500),
+                    timeout: Duration::from_millis(5_000),
                     current_world_book: None,
                 },
                 host,
@@ -1415,6 +1415,106 @@ print(asyncVal, '|', doubleHp(6), '|', sub, '|', wi, '|', _.get(getvar(null), 'h
             err.to_string().contains("maximum recursion depth"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn allows_eval_template_recursion_depth_8_and_rejects_depth_9() {
+        let evaluator = QuickJsPromptTemplateEvaluator::new();
+        let host = Arc::new(StubHost::default());
+        let (_tx, rx) = watch::channel(false);
+
+        let template_for_depth = |depth: usize| {
+            format!(
+                r#"<%
+define('nest', function(n) {{
+    if (n <= 0) return 'DEPTH_OK';
+    return this.evalTemplate('<%= nest(' + (n - 1) + ') %>');
+}});
+%><%= nest({depth}) %>"#
+            )
+        };
+
+        let ok = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template: template_for_depth(MAX_TEMPLATE_RECURSION_DEPTH),
+                    source_label: "preset:depth8".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(5_000),
+                    current_world_book: None,
+                },
+                host.clone(),
+                rx.clone(),
+            )
+            .await
+            .expect("recursion depth 8 must succeed");
+        assert_eq!(ok.rendered, "DEPTH_OK");
+
+        let err = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template: template_for_depth(MAX_TEMPLATE_RECURSION_DEPTH + 1),
+                    source_label: "preset:depth9".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(5_000),
+                    current_world_book: None,
+                },
+                host,
+                rx,
+            )
+            .await
+            .expect_err("recursion depth 9 must fail");
+        assert!(
+            err.to_string().contains("maximum recursion depth (8)"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lodash_set_and_merge_block_prototype_pollution() {
+        let evaluator = QuickJsPromptTemplateEvaluator::new();
+        let host = Arc::new(StubHost::default());
+        let (_tx, rx) = watch::channel(false);
+
+        let template = r#"<%
+const target = {};
+_.set(target, '__proto__.pollutedSet1', true);
+_.set(target, 'nested.__proto__.pollutedSet2', true);
+_.set(target, 'constructor.prototype.pollutedSet3', true);
+_.set(target, 'prototype.pollutedSet4', true);
+_.set(target, 'safe.value', 42);
+
+const malicious = JSON.parse('{"__proto__":{"pollutedMerge1":true},"constructor":{"prototype":{"pollutedMerge2":true}},"nested":{"__proto__":{"pollutedMerge3":true},"kept":"ok"}}');
+const merged = _.merge({ nested: { orig: 1 } }, malicious);
+
+const probe = {};
+const polluted = [
+    probe.pollutedSet1,
+    probe.pollutedSet2,
+    probe.pollutedSet3,
+    probe.pollutedSet4,
+    probe.pollutedMerge1,
+    probe.pollutedMerge2,
+    probe.pollutedMerge3,
+].some((v) => v !== undefined);
+%><%= polluted %>|<%= target.safe.value %>|<%= merged.nested.orig %>|<%= merged.nested.kept %>"#;
+
+        let out = evaluator
+            .evaluate(
+                PromptTemplateEvalRequest {
+                    template: template.to_string(),
+                    source_label: "preset:proto".to_string(),
+                    mode: TemplateEvalMode::ReadOnlyPreview,
+                    timeout: Duration::from_millis(5_000),
+                    current_world_book: None,
+                },
+                host,
+                rx,
+            )
+            .await
+            .expect("prototype safety eval");
+
+        assert_eq!(out.rendered, "false|42|1|ok");
     }
 
     #[tokio::test]

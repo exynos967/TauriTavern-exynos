@@ -9,6 +9,9 @@ use tt_domain::errors::DomainError;
 #[async_trait]
 pub trait ChatSwipeSource: Send + Sync {
     fn projection(self: Arc<Self>, source_id: u32) -> Box<dyn ByteReader>;
+    fn revision(&self) -> Option<i64> {
+        None
+    }
     async fn record(self: Arc<Self>, record: usize) -> Result<Box<dyn ByteReader>, DomainError>;
     /// Adapter-internal expansion of a staged payload; application services do not call this
     /// operation or handle its file paths.
@@ -56,6 +59,14 @@ pub trait ChatCommitRepository: Send + Sync {
         target: ChatCommitTarget,
     ) -> Result<Box<dyn ByteReader>, DomainError>;
 
+    /// The file's bytes together with its monotonic SQLite revision from the same read snapshot.
+    async fn open_payload_jsonl_with_revision(
+        &self,
+        target: ChatCommitTarget,
+    ) -> Result<(Box<dyn ByteReader>, i64), DomainError> {
+        Ok((self.open_payload_jsonl(target).await?, 0))
+    }
+
     /// The file's records as one JSON array.
     async fn open_payload_json(
         &self,
@@ -72,6 +83,19 @@ pub trait ChatCommitRepository: Send + Sync {
         operation: ChatCommitOperation,
     ) -> Result<CommitBegin, DomainError>;
 
+    /// Begin a staged chat commit with optional optimistic-locking revision check.
+    /// When `expected_revision` is `Some(expected)`, `finish` atomically validates that the
+    /// persisted revision equals `expected` (`0` for newly created chats) or fails with
+    /// `DomainError::Conflict`.
+    async fn begin_with_expected_revision(
+        &self,
+        target: ChatCommitTarget,
+        operation: ChatCommitOperation,
+        _expected_revision: Option<i64>,
+    ) -> Result<CommitBegin, DomainError> {
+        self.begin(target, operation).await
+    }
+
     async fn append(&self, session_id: &str, offset: u64, bytes: &[u8])
     -> Result<u64, DomainError>;
 
@@ -86,6 +110,24 @@ pub trait ChatCommitRepository: Send + Sync {
         ),
         DomainError,
     >;
+
+    /// Complete a staged chat commit and return the target, optional variable projection,
+    /// and the new authoritative SQLite revision committed inside the same write transaction.
+    async fn finish_with_revision(
+        &self,
+        session_id: &str,
+        expected_size: u64,
+    ) -> Result<
+        (
+            ChatCommitTarget,
+            Option<tt_contracts::chat::ChatVariableProjection>,
+            i64,
+        ),
+        DomainError,
+    > {
+        let (target, projection) = self.finish(session_id, expected_size).await?;
+        Ok((target, projection, 0))
+    }
 
     /// Aborting an absent or already-consumed session is a successful no-op.
     async fn abort(&self, session_id: &str) -> Result<(), DomainError>;

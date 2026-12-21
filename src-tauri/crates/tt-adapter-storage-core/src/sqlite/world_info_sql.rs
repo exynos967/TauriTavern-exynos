@@ -15,7 +15,10 @@ use tt_domain::models::world_info::{
     build_book_graph_edges,
 };
 
-use super::{map_sqlite_error, query_optional, query_vec};
+use super::{
+    WORLD_BOOKS_REVISION_WATERMARK_KEY, map_sqlite_error, next_monotonic_revision_in_tx,
+    query_optional, query_vec,
+};
 
 pub const WORLD_ENTRY_SELECT_COLUMNS: &str = "
     id, book_name, entry_key, uid, display_order, comment, content, content_sha256,
@@ -171,17 +174,28 @@ pub fn read_world_entry_by_uid(
 }
 
 /// Reconstructs a full lossless SillyTavern WorldInfo JSON document directly from
+/// `world_books` + `world_entries`, together with its monotonic revision from the same read snapshot.
+pub fn reconstruct_world_book_json_with_revision_from_conn(
+    conn: &Connection,
+    book_name: &str,
+) -> Result<Option<(Vec<u8>, i64)>, DomainError> {
+    let Some(meta) = read_world_book_meta(conn, book_name)? else {
+        return Ok(None);
+    };
+    let revision = meta.revision;
+    let entries = read_world_entries_for_book(conn, book_name)?;
+    let bytes = serialize_world_book_json(&meta, &entries)?;
+    Ok(Some((bytes, revision)))
+}
+
+/// Reconstructs a full lossless SillyTavern WorldInfo JSON document directly from
 /// `world_books` + `world_entries`.
 pub fn reconstruct_world_book_json_from_conn(
     conn: &Connection,
     book_name: &str,
 ) -> Result<Option<Vec<u8>>, DomainError> {
-    let Some(meta) = read_world_book_meta(conn, book_name)? else {
-        return Ok(None);
-    };
-    let entries = read_world_entries_for_book(conn, book_name)?;
-    let bytes = serialize_world_book_json(&meta, &entries)?;
-    Ok(Some(bytes))
+    reconstruct_world_book_json_with_revision_from_conn(conn, book_name)
+        .map(|opt| opt.map(|(bytes, _)| bytes))
 }
 
 /// Inserts or incrementally diffs a whole WorldInfo JSON document into `world_books` + `world_entries`.
@@ -195,6 +209,20 @@ pub fn upsert_world_book_from_json_in_tx(
     raw_bytes: &[u8],
     updated_at_ms: i64,
 ) -> Result<usize, DomainError> {
+    upsert_world_book_from_json_with_revision_in_tx(tx, book_name, raw_bytes, updated_at_ms, None)
+        .map(|(count, _)| count)
+}
+
+/// Inserts or incrementally diffs a whole WorldInfo JSON document with optional optimistic locking
+/// (`expected_revision`, using `0` for newly created books) inside an active SQLite write transaction.
+/// Returns `(entry_count, new_revision)`.
+pub fn upsert_world_book_from_json_with_revision_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    raw_bytes: &[u8],
+    updated_at_ms: i64,
+    expected_revision: Option<i64>,
+) -> Result<(usize, i64), DomainError> {
     let parsed = parse_world_book_json(book_name, raw_bytes, updated_at_ms)?;
     let existing_revision: Option<i64> = tx
         .query_row(
@@ -204,7 +232,16 @@ pub fn upsert_world_book_from_json_in_tx(
         )
         .optional()
         .map_err(|e| map_sqlite_error("Read existing world_book revision", e))?;
-    let next_revision = existing_revision.unwrap_or(0) + 1;
+    let current_revision = existing_revision.unwrap_or(0);
+    if let Some(expected) = expected_revision
+        && expected != current_revision
+    {
+        return Err(DomainError::Conflict(format!(
+            "World book `{book_name}` revision conflict: expected revision {expected}, current revision {current_revision}"
+        )));
+    }
+    let next_revision =
+        next_monotonic_revision_in_tx(tx, WORLD_BOOKS_REVISION_WATERMARK_KEY, current_revision)?;
 
     let entry_key_order_json =
         serde_json::to_string(&parsed.meta.entry_key_order).map_err(|e| {
@@ -293,7 +330,7 @@ pub fn upsert_world_book_from_json_in_tx(
 
     rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
 
-    Ok(incoming_keys.len())
+    Ok((incoming_keys.len(), next_revision))
 }
 
 fn world_edges_table_exists(tx: &Transaction<'_>) -> Result<bool, DomainError> {
@@ -566,13 +603,37 @@ pub fn upsert_single_entries_in_tx(
     entries: Vec<WorldEntry>,
     updated_at_ms: i64,
 ) -> Result<Vec<WorldEntry>, DomainError> {
-    let meta = match read_world_book_meta(tx, book_name)? {
+    upsert_single_entries_with_revision_in_tx(tx, book_name, entries, updated_at_ms, None)
+        .map(|(saved, _)| saved)
+}
+
+/// Same as [`upsert_single_entries_in_tx`] with optional optimistic locking (`expected_revision`)
+/// enforced atomically inside the active SQLite write transaction. Returns `(saved_entries, new_revision)`.
+pub fn upsert_single_entries_with_revision_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    entries: Vec<WorldEntry>,
+    updated_at_ms: i64,
+    expected_revision: Option<i64>,
+) -> Result<(Vec<WorldEntry>, i64), DomainError> {
+    let existing_meta = read_world_book_meta(tx, book_name)?;
+    let current_revision = existing_meta.as_ref().map(|m| m.revision).unwrap_or(0);
+    if let Some(expected) = expected_revision
+        && expected != current_revision
+    {
+        return Err(DomainError::Conflict(format!(
+            "World book `{book_name}` revision conflict: expected revision {expected}, current revision {current_revision}"
+        )));
+    }
+    let next_revision =
+        next_monotonic_revision_in_tx(tx, WORLD_BOOKS_REVISION_WATERMARK_KEY, current_revision)?;
+    let meta = match existing_meta {
         Some(meta) => meta,
         None => {
             tx.execute(
                 "INSERT INTO world_books
                     (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
-                 VALUES (?1, ?2, '{}', '[]', 0, 1, ?3)",
+                 VALUES (?1, ?2, '{}', '[]', 0, 0, ?3)",
                 params![book_name, book_name, updated_at_ms],
             )
             .map_err(|e| map_sqlite_error("Create world_books shell for entry upsert", e))?;
@@ -582,7 +643,7 @@ pub fn upsert_single_entries_in_tx(
                 book_meta_raw: "{}".to_owned(),
                 entry_key_order: Vec::new(),
                 entry_count: 0,
-                revision: 1,
+                revision: 0,
                 updated_at_ms,
             }
         }
@@ -619,15 +680,15 @@ pub fn upsert_single_entries_in_tx(
         .map_err(|e| DomainError::InternalError(format!("Serialize entry_key_order_json: {e}")))?;
     tx.execute(
         "UPDATE world_books
-         SET entry_key_order_json = ?1, entry_count = ?2, revision = revision + 1, updated_at_ms = ?3
-         WHERE name = ?4",
-        params![order_json, count, updated_at_ms, book_name],
+         SET entry_key_order_json = ?1, entry_count = ?2, revision = ?3, updated_at_ms = ?4
+         WHERE name = ?5",
+        params![order_json, count, next_revision, updated_at_ms, book_name],
     )
     .map_err(|e| map_sqlite_error("Update world_books after entry upsert", e))?;
 
     rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
 
-    Ok(saved)
+    Ok((saved, next_revision))
 }
 
 use tt_ports::repositories::world_info_repository::WorldBookReplaceMode;
@@ -642,6 +703,20 @@ pub fn replace_book_entries_in_tx(
     mode: WorldBookReplaceMode,
     updated_at_ms: i64,
 ) -> Result<Vec<WorldEntry>, DomainError> {
+    replace_book_entries_with_revision_in_tx(tx, book_name, entries, mode, updated_at_ms, None)
+        .map(|(saved, _)| saved)
+}
+
+/// Same as [`replace_book_entries_in_tx`] with optional optimistic locking (`expected_revision`)
+/// enforced atomically inside the active SQLite write transaction. Returns `(saved_entries, new_revision)`.
+pub fn replace_book_entries_with_revision_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    entries: Vec<WorldEntry>,
+    mode: WorldBookReplaceMode,
+    updated_at_ms: i64,
+    expected_revision: Option<i64>,
+) -> Result<(Vec<WorldEntry>, i64), DomainError> {
     let mut prepared = Vec::with_capacity(entries.len());
     let mut key_order = Vec::with_capacity(entries.len());
     let mut seen_uids = HashSet::with_capacity(entries.len());
@@ -672,6 +747,7 @@ pub fn replace_book_entries_in_tx(
     }
 
     let existing_meta = read_world_book_meta(tx, book_name)?;
+    let current_revision = existing_meta.as_ref().map(|m| m.revision).unwrap_or(0);
     match (mode, existing_meta.is_some()) {
         (WorldBookReplaceMode::CreateOnly, true) => {
             return Err(DomainError::Conflict(format!(
@@ -683,16 +759,23 @@ pub fn replace_book_entries_in_tx(
                 "Worldbook `{book_name}` not found"
             )));
         }
-        (WorldBookReplaceMode::CreateOnly | WorldBookReplaceMode::Upsert, false) => {
-            tx.execute(
-                "INSERT INTO world_books
-                    (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
-                 VALUES (?1, ?2, '{}', '[]', 0, 1, ?3)",
-                params![book_name, book_name, updated_at_ms],
-            )
-            .map_err(|e| map_sqlite_error("Create world_books row for atomic replace", e))?;
-        }
-        (WorldBookReplaceMode::ReplaceOnly | WorldBookReplaceMode::Upsert, true) => {}
+        _ => {}
+    }
+    if let Some(expected) = expected_revision
+        && expected != current_revision
+    {
+        return Err(DomainError::Conflict(format!(
+            "World book `{book_name}` revision conflict: expected revision {expected}, current revision {current_revision}"
+        )));
+    }
+    if existing_meta.is_none() {
+        tx.execute(
+            "INSERT INTO world_books
+                (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
+             VALUES (?1, ?2, '{}', '[]', 0, 0, ?3)",
+            params![book_name, book_name, updated_at_ms],
+        )
+        .map_err(|e| map_sqlite_error("Create world_books row for atomic replace", e))?;
     }
 
     tx.execute(
@@ -710,17 +793,25 @@ pub fn replace_book_entries_in_tx(
 
     rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
 
+    let next_revision =
+        next_monotonic_revision_in_tx(tx, WORLD_BOOKS_REVISION_WATERMARK_KEY, current_revision)?;
     let order_json = serde_json::to_string(&key_order)
         .map_err(|e| DomainError::InternalError(format!("Serialize entry_key_order_json: {e}")))?;
     tx.execute(
         "UPDATE world_books
-         SET entry_key_order_json = ?1, entry_count = ?2, revision = revision + 1, updated_at_ms = ?3
-         WHERE name = ?4",
-        params![order_json, saved.len() as i64, updated_at_ms, book_name],
+         SET entry_key_order_json = ?1, entry_count = ?2, revision = ?3, updated_at_ms = ?4
+         WHERE name = ?5",
+        params![
+            order_json,
+            saved.len() as i64,
+            next_revision,
+            updated_at_ms,
+            book_name
+        ],
     )
     .map_err(|e| map_sqlite_error("Update world_books after atomic replace", e))?;
 
-    Ok(saved)
+    Ok((saved, next_revision))
 }
 
 #[cfg(test)]

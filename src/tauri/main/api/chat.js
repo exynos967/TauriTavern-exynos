@@ -21,15 +21,20 @@ import { mustArray, mustNumber, normalizeChatRef, parseJsonLines } from './chat-
  */
 
 /**
- * @param {{ safeInvoke: (command: any, args?: any) => Promise<any>; ref: ChatRef }} deps
+ * @param {{ safeInvoke: import('../context/types.js').TauriMainContext['safeInvoke']; ref: ChatRef }} deps
  */
 function createChatHandle({ safeInvoke, ref }) {
     const normalized = normalizeChatRef(ref);
     const searchMessages = createChatSearchMessages({ safeInvoke, normalized });
+    /**
+     * @param {string} action
+     * @param {Record<string, unknown>} [extra]
+     */
     const chatApi = (action, extra) => safeInvoke('chat_api_handle', {
         request: { action, target: normalized, ...extra },
     });
 
+    /** @param {{ includeMetadata?: boolean }} [options] */
     async function summary(options = {}) {
         return chatApi('get_summary', { includeMetadata: Boolean(options?.includeMetadata) });
     }
@@ -38,6 +43,7 @@ function createChatHandle({ safeInvoke, ref }) {
         return chatApi('get_metadata');
     }
 
+    /** @param {{ namespace: string; value: unknown }} options */
     async function setMetadataExtension(options) {
         const namespace = String(options?.namespace || '').trim();
         if (!namespace) {
@@ -48,6 +54,7 @@ function createChatHandle({ safeInvoke, ref }) {
     }
 
     // Text keeps the value's key order across IPC, which decodes objects into a sorted map.
+    /** @param {{ value: unknown }} options */
     function storeValueJson(options) {
         const valueJson = JSON.stringify(options?.value);
         if (typeof valueJson !== 'string') {
@@ -56,6 +63,7 @@ function createChatHandle({ safeInvoke, ref }) {
         return valueJson;
     }
 
+    /** @param {{ namespace: string; key: string }} options */
     function requireNamespaceAndKey(options) {
         const namespace = String(options?.namespace || '').trim();
         const key = String(options?.key || '').trim();
@@ -65,14 +73,20 @@ function createChatHandle({ safeInvoke, ref }) {
         return { namespace, key };
     }
 
+    /** @param {{ namespace: string; key: string }} options */
     async function getStoreJson(options) {
         return chatApi('get_store_json', requireNamespaceAndKey(options));
     }
 
+    /**
+     * @param {string} action
+     * @param {{ namespace: string; key: string; value: unknown }} options
+     */
     async function writeStoreJson(action, options) {
         return chatApi(action, { ...requireNamespaceAndKey(options), valueJson: storeValueJson(options) });
     }
 
+    /** @param {{ namespace: string; key: string; newKey: string }} options */
     async function renameStoreKey(options) {
         const namespace = String(options?.namespace || '').trim();
         const key = String(options?.key || '').trim();
@@ -83,10 +97,12 @@ function createChatHandle({ safeInvoke, ref }) {
         return chatApi('rename_store_key', { namespace, key, newKey });
     }
 
+    /** @param {{ namespace: string; key: string }} options */
     async function deleteStoreJson(options) {
         return chatApi('delete_store_json', requireNamespaceAndKey(options));
     }
 
+    /** @param {{ namespace: string }} options */
     async function listStoreKeys(options) {
         const namespace = String(options?.namespace || '').trim();
         if (!namespace) {
@@ -95,6 +111,7 @@ function createChatHandle({ safeInvoke, ref }) {
         return chatApi('list_store_keys', { namespace });
     }
 
+    /** @param {unknown} [query] */
     async function findLastMessage(query) {
         return chatApi('find_last_message', { query: query ?? {} });
     }
@@ -117,6 +134,7 @@ function createChatHandle({ safeInvoke, ref }) {
         return value;
     }
 
+    /** @param {{ limit?: number }} [options] */
     async function historyTail(options = {}) {
         const limit = Number(options?.limit || 0);
         if (!Number.isFinite(limit) || limit <= 0) {
@@ -205,7 +223,11 @@ function createChatHandle({ safeInvoke, ref }) {
             cursor,
             maxLines: limit,
         });
-        return decodeHistoryChunksBefore([chunk], page)[0];
+        const [result] = decodeHistoryChunksBefore([chunk], page);
+        if (!result) {
+            throw new Error('Failed to decode chat history chunk');
+        }
+        return result;
     }
 
     /**
@@ -223,7 +245,9 @@ function createChatHandle({ safeInvoke, ref }) {
         return decodeHistoryChunksBefore(mustArray(chunks, 'chunks'), page);
     }
 
+    /** @param {{ namespace: string; key: string; value: unknown }} options */
     const setStoreJson = (options) => writeStoreJson('set_store_json', options);
+    /** @param {{ namespace: string; key: string; value: unknown }} options */
     const updateStoreJson = (options) => writeStoreJson('update_store_json', options);
 
     return {
@@ -257,9 +281,10 @@ function createChatHandle({ safeInvoke, ref }) {
 }
 
 /**
- * @param {{ safeInvoke: (command: any, args?: any) => Promise<any> }} deps
+ * @param {Pick<import('../context/types.js').TauriMainContext, 'safeInvoke'>} deps
  */
 function createChatApi({ safeInvoke }) {
+    /** @param {ChatRef} ref */
     function open(ref) {
         return createChatHandle({ safeInvoke, ref });
     }
@@ -271,6 +296,7 @@ function createChatApi({ safeInvoke }) {
         handle() {
             return open(getActiveChatSnapshot().ref);
         },
+        /** @returns {Promise<TauriTavernChatWindowInfo>} */
         async windowInfo() {
             const { ref, windowLength } = getActiveChatSnapshot();
             return {

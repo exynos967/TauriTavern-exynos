@@ -16,6 +16,7 @@ import { streamResponse } from '../http-utils.js';
 export function registerChatRoutes(router, context, { jsonResponse }) {
     registerChatImportRoutes(router, context, { jsonResponse });
     const allowMissingChat = body => Boolean(body?.allow_not_found ?? body?.allowNotFound);
+    const bodyExpectedRevision = body => (Number.isSafeInteger(body?.expected_revision) ? body.expected_revision : undefined);
     const { createByteStream } = createByteStreamService({
         invoke: (...args) => context.invokeTransport(...args),
     });
@@ -42,6 +43,7 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
             return jsonResponse({ ok: true });
         } catch (error) {
             if (error?.code === 'integrity') return jsonResponse({ error: 'integrity' }, 400);
+            if (error?.code === 'conflict') return jsonResponse({ error: 'conflict', details: extractErrorText(error) }, 409);
             return failJson(failureLabel, error);
         }
     }
@@ -75,12 +77,9 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
         }
         return saveChatResponse(
             () => saveCharacterChatPayload({
-                characterName: resolved.characterId,
-                avatarUrl: body?.avatar_url,
-                fileName,
-                payload: body.chat,
-                force: Boolean(body?.force),
-                commitReason: body?.commit_reason,
+                characterName: resolved.characterId, avatarUrl: body?.avatar_url, fileName, payload: body.chat,
+                force: Boolean(body?.force), commitReason: body?.commit_reason,
+                expectedRevision: bodyExpectedRevision(body), useActiveSessionRevision: false,
             }),
             'Failed to save chat',
         );
@@ -254,10 +253,8 @@ export function registerChatRoutes(router, context, { jsonResponse }) {
         }
         return saveChatResponse(
             () => saveGroupChatPayload({
-                id,
-                payload: body.chat,
-                force: Boolean(body?.force),
-                commitReason: body?.commit_reason,
+                id, payload: body.chat, force: Boolean(body?.force), commitReason: body?.commit_reason,
+                expectedRevision: bodyExpectedRevision(body), useActiveSessionRevision: false,
             }),
             'Failed to save group chat',
         );

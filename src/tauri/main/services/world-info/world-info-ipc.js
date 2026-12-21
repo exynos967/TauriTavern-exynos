@@ -1,7 +1,12 @@
 // @ts-check
 
 import { commitBytes } from '../files/byte-commit.js';
+import { createByteStreamService } from '../files/byte-stream-service.js';
 import { textFragmentsToByteChunks } from '../../kernel/utf8.js';
+import {
+    clearTrackedWorldInfoRevision,
+    recordWorldInfoRevision,
+} from '../../../../scripts/tauri/world-info/revision.js';
 
 const utf8Decoder = new TextDecoder();
 
@@ -25,24 +30,128 @@ export async function readWorldInfoBytes(invokeFn, name) {
 }
 
 /**
+ * @param {ReadableStream<Uint8Array>} stream
+ * @returns {Promise<string>}
+ */
+async function readUtf8ByteStream(stream) {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+                break;
+            }
+            text += decoder.decode(value, { stream: true });
+        }
+        text += decoder.decode();
+        return text;
+    } finally {
+        reader.releaseLock();
+    }
+}
+
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function hasUnsupportedVariant(value) {
+    return typeof value === 'object' && value !== null && Object.hasOwn(value, 'Unsupported');
+}
+
+/**
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+function isUnsupportedCommandError(error) {
+    if (hasUnsupportedVariant(error)) {
+        return true;
+    }
+    if (typeof error === 'object' && error !== null && 'cause' in error) {
+        return hasUnsupportedVariant(/** @type {{ cause?: unknown }} */ (error).cause);
+    }
+    return false;
+}
+
+/**
+ * Reads a world info document and its authoritative SQLite revision from a single
+ * atomic snapshot IPC (`open_world_info_json`), streaming the payload as binary bytes.
+ *
+ * When the book does not exist (`null`), explicitly records `revision = 0` and returns
+ * an empty `{ entries: {} }` document. Also accepts a legacy numeric `readerId` result
+ * (without revision) for host backwards compatibility.
+ *
+ * @param {(command: any, args?: any, options?: any) => Promise<any>} invokeFn
+ * @param {string} name
+ * @returns {Promise<{ document: any, revision: number | undefined }>}
+ */
+export async function readWorldInfoDocumentWithRevision(invokeFn, name) {
+    let opened;
+    try {
+        opened = await invokeFn('open_world_info_json', { dto: { name } });
+    } catch (error) {
+        if (isUnsupportedCommandError(error)) {
+            const bytes = await readWorldInfoBytes(invokeFn, name);
+            const document = JSON.parse(utf8Decoder.decode(bytes));
+            clearTrackedWorldInfoRevision(name);
+            return { document, revision: undefined };
+        }
+        throw error;
+    }
+
+    if (opened === null || opened === undefined) {
+        recordWorldInfoRevision(name, 0);
+        return { document: { entries: {} }, revision: 0 };
+    }
+
+    const isObject = typeof opened === 'object' && opened !== null;
+    const rid = isObject ? /** @type {{ readerId?: unknown }} */ (opened).readerId : opened;
+    if (typeof rid !== 'number' || !Number.isSafeInteger(rid)) {
+        throw new Error('Host returned an invalid world info reader handle');
+    }
+
+    const rawRevision = isObject ? /** @type {{ revision?: unknown }} */ (opened).revision : undefined;
+    const revision = typeof rawRevision === 'number' && Number.isSafeInteger(rawRevision) && rawRevision >= 0
+        ? rawRevision
+        : undefined;
+
+    const { createByteStream } = createByteStreamService({ invoke: invokeFn });
+    const text = await readUtf8ByteStream(createByteStream(rid));
+    const document = JSON.parse(text);
+
+    if (revision !== undefined) {
+        recordWorldInfoRevision(name, revision);
+    } else {
+        clearTrackedWorldInfoRevision(name);
+    }
+    return { document, revision };
+}
+
+/**
  * @param {(command: any, args?: any, options?: any) => Promise<any>} invokeFn
  * @param {string} name
  */
 export async function readWorldInfoDocument(invokeFn, name) {
-    const bytes = await readWorldInfoBytes(invokeFn, name);
-    return JSON.parse(utf8Decoder.decode(bytes));
+    const { document } = await readWorldInfoDocumentWithRevision(invokeFn, name);
+    return document;
 }
 
 /**
  * @param {(command: any, args?: any, options?: any) => Promise<any>} invokeTransport
  * @param {string} text
+ * @param {{ expectedRevision?: number }} [options]
  */
-export function commitWorldInfoText(invokeTransport, text) {
+export function commitWorldInfoText(invokeTransport, text, options = {}) {
+    const expectedRevision = options?.expectedRevision;
+    const hasExpectedRevision = typeof expectedRevision === 'number' && Number.isSafeInteger(expectedRevision);
     return commitBytes({
-        begin: () => invokeTransport('begin_world_info_commit'),
+        begin: () => hasExpectedRevision
+            ? invokeTransport('begin_world_info_commit', { expectedRevision })
+            : invokeTransport('begin_world_info_commit'),
         frames: (/** @type {number} */ maxBytes) => textFragmentsToByteChunks([text], maxBytes),
-        append: (/** @type {unknown} */ data, /** @type {unknown} */ options) =>
-            invokeTransport('append_world_info_commit_chunk', data, options),
+        append: (/** @type {unknown} */ data, /** @type {unknown} */ opts) =>
+            invokeTransport('append_world_info_commit_chunk', data, opts),
         finish: (/** @type {string} */ sessionId, /** @type {number} */ expectedSize) =>
             invokeTransport('finish_world_info_commit', { sessionId, expectedSize }),
         abort: (/** @type {string} */ sessionId) => invokeTransport('abort_world_info_commit', { sessionId }),
@@ -52,7 +161,11 @@ export function commitWorldInfoText(invokeTransport, text) {
 /**
  * @param {(command: any, args?: any, options?: any) => Promise<any>} invokeFn
  * @param {string} name
+ * @param {{ expectedRevision?: number }} [options]
  */
-export function deleteWorldInfoByName(invokeFn, name) {
-    return invokeFn('delete_world_info', { dto: { name } });
+export function deleteWorldInfoByName(invokeFn, name, options = {}) {
+    const expectedRevision = options?.expectedRevision;
+    const hasExpectedRevision = typeof expectedRevision === 'number' && Number.isSafeInteger(expectedRevision);
+    const dto = hasExpectedRevision ? { name, expectedRevision } : { name };
+    return invokeFn('delete_world_info', { dto });
 }

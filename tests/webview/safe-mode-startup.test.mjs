@@ -99,7 +99,7 @@ test('after a rescue, settings and user styles wait for the safe mode report', a
 });
 
 test('the safe mode offer enters safe mode after ten visible seconds', async () => {
-    const { window, load } = await createFrontend();
+    const { window, load, close } = await createFrontend();
     onTestFinished(close);
     const answers = stubSafeMode(window, [{ kind: 'offer' }]);
     const { settleSafeModePrompt } = (await load('scripts/tauri/startup/safe-mode.js'));

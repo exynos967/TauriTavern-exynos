@@ -39,6 +39,7 @@ struct ColdReference {
 struct SqliteSwipeSource {
     header_raw: String,
     records: Vec<String>,
+    revision: i64,
 }
 
 impl SqliteSwipeSource {
@@ -48,15 +49,15 @@ impl SqliteSwipeSource {
         owner_key: String,
         stem: String,
     ) -> Result<Arc<dyn ChatSwipeSource>, DomainError> {
-        let (header_raw, records) = library
+        let (header_raw, records, revision) = library
             .read_async(move |conn| {
-                let (chat_id, header_raw): (i64, String) = require_chat_row(
+                let (chat_id, header_raw, revision): (i64, String, i64) = require_chat_row(
                     conn,
                     kind,
                     &owner_key,
                     &stem,
-                    "id, header_raw",
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "id, header_raw, revision",
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     "Open swipe source header",
                 )?;
                 let records = query_vec(
@@ -70,13 +71,14 @@ impl SqliteSwipeSource {
                         "Collect swipe source messages",
                     ],
                 )?;
-                Ok((header_raw, records))
+                Ok((header_raw, records, revision))
             })
             .await?;
 
         Ok(Arc::new(Self {
             header_raw,
             records,
+            revision,
         }))
     }
 
@@ -240,6 +242,10 @@ fn restore_cold_record(
 
 #[async_trait]
 impl ChatSwipeSource for SqliteSwipeSource {
+    fn revision(&self) -> Option<i64> {
+        Some(self.revision)
+    }
+
     fn projection(self: Arc<Self>, source_id: u32) -> Box<dyn ByteReader> {
         let mut out = Vec::with_capacity(self.header_raw.len() + 256);
         out.extend_from_slice(self.header_raw.as_bytes());
@@ -331,12 +337,22 @@ impl ChatCommitRepository for SqliteChatRepository {
         &self,
         target: ChatCommitTarget,
     ) -> Result<Box<dyn ByteReader>, DomainError> {
+        let (reader, _) = self.open_payload_jsonl_with_revision(target).await?;
+        Ok(reader)
+    }
+
+    async fn open_payload_jsonl_with_revision(
+        &self,
+        target: ChatCommitTarget,
+    ) -> Result<(Box<dyn ByteReader>, i64), DomainError> {
         let (kind, owner_key, stem) = Self::target_keys(&target)?;
-        let bytes = self
+        let (bytes, revision) = self
             .library
-            .read_async(move |conn| Self::build_jsonl_bytes_from_db(conn, kind, &owner_key, &stem))
+            .read_async(move |conn| {
+                Self::build_jsonl_bytes_with_revision_from_db(conn, kind, &owner_key, &stem)
+            })
             .await?;
-        Ok(Box::new(VecByteReader::new(bytes)))
+        Ok((Box::new(VecByteReader::new(bytes)), revision))
     }
 
     async fn open_payload_json(
@@ -390,9 +406,25 @@ impl ChatCommitRepository for SqliteChatRepository {
         target: ChatCommitTarget,
         operation: ChatCommitOperation,
     ) -> Result<CommitBegin, DomainError> {
+        self.begin_with_expected_revision(target, operation, None)
+            .await
+    }
+
+    async fn begin_with_expected_revision(
+        &self,
+        target: ChatCommitTarget,
+        operation: ChatCommitOperation,
+        expected_revision: Option<i64>,
+    ) -> Result<CommitBegin, DomainError> {
         // Validate target keys upfront (fail-fast).
         let _ = Self::target_keys(&target)?;
-        self.commits.begin(CommitMeta { target, operation }).await
+        self.commits
+            .begin(CommitMeta {
+                target,
+                operation,
+                expected_revision,
+            })
+            .await
     }
 
     async fn append(
@@ -415,10 +447,27 @@ impl ChatCommitRepository for SqliteChatRepository {
         ),
         DomainError,
     > {
+        let (target, projection, _) = self.finish_with_revision(session_id, expected_size).await?;
+        Ok((target, projection))
+    }
+
+    async fn finish_with_revision(
+        &self,
+        session_id: &str,
+        expected_size: u64,
+    ) -> Result<
+        (
+            ChatCommitTarget,
+            Option<tt_contracts::chat::ChatVariableProjection>,
+            i64,
+        ),
+        DomainError,
+    > {
         let library = Arc::clone(&self.library);
         self.commits
             .finish(session_id, expected_size, |session| async move {
                 let target = session.metadata.target;
+                let expected_revision = session.metadata.expected_revision;
                 let (kind, owner_key, stem) = Self::target_keys(&target)?;
                 let op = session.metadata.operation;
                 let temp_in = session.stage.path().to_path_buf();
@@ -459,35 +508,61 @@ impl ChatCommitRepository for SqliteChatRepository {
                     }
                     op => (bytes, op),
                 };
-                let projection = library
+                let (projection, committed_revision) = library
                     .tx_async(move |tx| {
-                        match op {
+                        let projection = match op {
                             ChatCommitOperation::Payload { force, .. } => {
-                                Self::upsert_chat_bytes_in_tx(
-                                    tx, kind, &owner_key, &stem, &bytes, force,
+                                Self::upsert_chat_bytes_with_revision_in_tx(
+                                    tx,
+                                    kind,
+                                    &owner_key,
+                                    &stem,
+                                    &bytes,
+                                    force,
+                                    expected_revision,
                                 )?;
+                                Self::reconcile_chat_variables(tx, kind, &owner_key, &stem)?
                             }
                             ChatCommitOperation::Metadata => {
-                                Self::update_chat_metadata_in_tx(
-                                    tx, kind, &owner_key, &stem, &bytes, None,
-                                )?;
-                            }
-                            ChatCommitOperation::MetadataExtension { namespace } => {
                                 Self::update_chat_metadata_in_tx(
                                     tx,
                                     kind,
                                     &owner_key,
                                     &stem,
                                     &bytes,
-                                    Some(&namespace),
+                                    None,
+                                    expected_revision,
                                 )?;
-                                return Ok(None);
+                                Self::reconcile_chat_variables(tx, kind, &owner_key, &stem)?
                             }
-                        }
-                        Self::reconcile_chat_variables(tx, kind, &owner_key, &stem)
+                            ChatCommitOperation::MetadataExtension { namespace } => {
+                                let rev = Self::update_chat_metadata_in_tx(
+                                    tx,
+                                    kind,
+                                    &owner_key,
+                                    &stem,
+                                    &bytes,
+                                    Some(&namespace),
+                                    expected_revision,
+                                )?;
+                                return Ok((None, rev));
+                            }
+                        };
+                        // Re-read authoritative committed revision inside the same write tx so
+                        // any header projection write made by `reconcile_chat_variables` is reflected.
+                        let rev: i64 = require_chat_row(
+                            tx,
+                            kind,
+                            &owner_key,
+                            &stem,
+                            "revision",
+                            |r| r.get(0),
+                            "Read committed chat revision",
+                        )?;
+                        Ok((projection, rev))
                     })
                     .await?;
-                Ok((target, projection))
+                Ok((target, projection, committed_revision))
             })
             .await
     }

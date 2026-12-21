@@ -19,6 +19,8 @@ impl Resource for SwipeSourceResource {}
 pub struct OpenColdChatResult {
     source_id: ResourceId,
     reader_id: ResourceId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<i64>,
 }
 
 pub(super) fn commit_source<R: Runtime>(
@@ -53,6 +55,7 @@ pub async fn open_cold_chat(
     else {
         return Ok(None);
     };
+    let revision = source.revision();
     let source_id = webview
         .resources_table()
         .add(SwipeSourceResource(source.clone()));
@@ -63,6 +66,7 @@ pub async fn open_cold_chat(
     Ok(Some(OpenColdChatResult {
         source_id,
         reader_id,
+        revision,
     }))
 }
 

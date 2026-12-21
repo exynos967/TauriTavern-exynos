@@ -18,6 +18,13 @@ let lastUnresolvedConflictExpectedRevision = null;
 
 const MAX_PENDING_NATIVE_TRANSITIONS = 32;
 
+function invalidateHostSettingsCache() {
+    if (typeof window === 'undefined') {
+        return;
+    }
+    window.__TAURITAVERN__?.invoke?.invalidateAll?.('get_sillytavern_settings');
+}
+
 /** @param {unknown} value */
 function isPlainObject(value) {
     return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -269,6 +276,7 @@ export function advanceSettingsRevisionAfterNativeGlobalWrite(transition, reconc
             hash_algorithm: current.hash_algorithm,
             settings_hash: current.settings_hash,
         };
+        invalidateHostSettingsCache();
         const drained = drainPendingNativeTransitions();
         const authoritativeGlobals = drained.latestGlobals
             ? cloneGlobalVariablesMap(drained.latestGlobals)
@@ -371,6 +379,7 @@ export async function saveSettingsSnapshot(payload, _headers, options = {}) {
     } catch (error) {
         const message = extractErrorText(error).trim() || 'Settings save failed';
         if (commandErrorStatus(error) === 409) {
+            invalidateHostSettingsCache();
             const supersededByNativeWrite = Boolean(
                 isSettingsRevision(requestExpectedRevision)
                 && isSettingsRevision(settingsRevision)

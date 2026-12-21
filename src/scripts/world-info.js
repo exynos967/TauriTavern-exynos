@@ -2,10 +2,17 @@ import { getPageForItem, initPagination } from './pagination.js';
 import { Fuse } from '../lib.js';
 import {
     flushWorldInfoSaves,
+    forceOverwriteWorldInfo,
     deleteWorldInfoDocument,
     discardWorldInfoDocument,
+    getWorldInfoConflict,
+    hasWorldInfoConflict,
+    isWorldInfoConflictError,
+    listWorldInfoConflicts,
     loadWorldInfo,
+    onWorldInfoConflict,
     prefetchWorldInfos,
+    reloadWorldInfoFromDisk,
     saveWorldInfo,
     worldInfoCache,
 } from './world-info-persistence.js';
@@ -44,7 +51,17 @@ import { createWorldInfoVirtualList } from './tauri/world-info/virtual-entry-lis
 import { ensureDrawerHydrated, isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 import { ensureJQueryUiLoaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
 
-export { flushWorldInfoSaves, loadWorldInfo, saveWorldInfo, worldInfoCache };
+export {
+    flushWorldInfoSaves,
+    forceOverwriteWorldInfo,
+    getWorldInfoConflict,
+    hasWorldInfoConflict,
+    isWorldInfoConflictError,
+    listWorldInfoConflicts,
+    loadWorldInfo,
+    saveWorldInfo,
+    worldInfoCache,
+};
 
 export const world_info_insertion_strategy = {
     evenly: 0,
@@ -1437,8 +1454,158 @@ export async function refreshWorldInfoAfterExternalWrite(name, { created = false
     const data = await loadWorldInfo(name);
     await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
     if (created) await updateWorldInfoList();
+    syncWorldInfoConflictBanner(name);
     reloadEditor(name);
 }
+
+const WORLD_INFO_CONFLICT_BANNER_ID = 'world_info_conflict_banner';
+const activeConflictPrompts = new Set();
+
+function removeWorldInfoConflictBanner() {
+    if (typeof document === 'undefined') return;
+    document.getElementById(WORLD_INFO_CONFLICT_BANNER_ID)?.remove();
+}
+
+function syncWorldInfoConflictBanner(bookName = worldEditorActiveRequest?.name) {
+    if (typeof document === 'undefined') return;
+    const name = String(bookName ?? '');
+    const conflict = name ? getWorldInfoConflict(name) : null;
+    const entriesList = document.getElementById('world_popup_entries_list');
+    if (!conflict || !entriesList || !entriesList.parentElement || worldEditorActiveRequest?.name !== name) {
+        removeWorldInfoConflictBanner();
+        return;
+    }
+
+    let banner = document.getElementById(WORLD_INFO_CONFLICT_BANNER_ID);
+    if (!banner) {
+        banner = document.createElement('div');
+        banner.id = WORLD_INFO_CONFLICT_BANNER_ID;
+        banner.className = 'world_info_conflict_banner flex-container alignItemsCenter justifySpaceBetween gap10px';
+        banner.setAttribute('role', 'alert');
+        entriesList.parentElement.insertBefore(banner, entriesList);
+    }
+
+    banner.dataset.worldName = name;
+    banner.replaceChildren();
+
+    const text = document.createElement('span');
+    text.className = 'world_info_conflict_message';
+    text.textContent = t`Version conflict for "${name}": modified elsewhere. Auto-save is paused.`;
+
+    const actions = document.createElement('div');
+    actions.className = 'world_info_conflict_actions flex-container gap5px';
+
+    const reloadBtn = document.createElement('button');
+    reloadBtn.type = 'button';
+    reloadBtn.className = 'menu_button';
+    reloadBtn.dataset.action = 'reload';
+    reloadBtn.textContent = t`Reload Latest`;
+    reloadBtn.addEventListener('click', () => {
+        void reloadWorldInfoAfterConflict(name).catch((error) => {
+            console.error(error);
+            toastr?.error?.(error?.message ?? String(error));
+        });
+    });
+
+    const forceBtn = document.createElement('button');
+    forceBtn.type = 'button';
+    forceBtn.className = 'menu_button';
+    forceBtn.dataset.action = 'force';
+    forceBtn.textContent = t`Force Overwrite`;
+    forceBtn.addEventListener('click', async () => {
+        const confirmed = await Popup.show.confirm(
+            t`Force Overwrite World Info`,
+            t`Overwrite the newer remote version of "${name}" with your local copy?`,
+        );
+        if (!confirmed) return;
+        try {
+            await forceOverwriteWorldInfoAfterConflict(name);
+        } catch (error) {
+            console.error(error);
+            toastr?.error?.(error?.message ?? String(error));
+        }
+    });
+
+    actions.append(reloadBtn, forceBtn);
+    banner.append(text, actions);
+}
+
+/**
+ * Recovery action 1: discard local conflicted edits, load the latest remote snapshot,
+ * and refresh the world editor.
+ * @param {string} name
+ */
+export async function reloadWorldInfoAfterConflict(name) {
+    const data = await reloadWorldInfoFromDisk(name);
+    await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
+    await updateWorldInfoList();
+    syncWorldInfoConflictBanner(name);
+    reloadEditor(name);
+    toastr?.info?.(t`Reloaded latest version of "${name}".`, t`World Info`);
+    return data;
+}
+
+/**
+ * Recovery action 2: explicitly force-overwrite the remote version with the preserved
+ * local copy after user confirmation, clearing the conflict state and establishing a new revision.
+ * @param {string} name
+ * @param {object} [dataOverride]
+ */
+export async function forceOverwriteWorldInfoAfterConflict(name, dataOverride = undefined) {
+    const data = await forceOverwriteWorldInfo(name, dataOverride);
+    syncWorldInfoConflictBanner(name);
+    toastr?.success?.(t`Saved local copy of "${name}" with force overwrite.`, t`World Info`);
+    return data;
+}
+
+/**
+ * Interactive recovery dialog for a conflicted world book.
+ * @param {string} name
+ * @returns {Promise<'reload' | 'force' | 'keep'>}
+ */
+export async function promptWorldInfoConflictResolution(name) {
+    name = String(name ?? '');
+    if (!name || !hasWorldInfoConflict(name) || activeConflictPrompts.has(name)) {
+        return 'keep';
+    }
+    activeConflictPrompts.add(name);
+    try {
+        const safeName = `<code>${escapeHtml(name)}</code>`;
+        const body = `<div>${t`World Info ${safeName} was modified elsewhere (version conflict). Automatic saving is paused to avoid clobbering external changes.`}</div>
+            <div class="m-t-1">${t`Reload Latest: discard local conflicting edits and load the latest remote version.`}</div>
+            <div>${t`Force Overwrite: explicitly overwrite the remote version with your preserved local copy.`}</div>`;
+        const result = await Popup.show.confirm(t`World Info Conflict`, body, {
+            okButton: false,
+            cancelButton: t`Keep Local Copy (Paused)`,
+            customButtons: [
+                { text: t`Reload Latest`, result: POPUP_RESULT.CUSTOM1 },
+                { text: t`Force Overwrite`, result: POPUP_RESULT.CUSTOM2 },
+            ],
+            defaultResult: POPUP_RESULT.CUSTOM1,
+        });
+        if (result === POPUP_RESULT.CUSTOM1) {
+            await reloadWorldInfoAfterConflict(name);
+            return 'reload';
+        }
+        if (result === POPUP_RESULT.CUSTOM2) {
+            await forceOverwriteWorldInfoAfterConflict(name);
+            return 'force';
+        }
+        return 'keep';
+    } finally {
+        activeConflictPrompts.delete(name);
+    }
+}
+
+onWorldInfoConflict((conflict, meta) => {
+    syncWorldInfoConflictBanner(conflict.name);
+    if (meta?.phase === 'blocked' && meta?.reason !== 'worldinfo_immediate_save') {
+        toastr?.warning?.(
+            t`World Info "${conflict.name}" has an unresolved version conflict. Reload the latest version or force overwrite before continuing.`,
+            t`World Info Conflict`,
+        );
+    }
+});
 
 /**
  * Resolve an adoption decision and refresh the linked lorebook and character views.
@@ -2504,6 +2671,7 @@ function teardownWorldEditorSurface({ bindNullHandlers = false, hideList = false
         pagination.pagination('destroy').removeData('pagination');
     }
     unbindWorldEditorToolbarHandlers(bindNullHandlers);
+    removeWorldInfoConflictBanner();
     if (hideList) {
         worldEntriesList.hide();
     }
@@ -2807,6 +2975,7 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
     const worldEntriesList = getWorldEntriesList();
     clearEntryList(worldEntriesList);
     worldEntriesList.show();
+    syncWorldInfoConflictBanner(name);
 
     if (!data || !('entries' in data)) {
         updateEditor = noopUpdateEditor;
@@ -2830,6 +2999,12 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
             return;
         }
 
+        // Selected world_info automatically refreshes; abort charLore cleanup if deletion failed (e.g. 409 conflict).
+        const deleted = await deleteWorldInfo(name);
+        if (!deleted) {
+            return;
+        }
+
         if (world_info.charLore) {
             world_info.charLore.forEach((charLore, index) => {
                 if (charLore.extraBooks?.includes(name)) {
@@ -2844,9 +3019,6 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
 
             saveSettingsDebounced();
         }
-
-        // Selected world_info automatically refreshes
-        await deleteWorldInfo(name);
     });
 
     // Before printing the WI, we check if we should enable/disable search sorting
@@ -4793,16 +4965,20 @@ async function updateWorldInfoLinks(oldName, newName) {
  * Deletes a world info with the given name
  *
  * @param {string} worldInfoName - The name of the world info to delete
- * @param {{ saveLinkedCharacter?: boolean }} [options] - Optional behavior overrides
+ * @param {{ saveLinkedCharacter?: boolean, expectedRevision?: number, force?: boolean }} [options] - Optional behavior overrides
  * @returns {Promise<boolean>} A promise that resolves to true if the world info was successfully deleted, false otherwise
  */
-export async function deleteWorldInfo(worldInfoName, { saveLinkedCharacter = true } = {}) {
+export async function deleteWorldInfo(worldInfoName, { saveLinkedCharacter = true, expectedRevision = undefined, force = false } = {}) {
     worldInfoName = String(worldInfoName ?? '');
     if (!world_names.includes(worldInfoName)) {
         return false;
     }
 
-    if (!await deleteWorldInfoDocument(worldInfoName)) {
+    const deleteOptions = { force };
+    if (Number.isSafeInteger(expectedRevision)) {
+        deleteOptions.expectedRevision = expectedRevision;
+    }
+    if (!await deleteWorldInfoDocument(worldInfoName, deleteOptions)) {
         return false;
     }
 
@@ -4928,7 +5104,15 @@ export async function createNewWorldInfo(worldName, { interactive = false } = {}
         return false;
     }
 
-    await saveWorldInfo(worldName, worldInfoTemplate, true);
+    try {
+        await saveWorldInfo(worldName, worldInfoTemplate, true, { expectedRevision: 0 });
+    } catch (error) {
+        if (isWorldInfoConflictError(error)) {
+            discardWorldInfoDocument(worldName);
+            await updateWorldInfoList().catch(() => {});
+        }
+        throw error;
+    }
     await updateWorldInfoList();
 
     const selectedIndex = world_names.indexOf(worldName);

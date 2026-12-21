@@ -1,9 +1,24 @@
 // @ts-check
 
 /**
- * @param {{ safeInvoke: (command: any, args?: any) => Promise<any>; normalized: any }} deps
+ * @typedef {{
+ *   query?: string;
+ *   limit?: number;
+ *   filters?: TauriTavernChatMessageSearchFilters;
+ * }} ChatSearchMessagesOptions
+ */
+
+/**
+ * @param {{
+ *   safeInvoke: import('../context/types.js').TauriMainContext['safeInvoke'];
+ *   normalized: TauriTavernChatRef;
+ * }} deps
  */
 export function createChatSearchMessages({ safeInvoke, normalized }) {
+    /**
+     * @param {ChatSearchMessagesOptions} [options]
+     * @returns {Promise<TauriTavernChatMessageSearchHit[]>}
+     */
     return async function searchMessages(options = {}) {
         const query = String(options?.query || '').trim();
         if (!query) {

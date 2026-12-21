@@ -10,19 +10,23 @@ use tokio::fs;
 
 use crate::png_card_metadata::read_text_chunks_from_png;
 use crate::repositories::world_info_doc::replacement_world_info_document;
-use crate::sqlite_migration::upsert_world_info_in_tx;
+use crate::sqlite_migration::{upsert_world_info_in_tx, upsert_world_info_with_revision_in_tx};
 use tt_adapter_storage_core::commit_stage::{CommitSessions, PageGeneration};
 use tt_adapter_storage_core::png_metadata::{replace_text_chunks, write_text_chunk};
 use tt_adapter_storage_core::repositories::list_sorted_world_names;
 use tt_adapter_storage_core::sillytavern_sorting::compare_sillytavern_name;
-use tt_adapter_storage_core::sqlite::rusqlite::params;
+use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
 use tt_adapter_storage_core::sqlite::world_info_sql::{
     WORLD_ENTRY_SELECT_COLUMNS, decode_world_entry_row, list_world_books_meta_conn,
     read_world_book_meta, read_world_entries_for_book, read_world_entry_by_uid,
     rebuild_book_world_edges_in_tx, reconstruct_world_book_json_from_conn,
-    replace_book_entries_in_tx, upsert_single_entries_in_tx,
+    reconstruct_world_book_json_with_revision_from_conn, replace_book_entries_with_revision_in_tx,
+    upsert_single_entries_with_revision_in_tx,
 };
-use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error, now_epoch_ms, query_vec};
+use tt_adapter_storage_core::sqlite::{
+    SqliteLibrary, WORLD_BOOKS_REVISION_WATERMARK_KEY, map_sqlite_error,
+    next_monotonic_revision_in_tx, now_epoch_ms, query_vec, raise_revision_watermark_in_tx,
+};
 use tt_contracts::byte_commit::CommitBegin;
 use tt_contracts::world_info::WorldInfoListItem;
 use tt_domain::errors::DomainError;
@@ -52,7 +56,7 @@ const MINIMAL_1X1_PNG: &[u8] = &[
 
 pub struct SqliteWorldInfoRepository {
     library: Arc<SqliteLibrary>,
-    commit_sessions: CommitSessions<()>,
+    commit_sessions: CommitSessions<Option<i64>>,
 }
 
 impl SqliteWorldInfoRepository {
@@ -198,19 +202,58 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
             .await
     }
 
+    async fn read_world_info_json_with_revision(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Vec<u8>, i64)>, DomainError> {
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let db_name = Self::normalize_world_db_name(name)?;
+        self.library
+            .read_async(move |conn| {
+                reconstruct_world_book_json_with_revision_from_conn(conn, &db_name)
+            })
+            .await
+    }
+
     async fn write_world_info_json(&self, name: &str, json: Vec<u8>) -> Result<(), DomainError> {
+        self.write_world_info_json_with_revision(name, json, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn write_world_info_json_with_revision(
+        &self,
+        name: &str,
+        json: Vec<u8>,
+        expected_revision: Option<i64>,
+    ) -> Result<i64, DomainError> {
         let db_name = Self::normalize_world_db_name(name)?;
         let now = now_epoch_ms();
         self.library
             .tx_async(move |tx| {
-                upsert_world_info_in_tx(tx, &db_name, &json, now)?;
-                Ok(())
+                let (_, revision) = upsert_world_info_with_revision_in_tx(
+                    tx,
+                    &db_name,
+                    &json,
+                    now,
+                    expected_revision,
+                )?;
+                Ok(revision)
             })
             .await
     }
 
     async fn begin_commit(&self) -> Result<CommitBegin, DomainError> {
-        self.commit_sessions.begin(()).await
+        self.begin_commit_with_expected_revision(None).await
+    }
+
+    async fn begin_commit_with_expected_revision(
+        &self,
+        expected_revision: Option<i64>,
+    ) -> Result<CommitBegin, DomainError> {
+        self.commit_sessions.begin(expected_revision).await
     }
 
     async fn append_commit(
@@ -220,14 +263,25 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
         bytes: &[u8],
     ) -> Result<u64, DomainError> {
         self.commit_sessions
-            .append(session_id, offset, bytes, |()| {})
+            .append(session_id, offset, bytes, |_| {})
             .await
     }
 
     async fn finish_commit(&self, session_id: &str, expected_size: u64) -> Result<(), DomainError> {
+        self.finish_commit_with_revision(session_id, expected_size)
+            .await
+            .map(|_| ())
+    }
+
+    async fn finish_commit_with_revision(
+        &self,
+        session_id: &str,
+        expected_size: u64,
+    ) -> Result<i64, DomainError> {
         let library = Arc::clone(&self.library);
         self.commit_sessions
             .finish(session_id, expected_size, |session| async move {
+                let expected_revision = session.metadata;
                 let stage = session.stage;
                 let now = now_epoch_ms();
                 let bytes = stage
@@ -242,8 +296,14 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
                     .tx_async(move |tx| {
                         let (name, doc_bytes) = replacement_world_info_document(&bytes)?;
                         let db_name = Self::normalize_world_db_name(&name)?;
-                        upsert_world_info_in_tx(tx, &db_name, doc_bytes, now)?;
-                        Ok(())
+                        let (_, revision) = upsert_world_info_with_revision_in_tx(
+                            tx,
+                            &db_name,
+                            doc_bytes,
+                            now,
+                            expected_revision,
+                        )?;
+                        Ok(revision)
                     })
                     .await
             })
@@ -255,10 +315,50 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
     }
 
     async fn delete_world_info(&self, name: &str) -> Result<(), DomainError> {
+        self.delete_world_info_with_revision(name, None).await
+    }
+
+    async fn delete_world_info_with_revision(
+        &self,
+        name: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<(), DomainError> {
         let db_name = Self::normalize_world_db_name(name)?;
         let file_name = format!("{db_name}.json");
         self.library
             .tx_async(move |tx| {
+                let existing_revision: Option<i64> = tx
+                    .query_row(
+                        "SELECT revision FROM world_books WHERE name = ?1",
+                        [&db_name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        map_sqlite_error("Read existing world_book revision for delete", e)
+                    })?;
+
+                if let Some(expected) = expected_revision {
+                    let current_revision = existing_revision.unwrap_or(0);
+                    if expected != current_revision {
+                        return Err(DomainError::Conflict(format!(
+                            "World book `{db_name}` revision conflict: expected revision {expected}, current revision {current_revision}"
+                        )));
+                    }
+                }
+
+                let Some(existing_revision) = existing_revision else {
+                    return Err(DomainError::NotFound(format!(
+                        "World info file {file_name} doesn't exist"
+                    )));
+                };
+
+                raise_revision_watermark_in_tx(
+                    tx,
+                    WORLD_BOOKS_REVISION_WATERMARK_KEY,
+                    existing_revision,
+                )?;
+
                 tx.execute(
                     "DELETE FROM world_edges WHERE source_book = ?1 OR target_book = ?1",
                     [&db_name],
@@ -309,13 +409,14 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
             .read_async(|conn| {
                 let mut rows: Vec<(String, WorldInfoListItem)> = query_vec(
                     conn,
-                    "SELECT name, display_name, book_meta_raw FROM world_books",
+                    "SELECT name, display_name, book_meta_raw, revision FROM world_books",
                     [],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
                         ))
                     },
                     [
@@ -325,7 +426,7 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
                     ],
                 )?
                 .into_iter()
-                .map(|(file_id, display_name, book_meta_raw)| {
+                .map(|(file_id, display_name, book_meta_raw, revision)| {
                     let name = if display_name.is_empty() {
                         file_id.clone()
                     } else {
@@ -342,6 +443,7 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
                             file_id,
                             name,
                             extensions,
+                            revision: Some(revision),
                         },
                     )
                 })
@@ -435,10 +537,24 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
         book_name: &str,
         entry: WorldEntry,
     ) -> Result<WorldEntry, DomainError> {
-        let mut results = self.upsert_entries_batch(book_name, vec![entry]).await?;
-        results.pop().ok_or_else(|| {
+        self.upsert_entry_with_revision(book_name, entry, None)
+            .await
+            .map(|(saved, _)| saved)
+    }
+
+    async fn upsert_entry_with_revision(
+        &self,
+        book_name: &str,
+        entry: WorldEntry,
+        expected_revision: Option<i64>,
+    ) -> Result<(WorldEntry, i64), DomainError> {
+        let (mut results, revision) = self
+            .upsert_entries_batch_with_revision(book_name, vec![entry], expected_revision)
+            .await?;
+        let saved = results.pop().ok_or_else(|| {
             DomainError::InternalError("Upsert entry returned empty result".to_string())
-        })
+        })?;
+        Ok((saved, revision))
     }
 
     async fn upsert_entries_batch(
@@ -446,10 +562,29 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
         book_name: &str,
         entries: Vec<WorldEntry>,
     ) -> Result<Vec<WorldEntry>, DomainError> {
+        self.upsert_entries_batch_with_revision(book_name, entries, None)
+            .await
+            .map(|(saved, _)| saved)
+    }
+
+    async fn upsert_entries_batch_with_revision(
+        &self,
+        book_name: &str,
+        entries: Vec<WorldEntry>,
+        expected_revision: Option<i64>,
+    ) -> Result<(Vec<WorldEntry>, i64), DomainError> {
         let db_name = Self::normalize_world_db_name(book_name)?;
         let now = now_epoch_ms();
         self.library
-            .tx_async(move |tx| upsert_single_entries_in_tx(tx, &db_name, entries, now))
+            .tx_async(move |tx| {
+                upsert_single_entries_with_revision_in_tx(
+                    tx,
+                    &db_name,
+                    entries,
+                    now,
+                    expected_revision,
+                )
+            })
             .await
     }
 
@@ -459,25 +594,69 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
         entries: Vec<WorldEntry>,
         mode: WorldBookReplaceMode,
     ) -> Result<Vec<WorldEntry>, DomainError> {
+        self.replace_book_entries_with_revision(book_name, entries, mode, None)
+            .await
+            .map(|(saved, _)| saved)
+    }
+
+    async fn replace_book_entries_with_revision(
+        &self,
+        book_name: &str,
+        entries: Vec<WorldEntry>,
+        mode: WorldBookReplaceMode,
+        expected_revision: Option<i64>,
+    ) -> Result<(Vec<WorldEntry>, i64), DomainError> {
         let db_name = Self::normalize_world_db_name(book_name)?;
         let now = now_epoch_ms();
         self.library
-            .tx_async(move |tx| replace_book_entries_in_tx(tx, &db_name, entries, mode, now))
+            .tx_async(move |tx| {
+                replace_book_entries_with_revision_in_tx(
+                    tx,
+                    &db_name,
+                    entries,
+                    mode,
+                    now,
+                    expected_revision,
+                )
+            })
             .await
     }
 
     async fn delete_entries(&self, book_name: &str, uids: &[i64]) -> Result<usize, DomainError> {
-        if uids.is_empty() {
-            return Ok(0);
+        self.delete_entries_with_revision(book_name, uids, None)
+            .await
+            .map(|(removed, _)| removed)
+    }
+
+    async fn delete_entries_with_revision(
+        &self,
+        book_name: &str,
+        uids: &[i64],
+        expected_revision: Option<i64>,
+    ) -> Result<(usize, i64), DomainError> {
+        if uids.is_empty() && expected_revision.is_none() {
+            return Ok((0, 0));
         }
         let db_name = Self::normalize_world_db_name(book_name)?;
         let uids_owned = uids.to_vec();
         let now = now_epoch_ms();
         self.library
             .tx_async(move |tx| {
-                let Some(meta) = read_world_book_meta(tx, &db_name)? else {
-                    return Ok(0);
+                let existing_meta = read_world_book_meta(tx, &db_name)?;
+                let current_revision = existing_meta.as_ref().map(|m| m.revision).unwrap_or(0);
+                if let Some(expected) = expected_revision
+                    && expected != current_revision
+                {
+                    return Err(DomainError::Conflict(format!(
+                        "World book `{db_name}` revision conflict: expected revision {expected}, current revision {current_revision}"
+                    )));
+                }
+                let Some(meta) = existing_meta else {
+                    return Ok((0, 0));
                 };
+                if uids_owned.is_empty() {
+                    return Ok((0, current_revision));
+                }
                 let mut removed = 0usize;
                 let mut removed_keys = std::collections::HashSet::<String>::new();
                 for uid in &uids_owned {
@@ -502,7 +681,13 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
                         )
                         .map_err(|e| map_sqlite_error("Delete world_entry by uid", e))?;
                 }
+                let mut next_revision = current_revision;
                 if removed > 0 {
+                    next_revision = next_monotonic_revision_in_tx(
+                        tx,
+                        WORLD_BOOKS_REVISION_WATERMARK_KEY,
+                        current_revision,
+                    )?;
                     let next_order: Vec<String> = meta
                         .entry_key_order
                         .into_iter()
@@ -520,14 +705,14 @@ impl WorldInfoRepository for SqliteWorldInfoRepository {
                         .map_err(|e| map_sqlite_error("Count remaining world_entries", e))?;
                     tx.execute(
                         "UPDATE world_books
-                         SET entry_key_order_json = ?1, entry_count = ?2, revision = revision + 1, updated_at_ms = ?3
-                         WHERE name = ?4",
-                        params![order_json, count, now, &db_name],
+                         SET entry_key_order_json = ?1, entry_count = ?2, revision = ?3, updated_at_ms = ?4
+                         WHERE name = ?5",
+                        params![order_json, count, next_revision, now, &db_name],
                     )
                     .map_err(|e| map_sqlite_error("Update world_books after delete_entries", e))?;
                     rebuild_book_world_edges_in_tx(tx, &db_name, now)?;
                 }
-                Ok(removed)
+                Ok((removed, next_revision))
             })
             .await
     }
@@ -1671,5 +1856,582 @@ mod tests {
             final_edges, expected_edges,
             "final world_edges must match exact derived edges of the final committed revision"
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_world_info_optimistic_locking_increments_and_rejects_stale_revisions() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = SqliteWorldInfoRepository::new(lib, Arc::default(), 4 * 1024 * 1024);
+
+        async fn staged_commit(
+            repo: &SqliteWorldInfoRepository,
+            name: &str,
+            doc: serde_json::Value,
+            expected_revision: Option<i64>,
+        ) -> Result<i64, DomainError> {
+            let body = serde_json::to_vec(&serde_json::json!({ "name": name, "data": doc }))
+                .expect("serialize commit payload");
+            let begin = repo
+                .begin_commit_with_expected_revision(expected_revision)
+                .await?;
+            repo.append_commit(&begin.session_id, 0, &body).await?;
+            repo.finish_commit_with_revision(&begin.session_id, body.len() as u64)
+                .await
+        }
+
+        let v1_doc = serde_json::json!({
+            "entries": { "0": { "uid": 0, "key": ["alpha"], "content": "v1 content", "disable": false } }
+        });
+        let v2_doc = serde_json::json!({
+            "entries": { "0": { "uid": 0, "key": ["alpha"], "content": "v2 content", "disable": false } }
+        });
+        let stale_doc = serde_json::json!({
+            "entries": { "0": { "uid": 0, "key": ["alpha"], "content": "STALE CLOBBER", "disable": false } }
+        });
+
+        // Creating with non-zero expected_revision fails fast without inserting a book.
+        let err = staged_commit(&repo, "GuardedLore", v1_doc.clone(), Some(3))
+            .await
+            .expect_err("non-zero expected_revision on missing book must fail");
+        assert!(matches!(err, DomainError::Conflict(_)));
+        assert!(
+            repo.get_world_book_meta("GuardedLore")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Creating with expected_revision = Some(0) succeeds at revision 1.
+        let rev1 = staged_commit(&repo, "GuardedLore", v1_doc, Some(0))
+            .await
+            .expect("create with expected_revision=0");
+        assert_eq!(rev1, 1);
+
+        let (_, read_rev) = repo
+            .read_world_info_json_with_revision("GuardedLore")
+            .await
+            .unwrap()
+            .expect("book exists");
+        assert_eq!(read_rev, 1);
+        let list = repo.list_world_info().await.unwrap();
+        assert_eq!(list[0].revision, Some(1));
+
+        // Matching commit increments revision 1 -> 2.
+        let rev2 = staged_commit(&repo, "GuardedLore", v2_doc, Some(1))
+            .await
+            .expect("update with matching expected_revision=1");
+        assert_eq!(rev2, 2);
+
+        // Stale staged commit (expected=1, actual=2) fails with Conflict and preserves v2.
+        let conflict = staged_commit(&repo, "GuardedLore", stale_doc.clone(), Some(1))
+            .await
+            .expect_err("stale staged commit must fail with Conflict");
+        assert!(matches!(conflict, DomainError::Conflict(_)));
+        let (stored_bytes, stored_rev) = repo
+            .read_world_info_json_with_revision("GuardedLore")
+            .await
+            .unwrap()
+            .expect("book preserved");
+        assert_eq!(stored_rev, 2);
+        let stored_text = String::from_utf8(stored_bytes).unwrap();
+        assert!(stored_text.contains("v2 content"));
+        assert!(!stored_text.contains("STALE CLOBBER"));
+
+        // Single-entry upsert and delete also enforce expected_revision atomically.
+        let mut stale_entry = make_entry("GuardedLore", 99, false);
+        stale_entry.content = "stale entry".to_string();
+        assert!(matches!(
+            repo.upsert_entry_with_revision("GuardedLore", stale_entry.clone(), Some(1))
+                .await,
+            Err(DomainError::Conflict(_))
+        ));
+        let (_, rev3) = repo
+            .upsert_entry_with_revision("GuardedLore", stale_entry, Some(2))
+            .await
+            .expect("matching entry upsert");
+        assert_eq!(rev3, 3);
+
+        assert!(matches!(
+            repo.delete_entries_with_revision("GuardedLore", &[99], Some(2))
+                .await,
+            Err(DomainError::Conflict(_))
+        ));
+        let (deleted, rev4) = repo
+            .delete_entries_with_revision("GuardedLore", &[99], Some(3))
+            .await
+            .expect("matching entry delete");
+        assert_eq!(deleted, 1);
+        assert_eq!(rev4, 4);
+
+        // Legacy callers omitting expected_revision (None) stay backward compatible.
+        let rev5 = repo
+            .write_world_info_json_with_revision(
+                "GuardedLore",
+                serde_json::to_vec(&stale_doc).unwrap(),
+                None,
+            )
+            .await
+            .expect("unconditional write");
+        assert_eq!(rev5, 5);
+    }
+
+    #[tokio::test]
+    async fn sqlite_world_info_snapshot_read_and_concurrent_interleaved_commit_rejects_stale_revision()
+     {
+        // A-01: Single SQLite Deferred read snapshot guarantees document bytes and revision match,
+        // and an external concurrent write between read and commit forces 409 Conflict.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = Arc::new(SqliteWorldInfoRepository::new(
+            lib,
+            Arc::default(),
+            4 * 1024 * 1024,
+        ));
+
+        let v1_doc = serde_json::json!({
+            "entries": { "0": { "uid": 0, "key": ["k"], "content": "snapshot-v1", "disable": false } }
+        });
+        let rev1 = repo
+            .write_world_info_json_with_revision(
+                "InterleavedBook",
+                serde_json::to_vec(&v1_doc).unwrap(),
+                Some(0),
+            )
+            .await
+            .expect("seed v1");
+        assert_eq!(rev1, 1);
+
+        // Writer A reads atomic snapshot (bytes + revision).
+        let (snap_bytes, snap_rev) = repo
+            .read_world_info_json_with_revision("InterleavedBook")
+            .await
+            .unwrap()
+            .expect("snapshot exists");
+        assert_eq!(snap_rev, 1);
+        assert!(
+            String::from_utf8(snap_bytes)
+                .unwrap()
+                .contains("snapshot-v1")
+        );
+
+        // Writer B concurrently updates the book before Writer A commits (revision 1 -> 2).
+        let v2_doc = serde_json::json!({
+            "entries": { "0": { "uid": 0, "key": ["k"], "content": "external-v2", "disable": false } }
+        });
+        let rev2 = repo
+            .write_world_info_json_with_revision(
+                "InterleavedBook",
+                serde_json::to_vec(&v2_doc).unwrap(),
+                Some(1),
+            )
+            .await
+            .expect("external v2 commit");
+        assert_eq!(rev2, 2);
+
+        // Writer A commits its stale edit carrying snapshot revision 1 -> must fail with Conflict.
+        let stale_payload = serde_json::to_vec(&serde_json::json!({
+            "name": "InterleavedBook",
+            "data": { "entries": { "0": { "uid": 0, "key": ["k"], "content": "stale-a", "disable": false } } }
+        }))
+        .unwrap();
+        let begin = repo
+            .begin_commit_with_expected_revision(Some(snap_rev))
+            .await
+            .unwrap();
+        repo.append_commit(&begin.session_id, 0, &stale_payload)
+            .await
+            .unwrap();
+        let err = repo
+            .finish_commit_with_revision(&begin.session_id, stale_payload.len() as u64)
+            .await
+            .expect_err("stale revision commit after external write must return Conflict");
+        assert!(matches!(err, DomainError::Conflict(_)));
+
+        // Stress single-snapshot consistency under parallel reads & writes:
+        // observed body version tag must always equal observed revision.
+        let writer_repo = Arc::clone(&repo);
+        let writer = tokio::spawn(async move {
+            for step in 3..=22_i64 {
+                let doc = serde_json::json!({
+                    "entries": {
+                        "0": {
+                            "uid": 0,
+                            "key": ["k"],
+                            "content": format!("rev-marker-{step}"),
+                            "disable": false
+                        }
+                    }
+                });
+                let new_rev = writer_repo
+                    .write_world_info_json_with_revision(
+                        "InterleavedBook",
+                        serde_json::to_vec(&doc).unwrap(),
+                        Some(step - 1),
+                    )
+                    .await
+                    .expect("sequential revision write");
+                assert_eq!(new_rev, step);
+            }
+        });
+        let reader_repo = Arc::clone(&repo);
+        let reader = tokio::spawn(async move {
+            for _ in 0..40 {
+                let (bytes, rev) = reader_repo
+                    .read_world_info_json_with_revision("InterleavedBook")
+                    .await
+                    .unwrap()
+                    .expect("book always exists");
+                let text = String::from_utf8(bytes).unwrap();
+                if rev >= 3 {
+                    assert!(
+                        text.contains(&format!("rev-marker-{rev}")),
+                        "snapshot mismatch: revision={rev}, body={text}"
+                    );
+                } else {
+                    assert_eq!(rev, 2);
+                    assert!(text.contains("external-v2"));
+                }
+            }
+        });
+        writer.await.unwrap();
+        reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_world_info_concurrent_create_with_expected_revision_zero_allows_single_winner()
+    {
+        // A-04: Two concurrent creators with expected_revision = Some(0) race on the same name;
+        // strictly one succeeds at revision 1, the loser gets Conflict.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = Arc::new(SqliteWorldInfoRepository::new(
+            lib,
+            Arc::default(),
+            4 * 1024 * 1024,
+        ));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let spawn_creator = |tag: &'static str| {
+            let repo = Arc::clone(&repo);
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                let payload = serde_json::to_vec(&serde_json::json!({
+                    "name": "RaceCreateBook",
+                    "data": {
+                        "entries": {
+                            "0": { "uid": 0, "key": [tag], "content": tag, "disable": false }
+                        }
+                    }
+                }))
+                .unwrap();
+                let begin = repo
+                    .begin_commit_with_expected_revision(Some(0))
+                    .await
+                    .unwrap();
+                repo.append_commit(&begin.session_id, 0, &payload)
+                    .await
+                    .unwrap();
+                barrier.wait().await;
+                let res = repo
+                    .finish_commit_with_revision(&begin.session_id, payload.len() as u64)
+                    .await;
+                (tag, res)
+            })
+        };
+
+        let (r1, r2) = tokio::join!(spawn_creator("creator-a"), spawn_creator("creator-b"));
+        let results = [r1.unwrap(), r2.unwrap()];
+        let winners: Vec<_> = results
+            .iter()
+            .filter_map(|(tag, res)| res.as_ref().ok().map(|rev| (*tag, *rev)))
+            .collect();
+        let conflicts: Vec<_> = results
+            .iter()
+            .filter(|(_, res)| matches!(res, Err(DomainError::Conflict(_))))
+            .collect();
+
+        assert_eq!(winners.len(), 1, "exactly one concurrent creator must win");
+        assert_eq!(winners[0].1, 1, "winning creator must land at revision 1");
+        assert_eq!(
+            conflicts.len(),
+            1,
+            "losing concurrent creator must fail with Conflict"
+        );
+
+        let (stored_bytes, stored_rev) = repo
+            .read_world_info_json_with_revision("RaceCreateBook")
+            .await
+            .unwrap()
+            .expect("created book exists");
+        assert_eq!(stored_rev, 1);
+        assert!(
+            String::from_utf8(stored_bytes)
+                .unwrap()
+                .contains(winners[0].0),
+            "persisted book must belong to the winning creator"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_world_info_delete_with_stale_revision_returns_conflict_and_preserves_all_tables()
+     {
+        // A-05: Deleting with a stale expected_revision fails with Conflict inside the IMMEDIATE
+        // transaction and leaves world_books, world_entries, and world_edges completely untouched.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo = SqliteWorldInfoRepository::new(lib, Arc::default(), 4 * 1024 * 1024);
+
+        let initial_doc = serde_json::json!({
+            "entries": {
+                "0": {
+                    "uid": 0,
+                    "key": ["castle"],
+                    "content": "The citadel guards the northern river.",
+                    "disable": false
+                },
+                "1": {
+                    "uid": 1,
+                    "key": ["river"],
+                    "content": "Flows past castle walls.",
+                    "disable": false
+                }
+            }
+        });
+        let rev1 = repo
+            .write_world_info_json_with_revision(
+                "DeleteGuarded",
+                serde_json::to_vec(&initial_doc).unwrap(),
+                Some(0),
+            )
+            .await
+            .expect("seed book");
+        assert_eq!(rev1, 1);
+
+        let seeded_edges = vec![WorldEdge {
+            source_book: "DeleteGuarded".to_string(),
+            source_uid: 0,
+            target_book: "DeleteGuarded".to_string(),
+            target_uid: 1,
+            edge_kind: "related".to_string(),
+            weight: 1.0,
+        }];
+        let stored_edge_count = repo
+            .replace_book_edges("DeleteGuarded", seeded_edges.clone())
+            .await
+            .expect("seed world_edges");
+        assert_eq!(stored_edge_count, 1);
+
+        // External writer mutates the book, advancing revision 1 -> 2 and rebuilding derived edges.
+        let mut updated_entry = make_entry("DeleteGuarded", 2, false);
+        updated_entry.content = "Added by concurrent writer".to_string();
+        let (_, rev2) = repo
+            .upsert_entry_with_revision("DeleteGuarded", updated_entry, Some(1))
+            .await
+            .expect("external upsert");
+        assert_eq!(rev2, 2);
+
+        let edges_before_stale_delete = repo.list_book_edges("DeleteGuarded").await.unwrap();
+        assert!(
+            !edges_before_stale_delete.is_empty(),
+            "world_edges must be populated before stale delete"
+        );
+
+        // Stale delete with expected_revision = Some(1) must fail with Conflict and keep all rows intact.
+        let err = repo
+            .delete_world_info_with_revision("DeleteGuarded", Some(1))
+            .await
+            .expect_err("stale delete must fail with Conflict");
+        assert!(matches!(err, DomainError::Conflict(_)));
+
+        let meta = repo
+            .get_world_book_meta("DeleteGuarded")
+            .await
+            .unwrap()
+            .expect("world_books row must remain intact");
+        assert_eq!(meta.revision, 2);
+        let entries = repo.list_entries("DeleteGuarded").await.unwrap();
+        assert_eq!(
+            entries.len(),
+            3,
+            "all world_entries rows must remain intact"
+        );
+        let edges_after_stale_delete = repo.list_book_edges("DeleteGuarded").await.unwrap();
+        assert_eq!(
+            edges_after_stale_delete, edges_before_stale_delete,
+            "all world_edges rows must remain intact on stale delete"
+        );
+
+        // Deleting with the current revision (2) succeeds and cleans all three tables.
+        repo.delete_world_info_with_revision("DeleteGuarded", Some(2))
+            .await
+            .expect("matching revision delete succeeds");
+        assert!(
+            repo.get_world_book_meta("DeleteGuarded")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(repo.list_entries("DeleteGuarded").await.unwrap().is_empty());
+        assert!(
+            repo.list_book_edges("DeleteGuarded")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_world_info_delete_and_recreate_monotonic_revision_blocks_stale_aba_writes_and_deletes()
+     {
+        // R3-04: Deleting a world book and recreating it with the same name must receive a
+        // strictly higher revision (> deleted revision) so a stale window holding the pre-delete
+        // expected_revision can NEVER overwrite or delete the recreated book (no ABA).
+        let temp = tempfile::tempdir().expect("tempdir");
+        let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+        let repo =
+            SqliteWorldInfoRepository::new(Arc::clone(&lib), Arc::default(), 4 * 1024 * 1024);
+
+        let v1_doc = serde_json::json!({
+            "entries": { "0": { "uid": 0, "key": ["k"], "content": "original-v1", "disable": false } }
+        });
+        let recreated_doc = serde_json::json!({
+            "entries": { "0": { "uid": 0, "key": ["k"], "content": "recreated-v2", "disable": false } }
+        });
+        let stale_clobber_doc = serde_json::json!({
+            "entries": { "0": { "uid": 0, "key": ["k"], "content": "STALE-ABA-CLOBBER", "disable": false } }
+        });
+
+        let rev1 = repo
+            .write_world_info_json_with_revision(
+                "AbaBook",
+                serde_json::to_vec(&v1_doc).unwrap(),
+                Some(0),
+            )
+            .await
+            .expect("create original AbaBook");
+        assert_eq!(rev1, 1);
+
+        // Delete Book@rev1, then recreate under the same name with expected_revision = Some(0).
+        repo.delete_world_info_with_revision("AbaBook", Some(rev1))
+            .await
+            .expect("delete AbaBook@rev1");
+        let rev_recreated = repo
+            .write_world_info_json_with_revision(
+                "AbaBook",
+                serde_json::to_vec(&recreated_doc).unwrap(),
+                Some(0),
+            )
+            .await
+            .expect("recreate AbaBook with expected_revision=0");
+        assert!(
+            rev_recreated > rev1,
+            "recreated book must get strictly higher revision than deleted rev {rev1}, got {rev_recreated}"
+        );
+
+        // Stale window holding expected_revision = Some(1) must be rejected on ALL write/delete paths.
+        assert!(matches!(
+            repo.write_world_info_json_with_revision(
+                "AbaBook",
+                serde_json::to_vec(&stale_clobber_doc).unwrap(),
+                Some(rev1),
+            )
+            .await,
+            Err(DomainError::Conflict(_))
+        ));
+
+        let stale_commit_payload = serde_json::to_vec(
+            &serde_json::json!({ "name": "AbaBook", "data": stale_clobber_doc }),
+        )
+        .unwrap();
+        let begin = repo
+            .begin_commit_with_expected_revision(Some(rev1))
+            .await
+            .unwrap();
+        repo.append_commit(&begin.session_id, 0, &stale_commit_payload)
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.finish_commit_with_revision(&begin.session_id, stale_commit_payload.len() as u64)
+                .await,
+            Err(DomainError::Conflict(_))
+        ));
+
+        let mut stale_entry = make_entry("AbaBook", 0, false);
+        stale_entry.content = "STALE-ENTRY".to_string();
+        assert!(matches!(
+            repo.upsert_entry_with_revision("AbaBook", stale_entry.clone(), Some(rev1))
+                .await,
+            Err(DomainError::Conflict(_))
+        ));
+        assert!(matches!(
+            repo.replace_book_entries_with_revision(
+                "AbaBook",
+                vec![stale_entry],
+                WorldBookReplaceMode::Upsert,
+                Some(rev1),
+            )
+            .await,
+            Err(DomainError::Conflict(_))
+        ));
+        assert!(matches!(
+            repo.delete_entries_with_revision("AbaBook", &[0], Some(rev1))
+                .await,
+            Err(DomainError::Conflict(_))
+        ));
+        assert!(matches!(
+            repo.delete_world_info_with_revision("AbaBook", Some(rev1))
+                .await,
+            Err(DomainError::Conflict(_))
+        ));
+
+        // Recreated book data and revision remain completely untouched.
+        let (stored_bytes, stored_rev) = repo
+            .read_world_info_json_with_revision("AbaBook")
+            .await
+            .unwrap()
+            .expect("recreated AbaBook must remain intact");
+        assert_eq!(stored_rev, rev_recreated);
+        let stored_text = String::from_utf8(stored_bytes).unwrap();
+        assert!(stored_text.contains("recreated-v2"));
+        assert!(!stored_text.contains("STALE"));
+
+        // Upgraded-DB edge case: pre-watermark row at revision 5 deleted without prior watermark
+        // must still raise watermark so same-name recreate lands strictly > 5.
+        lib.with_tx(|tx| {
+            tx.execute(
+                "DELETE FROM schema_meta WHERE key = ?1",
+                [WORLD_BOOKS_REVISION_WATERMARK_KEY],
+            )
+            .map_err(|e| map_sqlite_error("clear watermark", e))?;
+            tx.execute(
+                "INSERT INTO world_books (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
+                 VALUES ('LegacyRev5', 'LegacyRev5', '{}', '[]', 0, 5, 100)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed pre-watermark book", e))?;
+            Ok(())
+        })
+        .unwrap();
+        repo.delete_world_info_with_revision("LegacyRev5", Some(5))
+            .await
+            .expect("delete pre-watermark rev5 book");
+        let rev_after_legacy = repo
+            .write_world_info_json_with_revision(
+                "LegacyRev5",
+                serde_json::to_vec(&recreated_doc).unwrap(),
+                Some(0),
+            )
+            .await
+            .expect("recreate LegacyRev5");
+        assert!(
+            rev_after_legacy > 5,
+            "recreated pre-watermark book must exceed deleted rev 5, got {rev_after_legacy}"
+        );
+        assert!(matches!(
+            repo.delete_world_info_with_revision("LegacyRev5", Some(5))
+                .await,
+            Err(DomainError::Conflict(_))
+        ));
     }
 }

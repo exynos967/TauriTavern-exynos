@@ -1,4 +1,5 @@
 import { getSillyTavernLocale } from '../adapters/st/sillytavern-i18n.js';
+import { getInvalidatedCacheCommands } from '../kernel/invokes/invoke-policies.js';
 import { registerPostShims } from './route-helpers.js';
 
 function parseJobId(value) {
@@ -8,6 +9,7 @@ function parseJobId(value) {
 
 export function registerExtensionRoutes(router, context, responses) {
     const { jsonResponse } = responses;
+    const invalidateExtensions = () => context.invalidateInvokeAll?.('get_extensions');
 
     router.all('/api/extensions/discover', async () => {
         const extensions = await context.safeInvoke('get_extensions');
@@ -32,6 +34,7 @@ export function registerExtensionRoutes(router, context, responses) {
                 branch: typeof body?.branch === 'string' && body.branch.trim() ? body.branch.trim() : null,
                 locale: getSillyTavernLocale(),
             }),
+            after: invalidateExtensions,
             map: (result, { body }) => ({
                 display_name: result?.display_name || body?.url || 'Extension',
                 author: result?.author || 'Unknown',
@@ -44,12 +47,13 @@ export function registerExtensionRoutes(router, context, responses) {
             path: '/api/extensions/update',
             command: 'update_extension',
             args: extensionRef,
+            after: invalidateExtensions,
             map: result => ({
                 isUpToDate: Boolean(result?.is_up_to_date),
                 shortCommitHash: result?.short_commit_hash || 'unknown',
             }),
         },
-        { path: '/api/extensions/delete', command: 'delete_extension', args: extensionRef, ok: true },
+        { path: '/api/extensions/delete', command: 'delete_extension', args: extensionRef, after: invalidateExtensions, ok: true },
         {
             path: '/api/extensions/version',
             command: 'get_extension_version',
@@ -69,6 +73,7 @@ export function registerExtensionRoutes(router, context, responses) {
                 source: body?.source || 'local',
                 destination: body?.destination || 'global',
             }),
+            after: invalidateExtensions,
             ok: true,
         },
         { path: '/api/extensions/branches', command: 'get_extension_branches', args: extensionRef },
@@ -76,6 +81,7 @@ export function registerExtensionRoutes(router, context, responses) {
             path: '/api/extensions/switch',
             command: 'switch_extension_branch',
             args: ({ body }) => ({ ...extensionRef({ body }), branch: body?.branch || '' }),
+            after: invalidateExtensions,
             response: () => new Response(null, { status: 204 }),
         },
     ]);
@@ -83,6 +89,9 @@ export function registerExtensionRoutes(router, context, responses) {
     // Thin compatibility shims for `/api/extensions/data-migration/*` delegating to native archive IPC commands.
     router.post('/api/extensions/data-migration/import', async () => {
         const result = await context.safeInvoke('import_data_archive_from_picker');
+        for (const target of getInvalidatedCacheCommands('import_data_archive_from_picker')) {
+            context.invalidateInvokeAll?.(target);
+        }
         return jsonResponse({ ok: true, ...result });
     });
 

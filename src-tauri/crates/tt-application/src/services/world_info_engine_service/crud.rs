@@ -21,6 +21,16 @@ impl WorldInfoEngineService {
         Ok(self.world_info_repository.list_world_books_meta().await?)
     }
 
+    pub async fn get_book_meta(
+        &self,
+        book_name: &str,
+    ) -> Result<Option<WorldBookMeta>, ApplicationError> {
+        Ok(self
+            .world_info_repository
+            .get_world_book_meta(book_name)
+            .await?)
+    }
+
     pub async fn list_entries(&self, book_name: &str) -> Result<Vec<WorldEntry>, ApplicationError> {
         Ok(self.world_info_repository.list_entries(book_name).await?)
     }
@@ -38,10 +48,21 @@ impl WorldInfoEngineService {
         book_name: &str,
         entry: WorldEntry,
     ) -> Result<WorldEntry, ApplicationError> {
-        Ok(self
+        self.upsert_entry_with_revision(book_name, entry, None)
+            .await
+    }
+
+    pub async fn upsert_entry_with_revision(
+        &self,
+        book_name: &str,
+        entry: WorldEntry,
+        expected_revision: Option<i64>,
+    ) -> Result<WorldEntry, ApplicationError> {
+        let (saved, _) = self
             .world_info_repository
-            .upsert_entry(book_name, entry)
-            .await?)
+            .upsert_entry_with_revision(book_name, entry, expected_revision)
+            .await?;
+        Ok(saved)
     }
 
     pub async fn upsert_entries_batch(
@@ -49,10 +70,21 @@ impl WorldInfoEngineService {
         book_name: &str,
         entries: Vec<WorldEntry>,
     ) -> Result<Vec<WorldEntry>, ApplicationError> {
-        Ok(self
+        self.upsert_entries_batch_with_revision(book_name, entries, None)
+            .await
+    }
+
+    pub async fn upsert_entries_batch_with_revision(
+        &self,
+        book_name: &str,
+        entries: Vec<WorldEntry>,
+        expected_revision: Option<i64>,
+    ) -> Result<Vec<WorldEntry>, ApplicationError> {
+        let (saved, _) = self
             .world_info_repository
-            .upsert_entries_batch(book_name, entries)
-            .await?)
+            .upsert_entries_batch_with_revision(book_name, entries, expected_revision)
+            .await?;
+        Ok(saved)
     }
 
     pub async fn replace_book_entries(
@@ -72,10 +104,21 @@ impl WorldInfoEngineService {
         book_name: &str,
         uids: &[i64],
     ) -> Result<usize, ApplicationError> {
-        Ok(self
+        self.delete_entries_with_revision(book_name, uids, None)
+            .await
+    }
+
+    pub async fn delete_entries_with_revision(
+        &self,
+        book_name: &str,
+        uids: &[i64],
+        expected_revision: Option<i64>,
+    ) -> Result<usize, ApplicationError> {
+        let (deleted, _) = self
             .world_info_repository
-            .delete_entries(book_name, uids)
-            .await?)
+            .delete_entries_with_revision(book_name, uids, expected_revision)
+            .await?;
+        Ok(deleted)
     }
 
     /// Updates an entry's L1 summary card explicitly (manual user edit or explicit LLM polish).

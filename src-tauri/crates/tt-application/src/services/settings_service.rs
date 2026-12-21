@@ -487,89 +487,47 @@ impl SettingsService {
             Ok::<_, ApplicationError>((settings.to_string(), revision))
         };
 
-        let ai_settings = async {
-            let (koboldai, novelai, openai, textgen) = tokio::try_join!(
-                self.settings_repository.get_koboldai_settings(),
-                self.settings_repository.get_novelai_settings(),
-                self.settings_repository.get_openai_settings(),
-                self.settings_repository.get_textgen_settings(),
-            )?;
-
-            Ok::<_, ApplicationError>((koboldai, novelai, openai, textgen))
+        let presets_snapshot = async {
+            Ok::<_, ApplicationError>(self.settings_repository.get_presets_snapshot().await?)
         };
 
-        let presets = async {
-            let (
-                themes,
-                moving_ui_presets,
-                quick_reply_presets,
-                instruct_presets,
-                context_presets,
-                sysprompt_presets,
-                reasoning_presets,
-            ) = tokio::try_join!(
+        let other_collections = async {
+            let (themes, moving_ui_presets, quick_reply_presets, world_names) = tokio::try_join!(
                 self.settings_repository.get_themes(),
                 self.settings_repository.get_moving_ui_presets(),
                 self.settings_repository.get_quick_reply_presets(),
-                self.settings_repository.get_instruct_presets(),
-                self.settings_repository.get_context_presets(),
-                self.settings_repository.get_sysprompt_presets(),
-                self.settings_repository.get_reasoning_presets(),
+                self.settings_repository.get_world_names(),
             )?;
 
-            Ok::<_, ApplicationError>((
-                themes,
-                moving_ui_presets,
-                quick_reply_presets,
-                instruct_presets,
-                context_presets,
-                sysprompt_presets,
-                reasoning_presets,
-            ))
+            Ok::<_, ApplicationError>((themes, moving_ui_presets, quick_reply_presets, world_names))
         };
-
-        let world_names =
-            async { Ok::<_, ApplicationError>(self.settings_repository.get_world_names().await?) };
 
         let (
             (settings_json, tauritavern_settings_revision),
-            (
-                (koboldai_settings, koboldai_setting_names),
-                (novelai_settings, novelai_setting_names),
-                (openai_settings, openai_setting_names),
-                (textgen_settings, textgen_setting_names),
-            ),
-            world_names,
-            (
-                themes,
-                moving_ui_presets,
-                quick_reply_presets,
-                instruct_presets,
-                context_presets,
-                sysprompt_presets,
-                reasoning_presets,
-            ),
-        ) = tokio::try_join!(settings_json, ai_settings, world_names, presets)?;
+            presets_snapshot,
+            (themes, moving_ui_presets, quick_reply_presets, world_names),
+        ) = tokio::try_join!(settings_json, presets_snapshot, other_collections)?;
 
         let response = SillyTavernSettingsResponseDto {
             settings: settings_json,
             tauritavern_settings_revision,
-            koboldai_settings,
-            koboldai_setting_names,
+            koboldai_settings: presets_snapshot.koboldai_settings,
+            koboldai_setting_names: presets_snapshot.koboldai_setting_names,
             world_names,
-            novelai_settings,
-            novelai_setting_names,
-            openai_settings,
-            openai_setting_names,
-            textgenerationwebui_presets: textgen_settings,
-            textgenerationwebui_preset_names: textgen_setting_names,
+            novelai_settings: presets_snapshot.novelai_settings,
+            novelai_setting_names: presets_snapshot.novelai_setting_names,
+            openai_settings: presets_snapshot.openai_settings,
+            openai_setting_names: presets_snapshot.openai_setting_names,
+            textgenerationwebui_presets: presets_snapshot.textgen_settings,
+            textgenerationwebui_preset_names: presets_snapshot.textgen_setting_names,
             themes,
             moving_ui_presets,
             quick_reply_presets,
-            instruct: instruct_presets,
-            context: context_presets,
-            sysprompt: sysprompt_presets,
-            reasoning: reasoning_presets,
+            instruct: presets_snapshot.instruct_presets,
+            context: presets_snapshot.context_presets,
+            sysprompt: presets_snapshot.sysprompt_presets,
+            reasoning: presets_snapshot.reasoning_presets,
+            preset_revisions: presets_snapshot.preset_revisions,
             enable_extensions: true,
             enable_extensions_auto_update: true,
             enable_accounts: false,
@@ -1088,6 +1046,13 @@ mod tests {
 
         async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
             Ok((Vec::new(), Vec::new()))
+        }
+
+        async fn get_presets_snapshot(
+            &self,
+        ) -> Result<tt_ports::repositories::settings_repository::PresetsSettingsSnapshot, DomainError>
+        {
+            Ok(tt_ports::repositories::settings_repository::PresetsSettingsSnapshot::default())
         }
 
         async fn get_world_names(&self) -> Result<Vec<String>, DomainError> {

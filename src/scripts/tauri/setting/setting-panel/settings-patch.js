@@ -7,6 +7,20 @@ const CHAT_BACKUP_STORAGE_UNIT_BYTES = {
     GiB: 1024 * 1024 * 1024,
 };
 
+/** @typedef {keyof typeof CHAT_BACKUP_STORAGE_UNIT_BYTES} ChatBackupStorageUnit */
+
+/**
+ * @param {unknown} unit
+ * @returns {unit is ChatBackupStorageUnit}
+ */
+function isChatBackupStorageUnit(unit) {
+    return typeof unit === 'string' && Object.hasOwn(CHAT_BACKUP_STORAGE_UNIT_BYTES, unit);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {number}
+ */
 function normalizeChatBackupLimit(value) {
     if (
         (typeof value !== 'number' && typeof value !== 'string')
@@ -23,11 +37,16 @@ function normalizeChatBackupLimit(value) {
     return normalized;
 }
 
+/**
+ * @param {unknown} value
+ * @param {unknown} unit
+ * @returns {number}
+ */
 function normalizeChatBackupStorageBytes(value, unit) {
     if (
         (typeof value !== 'number' && typeof value !== 'string')
         || (typeof value === 'string' && value.trim() === '')
-        || !Object.hasOwn(CHAT_BACKUP_STORAGE_UNIT_BYTES, unit)
+        || !isChatBackupStorageUnit(unit)
     ) {
         throw new Error('Chat backup storage limit must be -1, 0, or a positive number.');
     }
@@ -48,6 +67,10 @@ function normalizeChatBackupStorageBytes(value, unit) {
     return bytes;
 }
 
+/**
+ * @param {{ maxFilesPerPrefix: number, maxTotalFiles: number, maxTotalBytes: number }} settings
+ * @returns {boolean}
+ */
 function isChatBackupHistoryDisabled(settings) {
     return settings.maxFilesPerPrefix === 0
         || settings.maxTotalFiles === 0

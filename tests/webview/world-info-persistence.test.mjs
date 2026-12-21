@@ -1,6 +1,6 @@
 import { expect, onTestFinished, test } from '@rstest/core';
 import { createFrontend, createPaginationWaiter } from '../helpers/frontend.mjs';
-import { createByteCommitHandlers, stubWindowInvoke } from '../helpers/ipc-commit-stub.mjs';
+import { createByteCommitHandlers, createWorldInfoOpenHandlers, stubWindowInvoke } from '../helpers/ipc-commit-stub.mjs';
 
 const encodeJson = value => new TextEncoder().encode(JSON.stringify(value));
 
@@ -74,8 +74,8 @@ test('editing after a backend lorebook update preserves the new document', async
     const newDocument = { entries: { 0: entry(0, 'new content'), 1: entry(1, 'new entry') } };
     let saved;
     stubWindowInvoke(window, {
-        get_world_info: () => encodeJson(newDocument),
-        ...createByteCommitHandlers('world_info', ({ text }) => { saved = JSON.parse(text).data; }),
+        ...createWorldInfoOpenHandlers(() => ({ bytes: encodeJson(newDocument), revision: 2 })),
+        ...createByteCommitHandlers('world_info', ({ text }) => { saved = JSON.parse(text).data; return { revision: 3 }; }),
     });
     window.fetch = async (url) => {
         if (url === '/api/settings/get') return new window.Response(JSON.stringify({ world_names: ['Book'] }));
@@ -155,10 +155,10 @@ test('world info failures stop dependent reads and leave unrelated saves and ret
             if (name === 'Broken' && !writable) throw { InternalServerError: 'disk error' };
             saved.set(name, data);
         }),
-        get_world_info: () => {
+        ...createWorldInfoOpenHandlers(() => {
             if (!readable) throw { InternalServerError: 'invalid JSON' };
             return encodeJson({ entries: { 0: { uid: 0, content: 'recovered read' } } });
-        },
+        }),
     });
 
     await worldInfo.saveWorldInfo('Broken', { entries: { 0: { uid: 0, content: 'pending save' } } });
@@ -236,18 +236,16 @@ test('prefetchWorldInfos reads distinct uncached books concurrently and preserve
         releases.set(name, Promise.withResolvers());
     }
 
-    stubWindowInvoke(window, {
-        get_world_info: async ({ dto }) => {
-            requested.push(dto.name);
-            started.get(dto.name)?.resolve();
-            await releases.get(dto.name)?.promise;
-            if (dto.name === 'BookA') {
-                const rawJson = '{"entries":{"0":{"uid":0,"key":["alpha"],"content":"book-a","__proto__":{"marker":"own"}}}}';
-                return new TextEncoder().encode(rawJson);
-            }
-            return encodeJson({ entries: { 0: { uid: 0, key: ['beta'], content: 'book-b' } } });
-        },
-    });
+    stubWindowInvoke(window, createWorldInfoOpenHandlers(async ({ dto }) => {
+        requested.push(dto.name);
+        started.get(dto.name)?.resolve();
+        await releases.get(dto.name)?.promise;
+        if (dto.name === 'BookA') {
+            const rawJson = '{"entries":{"0":{"uid":0,"key":["alpha"],"content":"book-a","__proto__":{"marker":"own"}}}}';
+            return { bytes: new TextEncoder().encode(rawJson), revision: 1 };
+        }
+        return { bytes: encodeJson({ entries: { 0: { uid: 0, key: ['beta'], content: 'book-b' } } }), revision: 1 };
+    }));
 
     const prefetchPromise = persistence.prefetchWorldInfos(['BookA', 'BookA', 'BookB', '']);
     await Promise.all([started.get('BookA').promise, started.get('BookB').promise]);
@@ -278,4 +276,457 @@ test('prefetchWorldInfos reads distinct uncached books concurrently and preserve
     const clonedNullProto = await persistence.loadWorldInfo('NullProtoBook');
     expect(Object.getPrototypeOf(clonedNullProto.entries)).toBe(window.Object.prototype);
     expect(clonedNullProto.entries[0].content).toBe('null-proto');
+});
+
+test('A-04: createNewWorldInfo passes expectedRevision=0 and rejects concurrent duplicate creation with 409', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const worldInfo = await load('scripts/world-info.js');
+
+    const books = new Map();
+    const seenExpected = [];
+    stubWindowInvoke(window, {
+        ...createByteCommitHandlers('world_info', ({ metadata, text }) => {
+            seenExpected.push(metadata?.expectedRevision);
+            const { name, data } = JSON.parse(text);
+            const current = books.get(name)?.revision ?? 0;
+            if (metadata?.expectedRevision !== undefined && metadata.expectedRevision !== current) {
+                throw { Conflict: `World book "${name}" already exists at revision ${current}` };
+            }
+            const nextRevision = current + 1;
+            books.set(name, { data, revision: nextRevision });
+            return { revision: nextRevision };
+        }),
+    });
+    window.fetch = async (url, init) => {
+        if (url === '/api/worldinfo/sanitize-name') {
+            const body = JSON.parse(init?.body ?? '{}');
+            return window.Response.json({ name: body.name });
+        }
+        if (url === '/api/settings/get') {
+            return window.Response.json({ world_names: [...books.keys()] });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+    };
+
+    await worldInfo.updateWorldInfoList();
+    const first = await worldInfo.createNewWorldInfo('RaceBook');
+    expect(first).toBe(true);
+    expect(seenExpected[0]).toBe(0);
+    expect(books.get('RaceBook').revision).toBe(1);
+
+    // Simulate a second window racing with a stale world_names list (does not yet know 'RaceBook' exists).
+    const existingIndex = worldInfo.world_names.indexOf('RaceBook');
+    if (existingIndex !== -1) worldInfo.world_names.splice(existingIndex, 1);
+
+    await expect(worldInfo.createNewWorldInfo('RaceBook')).rejects.toThrow(/409/);
+    expect(seenExpected).toEqual([0, 0]);
+    expect(books.get('RaceBook').revision).toBe(1);
+    expect(worldInfo.hasWorldInfoConflict('RaceBook')).toBe(false);
+});
+
+test('A-05: stale deleteWorldInfo passes tracked revision, rejects 409, and keeps book intact until reloaded', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const worldInfo = await load('scripts/world-info.js');
+
+    const remote = new Map([
+        ['GuardedDelete', { data: { entries: { 0: { uid: 0, content: 'v1' } } }, revision: 1 }],
+    ]);
+    const deleteAttempts = [];
+    stubWindowInvoke(window, {
+        ...createWorldInfoOpenHandlers(({ dto }) => {
+            const book = remote.get(dto.name);
+            if (!book) return null;
+            return { bytes: encodeJson(book.data), revision: book.revision };
+        }),
+        delete_world_info: ({ dto }) => {
+            deleteAttempts.push(dto);
+            const book = remote.get(dto.name);
+            if (!book) throw { NotFound: 'missing' };
+            if (dto.expectedRevision !== undefined && dto.expectedRevision !== book.revision) {
+                throw { Conflict: `Expected ${dto.expectedRevision}, current ${book.revision}` };
+            }
+            remote.delete(dto.name);
+        },
+    });
+    window.fetch = async (url) => {
+        if (url === '/api/settings/get') return window.Response.json({ world_names: [...remote.keys()] });
+        throw new Error(`Unexpected request: ${url}`);
+    };
+
+    await worldInfo.updateWorldInfoList();
+    worldInfo.selected_world_info.push('GuardedDelete');
+    const loaded = await worldInfo.loadWorldInfo('GuardedDelete');
+    expect(loaded.entries[0].content).toBe('v1');
+
+    // Concurrent external write bumps revision 1 -> 2 before delete executes.
+    remote.set('GuardedDelete', { data: { entries: { 0: { uid: 0, content: 'v2 external' } } }, revision: 2 });
+
+    const staleDeleted = await worldInfo.deleteWorldInfo('GuardedDelete');
+    expect(staleDeleted).toBe(false);
+    expect(deleteAttempts[0]).toEqual({ name: 'GuardedDelete', expectedRevision: 1 });
+    expect(remote.has('GuardedDelete')).toBe(true);
+    expect(worldInfo.selected_world_info).toContain('GuardedDelete');
+    expect(worldInfo.hasWorldInfoConflict('GuardedDelete')).toBe(true);
+
+    // Reload establishes revision 2 baseline; deleting now succeeds cleanly.
+    const refreshed = await worldInfo.reloadWorldInfoAfterConflict('GuardedDelete');
+    expect(refreshed.entries[0].content).toBe('v2 external');
+    expect(worldInfo.hasWorldInfoConflict('GuardedDelete')).toBe(false);
+
+    const deleted = await worldInfo.deleteWorldInfo('GuardedDelete');
+    expect(deleted).toBe(true);
+    expect(deleteAttempts[1]).toEqual({ name: 'GuardedDelete', expectedRevision: 2 });
+    expect(remote.has('GuardedDelete')).toBe(false);
+});
+
+test('A-08: 409 conflict pauses auto-save retries without livelock and recovers via reload or explicit force overwrite', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const worldInfo = await load('scripts/world-info.js');
+    const { eventSource, event_types } = await load('scripts/events.js');
+    const $ = window.jQuery;
+    const waitForPagination = createPaginationWaiter(window);
+
+    const entry = (uid, content) => ({ ...structuredClone(worldInfo.newWorldInfoEntryTemplate), uid, content });
+    const remote = new Map([
+        ['ConflictBook', { data: { entries: { 0: entry(0, 'v1 initial') } }, revision: 1 }],
+        ['HealthyBook', { data: { entries: { 0: entry(0, 'healthy v1') } }, revision: 1 }],
+    ]);
+    const commitCalls = [];
+    const openCalls = [];
+
+    stubWindowInvoke(window, {
+        ...createWorldInfoOpenHandlers(({ dto }) => {
+            openCalls.push(dto.name);
+            const book = remote.get(dto.name);
+            if (!book) return null;
+            return { bytes: encodeJson(book.data), revision: book.revision };
+        }),
+        ...createByteCommitHandlers('world_info', ({ metadata, text }) => {
+            const { name, data } = JSON.parse(text);
+            commitCalls.push({ name, expectedRevision: metadata?.expectedRevision, content: data?.entries?.[0]?.content });
+            const current = remote.get(name)?.revision ?? 0;
+            if (metadata?.expectedRevision !== undefined && metadata.expectedRevision !== current) {
+                throw { Conflict: `World book "${name}" revision conflict: expected ${metadata.expectedRevision}, current ${current}` };
+            }
+            const nextRevision = current + 1;
+            remote.set(name, { data, revision: nextRevision });
+            return { revision: nextRevision };
+        }),
+    });
+    window.fetch = async (url) => {
+        if (url === '/api/settings/get') return window.Response.json({ world_names: [...remote.keys()] });
+        throw new Error(`Unexpected request: ${url}`);
+    };
+
+    await worldInfo.updateWorldInfoList();
+    worldInfo.initWorldInfo();
+    $('#world_editor_select').val('0');
+    await waitForPagination(() => worldInfo.showWorldEditor('ConflictBook'));
+    await worldInfo.loadWorldInfo('HealthyBook');
+
+    // External writer bumps ConflictBook revision 1 -> 2.
+    remote.set('ConflictBook', { data: { entries: { 0: entry(0, 'v2 remote') } }, revision: 2 });
+
+    // Local save carrying expectedRevision=1 hits 409 Conflict and enters conflict state.
+    await expect(
+        worldInfo.saveWorldInfo('ConflictBook', { entries: { 0: entry(0, 'local draft 1') } }, true),
+    ).rejects.toThrow(/409/);
+
+    expect(worldInfo.hasWorldInfoConflict('ConflictBook')).toBe(true);
+    expect(worldInfo.getWorldInfoConflict('ConflictBook').localData.entries[0].content).toBe('local draft 1');
+    const banner = window.document.getElementById('world_info_conflict_banner');
+    expect(banner).not.toBeNull();
+    expect(banner.querySelector('button[data-action="reload"]')).not.toBeNull();
+    expect(banner.querySelector('button[data-action="force"]')).not.toBeNull();
+
+    const callsAfterFirstConflict = commitCalls.filter(c => c.name === 'ConflictBook').length;
+    expect(callsAfterFirstConflict).toBe(1);
+
+    // Further debounced edits, passive flushes, and generation-start flushes must NEVER re-submit stale revision to backend.
+    await worldInfo.saveWorldInfo('ConflictBook', { entries: { 0: entry(0, 'local draft 2') } }, false);
+    await worldInfo.saveWorldInfo('HealthyBook', { entries: { 0: entry(0, 'healthy v2') } }, false);
+    await worldInfo.flushWorldInfoSaves('worldinfo_debounced_save');
+    // Unrelated HealthyBook still saves cleanly while ConflictBook is paused!
+    expect(remote.get('HealthyBook').data.entries[0].content).toBe('healthy v2');
+    expect(remote.get('HealthyBook').revision).toBe(2);
+    expect(commitCalls.filter(c => c.name === 'ConflictBook').length).toBe(1);
+
+    // Explicit flush / generation boundary rejects with conflict error without issuing another stale IPC commit.
+    await expect(worldInfo.flushWorldInfoSaves('worldinfo_read', ['ConflictBook'])).rejects.toThrow(/409/);
+    await eventSource.emit(event_types.GENERATION_STARTED);
+    expect(commitCalls.filter(c => c.name === 'ConflictBook').length).toBe(1);
+    expect(worldInfo.getWorldInfoConflict('ConflictBook').localData.entries[0].content).toBe('local draft 2');
+
+    // Recovery Path 1: Reload latest remote version clears conflict state and establishes revision 2 baseline.
+    const reloaded = await worldInfo.reloadWorldInfoAfterConflict('ConflictBook');
+    expect(reloaded.entries[0].content).toBe('v2 remote');
+    expect(worldInfo.hasWorldInfoConflict('ConflictBook')).toBe(false);
+    expect(window.document.getElementById('world_info_conflict_banner')).toBeNull();
+
+    // Normal edit after reload succeeds cleanly with expectedRevision=2 -> revision 3.
+    await worldInfo.saveWorldInfo('ConflictBook', { entries: { 0: entry(0, 'v3 after reload') } }, true);
+    expect(remote.get('ConflictBook').revision).toBe(3);
+    expect(commitCalls.at(-1)).toEqual({ name: 'ConflictBook', expectedRevision: 2, content: 'v3 after reload' });
+
+    // Trigger a second conflict (remote bumps 3 -> 4), then test Recovery Path 2: explicit force overwrite.
+    remote.set('ConflictBook', { data: { entries: { 0: entry(0, 'v4 remote') } }, revision: 4 });
+    await expect(
+        worldInfo.saveWorldInfo('ConflictBook', { entries: { 0: entry(0, 'local force draft') } }, true),
+    ).rejects.toThrow(/409/);
+    expect(worldInfo.hasWorldInfoConflict('ConflictBook')).toBe(true);
+
+    const openCallsBeforeForce = openCalls.length;
+    await worldInfo.forceOverwriteWorldInfoAfterConflict('ConflictBook');
+    // Must NEVER silently re-read remote revision to replay stale data; must explicitly force overwrite.
+    expect(openCalls.length).toBe(openCallsBeforeForce);
+    expect(commitCalls.at(-1)).toEqual({ name: 'ConflictBook', expectedRevision: undefined, content: 'local force draft' });
+    expect(remote.get('ConflictBook').revision).toBe(5);
+    expect(remote.get('ConflictBook').data.entries[0].content).toBe('local force draft');
+    expect(worldInfo.hasWorldInfoConflict('ConflictBook')).toBe(false);
+
+    // Subsequent regular save resumes normal CAS at revision 5 -> 6.
+    await worldInfo.saveWorldInfo('ConflictBook', { entries: { 0: entry(0, 'v6 normal cas') } }, true);
+    expect(commitCalls.at(-1)).toEqual({ name: 'ConflictBook', expectedRevision: 5, content: 'v6 normal cas' });
+    expect(remote.get('ConflictBook').revision).toBe(6);
+});
+
+test('R3-07: newer edits submitted via different object references during a 409 wait survive flush and force overwrite', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const persistence = await load('scripts/world-info-persistence.js');
+
+    const remote = new Map([
+        ['RaceBook', { data: { entries: { 0: { uid: 0, content: 'v1 initial' } } }, revision: 1 }],
+    ]);
+    const commitCalls = [];
+    const firstCommitStarted = Promise.withResolvers();
+    const releaseFirstConflict = Promise.withResolvers();
+
+    stubWindowInvoke(window, {
+        ...createWorldInfoOpenHandlers(({ dto }) => {
+            const book = remote.get(dto.name);
+            if (!book) return null;
+            return { bytes: encodeJson(book.data), revision: book.revision };
+        }),
+        ...createByteCommitHandlers('world_info', async ({ metadata, text }) => {
+            const { name, data } = JSON.parse(text);
+            commitCalls.push({
+                name,
+                expectedRevision: metadata?.expectedRevision,
+                content: data?.entries?.[0]?.content,
+            });
+            if (commitCalls.length === 1) {
+                firstCommitStarted.resolve();
+                await releaseFirstConflict.promise;
+            }
+            const current = remote.get(name)?.revision ?? 0;
+            if (metadata?.expectedRevision !== undefined && metadata.expectedRevision !== current) {
+                throw { Conflict: `World book "${name}" revision conflict: expected ${metadata.expectedRevision}, current ${current}` };
+            }
+            const nextRevision = current + 1;
+            remote.set(name, { data, revision: nextRevision });
+            return { revision: nextRevision };
+        }),
+    });
+
+    // Establish local revision 1 baseline, then simulate an external write advancing remote to 2.
+    const initial = await persistence.loadWorldInfo('RaceBook');
+    expect(initial.entries[0].content).toBe('v1 initial');
+    remote.set('RaceBook', { data: { entries: { 0: { uid: 0, content: 'v2 remote' } } }, revision: 2 });
+
+    // Start save A with object reference A; hold its 409 response in flight.
+    const docA = { entries: { 0: { uid: 0, content: 'stale edit A' } } };
+    const saveA = persistence.saveWorldInfo('RaceBook', docA, true);
+    await firstCommitStarted.promise;
+
+    // While save A is awaiting 409, submit newer edit B through a DIFFERENT object reference.
+    const docB = { entries: { 0: { uid: 0, content: 'newer edit B' } } };
+    await persistence.saveWorldInfo('RaceBook', docB, false);
+
+    // Release save A's 409 failure.
+    releaseFirstConflict.resolve();
+    await expect(saveA).rejects.toThrow(/409/);
+
+    // Parked conflict MUST preserve newer edit B (not stale A) while tracking original expectedRevision=1.
+    expect(persistence.hasWorldInfoConflict('RaceBook')).toBe(true);
+    const conflictAfterA = persistence.getWorldInfoConflict('RaceBook');
+    expect(conflictAfterA.expectedRevision).toBe(1);
+    expect(conflictAfterA.localData.entries[0].content).toBe('newer edit B');
+
+    // Passive and explicit flushes MUST NOT drop edit B or auto-retry against backend.
+    await persistence.flushWorldInfoSaves('worldinfo_debounced_save');
+    await expect(persistence.flushWorldInfoSaves('worldinfo_flush', ['RaceBook'])).rejects.toThrow(/409/);
+    expect(commitCalls.length).toBe(1);
+    expect(persistence.getWorldInfoConflict('RaceBook').localData.entries[0].content).toBe('newer edit B');
+
+    // Force overwrite MUST submit newer edit B (never stale copy A).
+    const forcedB = await persistence.forceOverwriteWorldInfo('RaceBook');
+    expect(commitCalls.at(-1)).toEqual({
+        name: 'RaceBook',
+        expectedRevision: undefined,
+        content: 'newer edit B',
+    });
+    expect(remote.get('RaceBook').data.entries[0].content).toBe('newer edit B');
+    expect(remote.get('RaceBook').revision).toBe(3);
+    expect(forcedB.entries[0].content).toBe('newer edit B');
+    expect(persistence.hasWorldInfoConflict('RaceBook')).toBe(false);
+
+    // Verify edits via another object reference while already parked in 409 also win on Force Overwrite.
+    remote.set('RaceBook', { data: { entries: { 0: { uid: 0, content: 'v4 remote' } } }, revision: 4 });
+    const docC1 = { entries: { 0: { uid: 0, content: 'parked edit C1' } } };
+    await expect(persistence.saveWorldInfo('RaceBook', docC1, true)).rejects.toThrow(/409/);
+    const commitsAfterSecondConflict = commitCalls.length;
+
+    const docC2 = { entries: { 0: { uid: 0, content: 'latest edit C2' } } };
+    await persistence.saveWorldInfo('RaceBook', docC2, false);
+    await persistence.flushWorldInfoSaves('worldinfo_debounced_save');
+    expect(commitCalls.length).toBe(commitsAfterSecondConflict);
+    expect(persistence.getWorldInfoConflict('RaceBook').localData.entries[0].content).toBe('latest edit C2');
+
+    await persistence.forceOverwriteWorldInfo('RaceBook');
+    expect(commitCalls.at(-1)).toEqual({
+        name: 'RaceBook',
+        expectedRevision: undefined,
+        content: 'latest edit C2',
+    });
+    expect(remote.get('RaceBook').data.entries[0].content).toBe('latest edit C2');
+    expect(remote.get('RaceBook').revision).toBe(5);
+});
+
+test('P1-R3-02: edits made while forceOverwriteWorldInfo is in flight are preserved and flushed on the new revision', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const persistence = await load('scripts/world-info-persistence.js');
+
+    const remote = new Map([
+        ['ForceRaceBook', { data: { entries: { 0: { uid: 0, content: 'v1 initial' } } }, revision: 1 }],
+    ]);
+    const commitCalls = [];
+    let activeGate = null;
+
+    stubWindowInvoke(window, {
+        ...createWorldInfoOpenHandlers(({ dto }) => {
+            const book = remote.get(dto.name);
+            if (!book) return null;
+            return { bytes: encodeJson(book.data), revision: book.revision };
+        }),
+        ...createByteCommitHandlers('world_info', async ({ metadata, text }) => {
+            const { name, data } = JSON.parse(text);
+            const content = data?.entries?.[0]?.content;
+            commitCalls.push({
+                name,
+                expectedRevision: metadata?.expectedRevision,
+                content,
+            });
+            if (activeGate && activeGate.match(content, metadata?.expectedRevision)) {
+                const gate = activeGate;
+                activeGate = null;
+                gate.started.resolve();
+                await gate.release.promise;
+            }
+            const current = remote.get(name)?.revision ?? 0;
+            if (metadata?.expectedRevision !== undefined && metadata.expectedRevision !== current) {
+                throw { Conflict: `World book "${name}" revision conflict: expected ${metadata.expectedRevision}, current ${current}` };
+            }
+            const nextRevision = current + 1;
+            remote.set(name, { data, revision: nextRevision });
+            return { revision: nextRevision };
+        }),
+    });
+
+    // Establish revision 1 baseline, then simulate an external write advancing remote to revision 2.
+    const initial = await persistence.loadWorldInfo('ForceRaceBook');
+    expect(initial.entries[0].content).toBe('v1 initial');
+    remote.set('ForceRaceBook', { data: { entries: { 0: { uid: 0, content: 'v2 remote' } } }, revision: 2 });
+
+    // T1: Save A encounters 409 Conflict and parks the conflict.
+    const docA = { entries: { 0: { uid: 0, content: 'edit A' } } };
+    await expect(persistence.saveWorldInfo('ForceRaceBook', docA, true)).rejects.toThrow(/409/);
+    expect(persistence.hasWorldInfoConflict('ForceRaceBook')).toBe(true);
+    expect(persistence.getWorldInfoConflict('ForceRaceBook').localVersion).toBe(1);
+
+    // T2: User edits B while parked in conflict state.
+    const docB = { entries: { 0: { uid: 0, content: 'edit B' } } };
+    await persistence.saveWorldInfo('ForceRaceBook', docB, false);
+    expect(persistence.getWorldInfoConflict('ForceRaceBook').localData.entries[0].content).toBe('edit B');
+    expect(persistence.getWorldInfoConflict('ForceRaceBook').localVersion).toBe(2);
+
+    // T3: Start forceOverwriteWorldInfo sending B, paused while in flight.
+    const forceBGate = {
+        match: (content, expectedRevision) => content === 'edit B' && expectedRevision === undefined,
+        started: Promise.withResolvers(),
+        release: Promise.withResolvers(),
+    };
+    activeGate = forceBGate;
+    const forceBPromise = persistence.forceOverwriteWorldInfo('ForceRaceBook');
+    await forceBGate.started.promise;
+
+    // T4: While force overwrite B is in flight, submit newer edit C via a different object reference.
+    const docC = { entries: { 0: { uid: 0, content: 'edit C' } } };
+    await persistence.saveWorldInfo('ForceRaceBook', docC, false);
+    expect(persistence.getWorldInfoConflict('ForceRaceBook').localData.entries[0].content).toBe('edit C');
+    expect(persistence.getWorldInfoConflict('ForceRaceBook').localVersion).toBe(3);
+
+    // T5: Release force overwrite B -> succeeds with authoritative revision 3 and re-queues edit C.
+    forceBGate.release.resolve();
+    const afterForceB = await forceBPromise;
+    expect(afterForceB.entries[0].content).toBe('edit C');
+    expect(persistence.hasWorldInfoConflict('ForceRaceBook')).toBe(false);
+    expect(remote.get('ForceRaceBook').revision).toBe(3);
+    expect(remote.get('ForceRaceBook').data.entries[0].content).toBe('edit B');
+
+    // T6: Flush persists edit C using the new authoritative expectedRevision=3, leaving no conflict.
+    await persistence.flushWorldInfoSaves();
+    expect(commitCalls.at(-1)).toEqual({
+        name: 'ForceRaceBook',
+        expectedRevision: 3,
+        content: 'edit C',
+    });
+    expect(remote.get('ForceRaceBook').data.entries[0].content).toBe('edit C');
+    expect(remote.get('ForceRaceBook').revision).toBe(4);
+    expect(persistence.hasWorldInfoConflict('ForceRaceBook')).toBe(false);
+
+    // A subsequent flush is a clean no-op with no stale dirty or conflict entries left behind.
+    const commitsAfterC = commitCalls.length;
+    await persistence.flushWorldInfoSaves();
+    expect(commitCalls.length).toBe(commitsAfterC);
+
+    // Second interleaving: queued second force overwrite + additional in-flight edit never regress to older snapshots.
+    remote.set('ForceRaceBook', { data: { entries: { 0: { uid: 0, content: 'v5 remote' } } }, revision: 5 });
+    await expect(
+        persistence.saveWorldInfo('ForceRaceBook', { entries: { 0: { uid: 0, content: 'edit D' } } }, true),
+    ).rejects.toThrow(/409/);
+
+    const forceDGate = {
+        match: (content, expectedRevision) => content === 'edit D' && expectedRevision === undefined,
+        started: Promise.withResolvers(),
+        release: Promise.withResolvers(),
+    };
+    activeGate = forceDGate;
+    const forceDPromise = persistence.forceOverwriteWorldInfo('ForceRaceBook');
+    await forceDGate.started.promise;
+
+    await persistence.saveWorldInfo('ForceRaceBook', { entries: { 0: { uid: 0, content: 'edit E' } } }, false);
+    const queuedForceE = persistence.forceOverwriteWorldInfo('ForceRaceBook');
+    await persistence.saveWorldInfo('ForceRaceBook', { entries: { 0: { uid: 0, content: 'edit F' } } }, false);
+
+    forceDGate.release.resolve();
+    await Promise.all([forceDPromise, queuedForceE]);
+    await persistence.flushWorldInfoSaves();
+
+    expect(remote.get('ForceRaceBook').data.entries[0].content).toBe('edit F');
+    expect(persistence.hasWorldInfoConflict('ForceRaceBook')).toBe(false);
 });

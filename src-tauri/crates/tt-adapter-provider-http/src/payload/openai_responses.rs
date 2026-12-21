@@ -7,7 +7,7 @@ use tt_ports::repositories::chat_completion_repository::{
 };
 
 use super::content_parts::{InputPart, MediaPart, MediaSource, parse_openai_chat_content};
-use super::shared::{json_schema_fields, message_content_to_text};
+use super::shared::json_schema_fields;
 use super::tool_calls::message_tool_call_id;
 
 const REASONING_ENCRYPTED_CONTENT: &str = "reasoning.encrypted_content";
@@ -211,7 +211,10 @@ impl ResponsesTranscriptCompiler {
             return Ok(());
         }
 
-        let text = message_content_to_text(message.get("content"));
+        let text = match responses_input_message_content(message.get("content"), false)? {
+            Value::String(text) => text,
+            _ => unreachable!("allow_media=false always yields text-only content"),
+        };
         if !text.trim().is_empty() {
             self.input.push(json!({
                 "type": "message",
@@ -289,25 +292,23 @@ fn responses_input_content_part(
     part: &InputPart,
     allow_media: bool,
 ) -> Result<ResponsesInputContentPart, DomainError> {
-    let block = match part {
-        InputPart::Text(fragment) => return Ok(ResponsesInputContentPart::Text(fragment.clone())),
-        InputPart::Unknown { ty, value } => return responses_unknown_input_content_part(ty, value),
-        InputPart::Image(media) => responses_input_image(media),
-        InputPart::Audio(media) => responses_input_audio(media)?,
-        InputPart::Video(_) => {
-            return Err(DomainError::InvalidData(
-                "OpenAI Responses translator does not support video content parts".to_string(),
-            ));
-        }
-    };
-    if !allow_media {
-        return Err(DomainError::InvalidData(
+    match part {
+        InputPart::Text(fragment) => Ok(ResponsesInputContentPart::Text(fragment.clone())),
+        InputPart::Unknown { ty, value } => responses_unknown_input_content_part(ty, value),
+        InputPart::Video(_) => Err(DomainError::InvalidData(
+            "OpenAI Responses translator does not support video content parts".to_string(),
+        )),
+        InputPart::Image(_) | InputPart::Audio(_) if !allow_media => Err(DomainError::InvalidData(
             "OpenAI Responses media content is only supported on user and tool messages"
                 .to_string(),
-        ));
+        )),
+        InputPart::Image(media) => Ok(ResponsesInputContentPart::Block(responses_input_image(
+            media,
+        ))),
+        InputPart::Audio(media) => Ok(ResponsesInputContentPart::Block(responses_input_audio(
+            media,
+        )?)),
     }
-
-    Ok(ResponsesInputContentPart::Block(block))
 }
 
 fn responses_input_image(media: &MediaPart) -> Value {
@@ -876,29 +877,159 @@ mod tests {
     }
 
     #[test]
-    fn openai_responses_payload_rejects_media_content_outside_user_and_tool_messages() {
-        let payload = json!({
+    fn openai_responses_payload_supports_input_audio_file_id_and_rejects_remote_audio_url() {
+        let file_id_payload = json!({
             "chat_completion_source": "custom",
             "custom_api_format": "openai_responses",
-            "model": "gpt-5.5",
+            "model": "gpt-6.3-astra",
             "messages": [{
-                "role": "system",
-                "content": [{
-                    "type": "image_url",
-                    "image_url": { "url": "data:image/png;base64,AAAA" }
-                }]
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "transcribe" },
+                    { "type": "input_audio", "file_id": "file_audio_123" },
+                    { "type": "input_audio", "input_audio": { "format": "wav", "data": "BBBB" } }
+                ]
             }]
         })
         .as_object()
         .cloned()
         .expect("payload must be object");
 
-        let error = build(payload).expect_err("system image should fail");
-        assert!(
-            error
-                .to_string()
-                .contains("only supported on user and tool messages")
+        let (_endpoint, upstream) = build(file_id_payload).expect("input_audio should build");
+        assert_eq!(
+            upstream.pointer("/input/0/content"),
+            Some(&json!([
+                { "type": "input_text", "text": "transcribe" },
+                { "type": "input_audio", "file_id": "file_audio_123" },
+                { "type": "input_audio", "audio_url": "data:audio/wav;base64,BBBB" }
+            ]))
         );
+
+        for remote_part in [
+            json!({
+                "type": "audio_url",
+                "audio_url": { "url": "https://example.test/audio.wav" }
+            }),
+            json!({
+                "type": "input_audio",
+                "audio_url": "https://example.test/audio.wav"
+            }),
+        ] {
+            let remote_payload = json!({
+                "chat_completion_source": "custom",
+                "custom_api_format": "openai_responses",
+                "model": "gpt-6.3-astra",
+                "messages": [{
+                    "role": "user",
+                    "content": [remote_part]
+                }]
+            })
+            .as_object()
+            .cloned()
+            .expect("payload must be object");
+
+            let error = build(remote_payload).expect_err("remote audio URL should fail");
+            assert!(
+                error.to_string().contains("not a remote URL"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_responses_payload_preserves_tool_audio_data_url_and_file_id() {
+        let payload = json!({
+            "model": "gpt-6.3-astra",
+            "messages": [
+                { "role": "user", "content": "record" },
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_audio",
+                        "type": "function",
+                        "function": { "name": "record_clip", "arguments": "{}" }
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_audio",
+                    "content": [
+                        { "type": "text", "text": "clip ready" },
+                        {
+                            "type": "audio_url",
+                            "audio_url": { "url": "data:audio/wav;base64,AAAA" }
+                        },
+                        {
+                            "type": "input_audio",
+                            "file_id": "file_tool_audio"
+                        }
+                    ]
+                }
+            ]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (_endpoint, upstream) = build(payload).expect("tool audio should build");
+        let output = upstream["input"]
+            .as_array()
+            .expect("input array")
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .expect("function_call_output item");
+
+        assert_eq!(
+            output["output"],
+            json!([
+                { "type": "input_text", "text": "clip ready" },
+                { "type": "input_audio", "audio_url": "data:audio/wav;base64,AAAA" },
+                { "type": "input_audio", "file_id": "file_tool_audio" }
+            ])
+        );
+    }
+
+    #[test]
+    fn openai_responses_payload_rejects_media_content_outside_user_and_tool_messages() {
+        let media_parts = [
+            json!({
+                "type": "image_url",
+                "image_url": { "url": "data:image/png;base64,AAAA" }
+            }),
+            json!({
+                "type": "audio_url",
+                "audio_url": { "url": "data:audio/wav;base64,AAAA" }
+            }),
+            json!({
+                "type": "input_audio",
+                "file_id": "file_audio_1"
+            }),
+        ];
+
+        for role in ["system", "developer", "assistant"] {
+            for part in &media_parts {
+                let payload = json!({
+                    "chat_completion_source": "custom",
+                    "custom_api_format": "openai_responses",
+                    "model": "gpt-6.3-astra",
+                    "messages": [{
+                        "role": role,
+                        "content": [part.clone()]
+                    }]
+                })
+                .as_object()
+                .cloned()
+                .expect("payload must be object");
+
+                let error = build(payload).expect_err("non-user/tool media should fail");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("only supported on user and tool messages"),
+                    "role={role}, part={part}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

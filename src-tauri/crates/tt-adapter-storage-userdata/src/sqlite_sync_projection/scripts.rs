@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -76,14 +76,15 @@ fn default_true() -> bool {
 }
 
 pub(super) fn script_scope_sync_path(scope_kind: ScriptScopeKind, owner_id: &str) -> String {
+    let normalized = normalize_script_owner(scope_kind, owner_id);
     match scope_kind {
         ScriptScopeKind::Global => format!("{SCRIPTS_SYNC_PREFIX}/global.json"),
         ScriptScopeKind::Preset => {
-            let hash = sha256_hex(owner_id.as_bytes());
+            let hash = sha256_hex(normalized.as_bytes());
             format!("{SCRIPTS_SYNC_PREFIX}/preset/{hash}.json")
         }
         ScriptScopeKind::Character => {
-            let hash = sha256_hex(owner_id.as_bytes());
+            let hash = sha256_hex(normalized.as_bytes());
             format!("{SCRIPTS_SYNC_PREFIX}/character/{hash}.json")
         }
     }
@@ -93,8 +94,30 @@ pub(super) fn is_valid_owner_hash(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn collect_script_scopes(conn: &Connection) -> Result<Vec<(ScriptScopeKind, String)>, DomainError> {
-    let mut scopes = BTreeSet::<(String, String)>::new();
+fn order_raw_owners_canonical_first(
+    normalized_owner: &str,
+    raw_owners: BTreeSet<String>,
+) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(raw_owners.len());
+    if raw_owners.contains(normalized_owner) {
+        ordered.push(normalized_owner.to_owned());
+    }
+    for raw in raw_owners {
+        if raw != normalized_owner {
+            ordered.push(raw);
+        }
+    }
+    ordered
+}
+
+struct CollectedScriptScope {
+    scope_kind: ScriptScopeKind,
+    normalized_owner: String,
+    raw_owners: Vec<String>,
+}
+
+fn collect_script_scopes(conn: &Connection) -> Result<Vec<CollectedScriptScope>, DomainError> {
+    let mut grouped = BTreeMap::<(String, String), (ScriptScopeKind, BTreeSet<String>)>::new();
     for sql in [
         "SELECT DISTINCT scope_kind, owner_id FROM scripts",
         "SELECT DISTINCT scope_kind, owner_id FROM script_scope_seed_state",
@@ -108,18 +131,27 @@ fn collect_script_scopes(conn: &Connection) -> Result<Vec<(ScriptScopeKind, Stri
         for row in rows {
             let (scope_raw, owner_id) =
                 row.map_err(|e| map_sqlite_error("Read script sync scope row", e))?;
-            scopes.insert((scope_raw, owner_id));
+            let scope_kind = ScriptScopeKind::parse_db_str(&scope_raw)?;
+            let normalized = normalize_script_owner(scope_kind, &owner_id);
+            if scope_kind != ScriptScopeKind::Global && normalized.is_empty() {
+                continue;
+            }
+            grouped
+                .entry((scope_kind.as_db_str().to_owned(), normalized))
+                .or_insert_with(|| (scope_kind, BTreeSet::new()))
+                .1
+                .insert(owner_id);
         }
     }
 
-    let mut out = Vec::with_capacity(scopes.len());
-    for (scope_raw, owner_id) in scopes {
-        let scope_kind = ScriptScopeKind::parse_db_str(&scope_raw)?;
-        let normalized = normalize_script_owner(scope_kind, &owner_id);
-        if scope_kind != ScriptScopeKind::Global && normalized.is_empty() {
-            continue;
-        }
-        out.push((scope_kind, normalized));
+    let mut out = Vec::with_capacity(grouped.len());
+    for ((_, normalized_owner), (scope_kind, raw_owners)) in grouped {
+        let raw_owners = order_raw_owners_canonical_first(&normalized_owner, raw_owners);
+        out.push(CollectedScriptScope {
+            scope_kind,
+            normalized_owner,
+            raw_owners,
+        });
     }
     Ok(out)
 }
@@ -127,18 +159,25 @@ fn collect_script_scopes(conn: &Connection) -> Result<Vec<(ScriptScopeKind, Stri
 fn serialize_script_scope(
     conn: &Connection,
     scope_kind: ScriptScopeKind,
-    owner_id: &str,
+    normalized_owner: &str,
+    raw_owners: &[String],
 ) -> Result<Option<SyncProjectedFile>, DomainError> {
-    let seeded_at_ms: Option<i64> = conn
-        .query_row(
-            "SELECT seeded_at_ms
-             FROM script_scope_seed_state
-             WHERE scope_kind = ?1 AND owner_id = ?2",
-            params![scope_kind.as_db_str(), owner_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| map_sqlite_error("Read script_scope_seed_state for sync", e))?;
+    let mut seeded_at_ms: Option<i64> = None;
+    for raw_owner in raw_owners {
+        if let Some(ts) = conn
+            .query_row(
+                "SELECT seeded_at_ms
+                 FROM script_scope_seed_state
+                 WHERE scope_kind = ?1 AND owner_id = ?2",
+                params![scope_kind.as_db_str(), raw_owner],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Read script_scope_seed_state for sync", e))?
+        {
+            seeded_at_ms = Some(seeded_at_ms.map_or(ts, |curr| curr.max(ts)));
+        }
+    }
 
     let mut stmt = conn
         .prepare(
@@ -150,82 +189,97 @@ fn serialize_script_scope(
              ORDER BY display_order ASC, id ASC",
         )
         .map_err(|e| map_sqlite_error("Prepare project scripts scope", e))?;
-    let rows = stmt
-        .query_map(params![scope_kind.as_db_str(), owner_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, String>(8)?,
-                r.get::<_, String>(9)?,
-                r.get::<_, String>(10)?,
-                r.get::<_, i64>(11)?,
-                r.get::<_, i64>(12)?,
-            ))
-        })
-        .map_err(|e| map_sqlite_error("Query project scripts scope", e))?;
 
     let mut items = Vec::<SyncScriptItem>::new();
+    let mut seen_ids = HashSet::<String>::new();
     let mut latest_ms = seeded_at_ms.unwrap_or(0);
-    for row in rows {
-        let (
-            id,
-            parent_id,
-            is_folder,
-            name,
-            enabled,
-            content,
-            info,
-            button_enabled,
-            buttons_json,
-            data_json,
-            export_with_json,
-            display_order,
-            updated_at_ms,
-        ) = row.map_err(|e| map_sqlite_error("Read project script row", e))?;
-        let buttons: Vec<ScriptButton> = serde_json::from_str(&buttons_json).map_err(|e| {
-            DomainError::InvalidData(format!("Invalid scripts.buttons_json for `{id}`: {e}"))
-        })?;
-        let data: Map<String, Value> = serde_json::from_str(&data_json).map_err(|e| {
-            DomainError::InvalidData(format!("Invalid scripts.data_json for `{id}`: {e}"))
-        })?;
-        let export_with: ScriptExportPolicy =
-            serde_json::from_str(&export_with_json).map_err(|e| {
-                DomainError::InvalidData(format!(
-                    "Invalid scripts.export_with_json for `{id}`: {e}"
+    for raw_owner in raw_owners {
+        let rows = stmt
+            .query_map(params![scope_kind.as_db_str(), raw_owner], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, i64>(12)?,
                 ))
+            })
+            .map_err(|e| map_sqlite_error("Query project scripts scope", e))?;
+
+        for row in rows {
+            let (
+                id,
+                parent_id,
+                is_folder,
+                name,
+                enabled,
+                content,
+                info,
+                button_enabled,
+                buttons_json,
+                data_json,
+                export_with_json,
+                display_order,
+                updated_at_ms,
+            ) = row.map_err(|e| map_sqlite_error("Read project script row", e))?;
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let buttons: Vec<ScriptButton> = serde_json::from_str(&buttons_json).map_err(|e| {
+                DomainError::InvalidData(format!("Invalid scripts.buttons_json for `{id}`: {e}"))
             })?;
-        latest_ms = latest_ms.max(updated_at_ms);
-        items.push(SyncScriptItem {
-            id,
-            parent_id,
-            is_folder: is_folder != 0,
-            name,
-            enabled: enabled != 0,
-            content,
-            info,
-            button_enabled: button_enabled != 0,
-            buttons,
-            data,
-            export_with,
-            display_order,
-            updated_at_ms,
-        });
+            let data: Map<String, Value> = serde_json::from_str(&data_json).map_err(|e| {
+                DomainError::InvalidData(format!("Invalid scripts.data_json for `{id}`: {e}"))
+            })?;
+            let export_with: ScriptExportPolicy =
+                serde_json::from_str(&export_with_json).map_err(|e| {
+                    DomainError::InvalidData(format!(
+                        "Invalid scripts.export_with_json for `{id}`: {e}"
+                    ))
+                })?;
+            latest_ms = latest_ms.max(updated_at_ms);
+            items.push(SyncScriptItem {
+                id,
+                parent_id,
+                is_folder: is_folder != 0,
+                name,
+                enabled: enabled != 0,
+                content,
+                info,
+                button_enabled: button_enabled != 0,
+                buttons,
+                data,
+                export_with,
+                display_order,
+                updated_at_ms,
+            });
+        }
     }
 
     if items.is_empty() && seeded_at_ms.is_none() {
         return Ok(None);
     }
 
+    if raw_owners.len() > 1 {
+        items.sort_by(|a, b| {
+            a.display_order
+                .cmp(&b.display_order)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
     let doc = SyncScriptScopeDoc {
         version: SYNC_SCRIPT_SCOPE_VERSION,
         scope_kind,
-        owner_id: owner_id.to_owned(),
+        owner_id: normalized_owner.to_owned(),
         seeded_at_ms,
         scripts: items,
     };
@@ -233,11 +287,11 @@ fn serialize_script_scope(
         DomainError::InternalError(format!(
             "Serialize script sync scope `{}:{}`: {e}",
             scope_kind.as_db_str(),
-            owner_id
+            normalized_owner
         ))
     })?;
     Ok(Some(SyncProjectedFile {
-        relative_path: script_scope_sync_path(scope_kind, owner_id),
+        relative_path: script_scope_sync_path(scope_kind, normalized_owner),
         bytes,
         modified_ms: non_negative_ms(latest_ms),
     }))
@@ -251,12 +305,17 @@ pub(super) fn project_script_scopes(
     if !include_path(&format!("{SCRIPTS_SYNC_PREFIX}/global.json")) {
         return Ok(());
     }
-    for (scope_kind, owner_id) in collect_script_scopes(conn)? {
-        let rel_path = script_scope_sync_path(scope_kind, &owner_id);
+    for scope in collect_script_scopes(conn)? {
+        let rel_path = script_scope_sync_path(scope.scope_kind, &scope.normalized_owner);
         if !include_path(&rel_path) {
             continue;
         }
-        if let Some(file) = serialize_script_scope(conn, scope_kind, &owner_id)? {
+        if let Some(file) = serialize_script_scope(
+            conn,
+            scope.scope_kind,
+            &scope.normalized_owner,
+            &scope.raw_owners,
+        )? {
             files.push(file);
         }
     }
@@ -271,12 +330,17 @@ pub(super) fn scan_script_scopes_metadata(
     if !include_path(&format!("{SCRIPTS_SYNC_PREFIX}/global.json")) {
         return Ok(());
     }
-    for (scope_kind, owner_id) in collect_script_scopes(conn)? {
-        let rel_path = script_scope_sync_path(scope_kind, &owner_id);
+    for scope in collect_script_scopes(conn)? {
+        let rel_path = script_scope_sync_path(scope.scope_kind, &scope.normalized_owner);
         if !include_path(&rel_path) {
             continue;
         }
-        if let Some(file) = serialize_script_scope(conn, scope_kind, &owner_id)? {
+        if let Some(file) = serialize_script_scope(
+            conn,
+            scope.scope_kind,
+            &scope.normalized_owner,
+            &scope.raw_owners,
+        )? {
             entries_out.push(SyncProjectedEntry {
                 relative_path: file.relative_path,
                 size_bytes: file.bytes.len() as u64,
@@ -287,11 +351,11 @@ pub(super) fn scan_script_scopes_metadata(
     Ok(())
 }
 
-fn find_owners_by_hash(
+fn find_raw_owners_matching(
     conn: &Connection,
     scope_kind: ScriptScopeKind,
-    owner_hash: &str,
-) -> Result<Vec<String>, DomainError> {
+    predicate: impl Fn(&str) -> bool,
+) -> Result<BTreeSet<String>, DomainError> {
     let mut owners = BTreeSet::<String>::new();
     for sql in [
         "SELECT DISTINCT owner_id FROM scripts WHERE scope_kind = ?1",
@@ -299,19 +363,48 @@ fn find_owners_by_hash(
     ] {
         let mut stmt = conn
             .prepare(sql)
-            .map_err(|e| map_sqlite_error("Prepare lookup script owner by hash", e))?;
+            .map_err(|e| map_sqlite_error("Prepare lookup script owners", e))?;
         let rows = stmt
             .query_map([scope_kind.as_db_str()], |r| r.get::<_, String>(0))
-            .map_err(|e| map_sqlite_error("Query lookup script owner by hash", e))?;
+            .map_err(|e| map_sqlite_error("Query lookup script owners", e))?;
         for row in rows {
-            let owner_id =
-                row.map_err(|e| map_sqlite_error("Read lookup script owner by hash", e))?;
-            if sha256_hex(owner_id.as_bytes()) == owner_hash {
+            let owner_id = row.map_err(|e| map_sqlite_error("Read lookup script owners", e))?;
+            let normalized = normalize_script_owner(scope_kind, &owner_id);
+            if scope_kind != ScriptScopeKind::Global && normalized.is_empty() {
+                continue;
+            }
+            if predicate(&normalized) {
                 owners.insert(owner_id);
             }
         }
     }
-    Ok(owners.into_iter().collect())
+    Ok(owners)
+}
+
+fn find_raw_owners_for_normalized(
+    conn: &Connection,
+    scope_kind: ScriptScopeKind,
+    normalized_owner: &str,
+) -> Result<Vec<String>, DomainError> {
+    let owners = find_raw_owners_matching(conn, scope_kind, |normalized| {
+        normalized == normalized_owner
+    })?;
+    Ok(order_raw_owners_canonical_first(normalized_owner, owners))
+}
+
+fn find_owners_by_hash(
+    conn: &Connection,
+    scope_kind: ScriptScopeKind,
+    owner_hash: &str,
+) -> Result<Vec<String>, DomainError> {
+    let owners = find_raw_owners_matching(conn, scope_kind, |normalized| {
+        sha256_hex(normalized.as_bytes()) == owner_hash
+    })?;
+    let Some(first) = owners.iter().next() else {
+        return Ok(Vec::new());
+    };
+    let normalized = normalize_script_owner(scope_kind, first);
+    Ok(order_raw_owners_canonical_first(&normalized, owners))
 }
 
 pub(super) fn read_script_scope_file(
@@ -320,16 +413,23 @@ pub(super) fn read_script_scope_file(
     owner_hash: Option<&str>,
 ) -> Result<Option<SyncProjectedFile>, DomainError> {
     match scope_kind {
-        ScriptScopeKind::Global => serialize_script_scope(conn, ScriptScopeKind::Global, ""),
+        ScriptScopeKind::Global => {
+            let raw_owners = find_raw_owners_for_normalized(conn, ScriptScopeKind::Global, "")?;
+            if raw_owners.is_empty() {
+                return Ok(None);
+            }
+            serialize_script_scope(conn, ScriptScopeKind::Global, "", &raw_owners)
+        }
         ScriptScopeKind::Preset | ScriptScopeKind::Character => {
             let Some(hash) = owner_hash else {
                 return Ok(None);
             };
-            let owners = find_owners_by_hash(conn, scope_kind, hash)?;
-            let Some(owner_id) = owners.into_iter().next() else {
+            let raw_owners = find_owners_by_hash(conn, scope_kind, hash)?;
+            let Some(first) = raw_owners.first() else {
                 return Ok(None);
             };
-            serialize_script_scope(conn, scope_kind, &owner_id)
+            let normalized_owner = normalize_script_owner(scope_kind, first);
+            serialize_script_scope(conn, scope_kind, &normalized_owner, &raw_owners)
         }
     }
 }
@@ -358,29 +458,31 @@ pub(super) fn apply_script_scope_upsert_in_tx(
             expected_scope.as_db_str()
         )));
     }
-    let owner_id = normalize_script_owner(expected_scope, &doc.owner_id);
-    match expected_scope {
+    let owner_id = match expected_scope {
         ScriptScopeKind::Global => {
-            if !owner_id.is_empty() {
+            if !doc.owner_id.is_empty() {
                 return Err(DomainError::InvalidData(format!(
                     "Global script sync payload {relative_path} must have empty ownerId"
                 )));
             }
+            String::new()
         }
         ScriptScopeKind::Preset | ScriptScopeKind::Character => {
-            if owner_id.is_empty() {
+            let normalized = normalize_script_owner(expected_scope, &doc.owner_id);
+            if normalized.is_empty() {
                 return Err(DomainError::InvalidData(format!(
                     "Scoped script sync payload {relative_path} must declare non-empty ownerId"
                 )));
             }
-            let actual_hash = sha256_hex(owner_id.as_bytes());
+            let actual_hash = sha256_hex(normalized.as_bytes());
             if expected_owner_hash != Some(actual_hash.as_str()) {
                 return Err(DomainError::InvalidData(format!(
                     "Script sync payload {relative_path} ownerId hash mismatch"
                 )));
             }
+            normalized
         }
-    }
+    };
 
     // Build domain records with freshly recomputed content SHA-256 digests and validate
     // the complete folder/parent tree before mutating SQLite.
@@ -425,6 +527,9 @@ pub(super) fn apply_script_scope_upsert_in_tx(
 
     // Preserve device-local execution approval ONLY when this device previously approved
     // the exact same script content SHA-256 for the same `(scope_kind, owner_id, id)`.
+    // Scan both canonical and any legacy whitespace-padded `owner_id` rows (canonical first)
+    // and remove all matching raw owners so no orphaned duplicates remain.
+    let existing_raw_owners = find_raw_owners_for_normalized(tx, expected_scope, &owner_id)?;
     let mut existing_approvals = HashMap::<String, String>::new();
     {
         let mut stmt = tx
@@ -434,24 +539,36 @@ pub(super) fn apply_script_scope_upsert_in_tx(
                  WHERE scope_kind = ?1 AND owner_id = ?2 AND approved_sha256 IS NOT NULL",
             )
             .map_err(|e| map_sqlite_error("Prepare read local script approvals", e))?;
-        let rows = stmt
-            .query_map(params![expected_scope.as_db_str(), &owner_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| map_sqlite_error("Query local script approvals", e))?;
-        for row in rows {
-            let (id, approved) =
-                row.map_err(|e| map_sqlite_error("Read local script approval row", e))?;
-            existing_approvals.insert(id, approved);
+        for raw_owner in &existing_raw_owners {
+            let rows = stmt
+                .query_map(params![expected_scope.as_db_str(), raw_owner], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| map_sqlite_error("Query local script approvals", e))?;
+            for row in rows {
+                let (id, approved) =
+                    row.map_err(|e| map_sqlite_error("Read local script approval row", e))?;
+                existing_approvals.entry(id).or_insert(approved);
+            }
         }
     }
 
-    exec(
-        tx,
-        "DELETE FROM scripts WHERE scope_kind = ?1 AND owner_id = ?2",
-        params![expected_scope.as_db_str(), &owner_id],
-        "Replace synced script scope rows",
-    )?;
+    for raw_owner in &existing_raw_owners {
+        exec(
+            tx,
+            "DELETE FROM scripts WHERE scope_kind = ?1 AND owner_id = ?2",
+            params![expected_scope.as_db_str(), raw_owner],
+            "Replace synced script scope rows",
+        )?;
+        if raw_owner != &owner_id {
+            exec(
+                tx,
+                "DELETE FROM script_scope_seed_state WHERE scope_kind = ?1 AND owner_id = ?2",
+                params![expected_scope.as_db_str(), raw_owner],
+                "Clean up non-canonical script_scope_seed_state owner row",
+            )?;
+        }
+    }
 
     for rec in &records {
         let preserved_approval = existing_approvals
@@ -529,15 +646,25 @@ pub(super) fn apply_script_scope_delete_in_tx(
     scope_kind: ScriptScopeKind,
     owner_hash: Option<&str>,
 ) -> Result<(), DomainError> {
-    let owners = match scope_kind {
-        ScriptScopeKind::Global => vec![String::new()],
-        ScriptScopeKind::Preset | ScriptScopeKind::Character => {
-            let Some(hash) = owner_hash else {
-                return Ok(());
-            };
-            find_owners_by_hash(tx, scope_kind, hash)?
-        }
+    if scope_kind == ScriptScopeKind::Global {
+        exec(
+            tx,
+            "DELETE FROM scripts WHERE scope_kind = 'global'",
+            [],
+            "Delete synced global scripts",
+        )?;
+        exec(
+            tx,
+            "DELETE FROM script_scope_seed_state WHERE scope_kind = 'global'",
+            [],
+            "Delete synced global script_scope_seed_state",
+        )?;
+        return Ok(());
+    }
+    let Some(hash) = owner_hash else {
+        return Ok(());
     };
+    let owners = find_owners_by_hash(tx, scope_kind, hash)?;
     for owner_id in owners {
         exec(
             tx,

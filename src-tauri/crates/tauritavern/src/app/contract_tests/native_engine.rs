@@ -5,7 +5,7 @@ use crate::presentation::commands::database_commands::{
 };
 use tt_application::services::context_compiler_service::CompileChatContextRequest;
 use tt_application::services::world_info_engine_service::{
-    L0_CATALOG_HARD_TOKEN_CAP, WORLDINFO_GRAPH_NAMESPACE, WorldInfoActivationRequest,
+    L0_CATALOG_HARD_TOKEN_CAP, WorldInfoActivationRequest,
 };
 use tt_contracts::context_compiler::CompilationMode;
 use tt_contracts::database::{DatabaseOpenOptions, DatabaseRequest, DatabaseResponse};
@@ -38,7 +38,7 @@ fn make_entry(
 }
 
 #[tokio::test]
-async fn large_worldinfo_hybrid_4path_recall_budget_cap_and_closeall_recovery() {
+async fn large_worldinfo_hybrid_4path_recall_budget_cap_and_lossless_png_roundtrip() {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path();
     let fixture = agent_runtime_fixture(root);
@@ -118,18 +118,6 @@ async fn large_worldinfo_hybrid_4path_recall_budget_cap_and_closeall_recovery() 
         "expected deterministic mentions/group edges"
     );
 
-    // Verify ST Vector namespace (`st_vectors`) purge_all on the SAME `vectors-v2.redb`
-    // store cannot wipe the `worldinfo` namespace!
-    let st_vector_repo = fixture.vector_store.namespaced("st_vectors");
-    st_vector_repo.purge_all().await.expect("purge ST vectors");
-
-    // Simulate Archive/Sync closing every TriviumDB namespace; WorldInfo SQLite graph is unaffected.
-    fixture
-        .database_service
-        .execute(DatabaseRequest::CloseAll)
-        .await
-        .expect("CloseAll TriviumDB");
-
     let hard_cap = 320;
     let activation = fixture
         .world_info_engine
@@ -192,13 +180,13 @@ async fn large_worldinfo_hybrid_4path_recall_budget_cap_and_closeall_recovery() 
             .contains("[ref: worldinfo:GrandChronicle#10,"),
         "Agent L1 card must include canonical ref + line count"
     );
-    // 5. Graph neighbor (uid 11, Obsidian Key) recalled via `tt_worldinfo_graph` even after CloseAll
+    // 5. Graph neighbor (uid 11, Obsidian Key) recalled via SQLite `world_edges`
     //    AND short entry <= 250 tokens always injects L2 directly.
     let key_entry = activation
         .ephemeral_dynamic_entries
         .iter()
         .find(|item| item.entry.uid == 11)
-        .expect("Obsidian Key recalled via mentions graph after CloseAll");
+        .expect("Obsidian Key recalled via mentions graph");
     assert_eq!(key_entry.level, WorldInfoInjectedLevel::L2);
     assert!(
         key_entry.sources.contains(&WorldInfoRecallSource::Graph),
@@ -890,7 +878,7 @@ async fn agent_full_book_worldinfo_tools_run_natively_without_prompt_assembly_ro
 #[test]
 fn external_database_command_rejects_and_hides_reserved_tt_namespaces() {
     let open_reserved = DatabaseRequest::Open {
-        namespace: WORLDINFO_GRAPH_NAMESPACE.to_string(),
+        namespace: "tt_worldinfo_graph".to_string(),
         options: DatabaseOpenOptions::default(),
     };
     let err = validate_external_database_request(&open_reserved)

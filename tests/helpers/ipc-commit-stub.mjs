@@ -36,6 +36,58 @@ export function createByteCommitHandlers(prefix, onFinish) {
 }
 
 /**
+ * Create invoke handlers for `open_world_info_json` + `read_bytes` + `plugin:resources|close`.
+ *
+ * `onOpen({ dto })` may return:
+ * - `null` / `undefined` (book does not exist -> revision 0)
+ * - `Uint8Array` / `ArrayBuffer` (bytes with optional revision omitted, or default `chunkBytes`)
+ * - `{ bytes, revision?, chunkBytes? }`
+ */
+export function createWorldInfoOpenHandlers(onOpen, { chunkBytes = 4 * 1024 * 1024 } = {}) {
+    const readers = new Map();
+    let nextRid = 100_000;
+
+    return {
+        open_world_info_json: async (args) => {
+            const opened = await onOpen(args);
+            if (opened === null || opened === undefined) {
+                return null;
+            }
+            const isRawBytes = opened instanceof ArrayBuffer || ArrayBuffer.isView(opened);
+            const rawBytes = isRawBytes ? opened : opened.bytes;
+            const bytes = rawBytes instanceof Uint8Array
+                ? rawBytes
+                : (rawBytes instanceof ArrayBuffer
+                    ? new Uint8Array(rawBytes)
+                    : new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength));
+            const step = (!isRawBytes && Number.isSafeInteger(opened.chunkBytes) && opened.chunkBytes > 0)
+                ? opened.chunkBytes
+                : chunkBytes;
+            const rid = ++nextRid;
+            readers.set(rid, { bytes, offset: 0, chunkBytes: step });
+            if (!isRawBytes && Number.isSafeInteger(opened.revision)) {
+                return { readerId: rid, revision: opened.revision };
+            }
+            return { readerId: rid };
+        },
+        read_bytes: (args, options, fallback, targetWindow) => {
+            const state = readers.get(args?.rid);
+            if (!state) return fallback('read_bytes', args, options);
+            const slice = state.bytes.slice(state.offset, state.offset + state.chunkBytes);
+            state.offset += slice.byteLength;
+            const RealmUint8Array = targetWindow?.Uint8Array ?? Uint8Array;
+            const out = new RealmUint8Array(slice.byteLength);
+            out.set(slice);
+            return out;
+        },
+        'plugin:resources|close': (args, options, fallback) => {
+            if (!readers.has(args?.rid)) return fallback('plugin:resources|close', args, options);
+            readers.delete(args.rid);
+        },
+    };
+}
+
+/**
  * Intercept selected Tauri IPC commands on `targetWindow.__TAURI__.core.invoke`
  * while forwarding all other commands to the existing invoke transport.
  */
@@ -43,7 +95,7 @@ export function stubWindowInvoke(targetWindow, handlers) {
     const previous = targetWindow.__TAURI__.core.invoke;
     targetWindow.__TAURI__.core.invoke = async (command, args, options) => {
         if (Object.prototype.hasOwnProperty.call(handlers, command)) {
-            return handlers[command](args, options);
+            return handlers[command](args, options, previous, targetWindow);
         }
         return previous(command, args, options);
     };

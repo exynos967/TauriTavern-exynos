@@ -28,14 +28,30 @@ function sliceTail(entries, options = {}) {
 }
 
 /**
- * @param {{ safeInvoke: (command: any, args?: any) => Promise<any> }} deps
+ * @typedef {{
+ *   frontend_console_capture: boolean;
+ *   llm_api_keep: number;
+ * }} DevLoggingSettings
+ * @typedef {{
+ *   frontend_console_capture?: boolean;
+ *   llm_api_keep?: number;
+ * }} DevLoggingSettingsPatch
+ */
+
+/**
+ * @param {Pick<import('../context/types.js').TauriMainContext, 'safeInvoke'>} deps
  */
 function createDevSettingsStore({ safeInvoke }) {
     return {
+        /** @returns {Promise<DevLoggingSettings>} */
         async read() {
             const settings = await safeInvoke('get_tauritavern_settings');
             return settings.dev;
         },
+        /**
+         * @param {DevLoggingSettingsPatch} patch
+         * @returns {Promise<DevLoggingSettings>}
+         */
         async update(patch) {
             const settings = await safeInvoke('update_tauritavern_settings', {
                 dto: {
@@ -52,15 +68,23 @@ function createDevSettingsStore({ safeInvoke }) {
  */
 function createFrontendLogsApi({ settings }) {
     return {
+        /** @param {{ limit?: number }} [options] */
         async list(options = {}) {
             return sliceTail(getFrontendLogEntries(), options);
         },
+        /**
+         * @param {(entry: TauriTavernFrontendLogEntry) => void} handler
+         * @returns {Promise<TauriTavernHostUnsubscribe>}
+         */
         async subscribe(handler) {
             if (typeof handler !== 'function') {
                 throw new Error('handler must be a function');
             }
 
-            return subscribeFrontendLogs(handler);
+            const unsubscribe = subscribeFrontendLogs(handler);
+            return () => {
+                unsubscribe();
+            };
         },
         async getConsoleCaptureEnabled() {
             const { frontend_console_capture: enabled } = await settings.read();
@@ -69,6 +93,7 @@ function createFrontendLogsApi({ settings }) {
             }
             return enabled;
         },
+        /** @param {boolean} enabled */
         async setConsoleCaptureEnabled(enabled) {
             const nextEnabled = Boolean(enabled);
             await settings.update({
@@ -80,7 +105,7 @@ function createFrontendLogsApi({ settings }) {
 }
 
 /**
- * @param {{ safeInvoke: (command: any, args?: any) => Promise<any> }} deps
+ * @param {Pick<import('../context/types.js').TauriMainContext, 'safeInvoke'>} deps
  */
 function createDevApi({ safeInvoke }) {
     const settings = createDevSettingsStore({ safeInvoke });
@@ -106,6 +131,7 @@ function createDevApi({ safeInvoke }) {
                 const { llm_api_keep: keep } = await settings.read();
                 return keep;
             },
+            /** @param {number} value */
             async setKeep(value) {
                 await settings.update({
                     llm_api_keep: requirePositiveInteger(value, 'value'),

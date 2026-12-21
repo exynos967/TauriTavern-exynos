@@ -34,9 +34,23 @@ function getCompiledRegex(pattern, flags) {
 }
 
 /**
+ * @typedef {{
+ *   scriptKey?: string;
+ *   scriptName?: string;
+ *   allowSlow?: boolean;
+ *   pattern: string;
+ *   flags: string;
+ *   insertsCaptures?: boolean;
+ *   replacement: string;
+ *   trimStrings: string[];
+ * }} V8RegexScript
+ * @typedef {{ text: string; scripts: V8RegexScript[] }} V8RegexTask
+ */
+
+/**
  * Applies scripts whose replacement needs no main-thread macro substitution.
- * @param {{ text: string, scripts: any[] }[]} tasks
- * @param {(script: any) => void} onScriptStart Announces a script whose regex is about to run
+ * @param {V8RegexTask[]} tasks
+ * @param {(script: V8RegexScript) => void} onScriptStart Announces a script whose regex is about to run
  * @returns {{ text: string }[]}
  */
 export function applyV8RegexTasks(tasks, onScriptStart) {
@@ -52,12 +66,14 @@ export function applyV8RegexTasks(tasks, onScriptStart) {
             onScriptStart(script);
             text = replace((...args) => script.replacement.replaceAll(
                 /\$(\d+)|\$<([^>]+)>/g,
-                (_, index, name) => {
-                    const groups = args.at(-1);
+                (/** @type {string} */ _, /** @type {string | undefined} */ index, /** @type {string | undefined} */ name) => {
+                    const groups = /** @type {unknown} */ (args.at(-1));
                     const capture = index
-                        ? args[Number(index)]
-                        : (groups && typeof groups === 'object' ? groups[name] : undefined);
-                    return capture
+                        ? /** @type {unknown} */ (args[Number(index)])
+                        : (name && groups && typeof groups === 'object'
+                            ? /** @type {Record<string, unknown>} */ (groups)[name]
+                            : undefined);
+                    return typeof capture === 'string' && capture
                         ? script.trimStrings.reduce((value, trim) => value.replaceAll(trim, ''), capture)
                         : '';
                 },

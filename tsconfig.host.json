@@ -21,14 +21,21 @@
   },
   "include": [
     "src/types.d.ts",
-    "src/tauri/web-host/**/*.js",
-    "src/tauri/main/api/db.js",
+    "src/tauri/main/api/**/*.js",
+    "src/tauri/main/bootstrap/**/*.js",
+    "src/tauri/main/compat/**/*.js",
     "src/tauri/main/context/**/*.js",
     "src/tauri/main/kernel/**/*.js",
     "src/tauri/main/services/**/*.js",
     "src/tauri/main/ports/**/*.js",
     "src/tauri/main/adapters/**/*.js",
     "src/tauri/main/routes/**/*.js",
-    "src/tauri/main/context.js"
+    "src/tauri/main/context.js",
+    "src/scripts/tauri/setting/setting-panel/**/*.js",
+    "src/scripts/tauri/generation-params/**/*.js",
+    "src/scripts/tauri/setting/oled-background.js",
+    "src/scripts/tauri/regex/**/*.js",
+    "src/scripts/tauritavern/agent/**/*.js",
+    "src/scripts/util/**/*.js"
   ]
 }

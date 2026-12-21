@@ -29,20 +29,33 @@ pub async fn save_preset(
             "Preset name cannot be empty".to_string(),
         ));
     }
+    if let Some(expected_revision) = dto.expected_revision
+        && expected_revision < 0
+    {
+        tracing::warn!("Negative preset expected_revision: {}", expected_revision);
+        return Err(CommandError::BadRequest(
+            "expected_revision cannot be negative".to_string(),
+        ));
+    }
 
     let preset_type = preset_type_from_api_id(&dto.api_id)?;
 
-    // Save preset
-    app_state
+    // Save preset (with optional optimistic locking via `expected_revision`)
+    let revision = app_state
         .services
         .library
         .preset_service
-        .save_preset(&dto.name, &preset_type, &dto.preset_json)
+        .save_preset_with_revision(
+            &dto.name,
+            &preset_type,
+            &dto.preset_json,
+            dto.expected_revision,
+        )
         .await
         .map_err(map_command_error("Failed to save preset"))?;
 
-    tracing::debug!("Preset saved successfully: {}", dto.name);
-    Ok(SavePresetResponseDto::new(dto.name))
+    tracing::debug!("Preset saved successfully: {} (rev={})", dto.name, revision);
+    Ok(SavePresetResponseDto::with_revision(dto.name, revision))
 }
 
 /// Delete a preset

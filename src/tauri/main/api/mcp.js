@@ -4,6 +4,7 @@ import { getSillyTavernLocale } from '../adapters/st/sillytavern-i18n.js';
 
 // The Rust command DTOs own input validation; this module only maps the Host ABI onto commands.
 
+/** @returns {TauriTavernMcpTestCallOutcome} */
 function cancelledBeforeSend() {
     return {
         outcome: 'not_sent',
@@ -17,11 +18,16 @@ function registrationDto(input) {
     return { registrationId: typeof input === 'string' ? input : input?.registrationId };
 }
 
-/** @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps */
+/**
+ * @param {{ safeInvoke: import('../context/types.js').TauriMainContext['safeInvoke'] }} deps
+ * @returns {TauriTavernMcpApi}
+ */
 function createMcpApi({ safeInvoke }) {
+    /** @param {string} action @param {unknown} [dto] */
     const mcp = (action, dto) => safeInvoke('mcp_handle', {
         request: dto === undefined ? { action } : { action, dto },
     });
+    /** @param {string} action @param {unknown} [dto] */
     const mcpNetwork = (action, dto) => safeInvoke('mcp_network_handle', {
         request: { action, dto, locale: getSillyTavernLocale() },
     });
@@ -61,6 +67,7 @@ function createMcpApi({ safeInvoke }) {
                     return cancelledBeforeSend();
                 }
 
+                /** @type {(() => void) | null} */
                 let abortHandler = null;
                 if (signal) {
                     abortHandler = cancel;

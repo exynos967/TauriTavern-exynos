@@ -79,7 +79,7 @@ fn default_true() -> bool {
     true
 }
 
-pub(crate) fn chat_locator_lock_key(character_id: &str, file_name: &str) -> String {
+fn chat_locator_lock_key(character_id: &str, file_name: &str) -> String {
     format!("chat_locator:{}:{}", character_id.trim(), file_name.trim())
 }
 
@@ -125,7 +125,6 @@ pub(crate) fn into_compile_request(
 
 pub(crate) struct ResolvedCompileScopes {
     pub(crate) stable_chat_id: String,
-    pub(crate) lock_keys: Vec<String>,
     pub(crate) _guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -206,7 +205,6 @@ pub(crate) async fn resolve_compile_identities_and_locks(
     };
     Ok(ResolvedCompileScopes {
         stable_chat_id: trimmed_chat_key,
-        lock_keys: keys,
         _guards: guards,
     })
 }

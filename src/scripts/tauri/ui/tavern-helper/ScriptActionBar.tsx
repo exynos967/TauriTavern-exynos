@@ -1,9 +1,13 @@
+import { useEffect, useRef, useState } from 'react';
+
 import {
     isScriptApproved,
     isScriptEffectivelyEnabled,
     makeScriptKey,
     type ScopedScriptRuntimeSnapshot,
 } from '../../../../tauri/main/services/tavern-helper/scoped-script-runtime.js';
+import { isCommandCancelled } from '../../../util/command-error-utils.js';
+import { errorText } from '../host.ts';
 
 export type ScriptActionBarProps = {
     /** Current snapshot from `ScopedScriptRuntime` (pending approvals, visible buttons, violations). */
@@ -16,6 +20,8 @@ export type ScriptActionBarProps = {
     onRevokeScriptApproval?: (target: TauriTavernScriptKey) => void | Promise<void>;
     /** Optionally clears diagnostic violation banners. */
     onDismissViolations?: () => void;
+    /** Optionally opens the first-party Script Manager panel. */
+    onOpenScriptManager?: () => void | Promise<void>;
     /** Optional CSS class on the outer container. */
     className?: string;
 };
@@ -35,8 +41,36 @@ export function ScriptActionBar({
     onApproveScript,
     onRevokeScriptApproval,
     onDismissViolations,
+    onOpenScriptManager,
     className = '',
 }: ScriptActionBarProps) {
+    const [actionError, setActionError] = useState<string | null>(null);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    const handleApprove = async (script: TauriTavernScriptRecord) => {
+        setActionError(null);
+        try {
+            await onApproveScript({
+                scope: script.scopeKind,
+                ownerId: script.ownerId,
+                id: script.id,
+                expectedSha256: script.contentSha256,
+            });
+        } catch (err: unknown) {
+            if (!mountedRef.current || isCommandCancelled(err)) {
+                return;
+            }
+            setActionError(errorText(err, 'Failed to approve script.'));
+        }
+    };
+
     const approvedRunning = onRevokeScriptApproval
         ? snapshot.activeScripts.filter((s) => isScriptEffectivelyEnabled(s) && isScriptApproved(s))
         : [];
@@ -44,8 +78,9 @@ export function ScriptActionBar({
     const hasButtons = snapshot.visibleButtons.length > 0;
     const hasViolations = snapshot.violations.length > 0;
     const hasApproved = approvedRunning.length > 0;
+    const hasManageEntry = typeof onOpenScriptManager === 'function';
 
-    if (!hasPending && !hasButtons && !hasViolations && !hasApproved) {
+    if (!hasPending && !hasButtons && !hasViolations && !hasApproved && !hasManageEntry && !actionError) {
         return null;
     }
 
@@ -55,6 +90,25 @@ export function ScriptActionBar({
             aria-label="TavernHelper scripts and actions"
             data-tt-script-bar="true"
         >
+            {hasManageEntry && (
+                <div className="tt-script-manager-row flex-container flexGap5">
+                    <button
+                        type="button"
+                        className="tt-script-manager-btn menu_button"
+                        title="Open Script Manager"
+                        onClick={() => {
+                            void onOpenScriptManager();
+                        }}
+                    >
+                        <i className="fa-solid fa-scroll" aria-hidden="true"></i>
+                        <span>
+                            {snapshot.activeScripts.length > 0
+                                ? `Script Manager (${snapshot.activeScripts.length})`
+                                : 'Script Manager'}
+                        </span>
+                    </button>
+                </div>
+            )}
             {hasPending && (
                 <div className="tt-script-approval-banner" role="region" aria-label="Pending script approvals">
                     <div className="tt-script-approval-title">
@@ -76,12 +130,7 @@ export function ScriptActionBar({
                                         type="button"
                                         className="tt-script-approve-btn menu_button"
                                         onClick={() => {
-                                            void onApproveScript({
-                                                scope: script.scopeKind,
-                                                ownerId: script.ownerId,
-                                                id: script.id,
-                                                expectedSha256: script.contentSha256,
-                                            });
+                                            void handleApprove(script);
                                         }}
                                     >
                                         Approve &amp; Run
@@ -134,6 +183,19 @@ export function ScriptActionBar({
                             </button>
                         );
                     })}
+                </div>
+            )}
+
+            {actionError && (
+                <div className="tt-script-violation-banner tt-script-action-error" role="alert">
+                    <div className="tt-script-violation-list">{actionError}</div>
+                    <button
+                        type="button"
+                        className="tt-script-violation-dismiss menu_button"
+                        onClick={() => setActionError(null)}
+                    >
+                        Dismiss
+                    </button>
                 </div>
             )}
 

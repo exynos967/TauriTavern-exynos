@@ -46,12 +46,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::chat_commands::get_chat_payload_before,
         super::chat_commands::get_chat_payload_before_pages,
         super::chat_commands::import_character_chats,
-        // Native Shell authoritative chat window, branch fork, chat lifecycle, and generation commit commands
-        super::native_shell::chat_window::read_chat_tail_window,
-        super::native_shell::chat_lifecycle::fork_character_chat_branch,
-        super::native_shell::chat_lifecycle::create_character_chat,
-        super::native_shell::generation_commit::commit_native_generation_message,
-        super::native_shell::generation::start_compiled_chat_completion_stream,
         // Group chat commands
         super::group_chat_commands::search_group_chats,
         super::group_chat_commands::list_group_chat_summaries,
@@ -107,6 +101,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         // World info commands
         super::world_info_commands::list_world_info,
         super::world_info_commands::get_world_info,
+        super::world_info_commands::open_world_info_json,
         super::world_info_commands::normalize_world_info_name,
         super::world_info_commands::begin_world_info_commit,
         super::world_info_commands::append_world_info_commit_chunk,
@@ -250,9 +245,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::text_completion_commands::start_text_completion_stream,
         super::text_completion_commands::encode_text_completion_tokens,
         super::text_completion_commands::download_ollama_model,
-        super::text_completion_commands::download_tabby_model,
-        // AI Horde commands
-        super::horde_commands::horde_handle,
         // Generation commands shared by every API family
         super::generation_commands::get_generation_notification_state,
         super::generation_commands::read_generation_stream,
@@ -262,9 +254,6 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::searxng_search_commands::search_searxng,
         // CORS proxy compatibility
         super::cors_proxy_commands::send_cors_proxy_request,
-        // Stable diffusion (local chain) commands
-        super::stable_diffusion_commands::sd_handle,
-        super::stable_diffusion_commands::cancel_sd_request,
         super::vector_commands::vector_handle,
         // Translate commands
         super::translate_commands::translate_text,

@@ -17,11 +17,51 @@ import { reportAsyncError } from './api-helpers.js';
 
 // The chat preview of a foreground run's live write_file content, on the commit bridge state.
 
-/** Paces one run's preview renders by the user's streaming FPS. */
+/**
+ * @typedef {import('./agent-chat-message.js').GeneratedReplyPreview} GeneratedReplyPreview
+ * @typedef {import('./agent-chat-message.js').HostChatMessage} HostChatMessage
+ * @typedef {import('./agent-chat-message.js').HostChatScript} HostChatScript
+ *
+ * @typedef {Extract<TauriTavernAgentRunLiveToolCall, { toolId: 'builtin:workspace.write_file' }>} LiveWriteFileCall
+ * @typedef {{ cancel: (() => void) | null; promise: Promise<void> | null }} LiveWriteFrame
+ * @typedef {(render: () => unknown) => () => void} LiveWriteScheduler
+ * @typedef {{ invocationId: string; toolCallIndex: number }} LiveCallIdentity
+ *
+ * @typedef {{
+ *   runId: string;
+ *   chatRef: TauriTavernChatRef | null;
+ *   stableChatId: string | null;
+ *   generationType: string;
+ *   messageId: number | null;
+ *   messageRef: HostChatMessage | null;
+ *   swipeId: number | null | undefined;
+ *   createdMessage: boolean | null;
+ *   commitSeq: number;
+ *   liveWrite: LiveWriteFileCall | null;
+ *   liveCall: LiveWriteFileCall | null;
+ *   preview: GeneratedReplyPreview | null;
+ *   pendingFrame: LiveWriteFrame | null;
+ *   liveMessageEventsEmitted: boolean;
+ *   liveEnabled: boolean;
+ *   stopLive: (() => void) | null;
+ *   loadScript: () => Promise<HostChatScript>;
+ *   persistChat: (script: HostChatScript, commitReason: string) => Promise<void>;
+ *   scheduleRender: LiveWriteScheduler;
+ * }} LiveWriteBridgeState
+ */
+
+/**
+ * Paces one run's preview renders by the user's streaming FPS.
+ * @returns {LiveWriteScheduler}
+ */
 export function createLiveWriteScheduler() {
     return createStreamingRenderScheduler(() => mustGetSillyTavernContext().powerUserSettings.streaming_fps);
 }
 
+/**
+ * @param {LiveWriteBridgeState} state
+ * @param {TauriTavernAgentRunLiveUpdate} update
+ */
 export function applyLiveProjectionUpdate(state, update) {
     switch (update.type) {
         case 'snapshot': {
@@ -40,7 +80,7 @@ export function applyLiveProjectionUpdate(state, update) {
         }
         case 'append': {
             const call = state.liveCall;
-            if (!sameLiveCall(call, update)) return;
+            if (!call || !sameLiveCall(call, update)) return;
             if (update.field === 'path') {
                 call.path += update.text;
             } else if (update.field === 'content') {
@@ -62,11 +102,15 @@ export function applyLiveProjectionUpdate(state, update) {
         case 'responseRemove':
             return;
         default:
-            throw new Error(`agent.live_update_invalid: unsupported update ${update.type}`);
+            throw new Error(`agent.live_update_invalid: unsupported update ${/** @type {{ type?: unknown }} */ (update).type}`);
     }
 }
 
-/** @returns {boolean} Whether the call is a write the chat now shows */
+/**
+ * @param {LiveWriteBridgeState} state
+ * @param {TauriTavernAgentRunLiveToolCall} call
+ * @returns {boolean} Whether the call is a write the chat now shows
+ */
 function acceptLiveCall(state, call) {
     if (call.toolId === 'builtin:workspace.write_file'
         && call.invocationExitPolicy === 'run_finish_allowed') {
@@ -80,19 +124,26 @@ function acceptLiveCall(state, call) {
     return false;
 }
 
+/** @param {Pick<LiveWriteBridgeState, 'liveWrite' | 'liveCall'>} state */
 export function endLiveWrite(state) {
     state.liveWrite = null;
     state.liveCall = null;
 }
 
+/**
+ * @param {LiveWriteFileCall | null} call
+ * @param {LiveCallIdentity} update
+ * @returns {boolean}
+ */
 function sameLiveCall(call, update) {
     return call?.invocationId === update.invocationId
         && call?.toolCallIndex === update.toolCallIndex;
 }
 
+/** @param {LiveWriteBridgeState} state */
 function scheduleLiveWriteFrame(state) {
     if (state.pendingFrame || !state.liveWrite) return;
-    /** `cancel` is set until the render starts. @type {{ cancel: (() => void) | null; promise: Promise<void> | null }} */
+    /** `cancel` is set until the render starts. @type {LiveWriteFrame} */
     const frame = { cancel: null, promise: null };
     state.pendingFrame = frame;
     frame.cancel = state.scheduleRender(() => {
@@ -109,6 +160,7 @@ function scheduleLiveWriteFrame(state) {
 
 /**
  * Cancels the frame if its render has not started.
+ * @param {Pick<LiveWriteBridgeState, 'pendingFrame'>} state
  * @returns {Promise<void> | null} The render in progress, if any.
  */
 function cancelPendingLiveWriteFrame(state) {
@@ -120,11 +172,13 @@ function cancelPendingLiveWriteFrame(state) {
     return null;
 }
 
+/** @param {LiveWriteBridgeState} state */
 export async function flushLiveWriteFrame(state) {
     await cancelPendingLiveWriteFrame(state);
     await renderCurrentLiveWrite(state);
 }
 
+/** @param {LiveWriteBridgeState} state */
 async function renderCurrentLiveWrite(state) {
     const current = state.liveWrite;
     if (!current
@@ -157,9 +211,8 @@ async function renderCurrentLiveWrite(state) {
     const text = state.preview.text(latest.content);
     if (!text) return;
 
-    assertActiveAgentMessage(script.chat, state);
+    const message = assertActiveAgentMessage(script.chat, state);
     const messageId = Number(state.messageId);
-    const message = script.chat[messageId];
     if (message.mes !== text) {
         message.mes = text;
         if (typeof script.syncMesToSwipe !== 'function' || !script.syncMesToSwipe(messageId)) {
@@ -169,6 +222,7 @@ async function renderCurrentLiveWrite(state) {
     state.preview.write(messageId, text);
 }
 
+/** @param {LiveWriteBridgeState} state */
 export async function finalizeLivePartial(state) {
     if (!state.liveWrite) return;
     await flushLiveWriteFrame(state);
@@ -176,12 +230,12 @@ export async function finalizeLivePartial(state) {
 
     await assertCurrentChat(state.chatRef, state.stableChatId);
     const script = await state.loadScript();
-    assertActiveAgentMessage(script.chat, state);
+    const message = assertActiveAgentMessage(script.chat, state);
     const messageId = Number(state.messageId);
     const firstPublishedOutput = state.commitSeq === 0;
     await script.saveReply({
         type: 'appendFinal',
-        getMessage: String(script.chat[messageId].mes ?? ''),
+        getMessage: String(message.mes ?? ''),
         fromStreaming: firstPublishedOutput,
     });
     if (firstPublishedOutput) {
@@ -191,12 +245,19 @@ export async function finalizeLivePartial(state) {
     endLiveWrite(state);
 }
 
+/**
+ * @param {Pick<LiveWriteBridgeState, 'liveMessageEventsEmitted'>} state
+ * @param {Pick<HostChatScript, 'eventSource' | 'event_types' | 'finalizeMessageContent'>} script
+ * @param {number} messageId
+ * @param {unknown} generationType
+ */
 export async function finalizeLiveMessage(state, script, messageId, generationType) {
     if (state.liveMessageEventsEmitted) return script.finalizeMessageContent(messageId);
     await finalizeGeneratedMessage(script, messageId, generationType);
     state.liveMessageEventsEmitted = true;
 }
 
+/** @param {Pick<LiveWriteBridgeState, 'liveEnabled' | 'stopLive' | 'pendingFrame' | 'liveWrite' | 'liveCall'>} state */
 export function stopLiveProjection(state) {
     state.liveEnabled = false;
     if (typeof state.stopLive === 'function') {

@@ -32,6 +32,7 @@ import { textCompletionTypes } from '../tauri/main/adapters/st/host-availability
 import { applySavedModelProviders, getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer, loadAphroditeModels, loadDreamGenModels, loadFeatherlessModels, loadGenericModels, loadInfermaticAIModels, loadLlamaCppModels, loadMancerModels, loadOllamaModels, loadOpenRouterModels, loadTabbyModels, loadTogetherAIModels, loadVllmModels, updateModelProvidersWarning } from './textgen-models.js';
 import { ENCODE_TOKENIZERS, TEXTGEN_TOKENIZERS, TOKENIZER_SUPPORTED_KEY, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
 import { AbortReason } from './util/AbortReason.js';
+import { capturePresetRevisions } from './util/preset-revision-store.js';
 import { onlyUnique, arraysEqual, isObject } from './utils.js';
 import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
@@ -606,6 +607,7 @@ function syncTextGenLeftNavDom(adjustments = []) {
 }
 
 export async function loadTextGenSettings(data, loadedSettings, adjustments = []) {
+    capturePresetRevisions(data?.preset_revisions);
     await loadApiSelectedSamplers();
     textgenerationwebui_presets = convertPresets(data.textgenerationwebui_presets);
     textgenerationwebui_preset_names = data.textgenerationwebui_preset_names ?? [];

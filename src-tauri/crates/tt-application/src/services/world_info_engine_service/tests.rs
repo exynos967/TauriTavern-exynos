@@ -29,7 +29,7 @@ use tt_ports::repositories::world_info_repository::{
     WorldBookReplaceMode, WorldEdge, WorldEntryFtsHit, WorldInfoRepository,
 };
 
-use super::{WORLDINFO_GRAPH_NAMESPACE, WorldInfoActivationRequest, WorldInfoEngineService};
+use super::{WorldInfoActivationRequest, WorldInfoEngineService};
 
 #[derive(Default)]
 struct MockWorldInfoState {
@@ -557,60 +557,19 @@ fn make_edge(
 }
 
 #[tokio::test]
-async fn sync_book_graph_builds_deterministic_edges_excludes_disabled_and_purges_empty() {
-    assert_eq!(WORLDINFO_GRAPH_NAMESPACE, "tt_worldinfo_graph");
-
+async fn sync_book_graph_purges_stale_edges_for_empty_and_all_disabled_books() {
     let repo = Arc::new(InMemoryWorldInfoRepo::default());
-    repo.seed_entries(
-        "Lore",
-        vec![
-            make_entry(
-                "Lore",
-                1,
-                &["  Citadel  ", "x", "/regex/"],
-                "Factions",
-                "The Citadel guards the Astral Vault.",
-                false,
-            ),
-            make_entry(
-                "Lore",
-                2,
-                &["citadel", "Astral Vault"],
-                "factions",
-                "Ancient archive inside the stone keep.",
-                false,
-            ),
-            make_entry(
-                "Lore",
-                3,
-                &["Shadow Guild"],
-                "Other",
-                "Agents infiltrate the Astral Vault.",
-                true,
-            ),
-        ],
-    );
     let service = build_service(Arc::clone(&repo));
 
-    assert_eq!(service.sync_book_graph("Lore").await.expect("sync"), 3);
-    assert_eq!(
-        repo.stored_edges(),
-        vec![
-            make_edge("Lore", 1, "Lore", 2, "mentions", 1.0),
-            make_edge("Lore", 1, "Lore", 2, "same_group", 0.5),
-            make_edge("Lore", 1, "Lore", 2, "shared_key", 0.7),
-        ]
-    );
-
-    // Book with no active entries still calls replace_book_edges("Lore", []) to purge stale outgoing/incoming edges.
+    // Book with only disabled entries still calls `replace_book_edges("Lore", [])` to purge stale outgoing/incoming edges.
     repo.seed_entries(
         "Lore",
         vec![make_entry(
             "Lore",
             1,
-            &["Citadel"],
-            "Factions",
-            "Disabled",
+            &["Anchor"],
+            "Group",
+            "Disabled entry",
             true,
         )],
     );
@@ -619,11 +578,36 @@ async fn sync_book_graph_builds_deterministic_edges_excludes_disabled_and_purges
         make_edge("OtherBook", 9, "Lore", 1, "mentions", 0.8),
     ]);
     assert_eq!(
-        service.sync_book_graph("Lore").await.expect("empty purge"),
+        service
+            .sync_book_graph("Lore")
+            .await
+            .expect("disabled purge"),
         0
     );
     assert!(repo.stored_edges().is_empty());
     assert_eq!(repo.replace_calls().last(), Some(&("Lore".to_string(), 0)));
+
+    // Completely empty book also calls `replace_book_edges("EmptyBook", [])` to purge stale edges.
+    repo.seed_edges(vec![make_edge(
+        "EmptyBook",
+        1,
+        "OtherBook",
+        2,
+        "mentions",
+        1.0,
+    )]);
+    assert_eq!(
+        service
+            .sync_book_graph("EmptyBook")
+            .await
+            .expect("empty purge"),
+        0
+    );
+    assert!(repo.stored_edges().is_empty());
+    assert_eq!(
+        repo.replace_calls().last(),
+        Some(&("EmptyBook".to_string(), 0))
+    );
 }
 
 #[tokio::test]

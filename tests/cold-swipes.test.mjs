@@ -4,6 +4,11 @@ import {
     acceptColdChatPayload, discardColdChatPayload, hydrateMessageSwipes, loadColdChatPayload,
     releaseCurrentSwipeSource,
 } from '../src/scripts/tauri/chat/cold-swipes.js';
+import {
+    clearActiveChatRevision,
+    getActiveChatRevision,
+    getPayloadRevision,
+} from '../src/scripts/tauri/chat/commit.js';
 
 const original = {
     mes: 'current body', swipe_id: 1, swipes: ['older', 'active'],
@@ -123,4 +128,58 @@ test('hydration rejects shortened arrays without partially filling either array'
         await assert.rejects(hydrateMessageSwipes(message), /shortened/);
         assert.deepEqual(message, before);
     } finally { restore(); }
+});
+
+test('A-03 (cold_swipes): parse failure or discarded cold read never mutates accepted chat revision', async () => {
+    const target = { kind: 'group', chatId: 'cold-occ' };
+    clearActiveChatRevision();
+    let source = 0;
+    const streams = new Map();
+    const closed = [];
+    const restore = installHost(async (command, args) => {
+        if (command === 'open_cold_chat') {
+            source += 1;
+            const readerId = source + 200;
+            if (source === 1) {
+                streams.set(readerId, byteStream(`${JSON.stringify({ chat_metadata: {} })}\n${JSON.stringify(cold(source))}`));
+                return { sourceId: source, readerId, revision: 4 };
+            }
+            if (source === 2) {
+                streams.set(readerId, byteStream('{invalid-cold-jsonl'));
+                return { sourceId: source, readerId, revision: 9 };
+            }
+            streams.set(readerId, byteStream(`${JSON.stringify({ chat_metadata: {} })}\n${JSON.stringify(cold(source))}`));
+            return { sourceId: source, readerId, revision: 11 };
+        }
+        if (command === 'read_bytes') return streams.get(args.rid).shift();
+        if (command === 'plugin:resources|close') { closed.push(args.rid); return; }
+        throw new Error(command);
+    });
+
+    try {
+        const active = await loadColdChatPayload(target, false);
+        assert.equal(getPayloadRevision(active, target), 4);
+        assert.equal(getActiveChatRevision(target), undefined);
+        active.shift();
+        acceptColdChatPayload(active);
+        assert.equal(getActiveChatRevision(target), 4);
+
+        // Parse failure with higher revision must not pollute accepted revision 4.
+        await assert.rejects(() => loadColdChatPayload(target, false), /Invalid JSONL/);
+        assert.equal(getActiveChatRevision(target), 4);
+        assert.ok(closed.includes(2));
+
+        // Discarded newer cold load must not pollute accepted revision 4.
+        const stale = await loadColdChatPayload(target, false);
+        assert.equal(getPayloadRevision(stale, target), 11);
+        assert.equal(getActiveChatRevision(target), 4);
+        discardColdChatPayload(stale);
+        assert.equal(getPayloadRevision(stale, target), undefined);
+        assert.equal(getActiveChatRevision(target), 4);
+        assert.ok(closed.includes(3));
+    } finally {
+        releaseCurrentSwipeSource();
+        clearActiveChatRevision();
+        restore();
+    }
 });

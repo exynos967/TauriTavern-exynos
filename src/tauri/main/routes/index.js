@@ -84,10 +84,6 @@ export function registerRoutes(router, context, responses) {
         async r => (await import('./assets-routes.js')).registerAssetsRoutes(r, context, responses),
     );
     router.lazy(
-        [{ method: 'POST', path: '/api/sd/*' }],
-        async r => (await import('./sd-routes.js')).registerSdRoutes(r, context, responses),
-    );
-    router.lazy(
         [{ method: 'POST', path: '/api/translate/*' }],
         async r => (await import('./translate-routes.js')).registerTranslateRoutes(r, context, responses),
     );

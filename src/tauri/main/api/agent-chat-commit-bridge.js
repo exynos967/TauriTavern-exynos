@@ -40,6 +40,79 @@ import {
     stopLiveProjection,
 } from './agent-chat-live-write.js';
 
+/**
+ * @typedef {import('./agent-chat-commit-reasoning.js').CommitReasoningState} CommitReasoningState
+ * @typedef {import('./agent-chat-commit-reasoning.js').ReadModelTurnFn} ReadModelTurnFn
+ * @typedef {import('./agent-chat-live-write.js').LiveWriteFileCall} LiveWriteFileCall
+ * @typedef {import('./agent-chat-live-write.js').LiveWriteFrame} LiveWriteFrame
+ * @typedef {import('./agent-chat-live-write.js').LiveWriteScheduler} LiveWriteScheduler
+ * @typedef {import('./agent-chat-message.js').GeneratedReplyPreview} GeneratedReplyPreview
+ * @typedef {import('./agent-chat-message.js').HostChatMessage} HostChatMessage
+ * @typedef {import('./agent-chat-message.js').HostChatScript} HostChatScript
+ * @typedef {import('./agent-chat-message.js').HostWorkspaceFile} HostWorkspaceFile
+ * @typedef {import('./agent-chat-presentation-checkpoint.js').FinishHostPresentationFn} FinishHostPresentationFn
+ * @typedef {import('./agent-chat-presentation-checkpoint.js').HostPresentationSnapshot} HostPresentationSnapshot
+ * @typedef {import('./agent-chat-presentation-checkpoint.js').RestoredHostPresentation} RestoredHostPresentation
+ *
+ * @typedef {(command: string, args?: unknown) => Promise<unknown>} SafeInvokeFn
+ * @typedef {(input: { runId: string; path: string }) => Promise<HostWorkspaceFile>} ReadWorkspaceFileFn
+ *
+ * @typedef {{
+ *   runId: unknown;
+ *   chatRef?: TauriTavernChatRef | null | undefined;
+ *   stableChatId?: string | null | undefined;
+ *   generationType?: unknown;
+ *   safeInvoke: SafeInvokeFn;
+ *   readWorkspaceFile: ReadWorkspaceFileFn;
+ *   readModelTurn?: ReadModelTurnFn | null | undefined;
+ *   subscribe: TauriTavernAgentApi['subscribe'];
+ *   subscribeLiveProjection?: TauriTavernAgentApi['subscribeLiveProjection'] | null | undefined;
+ *   loadScript?: (() => Promise<HostChatScript>) | undefined;
+ *   persistChat?: ((script: HostChatScript, commitReason: string) => Promise<void>) | undefined;
+ *   scheduleRender?: LiveWriteScheduler | undefined;
+ *   presentation?: RestoredHostPresentation | null | undefined;
+ *   chatLength?: number | null | undefined;
+ *   finishPresentation?: FinishHostPresentationFn | null | undefined;
+ * }} HostCommitBridgeOptions
+ *
+ * @typedef {{
+ *   runId: string;
+ *   messageId: number | null;
+ *   messageRef: HostChatMessage | null;
+ *   swipeId: number | null | undefined;
+ *   createdMessage: boolean | null;
+ *   rawCommittedText: string;
+ *   commitSeq: number;
+ *   reasoning: CommitReasoningState;
+ *   liveWrite: LiveWriteFileCall | null;
+ *   liveCall: LiveWriteFileCall | null;
+ *   preview: GeneratedReplyPreview | null;
+ *   pendingWrite: LiveWriteFileCall | null;
+ *   pendingFrame: LiveWriteFrame | null;
+ *   liveMessageEventsEmitted: boolean;
+ *   settlement: Promise<void> | null;
+ *   presentationCheckpoint: HostPresentationSnapshot | null;
+ *   chatLength: number | null;
+ *   loadScript: () => Promise<HostChatScript>;
+ *   persistChat: (script: HostChatScript, commitReason: string) => Promise<void>;
+ *   scheduleRender: LiveWriteScheduler;
+ *   liveEnabled: boolean;
+ *   finishPresentation: FinishHostPresentationFn | null;
+ *   terminalEvent: TauriTavernAgentRunEvent | null;
+ *   terminal: Promise<void>;
+ *   pendingMutation: Promise<void>;
+ *   stop: (() => void) | null;
+ *   stopLive: (() => void) | null;
+ *   chatRef: TauriTavernChatRef | null;
+ *   stableChatId: string | null;
+ *   generationType: string;
+ * }} HostCommitBridgeState
+ */
+
+/**
+ * @param {HostCommitBridgeOptions} options
+ * @returns {HostCommitBridgeState}
+ */
 export function attachHostCommitBridge({
     runId,
     chatRef = null,
@@ -47,7 +120,7 @@ export function attachHostCommitBridge({
     generationType = 'normal',
     safeInvoke,
     readWorkspaceFile,
-    readModelTurn,
+    readModelTurn = null,
     subscribe,
     subscribeLiveProjection = null,
     loadScript = loadMainScript,
@@ -58,8 +131,11 @@ export function attachHostCommitBridge({
     finishPresentation = null,
 }) {
     const normalizedRunId = requireRunId(runId);
-    let resolveTerminal;
-    const terminal = new Promise(resolve => { resolveTerminal = resolve; });
+    /** @type {() => void} */
+    let resolveTerminal = () => {};
+    /** @type {Promise<void>} */
+    const terminal = new Promise(resolve => { resolveTerminal = () => resolve(); });
+    /** @type {HostCommitBridgeState} */
     const state = {
         runId: normalizedRunId,
         messageId: null,
@@ -97,7 +173,7 @@ export function attachHostCommitBridge({
         pendingMutation: Promise.resolve(),
         stop: null,
         stopLive: null,
-        ...presentation,
+        ...(presentation ?? {}),
         chatRef,
         stableChatId,
         generationType: normalizeGenerationType(generationType),
@@ -126,7 +202,7 @@ export function attachHostCommitBridge({
             return;
         }
 
-        if (TERMINAL_EVENTS.has(event?.type)) {
+        if (event && TERMINAL_EVENTS.has(event.type)) {
             state.terminalEvent = event;
             resolveTerminal();
             void settleHostCommitBridge(state).catch(reportAsyncError);
@@ -142,6 +218,10 @@ export function attachHostCommitBridge({
     return state;
 }
 
+/**
+ * @param {HostCommitBridgeState | null | undefined} state
+ * @returns {Promise<void>}
+ */
 export function settleHostCommitBridge(state) {
     if (!state?.runId) {
         throw new Error('agent.host_commit_bridge_invalid: bridge state is required');
@@ -151,7 +231,7 @@ export function settleHostCommitBridge(state) {
         // bridge has consumed all preceding commit and reasoning events.
         state.settlement = (state.terminalEvent ? Promise.resolve() : state.terminal)
             .then(() => finishHostPresentation(state, finalizeLivePartial, detachHostCommitBridge))
-            .catch(error => {
+            .catch(/** @param {unknown} error */ error => {
                 state.settlement = null;
                 throw error;
             });
@@ -159,6 +239,7 @@ export function settleHostCommitBridge(state) {
     return state.settlement;
 }
 
+/** @param {HostCommitBridgeState} state */
 function detachHostCommitBridge(state) {
     if (typeof state.stop === 'function') {
         state.stop();
@@ -166,14 +247,24 @@ function detachHostCommitBridge(state) {
     stopLiveProjection(state);
 }
 
+/**
+ * @param {{
+ *   state: HostCommitBridgeState;
+ *   event: TauriTavernAgentRunEvent;
+ *   safeInvoke: SafeInvokeFn;
+ *   readWorkspaceFile: ReadWorkspaceFileFn;
+ *   readModelTurn: ReadModelTurnFn | null;
+ * }} input
+ */
 async function handleChatCommitRequested({ state, event, safeInvoke, readWorkspaceFile, readModelTurn }) {
-    const payload = event?.payload || {};
+    const payload = asPayloadRecord(event?.payload);
     const commitId = requirePayloadString(payload, 'commitId');
 
+    /** @type {{ messageId: string; error?: undefined } | { error: string; messageId?: undefined }} */
     let resolution;
     let isExplicit = false;
     try {
-        await assertCurrentChat(payload.chatRef, payload.stableChatId);
+        await assertCurrentChat(payload.chatRef, optionalPayloadString(payload, 'stableChatId'));
         await flushLiveWriteFrame(state);
         const path = requirePayloadString(payload, 'path');
         const mode = normalizeCommitMode(payload.mode);
@@ -198,6 +289,7 @@ async function handleChatCommitRequested({ state, event, safeInvoke, readWorkspa
         const getMessage = prepareGeneratedReplyForSave(script, rawCommittedText, payload.generationType);
 
         const isFirstCommit = state.messageId == null;
+        /** @type {number} */
         let messageId;
         if (isFirstCommit) {
             const lengthBefore = script.chat.length;
@@ -258,13 +350,20 @@ async function handleChatCommitRequested({ state, event, safeInvoke, readWorkspa
     });
 }
 
+/**
+ * @param {{
+ *   state: HostCommitBridgeState;
+ *   event: TauriTavernAgentRunEvent;
+ *   safeInvoke: SafeInvokeFn;
+ * }} input
+ */
 async function handlePersistentStateMetadataUpdateRequested({ state, event, safeInvoke }) {
     const runHandle = createActionHandle(safeInvoke, 'agent_run_handle');
-    const payload = event?.payload || {};
+    const payload = asPayloadRecord(event?.payload);
     const updateId = requirePayloadString(payload, 'updateId');
 
     try {
-        await assertCurrentChat(payload.chatRef, payload.stableChatId);
+        await assertCurrentChat(payload.chatRef, optionalPayloadString(payload, 'stableChatId'));
         const script = await state.loadScript();
         assertActiveAgentMessage(script.chat, state);
         const messageId = Number(state.messageId);
@@ -285,10 +384,36 @@ async function handlePersistentStateMetadataUpdateRequested({ state, event, safe
     }
 }
 
+/** @returns {Promise<HostChatScript>} */
 async function loadMainScript() {
     return import('../../../script.js');
 }
 
+/**
+ * @param {unknown} value
+ * @returns {Record<string, unknown>}
+ */
+function asPayloadRecord(value) {
+    return value && typeof value === 'object' && !Array.isArray(value)
+        ? /** @type {Record<string, unknown>} */ (value)
+        : {};
+}
+
+/**
+ * @param {Record<string, unknown>} payload
+ * @param {string} key
+ * @returns {string | null}
+ */
+function optionalPayloadString(payload, key) {
+    const value = payload[key];
+    return typeof value === 'string' ? value : null;
+}
+
+/**
+ * @param {Record<string, unknown>} payload
+ * @param {string} key
+ * @returns {string}
+ */
 function requirePayloadString(payload, key) {
     const value = String(payload?.[key] || '').trim();
     if (!value) {
@@ -297,6 +422,11 @@ function requirePayloadString(payload, key) {
     return value;
 }
 
+/**
+ * @param {Record<string, unknown>} payload
+ * @param {string} key
+ * @returns {boolean}
+ */
 function requirePayloadBoolean(payload, key) {
     const value = payload?.[key];
     if (typeof value !== 'boolean') {

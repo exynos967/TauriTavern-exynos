@@ -423,9 +423,14 @@ fn logical_mutation_key(relative_path: &str) -> String {
     }
 }
 
+fn is_canonical_variant_path(path: &str) -> bool {
+    path.ends_with(".zst") || path.starts_with(MCP_ZERO_FORK_SYNC_PREFIX)
+}
+
 /// Coalesces mutations targeting the same logical SQLite record (notably `.jsonl`
-/// and `.jsonl.zst` physical variants of the same `chat_backups` row during Mirror
-/// sync) so an alternate-extension delete never wipes out a freshly received upsert.
+/// and `.jsonl.zst` physical variants of the same `chat_backups` row, or legacy
+/// `_tauritavern/mcp/...` and canonical zero-fork MCP paths during Mirror sync)
+/// so an alternate-path delete never wipes out a freshly received upsert.
 pub(super) fn coalesce_sync_mutations(mutations: &[SyncProjectedMutation]) -> Vec<usize> {
     #[derive(Default)]
     struct LogicalState<'a> {
@@ -463,12 +468,13 @@ pub(super) fn coalesce_sync_mutations(mutations: &[SyncProjectedMutation]) -> Ve
     let mut selected = Vec::<usize>::with_capacity(by_key.len());
     for state in by_key.into_values() {
         if !state.active_upserts.is_empty() {
-            // Pick final authoritative source: newest modified_ms, preferring canonical `.zst` then later batch idx.
+            // Pick final authoritative source: newest modified_ms, preferring canonical physical
+            // variants (`.zst` for backups, zero-fork prefix for MCP), then later batch idx.
             let winner_idx = state
                 .active_upserts
                 .into_iter()
                 .max_by_key(|(path, (idx, modified_ms))| {
-                    (*modified_ms, path.ends_with(".zst"), *idx)
+                    (*modified_ms, is_canonical_variant_path(path), *idx)
                 })
                 .map(|(_, (idx, _))| idx)
                 .expect("non-empty active_upserts");

@@ -4,6 +4,7 @@ import { readByteResponse } from '../kernel/byte-protocol.js';
 /**
  * Layout describes the already usable browser viewport. Native system bars and
  * docked keyboards have been consumed before this document is laid out.
+ * @returns {TauriTavernLayoutSnapshot}
  */
 function readSnapshot() {
     const visual = window.visualViewport;
@@ -27,8 +28,13 @@ function readSnapshot() {
  * @param {import('../context/types.js').TauriMainContext} context
  */
 export function installLayoutApi(api, context) {
+    /** @type {Set<(snapshot: TauriTavernLayoutSnapshot) => void>} */
     const subscribers = new Set();
     let scheduled = false;
+    /**
+     * @param {(snapshot: TauriTavernLayoutSnapshot) => void} handler
+     * @param {TauriTavernLayoutSnapshot} snapshot
+     */
     const deliver = (handler, snapshot) => {
         try { handler(snapshot); }
         catch (error) { console.error('[TauriTavern] layout subscriber failed.', error); }
@@ -46,7 +52,10 @@ export function installLayoutApi(api, context) {
         snapshot: readSnapshot,
         async capture() {
             const bytes = readByteResponse(await context.safeInvoke('capture_content_viewport'));
-            return new Blob([bytes], { type: 'image/png' });
+            const part = bytes.buffer instanceof ArrayBuffer
+                ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+                : new Uint8Array(bytes);
+            return new Blob([part], { type: 'image/png' });
         },
         async subscribe(handler) {
             if (typeof handler !== 'function') throw new TypeError('handler must be a function');

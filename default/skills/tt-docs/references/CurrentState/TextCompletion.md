@@ -4,7 +4,7 @@
 
 ## 可用范围
 
-- 主 API 的可用集合由 parking 适配器决定：宿主实现的聊天补全、文本补全与 [AI Horde](Horde.md)（`openai`、`textgenerationwebui`、`koboldhorde`），iOS 关闭文本补全或 Horde 时去掉对应一项。选择器、`/api` 命令与 Connection Manager 都按它判断；设置里保存的主 API 不在集合内时，加载设置时切回聊天补全并提示一次。
+- 主 API 的可用集合由 parking 适配器决定：宿主实现的聊天补全与文本补全（`openai`、`textgenerationwebui`），iOS 关闭文本补全时去掉对应一项。选择器、`/api` 命令与 Connection Manager 都按它判断；设置里保存的主 API 不在集合内时，加载设置时切回聊天补全并提示一次。
 - Connection Manager 的配置可以是文本补全；Agent 只使用聊天补全。
 - 宿主实现的类型集合在 `TextCompletionType`。bootstrap 的 `available_text_completion_types` 列出这些类型，前端删去其余 `#textgen_type` 选项；设置指向不可用类型时切到列表中的第一个类型并提示，`/api` 与 Connection Manager 的请求服务按同一判断拒绝。
 
@@ -20,7 +20,7 @@
 
 - 状态与 props 失败时返回宿主错误文本，不返回 JSON，因为页面拿到 JSON 就可能显示为已连接。
 - 远程分词由服务器自己的分词器计数，响应带 `fallback: false`，页面因此缓存这个计数；失败时返回 `{ error: true }`，页面改用本地计数。
-- 模型下载在服务器下载完成后才返回。Tabby 的密钥不是 admin 时返回 403，页面据此提示。
+- 模型下载在服务器下载完成后才返回。
 - KoboldAI Classic 的分词路由返回 501。
 
 ## 生成

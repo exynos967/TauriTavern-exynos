@@ -5,14 +5,26 @@ import { fileURLToPath } from 'node:url';
 import { defaultSettings, defaultTheme, frontendRoot, systemExtensions } from './frontend-content.mjs';
 
 const fixtureExtensions = fileURLToPath(new URL('./fixtures/extensions/', import.meta.url));
+const mockHostRoot = path.resolve(fileURLToPath(new URL('./mock-tauri-host/', import.meta.url)));
 const THIRD_PARTY = '/scripts/extensions/third-party/';
+const MOCK_HOST = '/__test/mock-host/';
 
 export const CONTENT_TYPES = {
     '.css': 'text/css', '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json',
     '.png': 'image/png', '.svg': 'image/svg+xml', '.webp': 'image/webp', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf',
 };
 
+export function mockHostFile(pathname) {
+    if (!pathname.startsWith(MOCK_HOST)) return null;
+    const relative = decodeURIComponent(pathname.slice(MOCK_HOST.length));
+    const resolved = path.resolve(mockHostRoot, relative);
+    if (!resolved.startsWith(`${mockHostRoot}${path.sep}`)) return null;
+    return statSync(resolved, { throwIfNoEntry: false })?.isFile() ? resolved : null;
+}
+
 export function frontendFile(pathname) {
+    const mockFile = mockHostFile(pathname);
+    if (mockFile) return mockFile;
     const file = pathname.startsWith(THIRD_PARTY)
         ? path.join(fixtureExtensions, decodeURIComponent(pathname.slice(THIRD_PARTY.length)))
         : path.join(frontendRoot, decodeURIComponent(pathname));

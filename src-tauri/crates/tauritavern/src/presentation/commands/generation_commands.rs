@@ -56,16 +56,13 @@ pub async fn close_generation_stream(
     let stream_id = normalize_request_id(&stream_id)?;
     log_command(format!("close_generation_stream {}", stream_id));
 
-    let cancelled_compile = if discard_pending.unwrap_or(true) {
+    if discard_pending.unwrap_or(true) {
         app_state
             .services
             .runtime
             .tavern_helper_service
             .unregister_external_stream(&stream_id);
-        super::native_shell::cancel_pending_or_inflight_compiled_stream(&stream_id)
-    } else {
-        false
-    };
+    }
 
     let closed = app_state
         .services
@@ -73,7 +70,7 @@ pub async fn close_generation_stream(
         .generation_runtime
         .close_stream(&stream_id)
         .await;
-    Ok(closed || cancelled_compile)
+    Ok(closed)
 }
 
 #[tauri::command]

@@ -21,9 +21,9 @@ pub use helpers::{build_l0_catalog, parse_worldinfo_ref};
 pub use types::{
     InjectedWorldEntry, L0_CATALOG_HARD_TOKEN_CAP, L0_DIRECT_ENTRY_LIMIT, MAX_CATALOG_PAGE_LIMIT,
     MAX_SEARCH_TOP_K, MAX_WORLDINFO_ENTRIES_PER_READ, MAX_WORLDINFO_ENTRY_READ_CHARS,
-    MAX_WORLDINFO_ENTRY_READ_LINES, MAX_WORLDINFO_TOTAL_READ_CHARS, WORLDINFO_GRAPH_NAMESPACE,
-    WorldCatalogPage, WorldCatalogQuery, WorldEntryReadSpec, WorldInfoActivationRequest,
-    WorldInfoActivationResult, WorldSearchResult,
+    MAX_WORLDINFO_ENTRY_READ_LINES, MAX_WORLDINFO_TOTAL_READ_CHARS, WorldCatalogPage,
+    WorldCatalogQuery, WorldEntryReadSpec, WorldInfoActivationRequest, WorldInfoActivationResult,
+    WorldSearchResult,
 };
 
 /// Hierarchical L0/L1/L2 hybrid WorldInfo engine:

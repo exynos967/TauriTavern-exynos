@@ -198,11 +198,6 @@ Stable 与 Canary 的普通自签 IPA 注入 `full`；额外生成、带 `-TestF
 - `network.request_proxy`
   - 启动期：`src-tauri/crates/tauritavern/src/app/host/setup.rs` 若 settings 中 request_proxy.enabled=true 但 capability 禁用 → 应用继续启动，但 HTTP pool 保持 fail-closed，直到用户在 Settings 中关闭 proxy
   - 运行期：`src-tauri/crates/tauritavern/src/presentation/commands/settings_commands.rs:set_request_proxy` 禁止启用 proxy
-- `ai.image_generation`
-  - Rust commands：`src-tauri/crates/tauritavern/src/presentation/commands/stable_diffusion_commands.rs:sd_handle`
-- `ai.horde`
-  - Service：`src-tauri/crates/tt-application/src/services/horde_service/mod.rs`
-  - 行为：禁用时拒绝 AI Horde 的全部请求
 - `sync.lan`
   - Rust commands：`src-tauri/crates/tauritavern/src/presentation/commands/lan_sync_commands.rs:*`（所有 LAN sync 命令统一门禁）
 
@@ -211,9 +206,9 @@ Stable 与 Canary 的普通自签 IPA 注入 `full`；额外生成、带 `-TestF
 - `updates.startup_check`
   - 前端系统扩展 `tauritavern-version` 在 `APP_READY` 时检查 capability 并跳过启动更新检查
   - 实现：`src/scripts/extensions/tauritavern-version/index.js`
-- `llm.text_completions.enabled` / `ai.horde`
-  - 主 API 选择器去掉文本补全或 Horde；settings 里保存的主 API 被去掉时，加载 settings 时切回 chat completion 并提示
-  - 实现：`src/tauri/main/adapters/st/main-api-selector-option-parking.js`
+- `llm.text_completions.enabled`
+  - 主 API 选择器去掉文本补全；settings 里保存的主 API 被去掉时，加载 settings 时切回 chat completion 并提示
+  - 实现：`src/tauri/main/adapters/st/host-availability.js`
 - `llm.chat_completion_sources.allowlist` / `llm.endpoint_overrides`
   - bootstrap 的 `available_chat_completion_sources` 列出宿主已实现且策略允许的来源；前端删去其余 `#chat_completion_source` 选项，设置或预设指向不可用来源时切到列表中的第一个来源并提示；`/api`、`/custom-api-format` 与 Connection Manager 的请求服务按同一判断拒绝不可用的来源
   - 实现：`src/tauri/main/adapters/st/host-availability.js` 的 `chatCompletionSources`

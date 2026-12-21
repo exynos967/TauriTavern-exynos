@@ -17,7 +17,7 @@ use tt_ports::repositories::text_completion_repository::{
 use crate::dto::text_completion_dto::{
     TextCompletionEncodeRequestDto, TextCompletionGenerateRequestDto,
     TextCompletionOllamaDownloadRequestDto, TextCompletionPropsRequestDto, TextCompletionStatusDto,
-    TextCompletionStatusRequestDto, TextCompletionTabbyDownloadRequestDto, TextCompletionTokensDto,
+    TextCompletionStatusRequestDto, TextCompletionTokensDto,
 };
 use crate::errors::ApplicationError;
 use crate::services::generation_runtime::{GenerationRuntime, RegisteredRequest, is_quiet};
@@ -184,18 +184,6 @@ impl TextCompletionService {
             server: self.resolve_server(TextCompletionType::Ollama, &dto.api_server)?,
             path: "/api/pull",
             body: json!({ "model": dto.name.trim(), "stream": false }),
-        })
-    }
-
-    pub fn prepare_tabby_download(
-        &self,
-        dto: TextCompletionTabbyDownloadRequestDto,
-    ) -> Result<PreparedTextCompletionDownload, ApplicationError> {
-        let api_server = string_field(&dto.payload, "api_server")?.unwrap_or_default();
-        Ok(PreparedTextCompletionDownload {
-            server: self.resolve_server(TextCompletionType::Tabby, api_server)?,
-            path: "/v1/download",
-            body: Value::Object(backend::without_host_fields(dto.payload)),
         })
     }
 

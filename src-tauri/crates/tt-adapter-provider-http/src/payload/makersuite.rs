@@ -1021,6 +1021,9 @@ mod tests {
             "gemini-3.7-flash",
             "gemini-3.8-flash",
             "gemini-4-argon",
+            "gemini-helium",
+            "models/Gemini-Helium",
+            "google/GEMINI-HELIUM-preview",
         ] {
             let config = build_config(model);
             for key in ["candidateCount", "temperature", "topP", "topK"] {

@@ -3,6 +3,89 @@
 import { assertCurrentChat } from './agent-chat-identity.js';
 import { assertActiveAgentMessage } from './agent-chat-message.js';
 
+/**
+ * @typedef {import('./agent-chat-commit-reasoning.js').CommitReasoningState} CommitReasoningState
+ * @typedef {import('./agent-chat-commit-reasoning.js').SerializedCommitReasoningState} SerializedCommitReasoningState
+ * @typedef {import('./agent-chat-live-write.js').LiveWriteFileCall} LiveWriteFileCall
+ * @typedef {import('./agent-chat-message.js').HostChatMessage} HostChatMessage
+ * @typedef {import('./agent-chat-message.js').HostChatScript} HostChatScript
+ *
+ * @typedef {{
+ *   chatRef: TauriTavernChatRef | null;
+ *   stableChatId: string | null;
+ *   generationType: string;
+ *   liveEnabled: boolean;
+ *   chatLength: number;
+ *   messageId: number | null;
+ *   swipeId: number | null | undefined;
+ *   createdMessage: boolean | null;
+ *   rawCommittedText: string;
+ *   commitSeq: number;
+ *   reasoning: SerializedCommitReasoningState;
+ *   pendingWrite: LiveWriteFileCall | null;
+ *   liveMessageEventsEmitted: boolean;
+ * }} HostPresentationSnapshot
+ *
+ * @typedef {{
+ *   chatRef: TauriTavernChatRef | null;
+ *   stableChatId: string | null;
+ *   generationType: string;
+ *   liveEnabled: boolean;
+ *   chatLength: number;
+ *   messageId: number | null;
+ *   messageRef: HostChatMessage | null;
+ *   swipeId: number | null | undefined;
+ *   createdMessage: boolean | null;
+ *   rawCommittedText: string;
+ *   commitSeq: number;
+ *   reasoning: CommitReasoningState;
+ *   pendingWrite: LiveWriteFileCall | null;
+ *   liveMessageEventsEmitted: boolean;
+ * }} RestoredHostPresentation
+ *
+ * @typedef {{
+ *   runId: string;
+ *   terminalSeq: number;
+ *   presentation: HostPresentationSnapshot;
+ * }} FinishHostPresentationInput
+ *
+ * @typedef {(input: FinishHostPresentationInput) => Promise<void> | void} FinishHostPresentationFn
+ *
+ * @typedef {{
+ *   chatRef: TauriTavernChatRef | null;
+ *   stableChatId: string | null;
+ *   generationType: string;
+ *   liveEnabled: boolean;
+ *   chatLength: number | null;
+ *   messageId: number | null;
+ *   swipeId: number | null | undefined;
+ *   createdMessage: boolean | null;
+ *   rawCommittedText: string;
+ *   commitSeq: number;
+ *   reasoning: CommitReasoningState;
+ *   liveMessageEventsEmitted: boolean;
+ * }} CapturePresentationState
+ *
+ * @typedef {CapturePresentationState & {
+ *   runId: string;
+ *   messageRef: HostChatMessage | null;
+ *   liveWrite: LiveWriteFileCall | null;
+ *   pendingWrite: LiveWriteFileCall | null;
+ *   pendingMutation: Promise<void>;
+ *   stopLive: (() => void) | null;
+ *   loadScript: () => Promise<HostChatScript>;
+ *   presentationCheckpoint: HostPresentationSnapshot | null;
+ *   finishPresentation: FinishHostPresentationFn | null;
+ *   terminalEvent: TauriTavernAgentRunEvent | null;
+ * }} FinishPresentationState
+ */
+
+/**
+ * @param {CapturePresentationState} state
+ * @param {Pick<HostChatScript, 'chat'>} script
+ * @param {LiveWriteFileCall | null} pendingWrite
+ * @returns {HostPresentationSnapshot}
+ */
 export function captureHostPresentation(state, script, pendingWrite) {
     return {
         chatRef: state.chatRef,
@@ -25,34 +108,43 @@ export function captureHostPresentation(state, script, pendingWrite) {
     };
 }
 
+/**
+ * @param {string} runId
+ * @param {unknown} presentation
+ * @param {Pick<HostChatScript, 'chat'>} script
+ * @param {boolean} [revision]
+ * @returns {Promise<RestoredHostPresentation>}
+ */
 export async function restoreHostPresentation(runId, presentation, script, revision = false) {
     if (!presentation || typeof presentation !== 'object') {
         throw new Error('agent.resume_presentation_missing: this run has no saved chat presentation');
     }
-    await assertCurrentChat(presentation.chatRef, presentation.stableChatId);
+    let snapshot = /** @type {HostPresentationSnapshot} */ (presentation);
+    await assertCurrentChat(snapshot.chatRef, snapshot.stableChatId);
     if (revision) {
         const message = script.chat.at(-1);
-        if (message?.extra?.tauritavern?.agent?.runId !== runId) {
+        if (!message || message.extra?.tauritavern?.agent?.runId !== runId) {
             throw new Error('agent.resume_message_changed: the selected message belongs to another run');
         }
-        presentation = {
-            ...presentation,
+        snapshot = {
+            ...snapshot,
             chatLength: script.chat.length,
             messageId: script.chat.length - 1,
             swipeId: message.swipe_id,
-            rawCommittedText: message.mes,
+            rawCommittedText: String(message.mes ?? ''),
         };
     }
-    if (script.chat.length !== presentation.chatLength) {
+    if (script.chat.length !== snapshot.chatLength) {
         throw new Error('agent.resume_chat_changed: the chat has advanced since this run stopped');
     }
-    const messageRef = presentation.messageId == null ? null : script.chat[presentation.messageId];
+    const messageRef = snapshot.messageId == null ? null : (script.chat[snapshot.messageId] ?? null);
+    /** @type {RestoredHostPresentation} */
     const restored = {
-        ...presentation,
+        ...snapshot,
         messageRef,
         reasoning: {
-            ...presentation.reasoning,
-            commitInvocationIds: new Set(presentation.reasoning.commitInvocationIds),
+            ...snapshot.reasoning,
+            commitInvocationIds: new Set(snapshot.reasoning.commitInvocationIds),
         },
     };
     if (messageRef) {
@@ -60,12 +152,18 @@ export async function restoreHostPresentation(runId, presentation, script, revis
         if (messageRef.extra?.tauritavern?.agent?.runId !== runId) {
             throw new Error('agent.resume_message_changed: the selected message belongs to another run');
         }
-    } else if (presentation.messageId != null) {
+    } else if (snapshot.messageId != null) {
         throw new Error('agent.resume_message_missing: this run\'s chat message no longer exists');
     }
     return restored;
 }
 
+/**
+ * @template {FinishPresentationState} TState
+ * @param {TState} state
+ * @param {(state: TState) => Promise<void>} finalizePartial
+ * @param {(state: TState) => void} detach
+ */
 export async function finishHostPresentation(state, finalizePartial, detach) {
     if (!state.presentationCheckpoint) {
         state.stopLive?.();
@@ -85,6 +183,9 @@ export async function finishHostPresentation(state, finalizePartial, detach) {
     // A failed checkpoint publication retries these same bytes of presentation,
     // without repeating chat writes, regex cleanup or message events.
     if (state.finishPresentation) {
+        if (!state.terminalEvent) {
+            throw new Error('agent.host_presentation_terminal_missing: terminal event is required');
+        }
         await state.finishPresentation({
             runId: state.runId,
             terminalSeq: state.terminalEvent.seq,

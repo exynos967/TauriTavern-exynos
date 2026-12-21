@@ -33,16 +33,49 @@ impl PresetService {
         preset_type: &PresetType,
         preset_json: &str,
     ) -> Result<(), DomainError> {
+        self.save_preset_with_revision(name, preset_type, preset_json, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn save_preset_with_revision(
+        &self,
+        name: &str,
+        preset_type: &PresetType,
+        preset_json: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<i64, DomainError> {
         tracing::debug!("Saving preset: {} (type: {})", name, preset_type);
 
         let preset = JsonDocument::parse(preset_json.as_bytes())
             .map_err(|error| DomainError::InvalidData(format!("Invalid preset JSON: {error}")))?;
-        self.preset_repository
-            .save_preset(name, preset_type, preset)
+        let revision = self
+            .preset_repository
+            .save_preset_with_revision(name, preset_type, preset, expected_revision)
             .await?;
 
-        tracing::debug!("Preset saved successfully: {}", name);
-        Ok(())
+        tracing::debug!("Preset saved successfully: {} (rev={})", name, revision);
+        Ok(revision)
+    }
+
+    pub async fn get_preset_with_revision(
+        &self,
+        name: &str,
+        preset_type: &PresetType,
+    ) -> Result<Option<(JsonDocument, i64)>, DomainError> {
+        self.preset_repository
+            .get_preset_with_revision(name, preset_type)
+            .await
+    }
+
+    pub async fn get_preset_revision(
+        &self,
+        name: &str,
+        preset_type: &PresetType,
+    ) -> Result<Option<i64>, DomainError> {
+        self.preset_repository
+            .get_preset_revision(name, preset_type)
+            .await
     }
 
     /// Delete a preset

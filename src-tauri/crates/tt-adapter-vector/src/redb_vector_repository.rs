@@ -1609,4 +1609,223 @@ mod tests {
         // 4. Subsequent query transparently reopens the replaced file and sees pulled vectors.
         assert_eq!(live_repo.list_hashes(&scope).await.unwrap(), vec![200]);
     }
+
+    #[tokio::test]
+    async fn non_blocking_sync_maintenance_fails_fast_while_reader_active() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(RedbVectorStore::new(temp.path().join("vectors-v2.redb")));
+        let repo = store.namespaced("st_vectors");
+        let scope = VectorScope {
+            collection_id: "busy-check".to_string(),
+            source: "local".to_string(),
+            profile: "bge-small".to_string(),
+        };
+
+        repo.upsert(&scope, vec![record(1, "active", vec![1.0, 0.0])])
+            .await
+            .unwrap();
+        assert!(store.database.lock().await.is_some());
+
+        // Hold an active reader guard simulating an in-flight query/upsert.
+        let read_guard = store.maintenance.clone().read_owned().await;
+
+        let sync_err = store
+            .prepare_sync_maintenance(true)
+            .await
+            .expect_err("non-blocking sync maintenance must fail fast while reader is active");
+        assert!(
+            sync_err.to_string().contains("busy"),
+            "expected busy error, got: {sync_err}"
+        );
+        let non_blocking_err = store
+            .prepare_maintenance(true, true)
+            .await
+            .expect_err("non-blocking maintenance must fail fast while reader is active");
+        assert!(
+            non_blocking_err.to_string().contains("busy"),
+            "expected busy error, got: {non_blocking_err}"
+        );
+        // Failed maintenance must leave the live database handle untouched.
+        assert!(store.database.lock().await.is_some());
+
+        // Once the active reader finishes, non-blocking sync maintenance succeeds and drops handle.
+        drop(read_guard);
+        let write_guard = store.prepare_sync_maintenance(true).await.unwrap();
+        assert!(store.database.lock().await.is_none());
+        drop(write_guard);
+    }
+
+    #[tokio::test]
+    async fn blocking_maintenance_waits_for_active_reader_then_releases_database_handle() {
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(RedbVectorStore::new(temp.path().join("vectors-v2.redb")));
+        let repo = store.namespaced("st_vectors");
+        let scope = VectorScope {
+            collection_id: "blocking-wait".to_string(),
+            source: "local".to_string(),
+            profile: "bge-small".to_string(),
+        };
+
+        repo.upsert(&scope, vec![record(10, "seed", vec![1.0, 0.0])])
+            .await
+            .unwrap();
+        assert!(store.database.lock().await.is_some());
+
+        let read_guard = store.maintenance.clone().read_owned().await;
+        let (started_tx, started_rx) = oneshot::channel();
+        let (acquired_tx, mut acquired_rx) = oneshot::channel();
+        let store_for_task = Arc::clone(&store);
+
+        let handle = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            let guard = store_for_task.prepare_maintenance(true, false).await;
+            let _ = acquired_tx.send(guard);
+        });
+
+        started_rx.await.unwrap();
+        // Blocking maintenance must stay parked until the active reader drops.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut acquired_rx)
+                .await
+                .is_err(),
+            "blocking maintenance must wait for active reader guard"
+        );
+        assert!(store.database.lock().await.is_some());
+
+        // Releasing the reader lets blocking maintenance acquire the exclusive lock and close DB.
+        drop(read_guard);
+        let write_guard = tokio::time::timeout(Duration::from_secs(5), acquired_rx)
+            .await
+            .expect("blocking maintenance must acquire once reader drops")
+            .expect("channel open")
+            .expect("prepare_maintenance succeeds");
+        handle.await.unwrap();
+
+        assert!(store.database.lock().await.is_none());
+        assert!(
+            store.prepare_sync_maintenance(true).await.is_err(),
+            "exclusive write lock must be held"
+        );
+        drop(write_guard);
+    }
+
+    #[tokio::test]
+    async fn concurrent_query_and_upsert_wait_for_maintenance_and_observe_replaced_redb() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let live_path = temp.path().join("vectors-v2.redb");
+        let incoming_path = temp.path().join("incoming-vectors-v2.redb");
+
+        let scope = VectorScope {
+            collection_id: "concurrent-replace".to_string(),
+            source: "local".to_string(),
+            profile: "bge-small".to_string(),
+        };
+
+        // 1. Seed live store with old vector 100.
+        let live_store = Arc::new(RedbVectorStore::new(live_path.clone()));
+        let live_repo = Arc::new(live_store.namespaced("st_vectors"));
+        live_repo
+            .upsert(&scope, vec![record(100, "old-data", vec![1.0, 0.0, 0.0])])
+            .await
+            .unwrap();
+        assert_eq!(live_repo.list_hashes(&scope).await.unwrap(), vec![100]);
+
+        // 2. Build incoming replacement file containing vector 200.
+        {
+            let incoming_store = Arc::new(RedbVectorStore::new(incoming_path.clone()));
+            let incoming_repo = incoming_store.namespaced("st_vectors");
+            incoming_repo
+                .upsert(
+                    &scope,
+                    vec![record(200, "replaced-data", vec![0.0, 1.0, 0.0])],
+                )
+                .await
+                .unwrap();
+        }
+
+        // 3. Acquire exclusive maintenance guard and spawn concurrent query + upsert while held.
+        let maint_guard = live_store.prepare_maintenance(true, false).await.unwrap();
+        assert!(live_store.database.lock().await.is_none());
+
+        let query_done = Arc::new(AtomicBool::new(false));
+        let upsert_done = Arc::new(AtomicBool::new(false));
+
+        let query_repo = Arc::clone(&live_repo);
+        let query_scope = scope.clone();
+        let query_flag = Arc::clone(&query_done);
+        let query_task = tokio::spawn(async move {
+            let hits = query_repo
+                .query(&query_scope, vec![0.0, 1.0, 0.0], 5)
+                .await
+                .unwrap();
+            query_flag.store(true, AtomicOrdering::SeqCst);
+            hits
+        });
+
+        let upsert_repo = Arc::clone(&live_repo);
+        let upsert_scope = scope.clone();
+        let upsert_flag = Arc::clone(&upsert_done);
+        let upsert_task = tokio::spawn(async move {
+            upsert_repo
+                .upsert(
+                    &upsert_scope,
+                    vec![record(300, "post-replace-write", vec![0.0, 0.0, 1.0])],
+                )
+                .await
+                .unwrap();
+            upsert_flag.store(true, AtomicOrdering::SeqCst);
+        });
+
+        // Both operations must remain blocked while the exclusive maintenance guard is held.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !query_done.load(AtomicOrdering::SeqCst),
+            "query must block while maintenance guard is held"
+        );
+        assert!(
+            !upsert_done.load(AtomicOrdering::SeqCst),
+            "upsert must block while maintenance guard is held"
+        );
+
+        // 4. Atomically replace the `.redb` file under maintenance and release the guard.
+        std::fs::rename(&incoming_path, &live_path).unwrap();
+        drop(maint_guard);
+
+        let (query_res, upsert_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(query_task, upsert_task)
+        })
+        .await
+        .expect("blocked query and upsert must resume after maintenance drops");
+
+        let hits = query_res.unwrap();
+        upsert_res.unwrap();
+
+        // Query transparently reopened the replaced file: sees new vector 200 and never stale 100.
+        assert!(
+            hits.iter().any(|m| m.metadata.hash == 200),
+            "expected replaced vector 200 in query hits: {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|m| m.metadata.hash == 100),
+            "stale pre-replacement vector 100 must not be observed: {hits:?}"
+        );
+
+        // Upsert wrote to the replaced `.redb` file rather than an unlinked inode.
+        let mut hashes = live_repo.list_hashes(&scope).await.unwrap();
+        hashes.sort();
+        assert_eq!(hashes, vec![200, 300]);
+
+        drop(live_repo);
+        drop(live_store);
+        let reopened = Arc::new(RedbVectorStore::new(live_path)).namespaced("st_vectors");
+        let mut persisted = reopened.list_hashes(&scope).await.unwrap();
+        persisted.sort();
+        assert_eq!(persisted, vec![200, 300]);
+    }
 }

@@ -8,6 +8,27 @@ const TAURI_STARTUP_STATUS_EVENT = 'tauritavern-startup-status';
 const FRONTEND_STARTUP_STATUS_EVENT = 'tauritavern:startup-status';
 const STARTUP_BACKEND_STAGE_KEY = '__TAURITAVERN_STARTUP_BACKEND_STAGE__';
 
+/**
+ * @typedef {Window & {
+ *   __TAURITAVERN_STARTUP_BACKEND_STAGE__?: string;
+ * }} StartupStatusWindow
+ * @typedef {{
+ *   patchFetch: (targetWindow?: Window) => void;
+ *   patchJQueryAjax: (targetWindow?: Window) => void;
+ * }} TauriIntegrationInterceptors
+ * @typedef {{
+ *   patchWindow: (targetWindow?: Window) => void;
+ * }} TauriIntegrationDownloadBridge
+ */
+
+/**
+ * @param {import('../context/types.js').TauriMainContext} context
+ * @param {TauriIntegrationInterceptors} interceptors
+ * @param {TauriIntegrationDownloadBridge} downloadBridge
+ * @param {boolean} perfEnabled
+ * @param {Promise<unknown> | null | undefined} perfReadyPromise
+ * @param {(name: string, detail?: unknown) => void} safePerfMark
+ */
 export async function initializeTauriIntegration(
     context,
     interceptors,
@@ -33,19 +54,23 @@ export async function initializeTauriIntegration(
         safePerfMark('tt:tauri:init:error-bridge-ready');
     }
 
-    const unlistenStartupStatus = await listen(TAURI_STARTUP_STATUS_EVENT, (event) => {
-        const stage = typeof event?.payload === 'string' ? event.payload.trim() : '';
-        if (!stage) {
-            return;
-        }
-        window[STARTUP_BACKEND_STAGE_KEY] = stage;
-        window.dispatchEvent(new CustomEvent(FRONTEND_STARTUP_STATUS_EVENT, { detail: { stage } }));
-    });
+    const startupWindow = /** @type {StartupStatusWindow} */ (window);
+    const unlistenStartupStatus = await listen(
+        TAURI_STARTUP_STATUS_EVENT,
+        (/** @type {{ payload?: unknown } | null | undefined} */ event) => {
+            const stage = typeof event?.payload === 'string' ? event.payload.trim() : '';
+            if (!stage) {
+                return;
+            }
+            startupWindow[STARTUP_BACKEND_STAGE_KEY] = stage;
+            window.dispatchEvent(new CustomEvent(FRONTEND_STARTUP_STATUS_EVENT, { detail: { stage } }));
+        },
+    );
     try {
         await invoke('wait_for_backend_ready');
     } finally {
         unlistenStartupStatus();
-        delete window[STARTUP_BACKEND_STAGE_KEY];
+        delete startupWindow[STARTUP_BACKEND_STAGE_KEY];
     }
     if (perfEnabled) {
         safePerfMark('tt:tauri:init:backend-ready');

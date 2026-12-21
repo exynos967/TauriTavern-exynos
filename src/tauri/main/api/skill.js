@@ -17,9 +17,23 @@ import {
 } from './skill-normalizers.js';
 
 /**
+ * @typedef {import('../context/types.js').TauriMainContext['safeInvoke']} SafeInvokeFn
+ * @typedef {Extract<TauriTavernSkillImportInput, { path: string }>} PathSkillImportInput
+ */
+
+/**
+ * @param {unknown} value
+ * @returns {TauriTavernSkillImportInput}
+ */
+function parseSkillImportInput(value) {
+    return /** @type {TauriTavernSkillImportInput} */ (normalizeSkillImportInput(value));
+}
+
+/**
  * @param {{
- *   safeInvoke: (command: string, args?: any) => Promise<any>;
+ *   safeInvoke: SafeInvokeFn;
  * }} deps
+ * @returns {TauriTavernSkillApi}
  */
 function createSkillApi({
     safeInvoke,
@@ -42,13 +56,20 @@ function createSkillApi({
     /** @type {Map<string, (() => Promise<void>) | null>} */
     const pendingPickedImports = new Map();
 
+    /**
+     * @template {PathSkillImportInput} T
+     * @param {T} input
+     * @param {(() => Promise<void>) | null} cleanup
+     * @returns {T}
+     */
     function rememberPickedImport(input, cleanup) {
         pendingPickedImports.set(input.path, cleanup);
         return input;
     }
 
+    /** @param {TauriTavernSkillImportInput | null} [input] */
     async function discardPickedImport(input = null) {
-        const selected = input == null ? null : normalizeSkillImportInput(input);
+        const selected = input == null ? null : parseSkillImportInput(input);
         const paths = selected === null
             ? [...pendingPickedImports.keys()]
             : selected.kind === 'archiveFile' || selected.kind === 'directory' ? [selected.path] : [];
@@ -69,8 +90,12 @@ function createSkillApi({
         }
     }
 
+    /**
+     * @param {{ input: TauriTavernSkillImportInput }} options
+     * @returns {Promise<TauriTavernSkillImportInput[]>}
+     */
     async function discoverImports(options) {
-        const input = normalizeSkillImportInput(options?.input);
+        const input = parseSkillImportInput(options?.input);
         if (input.kind !== 'directory' && input.kind !== 'archiveFile') return [input];
         if (input.kind === 'archiveFile' && !pendingPickedImports.has(input.path)) {
             rememberPickedImport(input, null);
@@ -81,26 +106,43 @@ function createSkillApi({
         if (!Array.isArray(discovered) || discovered.length === 0) {
             throw new Error('Skill import discovery returned no Skills');
         }
-        return discovered.map(normalizeSkillImportInput);
+        return discovered.map(parseSkillImportInput);
     }
 
-    /** @param {Array<{ kind: string; path: string }> | null} inputs */
+    /**
+     * @param {TauriTavernSkillImportInput[] | null} inputs
+     * @returns {TauriTavernSkillImportInput[] | null}
+     */
     function rememberPickedImports(inputs) {
-        return inputs?.map(input => rememberPickedImport(input, () => staging.discardFile(input.path))) ?? null;
+        return inputs?.map(input => (
+            input.kind === 'archiveFile' || input.kind === 'directory'
+                ? rememberPickedImport(input, () => staging.discardFile(input.path))
+                : input
+        )) ?? null;
     }
 
+    /**
+     * @param {boolean} multiple
+     * @returns {Promise<TauriTavernSkillImportInput[] | null>}
+     */
     async function pickImportArchiveInputs(multiple) {
         await discardPickedImport();
+        /** @type {Array<{ path: string }> | null | undefined} */
         const files = await safeInvoke('pick_import_files', { kind: 'skill-archive', multiple });
-        return rememberPickedImports(files?.map(({ path }) => ({ kind: 'archiveFile', path })) ?? null);
+        return rememberPickedImports(files?.map(({ path }) => ({ kind: /** @type {const} */ ('archiveFile'), path })) ?? null);
     }
 
+    /** @param {{ scope?: TauriTavernSkillScopeFilter; filter?: TauriTavernSkillScopeFilter }} [options] */
     async function list(options = {}) {
         const request = requirePlainObject(options, 'skill list options');
         const scope = normalizeSkillScopeFilter(request.scope ?? request.filter, 'scope');
         return scope ? safeInvoke('list_skills', { scope }) : safeInvoke('list_skills');
     }
 
+    /**
+     * @param {'list_skill_files' | 'export_skill' | 'delete_skill'} command
+     * @param {{ scope?: TauriTavernSkillScope; name: string }} options
+     */
     async function invokeSkill(command, options) {
         const name = requireNonEmptyString(options?.name, 'skill name');
         const scope = normalizeSkillScope(options?.scope, 'scope');
@@ -110,6 +152,7 @@ function createSkillApi({
         });
     }
 
+    /** @param {{ scope?: TauriTavernSkillScope; name: string }} options */
     const listFiles = (options) => invokeSkill('list_skill_files', options);
 
     async function pickImportArchive() {
@@ -130,22 +173,28 @@ function createSkillApi({
             throw new Error('Skill directory import is only available on desktop');
         }
         await discardPickedImport();
+        /** @type {unknown[] | null | undefined} */
         const inputs = await safeInvoke('pick_skill_import_directories');
-        return rememberPickedImports(inputs?.map(normalizeSkillImportInput) ?? null);
+        return rememberPickedImports(inputs?.map(parseSkillImportInput) ?? null);
     }
 
+    /**
+     * @param {{ url: string }} options
+     * @returns {Promise<TauriTavernSkillImportInput>}
+     */
     async function downloadImport(options) {
         const request = requirePlainObject(options, 'skill import download request');
         const url = requireNonEmptyString(request.url, 'skill import URL');
-        return normalizeSkillImportInput(await safeInvoke('download_skill_import_url', {
+        return parseSkillImportInput(await safeInvoke('download_skill_import_url', {
             url,
             locale: getSillyTavernLocale(),
         }));
     }
 
+    /** @param {{ input: TauriTavernSkillImportInput; targetScope?: TauriTavernSkillScope; target_scope?: TauriTavernSkillScope }} options */
     async function previewImport(options) {
         const request = requirePlainObject(options, 'skill import preview request');
-        const input = normalizeSkillImportInput(request.input);
+        const input = parseSkillImportInput(request.input);
         const targetScope = normalizeSkillScope(request.targetScope ?? request.target_scope, 'targetScope');
         return safeInvoke('preview_skill_import', {
             input: toSkillImportCommandInput(input),
@@ -153,12 +202,14 @@ function createSkillApi({
         });
     }
 
+    /** @param {{ input: TauriTavernSkillImportInput; targetScope?: TauriTavernSkillScope; conflictStrategy?: TauriTavernSkillInstallConflictStrategy }} request */
     async function installImport(request) {
         return safeInvoke('install_skill_import', {
             request: normalizeSkillInstallRequest(request),
         });
     }
 
+    /** @param {{ scope?: TauriTavernSkillScope; name: string; path: string; startLine?: number; lineCount?: number }} options */
     async function readFile(options) {
         const name = requireNonEmptyString(options?.name, 'skill name');
         const path = requireNonEmptyString(options?.path, 'skill file path');
@@ -174,6 +225,7 @@ function createSkillApi({
         });
     }
 
+    /** @param {{ scope?: TauriTavernSkillScope; name: string; path: string; content: string; expectedSha256?: string; expected_sha256?: string }} options */
     async function writeFile(options) {
         const name = requireNonEmptyString(options?.name, 'skill name');
         const path = requireNonEmptyString(options?.path, 'skill file path');
@@ -191,15 +243,19 @@ function createSkillApi({
         });
     }
 
+    /** @param {{ scope?: TauriTavernSkillScope; name: string }} options */
     const exportSkill = (options) => invokeSkill('export_skill', options);
+    /** @param {{ scope?: TauriTavernSkillScope; name: string }} options */
     const deleteSkill = (options) => invokeSkill('delete_skill', options);
 
+    /** @param {{ name: string; fromScope: TauriTavernSkillScope; toScope: TauriTavernSkillScope; conflictStrategy?: TauriTavernSkillInstallConflictStrategy }} request */
     async function move(request) {
         return safeInvoke('move_skill', {
             request: normalizeSkillMoveRequest(request),
         });
     }
 
+    /** @param {{ fromScope: TauriTavernSkillScope; toScope: TauriTavernSkillScope }} request */
     async function retargetScope(request) {
         return safeInvoke('retarget_skill_scope', {
             request: normalizeSkillScopeRetargetRequest(request),

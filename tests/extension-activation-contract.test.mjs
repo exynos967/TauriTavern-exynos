@@ -57,6 +57,9 @@ async function loadExtensionsHarness({
                 await onHydrateDrawers?.();
             },
         },
+        '../tauri/main/services/tavern-helper/host-runtime-gate.js': {
+            awaitScopedScriptRuntimeReconcile: async () => {},
+        },
         ...moduleExports,
     };
 

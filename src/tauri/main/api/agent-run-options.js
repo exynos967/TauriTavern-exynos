@@ -2,6 +2,20 @@
 
 import { isPlainObject } from './api-helpers.js';
 
+/**
+ * @typedef {{
+ *   presentation?: TauriTavernAgentRunPresentation;
+ *   stream?: boolean;
+ *   startWithEmptyPersist?: boolean;
+ *   [key: string]: unknown;
+ * }} NormalizedAgentRunOptions
+ */
+
+/**
+ * @param {unknown} value
+ * @param {unknown} [presentationOverride]
+ * @returns {NormalizedAgentRunOptions}
+ */
 export function normalizeAgentRunOptions(value, presentationOverride = undefined) {
     if (value != null && !isPlainObject(value)) {
         throw new Error('agent.options_invalid: options must be an object');
@@ -25,6 +39,10 @@ export function normalizeAgentRunOptions(value, presentationOverride = undefined
     };
 }
 
+/**
+ * @param {unknown} value
+ * @returns {TauriTavernAgentRunPresentation | undefined}
+ */
 function normalizeAgentRunPresentation(value) {
     if (value == null || value === '') {
         return undefined;

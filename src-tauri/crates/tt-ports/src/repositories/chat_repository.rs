@@ -24,6 +24,29 @@ pub trait ChatRepository: Send + Sync {
         self.save(chat).await
     }
 
+    /// Save a chat with optional optimistic locking (`expected_revision`).
+    /// When `Some(expected)` is provided, atomically checks `current_revision == expected`
+    /// (`0` for a brand-new chat) inside the SQLite write transaction and fails with
+    /// `DomainError::Conflict` on mismatch. Returns the newly committed revision.
+    async fn save_with_expected_revision(
+        &self,
+        chat: &Chat,
+        force: bool,
+        _expected_revision: Option<i64>,
+    ) -> Result<i64, DomainError> {
+        self.save_with_options(chat, force).await?;
+        Ok(0)
+    }
+
+    /// Read the current monotonic revision of a character chat (`None` if absent).
+    async fn get_chat_revision(
+        &self,
+        _character_name: &str,
+        _file_name: &str,
+    ) -> Result<Option<i64>, DomainError> {
+        Ok(None)
+    }
+
     /// Get a chat by character name and file name
     async fn get_chat(&self, character_name: &str, file_name: &str) -> Result<Chat, DomainError>;
 

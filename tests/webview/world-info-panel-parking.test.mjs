@@ -1,7 +1,7 @@
 import { expect, onTestFinished, test } from '@rstest/core';
 import { EditorView } from '@codemirror/view';
 import { createFrontend, createPaginationWaiter } from '../helpers/frontend.mjs';
-import { createByteCommitHandlers, stubWindowInvoke } from '../helpers/ipc-commit-stub.mjs';
+import { createByteCommitHandlers, createWorldInfoOpenHandlers, stubWindowInvoke } from '../helpers/ipc-commit-stub.mjs';
 
 const encodeJson = value => new TextEncoder().encode(JSON.stringify(value));
 
@@ -341,12 +341,10 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
         return origInvoke(cmd, args, options);
     };
 
-    stubWindowInvoke(window, {
-        get_world_info: ({ dto }) => {
-            if (dto.name === bookB) return encodeJson(makeBook('Beta', 4));
-            throw new Error(`Unexpected world info read: ${dto.name}`);
-        },
-    });
+    stubWindowInvoke(window, createWorldInfoOpenHandlers(({ dto }) => {
+        if (dto.name === bookB) return encodeJson(makeBook('Beta', 4));
+        throw new Error(`Unexpected world info read: ${dto.name}`);
+    }));
     window.fetch = async (url, init) => {
         if (url === '/api/settings/get') {
             return new window.Response(JSON.stringify({ world_names: [bookA, bookB] }), {
@@ -394,16 +392,14 @@ test('closing drawer or switching books mid-render cancels stale commits and pre
     worldInfo.worldInfoCache.delete(bookA);
     worldInfo.worldInfoCache.delete(bookB);
     const delayedSwitchA = Promise.withResolvers();
-    stubWindowInvoke(window, {
-        get_world_info: async ({ dto }) => {
-            if (dto.name === bookA) {
-                await delayedSwitchA.promise;
-                return encodeJson(makeBook('Alpha', 3));
-            }
-            if (dto.name === bookB) return encodeJson(makeBook('Beta', 4));
-            throw new Error(`Unexpected world info read: ${dto.name}`);
-        },
-    });
+    stubWindowInvoke(window, createWorldInfoOpenHandlers(async ({ dto }) => {
+        if (dto.name === bookA) {
+            await delayedSwitchA.promise;
+            return encodeJson(makeBook('Alpha', 3));
+        }
+        if (dto.name === bookB) return encodeJson(makeBook('Beta', 4));
+        throw new Error(`Unexpected world info read: ${dto.name}`);
+    }));
 
     const staleSwitchA = worldInfo.showWorldEditor(bookA);
     const staleEntryA = worldInfo.openWorldInfoEntry(bookA, 0);
@@ -456,7 +452,7 @@ test('pending debounced search is cancelled on drawer close and slow book switch
     const toastrErrors = [];
 
     stubWindowInvoke(window, {
-        get_world_info: async ({ dto }) => {
+        ...createWorldInfoOpenHandlers(async ({ dto }) => {
             if (dto.name === bookA) return encodeJson(makeBook('Alpha', 4));
             if (dto.name === bookB) {
                 if (slowBookBLoad) {
@@ -470,7 +466,7 @@ test('pending debounced search is cancelled on drawer close and slow book switch
                 return encodeJson(makeBook('Beta', 3));
             }
             throw new Error(`Unexpected world info read: ${dto.name}`);
-        },
+        }),
         ...createByteCommitHandlers('world_info', ({ text }) => {
             const payload = JSON.parse(text);
             savedRecords.push({

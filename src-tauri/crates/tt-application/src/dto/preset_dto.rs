@@ -11,6 +11,9 @@ pub struct SavePresetDto {
     pub api_id: String,
     /// The preset document as JSON text
     pub preset_json: String,
+    /// Optional optimistic-locking revision (`0` when creating a new preset).
+    #[serde(default, alias = "expectedRevision")]
+    pub expected_revision: Option<i64>,
 }
 
 /// DTO for deleting a preset
@@ -38,6 +41,9 @@ pub struct RestorePresetDto {
 pub struct SavePresetResponseDto {
     /// Name of the saved preset
     pub name: String,
+    /// Authoritative SQLite revision committed by this save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
 /// DTO for preset restore response
@@ -70,7 +76,17 @@ pub struct DeleteOpenAIPresetResponseDto {
 
 impl SavePresetResponseDto {
     pub fn new(name: String) -> Self {
-        Self { name }
+        Self {
+            name,
+            revision: None,
+        }
+    }
+
+    pub fn with_revision(name: String, revision: i64) -> Self {
+        Self {
+            name,
+            revision: Some(revision),
+        }
     }
 }
 

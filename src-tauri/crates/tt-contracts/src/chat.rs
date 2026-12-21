@@ -17,6 +17,16 @@ pub struct ChatVariableProjection {
     pub pointer_written: bool,
 }
 
+/// Authoritative result of a committed chat mutation, always carrying the new monotonic SQLite
+/// revision and flattening any reconciled variable projection for legacy frontend callers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCommitResult {
+    pub revision: i64,
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<ChatVariableProjection>,
+}
+
 /// Unified locator for character and group chat payloads across ports, application, and IPC.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -59,6 +69,8 @@ pub struct ChatSearchResult {
     pub chat_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_metadata: Option<Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
 /// Current file identity, read independently of rebuildable directory summaries.

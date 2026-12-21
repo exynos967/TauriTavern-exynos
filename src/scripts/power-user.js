@@ -58,6 +58,7 @@ import { renderTemplateAsync } from './templates.js';
 
 import { countOccurrences, debounce, delay, download, getFileText, getSanitizedFilename, getStringHash, isOdd, isTrueBoolean, onlyUnique, resetScrollHeight, shuffle, stringToRange, timestampsForList } from './utils.js';
 import { compareCreateDateKeysAscending } from './util/compare-create-date.js';
+import { capturePresetRevisions } from './util/preset-revision-store.js';
 import { FILTER_TYPES } from './filters.js';
 import { PARSER_FLAG, SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
@@ -1743,6 +1744,7 @@ function syncPowerUserDomInScope(scopeEl) {
 }
 
 export async function loadPowerUserSettings(settings, data) {
+    capturePresetRevisions(data?.preset_revisions);
     const defaultStscript = JSON.parse(JSON.stringify(power_user.stscript));
     lastDefaultStscript = defaultStscript;
     // Load from settings.json

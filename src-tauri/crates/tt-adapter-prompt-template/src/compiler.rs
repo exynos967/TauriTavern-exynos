@@ -73,6 +73,16 @@ impl CompiledTemplateCache {
             .map
             .len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, template: &str) -> bool {
+        let digest: [u8; 32] = Sha256::digest(template.as_bytes()).into();
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map
+            .contains_key(&digest)
+    }
 }
 
 impl Default for CompiledTemplateCache {
@@ -460,17 +470,40 @@ mod tests {
     #[test]
     fn compiles_all_ejs_tag_variants_and_caches_with_lru_eviction() {
         let cache = CompiledTemplateCache::new(2);
-        let a = cache
-            .get_or_compile("Hi <%= name %> <%# comment %><%_ if (ok) { -%>\n<%- raw %><%_ } _%>")
-            .expect("compile a");
+        let tpl_a = "Hi <%= name %> <%# comment %><%_ if (ok) { -%>\n<%- raw %><%_ } _%>";
+        let tpl_b = "<%= 1 %>";
+        let tpl_c = "<%= 2 %>";
+
+        let a = cache.get_or_compile(tpl_a).expect("compile a");
         assert!(a.contains("__tt_escape(name)"));
         assert!(a.contains("__tt_raw(raw)"));
         assert!(!a.contains("comment"));
 
-        let b = cache.get_or_compile("<%= 1 %>").expect("compile b");
-        let _c = cache.get_or_compile("<%= 2 %>").expect("compile c");
+        let b = cache.get_or_compile(tpl_b).expect("compile b");
         assert_eq!(cache.len(), 2);
-        assert!(!b.is_empty());
+
+        // Touch oldest entry (`tpl_a`) so `tpl_b` becomes least-recently-used.
+        let a_hit = cache.get_or_compile(tpl_a).expect("cache hit a");
+        assert!(Arc::ptr_eq(&a, &a_hit));
+
+        // Inserting `tpl_c` must evict `tpl_b` while keeping the touched `tpl_a`.
+        let c = cache.get_or_compile(tpl_c).expect("compile c");
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains(tpl_a));
+        assert!(cache.contains(tpl_c));
+        assert!(!cache.contains(tpl_b));
+
+        // `tpl_a` is served directly from cache; `tpl_b` must recompile and evict `tpl_c`.
+        let a_still_cached = cache.get_or_compile(tpl_a).expect("a still cached");
+        assert!(Arc::ptr_eq(&a, &a_still_cached));
+
+        let b_recompiled = cache.get_or_compile(tpl_b).expect("recompile b");
+        assert!(!Arc::ptr_eq(&b, &b_recompiled));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains(tpl_a));
+        assert!(cache.contains(tpl_b));
+        assert!(!cache.contains(tpl_c));
+        assert!(!c.is_empty());
     }
 
     #[test]

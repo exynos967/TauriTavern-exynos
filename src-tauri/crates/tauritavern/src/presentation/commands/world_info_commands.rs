@@ -1,10 +1,11 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, ResourceId, Runtime, State, Webview};
 
+use super::byte_reader_commands::ByteResource;
 use crate::app::AppState;
 use crate::infrastructure::staging::validate_staged_path;
 use crate::presentation::commands::chunked_commit::{
@@ -16,7 +17,7 @@ use crate::presentation::commands::helpers::{
 use crate::presentation::errors::CommandError;
 use tt_application::dto::world_info_dto::{
     DeleteWorldInfoDto, GetWorldInfoDto, ImportWorldInfoDto, ImportWorldInfoResponseDto,
-    NormalizeWorldInfoNameDto, NormalizeWorldInfoNameResponseDto,
+    NormalizeWorldInfoNameDto, NormalizeWorldInfoNameResponseDto, WorldInfoCommitResultDto,
 };
 use tt_application::services::world_info_engine_service::{WorldCatalogQuery, WorldEntryReadSpec};
 use tt_contracts::byte_commit::CommitBegin;
@@ -38,6 +39,15 @@ pub async fn list_world_info(
     Ok(tauri::ipc::Response::new(result.bytes))
 }
 
+const WORLD_INFO_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWorldInfoResult {
+    reader_id: ResourceId,
+    revision: i64,
+}
+
 #[tauri::command]
 pub async fn get_world_info(
     dto: GetWorldInfoDto,
@@ -53,6 +63,33 @@ pub async fn get_world_info(
         .await
         .map_err(map_command_error("Failed to get world info"))?;
     Ok(tauri::ipc::Response::new(result.bytes))
+}
+
+#[tauri::command]
+pub async fn open_world_info_json<R: Runtime>(
+    dto: GetWorldInfoDto,
+    webview: Webview<R>,
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<Option<OpenWorldInfoResult>, CommandError> {
+    log_command(format!("open_world_info_json, name: {}", dto.name));
+
+    let opened = app_state
+        .services
+        .library
+        .world_info_service
+        .open_world_info_json(&dto.name)
+        .await
+        .map_err(map_command_error("Failed to open world info"))?;
+
+    Ok(opened.map(|(reader, revision)| {
+        let reader_id = webview
+            .resources_table()
+            .add(ByteResource::new(reader, WORLD_INFO_READ_CHUNK_BYTES));
+        OpenWorldInfoResult {
+            reader_id,
+            revision,
+        }
+    }))
 }
 
 #[tauri::command]
@@ -77,13 +114,14 @@ pub async fn normalize_world_info_name(
 
 #[tauri::command]
 pub async fn begin_world_info_commit(
+    expected_revision: Option<i64>,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<CommitBegin, CommandError> {
     app_state
         .services
         .library
         .world_info_service
-        .begin_commit()
+        .begin_commit_with_expected_revision(expected_revision)
         .await
         .map_err(Into::into)
 }
@@ -101,7 +139,7 @@ pub async fn finish_world_info_commit(
     session_id: String,
     expected_size: u64,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
+) -> Result<WorldInfoCommitResultDto, CommandError> {
     finish_commit(
         &*app_state.services.library.world_info_service,
         &session_id,
@@ -130,7 +168,7 @@ pub async fn delete_world_info(
         .services
         .library
         .world_info_service
-        .delete_world_info(&dto.name)
+        .delete_world_info_with_revision(&dto.name, dto.expected_revision)
         .await
         .map_err(map_command_error("Failed to delete world info"))
 }
@@ -168,6 +206,9 @@ pub async fn import_world_info(
 )]
 pub enum WorldInfoEngineRequest {
     ListBooks,
+    GetBookMeta {
+        book_name: String,
+    },
     ListEntries {
         book_name: String,
     },
@@ -178,14 +219,20 @@ pub enum WorldInfoEngineRequest {
     UpsertEntry {
         book_name: String,
         entry: Box<WorldEntry>,
+        #[serde(default)]
+        expected_revision: Option<i64>,
     },
     UpsertEntriesBatch {
         book_name: String,
         entries: Vec<WorldEntry>,
+        #[serde(default)]
+        expected_revision: Option<i64>,
     },
     DeleteEntries {
         book_name: String,
         uids: Vec<i64>,
+        #[serde(default)]
+        expected_revision: Option<i64>,
     },
     UpdateEntryL1 {
         book_name: String,
@@ -267,6 +314,23 @@ pub async fn world_info_engine_handle(
                 .collect();
             to_json_value(summaries)
         }
+        WorldInfoEngineRequest::GetBookMeta { book_name } => {
+            log_command(format!(
+                "world_info_engine_handle:get_book_meta {book_name}"
+            ));
+            let meta = engine
+                .get_book_meta(&book_name)
+                .await
+                .map_err(map_command_error("Failed to read world book metadata"))?;
+            let summary = meta.map(|b| WorldBookSummaryDto {
+                name: b.name,
+                display_name: b.display_name,
+                entry_count: b.entry_count,
+                revision: b.revision,
+                updated_at_ms: b.updated_at_ms,
+            });
+            to_json_value(summary)
+        }
         WorldInfoEngineRequest::ListEntries { book_name } => {
             run_json_command(
                 "world_info_engine_handle:list_entries",
@@ -283,27 +347,39 @@ pub async fn world_info_engine_handle(
             )
             .await
         }
-        WorldInfoEngineRequest::UpsertEntry { book_name, entry } => {
+        WorldInfoEngineRequest::UpsertEntry {
+            book_name,
+            entry,
+            expected_revision,
+        } => {
             run_json_command(
                 "world_info_engine_handle:upsert_entry",
                 "Failed to upsert world entry",
-                engine.upsert_entry(&book_name, *entry),
+                engine.upsert_entry_with_revision(&book_name, *entry, expected_revision),
             )
             .await
         }
-        WorldInfoEngineRequest::UpsertEntriesBatch { book_name, entries } => {
+        WorldInfoEngineRequest::UpsertEntriesBatch {
+            book_name,
+            entries,
+            expected_revision,
+        } => {
             run_json_command(
                 "world_info_engine_handle:upsert_entries_batch",
                 "Failed to batch upsert world entries",
-                engine.upsert_entries_batch(&book_name, entries),
+                engine.upsert_entries_batch_with_revision(&book_name, entries, expected_revision),
             )
             .await
         }
-        WorldInfoEngineRequest::DeleteEntries { book_name, uids } => {
+        WorldInfoEngineRequest::DeleteEntries {
+            book_name,
+            uids,
+            expected_revision,
+        } => {
             run_json_command(
                 "world_info_engine_handle:delete_entries",
                 "Failed to delete world entries",
-                engine.delete_entries(&book_name, &uids),
+                engine.delete_entries_with_revision(&book_name, &uids, expected_revision),
             )
             .await
         }

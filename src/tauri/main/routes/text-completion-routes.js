@@ -11,9 +11,6 @@ const buildErrorChunk = text => ({ choices: [{ index: 0, text }] });
 /** @param {string} text */
 const buildErrorCompletion = text => ({ choices: [{ index: 0, text, finish_reason: 'stop' }] });
 
-/** @param {string} text */
-const buildHordeErrorStatus = text => ({ done: true, generations: [{ text }] });
-
 /** @param {string} data @returns {string} */
 function extractChunkText(data) {
     const parsed = JSON.parse(data);
@@ -21,17 +18,8 @@ function extractChunkText(data) {
     return typeof text === 'string' ? text : '';
 }
 
-/** @param {string} data @returns {string} */
-function extractHordeText(data) {
-    const text = JSON.parse(data)?.generations?.[0]?.text;
-    return typeof text === 'string' ? text : '';
-}
-
-/** @param {unknown} body @returns {boolean} */
-const isForced = body => Boolean(/** @type {{ force?: unknown } | null} */ (body)?.force);
-
 /**
- * Upstream's `/api/backends/text-completions/*` and `/api/horde/*` + `/api/backends/koboldhorde/generate`.
+ * Upstream's `/api/backends/text-completions/*`.
  * Status and props failures are not JSON, so the page reports no connection; generation failures follow
  * the chat completion routes.
  *
@@ -56,11 +44,6 @@ export function registerTextCompletionRoutes(router, context, responses, generat
     registerPostShims(router, context, responses, [
         { path: '/api/backends/text-completions/props', command: 'get_text_completions_props', args: withLocale },
         { path: '/api/backends/text-completions/ollama/download', command: 'download_ollama_model', args: withLocale, ok: true },
-        { path: '/api/backends/text-completions/tabby/download', command: 'download_tabby_model', args: withLocale, ok: true },
-        { path: '/api/horde/status', command: 'horde_handle', args: () => ({ request: { action: 'check_status' } }), ok: true },
-        { path: '/api/horde/text-workers', command: 'horde_handle', args: (/** @type {{ body: unknown }} */ { body }) => ({ request: { action: 'get_text_workers', force: isForced(body) } }) },
-        { path: '/api/horde/text-models', command: 'horde_handle', args: (/** @type {{ body: unknown }} */ { body }) => ({ request: { action: 'get_text_models', force: isForced(body) } }) },
-        { path: '/api/horde/user-info', command: 'horde_handle', args: () => ({ request: { action: 'get_user_info' } }) },
     ]);
 
     router.post('/api/backends/text-completions/generate', (
@@ -85,23 +68,6 @@ export function registerTextCompletionRoutes(router, context, responses, generat
                 }),
             },
             label: 'Text completion',
-        });
-    });
-
-    router.post('/api/backends/koboldhorde/generate', (
-        /** @type {{ body: unknown; init?: RequestInit }} */ { body, init },
-    ) => {
-        const payload = copyGenerationPayload(body);
-
-        return generation.generate({
-            payload,
-            signal: init?.signal,
-            chunkText: extractHordeText,
-            startStream: (streamId) => context.safeInvoke('horde_handle', {
-                request: { action: 'start_text_stream', streamId, dto: payload },
-            }),
-            errorChunk: buildHordeErrorStatus,
-            label: 'Horde',
         });
     });
 }

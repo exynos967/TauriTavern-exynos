@@ -97,6 +97,15 @@ import { SlashCommandEnumValue } from './slash-commands/SlashCommandEnumValue.js
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { t } from './i18n.js';
 import { toUserFacingErrorText } from './util/user-facing-error.js';
+import {
+    capturePresetRevisions,
+    captureSinglePresetRevision,
+    deletePresetRevision,
+    extractPresetFromSettingsSnapshot,
+    isPresetConflictError,
+    savePresetWithOptimisticLock,
+} from './util/preset-revision-store.js';
+import { promptPresetConflictResolution } from './preset-conflict-prompt.js';
 import { ToolManager } from './tool-calling.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { COMETAPI_IGNORE_PATTERNS, IGNORE_SYMBOL, MEDIA_DISPLAY, MEDIA_TYPE } from './constants.js';
@@ -6052,6 +6061,7 @@ function syncOpenAIDomInScope(scopeEl) {
 }
 
 function loadOpenAISettings(data, settings) {
+    capturePresetRevisions(data?.preset_revisions);
     openai_setting_names = data.openai_setting_names;
     openai_settings = data.openai_settings;
     openai_settings.forEach(function (item, i) {
@@ -6310,22 +6320,77 @@ export function getChatCompletionPreset(settings = oai_settings) {
     return structuredClone(presetBody);
 }
 
-async function persistOpenAIPreset(name, presetBody, triggerUi = true) {
-    const savePresetSettings = await fetch('/api/presets/save', {
+async function reloadLatestOpenAIPresetFromServer(name) {
+    const response = await fetch('/api/settings/get', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({
-            apiId: 'openai',
-            name: name,
-            preset: presetBody,
-        }),
+        body: JSON.stringify({}),
+        cache: 'no-cache',
     });
+    if (!response.ok) {
+        throw new Error(t`Failed to reload latest preset from server`);
+    }
+    const snapshot = await response.json();
 
-    if (!savePresetSettings.ok) {
+    const extracted = extractPresetFromSettingsSnapshot(snapshot, 'openai', name);
+    if (extracted.found && extracted.preset) {
+        if (Object.prototype.hasOwnProperty.call(openai_setting_names, name)) {
+            const value = openai_setting_names[name];
+            openai_settings[value] = extracted.preset;
+            oai_settings.preset_settings_openai = name;
+            $(`#settings_preset_openai option[value="${value}"]`).prop('selected', true);
+            $('#settings_preset_openai').val(String(value)).trigger('change');
+        } else {
+            openai_settings.push(extracted.preset);
+            const value = openai_settings.length - 1;
+            openai_setting_names[name] = value;
+            oai_settings.preset_settings_openai = name;
+            const option = document.createElement('option');
+            option.selected = true;
+            option.value = String(value);
+            option.innerText = name;
+            $('#settings_preset_openai').append(option).val(String(value)).trigger('change');
+        }
+        await getPresetApplicationPromise();
+        captureSinglePresetRevision('openai', name, snapshot?.preset_revisions);
+        toastr.info(t`Reloaded the latest version of preset "${name}" from server.`, t`Preset reloaded`);
+        return;
+    }
+
+    deletePresetRevision('openai', name);
+    toastr.warning(t`Preset "${name}" no longer exists on the server.`);
+}
+
+async function persistOpenAIPreset(name, presetBody, triggerUi = true, options = {}) {
+    const existsLocally = Boolean(openai_setting_names && Object.prototype.hasOwnProperty.call(openai_setting_names, name));
+    let saved;
+    try {
+        saved = await savePresetWithOptimisticLock({
+            apiId: 'openai',
+            name,
+            preset: presetBody,
+            existsLocally,
+            force: options.force === true,
+            expectedRevision: options.expectedRevision,
+            allowConflictPrompt: options.allowConflictPrompt !== false,
+            headers: getRequestHeaders(),
+            onConflict: () => promptPresetConflictResolution({ name, isTemplate: false }),
+            reloadLatest: () => reloadLatestOpenAIPresetFromServer(name),
+        });
+    } catch (error) {
+        if (isPresetConflictError(error)) {
+            if (error.resolution === 'cancelled') {
+                toastr.warning(
+                    t`Preset "${name}" was modified elsewhere. Save cancelled to prevent overwriting.`,
+                    t`Preset conflict`,
+                );
+            }
+            throw error;
+        }
         return null;
     }
 
-    const data = await savePresetSettings.json();
+    const data = saved.data;
 
     if (Object.keys(openai_setting_names).includes(data.name)) {
         oai_settings.preset_settings_openai = data.name;
@@ -6352,10 +6417,11 @@ async function persistOpenAIPreset(name, presetBody, triggerUi = true) {
  * @param {string} name - Name of the preset
  * @param {ChatCompletionSettings} settings The settings object
  * @param {boolean} triggerUi Whether the change event of preset UI element should be emitted
+ * @param {{ force?: boolean; expectedRevision?: number; allowConflictPrompt?: boolean }} [options]
  * @returns {Promise<void>}
  */
-async function saveOpenAIPreset(name, settings, triggerUi = true) {
-    const data = await persistOpenAIPreset(name, getChatCompletionPreset(settings), triggerUi);
+async function saveOpenAIPreset(name, settings, triggerUi = true, options = {}) {
+    const data = await persistOpenAIPreset(name, getChatCompletionPreset(settings), triggerUi, options);
     if (data === null) {
         throw new Error(t`Failed to save preset`);
     }
@@ -6547,7 +6613,15 @@ async function onPresetImportFileChange(e) {
 
     await eventSource.emit(event_types.OAI_PRESET_IMPORT_READY, { data: presetBody, presetName: name });
 
-    const data = await persistOpenAIPreset(name, presetBody, true);
+    let data;
+    try {
+        data = await persistOpenAIPreset(name, presetBody, true);
+    } catch (error) {
+        if (isPresetConflictError(error)) {
+            return;
+        }
+        throw error;
+    }
     if (data === null) {
         toastr.error(t`Failed to save preset`);
         return;
@@ -6700,6 +6774,7 @@ async function onDeletePresetClick() {
     if (!response.ok) {
         toastr.warning(t`Preset was not deleted from server`);
     } else {
+        deletePresetRevision('openai', nameToDelete);
         toastr.success(t`Preset deleted`);
         const { clearPresetSkillImportReminders } = await import('./tauri/agent-skills/reminders.js');
         clearPresetSkillImportReminders('openai', nameToDelete);
@@ -7381,6 +7456,9 @@ async function onNewPresetClick() {
                 });
                 return true;
             } catch (error) {
+                if (isPresetConflictError(error) && error.resolution === 'reloaded') {
+                    return true;
+                }
                 feedback.textContent = toUserFacingErrorText(error);
                 popup.mainInput.focus();
                 return false;
@@ -8381,6 +8459,9 @@ export function initOpenAI() {
                 await saveOpenAIPreset(name, oai_settings, false);
                 toastr.success(t`Preset updated`);
             } catch (error) {
+                if (isPresetConflictError(error) && error.resolution !== 'unresolved') {
+                    return;
+                }
                 toastr.error(toUserFacingErrorText(error));
             }
         });

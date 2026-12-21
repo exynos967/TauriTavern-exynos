@@ -10,6 +10,7 @@ function badRequestOrInternal(error, jsonResponse, fallback) {
 
 export function registerResourceRoutes(router, context, responses) {
     const { jsonResponse, textResponse } = responses;
+    const invalidateSettings = () => context.invalidateInvokeAll?.('get_sillytavern_settings');
 
     async function listUserImages(folder, body) {
         if (!folder || String(folder).trim() === '') {
@@ -137,7 +138,9 @@ export function registerResourceRoutes(router, context, responses) {
 
     router.post('/api/avatars/upload', async ({ body, url }) => {
         if (!(body instanceof FormData)) return jsonResponse({ error: 'Expected multipart form data' }, 400);
-        return jsonResponse((await context.uploadAvatarFromForm(body, url)) || {});
+        const uploaded = (await context.uploadAvatarFromForm(body, url)) || {};
+        invalidateSettings();
+        return jsonResponse(uploaded);
     });
 
     router.post('/api/backgrounds/all', async () => {
@@ -196,7 +199,7 @@ export function registerResourceRoutes(router, context, responses) {
 
     registerPostShims(router, context, responses, [
         { path: '/api/avatars/get', command: 'get_avatars', map: avatars => (Array.isArray(avatars) ? avatars : []) },
-        { path: '/api/avatars/delete', command: 'delete_avatar', args: ({ body }) => ({ avatar: body?.avatar || '' }), map: () => ({ result: 'ok' }) },
+        { path: '/api/avatars/delete', command: 'delete_avatar', args: ({ body }) => ({ avatar: body?.avatar || '' }), after: invalidateSettings, map: () => ({ result: 'ok' }) },
         { path: '/api/image-metadata/all', command: 'get_all_background_metadata', args: ({ body }) => ({ prefix: typeof body?.prefix === 'string' ? body.prefix : '' }) },
         { path: '/api/backgrounds/folders', command: 'image_metadata_handle', args: () => ({ request: { action: 'get_background_folders' } }) },
         { path: '/api/image-metadata/folders/get', command: 'image_metadata_handle', args: () => ({ request: { action: 'get_background_folders' } }), map: payload => payload.folders },
@@ -204,8 +207,8 @@ export function registerResourceRoutes(router, context, responses) {
         { path: '/api/image-metadata/folders/delete', command: 'image_metadata_handle', args: ({ body }) => ({ request: { action: 'delete_folder', dto: { id: body?.id || '' } } }), ok: true },
         { path: '/api/backgrounds/delete', command: 'delete_background', args: ({ body }) => ({ dto: { bg: body?.bg || '' } }), ok: true },
         { path: '/api/backgrounds/rename', command: 'rename_background', args: ({ body }) => ({ dto: { old_bg: body?.old_bg || '', new_bg: body?.new_bg || '' } }), ok: true },
-        { path: '/api/themes/save', command: 'save_theme', args: ({ body }) => ({ json: JSON.stringify(body ?? null) }), ok: true },
-        { path: '/api/themes/delete', command: 'delete_theme', args: ({ body }) => ({ dto: { name: body?.name || '' } }), ok: true },
+        { path: '/api/themes/save', command: 'save_theme', args: ({ body }) => ({ json: JSON.stringify(body ?? null) }), after: invalidateSettings, ok: true },
+        { path: '/api/themes/delete', command: 'delete_theme', args: ({ body }) => ({ dto: { name: body?.name || '' } }), after: invalidateSettings, ok: true },
         { path: '/api/groups/all', command: 'group_handle', args: () => ({ request: { action: 'get_all' } }), map: groups => (Array.isArray(groups) ? groups : []) },
         { path: '/api/groups/get', command: 'group_handle', args: ({ body }) => ({ request: { action: 'get', id: body?.id || '' } }), map: group => group || null },
         { path: '/api/groups/create', command: 'group_handle', args: ({ body }) => ({ request: { action: 'create', dto: body || {} } }), map: created => created || {} },

@@ -662,3 +662,1408 @@ fn extract_assistant_text_from_response(value: &Value) -> String {
         .unwrap_or_default()
         .to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use serde_json::{Map, Value};
+    use tokio::sync::watch;
+    use tt_contracts::byte_commit::CommitBegin;
+    use tt_contracts::tavern_helper::TavernChatContextDto;
+    use tt_contracts::world_info::WorldInfoListItem;
+    use tt_domain::errors::DomainError;
+    use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+    use tt_domain::json_document::JsonDocument;
+    use tt_domain::models::agent::AgentChatRef;
+    use tt_domain::models::character::Character;
+    use tt_domain::models::chat::{Chat, ChatMessage};
+    use tt_domain::models::chat_state::ChatStateVersion;
+    use tt_domain::models::llm_connection::{
+        LlmConnectionDefinition, LlmConnectionId, LlmConnectionSummary,
+    };
+    use tt_domain::models::persona::Personas;
+    use tt_domain::models::preset::PresetType;
+    use tt_domain::models::script::{ScriptButton, ScriptKey, ScriptRecord, ScriptScopeKind};
+    use tt_domain::models::secret::Secrets;
+    use tt_domain::models::settings::revision::{
+        GlobalVariablesUpdate, SettingsRevisionTransition, UserSettingsRevision,
+    };
+    use tt_domain::models::settings::{ChatBackupSettings, SettingsSnapshot, TauriTavernSettings};
+    use tt_domain::models::world_info::{WorldBookMeta, WorldEntry, WorldEntryL1Source};
+    use tt_ports::avatar_images::ImageCrop;
+    use tt_ports::byte_reader::ByteReader;
+    use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
+    use tt_ports::prompt_template::{
+        PromptTemplateEvalOutput, PromptTemplateEvalRequest, PromptTemplateEvaluator,
+        PromptTemplateHost,
+    };
+    use tt_ports::repositories::character_repository::{
+        CharacterChat, CharacterCreateResult, CharacterRepository,
+    };
+    use tt_ports::repositories::chat_commit_repository::{
+        ChatCommitOperation, ChatCommitRepository, ChatCommitTarget, ChatSwipeSource,
+    };
+    use tt_ports::repositories::chat_completion_repository::{
+        ChatCompletionApiConfig, ChatCompletionRepository,
+        ChatCompletionRepositoryGenerateResponse, ChatCompletionSource, ChatCompletionStreamDelta,
+        ChatCompletionWireCodec, ChatCompletionWirePayloadRequest, EncodedWirePayload,
+        GenerationCall, WireRequest,
+    };
+    use tt_ports::repositories::chat_repository::{
+        CharacterChatIdentity, ChatBackupCatalogEntry, ChatMessageSearchHit,
+        ChatMessageSearchQuery, ChatMessagesReadResult, ChatPayloadChunk, ChatPayloadCursor,
+        ChatPayloadTail, ChatRepository, ChatSearchResult, FindLastMessageQuery,
+        LocatedChatMessage, PinnedCharacterChat, PinnedGroupChat,
+    };
+    use tt_ports::repositories::chat_state_repository::{
+        AtomicOutputSideEffectCommit, AtomicOutputSideEffectOutcome, ChatStateBinding,
+        ChatStateCommitOutcome, ChatStateRepository, OutputSideEffectRecord,
+    };
+    use tt_ports::repositories::group_chat_repository::GroupChatRepository;
+    use tt_ports::repositories::llm_connection_repository::LlmConnectionRepository;
+    use tt_ports::repositories::preset_repository::PresetRepository;
+    use tt_ports::repositories::prompt_cache_repository::{
+        PromptCacheKey, PromptCacheRepository, PromptDigestSnapshot,
+    };
+    use tt_ports::repositories::script_repository::{
+        ScriptDataMutator, ScriptRepository, ScriptScopeSnapshot,
+    };
+    use tt_ports::repositories::secret_repository::SecretRepository;
+    use tt_ports::repositories::settings_repository::{
+        PresetsSettingsSnapshot, SettingsAggregateSignature, SettingsCommitResult,
+        SettingsRepository, StoredUserSettings,
+    };
+    use tt_ports::repositories::tokenizer_repository::{Estimated, TokenizerRepository};
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingBatch,
+        RemoteEmbeddingCatalog, RemoteEmbeddingRepository, RemoteEmbeddingRequest, VectorMatch,
+        VectorRecord, VectorRepository, VectorScope,
+    };
+    use tt_ports::repositories::world_info_repository::{
+        WorldBookReplaceMode, WorldEdge, WorldEntryFtsHit, WorldInfoRepository,
+    };
+
+    use super::TavernHelperService;
+    use crate::services::chat_commit_service::ChatCommitService;
+    use crate::services::chat_completion_service::ChatCompletionService;
+    use crate::services::chat_history_coordinator::ChatHistoryCoordinator;
+    use crate::services::chat_state_service::ChatStateService;
+    use crate::services::context_compiler_service::ContextCompilerService;
+    use crate::services::embedding_service::EmbeddingService;
+    use crate::services::generation_runtime::GenerationRuntime;
+    use crate::services::llm_connection_service::LlmConnectionService;
+    use crate::services::prompt_template_service::PromptTemplateService;
+    use crate::services::regex_service::RegexService;
+    use crate::services::tokenization_service::TokenizationService;
+    use crate::services::world_info_engine_service::WorldInfoEngineService;
+
+    struct NoopDeps;
+
+    #[async_trait]
+    impl ChatStateRepository for NoopDeps {
+        async fn get_state(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<ChatStateVersion>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_states(&self, _: &str) -> Result<Vec<ChatStateVersion>, DomainError> {
+            unimplemented!()
+        }
+        async fn commit_state_and_globals(
+            &self,
+            _: Option<ChatStateVersion>,
+            _: Option<ChatStateBinding>,
+            _: Option<GlobalVariablesUpdate>,
+        ) -> Result<ChatStateCommitOutcome, DomainError> {
+            unimplemented!()
+        }
+        async fn get_output_side_effect_record(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<OutputSideEffectRecord>, DomainError> {
+            unimplemented!()
+        }
+        async fn update_output_side_effect_pending_aux(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn commit_output_side_effect_atomic(
+            &self,
+            _: AtomicOutputSideEffectCommit,
+        ) -> Result<AtomicOutputSideEffectOutcome, DomainError> {
+            unimplemented!()
+        }
+        async fn copy_states(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&BTreeSet<String>>,
+        ) -> Result<usize, DomainError> {
+            unimplemented!()
+        }
+        async fn prune_unreachable_states(
+            &self,
+            _: &str,
+            _: &BTreeSet<String>,
+        ) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn prune_unreachable_states_for_chat(
+            &self,
+            _: &AgentChatRef,
+            _: &str,
+        ) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn delete_workspace_states(&self, _: &str) -> Result<usize, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl WorldInfoRepository for NoopDeps {
+        async fn read_world_info_json(&self, _: &str) -> Result<Option<Vec<u8>>, DomainError> {
+            unimplemented!()
+        }
+        async fn write_world_info_json(&self, _: &str, _: Vec<u8>) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn begin_commit(&self) -> Result<CommitBegin, DomainError> {
+            unimplemented!()
+        }
+        async fn append_commit(&self, _: &str, _: u64, _: &[u8]) -> Result<u64, DomainError> {
+            unimplemented!()
+        }
+        async fn finish_commit(&self, _: &str, _: u64) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn abort_commit(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn import_world_info(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn list_world_info(&self) -> Result<Vec<WorldInfoListItem>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_world_book_meta(&self, _: &str) -> Result<Option<WorldBookMeta>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_world_books_meta(&self) -> Result<Vec<WorldBookMeta>, DomainError> {
+            unimplemented!()
+        }
+        async fn search_entries_fts(
+            &self,
+            _: &str,
+            _: Option<&[String]>,
+            _: bool,
+            _: usize,
+        ) -> Result<Vec<WorldEntryFtsHit>, DomainError> {
+            unimplemented!()
+        }
+        async fn export_world_info_png(
+            &self,
+            _: &str,
+            _: Option<&[u8]>,
+        ) -> Result<Vec<u8>, DomainError> {
+            unimplemented!()
+        }
+        async fn delete_world_info(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn list_world_names(&self) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_entries(&self, _: &str) -> Result<Vec<WorldEntry>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_entries_for_books(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_entry(&self, _: &str, _: i64) -> Result<Option<WorldEntry>, DomainError> {
+            unimplemented!()
+        }
+        async fn upsert_entry(&self, _: &str, _: WorldEntry) -> Result<WorldEntry, DomainError> {
+            unimplemented!()
+        }
+        async fn upsert_entries_batch(
+            &self,
+            _: &str,
+            _: Vec<WorldEntry>,
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            unimplemented!()
+        }
+        async fn replace_book_entries(
+            &self,
+            _: &str,
+            _: Vec<WorldEntry>,
+            _: WorldBookReplaceMode,
+        ) -> Result<Vec<WorldEntry>, DomainError> {
+            unimplemented!()
+        }
+        async fn delete_entries(&self, _: &str, _: &[i64]) -> Result<usize, DomainError> {
+            unimplemented!()
+        }
+        async fn update_entry_l1(
+            &self,
+            _: &str,
+            _: i64,
+            _: String,
+            _: WorldEntryL1Source,
+            _: String,
+        ) -> Result<WorldEntry, DomainError> {
+            unimplemented!()
+        }
+        async fn replace_book_edges(
+            &self,
+            _: &str,
+            _: Vec<WorldEdge>,
+        ) -> Result<usize, DomainError> {
+            unimplemented!()
+        }
+        async fn list_book_edges(&self, _: &str) -> Result<Vec<WorldEdge>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_edges_for_entries(
+            &self,
+            _: &[(String, i64)],
+            _: &[String],
+            _: usize,
+        ) -> Result<Vec<WorldEdge>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl VectorRepository for NoopDeps {
+        async fn list_hashes(&self, _: &VectorScope) -> Result<Vec<i64>, DomainError> {
+            unimplemented!()
+        }
+        async fn upsert(&self, _: &VectorScope, _: Vec<VectorRecord>) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_hashes(&self, _: &VectorScope, _: &[i64]) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn query(
+            &self,
+            _: &VectorScope,
+            _: Vec<f32>,
+            _: usize,
+        ) -> Result<Vec<VectorMatch>, DomainError> {
+            unimplemented!()
+        }
+        async fn purge_collection(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn purge_all(&self) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl RemoteEmbeddingRepository for NoopDeps {
+        async fn embed(
+            &self,
+            _: RemoteEmbeddingRequest,
+        ) -> Result<RemoteEmbeddingBatch, DomainError> {
+            unimplemented!()
+        }
+        async fn list_models(&self, _: RemoteEmbeddingCatalog) -> Result<Vec<Value>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for NoopDeps {
+        async fn embed(&self, _: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl SecretRepository for NoopDeps {
+        async fn save(&self, _: &Secrets) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn load(&self) -> Result<Secrets, DomainError> {
+            unimplemented!()
+        }
+        async fn write_secret(&self, _: &str, _: &str, _: &str) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn read_secret(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn delete_secret(&self, _: &str, _: Option<&str>) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn rotate_secret(&self, _: &str, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn rename_secret(&self, _: &str, _: &str, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl TokenizerRepository for NoopDeps {
+        async fn ensure_model_ready(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        fn encode(&self, _: &str, _: &str) -> Result<Vec<u32>, DomainError> {
+            unimplemented!()
+        }
+        fn decode(&self, _: &str, _: &[u32]) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        fn estimate_messages(
+            &self,
+            _: &str,
+            _: &[&[Value]],
+        ) -> Result<Estimated<Vec<usize>>, DomainError> {
+            unimplemented!()
+        }
+        fn estimate_text(&self, _: &str, _: &str) -> Result<Estimated<usize>, DomainError> {
+            unimplemented!()
+        }
+        fn estimate_text_prefixes(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[String],
+            _: Option<usize>,
+        ) -> Result<Estimated<Vec<usize>>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl ChatRepository for NoopDeps {
+        async fn save(&self, _: &Chat) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn get_chat(&self, _: &str, _: &str) -> Result<Chat, DomainError> {
+            unimplemented!()
+        }
+        async fn delete_chat(&self, _: &str, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn rename_chat(&self, _: &str, _: &str, _: &str) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn add_message(&self, _: &str, _: &str, _: ChatMessage) -> Result<Chat, DomainError> {
+            unimplemented!()
+        }
+        async fn search_chats(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_chat_summaries(
+            &self,
+            _: Option<&str>,
+            _: bool,
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_recent_chat_summaries(
+            &self,
+            _: Option<&str>,
+            _: bool,
+            _: usize,
+            _: &[PinnedCharacterChat],
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn backup_chat(&self, _: &str, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn backup_chat_automatic(&self, _: &str, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn list_chat_backups(&self) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_chat_backup_catalog(
+            &self,
+        ) -> Result<Vec<ChatBackupCatalogEntry>, DomainError> {
+            unimplemented!()
+        }
+        async fn open_chat_backup_download(
+            &self,
+            _: &str,
+        ) -> Result<Box<dyn ByteReader>, DomainError> {
+            unimplemented!()
+        }
+        async fn restore_character_chat_backup(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn delete_chat_backup(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn get_chat_payload(&self, _: &str, _: &str) -> Result<Vec<Value>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_chat_payload_bytes(&self, _: &str, _: &str) -> Result<Vec<u8>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_chat_payload_tail_lines(
+            &self,
+            _: &str,
+            _: &str,
+            _: usize,
+        ) -> Result<ChatPayloadTail, DomainError> {
+            unimplemented!()
+        }
+        async fn get_chat_payload_before_lines(
+            &self,
+            _: &str,
+            _: &str,
+            _: ChatPayloadCursor,
+            _: usize,
+        ) -> Result<ChatPayloadChunk, DomainError> {
+            unimplemented!()
+        }
+        async fn import_chat_payload(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &Path,
+            _: &str,
+        ) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chat_summary(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<ChatSearchResult, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chat_metadata(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Box<serde_json::value::RawValue>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chat_integrity(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_character_chat_identities(
+            &self,
+            _: &str,
+        ) -> Result<Vec<CharacterChatIdentity>, DomainError> {
+            unimplemented!()
+        }
+        async fn has_character_chat_with_integrity(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<bool, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Box<serde_json::value::RawValue>, DomainError> {
+            unimplemented!()
+        }
+        async fn set_character_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn update_character_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn rename_character_chat_store_key(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_character_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn list_character_chat_store_keys(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn find_last_character_chat_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: FindLastMessageQuery,
+        ) -> Result<Option<LocatedChatMessage>, DomainError> {
+            unimplemented!()
+        }
+        async fn read_character_chat_messages(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[usize],
+        ) -> Result<ChatMessagesReadResult, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chat_raw_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: usize,
+        ) -> Result<Option<Value>, DomainError> {
+            unimplemented!()
+        }
+        async fn search_character_chat_messages(
+            &self,
+            _: &str,
+            _: &str,
+            _: ChatMessageSearchQuery,
+        ) -> Result<Vec<ChatMessageSearchHit>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl GroupChatRepository for NoopDeps {
+        async fn list_group_chat_summaries(
+            &self,
+            _: Option<&[String]>,
+            _: bool,
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_recent_group_chat_summaries(
+            &self,
+            _: Option<&[String]>,
+            _: bool,
+            _: usize,
+            _: &[PinnedGroupChat],
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn search_group_chats(
+            &self,
+            _: &str,
+            _: Option<&[String]>,
+        ) -> Result<Vec<ChatSearchResult>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_payload_tail_lines(
+            &self,
+            _: &str,
+            _: usize,
+        ) -> Result<ChatPayloadTail, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_payload_before_lines(
+            &self,
+            _: &str,
+            _: ChatPayloadCursor,
+            _: usize,
+        ) -> Result<ChatPayloadChunk, DomainError> {
+            unimplemented!()
+        }
+        async fn backup_group_chat_automatic(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_group_chat_payload(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn rename_group_chat_payload(&self, _: &str, _: &str) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn import_group_chat_payload(&self, _: &Path) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn restore_group_chat_backup(&self, _: &str) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_summary(
+            &self,
+            _: &str,
+            _: bool,
+        ) -> Result<ChatSearchResult, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_metadata(
+            &self,
+            _: &str,
+        ) -> Result<Box<serde_json::value::RawValue>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Box<serde_json::value::RawValue>, DomainError> {
+            unimplemented!()
+        }
+        async fn set_group_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn update_group_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn rename_group_chat_store_key(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_group_chat_store_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn list_group_chat_store_keys(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn find_last_group_chat_message(
+            &self,
+            _: &str,
+            _: FindLastMessageQuery,
+        ) -> Result<Option<LocatedChatMessage>, DomainError> {
+            unimplemented!()
+        }
+        async fn read_group_chat_messages(
+            &self,
+            _: &str,
+            _: &[usize],
+        ) -> Result<ChatMessagesReadResult, DomainError> {
+            unimplemented!()
+        }
+        async fn get_group_chat_raw_message(
+            &self,
+            _: &str,
+            _: usize,
+        ) -> Result<Option<Value>, DomainError> {
+            unimplemented!()
+        }
+        async fn search_group_chat_messages(
+            &self,
+            _: &str,
+            _: ChatMessageSearchQuery,
+        ) -> Result<Vec<ChatMessageSearchHit>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl ChatCommitRepository for NoopDeps {
+        async fn open_payload_jsonl(
+            &self,
+            _: ChatCommitTarget,
+        ) -> Result<Box<dyn ByteReader>, DomainError> {
+            unimplemented!()
+        }
+        async fn open_payload_json(
+            &self,
+            _: ChatCommitTarget,
+        ) -> Result<Box<dyn ByteReader>, DomainError> {
+            unimplemented!()
+        }
+        async fn open_swipe_source(
+            &self,
+            _: ChatCommitTarget,
+        ) -> Result<Arc<dyn ChatSwipeSource>, DomainError> {
+            unimplemented!()
+        }
+        async fn begin(
+            &self,
+            _: ChatCommitTarget,
+            _: ChatCommitOperation,
+        ) -> Result<CommitBegin, DomainError> {
+            unimplemented!()
+        }
+        async fn append(&self, _: &str, _: u64, _: &[u8]) -> Result<u64, DomainError> {
+            unimplemented!()
+        }
+        async fn finish(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<
+            (
+                ChatCommitTarget,
+                Option<tt_contracts::chat::ChatVariableProjection>,
+            ),
+            DomainError,
+        > {
+            unimplemented!()
+        }
+        async fn abort(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl CharacterRepository for NoopDeps {
+        async fn find_by_name(&self, _: &str) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn find_all(&self, _: bool) -> Result<Vec<Character>, DomainError> {
+            unimplemented!()
+        }
+        async fn list_avatar_filenames(&self) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn delete(&self, _: &str, _: bool) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn write_character_card_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&Path>,
+            _: Option<ImageCrop>,
+        ) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn rename(&self, _: &str, _: &str) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn duplicate(&self, _: &str) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn import_character(
+            &self,
+            _: &Path,
+            _: Option<String>,
+        ) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn replace_character(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> Result<Character, DomainError> {
+            unimplemented!()
+        }
+        async fn read_character_card_json(&self, _: &str) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn export_character_png_bytes(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<u8>, DomainError> {
+            unimplemented!()
+        }
+        async fn create_with_avatar(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&Path>,
+            _: Option<ImageCrop>,
+        ) -> Result<CharacterCreateResult, DomainError> {
+            unimplemented!()
+        }
+        async fn get_character_chats(
+            &self,
+            _: &str,
+            _: bool,
+        ) -> Result<Vec<CharacterChat>, DomainError> {
+            unimplemented!()
+        }
+        async fn clear_cache(&self) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl PresetRepository for NoopDeps {
+        async fn save_preset(
+            &self,
+            _: &str,
+            _: &PresetType,
+            _: JsonDocument,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_preset(&self, _: &str, _: &PresetType) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn preset_exists(&self, _: &str, _: &PresetType) -> Result<bool, DomainError> {
+            unimplemented!()
+        }
+        async fn get_preset(
+            &self,
+            _: &str,
+            _: &PresetType,
+        ) -> Result<Option<JsonDocument>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_default_preset(
+            &self,
+            _: &str,
+            _: &PresetType,
+        ) -> Result<Option<JsonDocument>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl ScriptRepository for NoopDeps {
+        async fn list_by_scope(
+            &self,
+            _: ScriptScopeKind,
+            _: &str,
+        ) -> Result<Vec<ScriptRecord>, DomainError> {
+            unimplemented!()
+        }
+        async fn get(&self, _: &ScriptKey) -> Result<Option<ScriptRecord>, DomainError> {
+            unimplemented!()
+        }
+        async fn upsert(&self, _: ScriptRecord) -> Result<ScriptRecord, DomainError> {
+            unimplemented!()
+        }
+        async fn replace_scope_with_data_guard(
+            &self,
+            _: ScriptScopeKind,
+            _: &str,
+            _: Vec<ScriptRecord>,
+            _: Option<&str>,
+        ) -> Result<Vec<ScriptRecord>, DomainError> {
+            unimplemented!()
+        }
+        async fn snapshot_scope(
+            &self,
+            _: ScriptScopeKind,
+            _: &str,
+        ) -> Result<ScriptScopeSnapshot, DomainError> {
+            unimplemented!()
+        }
+        async fn restore_scope_snapshot(
+            &self,
+            _: ScriptScopeKind,
+            _: &str,
+            _: ScriptScopeSnapshot,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn seed_scope_once(
+            &self,
+            _: ScriptScopeKind,
+            _: &str,
+            _: Vec<ScriptRecord>,
+        ) -> Result<Vec<ScriptRecord>, DomainError> {
+            unimplemented!()
+        }
+        async fn is_scope_seeded(&self, _: ScriptScopeKind, _: &str) -> Result<bool, DomainError> {
+            unimplemented!()
+        }
+        async fn clear_scope_seed_state(
+            &self,
+            _: ScriptScopeKind,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_scope(&self, _: ScriptScopeKind, _: &str) -> Result<usize, DomainError> {
+            unimplemented!()
+        }
+        async fn rename_scope_owner(
+            &self,
+            _: ScriptScopeKind,
+            _: &str,
+            _: &str,
+        ) -> Result<usize, DomainError> {
+            unimplemented!()
+        }
+        async fn delete(&self, _: &ScriptKey) -> Result<usize, DomainError> {
+            unimplemented!()
+        }
+        async fn approve(&self, _: &ScriptKey, _: &str) -> Result<ScriptRecord, DomainError> {
+            unimplemented!()
+        }
+        async fn revoke_approval(&self, _: &ScriptKey) -> Result<ScriptRecord, DomainError> {
+            unimplemented!()
+        }
+        async fn update_buttons(
+            &self,
+            _: &ScriptKey,
+            _: Vec<ScriptButton>,
+        ) -> Result<ScriptRecord, DomainError> {
+            unimplemented!()
+        }
+        async fn get_data(&self, _: &ScriptKey) -> Result<Option<Map<String, Value>>, DomainError> {
+            unimplemented!()
+        }
+        async fn mutate_data(
+            &self,
+            _: &ScriptKey,
+            _: ScriptDataMutator,
+        ) -> Result<Option<Map<String, Value>>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl SettingsRepository for NoopDeps {
+        async fn save_tauritavern_settings(
+            &self,
+            _: &TauriTavernSettings,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn load_tauritavern_settings(&self) -> Result<TauriTavernSettings, DomainError> {
+            unimplemented!()
+        }
+        async fn reset_tauritavern_settings(
+            &self,
+            _: ChatBackupSettings,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn save_user_settings(&self, _: JsonDocument) -> Result<Personas, DomainError> {
+            unimplemented!()
+        }
+        async fn load_user_settings(&self) -> Result<StoredUserSettings, DomainError> {
+            unimplemented!()
+        }
+        async fn reset_user_settings(&self, _: &[String]) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn begin_commit(
+            &self,
+            _: Option<UserSettingsRevision>,
+        ) -> Result<CommitBegin, DomainError> {
+            unimplemented!()
+        }
+        async fn append_commit(&self, _: &str, _: u64, _: &[u8]) -> Result<u64, DomainError> {
+            unimplemented!()
+        }
+        async fn finish_commit(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<SettingsCommitResult, DomainError> {
+            unimplemented!()
+        }
+        async fn abort_commit(&self, _: &str) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn create_snapshot(&self, _: JsonDocument) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn get_snapshots(&self) -> Result<Vec<SettingsSnapshot>, DomainError> {
+            unimplemented!()
+        }
+        async fn load_snapshot(&self, _: &str) -> Result<JsonDocument, DomainError> {
+            unimplemented!()
+        }
+        async fn get_sillytavern_settings_signature(
+            &self,
+        ) -> Result<SettingsAggregateSignature, DomainError> {
+            unimplemented!()
+        }
+        async fn get_themes(&self) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_moving_ui_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_quick_reply_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_instruct_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_context_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_sysprompt_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_reasoning_presets(
+            &self,
+        ) -> Result<Vec<Box<serde_json::value::RawValue>>, DomainError> {
+            unimplemented!()
+        }
+        async fn get_koboldai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
+            unimplemented!()
+        }
+        async fn get_novelai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
+            unimplemented!()
+        }
+        async fn get_openai_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
+            unimplemented!()
+        }
+        async fn get_textgen_settings(&self) -> Result<(Vec<String>, Vec<String>), DomainError> {
+            unimplemented!()
+        }
+        async fn get_presets_snapshot(&self) -> Result<PresetsSettingsSnapshot, DomainError> {
+            unimplemented!()
+        }
+        async fn get_world_names(&self) -> Result<Vec<String>, DomainError> {
+            unimplemented!()
+        }
+        async fn update_global_worldbooks(
+            &self,
+            _: Vec<String>,
+        ) -> Result<(Vec<String>, SettingsRevisionTransition), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl LlmConnectionRepository for NoopDeps {
+        async fn list_connections(&self) -> Result<Vec<LlmConnectionSummary>, DomainError> {
+            unimplemented!()
+        }
+        async fn load_connection(
+            &self,
+            _: &LlmConnectionId,
+        ) -> Result<Option<LlmConnectionDefinition>, DomainError> {
+            unimplemented!()
+        }
+        async fn save_connection(&self, _: &LlmConnectionDefinition) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn delete_connection(&self, _: &LlmConnectionId) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl PromptTemplateEvaluator for NoopDeps {
+        fn has_template_syntax(&self, _: &str) -> bool {
+            false
+        }
+        async fn evaluate(
+            &self,
+            _: PromptTemplateEvalRequest,
+            _: Arc<dyn PromptTemplateHost>,
+            _: watch::Receiver<bool>,
+        ) -> Result<PromptTemplateEvalOutput, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    impl ChatCompletionWireCodec for NoopDeps {
+        fn encode_request(
+            &self,
+            _: ChatCompletionWirePayloadRequest,
+        ) -> Result<EncodedWirePayload, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl ChatCompletionRepository for NoopDeps {
+        async fn list_models(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+        ) -> Result<Value, DomainError> {
+            unimplemented!()
+        }
+        async fn generate(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+            _: &str,
+            _: &Value,
+        ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+            unimplemented!()
+        }
+        async fn generate_stream(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+            _: &str,
+            _: &Value,
+            _: GenerationStreamSender,
+            _: GenerationCancelReceiver,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+        async fn generate_with_deltas(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+            _: &str,
+            _: &Value,
+            _: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
+        ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+            unimplemented!()
+        }
+        async fn close_provider_session(&self, _: &str) {}
+        fn describe_request<'a>(
+            &self,
+            _: ChatCompletionSource,
+            _: &ChatCompletionApiConfig,
+            _: &str,
+            _: &'a Value,
+            _: GenerationCall,
+        ) -> Result<WireRequest<'a>, DomainError> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait]
+    impl PromptCacheRepository for NoopDeps {
+        async fn load_prompt_digests(
+            &self,
+            _: PromptCacheKey,
+        ) -> Result<Option<PromptDigestSnapshot>, DomainError> {
+            unimplemented!()
+        }
+        async fn save_prompt_digests(
+            &self,
+            _: PromptCacheKey,
+            _: PromptDigestSnapshot,
+        ) -> Result<(), DomainError> {
+            unimplemented!()
+        }
+    }
+
+    fn build_test_service() -> TavernHelperService {
+        let noop = Arc::new(NoopDeps);
+        let ios_policy = resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None)
+            .expect("ignored ios policy");
+        let embedding = Arc::new(EmbeddingService::new(
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            ios_policy.clone(),
+        ));
+        let tokenization = Arc::new(TokenizationService::new(noop.clone()));
+        let world_info_engine = Arc::new(WorldInfoEngineService::new(
+            noop.clone(),
+            noop.clone(),
+            embedding,
+            tokenization.clone(),
+        ));
+        let chat_state_service = Arc::new(ChatStateService::new(noop.clone(), noop.clone()));
+        let history_coordinator = Arc::new(ChatHistoryCoordinator::new(noop.clone(), noop.clone()));
+        let chat_commit_service =
+            Arc::new(ChatCommitService::new(noop.clone(), history_coordinator));
+        let regex_service = Arc::new(RegexService::new(noop.clone(), noop.clone(), noop.clone()));
+        let prompt_template_service = Arc::new(PromptTemplateService::new(
+            noop.clone(),
+            chat_state_service.clone(),
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+        ));
+        let llm_connection_service =
+            Arc::new(LlmConnectionService::new(noop.clone(), noop.clone()));
+        let context_compiler = Arc::new(ContextCompilerService::new(
+            world_info_engine.clone(),
+            chat_state_service.clone(),
+            prompt_template_service,
+            regex_service.clone(),
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            tokenization,
+            llm_connection_service.clone(),
+        ));
+        let generation_runtime = Arc::new(GenerationRuntime::new(None, false));
+        let chat_completion_service = Arc::new(ChatCompletionService::new(
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            generation_runtime.clone(),
+            ios_policy,
+        ));
+
+        TavernHelperService::new(
+            chat_state_service,
+            world_info_engine,
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            chat_commit_service,
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            noop.clone(),
+            regex_service,
+            context_compiler,
+            chat_completion_service,
+            generation_runtime,
+            llm_connection_service,
+        )
+    }
+
+    #[tokio::test]
+    async fn external_stream_registration_duplicate_replacement_unregister_and_abort_cancellation()
+    {
+        let service = build_test_service();
+
+        // 1. Blank stream IDs are ignored and never registered.
+        let blank_rx = service.register_external_stream_with_cancel("   ");
+        assert!(!*blank_rx.borrow());
+        assert!(
+            service
+                .stop_all_generation()
+                .await
+                .unwrap()
+                .stopped_ids
+                .is_empty()
+        );
+
+        // 2. Registering an external stream starts uncancelled (`false`); re-registering the same
+        //    stream ID cancels the prior channel immediately while keeping the replacement live.
+        let rx_first = service.register_external_stream_with_cancel("ext-stream-1");
+        assert!(!*rx_first.borrow());
+
+        let rx_replaced = service.register_external_stream_with_cancel(" ext-stream-1 ");
+        assert!(
+            *rx_first.borrow(),
+            "duplicate stream_id must cancel prior watch channel"
+        );
+        assert!(
+            !*rx_replaced.borrow(),
+            "replacement watch channel must start false"
+        );
+
+        // 3. Unregistering removes the stream without setting cancel=true and excludes it from stops.
+        service.unregister_external_stream("ext-stream-1");
+        assert!(!*rx_replaced.borrow());
+        let after_unregister = service.stop_all_generation().await.unwrap();
+        assert!(after_unregister.stopped_ids.is_empty());
+        assert!(!*rx_replaced.borrow());
+
+        // 4. `stop_all_generation` flips all registered external stream receivers to `true`
+        //    and returns every stopped stream ID.
+        let rx_a = service.register_external_stream_with_cancel("ext-batch-a");
+        let rx_b = service.register_external_stream_with_cancel("ext-batch-b");
+        let stopped_all = service.stop_all_generation().await.unwrap();
+        assert!(*rx_a.borrow());
+        assert!(*rx_b.borrow());
+        let mut stopped_ids = stopped_all.stopped_ids;
+        stopped_ids.sort();
+        assert_eq!(stopped_ids, vec!["ext-batch-a", "ext-batch-b"]);
+
+        // 5. Slash `/abort` coordinates through `stop_all_generation`, sets the external stream's
+        //    cancel receiver to `true`, and returns the stopped stream ID in `pipe`.
+        let rx_abort = service.register_external_stream_with_cancel("ext-slash-abort");
+        assert!(!*rx_abort.borrow());
+
+        let slash_res = service
+            .trigger_slash(&TavernChatContextDto::default(), "/abort")
+            .await
+            .expect("/abort slash command must succeed");
+        assert!(
+            *rx_abort.borrow(),
+            "slash /abort must signal external stream cancel receiver"
+        );
+        assert_eq!(slash_res.pipe, "ext-slash-abort");
+
+        // Subsequent `/abort` has nothing left to stop.
+        let second_abort = service
+            .trigger_slash(&TavernChatContextDto::default(), "/abort")
+            .await
+            .expect("second /abort must succeed");
+        assert_eq!(second_abort.pipe, "");
+    }
+}

@@ -487,4 +487,29 @@ mod tests {
         records[0].parent_id = Some("child-1".into());
         assert!(validate_script_tree(ScriptScopeKind::Character, "Hero", &records).is_err());
     }
+
+    #[test]
+    fn canonical_instance_key_distinguishes_delimiter_bearing_tuples() {
+        let key_a = ScriptKey::new(ScriptScopeKind::Preset, "A:B", "C").unwrap();
+        let key_b = ScriptKey::new(ScriptScopeKind::Preset, "A", "B:C").unwrap();
+        assert_ne!(
+            key_a.canonical_instance_key(),
+            key_b.canonical_instance_key()
+        );
+
+        let key_quote_a = ScriptKey::new(ScriptScopeKind::Character, r#"a","b"#, "c").unwrap();
+        let key_quote_b = ScriptKey::new(ScriptScopeKind::Character, "a", r#"b","c"#).unwrap();
+        assert_ne!(
+            key_quote_a.canonical_instance_key(),
+            key_quote_b.canonical_instance_key()
+        );
+
+        let key_global = ScriptKey::new(ScriptScopeKind::Global, "ignored", "shared").unwrap();
+        let key_preset = ScriptKey::new(ScriptScopeKind::Preset, "p", "shared").unwrap();
+        assert_eq!(key_global.owner_id, "");
+        assert_ne!(
+            key_global.canonical_instance_key(),
+            key_preset.canonical_instance_key()
+        );
+    }
 }

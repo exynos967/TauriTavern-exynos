@@ -30,6 +30,7 @@ pub enum ChatCommitOperationDto {
 pub async fn begin_chat_commit<R: Runtime>(
     target: ChatHistoryLocator,
     operation: ChatCommitOperationDto,
+    expected_revision: Option<i64>,
     webview: Webview<R>,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<CommitBegin, CommandError> {
@@ -52,7 +53,7 @@ pub async fn begin_chat_commit<R: Runtime>(
         .services
         .library
         .chat_commit_service
-        .begin(target, operation)
+        .begin_with_expected_revision(target, operation, expected_revision)
         .await
         .map_err(Into::into)
 }
@@ -71,7 +72,7 @@ pub async fn finish_chat_commit(
     expected_size: u64,
     commit_reason: CurrentCommitReason,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<Option<tt_contracts::chat::ChatVariableProjection>, CommandError> {
+) -> Result<tt_contracts::chat::ChatCommitResult, CommandError> {
     finish_commit(
         &*app_state.services.library.chat_commit_service,
         &session_id,

@@ -1,5 +1,5 @@
 import { HOSTS } from './host-identity.mjs';
-import { createWebHostFixture } from './web-host-fixture.mjs';
+import { createMockTauriFixture } from './mock-tauri-host/fixture.mjs';
 
 // The test server serves src/ at the origin root, as the native host serves it to the WebView. Frontend code is
 // loaded from there, never bundled into the test.
@@ -118,10 +118,10 @@ export async function createFrontend({ identity = HOSTS.windows, fixture } = {})
     if (!fixture) {
         const response = await fetch('/__test/frontend-content.json');
         const { settings, theme, extensions } = await response.json();
-        fixture = createWebHostFixture(settings, theme, [...extensions, { name: 'third-party/web-host-fixture', type: 'local' }]);
+        fixture = createMockTauriFixture(settings, theme, [...extensions, { name: 'third-party/web-host-fixture', type: 'local' }]);
     }
-    const { installWebHost } = await load('tauri/web-host/install.js');
-    const host = installWebHost({ identity, backend: fixture.backend, store: fixture.store });
+    const { installMockTauriHost } = await load('__test/mock-host/install.js');
+    const host = installMockTauriHost({ identity, backend: fixture.backend, store: fixture.store });
 
     async function startHost() {
         await load('lib.js');

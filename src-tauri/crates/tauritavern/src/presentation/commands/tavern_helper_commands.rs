@@ -16,6 +16,9 @@ use tt_domain::models::script::{
 
 use crate::app::AppState;
 use crate::presentation::commands::helpers::{log_command, map_command_error};
+use crate::presentation::commands::script_approval::{
+    ensure_script_approval_consent, verify_script_approval_target,
+};
 use crate::presentation::commands::user_endpoint_access::ensure_user_endpoint_access;
 use crate::presentation::errors::CommandError;
 
@@ -282,6 +285,8 @@ pub enum TavernHelperRequest {
         owner_id: String,
         id: String,
         expected_sha256: String,
+        #[serde(default)]
+        locale: String,
     },
     RevokeScriptApproval {
         scope: ScriptScopeKind,
@@ -734,7 +739,6 @@ pub async fn tavern_helper_handle(
             log_command(format!(
                 "tavern_helper_handle stop_generation_by_id {generation_id}"
             ));
-            let _ = super::native_shell::cancel_pending_or_inflight_compiled_stream(&generation_id);
             to_val(
                 service
                     .stop_generation_by_id(&generation_id)
@@ -744,22 +748,14 @@ pub async fn tavern_helper_handle(
         }
         TavernHelperRequest::StopAllGeneration => {
             log_command("tavern_helper_handle stop_all_generation");
-            let mut stopped = service
-                .stop_all_generation()
-                .await
-                .map_err(map_command_error(
-                    "Failed to stop all TavernHelper generations",
-                ))?;
-            for id in &stopped.stopped_ids {
-                let _ = super::native_shell::cancel_pending_or_inflight_compiled_stream(id);
-            }
-            let extra = super::native_shell::cancel_all_pending_and_inflight_compiled_streams();
-            for id in extra {
-                if !stopped.stopped_ids.contains(&id) {
-                    stopped.stopped_ids.push(id);
-                }
-            }
-            to_val(stopped)
+            to_val(
+                service
+                    .stop_all_generation()
+                    .await
+                    .map_err(map_command_error(
+                        "Failed to stop all TavernHelper generations",
+                    ))?,
+            )
         }
         TavernHelperRequest::GetContextSnapshot { context } => {
             log_command("tavern_helper_handle get_context_snapshot");
@@ -921,16 +917,24 @@ pub async fn tavern_helper_handle(
             owner_id,
             id,
             expected_sha256,
+            locale,
         } => {
             log_command("tavern_helper_handle approve_script");
             let key = ScriptKey::new(scope, owner_id, id)
                 .map_err(map_command_error("Invalid script key for approve"))?;
+            let script_service = &app_state.services.library.script_service;
+            let current = script_service
+                .get_script(&key)
+                .await
+                .map_err(map_command_error(
+                    "Failed to load TavernHelper script metadata for approval",
+                ))?;
+            let (record, normalized_sha) =
+                verify_script_approval_target(current, &key, &expected_sha256)?;
+            ensure_script_approval_consent(&window, &locale, &record).await?;
             to_val(
-                app_state
-                    .services
-                    .library
-                    .script_service
-                    .approve_script(&key, &expected_sha256)
+                script_service
+                    .approve_script(&key, &normalized_sha)
                     .await
                     .map_err(map_command_error("Failed to approve TavernHelper script"))?,
             )
@@ -1199,6 +1203,8 @@ mod tests {
             json!({ "action": "get_context_snapshot", "context": {} }),
             json!({ "action": "substitute_params", "context": {}, "text": "{{char}}" }),
             json!({ "action": "trigger_slash", "context": {}, "command": "/pass ok", "locale": "en-US" }),
+            json!({ "action": "approve_script", "scope": "character", "ownerId": "Hero", "id": "s1", "expectedSha256": "deadbeef" }),
+            json!({ "action": "approve_script", "scope": "global", "id": "s2", "expectedSha256": "deadbeef", "locale": "zh-CN" }),
         ];
         for payload in remaining {
             serde_json::from_value::<TavernHelperRequest>(payload.clone())

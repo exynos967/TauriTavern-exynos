@@ -1908,7 +1908,7 @@ type TauriTavernHelperVariableOption = {
 };
 
 type TauriTavernHelperChatContext = {
-    chatRef?: TauriTavernAgentChatRef;
+    chatRef?: TauriTavernChatRef;
     stableChatId?: string;
     characterId?: string;
     characterName?: string;
@@ -2089,7 +2089,7 @@ type TauriTavernHelperApi = {
         options?: { preserveForeignDataExceptScriptId?: string },
     ) => Promise<TauriTavernScriptRecord[]>;
     deleteScript?: (key: TauriTavernScriptKey) => Promise<{ deleted: boolean }>;
-    approveScript?: (key: TauriTavernScriptKey & { expectedSha256: string }) => Promise<TauriTavernScriptRecord>;
+    approveScript?: (key: TauriTavernScriptKey & { expectedSha256: string; locale?: string }) => Promise<TauriTavernScriptRecord>;
     revokeScriptApproval?: (key: TauriTavernScriptKey) => Promise<TauriTavernScriptRecord>;
     updateScriptButtons?: (key: TauriTavernScriptKey & { buttons: TauriTavernScriptButton[] }) => Promise<TauriTavernScriptRecord>;
     exportScopeScripts?: (scope: TauriTavernScriptScopeKind, ownerId?: string) => Promise<unknown>;

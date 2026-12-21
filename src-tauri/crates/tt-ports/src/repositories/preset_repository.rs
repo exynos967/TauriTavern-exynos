@@ -14,6 +14,21 @@ pub trait PresetRepository: Send + Sync {
         preset: JsonDocument,
     ) -> Result<(), DomainError>;
 
+    /// Save a preset with optional optimistic locking (`expected_revision`).
+    /// When `Some(expected)` is supplied, atomically validates `current_revision == expected`
+    /// (`0` for a brand-new preset) inside the SQLite write transaction and fails with
+    /// `DomainError::Conflict` on mismatch. Returns the newly committed revision.
+    async fn save_preset_with_revision(
+        &self,
+        name: &str,
+        preset_type: &PresetType,
+        preset: JsonDocument,
+        _expected_revision: Option<i64>,
+    ) -> Result<i64, DomainError> {
+        self.save_preset(name, preset_type, preset).await?;
+        Ok(0)
+    }
+
     /// Delete a preset by name and type
     ///
     /// # Arguments
@@ -57,6 +72,30 @@ pub trait PresetRepository: Send + Sync {
         name: &str,
         preset_type: &PresetType,
     ) -> Result<Option<JsonDocument>, DomainError>;
+
+    /// Get a stored preset together with its monotonic SQLite revision from one read snapshot.
+    async fn get_preset_with_revision(
+        &self,
+        name: &str,
+        preset_type: &PresetType,
+    ) -> Result<Option<(JsonDocument, i64)>, DomainError> {
+        Ok(self
+            .get_preset(name, preset_type)
+            .await?
+            .map(|doc| (doc, 0)))
+    }
+
+    /// Read only the current monotonic revision of a stored preset (`None` when absent).
+    async fn get_preset_revision(
+        &self,
+        name: &str,
+        preset_type: &PresetType,
+    ) -> Result<Option<i64>, DomainError> {
+        Ok(self
+            .get_preset_with_revision(name, preset_type)
+            .await?
+            .map(|(_, rev)| rev))
+    }
 
     /// Get a default preset by name and type from the content system
     ///

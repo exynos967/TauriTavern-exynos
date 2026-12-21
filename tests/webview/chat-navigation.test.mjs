@@ -20,6 +20,7 @@ const errors = [];
 window.toastr.error = (...args) => errors.push(args);
 window.toastr.warning = () => {};
 const payloads = new Map();
+const payloadRevisions = new Map();
 const handles = new Map();
 const coldPayloads = new Map();
 const swipeSources = new Map();
@@ -29,6 +30,7 @@ let swipeReadGate;
 let onPrune;
 const loads = [];
 const writes = [];
+const commitBegins = [];
 const changed = [];
 const stateCopies = [];
 const sessions = new Map();
@@ -97,6 +99,9 @@ window.__TAURI__.core.invoke = async (command, args, options) => {
             }
             const rid = nextHandle++;
             handles.set(rid, new window.TextEncoder().encode(payloads.get(fileName)));
+            if (payloadRevisions.has(fileName)) {
+                return { readerId: rid, revision: payloadRevisions.get(fileName) };
+            }
             return rid;
         }
         case 'open_chat_payload_json': {
@@ -119,6 +124,12 @@ window.__TAURI__.core.invoke = async (command, args, options) => {
                 return readHeader(args.request.fileName).chat_metadata?.integrity ?? null;
             }
             return hostInvoke(command, args, options);
+        case 'chat_state_handle':
+            if (args?.request?.action === 'prune_persisted_chat_states') {
+                onPrune?.(args.request);
+                return [];
+            }
+            return hostInvoke(command, args, options);
         case 'agent_run_handle':
             if (args?.request?.action === 'prune_chat_persistent_states') {
                 onPrune?.(args.request.dto);
@@ -131,6 +142,12 @@ window.__TAURI__.core.invoke = async (command, args, options) => {
             return hostInvoke(command, args, options);
         case 'begin_chat_commit': {
             const sessionId = String(nextHandle++);
+            commitBegins.push({
+                fileName: args.target.fileName ?? args.target.chatId,
+                kind: args.operation.kind,
+                force: Boolean(args.operation.force),
+                expectedRevision: args.expectedRevision,
+            });
             sessions.set(sessionId, { ...args, source: swipeSources.get(args.operation.coldSourceId), frames: [] });
             return { sessionId, maxFrameBytes: 1024 * 1024 };
         }
@@ -146,6 +163,12 @@ window.__TAURI__.core.invoke = async (command, args, options) => {
             sessions.delete(args.sessionId);
             if (session.operation.kind === 'metadata') {
                 if (!payloads.has(fileName)) throw { NotFound: 'Chat missing' };
+                if (payloadRevisions.has(fileName)) {
+                    const currentRev = payloadRevisions.get(fileName);
+                    if (session.expectedRevision !== undefined && session.expectedRevision !== currentRev) {
+                        throw { Conflict: `Chat revision conflict: expected ${session.expectedRevision}, current ${currentRev}` };
+                    }
+                }
                 const metadata = JSON.parse(jsonl);
                 checkIntegrity(fileName, metadata);
                 const header = readHeader(fileName);
@@ -154,9 +177,21 @@ window.__TAURI__.core.invoke = async (command, args, options) => {
                 const newline = original.indexOf('\n');
                 jsonl = JSON.stringify(header) + '\n' + (newline < 0 ? '' : original.slice(newline + 1));
                 payloads.set(fileName, jsonl);
+                if (payloadRevisions.has(fileName)) {
+                    const nextRev = payloadRevisions.get(fileName) + 1;
+                    payloadRevisions.set(fileName, nextRev);
+                    return { revision: nextRev };
+                }
                 return;
             }
             if (fullSaveError) throw fullSaveError;
+
+            if (payloadRevisions.has(fileName)) {
+                const currentRev = payloadRevisions.get(fileName);
+                if (!session.operation.force && session.expectedRevision !== undefined && session.expectedRevision !== currentRev) {
+                    throw { Conflict: `Chat revision conflict: expected ${session.expectedRevision}, current ${currentRev}` };
+                }
+            }
 
             if (session.source) {
                 jsonl = jsonl.split('\n').filter(Boolean).map(line => {
@@ -173,6 +208,11 @@ window.__TAURI__.core.invoke = async (command, args, options) => {
             }
             checkIntegrity(fileName, JSON.parse(jsonl.split('\n')[0]).chat_metadata, session.operation.force);
             payloads.set(fileName, jsonl);
+            if (payloadRevisions.has(fileName)) {
+                const nextRev = payloadRevisions.get(fileName) + 1;
+                payloadRevisions.set(fileName, nextRev);
+                return { revision: nextRev };
+            }
             return;
         }
         case 'abort_chat_commit': sessions.delete(args.sessionId); return;
@@ -280,6 +320,7 @@ async function reset(kind) {
     entityKind = kind;
     storedChat = 'default-chat';
     payloads.clear();
+    payloadRevisions.clear();
     for (const fileName of ['default-chat', 'target-chat', 'later-chat']) {
         payloads.set(fileName, chatPayload(fileName));
     }
@@ -293,7 +334,7 @@ async function reset(kind) {
         id: 'review-group', name: 'Review Group', chat_id: storedChat,
         chats: [...payloads.keys()], members: [], disabled_members: [],
     }] : []);
-    loads.length = writes.length = changed.length = errors.length = 0;
+    loads.length = writes.length = commitBegins.length = changed.length = errors.length = 0;
     stateCopies.length = 0;
     fullSaveError = undefined;
     listReads = 0;
@@ -704,17 +745,23 @@ for (const kind of ['character', 'group']) {
             await main.reloadCurrentChat();
             swipeReadGate = {entered:Promise.withResolvers(),release:Promise.withResolvers()};
             const pruned = Promise.withResolvers();
-            onPrune = pruned.resolve;
+            let pruneCalls = 0;
+            onPrune = (request) => {
+                pruneCalls += 1;
+                pruned.resolve(request);
+            };
             const deleted = main.deleteMessage(0);
             expect(main.chat.length).toBe(1);
             await swipeReadGate.entered.promise;
             await deleted;
             await openExplicit('later-chat');
+            expect(pruneCalls).toBe(0);
             swipeReadGate.release.resolve();
             const request = await pruned.promise;
-            expect(request.chatRef.fileName).toBe('target-chat');
+            expect(request.action).toBe('prune_persisted_chat_states');
+            expect(request.chatRef).toEqual({ kind: 'character', characterId: 'Review', fileName: 'target-chat' });
             expect(request.stableChatId).toBe(original[0].chat_metadata.integrity);
-            expect(Array.from(request.candidateStateIds)).toEqual(['cold-state']);
+            expect(swipeReads).toEqual([1, 1]);
             expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('tail');
             swipeReadGate = undefined;
         }
@@ -859,3 +906,233 @@ for (const greeting of ['', 'Hello']) {
         }
     });
 }
+
+test('409 revision conflict offers reload or explicit force overwrite and never silently swallows cancel', async () => {
+    await reset('character');
+    payloadRevisions.set('target-chat', 2);
+    await openExplicit('target-chat');
+    const integrity = readHeader('target-chat').chat_metadata.integrity;
+    const makeServerPayload = text => [
+        { user_name: 'User', character_name: 'Review', chat_metadata: { integrity } },
+        { name: 'User', is_user: true, is_system: false, mes: text, send_date: '2026-01-01T12:00:00Z', extra: {} },
+    ].map(entry => JSON.stringify(entry)).join('\n');
+
+    const { Popup, POPUP_RESULT } = (await load('scripts/popup.js'));
+    const originalConfirm = Popup.show.confirm;
+    try {
+        // External write advances disk revision to 5.
+        payloads.set('target-chat', makeServerPayload('server-v5'));
+        payloadRevisions.set('target-chat', 5);
+        main.chat[0].mes = 'local-stale';
+
+        // 1. Cancel must not swallow the conflict and must leave server payload intact.
+        Popup.show.confirm = async () => POPUP_RESULT.NEGATIVE;
+        await expect(() => main.saveChat()).rejects.toSatisfy(error => error?.code === 'conflict' && error?.status === 409);
+        expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('server-v5');
+
+        // 2. Reload Latest Chat discards conflicting write and re-establishes revision 5 baseline.
+        Popup.show.confirm = async () => POPUP_RESULT.AFFIRMATIVE;
+        await main.saveChat();
+        await waitUntilComplete();
+        expect(main.chat[0].mes).toBe('server-v5');
+        // Subsequent normal save succeeds against revision 5 -> 6.
+        main.chat[0].mes = 'local-on-v5';
+        await main.saveChat();
+        expect(payloadRevisions.get('target-chat')).toBe(6);
+        expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('local-on-v5');
+
+        // 3. Explicit Overwrite Server Version forces write and advances baseline.
+        payloads.set('target-chat', makeServerPayload('server-v8'));
+        payloadRevisions.set('target-chat', 8);
+        main.chat[0].mes = 'forced-local-v9';
+        Popup.show.confirm = async () => POPUP_RESULT.CUSTOM1;
+        await main.saveChat();
+        expect(payloadRevisions.get('target-chat')).toBe(9);
+        expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('forced-local-v9');
+    } finally {
+        Popup.show.confirm = originalConfirm;
+    }
+});
+
+for (const kind of ['character', 'group']) {
+    test(`R3-03 (${kind}): queued saves keep originating session revision across reload to S2 and switch to another chat`, async () => {
+        await reset(kind);
+        payloadRevisions.set('target-chat', 1);
+        payloadRevisions.set('later-chat', 10);
+        await openExplicit('target-chat');
+
+        const transport = await load('scripts/chat-payload-transport.js');
+        const targetA = kind === 'character'
+            ? transport.buildCharacterChatTarget({ characterName: 'Review', avatarUrl: 'Review.png', fileName: 'target-chat' })
+            : transport.buildGroupChatTarget('target-chat');
+        const targetB = kind === 'character'
+            ? transport.buildCharacterChatTarget({ characterName: 'Review', avatarUrl: 'Review.png', fileName: 'later-chat' })
+            : transport.buildGroupChatTarget('later-chat');
+        expect(transport.getActiveChatRevision(targetA)).toBe(1);
+
+        const integrityA = readHeader('target-chat').chat_metadata.integrity;
+        const makePayloadA = text => [
+            { user_name: 'User', character_name: 'Review', chat_metadata: { integrity: integrityA } },
+            { name: 'User', is_user: true, is_system: false, mes: text, send_date: '2026-01-01T12:00:00Z', extra: {} },
+        ].map(entry => JSON.stringify(entry)).join('\n');
+
+        const { Popup } = await load('scripts/popup.js');
+        const originalConfirm = Popup.show.confirm;
+        Popup.show.confirm = () => { throw new Error('Superseded session 409 must not prompt active session'); };
+
+        const queueGate1 = Promise.withResolvers();
+        const queueGate2 = Promise.withResolvers();
+        try {
+            // Part 1: Block queue, enqueue S1 (A@1) payload + metadata saves, reload same chat as S2 (A@2), then release.
+            const blocker1 = main.enqueueChatSave(() => queueGate1.promise, { trackFailure: false });
+            main.chat[0].mes = 'stale-s1-body';
+            const stalePayloadSave = kind === 'character'
+                ? main.saveChat()
+                : groupChats.saveGroupChat('review-group', false);
+            main.chat_metadata.variables = { staleS1: '1' };
+            const staleMetaSave = main.saveMetadata();
+
+            payloads.set('target-chat', makePayloadA('server-s2-v2'));
+            payloadRevisions.set('target-chat', 2);
+            await main.reloadCurrentChat();
+            expect(main.chat[0].mes).toBe('server-s2-v2');
+            expect(transport.getActiveChatRevision(targetA)).toBe(2);
+
+            queueGate1.resolve();
+            await blocker1;
+            await expect(stalePayloadSave).rejects.toSatisfy(error => error?.code === 'conflict' && error?.status === 409);
+            await expect(staleMetaSave).rejects.toSatisfy(error => error?.code === 'conflict' && error?.status === 409);
+
+            // Both stale S1 saves MUST carry S1's expectedRevision=1 (never S2's 2, never undefined).
+            const staleCommits = commitBegins.filter(entry => entry.fileName === 'target-chat');
+            expect(staleCommits).toEqual([
+                { fileName: 'target-chat', kind: 'payload', force: false, expectedRevision: 1 },
+                { fileName: 'target-chat', kind: 'metadata', force: false, expectedRevision: 1 },
+            ]);
+            // S2 data and revision baseline must remain completely untouched.
+            expect(payloadRevisions.get('target-chat')).toBe(2);
+            expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('server-s2-v2');
+            expect(transport.getActiveChatRevision(targetA)).toBe(2);
+
+            // Subsequent S2 save commits cleanly with expectedRevision=2 -> 3.
+            main.chat[0].mes = 's2-valid-v3';
+            if (kind === 'character') {
+                await main.saveChat();
+            } else {
+                await groupChats.saveGroupChat('review-group', false);
+            }
+            expect(commitBegins.at(-1)).toEqual({
+                fileName: 'target-chat',
+                kind: 'payload',
+                force: false,
+                expectedRevision: 2,
+            });
+            expect(payloadRevisions.get('target-chat')).toBe(3);
+            expect(transport.getActiveChatRevision(targetA)).toBe(3);
+
+            // Part 2: Enqueue S2 (A@3) saves while queue is blocked, switch to chat B (later-chat@10), then release.
+            const blocker2 = main.enqueueChatSave(() => queueGate2.promise, { trackFailure: false });
+            main.chat[0].mes = 's2-before-switch';
+            const saveBeforeSwitch = kind === 'character'
+                ? main.saveChat()
+                : groupChats.saveGroupChat('review-group', false);
+            main.chat_metadata.variables = { fromS2BeforeSwitch: 'ok' };
+            const metaBeforeSwitch = main.saveMetadata();
+
+            if (kind === 'character') {
+                main.characters[0].chat = 'later-chat';
+                await main.getChat();
+            } else {
+                groupChats.groups[0].chat_id = 'later-chat';
+                await groupChats.getGroupChat('review-group', false);
+            }
+            expect(main.chat[0].mes).toBe('later-chat');
+            expect(transport.getActiveChatRevision(targetB)).toBe(10);
+            expect(transport.getActiveChatRevision(targetA)).toBeUndefined();
+
+            queueGate2.resolve();
+            await blocker2;
+            await saveBeforeSwitch;
+            await metaBeforeSwitch;
+
+            // Queued S2 saves must chain S2's own revisions (3 -> 4 -> 5), never downgrade to undefined, and never pollute B.
+            expect(commitBegins.slice(-2)).toEqual([
+                { fileName: 'target-chat', kind: 'payload', force: false, expectedRevision: 3 },
+                { fileName: 'target-chat', kind: 'metadata', force: false, expectedRevision: 4 },
+            ]);
+            expect(payloadRevisions.get('target-chat')).toBe(5);
+            expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('s2-before-switch');
+            expect(readHeader('target-chat').chat_metadata.variables.fromS2BeforeSwitch).toBe('ok');
+
+            // Chat B must remain completely untouched at revision 10 and save cleanly against 10 -> 11.
+            expect(payloadRevisions.get('later-chat')).toBe(10);
+            expect(JSON.parse(payloads.get('later-chat').split('\n')[1]).mes).toBe('later-chat');
+            expect(transport.getActiveChatRevision(targetB)).toBe(10);
+            expect(transport.getActiveChatRevision(targetA)).toBeUndefined();
+
+            main.chat[0].mes = 'later-chat-v11';
+            if (kind === 'character') {
+                await main.saveChat();
+            } else {
+                await groupChats.saveGroupChat('review-group', false);
+            }
+            expect(commitBegins.at(-1)).toEqual({
+                fileName: 'later-chat',
+                kind: 'payload',
+                force: false,
+                expectedRevision: 10,
+            });
+            expect(payloadRevisions.get('later-chat')).toBe(11);
+            expect(transport.getActiveChatRevision(targetB)).toBe(11);
+        } finally {
+            queueGate1.resolve();
+            queueGate2.resolve();
+            Popup.show.confirm = originalConfirm;
+        }
+    });
+}
+
+test('integrity overwrite prompt aborts recovery if the active chat session changed while waiting', async () => {
+    await reset('character');
+    payloadRevisions.set('target-chat', 1);
+    payloadRevisions.set('later-chat', 2);
+    await openExplicit('target-chat');
+
+    // Simulate an external replacement changing the disk integrity token of target-chat.
+    const serverReplaced = [
+        { user_name: 'User', character_name: 'Review', chat_metadata: { integrity: 'server-other-integrity' } },
+        { name: 'User', is_user: true, is_system: false, mes: 'server-intact', send_date: '2026-01-01T12:00:00Z', extra: {} },
+    ].map(entry => JSON.stringify(entry)).join('\n');
+    payloads.set('target-chat', serverReplaced);
+
+    const { Popup } = await load('scripts/popup.js');
+    const originalInput = Popup.show.input;
+    const promptEntered = Promise.withResolvers();
+    const releasePrompt = Promise.withResolvers();
+    Popup.show.input = async () => {
+        promptEntered.resolve();
+        return await releasePrompt.promise;
+    };
+
+    try {
+        main.chat[0].mes = 'stale-overwrite-attempt';
+        const savePromise = main.saveChat();
+        await promptEntered.promise;
+
+        // Switch to another chat while the integrity confirmation dialog is still open.
+        main.characters[0].chat = 'later-chat';
+        await main.getChat();
+        expect(main.chat[0].mes).toBe('later-chat');
+
+        // Confirming the stale dialog must abort without calling force recover() against target-chat.
+        releasePrompt.resolve('OVERWRITE');
+        await expect(savePromise).rejects.toSatisfy(error => error?.code === 'integrity');
+
+        expect(commitBegins.filter(entry => entry.fileName === 'target-chat' && entry.force)).toEqual([]);
+        expect(JSON.parse(payloads.get('target-chat').split('\n')[1]).mes).toBe('server-intact');
+        expect(payloadRevisions.get('target-chat')).toBe(1);
+    } finally {
+        releasePrompt.resolve(null);
+        Popup.show.input = originalInput;
+    }
+});

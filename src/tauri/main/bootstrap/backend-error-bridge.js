@@ -8,6 +8,18 @@ const BACKEND_ERROR_QUEUE_KEY = '__TAURITAVERN_BACKEND_ERROR_QUEUE__';
 const BACKEND_ERROR_READY_KEY = '__TAURITAVERN_BACKEND_ERROR_CONSUMER_READY__';
 const MAX_BACKEND_ERROR_QUEUE_SIZE = 50;
 
+/**
+ * @typedef {{ message: string }} BackendErrorPayload
+ * @typedef {Window & {
+ *   __TAURITAVERN_BACKEND_ERROR_QUEUE__?: BackendErrorPayload[];
+ *   __TAURITAVERN_BACKEND_ERROR_CONSUMER_READY__?: boolean;
+ * }} BackendErrorWindow
+ */
+
+/**
+ * @param {unknown} payload
+ * @returns {BackendErrorPayload | null}
+ */
 function normalizeBackendErrorPayload(payload) {
     if (typeof payload === 'string') {
         const message = payload.trim();
@@ -18,33 +30,39 @@ function normalizeBackendErrorPayload(payload) {
         return null;
     }
 
-    const message = typeof payload.message === 'string' ? payload.message.trim() : '';
+    const message = 'message' in payload && typeof payload.message === 'string'
+        ? payload.message.trim()
+        : '';
     return message ? { message } : null;
 }
 
+/**
+ * @param {unknown} payload
+ */
 function publishBackendError(payload) {
     const normalized = normalizeBackendErrorPayload(payload);
     if (!normalized) {
         return;
     }
 
-    if (window[BACKEND_ERROR_READY_KEY]) {
+    const targetWindow = /** @type {BackendErrorWindow} */ (window);
+    if (targetWindow[BACKEND_ERROR_READY_KEY]) {
         window.dispatchEvent(new CustomEvent(FRONTEND_BACKEND_ERROR_EVENT, { detail: normalized }));
         return;
     }
 
-    const queuedErrors = Array.isArray(window[BACKEND_ERROR_QUEUE_KEY])
-        ? window[BACKEND_ERROR_QUEUE_KEY]
+    const queuedErrors = Array.isArray(targetWindow[BACKEND_ERROR_QUEUE_KEY])
+        ? targetWindow[BACKEND_ERROR_QUEUE_KEY]
         : [];
     queuedErrors.push(normalized);
     if (queuedErrors.length > MAX_BACKEND_ERROR_QUEUE_SIZE) {
         queuedErrors.splice(0, queuedErrors.length - MAX_BACKEND_ERROR_QUEUE_SIZE);
     }
-    window[BACKEND_ERROR_QUEUE_KEY] = queuedErrors;
+    targetWindow[BACKEND_ERROR_QUEUE_KEY] = queuedErrors;
 }
 
 export async function installBackendErrorBridge() {
-    await listen(TAURI_BACKEND_ERROR_EVENT, (event) => {
+    await listen(TAURI_BACKEND_ERROR_EVENT, (/** @type {{ payload?: unknown } | null | undefined} */ event) => {
         publishBackendError(event?.payload);
     });
 

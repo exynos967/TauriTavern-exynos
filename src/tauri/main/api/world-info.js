@@ -8,19 +8,21 @@ import {
 } from '../services/world-info/activation-feed.js';
 
 /**
- * @param {any} ref
+ * @param {unknown} ref
+ * @returns {TauriTavernWorldInfoEntryRef}
  */
 function normalizeWorldInfoEntryRef(ref) {
     if (!ref || typeof ref !== 'object') {
         throw new Error('WorldInfo entry ref must be an object');
     }
 
-    const world = typeof ref.world === 'string' ? ref.world : '';
+    const record = /** @type {{ world?: unknown; uid?: unknown }} */ (ref);
+    const world = typeof record.world === 'string' ? record.world : '';
     if (world === '') {
         throw new Error('world is required');
     }
 
-    const rawUid = ref.uid;
+    const rawUid = record.uid;
     if (rawUid === null || rawUid === undefined) {
         throw new Error('uid is required');
     }
@@ -33,6 +35,7 @@ function normalizeWorldInfoEntryRef(ref) {
     return { world, uid };
 }
 
+/** @returns {Omit<TauriTavernWorldInfoApi, 'engine'>} */
 function createWorldInfoApi() {
     installWorldInfoActivationFeed();
 
@@ -41,7 +44,10 @@ function createWorldInfoApi() {
             return getLastWorldInfoActivation();
         },
         async subscribeActivations(handler) {
-            return subscribeWorldInfoActivations(handler);
+            const unsubscribe = subscribeWorldInfoActivations(handler);
+            return () => {
+                unsubscribe();
+            };
         },
         async openEntry(ref) {
             const normalized = normalizeWorldInfoEntryRef(ref);
@@ -52,12 +58,20 @@ function createWorldInfoApi() {
     };
 }
 
-/** @param {TauriTavernHostApi} api */
+/**
+ * @param {TauriTavernHostApi} api
+ * @param {Pick<import('../context/types.js').TauriMainContext, 'safeInvoke'>} context
+ */
 export function installWorldInfoApi(api, context) {
     api.worldInfo = { ...createWorldInfoApi(), engine: createWorldInfoEngineApi(context) };
 }
 
+/**
+ * @param {Pick<import('../context/types.js').TauriMainContext, 'safeInvoke'>} context
+ * @returns {TauriTavernWorldInfoApi['engine']}
+ */
 function createWorldInfoEngineApi(context) {
+    /** @param {string} action @param {Record<string, unknown>} [fields] */
     const request = (action, fields = {}) => context.safeInvoke('world_info_engine_handle', { request: { action, ...fields } });
     return {
         listBooks: () => request('list_books'),

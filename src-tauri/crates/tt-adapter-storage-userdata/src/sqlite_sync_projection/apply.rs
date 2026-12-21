@@ -2,9 +2,13 @@ use tt_adapter_storage_core::sqlite::migration::{
     import_chat_backup_bytes_in_tx, parse_chat_jsonl_records, sha256_hex, upsert_parsed_chat_in_tx,
 };
 use tt_adapter_storage_core::sqlite::rusqlite::{Transaction, params};
-use tt_adapter_storage_core::sqlite::{exec, map_sqlite_error};
+use tt_adapter_storage_core::sqlite::{
+    PRESETS_REVISION_WATERMARK_KEY, exec, map_sqlite_error, next_monotonic_revision_in_tx,
+    query_optional, raise_revision_watermark_in_tx,
+};
 use tt_adapter_storage_core::{preset_type_db_key, validate_preset_name};
 use tt_domain::errors::DomainError;
+use tt_domain::models::preset::PresetType;
 
 use super::agent::{
     apply_agent_chat_state_version_delete_in_tx, apply_agent_chat_state_version_upsert_in_tx,
@@ -19,6 +23,40 @@ use super::world_info::{
     apply_world_info_delete_in_tx, apply_world_info_l1_overlay_delete_in_tx,
     apply_world_info_l1_overlay_upsert_in_tx, apply_world_info_upsert_in_tx,
 };
+
+fn preset_db_keys_for_type(preset_type: &PresetType) -> Vec<&'static str> {
+    let canonical = preset_type_db_key(preset_type);
+    let api_id = preset_type.to_api_id();
+    let mut keys = vec![canonical];
+    if api_id != canonical {
+        keys.push(api_id);
+    }
+    if matches!(preset_type, PresetType::Kobold) {
+        keys.push("koboldhorde");
+    }
+    keys
+}
+
+fn max_preset_revision_in_tx(
+    tx: &Transaction<'_>,
+    type_keys: &[&str],
+    name: &str,
+    context: &str,
+) -> Result<Option<i64>, DomainError> {
+    let mut max_revision: Option<i64> = None;
+    for &key in type_keys {
+        if let Some(revision) = query_optional(
+            tx,
+            "SELECT revision FROM presets WHERE preset_type = ?1 AND name = ?2",
+            params![key, name],
+            |row| row.get::<_, i64>(0),
+            context,
+        )? {
+            max_revision = Some(max_revision.map_or(revision, |curr| curr.max(revision)));
+        }
+    }
+    Ok(max_revision)
+}
 
 pub(super) fn apply_upsert_in_tx(
     tx: &Transaction<'_>,
@@ -123,17 +161,39 @@ pub(super) fn apply_upsert_in_tx(
             }
             let digest = sha256_hex(raw.as_bytes());
             let type_key = preset_type_db_key(&preset_type);
+            let all_keys = preset_db_keys_for_type(&preset_type);
+            let max_existing = max_preset_revision_in_tx(
+                tx,
+                &all_keys,
+                name,
+                "Read existing sync preset revision",
+            )?;
+            let next_revision = next_monotonic_revision_in_tx(
+                tx,
+                PRESETS_REVISION_WATERMARK_KEY,
+                max_existing.unwrap_or(0),
+            )?;
+            for &legacy_key in &all_keys {
+                if legacy_key != type_key {
+                    exec(
+                        tx,
+                        "DELETE FROM presets WHERE preset_type = ?1 AND name = ?2",
+                        params![legacy_key, name],
+                        "Delete legacy preset alias before canonical sync upsert",
+                    )?;
+                }
+            }
             exec(
                 tx,
                 "INSERT INTO presets
                     (preset_type, name, raw_json, sha256, revision, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(preset_type, name) DO UPDATE SET
                     raw_json = excluded.raw_json,
                     sha256 = excluded.sha256,
-                    revision = presets.revision + 1,
+                    revision = excluded.revision,
                     updated_at_ms = excluded.updated_at_ms",
-                params![type_key, name, raw, digest, mtime_ms],
+                params![type_key, name, raw, digest, next_revision, mtime_ms],
                 "Apply sync preset",
             )?;
         }
@@ -314,13 +374,23 @@ pub(super) fn apply_delete_in_tx(
         }
         SyncTarget::Preset { preset_type, name } => {
             let name = validate_preset_name(name)?;
-            let type_key = preset_type_db_key(&preset_type);
-            exec(
+            let all_keys = preset_db_keys_for_type(&preset_type);
+            if let Some(max_revision) = max_preset_revision_in_tx(
                 tx,
-                "DELETE FROM presets WHERE preset_type = ?1 AND name = ?2",
-                params![type_key, name],
-                "Delete sync preset",
-            )?;
+                &all_keys,
+                name,
+                "Read sync preset revision before delete",
+            )? {
+                raise_revision_watermark_in_tx(tx, PRESETS_REVISION_WATERMARK_KEY, max_revision)?;
+            }
+            for &key in &all_keys {
+                exec(
+                    tx,
+                    "DELETE FROM presets WHERE preset_type = ?1 AND name = ?2",
+                    params![key, name],
+                    "Delete sync preset",
+                )?;
+            }
         }
         SyncTarget::NamedJson(table, key) => {
             exec(

@@ -2,11 +2,12 @@ use crate::presentation::commands::chunk_body::{chunk_bytes_from_request, commit
 use crate::presentation::errors::CommandError;
 use tt_application::dto::chat_history_dto::CurrentCommitReason;
 use tt_application::dto::settings_dto::UserSettingsSaveResultDto;
+use tt_application::dto::world_info_dto::WorldInfoCommitResultDto;
 use tt_application::services::chat_commit_service::ChatCommitService;
 use tt_application::services::extension_store_service::ExtensionStoreService;
 use tt_application::services::settings_service::SettingsService;
 use tt_application::services::world_info_service::WorldInfoService;
-use tt_contracts::chat::ChatVariableProjection;
+use tt_contracts::chat::ChatCommitResult;
 
 /// Shared presentation-layer adapter unifying the append/finish/abort phase of
 /// chunked byte commits across ExtensionStore, WorldInfo, Settings, and Chat.
@@ -91,7 +92,7 @@ impl ChunkedCommitService for ExtensionStoreService {
 
 impl ChunkedCommitService for WorldInfoService {
     type FinishInput = ();
-    type FinishOutput = ();
+    type FinishOutput = WorldInfoCommitResultDto;
 
     async fn append_chunk(
         &self,
@@ -109,8 +110,8 @@ impl ChunkedCommitService for WorldInfoService {
         session_id: &str,
         expected_size: u64,
         _input: (),
-    ) -> Result<(), CommandError> {
-        self.finish_commit(session_id, expected_size)
+    ) -> Result<WorldInfoCommitResultDto, CommandError> {
+        self.finish_commit_with_revision(session_id, expected_size)
             .await
             .map_err(Into::into)
     }
@@ -153,7 +154,7 @@ impl ChunkedCommitService for SettingsService {
 
 impl ChunkedCommitService for ChatCommitService {
     type FinishInput = CurrentCommitReason;
-    type FinishOutput = Option<ChatVariableProjection>;
+    type FinishOutput = ChatCommitResult;
 
     async fn append_chunk(
         &self,
@@ -171,8 +172,8 @@ impl ChunkedCommitService for ChatCommitService {
         session_id: &str,
         expected_size: u64,
         commit_reason: CurrentCommitReason,
-    ) -> Result<Option<ChatVariableProjection>, CommandError> {
-        self.finish(session_id, expected_size, commit_reason)
+    ) -> Result<ChatCommitResult, CommandError> {
+        self.finish_with_revision(session_id, expected_size, commit_reason)
             .await
             .map_err(Into::into)
     }

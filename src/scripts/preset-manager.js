@@ -42,6 +42,15 @@ import {
     retargetPresetSkillsAfterRename,
 } from './tauritavern/agent/profile-preset-sync.js';
 import { download, ensurePlainObject, equalsIgnoreCaseAndAccents, getSanitizedFilename, parseJsonFile, waitUntilCondition } from './utils.js';
+import {
+    captureSinglePresetRevision,
+    deletePresetRevision,
+    extractPresetFromSettingsSnapshot,
+    getPresetRevision,
+    isPresetConflictError,
+    savePresetWithOptimisticLock,
+} from './util/preset-revision-store.js';
+import { promptPresetConflictResolution } from './preset-conflict-prompt.js';
 import { ensureDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
 const presetManagers = {};
@@ -530,7 +539,14 @@ class PresetManager {
             return;
         }
 
-        await this.savePreset(name, null, option);
+        try {
+            await this.savePreset(name, null, option);
+        } catch (error) {
+            if (isPresetConflictError(error)) {
+                return;
+            }
+            throw error;
+        }
 
         const successToast = !this.isAdvancedFormatting() ? t`Preset updated` : t`Template updated`;
         toastr.success(successToast);
@@ -549,10 +565,82 @@ class PresetManager {
             return;
         }
 
-        await this.savePreset(name);
+        try {
+            await this.savePreset(name);
+        } catch (error) {
+            if (isPresetConflictError(error)) {
+                return;
+            }
+            throw error;
+        }
 
         const successToast = !this.isAdvancedFormatting() ? t`Preset saved` : t`Template saved`;
         toastr.success(successToast);
+    }
+
+    /**
+     * Returns the last known authoritative server revision for a preset in this manager.
+     * @param {string} name Preset name
+     * @returns {number | undefined}
+     */
+    getTrackedPresetRevision(name) {
+        return getPresetRevision(this.apiId, name);
+    }
+
+    /**
+     * Checks whether a preset currently exists in this manager's local list.
+     * @param {string} name Preset name
+     * @returns {boolean}
+     */
+    hasPresetLocally(name) {
+        const { preset_names } = this.getPresetList();
+        return this.isKeyedApi()
+            ? Array.isArray(preset_names) && preset_names.includes(name)
+            : Boolean(preset_names && Object.prototype.hasOwnProperty.call(preset_names, name));
+    }
+
+    /**
+     * Fetches the latest settings snapshot from the host, applies the authoritative
+     * preset body locally, and updates only this preset's tracked revision baseline
+     * without touching any other preset's revision.
+     * @param {string} name Preset name
+     * @returns {Promise<void>}
+     */
+    async reloadLatestPresetFromServer(name) {
+        const response = await fetch('/api/settings/get', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({}),
+            cache: 'no-cache',
+        });
+        if (!response.ok) {
+            throw new Error(t`Failed to reload latest preset from server`);
+        }
+        const snapshot = await response.json();
+
+        const extracted = extractPresetFromSettingsSnapshot(snapshot, this.apiId, name);
+        if (extracted.found && extracted.preset) {
+            this.updateList(name, extracted.preset);
+            const optionValue = this.findPreset(name);
+            if (optionValue !== undefined) {
+                await this.selectPreset(optionValue);
+            }
+            captureSinglePresetRevision(this.apiId, name, snapshot?.preset_revisions);
+            toastr.info(
+                !this.isAdvancedFormatting()
+                    ? t`Reloaded the latest version of preset "${name}" from server.`
+                    : t`Reloaded the latest version of template "${name}" from server.`,
+                !this.isAdvancedFormatting() ? t`Preset reloaded` : t`Template reloaded`,
+            );
+            return;
+        }
+
+        deletePresetRevision(this.apiId, name);
+        toastr.warning(
+            !this.isAdvancedFormatting()
+                ? t`Preset "${name}" no longer exists on the server.`
+                : t`Template "${name}" no longer exists on the server.`,
+        );
     }
 
     /**
@@ -561,28 +649,58 @@ class PresetManager {
      * @param {object} [settings] Settings to save as the preset. If not provided, uses the current preset settings.
      * @param {object} [options] Options for saving the preset
      * @param {boolean} [options.skipUpdate=false] If true, skips updating the preset list after saving.
+     * @param {boolean} [options.force=false] If true, explicitly skips optimistic-locking CAS check.
+     * @param {number} [options.expectedRevision] Explicit expected revision override.
+     * @param {boolean} [options.allowConflictPrompt=true] If false, throws `PresetConflictError` without prompting.
      */
-    async savePreset(name, settings, { skipUpdate = false } = {}) {
+    async savePreset(name, settings, { skipUpdate = false, force = false, expectedRevision, allowConflictPrompt = true } = {}) {
         if (this.apiId === 'instruct' && settings) {
             await checkForSystemPromptInInstructTemplate(name, settings);
         }
 
         const preset = settings ?? this.getPresetSettings(name);
+        const existsLocally = this.hasPresetLocally(name);
+        const isTemplate = this.isAdvancedFormatting();
 
-        const response = await fetch('/api/presets/save', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ preset, name, apiId: this.apiId }),
-        });
-
-        if (!response.ok) {
+        let saved;
+        try {
+            saved = await savePresetWithOptimisticLock({
+                apiId: this.apiId,
+                name,
+                preset,
+                existsLocally,
+                force,
+                expectedRevision,
+                allowConflictPrompt,
+                headers: getRequestHeaders(),
+                onConflict: () => promptPresetConflictResolution({ name, isTemplate }),
+                reloadLatest: () => this.reloadLatestPresetFromServer(name),
+            });
+        } catch (error) {
+            if (isPresetConflictError(error)) {
+                if (error.resolution === 'cancelled') {
+                    toastr.warning(
+                        isTemplate
+                            ? t`Template "${name}" was modified elsewhere. Save cancelled to prevent overwriting.`
+                            : t`Preset "${name}" was modified elsewhere. Save cancelled to prevent overwriting.`,
+                        isTemplate ? t`Template conflict` : t`Preset conflict`,
+                    );
+                } else if (error.resolution === 'unresolved') {
+                    toastr.error(
+                        isTemplate
+                            ? t`Template "${name}" was modified elsewhere. Reload to get the latest version before saving.`
+                            : t`Preset "${name}" was modified elsewhere. Reload to get the latest version before saving.`,
+                        isTemplate ? t`Template conflict` : t`Preset conflict`,
+                    );
+                }
+                throw error;
+            }
             toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Preset could not be saved`);
-            console.error('Preset could not be saved', response);
-            throw new Error('Preset could not be saved');
+            console.error('Preset could not be saved', error);
+            throw new Error('Preset could not be saved', { cause: error });
         }
 
-        const data = await response.json();
-        name = data.name;
+        name = saved.data.name;
 
         if (skipUpdate) {
             console.debug(`Preset ${name} saved, but not updating the list`);
@@ -615,6 +733,9 @@ class PresetManager {
             });
             await this.deletePreset(oldName);
         } catch (error) {
+            if (isPresetConflictError(error)) {
+                throw error;
+            }
             toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Preset could not be renamed`);
             console.error('Preset could not be renamed', error);
             throw new Error('Preset could not be renamed');
@@ -913,6 +1034,10 @@ class PresetManager {
             body: JSON.stringify({ name: nameToDelete, apiId: this.apiId }),
         });
 
+        if (response.ok) {
+            deletePresetRevision(this.apiId, nameToDelete);
+        }
+
         return response.ok;
     }
 
@@ -1162,7 +1287,14 @@ export async function initPresetManager() {
 
         await eventSource.emit(event_types.PRESET_RENAMED_BEFORE, { apiId: apiId, oldName: oldName, newName: newName });
         const extensions = presetManager.readPresetExtensionField({ name: oldName, path: '' });
-        await presetManager.renamePreset(newName);
+        try {
+            await presetManager.renamePreset(newName);
+        } catch (error) {
+            if (isPresetConflictError(error)) {
+                return;
+            }
+            throw error;
+        }
         await presetManager.writePresetExtensionField({ name: newName, path: '', value: extensions });
         await eventSource.emit(event_types.PRESET_RENAMED, { apiId: apiId, oldName: oldName, newName: newName });
 
@@ -1225,7 +1357,15 @@ export async function initPresetManager() {
         const name = data?.name ?? fileName;
         data.name = name;
 
-        await presetManager.savePreset(name, data);
+        try {
+            await presetManager.savePreset(name, data);
+        } catch (error) {
+            e.target.value = null;
+            if (isPresetConflictError(error)) {
+                return;
+            }
+            throw error;
+        }
         const successToast = !presetManager.isAdvancedFormatting() ? t`Preset imported` : t`Template imported`;
         toastr.success(successToast);
         try {
@@ -1311,7 +1451,14 @@ export async function initPresetManager() {
             }
 
             await presetManager.deletePreset();
-            await presetManager.savePreset(name, data.preset);
+            try {
+                await presetManager.savePreset(name, data.preset);
+            } catch (error) {
+                if (isPresetConflictError(error)) {
+                    return;
+                }
+                throw error;
+            }
             const option = presetManager.findPreset(name);
             await presetManager.selectPreset(option);
             const successToast = !presetManager.isAdvancedFormatting() ? t`Default preset restored` : t`Default template restored`;

@@ -24,6 +24,10 @@ pub const LIBRARY_DB_RELATIVE_PATH: &str = "_tauritavern/library.db";
 /// or double failure between disk write and SQLite commit can NEVER activate stale script
 /// approvals on a replaced character card (P1-R7-10).
 pub const CHARACTER_REPLACE_QUARANTINE_PREFIX: &str = "character_replace_in_progress:";
+/// Monotonic revision watermark key in `schema_meta` for `world_books`.
+pub const WORLD_BOOKS_REVISION_WATERMARK_KEY: &str = "world_books_revision_watermark";
+/// Monotonic revision watermark key in `schema_meta` for `presets`.
+pub const PRESETS_REVISION_WATERMARK_KEY: &str = "presets_revision_watermark";
 
 pub fn character_replace_quarantine_key(stem: &str) -> String {
     format!("{CHARACTER_REPLACE_QUARANTINE_PREFIX}{}", stem.trim())
@@ -104,6 +108,69 @@ pub fn set_meta_in_tx(
         context,
     )?;
     Ok(())
+}
+
+fn read_revision_watermark_in_tx(
+    tx: &Transaction<'_>,
+    watermark_key: &str,
+) -> Result<i64, DomainError> {
+    let raw = read_meta_on_conn(tx, watermark_key)?;
+    match raw {
+        None => Ok(0),
+        Some(value) => value
+            .trim()
+            .parse::<i64>()
+            .map(|v| v.max(0))
+            .map_err(|error| {
+                DomainError::InvalidData(format!(
+                    "Corrupt monotonic revision watermark `{watermark_key}` = `{value}`: {error}"
+                ))
+            }),
+    }
+}
+
+/// Reads a monotonic revision watermark stored in `schema_meta`, advances it strictly
+/// past both the stored watermark and `current_revision` inside the caller's active
+/// `IMMEDIATE` write transaction, persists the new watermark, and returns it.
+///
+/// Prevents delete-and-recreate ABA revision reuse without altering table schemas.
+pub fn next_monotonic_revision_in_tx(
+    tx: &Transaction<'_>,
+    watermark_key: &str,
+    current_revision: i64,
+) -> Result<i64, DomainError> {
+    let watermark = read_revision_watermark_in_tx(tx, watermark_key)?;
+    let next = watermark.max(current_revision.max(0)).saturating_add(1);
+    set_meta_in_tx(
+        tx,
+        watermark_key,
+        &next.to_string(),
+        "Persist monotonic revision watermark",
+    )?;
+    Ok(next)
+}
+
+/// Ensures the stored monotonic revision watermark in `schema_meta` is at least
+/// `floor_revision` inside the caller's active `IMMEDIATE` write transaction.
+///
+/// Called on delete paths so rows created before the watermark existed can never have
+/// their historical revision reused after deletion and same-name recreation.
+pub fn raise_revision_watermark_in_tx(
+    tx: &Transaction<'_>,
+    watermark_key: &str,
+    floor_revision: i64,
+) -> Result<i64, DomainError> {
+    let watermark = read_revision_watermark_in_tx(tx, watermark_key)?;
+    let next = watermark.max(floor_revision.max(0));
+    if next > watermark {
+        set_meta_in_tx(
+            tx,
+            watermark_key,
+            &next.to_string(),
+            "Raise monotonic revision watermark",
+        )?;
+    }
+    Ok(next)
 }
 
 pub fn mark_migration_completed_in_tx(tx: &Transaction<'_>) -> Result<(), DomainError> {

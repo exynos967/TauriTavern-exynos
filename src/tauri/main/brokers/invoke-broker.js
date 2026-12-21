@@ -254,7 +254,9 @@ export function createInvokeBroker({ transport, policies = {}, now = () => Date.
                     return result;
                 })
                 .finally(() => {
-                    state.inFlight.delete(key);
+                    if (state.inFlight.get(key) === promise) {
+                        state.inFlight.delete(key);
+                    }
                 });
 
             state.inFlight.set(key, promise);
@@ -268,14 +270,26 @@ export function createInvokeBroker({ transport, policies = {}, now = () => Date.
         return transportWithStats(normalizedCommand, args);
     };
 
-    const invalidate = (command, args = {}) => {
+    const invalidate = (command, args) => {
         const normalizedCommand = normalizeCommand(command);
         const policy = getPolicy(normalizedCommand);
         if (!policy || policy.kind !== 'dedupe') {
             return;
         }
         const state = getState(normalizedCommand, policy);
+        if (args === undefined) {
+            const key = state.keyFn(undefined);
+            if (key === null || key === undefined) {
+                state.invalidateAll();
+                return;
+            }
+            state.invalidate(key);
+            return;
+        }
         const key = state.keyFn(args);
+        if (key === null || key === undefined) {
+            return;
+        }
         state.invalidate(key);
     };
 

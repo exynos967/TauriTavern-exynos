@@ -6,6 +6,18 @@ import { createRouteRegistry } from '../src/tauri/main/router.js';
 import { readRequestBody, jsonResponse } from '../src/tauri/main/http-utils.js';
 import { registerWorldInfoRoutes } from '../src/tauri/main/routes/worldinfo-routes.js';
 import { createInvokeService } from '../src/tauri/main/services/invokes/invoke-service.js';
+import {
+    commitWorldInfoText,
+    deleteWorldInfoByName,
+    readWorldInfoDocument,
+    readWorldInfoDocumentWithRevision,
+} from '../src/tauri/main/services/world-info/world-info-ipc.js';
+import {
+    clearTrackedWorldInfoRevision,
+    getTrackedWorldInfoRevision,
+    recordWorldInfoRevision,
+} from '../src/scripts/tauri/world-info/revision.js';
+import { commandErrorStatus } from '../src/scripts/util/command-error-utils.js';
 
 test.beforeEach(t => t.after(installHostIdentity()));
 
@@ -43,4 +55,312 @@ test('world info routes carry JSON text unchanged in both directions', async () 
     const saved = await router.handle({ method: 'POST', path: '/api/worldinfo/edit', body });
     assert.equal(saved.status, 200);
     assert.equal(Buffer.concat(frames).toString(), request);
+});
+
+test('A-01: world info atomic snapshot read eliminates TOCTOU and stale commit returns 409', async () => {
+    const bookName = 'GuardedLore';
+    clearTrackedWorldInfoRevision(bookName);
+    const encoder = new TextEncoder();
+    let currentRevision = 3;
+    let currentDocument = '{"entries":{"0":{"uid":0,"content":"v3 snapshot"}}}';
+    let nextRid = 1;
+    const readers = new Map();
+    const seenExpected = [];
+    let readChunks = 0;
+
+    const invoke = async (command, args, options) => {
+        switch (command) {
+            case 'open_world_info_json': {
+                assert.equal(args?.dto?.name, bookName);
+                const rid = nextRid++;
+                // Atomic SQLite read snapshot freezes bytes and revision together.
+                readers.set(rid, {
+                    bytes: encoder.encode(currentDocument),
+                    offset: 0,
+                });
+                return { readerId: rid, revision: currentRevision };
+            }
+            case 'read_bytes': {
+                const state = readers.get(args.rid);
+                assert.ok(state, 'reader must exist');
+                readChunks += 1;
+                // Interleave an external concurrent write mid-stream after the first chunk!
+                if (readChunks === 1 && currentRevision === 3) {
+                    currentRevision = 4;
+                    currentDocument = '{"entries":{"0":{"uid":0,"content":"external v4"}}}';
+                }
+                const chunk = state.bytes.slice(state.offset, state.offset + 17);
+                state.offset += chunk.byteLength;
+                return chunk;
+            }
+            case 'plugin:resources|close': {
+                readers.delete(args.rid);
+                return undefined;
+            }
+            case 'world_info_engine_handle':
+                throw new Error('Must NOT issue secondary world_info_engine_handle:get_book_meta IPC');
+            case 'begin_world_info_commit':
+                seenExpected.push(args?.expectedRevision);
+                return { sessionId: 'wi-occ', maxFrameBytes: 4096 };
+            case 'append_world_info_commit_chunk':
+                return Number(options?.headers?.offset) + args.byteLength;
+            case 'finish_world_info_commit': {
+                const expected = seenExpected.at(-1);
+                if (expected !== currentRevision) {
+                    throw { Conflict: `World book revision conflict: expected ${expected}, current ${currentRevision}` };
+                }
+                currentRevision += 1;
+                return { revision: currentRevision };
+            }
+            case 'abort_world_info_commit':
+                return undefined;
+            default:
+                throw new Error(`Unexpected command ${command}`);
+        }
+    };
+
+    try {
+        // Despite an external mutation bumping server revision to 4 mid-stream,
+        // the atomic snapshot keeps the v3 body paired with revision 3.
+        const snapshot = await readWorldInfoDocumentWithRevision(invoke, bookName);
+        assert.equal(snapshot.document.entries[0].content, 'v3 snapshot');
+        assert.equal(snapshot.revision, 3);
+        assert.equal(getTrackedWorldInfoRevision(bookName), 3);
+        assert.equal(readers.size, 0, 'byte reader must be closed after EOF');
+
+        // Submitting the stale snapshot (expectedRevision=3) against server revision 4 MUST fail with 409.
+        const staleBody = JSON.stringify({ name: bookName, data: snapshot.document });
+        await assert.rejects(
+            () => commitWorldInfoText(invoke, staleBody, {
+                expectedRevision: getTrackedWorldInfoRevision(bookName),
+            }),
+            (error) => commandErrorStatus(error) === 409,
+        );
+
+        // Fresh snapshot picks up revision 4 and commits cleanly to revision 5.
+        const fresh = await readWorldInfoDocument(invoke, bookName);
+        assert.equal(fresh.entries[0].content, 'external v4');
+        assert.equal(getTrackedWorldInfoRevision(bookName), 4);
+        const committed = await commitWorldInfoText(
+            invoke,
+            JSON.stringify({ name: bookName, data: fresh }),
+            { expectedRevision: getTrackedWorldInfoRevision(bookName) },
+        );
+        assert.equal(committed.revision, 5);
+        recordWorldInfoRevision(bookName, committed.revision);
+        assert.equal(getTrackedWorldInfoRevision(bookName), 5);
+        assert.deepEqual(seenExpected, [3, 4]);
+    } finally {
+        clearTrackedWorldInfoRevision(bookName);
+    }
+});
+
+test('world info open handles missing books (revision 0) and legacy numeric readerId responses', async () => {
+    const encoder = new TextEncoder();
+    clearTrackedWorldInfoRevision('MissingBook');
+    clearTrackedWorldInfoRevision('LegacyBook');
+    try {
+        const missing = await readWorldInfoDocumentWithRevision(async (command) => {
+            assert.equal(command, 'open_world_info_json');
+            return null;
+        }, 'MissingBook');
+        assert.deepEqual(missing, { document: { entries: {} }, revision: 0 });
+        assert.equal(getTrackedWorldInfoRevision('MissingBook'), 0);
+
+        recordWorldInfoRevision('LegacyBook', 9);
+        let served = false;
+        let closedRid = null;
+        const legacy = await readWorldInfoDocumentWithRevision(async (command, args) => {
+            switch (command) {
+                case 'open_world_info_json': return 42;
+                case 'read_bytes': {
+                    assert.equal(args.rid, 42);
+                    if (served) return new Uint8Array(0);
+                    served = true;
+                    return encoder.encode('{"entries":{"1":{"uid":1,"content":"legacy"}}}');
+                }
+                case 'plugin:resources|close': {
+                    closedRid = args.rid;
+                    return undefined;
+                }
+                default: throw new Error(`Unexpected command ${command}`);
+            }
+        }, 'LegacyBook');
+        assert.equal(legacy.document.entries[1].content, 'legacy');
+        assert.equal(legacy.revision, undefined);
+        assert.equal(getTrackedWorldInfoRevision('LegacyBook'), undefined);
+        assert.equal(closedRid, 42);
+    } finally {
+        clearTrackedWorldInfoRevision('MissingBook');
+        clearTrackedWorldInfoRevision('LegacyBook');
+    }
+});
+
+test('worldinfo compat routes forward expectedRevision / force and return new revision', async () => {
+    const seenBegins = [];
+    const seenDeletes = [];
+    const frames = [];
+    let currentRevision = 2;
+
+    const service = createInvokeService({
+        policies: {},
+        async invoke(command, args, options) {
+            switch (command) {
+                case 'begin_world_info_commit':
+                    seenBegins.push(args);
+                    return { sessionId: 'wi-route', maxFrameBytes: 4096 };
+                case 'append_world_info_commit_chunk':
+                    frames.push(Buffer.from(args));
+                    return Number(options?.headers?.offset) + args.byteLength;
+                case 'finish_world_info_commit': {
+                    const expected = seenBegins.at(-1)?.expectedRevision;
+                    if (expected !== undefined && expected !== currentRevision) {
+                        throw { Conflict: `revision mismatch: expected ${expected}, current ${currentRevision}` };
+                    }
+                    currentRevision += 1;
+                    return { revision: currentRevision };
+                }
+                case 'abort_world_info_commit':
+                    return undefined;
+                case 'delete_world_info':
+                    seenDeletes.push(args?.dto);
+                    if (args?.dto?.expectedRevision !== undefined && args.dto.expectedRevision !== currentRevision) {
+                        throw { Conflict: `delete revision mismatch` };
+                    }
+                    return undefined;
+                default:
+                    throw new Error(`Unexpected command ${command}`);
+            }
+        },
+    });
+    const router = createRouteRegistry();
+    registerWorldInfoRoutes(router, service, { jsonResponse });
+
+    // 1. Body `expectedRevision` preserves raw JSON text byte-for-byte and returns `{ ok: true, revision }`.
+    const rawBody = '{"name":"Lore","expectedRevision":2,"data":{"z":9007199254740993,"entries":{}}}';
+    const editRes = await router.handle({ method: 'POST', path: '/api/worldinfo/edit', body: rawBody });
+    assert.equal(editRes.status, 200);
+    assert.deepEqual(await editRes.json(), { ok: true, revision: 3 });
+    assert.equal(frames.at(-1).toString(), rawBody);
+    assert.deepEqual(seenBegins.at(-1), { expectedRevision: 2 });
+
+    // 2. Header `x-expected-revision` forwards to commit; stale value propagates 409 Conflict.
+    await assert.rejects(
+        () => router.handle({
+            method: 'POST',
+            path: '/api/worldinfo/edit',
+            body: '{"name":"Lore","data":{"entries":{}}}',
+            headers: { 'X-Expected-Revision': '2' },
+        }),
+        (error) => commandErrorStatus(error) === 409,
+    );
+
+    // 3. `force: true` omits expectedRevision and succeeds unconditionally.
+    const forceRes = await router.handle({
+        method: 'POST',
+        path: '/api/worldinfo/edit',
+        body: '{"name":"Lore","expected_revision":1,"force":true,"data":{"entries":{}}}',
+    });
+    assert.equal(forceRes.status, 200);
+    assert.deepEqual(await forceRes.json(), { ok: true, revision: 4 });
+    assert.equal(seenBegins.at(-1)?.expectedRevision, undefined);
+
+    // 4. Invalid expectedRevision fails fast with 400.
+    const badEdit = await router.handle({
+        method: 'POST',
+        path: '/api/worldinfo/edit',
+        body: '{"name":"Lore","expectedRevision":-1,"data":{"entries":{}}}',
+    });
+    assert.equal(badEdit.status, 400);
+
+    // 5. `/api/worldinfo/delete` forwards expected_revision / force and rejects stale revision with 409.
+    await assert.rejects(
+        () => router.handle({
+            method: 'POST',
+            path: '/api/worldinfo/delete',
+            body: { name: 'Lore', expected_revision: 3 },
+        }),
+        (error) => commandErrorStatus(error) === 409,
+    );
+    const delOk = await router.handle({
+        method: 'POST',
+        path: '/api/worldinfo/delete',
+        body: { name: 'Lore', expectedRevision: 4 },
+    });
+    assert.equal(delOk.status, 200);
+    assert.deepEqual(seenDeletes, [
+        { name: 'Lore', expectedRevision: 3 },
+        { name: 'Lore', expectedRevision: 4 },
+    ]);
+
+    // 6. Helper `deleteWorldInfoByName` forwards expectedRevision directly.
+    await deleteWorldInfoByName(service.safeInvoke, 'Lore', { expectedRevision: 4 });
+    assert.deepEqual(seenDeletes.at(-1), { name: 'Lore', expectedRevision: 4 });
+});
+
+test('readWorldInfoDocumentWithRevision falls back to get_world_info on wrapped Unsupported cause errors and rethrows other errors', async () => {
+    const encoder = new TextEncoder();
+    const bookName = 'WrappedUnsupportedBook';
+    clearTrackedWorldInfoRevision(bookName);
+
+    try {
+        // 1. Direct Error wrapping { Unsupported: ... } in error.cause
+        recordWorldInfoRevision(bookName, 7);
+        const directCalls = [];
+        const directResult = await readWorldInfoDocumentWithRevision(async (command, args) => {
+            directCalls.push({ command, args });
+            if (command === 'open_world_info_json') {
+                throw new Error('open_world_info_json unsupported', {
+                    cause: { Unsupported: 'open_world_info_json is not supported by this host' },
+                });
+            }
+            if (command === 'get_world_info') {
+                return encoder.encode('{"entries":{"0":{"uid":0,"content":"fallback-direct"}}}');
+            }
+            throw new Error(`Unexpected command ${command}`);
+        }, bookName);
+
+        assert.deepEqual(directCalls.map((c) => c.command), ['open_world_info_json', 'get_world_info']);
+        assert.equal(directResult.document.entries[0].content, 'fallback-direct');
+        assert.equal(directResult.revision, undefined);
+        assert.equal(getTrackedWorldInfoRevision(bookName), undefined);
+
+        // 2. End-to-end through real createInvokeService().safeInvoke wrapping raw { Unsupported } into Error.cause
+        recordWorldInfoRevision(bookName, 12);
+        const serviceCalls = [];
+        const service = createInvokeService({
+            policies: {},
+            async invoke(command) {
+                serviceCalls.push(command);
+                if (command === 'open_world_info_json') {
+                    throw { Unsupported: 'Mock host does not implement open_world_info_json' };
+                }
+                if (command === 'get_world_info') {
+                    return encoder.encode('{"entries":{"2":{"uid":2,"content":"fallback-safeInvoke"}}}');
+                }
+                throw new Error(`Unexpected command ${command}`);
+            },
+        });
+        const serviceResult = await readWorldInfoDocumentWithRevision(service.safeInvoke, bookName);
+        assert.deepEqual(serviceCalls, ['open_world_info_json', 'get_world_info']);
+        assert.equal(serviceResult.document.entries[2].content, 'fallback-safeInvoke');
+        assert.equal(serviceResult.revision, undefined);
+        assert.equal(getTrackedWorldInfoRevision(bookName), undefined);
+
+        // 3. Non-Unsupported wrapped error MUST still reject without falling back
+        let fallbackCalled = false;
+        await assert.rejects(
+            () => readWorldInfoDocumentWithRevision(async (command) => {
+                if (command === 'open_world_info_json') {
+                    throw new Error('disk failure', { cause: { InternalServerError: 'sqlite busy' } });
+                }
+                fallbackCalled = true;
+                return encoder.encode('{}');
+            }, bookName),
+            /disk failure/,
+        );
+        assert.equal(fallbackCalled, false);
+    } finally {
+        clearTrackedWorldInfoRevision(bookName);
+    }
 });

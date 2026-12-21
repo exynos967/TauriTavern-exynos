@@ -18,7 +18,7 @@ use crate::chat_jsonl::{parse_header_metadata, parse_record, validate_metadata_i
 use crate::commit_stage::{CommitSessions, PageGeneration};
 use crate::extension_store_json;
 use crate::sqlite::migration::{
-    ParsedChatPayload, parse_chat_jsonl_records, upsert_parsed_chat_in_tx,
+    ParsedChatPayload, parse_chat_jsonl_records, upsert_parsed_chat_with_revision_in_tx,
 };
 use crate::sqlite::{SqliteLibrary, map_sqlite_error, now_epoch_ms, query_optional};
 use tt_contracts::chat::{
@@ -46,7 +46,7 @@ const MAX_QUERY_TOKENS: usize = 64;
 const MAX_BIGRAM_TOKENS_PER_SEGMENT: usize = 32;
 
 const CHAT_SUMMARY_COLS: &str = "owner_key, file_name, byte_size, message_count,
-    last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw";
+    last_message_preview, updated_at_ms, chat_id_hash, chat_metadata_raw, revision";
 const CHAT_MESSAGES_SQL: &str =
     "SELECT raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx ASC";
 
@@ -104,6 +104,7 @@ fn search_result_from_row(
         chat_metadata: raw
             .filter(|_| include_metadata)
             .and_then(|s| RawValue::from_string(s).ok()),
+        revision: Some(r.get(8)?),
     })
 }
 
@@ -141,6 +142,7 @@ fn missing_chat(kind: &str, owner_key: &str, stem: &str) -> DomainError {
 pub(super) struct CommitMeta {
     pub(super) target: ChatTarget,
     pub(super) operation: ChatCommitOperation,
+    pub(super) expected_revision: Option<i64>,
 }
 
 pub struct SqliteChatRepository {
@@ -236,19 +238,19 @@ impl SqliteChatRepository {
         Ok(())
     }
 
-    pub(super) fn build_jsonl_bytes_from_db(
+    pub(super) fn build_jsonl_bytes_with_revision_from_db(
         conn: &Connection,
         kind: &str,
         owner_key: &str,
         stem: &str,
-    ) -> Result<Vec<u8>, DomainError> {
-        let (chat_id, header_raw): (i64, String) = require_chat_row(
+    ) -> Result<(Vec<u8>, i64), DomainError> {
+        let (chat_id, header_raw, revision): (i64, String, i64) = require_chat_row(
             conn,
             kind,
             owner_key,
             stem,
-            "id, header_raw",
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "id, header_raw, revision",
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             "Query chat header",
         )?;
 
@@ -266,7 +268,17 @@ impl SqliteChatRepository {
             ],
         )?;
         bytes.push(b'\n');
-        Ok(bytes)
+        Ok((bytes, revision))
+    }
+
+    pub(super) fn build_jsonl_bytes_from_db(
+        conn: &Connection,
+        kind: &str,
+        owner_key: &str,
+        stem: &str,
+    ) -> Result<Vec<u8>, DomainError> {
+        Self::build_jsonl_bytes_with_revision_from_db(conn, kind, owner_key, stem)
+            .map(|(bytes, _)| bytes)
     }
 
     pub(super) fn upsert_chat_bytes_in_tx(
@@ -277,25 +289,55 @@ impl SqliteChatRepository {
         bytes: &[u8],
         force: bool,
     ) -> Result<i64, DomainError> {
+        Self::upsert_chat_bytes_with_revision_in_tx(tx, kind, owner_key, stem, bytes, force, None)
+            .map(|(chat_id, _)| chat_id)
+    }
+
+    pub(super) fn upsert_chat_bytes_with_revision_in_tx(
+        tx: &Transaction<'_>,
+        kind: &str,
+        owner_key: &str,
+        stem: &str,
+        bytes: &[u8],
+        force: bool,
+        expected_revision: Option<i64>,
+    ) -> Result<(i64, i64), DomainError> {
         let parsed = parse_chat_jsonl_records(bytes)?;
-        let existing_integrity: Option<Option<String>> = tx
+        let existing: Option<(Option<String>, i64)> = tx
             .query_row(
-                "SELECT integrity FROM chats
+                "SELECT integrity, revision FROM chats
                  WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
                 params![kind, owner_key, stem],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(|e| map_sqlite_error("Check existing chat integrity", e))?;
+            .map_err(|e| map_sqlite_error("Check existing chat integrity and revision", e))?;
 
-        if let Some(existing_integrity) = existing_integrity
+        let current_revision = existing.as_ref().map(|(_, rev)| *rev).unwrap_or(0);
+        if let Some(expected) = expected_revision
+            && expected != current_revision
+        {
+            return Err(DomainError::Conflict(format!(
+                "Chat revision conflict for {kind}/{owner_key}/{stem}: expected revision {expected}, current revision {current_revision}"
+            )));
+        }
+
+        if let Some((existing_integrity, _)) = existing
             && !force
         {
             Self::verify_integrity(existing_integrity.as_deref(), parsed.integrity.as_deref())?;
         }
 
         let now = now_epoch_ms();
-        upsert_parsed_chat_in_tx(tx, kind, owner_key, stem, &parsed, now)
+        upsert_parsed_chat_with_revision_in_tx(
+            tx,
+            kind,
+            owner_key,
+            stem,
+            &parsed,
+            now,
+            expected_revision,
+        )
     }
 
     /// O(1) metadata-only update on `chats` header without touching a single row in `chat_messages`.
@@ -306,17 +348,30 @@ impl SqliteChatRepository {
         stem: &str,
         new_metadata_bytes: &[u8],
         namespace: Option<&str>,
-    ) -> Result<(), DomainError> {
-        let (chat_id, header_raw, existing_integrity): (i64, String, Option<String>) =
-            require_chat_row(
-                tx,
-                kind,
-                owner_key,
-                stem,
-                "id, header_raw, integrity",
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                "Read chat header for metadata update",
-            )?;
+        expected_revision: Option<i64>,
+    ) -> Result<i64, DomainError> {
+        let (chat_id, header_raw, existing_integrity, current_revision): (
+            i64,
+            String,
+            Option<String>,
+            i64,
+        ) = require_chat_row(
+            tx,
+            kind,
+            owner_key,
+            stem,
+            "id, header_raw, integrity, revision",
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            "Read chat header for metadata update",
+        )?;
+
+        if let Some(expected) = expected_revision
+            && expected != current_revision
+        {
+            return Err(DomainError::Conflict(format!(
+                "Chat revision conflict for {kind}/{owner_key}/{stem}: expected revision {expected}, current revision {current_revision}"
+            )));
+        }
 
         let mut header_doc = JsonDocument::parse(header_raw.as_bytes())
             .map_err(|e| DomainError::InvalidData(format!("Invalid stored chat header: {e}")))?;
@@ -357,6 +412,7 @@ impl SqliteChatRepository {
 
         let delta = updated_header_str.len() as i64 - header_raw.len() as i64;
         let now = now_epoch_ms();
+        let next_revision = current_revision + 1;
         tx.execute(
             "UPDATE chats
              SET header_raw = ?1,
@@ -364,21 +420,22 @@ impl SqliteChatRepository {
                  integrity = ?3,
                  chat_id_hash = ?4,
                  byte_size = MAX(0, byte_size + ?5),
-                 revision = revision + 1,
-                 updated_at_ms = ?6
-             WHERE id = ?7",
+                 revision = ?6,
+                 updated_at_ms = ?7
+             WHERE id = ?8",
             params![
                 updated_header_str,
                 chat_metadata_raw,
                 new_integrity,
                 new_chat_id_hash,
                 delta,
+                next_revision,
                 now,
                 chat_id,
             ],
         )
         .map_err(|e| map_sqlite_error("Update chat metadata header", e))?;
-        Ok(())
+        Ok(next_revision)
     }
 
     async fn get_chat_summary_internal(

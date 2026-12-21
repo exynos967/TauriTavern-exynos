@@ -20,6 +20,9 @@ test('quick access selection defaults to Sync and the request inspector, and pre
     try {
         assert.deepEqual(getExtensionMenuShortcutIds(), ['sync', 'llm-api-logs']);
 
+        setExtensionMenuShortcutIds(['script-manager', 'sync']);
+        assert.deepEqual(getExtensionMenuShortcutIds(), ['sync', 'script-manager']);
+
         setExtensionMenuShortcutIds([]);
         assert.deepEqual(getExtensionMenuShortcutIds(), []);
 

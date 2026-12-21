@@ -19,6 +19,7 @@ import { createExtensionAssetLoader } from './extensions/runtime/asset-loader.js
 import { getExtensionResourceUrl, isThirdPartyExtension } from './extensions/runtime/resource-paths.js';
 import { ensureJQueryUiLoaded, ensureSelect2Loaded } from '../tauri/main/services/asset-loader/lazy-assets.js';
 import { ensureAllDrawersHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
+import { awaitScopedScriptRuntimeReconcile } from '../tauri/main/services/tavern-helper/host-runtime-gate.js';
 
 export {
     getContext,
@@ -91,6 +92,7 @@ let manifests = {};
 let offlineExtensionsDiscoveryPromise = null;
 let offlineExtensionsPreparationPromise = null;
 let offlineExtensionsDiscoveryGeneration = 0;
+let offlineExtensionsDiscoveryCompleted = false;
 
 /**
  * Default URL for the Extras API.
@@ -379,7 +381,7 @@ export const extension_settings = {
         sort: 'dateAsc',
     },
     code_render: {
-        enabled: false,
+        enabled: true,
         replace_last_message_by_default: false,
     },
 };
@@ -481,9 +483,14 @@ async function discoverExtensions() {
     return response.json();
 }
 
+export function isOfflineExtensionsDiscoveryReady() {
+    return offlineExtensionsDiscoveryCompleted;
+}
+
 export function startOfflineExtensionsDiscovery({ forceRefresh = false } = {}) {
     if (forceRefresh) {
         offlineExtensionsDiscoveryPromise = null;
+        offlineExtensionsDiscoveryCompleted = false;
         offlineExtensionsDiscoveryGeneration += 1;
     }
 
@@ -503,6 +510,7 @@ export function startOfflineExtensionsDiscovery({ forceRefresh = false } = {}) {
         extensionNames = availableExtensions.map(x => x.name);
         extensionTypes = Object.fromEntries(availableExtensions.map(x => [x.name, x.type]));
         manifests = nextManifests;
+        offlineExtensionsDiscoveryCompleted = true;
         return availableExtensions;
     })();
 
@@ -1014,6 +1022,15 @@ async function activateExtensions({ parallelism = 1, includeExtension = () => tr
             }
         }
     };
+
+    const hasPendingThirdParty = extensions.some(
+        ([name]) => (isThirdPartyExtension(name) || isDeferredThirdPartyExtension(name))
+            && !extension_settings.disabledExtensions.includes(name)
+            && !activeExtensions.has(name),
+    );
+    if (hasPendingThirdParty && typeof awaitScopedScriptRuntimeReconcile === 'function') {
+        await awaitScopedScriptRuntimeReconcile({ resetRetries: true });
+    }
 
     let currentGroup = [];
     let currentOrder = null;

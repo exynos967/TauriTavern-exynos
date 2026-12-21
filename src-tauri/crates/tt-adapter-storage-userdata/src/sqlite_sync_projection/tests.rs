@@ -4,13 +4,16 @@ use std::sync::Arc;
 
 use tt_adapter_storage_core::commit_stage::PageGeneration;
 use tt_adapter_storage_core::repositories::SqliteChatRepository;
-use tt_adapter_storage_core::sqlite::SqliteLibrary;
+use tt_adapter_storage_core::sqlite::export::export_user_structured_files;
 use tt_adapter_storage_core::sqlite::migration::sha256_hex;
 use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
+use tt_adapter_storage_core::sqlite::{PRESETS_REVISION_WATERMARK_KEY, SqliteLibrary};
 use tt_adapter_storage_core::{ALL_PRESET_TYPES, preset_type_db_key};
 use tt_domain::errors::DomainError;
+use tt_domain::models::persona::Personas;
 use tt_domain::models::preset::PresetType;
 use tt_domain::models::settings::ChatBackupSettings;
+use tt_domain::models::settings::revision::MAX_VARIABLE_PAYLOAD_BYTES;
 use tt_ports::repositories::chat_commit_repository::{
     ChatCommitOperation, ChatCommitRepository, ChatCommitTarget,
 };
@@ -826,6 +829,67 @@ fn world_info_l1_overlay_round_trips_applies_after_book_and_reverts_on_delete() 
     assert_eq!(pending_left, 0);
 }
 
+fn read_preset_row(
+    lib: &SqliteLibrary,
+    preset_type: &PresetType,
+    name: &str,
+) -> Option<(String, String, i64, i64)> {
+    lib.with_read(|conn| {
+        conn.query_row(
+            "SELECT raw_json, sha256, revision, updated_at_ms
+             FROM presets
+             WHERE preset_type = ?1 AND name = ?2",
+            params![preset_type_db_key(preset_type), name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read preset row", e))
+    })
+    .unwrap()
+}
+
+fn count_presets(lib: &SqliteLibrary) -> i64 {
+    lib.with_read(|conn| {
+        conn.query_row("SELECT COUNT(*) FROM presets", [], |r| r.get(0))
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count presets", e))
+    })
+    .unwrap()
+}
+
+fn read_preset_watermark(lib: &SqliteLibrary) -> Option<i64> {
+    lib.get_meta(PRESETS_REVISION_WATERMARK_KEY)
+        .unwrap()
+        .and_then(|v| v.parse::<i64>().ok())
+}
+
+fn apply_single_upsert(
+    projection: &SqliteSyncProjection,
+    relative_path: &str,
+    bytes: &[u8],
+    modified_ms: u64,
+) -> Result<(), DomainError> {
+    projection.apply_mutations(
+        &[SyncProjectedMutation::Upsert {
+            relative_path: relative_path.to_string(),
+            bytes: bytes.to_vec(),
+            modified_ms,
+        }],
+        true,
+    )
+}
+
+fn apply_single_delete(
+    projection: &SqliteSyncProjection,
+    relative_path: &str,
+) -> Result<(), DomainError> {
+    projection.apply_mutations(
+        &[SyncProjectedMutation::Delete {
+            relative_path: relative_path.to_string(),
+        }],
+        true,
+    )
+}
+
 #[test]
 fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -864,7 +928,7 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
     let unicode_v1 = r#"{"name":"【明月青秋】","temperature":0.6}"#.as_bytes();
     let instruct_v1 = b"{\"name\":\"Alpaca\",\"input_sequence\":\"### Instruction:\"}";
 
-    // 1. Initial upsert inserts rows with revision = 1 and exact sha256.
+    // 1. Initial upsert inserts rows with monotonic revisions and exact sha256.
     projection
         .apply_mutations(
             &[
@@ -888,25 +952,8 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
         )
         .unwrap();
 
-    let read_preset_row = |preset_type: &PresetType,
-                           name: &str|
-     -> Option<(String, String, i64, i64)> {
-        lib.with_read(|conn| {
-            conn.query_row(
-                "SELECT raw_json, sha256, revision, updated_at_ms
-                 FROM presets
-                 WHERE preset_type = ?1 AND name = ?2",
-                params![preset_type_db_key(preset_type), name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read preset row", e))
-        })
-        .unwrap()
-    };
-
     assert_eq!(
-        read_preset_row(&PresetType::OpenAI, "Creative"),
+        read_preset_row(&lib, &PresetType::OpenAI, "Creative"),
         Some((
             String::from_utf8_lossy(openai_v1).into_owned(),
             sha256_hex(openai_v1),
@@ -915,11 +962,11 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
         ))
     );
     assert_eq!(
-        read_preset_row(&PresetType::Instruct, "Alpaca"),
+        read_preset_row(&lib, &PresetType::Instruct, "Alpaca"),
         Some((
             String::from_utf8_lossy(instruct_v1).into_owned(),
             sha256_hex(instruct_v1),
-            1,
+            3,
             11_000,
         ))
     );
@@ -958,56 +1005,35 @@ fn presets_sync_round_trip_selective_filtering_revision_bump_and_delete() {
             .is_empty()
     );
 
-    // 3. Updating existing preset increments revision (1 -> 2) and updates sha256 + payload.
-    projection
-        .apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: openai_path.to_string(),
-                bytes: openai_v2.to_vec(),
-                modified_ms: 12_000,
-            }],
-            true,
-        )
-        .unwrap();
+    // 3. Updating existing preset monotonically advances revision (1 -> 4) and updates sha256 + payload.
+    apply_single_upsert(&projection, openai_path, openai_v2, 12_000).unwrap();
     assert_eq!(
-        read_preset_row(&PresetType::OpenAI, "Creative"),
+        read_preset_row(&lib, &PresetType::OpenAI, "Creative"),
         Some((
             String::from_utf8_lossy(openai_v2).into_owned(),
             sha256_hex(openai_v2),
-            2,
+            4,
             12_000,
         ))
     );
 
     // Invalid JSON payload fails fast without mutating SQLite.
     assert!(matches!(
-        projection.apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: openai_path.to_string(),
-                bytes: b"{not-json".to_vec(),
-                modified_ms: 12_500,
-            }],
-            true,
-        ),
+        apply_single_upsert(&projection, openai_path, b"{not-json", 12_500),
         Err(DomainError::InvalidData(_))
     ));
     assert_eq!(
-        read_preset_row(&PresetType::OpenAI, "Creative").unwrap().2,
-        2
+        read_preset_row(&lib, &PresetType::OpenAI, "Creative")
+            .unwrap()
+            .2,
+        4
     );
 
     // 4. Delete removes only the targeted preset while preserving siblings & other types.
-    projection
-        .apply_mutations(
-            &[SyncProjectedMutation::Delete {
-                relative_path: openai_path.to_string(),
-            }],
-            true,
-        )
-        .unwrap();
-    assert_eq!(read_preset_row(&PresetType::OpenAI, "Creative"), None);
-    assert!(read_preset_row(&PresetType::OpenAI, "【明月青秋】").is_some());
-    assert!(read_preset_row(&PresetType::Instruct, "Alpaca").is_some());
+    apply_single_delete(&projection, openai_path).unwrap();
+    assert_eq!(read_preset_row(&lib, &PresetType::OpenAI, "Creative"), None);
+    assert!(read_preset_row(&lib, &PresetType::OpenAI, "【明月青秋】").is_some());
+    assert!(read_preset_row(&lib, &PresetType::Instruct, "Alpaca").is_some());
 
     let remaining_openai = projection
         .project_selected(
@@ -1027,73 +1053,43 @@ fn preset_sync_rejects_conflicting_body_name_and_non_object_payloads_without_mut
 
     let alpha_path = "default-user/OpenAI Settings/Alpha.json";
 
-    let count_presets = || -> i64 {
-        lib.with_read(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM presets", [], |r| r.get(0))
-                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("count presets", e))
-        })
-        .unwrap()
-    };
-
     // Conflicting JSON body `"name": "Beta"` for path `Alpha.json` must fail fast and leave SQLite untouched.
-    let err = projection
-        .apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: alpha_path.to_string(),
-                bytes: br#"{"name":"Beta","temperature":0.9}"#.to_vec(),
-                modified_ms: 1_000,
-            }],
-            true,
-        )
-        .expect_err("conflicting preset body name must fail fast");
+    let err = apply_single_upsert(
+        &projection,
+        alpha_path,
+        br#"{"name":"Beta","temperature":0.9}"#,
+        1_000,
+    )
+    .expect_err("conflicting preset body name must fail fast");
     assert!(matches!(err, DomainError::InvalidData(_)));
     assert!(
         err.to_string().contains("Beta") && err.to_string().contains("Alpha"),
         "error message should describe conflicting names: {err}"
     );
-    assert_eq!(count_presets(), 0);
+    assert_eq!(count_presets(&lib), 0);
 
     // Whitespace-padded JSON body `"name": " Alpha "` for path `Alpha.json` must also fail fast
     // without mutating SQLite (symmetric raw-string comparison for non-empty names).
-    let err = projection
-        .apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: alpha_path.to_string(),
-                bytes: br#"{"name":" Alpha ","temperature":0.95}"#.to_vec(),
-                modified_ms: 1_050,
-            }],
-            true,
-        )
-        .expect_err("whitespace-mismatched preset body name must fail fast");
+    let err = apply_single_upsert(
+        &projection,
+        alpha_path,
+        br#"{"name":" Alpha ","temperature":0.95}"#,
+        1_050,
+    )
+    .expect_err("whitespace-mismatched preset body name must fail fast");
     assert!(matches!(err, DomainError::InvalidData(_)));
-    assert_eq!(count_presets(), 0);
+    assert_eq!(count_presets(&lib), 0);
 
     // Non-object JSON payload must also fail fast and leave SQLite untouched.
-    let err = projection
-        .apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: alpha_path.to_string(),
-                bytes: b"[1, 2, 3]".to_vec(),
-                modified_ms: 1_100,
-            }],
-            true,
-        )
+    let err = apply_single_upsert(&projection, alpha_path, b"[1, 2, 3]", 1_100)
         .expect_err("non-object preset JSON must fail fast");
     assert!(matches!(err, DomainError::InvalidData(_)));
-    assert_eq!(count_presets(), 0);
+    assert_eq!(count_presets(&lib), 0);
 
     // Exact whitespace-padded match (`" Alpha "` path + `" Alpha "` body) must succeed and project identically.
     let padded_path = "default-user/OpenAI Settings/ Alpha .json";
     let padded_bytes = br#"{"name":" Alpha ","temperature":0.85}"#;
-    projection
-        .apply_mutations(
-            &[SyncProjectedMutation::Upsert {
-                relative_path: padded_path.to_string(),
-                bytes: padded_bytes.to_vec(),
-                modified_ms: 1_500,
-            }],
-            true,
-        )
+    apply_single_upsert(&projection, padded_path, padded_bytes, 1_500)
         .expect("exact whitespace-padded preset name must succeed");
     let projected_padded = projection
         .project_selected(
@@ -1104,18 +1100,11 @@ fn preset_sync_rejects_conflicting_body_name_and_non_object_payloads_without_mut
     assert_eq!(projected_padded.len(), 1);
     assert_eq!(projected_padded[0].relative_path, padded_path);
     assert_eq!(projected_padded[0].bytes, padded_bytes);
-    assert_eq!(count_presets(), 1);
+    assert_eq!(count_presets(&lib), 1);
 
     // Clean up padded row so subsequent single-row projection assertions check `Alpha.json` cleanly.
-    projection
-        .apply_mutations(
-            &[SyncProjectedMutation::Delete {
-                relative_path: padded_path.to_string(),
-            }],
-            true,
-        )
-        .unwrap();
-    assert_eq!(count_presets(), 0);
+    apply_single_delete(&projection, padded_path).unwrap();
+    assert_eq!(count_presets(&lib), 0);
 
     // Omitted `"name"`, empty/whitespace `"name"`, and matching `"name"` succeed without mutating bytes.
     for (bytes, ts) in [
@@ -1126,16 +1115,7 @@ fn preset_sync_rejects_conflicting_body_name_and_non_object_payloads_without_mut
             2_200u64,
         ),
     ] {
-        projection
-            .apply_mutations(
-                &[SyncProjectedMutation::Upsert {
-                    relative_path: alpha_path.to_string(),
-                    bytes: bytes.to_vec(),
-                    modified_ms: ts,
-                }],
-                true,
-            )
-            .unwrap();
+        apply_single_upsert(&projection, alpha_path, bytes, ts).unwrap();
         let projected = projection
             .project_selected(
                 &|rel| rel.starts_with("default-user/OpenAI Settings/"),
@@ -1146,7 +1126,7 @@ fn preset_sync_rejects_conflicting_body_name_and_non_object_payloads_without_mut
         assert_eq!(projected[0].relative_path, alpha_path);
         assert_eq!(projected[0].bytes, bytes);
     }
-    assert_eq!(count_presets(), 1);
+    assert_eq!(count_presets(&lib), 1);
 }
 
 #[test]
@@ -1615,4 +1595,775 @@ fn scripts_and_mcp_zero_fork_sync_round_trip_preserves_device_local_approval_and
         })
         .unwrap();
     assert_eq!(preset_count, 0);
+}
+
+#[test]
+fn legacy_api_id_preset_upsert_deduplicates_delete_prevents_resurrection_and_export_passes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+    // Seed legacy API-ID preset rows (`kobold`, `koboldhorde`, `openai`) plus a colliding pair.
+    lib.with_tx(|tx| {
+        tx.execute(
+            "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+             VALUES
+                ('kobold', 'SharedKobold', '{\"name\":\"SharedKobold\",\"temp\":0.4}', 'h1', 7, 1000),
+                ('koboldhorde', 'SharedKobold', '{\"name\":\"SharedKobold\",\"temp\":0.6}', 'h2', 9, 1100),
+                ('openai', 'LegacyOpenAI', '{\"name\":\"LegacyOpenAI\",\"temperature\":0.7}', 'h3', 12, 1200),
+                ('openai', 'BothOpenAI', '{\"name\":\"BothOpenAI\",\"temperature\":0.5}', 'h4', 15, 1300),
+                ('OpenAI Settings', 'BothOpenAI', '{\"name\":\"BothOpenAI\",\"temperature\":0.8}', 'h5', 4, 1400)",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed legacy presets", e))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 1. Upsert canonical Kobold preset: removes both legacy aliases (`kobold`, `koboldhorde`)
+    //    and advances revision monotonically above max legacy revision (9 -> 10).
+    let kobold_path = "default-user/KoboldAI Settings/SharedKobold.json";
+    let kobold_v2 = br#"{"name":"SharedKobold","temp":0.95}"#;
+    apply_single_upsert(&projection, kobold_path, kobold_v2, 2_000).unwrap();
+
+    let kobold_rows: Vec<(String, i64)> = lib
+        .with_read(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT preset_type, revision FROM presets WHERE name = 'SharedKobold' ORDER BY preset_type ASC")
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("prep kobold", e))?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("query kobold", e))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read kobold", e))
+        })
+        .unwrap();
+    assert_eq!(kobold_rows, vec![("KoboldAI Settings".to_string(), 10)]);
+    assert_eq!(read_preset_watermark(&lib), Some(10));
+
+    // 2. Delete both `LegacyOpenAI` (legacy-only) and `BothOpenAI` (legacy + canonical):
+    //    all alias rows must be removed, watermark must advance to >= 15, and neither resurrects.
+    let legacy_openai_path = "default-user/OpenAI Settings/LegacyOpenAI.json";
+    let both_openai_path = "default-user/OpenAI Settings/BothOpenAI.json";
+    projection
+        .apply_mutations(
+            &[
+                SyncProjectedMutation::Delete {
+                    relative_path: legacy_openai_path.to_string(),
+                },
+                SyncProjectedMutation::Delete {
+                    relative_path: both_openai_path.to_string(),
+                },
+            ],
+            true,
+        )
+        .unwrap();
+    assert_eq!(count_presets(&lib), 1);
+    assert_eq!(read_preset_watermark(&lib), Some(15));
+
+    let projected_openai = projection
+        .project_selected(
+            &|rel| rel.starts_with("default-user/OpenAI Settings/"),
+            true,
+        )
+        .unwrap();
+    assert!(
+        projected_openai.is_empty(),
+        "deleted legacy API-ID presets must not resurrect during projection"
+    );
+
+    // 3. Structured export passes without `duplicate logical preset identity`.
+    let exported =
+        export_user_structured_files(&lib, temp.path(), false, |_| Ok(Personas::default()))
+            .expect("structured export must pass after legacy preset deduplication");
+    assert!(
+        exported
+            .iter()
+            .any(|(path, _)| path == "KoboldAI Settings/SharedKobold.json")
+    );
+
+    // 4. Re-creating `LegacyOpenAI` after delete receives revision > 15 (monotonic watermark).
+    let recreated = br#"{"name":"LegacyOpenAI","temperature":1.1}"#;
+    apply_single_upsert(&projection, legacy_openai_path, recreated, 3_000).unwrap();
+    assert_eq!(
+        read_preset_row(&lib, &PresetType::OpenAI, "LegacyOpenAI"),
+        Some((
+            String::from_utf8_lossy(recreated).into_owned(),
+            sha256_hex(recreated),
+            16,
+            3_000,
+        ))
+    );
+    assert_eq!(read_preset_watermark(&lib), Some(16));
+    export_user_structured_files(&lib, temp.path(), false, |_| Ok(Personas::default()))
+        .expect("structured export remains clean after recreate");
+}
+
+#[test]
+fn scripts_sync_edge_cases_validation_tree_seed_clearing_owner_normalization_and_path_guards() {
+    use tt_domain::models::script::compute_script_sha256;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+    let valid_hash = sha256_hex(b"OwnerOne");
+    let global_path = "_tauritavern/extension-store/.tauritavern/scripts/global.json";
+    let preset_path =
+        format!("_tauritavern/extension-store/.tauritavern/scripts/preset/{valid_hash}.json");
+    let char_path =
+        format!("_tauritavern/extension-store/.tauritavern/scripts/character/{valid_hash}.json");
+
+    // 1. `owns_sync_path` accepts valid 64-char lowercase hex and rejects uppercase / bad lengths / non-hex.
+    assert!(projection.owns_sync_path(global_path));
+    assert!(projection.owns_sync_path(&preset_path));
+    assert!(projection.owns_sync_path(&char_path));
+    for invalid in [
+        format!(
+            "_tauritavern/extension-store/.tauritavern/scripts/preset/{}.json",
+            valid_hash.to_uppercase()
+        ),
+        format!(
+            "_tauritavern/extension-store/.tauritavern/scripts/character/{}.json",
+            &valid_hash[..63]
+        ),
+        format!(
+            "_tauritavern/extension-store/.tauritavern/scripts/preset/{}0.json",
+            valid_hash
+        ),
+        format!(
+            "_tauritavern/extension-store/.tauritavern/scripts/character/{}g.json",
+            &valid_hash[..63]
+        ),
+        "_tauritavern/extension-store/.tauritavern/scripts/preset/.json".to_string(),
+        format!(
+            "_tauritavern/extension-store/.tauritavern/scripts/preset/nested/{valid_hash}.json"
+        ),
+    ] {
+        assert!(
+            !projection.owns_sync_path(&invalid),
+            "expected owns_sync_path false for {invalid}"
+        );
+    }
+
+    // 2. Protocol header validation: bad version, scope mismatch, global non-empty ownerId,
+    //    and empty ownerId for preset/character.
+    let bad_headers: Vec<(&str, serde_json::Value)> = vec![
+        (
+            global_path,
+            serde_json::json!({ "version": 2, "scopeKind": "global", "ownerId": "", "scripts": [] }),
+        ),
+        (
+            global_path,
+            serde_json::json!({ "version": 1, "scopeKind": "preset", "ownerId": "", "scripts": [] }),
+        ),
+        (
+            global_path,
+            serde_json::json!({ "version": 1, "scopeKind": "global", "ownerId": "forbidden", "scripts": [] }),
+        ),
+        (
+            &preset_path,
+            serde_json::json!({ "version": 1, "scopeKind": "character", "ownerId": "OwnerOne", "scripts": [] }),
+        ),
+        (
+            &preset_path,
+            serde_json::json!({ "version": 1, "scopeKind": "preset", "ownerId": "   ", "scripts": [] }),
+        ),
+        (
+            &char_path,
+            serde_json::json!({ "version": 1, "scopeKind": "character", "ownerId": "", "scripts": [] }),
+        ),
+    ];
+    for (path, body) in bad_headers {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        assert!(
+            matches!(
+                apply_single_upsert(&projection, path, &bytes, 1_000),
+                Err(DomainError::InvalidData(_))
+            ),
+            "expected InvalidData for header payload {body} on {path}"
+        );
+    }
+
+    // 3. Oversized variable payload rejection (> MAX_VARIABLE_PAYLOAD_BYTES).
+    let oversized_doc = serde_json::json!({
+        "version": 1,
+        "scopeKind": "global",
+        "ownerId": "",
+        "scripts": [{
+            "id": "too-big",
+            "name": "Huge Vars",
+            "content": "1;",
+            "data": { "blob": "x".repeat(MAX_VARIABLE_PAYLOAD_BYTES + 64) }
+        }]
+    });
+    assert!(matches!(
+        apply_single_upsert(
+            &projection,
+            global_path,
+            &serde_json::to_vec(&oversized_doc).unwrap(),
+            1_100
+        ),
+        Err(DomainError::InvalidData(_))
+    ));
+
+    // 4. Invalid script trees: cycle, self-parent, missing parent, non-folder parent, duplicate id.
+    let invalid_trees = vec![
+        serde_json::json!([
+            { "id": "f1", "parentId": "f2", "isFolder": true, "name": "F1" },
+            { "id": "f2", "parentId": "f1", "isFolder": true, "name": "F2" }
+        ]),
+        serde_json::json!([
+            { "id": "f1", "parentId": "f1", "isFolder": true, "name": "Self" }
+        ]),
+        serde_json::json!([
+            { "id": "s1", "parentId": "missing-folder", "isFolder": false, "name": "Orphan" }
+        ]),
+        serde_json::json!([
+            { "id": "s1", "isFolder": false, "name": "Leaf" },
+            { "id": "s2", "parentId": "s1", "isFolder": false, "name": "ChildOfLeaf" }
+        ]),
+        serde_json::json!([
+            { "id": "dup", "isFolder": false, "name": "First" },
+            { "id": "dup", "isFolder": false, "name": "Second" }
+        ]),
+    ];
+    for scripts in invalid_trees {
+        let body = serde_json::json!({
+            "version": 1,
+            "scopeKind": "global",
+            "ownerId": "",
+            "scripts": scripts,
+        });
+        assert!(
+            matches!(
+                apply_single_upsert(
+                    &projection,
+                    global_path,
+                    &serde_json::to_vec(&body).unwrap(),
+                    1_200
+                ),
+                Err(DomainError::InvalidData(_))
+            ),
+            "expected InvalidData for invalid script tree {body}"
+        );
+    }
+
+    // 5. `script_scope_seed_state` clearing (`seededAtMs: null`) and full Delete of `character` & `global`.
+    let char_seeded_doc = serde_json::json!({
+        "version": 1,
+        "scopeKind": "character",
+        "ownerId": "OwnerOne",
+        "seededAtMs": 5000,
+        "scripts": [{ "id": "c1", "name": "CharScript", "content": "console.log(1);" }]
+    });
+    let global_seeded_doc = serde_json::json!({
+        "version": 1,
+        "scopeKind": "global",
+        "ownerId": "",
+        "seededAtMs": 4000,
+        "scripts": [{ "id": "g1", "name": "GlobalScript", "content": "console.log(2);" }]
+    });
+    apply_single_upsert(
+        &projection,
+        &char_path,
+        &serde_json::to_vec(&char_seeded_doc).unwrap(),
+        5_000,
+    )
+    .unwrap();
+    apply_single_upsert(
+        &projection,
+        global_path,
+        &serde_json::to_vec(&global_seeded_doc).unwrap(),
+        4_000,
+    )
+    .unwrap();
+
+    let count_scope_rows = |scope: &str| -> (i64, i64) {
+        lib.with_read(|conn| {
+            let scripts: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM scripts WHERE scope_kind = ?1",
+                    [scope],
+                    |r| r.get(0),
+                )
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("cnt scripts", e))?;
+            let seeds: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM script_scope_seed_state WHERE scope_kind = ?1",
+                    [scope],
+                    |r| r.get(0),
+                )
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("cnt seeds", e))?;
+            Ok((scripts, seeds))
+        })
+        .unwrap()
+    };
+    assert_eq!(count_scope_rows("character"), (1, 1));
+    assert_eq!(count_scope_rows("global"), (1, 1));
+
+    // Upserting `seededAtMs: null` clears `script_scope_seed_state` while keeping scripts intact.
+    let char_unseeded_doc = serde_json::json!({
+        "version": 1,
+        "scopeKind": "character",
+        "ownerId": "OwnerOne",
+        "seededAtMs": null,
+        "scripts": [{ "id": "c1", "name": "CharScript", "content": "console.log(1);" }]
+    });
+    apply_single_upsert(
+        &projection,
+        &char_path,
+        &serde_json::to_vec(&char_unseeded_doc).unwrap(),
+        5_500,
+    )
+    .unwrap();
+    assert_eq!(count_scope_rows("character"), (1, 0));
+
+    // Re-seed character then delete both `character` and `global`: removes both tables cleanly.
+    apply_single_upsert(
+        &projection,
+        &char_path,
+        &serde_json::to_vec(&char_seeded_doc).unwrap(),
+        5_600,
+    )
+    .unwrap();
+    assert_eq!(count_scope_rows("character"), (1, 1));
+    projection
+        .apply_mutations(
+            &[
+                SyncProjectedMutation::Delete {
+                    relative_path: char_path,
+                },
+                SyncProjectedMutation::Delete {
+                    relative_path: global_path.to_string(),
+                },
+            ],
+            true,
+        )
+        .unwrap();
+    assert_eq!(count_scope_rows("character"), (0, 0));
+    assert_eq!(count_scope_rows("global"), (0, 0));
+
+    // 6. Owner normalization consistency: rows whose stored `owner_id` had surrounding whitespace
+    //    must project/read identically under normalized hash, heal on upsert without leaving
+    //    orphaned duplicates, and delete completely.
+    let padded_preset_code = "return 'padded';";
+    let padded_preset_sha = compute_script_sha256(padded_preset_code);
+    lib.with_tx(|tx| {
+        tx.execute(
+            "INSERT INTO scripts (
+                scope_kind, owner_id, id, name, content, content_sha256,
+                approved_sha256, updated_at_ms
+             ) VALUES
+                ('preset', '  PaddedPreset  ', 'p1', 'Padded', ?1, ?2, ?2, 6000),
+                ('character', '  PaddedChar  ', 'c1', 'PaddedC', '1;', 'h', NULL, 6100)",
+            params![padded_preset_code, padded_preset_sha],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed padded scripts", e))?;
+        tx.execute(
+            "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
+             VALUES ('preset', '  PaddedPreset  ', 6000), ('character', '  PaddedChar  ', 6100)",
+            [],
+        )
+        .map_err(|e| {
+            tt_adapter_storage_core::sqlite::map_sqlite_error("seed padded seed_state", e)
+        })?;
+        Ok(())
+    })
+    .unwrap();
+
+    let norm_preset_path = format!(
+        "_tauritavern/extension-store/.tauritavern/scripts/preset/{}.json",
+        sha256_hex(b"PaddedPreset")
+    );
+    let norm_char_path = format!(
+        "_tauritavern/extension-store/.tauritavern/scripts/character/{}.json",
+        sha256_hex(b"PaddedChar")
+    );
+
+    let projected = projection
+        .project_selected(&|rel| rel.contains("/scripts/"), true)
+        .unwrap();
+    let scanned = projection
+        .scan_selected_metadata(&|rel| rel.contains("/scripts/"), true)
+        .unwrap();
+    assert_eq!(projected.len(), 2);
+    assert_eq!(scanned.len(), 2);
+    for expected_path in [&norm_preset_path, &norm_char_path] {
+        let proj_file = projected
+            .iter()
+            .find(|f| f.relative_path == *expected_path)
+            .expect("projected normalized owner path");
+        let on_demand = projection
+            .read_projected_file(expected_path, true)
+            .unwrap()
+            .expect("on-demand read for normalized owner path");
+        assert_eq!(on_demand.bytes, proj_file.bytes);
+        let parsed: serde_json::Value = serde_json::from_slice(&on_demand.bytes).unwrap();
+        assert_eq!(
+            parsed["ownerId"].as_str().unwrap().trim(),
+            parsed["ownerId"].as_str().unwrap()
+        );
+    }
+
+    // Upsert canonical `"PaddedPreset"` with same content -> replaces padded row, keeps approval, no orphan!
+    let updated_preset_doc = serde_json::json!({
+        "version": 1,
+        "scopeKind": "preset",
+        "ownerId": "PaddedPreset",
+        "seededAtMs": 6200,
+        "scripts": [{
+            "id": "p1",
+            "name": "Padded Updated",
+            "content": padded_preset_code
+        }]
+    });
+    apply_single_upsert(
+        &projection,
+        &norm_preset_path,
+        &serde_json::to_vec(&updated_preset_doc).unwrap(),
+        6_200,
+    )
+    .unwrap();
+    let preset_owners_after: Vec<(String, Option<String>)> = lib
+        .with_read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT owner_id, approved_sha256 FROM scripts WHERE scope_kind = 'preset'",
+                )
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("prep", e))?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("query", e))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("collect", e))
+        })
+        .unwrap();
+    assert_eq!(
+        preset_owners_after,
+        vec![("PaddedPreset".to_string(), Some(padded_preset_sha))]
+    );
+    let preset_seed_owners_after: Vec<String> = lib
+        .with_read(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT owner_id FROM script_scope_seed_state WHERE scope_kind = 'preset'")
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("prep", e))?;
+            stmt.query_map([], |r| r.get(0))
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("query", e))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("collect", e))
+        })
+        .unwrap();
+    assert_eq!(preset_seed_owners_after, vec!["PaddedPreset".to_string()]);
+
+    // Delete `"PaddedChar"` via normalized hash -> removes whitespace-padded rows in both tables!
+    apply_single_delete(&projection, &norm_char_path).unwrap();
+    assert_eq!(count_scope_rows("character"), (0, 0));
+}
+
+#[test]
+fn mcp_canonical_vs_legacy_fallback_deduped_projection_and_coalescing_precedence() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+    let canon_reg = "_tauritavern/extension-store/.tauritavern/mcp/registrations/srv1.json";
+    let canon_cat = "_tauritavern/extension-store/.tauritavern/mcp/catalogs/srv1.json";
+    let legacy_reg = "_tauritavern/mcp/registrations/srv1.json";
+    let legacy_cat = "_tauritavern/mcp/catalogs/srv1.json";
+
+    lib.with_tx(|tx| {
+        tx.execute(
+            "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
+             VALUES ('srv1', '{\"id\":\"srv1\",\"src\":\"initial\"}', '{\"tools\":[\"init\"]}', 1000)",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed mcp", e))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 1. When both prefixes are included, projection & metadata scan emit ONLY canonical zero-fork paths (deduped).
+    let projected_all = projection
+        .project_selected(&|rel| rel.contains("/mcp/"), true)
+        .unwrap();
+    let scanned_all = projection
+        .scan_selected_metadata(&|rel| rel.contains("/mcp/"), true)
+        .unwrap();
+    let projected_paths: Vec<&str> = projected_all
+        .iter()
+        .map(|f| f.relative_path.as_str())
+        .collect();
+    assert_eq!(projected_paths, vec![canon_reg, canon_cat]);
+    assert_eq!(scanned_all.len(), 2);
+
+    // 2. When only legacy `_tauritavern/mcp/` is selected, projection & scan fall back to legacy prefix.
+    let projected_legacy = projection
+        .project_selected(&|rel| rel.starts_with("_tauritavern/mcp/"), true)
+        .unwrap();
+    let legacy_paths: Vec<&str> = projected_legacy
+        .iter()
+        .map(|f| f.relative_path.as_str())
+        .collect();
+    assert_eq!(legacy_paths, vec![legacy_reg, legacy_cat]);
+
+    // 3. On-demand reads work for both canonical and legacy paths.
+    let read_canon_reg = projection
+        .read_projected_file(canon_reg, true)
+        .unwrap()
+        .unwrap();
+    let read_legacy_reg = projection
+        .read_projected_file(legacy_reg, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_canon_reg.bytes, read_legacy_reg.bytes);
+    let read_canon_cat = projection
+        .read_projected_file(canon_cat, true)
+        .unwrap()
+        .unwrap();
+    let read_legacy_cat = projection
+        .read_projected_file(legacy_cat, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_canon_cat.bytes, read_legacy_cat.bytes);
+
+    let read_mcp = || -> Option<(String, Option<String>)> {
+        lib.with_read(|conn| {
+            conn.query_row(
+                "SELECT raw_json, catalog_json FROM mcp_servers WHERE id = 'srv1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("read mcp", e))
+        })
+        .unwrap()
+    };
+
+    // 4. `Upsert(canonical) + Delete(legacy)` (in either order) preserves canonical record.
+    let reg_v2 = br#"{"id":"srv1","src":"canon-survives-delete"}"#;
+    let cat_v2 = br#"{"tools":["canon-tool"]}"#;
+    projection
+        .apply_mutations(
+            &[
+                SyncProjectedMutation::Upsert {
+                    relative_path: canon_reg.to_string(),
+                    bytes: reg_v2.to_vec(),
+                    modified_ms: 2_000,
+                },
+                SyncProjectedMutation::Delete {
+                    relative_path: legacy_reg.to_string(),
+                },
+                SyncProjectedMutation::Delete {
+                    relative_path: legacy_cat.to_string(),
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: canon_cat.to_string(),
+                    bytes: cat_v2.to_vec(),
+                    modified_ms: 2_000,
+                },
+            ],
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        read_mcp(),
+        Some((
+            String::from_utf8_lossy(reg_v2).into_owned(),
+            Some(String::from_utf8_lossy(cat_v2).into_owned()),
+        ))
+    );
+
+    // 5. Equal-timestamp `Upsert` prefers canonical zero-fork path over legacy regardless of batch order.
+    let canon_reg_eq = br#"{"id":"srv1","src":"canonical-tie-winner"}"#;
+    let legacy_reg_eq = br#"{"id":"srv1","src":"legacy-tie-loser"}"#;
+    let canon_cat_eq = br#"{"tools":["canonical-cat-winner"]}"#;
+    let legacy_cat_eq = br#"{"tools":["legacy-cat-loser"]}"#;
+    for batch in [
+        // Canonical first, legacy second (later batch idx!) — canonical MUST still win.
+        vec![
+            SyncProjectedMutation::Upsert {
+                relative_path: canon_reg.to_string(),
+                bytes: canon_reg_eq.to_vec(),
+                modified_ms: 5_000,
+            },
+            SyncProjectedMutation::Upsert {
+                relative_path: legacy_reg.to_string(),
+                bytes: legacy_reg_eq.to_vec(),
+                modified_ms: 5_000,
+            },
+            SyncProjectedMutation::Upsert {
+                relative_path: canon_cat.to_string(),
+                bytes: canon_cat_eq.to_vec(),
+                modified_ms: 5_000,
+            },
+            SyncProjectedMutation::Upsert {
+                relative_path: legacy_cat.to_string(),
+                bytes: legacy_cat_eq.to_vec(),
+                modified_ms: 5_000,
+            },
+        ],
+        // Legacy first, canonical second — canonical wins.
+        vec![
+            SyncProjectedMutation::Upsert {
+                relative_path: legacy_reg.to_string(),
+                bytes: legacy_reg_eq.to_vec(),
+                modified_ms: 5_000,
+            },
+            SyncProjectedMutation::Upsert {
+                relative_path: canon_reg.to_string(),
+                bytes: canon_reg_eq.to_vec(),
+                modified_ms: 5_000,
+            },
+            SyncProjectedMutation::Upsert {
+                relative_path: legacy_cat.to_string(),
+                bytes: legacy_cat_eq.to_vec(),
+                modified_ms: 5_000,
+            },
+            SyncProjectedMutation::Upsert {
+                relative_path: canon_cat.to_string(),
+                bytes: canon_cat_eq.to_vec(),
+                modified_ms: 5_000,
+            },
+        ],
+    ] {
+        projection.apply_mutations(&batch, true).unwrap();
+        assert_eq!(
+            read_mcp(),
+            Some((
+                String::from_utf8_lossy(canon_reg_eq).into_owned(),
+                Some(String::from_utf8_lossy(canon_cat_eq).into_owned()),
+            ))
+        );
+    }
+
+    // 6. Strictly newer timestamp still takes precedence regardless of prefix.
+    let legacy_newer = br#"{"id":"srv1","src":"legacy-newer-mtime"}"#;
+    projection
+        .apply_mutations(
+            &[
+                SyncProjectedMutation::Upsert {
+                    relative_path: canon_reg.to_string(),
+                    bytes: canon_reg_eq.to_vec(),
+                    modified_ms: 5_000,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: legacy_reg.to_string(),
+                    bytes: legacy_newer.to_vec(),
+                    modified_ms: 6_000,
+                },
+            ],
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        read_mcp().map(|(raw, _)| raw),
+        Some(String::from_utf8_lossy(legacy_newer).into_owned())
+    );
+}
+
+#[test]
+fn agent_runs_projects_only_chat_scoped_terminal_statuses_across_full_enum() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+    let included_cases = [
+        ("run-completed", "chat", "completed"),
+        ("run-partial", "chat", "partial_success"),
+        ("run-cancelled", "chat", "cancelled"),
+        ("run-failed", "chat", "failed"),
+    ];
+    let excluded_cases = [
+        ("run-running", "chat", "running"),
+        ("run-pending", "chat", "pending"),
+        ("run-session", "session", "completed"),
+    ];
+
+    lib.with_tx(|tx| {
+        for (idx, (run_id, scope_kind, status)) in included_cases
+            .iter()
+            .chain(excluded_cases.iter())
+            .enumerate()
+        {
+            let raw = serde_json::json!({
+                "id": run_id,
+                "workspaceId": "ws-enum",
+                "status": status,
+            })
+            .to_string();
+            let ts = 1_000 + (idx as i64) * 100;
+            tx.execute(
+                "INSERT INTO agent_runs (run_id, scope_kind, scope_id, status, created_at_ms, updated_at_ms, raw_json)
+                 VALUES (?1, ?2, 'ws-enum', ?3, ?4, ?4, ?5)",
+                params![run_id, scope_kind, status, ts, raw],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed run enum", e))?;
+            tx.execute(
+                "INSERT INTO agent_run_events (run_id, seq, raw_json) VALUES (?1, 1, '{\"seq\":1}')",
+                [run_id],
+            )
+            .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed run event", e))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let projected: BTreeMap<String, Vec<u8>> = projection
+        .project_selected(
+            &|rel| rel.starts_with("_tauritavern/agent-workspaces/"),
+            true,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.relative_path, f.bytes))
+        .collect();
+    let scanned: BTreeMap<String, u64> = projection
+        .scan_selected_metadata(
+            &|rel| rel.starts_with("_tauritavern/agent-workspaces/"),
+            true,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.relative_path, e.size_bytes))
+        .collect();
+    assert_eq!(projected.len(), scanned.len());
+
+    for (run_id, _, _) in included_cases {
+        for path in [
+            format!("_tauritavern/agent-workspaces/chats/ws-enum/runs/{run_id}/run.json"),
+            format!("_tauritavern/agent-workspaces/chats/ws-enum/runs/{run_id}/events.jsonl"),
+            format!("_tauritavern/agent-workspaces/index/runs/{run_id}.json"),
+        ] {
+            assert!(
+                projected.contains_key(&path),
+                "terminal chat run `{run_id}` must project `{path}`"
+            );
+            assert!(
+                projection
+                    .read_projected_file(&path, true)
+                    .unwrap()
+                    .is_some(),
+                "terminal chat run `{run_id}` must be readable on demand at `{path}`"
+            );
+        }
+    }
+
+    for (run_id, _, _) in excluded_cases {
+        for path in [
+            format!("_tauritavern/agent-workspaces/chats/ws-enum/runs/{run_id}/run.json"),
+            format!("_tauritavern/agent-workspaces/chats/ws-enum/runs/{run_id}/events.jsonl"),
+            format!("_tauritavern/agent-workspaces/index/runs/{run_id}.json"),
+        ] {
+            assert!(
+                !projected.contains_key(&path),
+                "non-terminal or session run `{run_id}` must NOT project `{path}`"
+            );
+            assert!(
+                projection
+                    .read_projected_file(&path, true)
+                    .unwrap()
+                    .is_none(),
+                "non-terminal or session run `{run_id}` must NOT be readable on demand at `{path}`"
+            );
+        }
+    }
 }

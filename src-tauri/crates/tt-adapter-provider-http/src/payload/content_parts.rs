@@ -207,6 +207,7 @@ fn parse_object_content_part(object: &Map<String, Value>) -> Result<InputPart, D
         Some("audio_url") => parse_media_url_part(object, MediaKind::Audio),
         Some("video_url") => parse_media_url_part(object, MediaKind::Video),
         Some("input_image") => parse_input_image_part(object),
+        Some("input_audio") => parse_input_audio_part(object),
         Some(value) => Ok(InputPart::Unknown {
             ty: Some(value.to_string()),
             value: Value::Object(object.clone()),
@@ -272,6 +273,58 @@ fn parse_input_image_part(object: &Map<String, Value>) -> Result<InputPart, Doma
     Err(DomainError::InvalidData(
         "input_image content part is missing image_url or file_id".to_string(),
     ))
+}
+
+fn parse_input_audio_part(object: &Map<String, Value>) -> Result<InputPart, DomainError> {
+    if let Some(url) = non_empty_string(object.get("audio_url")) {
+        return Ok(InputPart::Audio(MediaPart {
+            source: parse_media_source("input_audio", &url)?,
+            detail: None,
+        }));
+    }
+
+    if let Some(file_id) = non_empty_string(object.get("file_id")) {
+        return Ok(InputPart::Audio(MediaPart {
+            source: MediaSource::FileId(file_id),
+            detail: None,
+        }));
+    }
+
+    if let Some(entry) = object.get("input_audio").and_then(Value::as_object)
+        && let (Some(format), Some(data)) = (
+            non_empty_string(entry.get("format")),
+            non_empty_string(entry.get("data")),
+        )
+    {
+        return Ok(InputPart::Audio(MediaPart {
+            source: MediaSource::DataUrl {
+                mime_type: audio_format_to_mime_type(&format),
+                data,
+            },
+            detail: None,
+        }));
+    }
+
+    Err(DomainError::InvalidData(
+        "input_audio content part is missing audio_url, file_id, or input_audio data/format"
+            .to_string(),
+    ))
+}
+
+fn audio_format_to_mime_type(format: &str) -> String {
+    let normalized = format.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "wav" | "wave" => "audio/wav".to_string(),
+        "mp3" | "mpeg" => "audio/mpeg".to_string(),
+        "aiff" => "audio/aiff".to_string(),
+        "aac" => "audio/aac".to_string(),
+        "ogg" => "audio/ogg".to_string(),
+        "flac" => "audio/flac".to_string(),
+        "m4a" | "mp4" => "audio/mp4".to_string(),
+        "webm" => "audio/webm".to_string(),
+        other if other.contains('/') => other.to_string(),
+        other => format!("audio/{other}"),
+    }
 }
 
 fn parse_media_source(label: &str, url: &str) -> Result<MediaSource, DomainError> {
@@ -638,6 +691,93 @@ mod tests {
                 detail: Some("low".to_string()),
             })]
         );
+    }
+
+    #[test]
+    fn parses_native_and_chat_completions_input_audio_parts() {
+        let parts = parse_openai_chat_content(Some(&json!([
+            {
+                "type": "input_audio",
+                "file_id": "file_audio_1"
+            },
+            {
+                "type": "input_audio",
+                "audio_url": "data:audio/mpeg;base64,AAAA"
+            },
+            {
+                "type": "input_audio",
+                "audio_url": "https://example.test/clip.wav"
+            },
+            {
+                "type": "input_audio",
+                "input_audio": { "format": "wav", "data": "BBBB" }
+            },
+            {
+                "type": "input_audio",
+                "input_audio": { "format": "mp3", "data": "CCCC" }
+            }
+        ])))
+        .expect("input_audio variants should parse");
+
+        assert_eq!(
+            parts,
+            vec![
+                InputPart::Audio(MediaPart {
+                    source: MediaSource::FileId("file_audio_1".to_string()),
+                    detail: None,
+                }),
+                InputPart::Audio(MediaPart {
+                    source: MediaSource::DataUrl {
+                        mime_type: "audio/mpeg".to_string(),
+                        data: "AAAA".to_string(),
+                    },
+                    detail: None,
+                }),
+                InputPart::Audio(MediaPart {
+                    source: MediaSource::Url("https://example.test/clip.wav".to_string()),
+                    detail: None,
+                }),
+                InputPart::Audio(MediaPart {
+                    source: MediaSource::DataUrl {
+                        mime_type: "audio/wav".to_string(),
+                        data: "BBBB".to_string(),
+                    },
+                    detail: None,
+                }),
+                InputPart::Audio(MediaPart {
+                    source: MediaSource::DataUrl {
+                        mime_type: "audio/mpeg".to_string(),
+                        data: "CCCC".to_string(),
+                    },
+                    detail: None,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_input_audio_parts() {
+        for (part, expected) in [
+            (
+                json!({ "type": "input_audio" }),
+                "missing audio_url, file_id",
+            ),
+            (
+                json!({ "type": "input_audio", "input_audio": { "format": "wav" } }),
+                "missing audio_url, file_id",
+            ),
+            (
+                json!({ "type": "input_audio", "audio_url": "data:audio/wav;base64," }),
+                "invalid data URL",
+            ),
+        ] {
+            let error = parse_openai_chat_content(Some(&json!([part])))
+                .expect_err("invalid input_audio should fail");
+            assert!(
+                error.to_string().contains(expected),
+                "expected {expected:?}, got {error}"
+            );
+        }
     }
 
     #[test]

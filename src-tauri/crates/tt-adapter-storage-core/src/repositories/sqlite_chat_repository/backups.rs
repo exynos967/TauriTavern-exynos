@@ -124,6 +124,7 @@ impl SqliteChatRepository {
                             date: r.get(5)?,
                             chat_id: None,
                             chat_metadata: None,
+                            revision: None,
                         })
                     })
                     .map_err(|e| map_sqlite_error("Query list_chat_backups", e))?;

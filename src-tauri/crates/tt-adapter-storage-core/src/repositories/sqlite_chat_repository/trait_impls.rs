@@ -26,6 +26,17 @@ impl ChatRepository for SqliteChatRepository {
     }
 
     async fn save_with_options(&self, chat: &Chat, force: bool) -> Result<(), DomainError> {
+        self.save_with_expected_revision(chat, force, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn save_with_expected_revision(
+        &self,
+        chat: &Chat,
+        force: bool,
+        expected_revision: Option<i64>,
+    ) -> Result<i64, DomainError> {
         let file_name = chat
             .file_name
             .as_deref()
@@ -35,8 +46,37 @@ impl ChatRepository for SqliteChatRepository {
         let bytes = Self::encode_chat_model_jsonl(chat)?;
         self.library
             .tx_async(move |tx| {
-                Self::upsert_chat_bytes_in_tx(tx, "character", &owner_key, &stem, &bytes, force)?;
-                Ok(())
+                let (_, rev) = Self::upsert_chat_bytes_with_revision_in_tx(
+                    tx,
+                    "character",
+                    &owner_key,
+                    &stem,
+                    &bytes,
+                    force,
+                    expected_revision,
+                )?;
+                Ok(rev)
+            })
+            .await
+    }
+
+    async fn get_chat_revision(
+        &self,
+        character_name: &str,
+        file_name: &str,
+    ) -> Result<Option<i64>, DomainError> {
+        let owner_key = Self::owner_key_for_character(character_name);
+        let stem = Self::normalize_stem(file_name)?;
+        self.library
+            .read_async(move |conn| {
+                conn.query_row(
+                    "SELECT revision FROM chats
+                     WHERE kind = 'character' AND owner_key = ?1 AND file_name = ?2",
+                    params![owner_key, stem],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| map_sqlite_error("Query character chat revision", e))
             })
             .await
     }
@@ -1401,5 +1441,186 @@ mod tests {
                 .await,
             Err(DomainError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_chat_optimistic_locking_increments_and_rejects_stale_revisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = SqliteLibrary::open(temp.path()).unwrap();
+        let repo = SqliteChatRepository::new(
+            lib,
+            ChatBackupSettings::default(),
+            Arc::default(),
+            4 * 1024 * 1024,
+        );
+        let target = ChatTarget::Character {
+            character_id: "Alice".to_string(),
+            file_name: "occ-chat".to_string(),
+        };
+
+        async fn commit_occ(
+            repo: &SqliteChatRepository,
+            target: ChatTarget,
+            op: ChatCommitOperation,
+            bytes: &[u8],
+            expected_revision: Option<i64>,
+        ) -> Result<i64, DomainError> {
+            let begin = repo
+                .begin_with_expected_revision(target, op, expected_revision)
+                .await?;
+            repo.append(&begin.session_id, 0, bytes).await?;
+            let (_, _, rev) = repo
+                .finish_with_revision(&begin.session_id, bytes.len() as u64)
+                .await?;
+            Ok(rev)
+        }
+
+        let v1 = concat!(
+            r#"{"user_name":"You","character_name":"Alice","chat_metadata":{"integrity":"occ-1"}}"#,
+            "\n",
+            r#"{"name":"You","is_user":true,"mes":"v1 message"}"#,
+            "\n"
+        );
+        let v2 = concat!(
+            r#"{"user_name":"You","character_name":"Alice","chat_metadata":{"integrity":"occ-1"}}"#,
+            "\n",
+            r#"{"name":"You","is_user":true,"mes":"v2 message"}"#,
+            "\n"
+        );
+        let stale_payload = concat!(
+            r#"{"user_name":"You","character_name":"Alice","chat_metadata":{"integrity":"occ-1"}}"#,
+            "\n",
+            r#"{"name":"You","is_user":true,"mes":"STALE CLOBBER"}"#,
+            "\n"
+        );
+
+        // Creating with wrong non-zero expected_revision fails without inserting a row.
+        let err = commit_occ(
+            &repo,
+            target.clone(),
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            v1.as_bytes(),
+            Some(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Conflict(_)));
+        assert_eq!(
+            repo.get_chat_revision("Alice", "occ-chat").await.unwrap(),
+            None
+        );
+
+        // Creating with expected_revision = Some(0) succeeds and returns revision = 1.
+        let rev1 = commit_occ(
+            &repo,
+            target.clone(),
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            v1.as_bytes(),
+            Some(0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rev1, 1);
+
+        // Read paths surface authoritative revision = 1.
+        let (_, opened_rev) = repo
+            .open_payload_jsonl_with_revision(target.clone())
+            .await
+            .unwrap();
+        assert_eq!(opened_rev, 1);
+        let swipe_src = repo.open_swipe_source(target.clone()).await.unwrap();
+        assert_eq!(swipe_src.revision(), Some(1));
+        let summary = repo
+            .get_character_chat_summary("Alice", "occ-chat", false)
+            .await
+            .unwrap();
+        assert_eq!(summary.revision, Some(1));
+
+        // Matching payload update bumps revision 1 -> 2.
+        let rev2 = commit_occ(
+            &repo,
+            target.clone(),
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            v2.as_bytes(),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rev2, 2);
+
+        // Stale payload commit (expected=1, actual=2) fails with Conflict and preserves v2.
+        let conflict = commit_occ(
+            &repo,
+            target.clone(),
+            ChatCommitOperation::Payload {
+                force: false,
+                cold_source: None,
+            },
+            stale_payload.as_bytes(),
+            Some(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(conflict, DomainError::Conflict(_)));
+        let stored_after_conflict = String::from_utf8(
+            repo.get_chat_payload_bytes("Alice", "occ-chat")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(stored_after_conflict.contains("v2 message"));
+        assert!(!stored_after_conflict.contains("STALE CLOBBER"));
+
+        // Stale metadata commit (expected=1, actual=2) fails with Conflict and preserves metadata.
+        let meta_conflict = commit_occ(
+            &repo,
+            target.clone(),
+            ChatCommitOperation::Metadata,
+            br#"{"integrity":"occ-1","note":"stale"}"#,
+            Some(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(meta_conflict, DomainError::Conflict(_)));
+
+        // Matching metadata commit (expected=2) succeeds and advances revision to 3.
+        let rev3 = commit_occ(
+            &repo,
+            target.clone(),
+            ChatCommitOperation::Metadata,
+            br#"{"integrity":"occ-1","note":"fresh"}"#,
+            Some(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rev3, 3);
+        let meta = repo
+            .get_character_chat_metadata("Alice", "occ-chat")
+            .await
+            .unwrap();
+        assert!(meta.get().contains("\"note\":\"fresh\""));
+
+        // Legacy callers omitting expected_revision (None) stay backward compatible.
+        let rev4 = commit_occ(
+            &repo,
+            target,
+            ChatCommitOperation::MetadataExtension {
+                namespace: "ext".to_string(),
+            },
+            br#"{"ok":true}"#,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rev4, 4);
     }
 }

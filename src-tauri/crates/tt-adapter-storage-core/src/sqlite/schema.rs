@@ -1628,4 +1628,317 @@ mod tests {
             })
             .expect("verify upgraded v8 schema");
     }
+
+    #[test]
+    fn upgrades_full_v6_database_to_v8_preserving_existing_data_and_creating_v7_v8_tables() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        {
+            let conn = Connection::open(&db_path).expect("open v6 seed db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
+                .expect("apply chat FTS triggers");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            conn.execute_batch(WORLD_ENTRIES_FTS_TRIGGERS_SQL)
+                .expect("apply world FTS triggers");
+            conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+                .expect("apply v6");
+            conn.execute_batch(
+                "INSERT INTO schema_meta (key, value) VALUES ('schema_version', '6');
+                 INSERT INTO chats (
+                    kind, owner_key, file_name, integrity, header_raw,
+                    message_count, byte_size, revision, created_at_ms, updated_at_ms
+                 ) VALUES (
+                    'character', 'Alice', 'story1', 'integ-1',
+                    '{\"chat_metadata\":{\"integrity\":\"integ-1\"}}',
+                    1, 64, 3, 1000, 1500
+                 );
+                 INSERT INTO chat_messages (chat_id, msg_idx, role, name, send_date, mes, raw_json)
+                 VALUES (
+                    (SELECT id FROM chats WHERE owner_key = 'Alice' AND file_name = 'story1'),
+                    0, 'assistant', 'Alice', '2026-01-01', 'Hello v6',
+                    '{\"name\":\"Alice\",\"mes\":\"Hello v6\"}'
+                 );
+                 INSERT INTO world_books (
+                    name, display_name, book_meta_raw, entry_key_order_json,
+                    entry_count, revision, updated_at_ms
+                 ) VALUES ('LoreV6', 'LoreV6', '{}', '[\"0\"]', 1, 2, 2000);
+                 INSERT INTO world_entries (
+                    book_name, entry_key, uid, comment, content, content_sha256, updated_at_ms
+                 ) VALUES ('LoreV6', '0', 0, 'Castle', 'Ancient citadel', 'sha-castle', 2000);
+                 INSERT INTO chat_state_versions (
+                    workspace_key, state_id, parent_state_id, run_id,
+                    variables_json, scene_working_set_json, persist_manifest_json,
+                    content_digest, created_at_ms
+                 ) VALUES (
+                    'ws-alice', 'state-1', NULL, 'run-1',
+                    '{\"gold\":50}', '{}', NULL, 'digest-1', 3000
+                 );
+                 INSERT INTO chat_output_side_effects (
+                    workspace_key, idempotency_key, state_id, created_at_ms, pending_aux_json
+                 ) VALUES ('ws-alice', 'idem-1', 'state-1', 3100, '{\"queued\":true}');
+                 PRAGMA user_version = 6;",
+            )
+            .expect("seed full v6 rows");
+        }
+
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v6 to v8");
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some("8".to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read upgraded user_version", e))?;
+                assert_eq!(version, 8);
+
+                // All preexisting v6 rows survived intact.
+                let chat_mes: String = tx
+                    .query_row(
+                        "SELECT m.mes FROM chats c JOIN chat_messages m ON m.chat_id = c.id
+                         WHERE c.owner_key = 'Alice' AND c.file_name = 'story1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("verify v6 chat row", e))?;
+                assert_eq!(chat_mes, "Hello v6");
+
+                let book_rev: i64 = tx
+                    .query_row(
+                        "SELECT revision FROM world_books WHERE name = 'LoreV6'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("verify v6 world_book", e))?;
+                assert_eq!(book_rev, 2);
+
+                let entry_content: String = tx
+                    .query_row(
+                        "SELECT content FROM world_entries WHERE book_name = 'LoreV6' AND entry_key = '0'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("verify v6 world_entry", e))?;
+                assert_eq!(entry_content, "Ancient citadel");
+
+                let state_vars: String = tx
+                    .query_row(
+                        "SELECT variables_json FROM chat_state_versions
+                         WHERE workspace_key = 'ws-alice' AND state_id = 'state-1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("verify v6 chat_state_version", e))?;
+                assert_eq!(state_vars, r#"{"gold":50}"#);
+
+                let side_effect_aux: Option<String> = tx
+                    .query_row(
+                        "SELECT pending_aux_json FROM chat_output_side_effects
+                         WHERE workspace_key = 'ws-alice' AND idempotency_key = 'idem-1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("verify v6 chat_output_side_effects", e))?;
+                assert_eq!(side_effect_aux.as_deref(), Some(r#"{"queued":true}"#));
+
+                // All newly added v7 + v8 tables exist and accept writes.
+                for table in ["scripts", "script_scope_seed_state", "presets", "world_edges"] {
+                    let exists: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                            [table],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| map_sqlite_error("check migrated table", e))?;
+                    assert!(exists.is_some(), "expected table `{table}` after v6->v8 upgrade");
+                }
+
+                // Composite PK on `scripts` allows duplicate external IDs across distinct owners.
+                for owner in ["HeroA", "HeroB"] {
+                    tx.execute(
+                        "INSERT INTO scripts (scope_kind, owner_id, id, updated_at_ms)
+                         VALUES ('character', ?1, 'shared-script', 4000)",
+                        [owner],
+                    )
+                    .map_err(|e| map_sqlite_error("insert script post v6->v8", e))?;
+                }
+                tx.execute(
+                    "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
+                     VALUES ('character', 'HeroA', 4000)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert seed_state post v6->v8", e))?;
+                tx.execute(
+                    "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+                     VALUES ('OpenAI Settings', 'Creative', '{\"name\":\"Creative\"}', 'h1', 1, 4000)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert preset post v6->v8", e))?;
+                tx.execute(
+                    "INSERT INTO world_edges (source_book, source_uid, target_book, target_uid, edge_kind, weight, updated_at_ms)
+                     VALUES ('LoreV6', 0, 'LoreV6', 0, 'related', 1.0, 4000)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert world_edge post v6->v8", e))?;
+                Ok(())
+            })
+            .expect("verify v6 -> v8 upgrade");
+    }
+
+    #[test]
+    fn heals_early_dev_v7_single_pk_scripts_and_missing_schema_artifacts_on_v8_upgrade() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        {
+            let conn = Connection::open(&db_path).expect("open early dev v7 db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            // Early dev v6/v7 `chat_output_side_effects` lacked `pending_aux_json`,
+            // `scripts` had single-column `PRIMARY KEY (id)`, and `script_scope_seed_state` was absent.
+            conn.execute_batch(
+                "CREATE TABLE chat_output_side_effects (
+                    workspace_key    TEXT NOT NULL,
+                    idempotency_key  TEXT NOT NULL,
+                    state_id         TEXT NOT NULL,
+                    created_at_ms    INTEGER NOT NULL,
+                    PRIMARY KEY (workspace_key, idempotency_key)
+                );
+                CREATE TABLE scripts (
+                    scope_kind        TEXT NOT NULL CHECK(scope_kind IN ('global', 'preset', 'character')),
+                    owner_id          TEXT NOT NULL DEFAULT '',
+                    id                TEXT PRIMARY KEY,
+                    parent_id         TEXT,
+                    is_folder         INTEGER NOT NULL DEFAULT 0,
+                    name              TEXT NOT NULL DEFAULT '',
+                    enabled           INTEGER NOT NULL DEFAULT 1,
+                    content           TEXT NOT NULL DEFAULT '',
+                    content_sha256    TEXT NOT NULL DEFAULT '',
+                    approved_sha256   TEXT,
+                    info              TEXT NOT NULL DEFAULT '',
+                    button_enabled    INTEGER NOT NULL DEFAULT 1,
+                    buttons_json      TEXT NOT NULL DEFAULT '[]',
+                    data_json         TEXT NOT NULL DEFAULT '{}',
+                    export_with_json  TEXT NOT NULL DEFAULT '{\"data\":true,\"button\":true}',
+                    display_order     INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms     INTEGER NOT NULL
+                );
+                INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7');
+                INSERT INTO chat_output_side_effects (workspace_key, idempotency_key, state_id, created_at_ms)
+                VALUES ('ws-dev', 'idem-dev', 'state-dev', 1200);
+                INSERT INTO scripts (
+                    scope_kind, owner_id, id, name, content, content_sha256,
+                    approved_sha256, data_json, display_order, updated_at_ms
+                ) VALUES
+                    ('global', '', 's-global', 'Global Dev', 'runGlobal();', 'sha-g', 'sha-g', '{\"v\":1}', 0, 1000),
+                    ('character', 'HeroA', 'mvu-core', 'HeroA Script', 'runA();', 'sha-a', 'sha-a', '{\"owner\":\"A\"}', 1, 1100);
+                PRAGMA user_version = 7;",
+            )
+            .expect("seed early dev v7 state");
+        }
+
+        let library = SqliteLibrary::open(temp.path()).expect("heal early dev v7 -> v8");
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some("8".to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read healed user_version", e))?;
+                assert_eq!(version, 8);
+
+                // `scripts` must now have composite PK `(scope_kind, owner_id, id)`.
+                let mut pk_cols = Vec::<(i64, String)>::new();
+                {
+                    let mut stmt = tx
+                        .prepare("SELECT pk, name FROM pragma_table_info('scripts') WHERE pk > 0 ORDER BY pk ASC")
+                        .map_err(|e| map_sqlite_error("prepare inspect scripts pk", e))?;
+                    for row in stmt
+                        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                        .map_err(|e| map_sqlite_error("query inspect scripts pk", e))?
+                    {
+                        pk_cols.push(row.map_err(|e| map_sqlite_error("read scripts pk", e))?);
+                    }
+                }
+                assert_eq!(
+                    pk_cols,
+                    vec![
+                        (1, "scope_kind".to_string()),
+                        (2, "owner_id".to_string()),
+                        (3, "id".to_string()),
+                    ]
+                );
+
+                // Preexisting rows survived with exact content, approvals, and data.
+                let hero_a: (String, Option<String>, String) = tx
+                    .query_row(
+                        "SELECT content, approved_sha256, data_json
+                         FROM scripts
+                         WHERE scope_kind = 'character' AND owner_id = 'HeroA' AND id = 'mvu-core'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| map_sqlite_error("read preserved HeroA script", e))?;
+                assert_eq!(
+                    hero_a,
+                    (
+                        "runA();".to_string(),
+                        Some("sha-a".to_string()),
+                        r#"{"owner":"A"}"#.to_string(),
+                    )
+                );
+
+                // Same `id = 'mvu-core'` under HeroB must now succeed without PK conflict!
+                tx.execute(
+                    "INSERT INTO scripts (scope_kind, owner_id, id, content, updated_at_ms)
+                     VALUES ('character', 'HeroB', 'mvu-core', 'runB();', 2000)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert duplicate id under HeroB", e))?;
+
+                let total_scripts: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM scripts", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("count healed scripts", e))?;
+                assert_eq!(total_scripts, 3);
+
+                // `script_scope_seed_state` was created and accepts writes.
+                tx.execute(
+                    "INSERT INTO script_scope_seed_state (scope_kind, owner_id, seeded_at_ms)
+                     VALUES ('character', 'HeroA', 2100)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert healed script_scope_seed_state", e))?;
+
+                // `chat_output_side_effects.pending_aux_json` column was added while preserving rows.
+                let preexisting_aux: Option<String> = tx
+                    .query_row(
+                        "SELECT pending_aux_json FROM chat_output_side_effects
+                         WHERE workspace_key = 'ws-dev' AND idempotency_key = 'idem-dev'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("read healed pending_aux_json", e))?;
+                assert_eq!(preexisting_aux, None);
+                tx.execute(
+                    "UPDATE chat_output_side_effects SET pending_aux_json = '{\"ok\":1}'
+                     WHERE workspace_key = 'ws-dev' AND idempotency_key = 'idem-dev'",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("update healed pending_aux_json", e))?;
+                Ok(())
+            })
+            .expect("verify early dev v7 healing on v8 upgrade");
+    }
 }

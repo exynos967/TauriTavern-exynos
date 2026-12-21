@@ -9,6 +9,7 @@ import {
     event_types,
 } from '../script.js';
 import { t } from './i18n.js';
+import { capturePresetRevisions } from './util/preset-revision-store.js';
 import { onDocumentInput } from './tauri/document-input-dispatch.js';
 import { isDrawerHydrated, onDrawerHydrated } from '../tauri/main/services/drawer-runtime/drawer-hydrator.js';
 
@@ -74,6 +75,7 @@ function syncKoboldLeftNavDom() {
 }
 
 export function loadKoboldSettings(data, preset, settings, adjustments = []) {
+    capturePresetRevisions(data?.preset_revisions);
     koboldai_setting_names = data.koboldai_setting_names;
     koboldai_settings = data.koboldai_settings;
     koboldai_settings.forEach(function (item, i) {

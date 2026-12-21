@@ -1,0 +1,9 @@
+mod chat_and_character;
+mod context_compiler;
+mod outbox_recovery;
+mod prompt_template;
+mod script_lifecycle;
+mod support;
+mod tavern_helper_generation;
+mod tavern_helper_vars;
+mod worldinfo_graph;

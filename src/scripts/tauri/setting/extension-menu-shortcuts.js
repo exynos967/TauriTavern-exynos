@@ -45,6 +45,15 @@ const SHORTCUTS = [
         },
     },
     {
+        id: 'script-manager',
+        label: 'Script Manager',
+        icon: 'fa-scroll',
+        open: async () => {
+            const { openScriptManagerPanel } = await import('./script-manager.js');
+            await openScriptManagerPanel();
+        },
+    },
+    {
         id: 'reload-frontend',
         label: 'Reload Frontend',
         icon: 'fa-arrows-rotate',

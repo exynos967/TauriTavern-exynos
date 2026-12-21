@@ -1,9 +1,9 @@
-// The data the perf suites run on. The frontend suite serves it through the Web Host; the backend replay reads the
+// The data the perf suites run on. The frontend suite serves it through the mock Tauri host; the backend replay reads the
 // same data from a data root laid out like the native host's.
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
-import { createWebHostFixture } from '../helpers/web-host-fixture.mjs';
+import { createMockTauriFixture } from '../helpers/mock-tauri-host/fixture.mjs';
 import { defaultSettings, defaultTheme, systemExtensions } from '../helpers/frontend-content.mjs';
 import { statusBarDocument } from './status-bar.mjs';
 
@@ -241,7 +241,7 @@ export function perfSettings() {
     return settings;
 }
 
-/** The page's Web Host data: the fixture's arguments plus the dataset. */
+/** The page's mock host data: the fixture's arguments plus the dataset. */
 export function pageData() {
     return { settings: perfSettings(), theme: defaultTheme, extensions: systemExtensions, ...dataset() };
 }
@@ -272,7 +272,7 @@ function cardPng(cardJson) {
 /** Writes the dataset under `root` in the native host's data directory layout. */
 export async function writeDataRoot(root) {
     const data = pageData();
-    const fixture = createWebHostFixture(data.settings, data.theme, data.extensions);
+    const fixture = createMockTauriFixture(data.settings, data.theme, data.extensions);
     const get = url => JSON.parse(fixture.backend.handle({ method: 'POST', url, headers: {}, body: '{}' }).body);
     const { session, messages, runs } = data.assistant;
     const agent = '_tauritavern/agent-workspaces';

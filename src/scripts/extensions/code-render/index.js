@@ -9,7 +9,7 @@ import {
 } from '../../extensions.js';
 const MODULE_NAME = 'code-render';
 const defaultSettings = {
-    enabled: false,
+    enabled: true,
     replace_last_message_by_default: false,
 };
 

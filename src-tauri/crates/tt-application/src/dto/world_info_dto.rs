@@ -9,6 +9,12 @@ pub struct WorldInfoJsonDto {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldInfoCommitResultDto {
+    pub revision: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NormalizeWorldInfoNameDto {
     pub name: String,
@@ -22,8 +28,11 @@ pub struct NormalizeWorldInfoNameResponseDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeleteWorldInfoDto {
     pub name: String,
+    #[serde(default, alias = "expected_revision")]
+    pub expected_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -18,7 +18,7 @@ use crate::repositories::settings_fields::{
     UserSettingsSections, read_legacy_flat_tauritavern_settings,
 };
 use crate::repositories::sqlite_preset_repository::{
-    META_LEGACY_PRESETS_MIGRATED, preset_type_db_key,
+    ALL_PRESET_TYPES, META_LEGACY_PRESETS_MIGRATED, preset_type_db_key, preset_type_from_db_key,
 };
 use crate::sillytavern_sorting::{
     compare_js_default, compare_sillytavern_name, sort_paths_by_file_name_js_default,
@@ -40,7 +40,8 @@ use tt_domain::models::settings::{
     ChatBackupSettings, DynamicThemeSettings, SettingsSnapshot, TauriTavernSettings,
 };
 use tt_ports::repositories::settings_repository::{
-    SettingsAggregateSignature, SettingsCommitResult, SettingsRepository, StoredUserSettings,
+    PresetsSettingsSnapshot, SettingsAggregateSignature, SettingsCommitResult, SettingsRepository,
+    StoredUserSettings,
 };
 
 const REVISION_ALGORITHM: &str = "tt-user-settings-sections-sha256-v2";
@@ -62,6 +63,13 @@ const FS_PRESET_DIRECTORIES: &[&str] = &[
 ];
 
 type DefaultSettingsLoader = Arc<dyn Fn() -> Result<JsonDocument, DomainError> + Send + Sync>;
+
+struct SqlitePresetSnapshotRow {
+    preset_type: String,
+    name: String,
+    raw_json: String,
+    revision: i64,
+}
 
 struct DefaultSections {
     loader: Option<DefaultSettingsLoader>,
@@ -434,6 +442,148 @@ impl SqliteSettingsRepository {
             names.push(name);
         }
         Ok((settings, names))
+    }
+
+    fn preset_type_index(preset_type: &PresetType) -> usize {
+        match preset_type {
+            PresetType::Kobold => 0,
+            PresetType::Novel => 1,
+            PresetType::OpenAI => 2,
+            PresetType::TextGen => 3,
+            PresetType::Instruct => 4,
+            PresetType::Context => 5,
+            PresetType::SysPrompt => 6,
+            PresetType::Reasoning => 7,
+        }
+    }
+
+    fn read_sqlite_presets_snapshot_on_conn(
+        conn: &rusqlite::Connection,
+    ) -> Result<(Vec<SqlitePresetSnapshotRow>, bool), DomainError> {
+        let rows = query_vec(
+            conn,
+            "SELECT preset_type, name, raw_json, revision FROM presets ORDER BY preset_type, name",
+            [],
+            |row| {
+                Ok(SqlitePresetSnapshotRow {
+                    preset_type: row.get(0)?,
+                    name: row.get(1)?,
+                    raw_json: row.get(2)?,
+                    revision: row.get(3)?,
+                })
+            },
+            [
+                "Prepare read presets snapshot",
+                "Query presets snapshot",
+                "Collect presets snapshot",
+            ],
+        )?;
+        let migrated: Option<String> = conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = ?1",
+                [META_LEGACY_PRESETS_MIGRATED],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Check legacy preset migration marker", e))?;
+        Ok((rows, migrated.as_deref() == Some("1")))
+    }
+
+    fn build_presets_snapshot(
+        sqlite_rows: Vec<SqlitePresetSnapshotRow>,
+        legacy_rows: Vec<(PresetType, String, String)>,
+    ) -> PresetsSettingsSnapshot {
+        let mut buckets: [Vec<(String, String, i64)>; 8] = Default::default();
+        let mut seen: [HashSet<String>; 8] = Default::default();
+
+        for row in sqlite_rows {
+            let Some(preset_type) = preset_type_from_db_key(&row.preset_type) else {
+                continue;
+            };
+            let idx = Self::preset_type_index(&preset_type);
+            if seen[idx].insert(row.name.clone()) {
+                buckets[idx].push((row.name, row.raw_json, row.revision));
+            }
+        }
+
+        for (preset_type, name, raw_content) in legacy_rows {
+            let idx = Self::preset_type_index(&preset_type);
+            if seen[idx].insert(name.clone()) {
+                buckets[idx].push((name, raw_content, 0));
+            }
+        }
+
+        let mut preset_revisions: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+        for preset_type in &ALL_PRESET_TYPES {
+            let idx = Self::preset_type_index(preset_type);
+            if buckets[idx].is_empty() {
+                continue;
+            }
+            let api_bucket = preset_revisions
+                .entry(preset_type.to_api_id().to_owned())
+                .or_default();
+            for (name, _, revision) in &buckets[idx] {
+                api_bucket.insert(name.clone(), *revision);
+            }
+        }
+
+        let split_ai = |mut items: Vec<(String, String, i64)>| -> (Vec<String>, Vec<String>) {
+            items.sort_by(|a, b| compare_sillytavern_name(&a.0, &b.0));
+            let mut settings = Vec::with_capacity(items.len());
+            let mut names = Vec::with_capacity(items.len());
+            for (name, raw_content, _) in items {
+                settings.push(raw_content);
+                names.push(name);
+            }
+            (settings, names)
+        };
+
+        let to_raw_objects = |mut items: Vec<(String, String, i64)>| -> Vec<Box<RawValue>> {
+            items.sort_by(|a, b| {
+                compare_js_default(&format!("{}.json", a.0), &format!("{}.json", b.0))
+            });
+            let mut out = Vec::with_capacity(items.len());
+            for (_, text, _) in items {
+                if let Ok(raw) = RawValue::from_string(text)
+                    && raw.get().trim_start().starts_with('{')
+                {
+                    out.push(raw);
+                }
+            }
+            out
+        };
+
+        let [
+            kobold_items,
+            novel_items,
+            openai_items,
+            textgen_items,
+            instruct_items,
+            context_items,
+            sysprompt_items,
+            reasoning_items,
+        ] = buckets;
+
+        let (koboldai_settings, koboldai_setting_names) = split_ai(kobold_items);
+        let (novelai_settings, novelai_setting_names) = split_ai(novel_items);
+        let (openai_settings, openai_setting_names) = split_ai(openai_items);
+        let (textgen_settings, textgen_setting_names) = split_ai(textgen_items);
+
+        PresetsSettingsSnapshot {
+            koboldai_settings,
+            koboldai_setting_names,
+            novelai_settings,
+            novelai_setting_names,
+            openai_settings,
+            openai_setting_names,
+            textgen_settings,
+            textgen_setting_names,
+            instruct_presets: to_raw_objects(instruct_items),
+            context_presets: to_raw_objects(context_items),
+            sysprompt_presets: to_raw_objects(sysprompt_items),
+            reasoning_presets: to_raw_objects(reasoning_items),
+            preset_revisions,
+        }
     }
 
     async fn read_table_raw_objects(
@@ -1151,6 +1301,85 @@ impl SettingsRepository for SqliteSettingsRepository {
         self.read_ai_settings(&PresetType::TextGen).await
     }
 
+    async fn get_preset_revisions(
+        &self,
+    ) -> Result<BTreeMap<String, BTreeMap<String, i64>>, DomainError> {
+        let (rows, legacy_migrated): (Vec<(String, String, i64)>, bool) = self
+            .library
+            .read_async(|conn| {
+                let rows = query_vec(
+                    conn,
+                    "SELECT preset_type, name, revision FROM presets ORDER BY preset_type, name",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    [
+                        "Prepare read preset revisions",
+                        "Query preset revisions",
+                        "Collect preset revisions",
+                    ],
+                )?;
+                let migrated: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM schema_meta WHERE key = ?1",
+                        [META_LEGACY_PRESETS_MIGRATED],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_error("Check legacy preset migration marker", e))?;
+                Ok((rows, migrated.as_deref() == Some("1")))
+            })
+            .await?;
+
+        let mut revisions: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+        for (type_key, name, revision) in rows {
+            let Some(preset_type) = preset_type_from_db_key(&type_key) else {
+                continue;
+            };
+            revisions
+                .entry(preset_type.to_api_id().to_owned())
+                .or_default()
+                .insert(name, revision);
+        }
+
+        if !legacy_migrated {
+            for preset_type in &ALL_PRESET_TYPES {
+                let legacy_dir = self.user_dir.join(preset_type.directory_name());
+                let legacy_files = load_named_preset_files(&legacy_dir).await?;
+                if legacy_files.is_empty() {
+                    continue;
+                }
+                let api_bucket = revisions
+                    .entry(preset_type.to_api_id().to_owned())
+                    .or_default();
+                for file in legacy_files {
+                    api_bucket.entry(file.name).or_insert(0);
+                }
+            }
+        }
+
+        Ok(revisions)
+    }
+
+    async fn get_presets_snapshot(&self) -> Result<PresetsSettingsSnapshot, DomainError> {
+        let (sqlite_rows, legacy_migrated) = self
+            .library
+            .read_async(Self::read_sqlite_presets_snapshot_on_conn)
+            .await?;
+
+        let mut legacy_rows = Vec::new();
+        if !legacy_migrated {
+            for preset_type in &ALL_PRESET_TYPES {
+                let legacy_dir = self.user_dir.join(preset_type.directory_name());
+                let legacy_files = load_named_preset_files(&legacy_dir).await?;
+                for file in legacy_files {
+                    legacy_rows.push((preset_type.clone(), file.name, file.raw_content));
+                }
+            }
+        }
+
+        Ok(Self::build_presets_snapshot(sqlite_rows, legacy_rows))
+    }
+
     async fn get_world_names(&self) -> Result<Vec<String>, DomainError> {
         self.library
             .read_async(|conn| {
@@ -1616,7 +1845,48 @@ mod tests {
         assert_eq!(parsed_instruct[1]["input_sequence"], "<|im_start|>");
         assert_eq!(parsed_instruct[2]["input_sequence"], "FS_LEGACY");
 
-        // 4. Updating an existing SQLite preset invalidates signature again (revision + sha256 change).
+        // 4. Preset revisions expose authoritative monotonic SQLite revisions plus `0` for unmigrated legacy files.
+        let snapshot_before = settings_repo.get_presets_snapshot().await.unwrap();
+        let revisions_before = settings_repo.get_preset_revisions().await.unwrap();
+        assert_eq!(snapshot_before.preset_revisions, revisions_before);
+        assert_eq!(
+            snapshot_before.openai_setting_names,
+            vec!["LegacyOnly", "Shared", "SqliteOnly"]
+        );
+        let shared_rev_1 = revisions_before
+            .get("openai")
+            .and_then(|map| map.get("Shared"))
+            .copied()
+            .expect("Shared revision present");
+        let sqlite_only_rev = revisions_before
+            .get("openai")
+            .and_then(|map| map.get("SqliteOnly"))
+            .copied()
+            .expect("SqliteOnly revision present");
+        let alpaca_rev = revisions_before
+            .get("instruct")
+            .and_then(|map| map.get("Alpaca"))
+            .copied()
+            .expect("Alpaca revision present");
+        assert_eq!(shared_rev_1, 1);
+        assert_eq!(sqlite_only_rev, 2);
+        assert_eq!(alpaca_rev, 3);
+        assert_eq!(
+            revisions_before
+                .get("openai")
+                .and_then(|map| map.get("LegacyOnly"))
+                .copied(),
+            Some(0)
+        );
+        assert_eq!(
+            revisions_before
+                .get("instruct")
+                .and_then(|map| map.get("LegacyInstruct"))
+                .copied(),
+            Some(0)
+        );
+
+        // 5. Updating an existing SQLite preset invalidates signature again and advances revision monotonically.
         preset_repo
             .save_preset(
                 "Shared",
@@ -1630,8 +1900,16 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(sig_after_insert, sig_after_update);
+        let revisions_after_update = settings_repo.get_preset_revisions().await.unwrap();
+        assert_eq!(
+            revisions_after_update
+                .get("openai")
+                .and_then(|map| map.get("Shared"))
+                .copied(),
+            Some(5)
+        );
 
-        // 5. Deleting a SQLite-only preset removes it and invalidates signature again.
+        // 6. Deleting a SQLite-only preset removes it and invalidates signature again.
         preset_repo
             .delete_preset("SqliteOnly", &PresetType::OpenAI)
             .await
@@ -1643,5 +1921,214 @@ mod tests {
         assert_ne!(sig_after_update, sig_after_delete);
         let (_, remaining_openai_names) = settings_repo.get_openai_settings().await.unwrap();
         assert_eq!(remaining_openai_names, vec!["LegacyOnly", "Shared"]);
+        let revisions_after_delete = settings_repo.get_preset_revisions().await.unwrap();
+        assert_eq!(
+            revisions_after_delete
+                .get("openai")
+                .and_then(|map| map.get("SqliteOnly"))
+                .copied(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn presets_single_snapshot_returns_matching_body_and_revision_under_interleaved_writes() {
+        use crate::repositories::SqlitePresetRepository;
+        use std::sync::Barrier;
+        use tt_ports::repositories::preset_repository::PresetRepository;
+
+        let temp = tempfile::tempdir().unwrap();
+        let user_dir = temp.path().join("default-user");
+        let library = SqliteLibrary::open(temp.path()).unwrap();
+        let preset_repo = Arc::new(SqlitePresetRepository::new(Arc::clone(&library)));
+        let settings_repo = Arc::new(SqliteSettingsRepository::new(
+            Arc::clone(&library),
+            user_dir,
+            JsonDocument::parse(b"{}").unwrap(),
+            TauriTavernSettings::default(),
+            Arc::default(),
+            1024 * 1024,
+        ));
+
+        // Seed two presets across distinct APIs with body version tags matching their exact revisions.
+        let shared_rev1 = preset_repo
+            .save_preset_with_revision(
+                "Shared",
+                &PresetType::OpenAI,
+                JsonDocument::parse(br#"{"marker":"v1","version":1}"#).unwrap(),
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let alpaca_rev1 = preset_repo
+            .save_preset_with_revision(
+                "Alpaca",
+                &PresetType::Instruct,
+                JsonDocument::parse(br#"{"input_sequence":"v1","version":2}"#).unwrap(),
+                Some(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shared_rev1, 1);
+        assert_eq!(alpaca_rev1, 2);
+
+        // Part 1 (Deterministic): Open a DEFERRED WAL read snapshot at v1, commit external v2
+        // writes on a background thread while the snapshot is active, and verify the snapshot
+        // reader still observes consistent (v1 body, v1 revision) pairs — never (v1 body, v2 rev).
+        let snapshot_acquired = Arc::new(Barrier::new(2));
+        let write_committed = Arc::new(Barrier::new(2));
+        let writer_lib = Arc::clone(&library);
+        let writer_acq = Arc::clone(&snapshot_acquired);
+        let writer_done = Arc::clone(&write_committed);
+        let writer_thread = std::thread::spawn(move || {
+            writer_acq.wait();
+            writer_lib
+                .with_tx(|tx| {
+                    tx.execute(
+                        "UPDATE presets SET raw_json = ?1, revision = 3 WHERE preset_type = ?2 AND name = 'Shared'",
+                        params![
+                            r#"{"name":"Shared","marker":"v2","version":3}"#,
+                            preset_type_db_key(&PresetType::OpenAI)
+                        ],
+                    )
+                    .map_err(|e| map_sqlite_error("update Shared to v2", e))?;
+                    tx.execute(
+                        "UPDATE presets SET raw_json = ?1, revision = 4 WHERE preset_type = ?2 AND name = 'Alpaca'",
+                        params![
+                            r#"{"name":"Alpaca","input_sequence":"v2","version":4}"#,
+                            preset_type_db_key(&PresetType::Instruct)
+                        ],
+                    )
+                    .map_err(|e| map_sqlite_error("update Alpaca to v2", e))?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, '4')",
+                        [crate::sqlite::PRESETS_REVISION_WATERMARK_KEY],
+                    )
+                    .map_err(|e| map_sqlite_error("advance preset watermark", e))?;
+                    Ok(())
+                })
+                .expect("external commit succeeds");
+            writer_done.wait();
+        });
+
+        let snapshot_v1 = library
+            .with_read(|conn| {
+                // Force DEFERRED transaction to acquire its WAL read snapshot at v1.
+                let _: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM presets", [], |row| row.get(0))
+                    .map_err(|e| map_sqlite_error("acquire snapshot", e))?;
+                snapshot_acquired.wait();
+                write_committed.wait();
+                let (rows, _) =
+                    SqliteSettingsRepository::read_sqlite_presets_snapshot_on_conn(conn)?;
+                Ok(SqliteSettingsRepository::build_presets_snapshot(
+                    rows,
+                    Vec::new(),
+                ))
+            })
+            .expect("single-snapshot read succeeds");
+        writer_thread.join().expect("join writer thread");
+
+        let shared_idx_v1 = snapshot_v1
+            .openai_setting_names
+            .iter()
+            .position(|n| n == "Shared")
+            .unwrap();
+        let shared_body_v1: Value =
+            serde_json::from_str(&snapshot_v1.openai_settings[shared_idx_v1]).unwrap();
+        assert_eq!(shared_body_v1["marker"], "v1");
+        assert_eq!(shared_body_v1["version"], 1);
+        assert_eq!(
+            snapshot_v1.preset_revisions["openai"]["Shared"], 1,
+            "snapshot must pair v1 OpenAI body with revision 1"
+        );
+        let alpaca_body_v1: Value =
+            serde_json::from_str(snapshot_v1.instruct_presets[0].get()).unwrap();
+        assert_eq!(alpaca_body_v1["input_sequence"], "v1");
+        assert_eq!(alpaca_body_v1["version"], 2);
+        assert_eq!(
+            snapshot_v1.preset_revisions["instruct"]["Alpaca"], 2,
+            "snapshot must pair v1 Instruct body with revision 2"
+        );
+
+        // Fresh snapshot now observes consistent (v2 body, v2 revision) pairs.
+        let snapshot_v2 = settings_repo.get_presets_snapshot().await.unwrap();
+        let shared_idx_v2 = snapshot_v2
+            .openai_setting_names
+            .iter()
+            .position(|n| n == "Shared")
+            .unwrap();
+        let shared_body_v2: Value =
+            serde_json::from_str(&snapshot_v2.openai_settings[shared_idx_v2]).unwrap();
+        assert_eq!(shared_body_v2["marker"], "v2");
+        assert_eq!(shared_body_v2["version"], 3);
+        assert_eq!(snapshot_v2.preset_revisions["openai"]["Shared"], 3);
+
+        // Part 2 (Concurrent): Interleave 30 preset writes with 50 concurrent snapshot reads and
+        // assert every preset body's version tag ALWAYS equals its snapshot revision.
+        let writer_presets = Arc::clone(&preset_repo);
+        let writer = tokio::spawn(async move {
+            let mut shared_rev = 3_i64;
+            let mut alpaca_rev = 4_i64;
+            for (step, next_expected_rev) in (0..30).zip(5_i64..) {
+                if step % 2 == 0 {
+                    let body = format!(r#"{{"version":{next_expected_rev},"step":{step}}}"#);
+                    let actual = writer_presets
+                        .save_preset_with_revision(
+                            "Shared",
+                            &PresetType::OpenAI,
+                            JsonDocument::parse(body.as_bytes()).unwrap(),
+                            Some(shared_rev),
+                        )
+                        .await
+                        .expect("sequential Shared update");
+                    assert_eq!(actual, next_expected_rev);
+                    shared_rev = actual;
+                } else {
+                    let body = format!(r#"{{"version":{next_expected_rev},"step":{step}}}"#);
+                    let actual = writer_presets
+                        .save_preset_with_revision(
+                            "Alpaca",
+                            &PresetType::Instruct,
+                            JsonDocument::parse(body.as_bytes()).unwrap(),
+                            Some(alpaca_rev),
+                        )
+                        .await
+                        .expect("sequential Alpaca update");
+                    assert_eq!(actual, next_expected_rev);
+                    alpaca_rev = actual;
+                }
+            }
+        });
+
+        let reader_settings = Arc::clone(&settings_repo);
+        let reader = tokio::spawn(async move {
+            for _ in 0..50 {
+                let snap = reader_settings.get_presets_snapshot().await.unwrap();
+                let shared_idx = snap
+                    .openai_setting_names
+                    .iter()
+                    .position(|n| n == "Shared")
+                    .expect("Shared present");
+                let shared_body: Value =
+                    serde_json::from_str(&snap.openai_settings[shared_idx]).unwrap();
+                assert_eq!(
+                    shared_body["version"].as_i64(),
+                    Some(snap.preset_revisions["openai"]["Shared"]),
+                    "OpenAI body version must match snapshot revision"
+                );
+
+                let alpaca_body: Value =
+                    serde_json::from_str(snap.instruct_presets[0].get()).unwrap();
+                assert_eq!(
+                    alpaca_body["version"].as_i64(),
+                    Some(snap.preset_revisions["instruct"]["Alpaca"]),
+                    "Instruct body version must match snapshot revision"
+                );
+            }
+        });
+
+        writer.await.unwrap();
+        reader.await.unwrap();
     }
 }

@@ -714,15 +714,40 @@ pub fn upsert_parsed_chat_in_tx(
     parsed: &ParsedChatPayload,
     mtime_ms: i64,
 ) -> Result<i64, DomainError> {
-    let existing_chat_id: Option<i64> = query_optional(
+    upsert_parsed_chat_with_revision_in_tx(tx, kind, owner_key, file_name, parsed, mtime_ms, None)
+        .map(|(chat_id, _)| chat_id)
+}
+
+/// Inserts or incrementally updates one parsed chat inside an active SQLite transaction,
+/// enforcing an optional optimistic-locking `expected_revision` check (`0` for newly created rows)
+/// and returning `(chat_id, new_revision)`.
+pub fn upsert_parsed_chat_with_revision_in_tx(
+    tx: &Transaction<'_>,
+    kind: &str,
+    owner_key: &str,
+    file_name: &str,
+    parsed: &ParsedChatPayload,
+    mtime_ms: i64,
+    expected_revision: Option<i64>,
+) -> Result<(i64, i64), DomainError> {
+    let existing: Option<(i64, i64)> = query_optional(
         tx,
-        "SELECT id FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+        "SELECT id, revision FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
         params![kind, owner_key, file_name],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
         "Failed to check existing chat row during upsert",
     )?;
+    let current_revision = existing.map(|(_, rev)| rev).unwrap_or(0);
+    if let Some(expected) = expected_revision
+        && expected != current_revision
+    {
+        return Err(DomainError::Conflict(format!(
+            "Chat revision conflict for {kind}/{owner_key}/{file_name}: expected revision {expected}, current revision {current_revision}"
+        )));
+    }
+    let next_revision = current_revision + 1;
 
-    let chat_id = if let Some(chat_id) = existing_chat_id {
+    let chat_id = if let Some((chat_id, _)) = existing {
         exec(
             tx,
             "UPDATE chats
@@ -736,9 +761,9 @@ pub fn upsert_parsed_chat_in_tx(
                  last_message_date = ?8,
                  last_message_epoch_ms = ?9,
                  byte_size = ?10,
-                 revision = revision + 1,
-                 updated_at_ms = ?11
-             WHERE id = ?12",
+                 revision = ?11,
+                 updated_at_ms = ?12
+             WHERE id = ?13",
             params![
                 parsed.integrity,
                 parsed.chat_id_hash,
@@ -750,6 +775,7 @@ pub fn upsert_parsed_chat_in_tx(
                 parsed.last_message_date,
                 mtime_ms,
                 parsed.byte_size,
+                next_revision,
                 mtime_ms,
                 chat_id,
             ],
@@ -880,7 +906,7 @@ pub fn upsert_parsed_chat_in_tx(
         chat_id
     };
 
-    Ok(chat_id)
+    Ok((chat_id, next_revision))
 }
 
 /// Migrates all `tt-adapter-storage-core` structured flat files from `source_root`

@@ -27,13 +27,18 @@ export function resolveTauriTavernSettingsCapabilities(notificationState) {
     };
 }
 
+/**
+ * @param {unknown} stats
+ * @returns {{ originalBytes: number, storedBytes: number } | null}
+ */
 function normalizeChatBackupStorageStats(stats) {
     if (stats === null) {
         return null;
     }
 
-    const originalBytes = Number(stats?.original_bytes);
-    const storedBytes = Number(stats?.stored_bytes);
+    const record = stats && typeof stats === 'object' ? /** @type {Record<string, unknown>} */ (stats) : null;
+    const originalBytes = Number(record?.original_bytes);
+    const storedBytes = Number(record?.stored_bytes);
     if (
         !Number.isSafeInteger(originalBytes)
         || originalBytes < 0

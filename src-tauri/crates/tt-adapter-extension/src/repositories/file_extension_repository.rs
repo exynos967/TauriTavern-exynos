@@ -51,7 +51,6 @@ const SYSTEM_EXTENSIONS: &[&str] = &[
     "gallery",
     "memory",
     "quick-reply",
-    "stable-diffusion",
     "token-counter",
     "vectors",
     "tauritavern-version",

@@ -29,17 +29,60 @@ const AGENT_RUN_STATUSES = new Set([
 ]);
 
 /**
- * @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps
+ * @typedef {import('../context/types.js').TauriMainContext['safeInvoke']} SafeInvoke
+ * @typedef {{
+ *   chatRef?: TauriTavernChatRef;
+ *   stableChatId?: string;
+ *   stable_chat_id?: string;
+ *   statuses?: TauriTavernAgentRunStatus[];
+ *   before?: TauriTavernAgentRunListCursor | {
+ *     runId?: string;
+ *     run_id?: string;
+ *     createdAt?: string | Date;
+ *     created_at?: string | Date;
+ *   };
+ *   limit?: number;
+ * }} ListRunsInput
+ * @typedef {{
+ *   runId: string;
+ *   afterSeq?: number;
+ *   beforeSeq?: number;
+ *   limit?: number;
+ *   invocationId?: string;
+ *   includeTimelineProjection?: boolean;
+ * }} ReadEventsInput
+ * @typedef {{ runId: string; path: string }} WorkspaceReadInput
+ * @typedef {{ runId: string; taskId: string; includeResult?: boolean }} ReadTaskDetailInput
+ * @typedef {{ runId: string; invocationId?: string; round: number; maxChars?: number }} ReadModelTurnInput
+ * @typedef {{
+ *   chatRef?: TauriTavernChatRef;
+ *   stableChatId?: string;
+ *   candidateStateIds?: readonly string[];
+ *   candidate_state_ids?: readonly string[];
+ * }} PruneChatPersistentStatesInput
+ * @typedef {{
+ *   afterSeq?: number;
+ *   limit?: number;
+ *   intervalMs?: number;
+ *   onError?: (error: unknown) => void;
+ * }} SubscribeEventsOptions
+ */
+
+/**
+ * @param {{ safeInvoke: SafeInvoke }} deps
  */
 export function createAgentRunRuntimeApi({ safeInvoke }) {
-    const runHandle = createActionHandle(safeInvoke, 'agent_run_handle');
-    const guidance = createAgentRunGuidanceApi({ safeInvoke });
+    const invokeAny = /** @type {(command: string, args?: any) => Promise<any>} */ (safeInvoke);
+    const runHandle = createActionHandle(invokeAny, 'agent_run_handle');
+    const guidance = createAgentRunGuidanceApi({ safeInvoke: invokeAny });
 
+    /** @param {string} runId */
     async function cancel(runId) {
         const normalizedRunId = requireRunId(runId);
         return runHandle('cancel_run', { runId: normalizedRunId });
     }
 
+    /** @param {ListRunsInput} [input] */
     async function listRuns(input = {}) {
         if (!isPlainObject(input)) {
             throw new Error('Agent listRuns input must be an object');
@@ -67,6 +110,7 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         });
     }
 
+    /** @param {ReadEventsInput} input */
     async function readEvents(input) {
         const runId = requireRunId(input?.runId);
         const hasInvocationId = Object.prototype.hasOwnProperty.call(input || {}, 'invocationId');
@@ -84,15 +128,24 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         });
     }
 
+    /** @param {WorkspaceReadInput} input */
     async function readWorkspaceFile(input) {
         return runHandle('read_workspace_file', workspaceReadInput(input));
     }
 
+    /**
+     * @param {WorkspaceReadInput} input
+     * @returns {Promise<Uint8Array<ArrayBuffer>>}
+     */
     async function readWorkspaceBytes(input) {
         const data = await safeInvoke('read_agent_workspace_bytes', { dto: workspaceReadInput(input) });
-        return readByteResponse(data);
+        const bytes = readByteResponse(data);
+        return bytes.buffer instanceof ArrayBuffer
+            ? /** @type {Uint8Array<ArrayBuffer>} */ (bytes)
+            : new Uint8Array(bytes);
     }
 
+    /** @param {ReadTaskDetailInput} input */
     async function readTaskDetail(input) {
         const runId = requireRunId(input?.runId);
         const taskId = String(input?.taskId || '').trim();
@@ -104,6 +157,7 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         return runHandle('read_task_detail', { runId, taskId, includeResult });
     }
 
+    /** @param {ReadModelTurnInput} input */
     async function readModelTurn(input) {
         const runId = requireRunId(input?.runId);
         const round = Number(input?.round);
@@ -124,6 +178,7 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         });
     }
 
+    /** @param {PruneChatPersistentStatesInput} [input] */
     async function pruneChatPersistentStates(input = {}) {
         if (!isPlainObject(input)) {
             throw new Error('Agent pruneChatPersistentStates input must be an object');
@@ -141,6 +196,12 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         });
     }
 
+    /**
+     * @param {string} runId
+     * @param {(event: TauriTavernAgentRunEvent) => void} handler
+     * @param {SubscribeEventsOptions} [options]
+     * @returns {TauriTavernHostUnsubscribe}
+     */
     function subscribe(runId, handler, options = {}) {
         const normalizedRunId = requireRunId(runId);
         if (typeof handler !== 'function') {
@@ -150,6 +211,7 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
         const intervalMs = normalizePollInterval(options?.intervalMs);
         let afterSeq = Number(options?.afterSeq || 0);
         let stopped = false;
+        /** @type {ReturnType<typeof setTimeout> | null} */
         let timer = null;
 
         const tick = async () => {
@@ -209,6 +271,7 @@ export function createAgentRunRuntimeApi({ safeInvoke }) {
     };
 }
 
+/** @param {WorkspaceReadInput} input */
 function workspaceReadInput(input) {
     const runId = requireRunId(input?.runId);
     const path = String(input?.path || '').trim();
@@ -216,12 +279,25 @@ function workspaceReadInput(input) {
     return { runId, path };
 }
 
+/**
+ * @template TEmpty
+ * @param {unknown} value
+ * @param {{
+ *   arrayError: string;
+ *   emptyError: string;
+ *   validate?: (item: string) => void;
+ *   emptyResult: TEmpty;
+ * }} options
+ * @returns {string[] | TEmpty}
+ */
 function normalizeUniqueStringList(value, { arrayError, emptyError, validate, emptyResult }) {
     if (!Array.isArray(value)) {
         throw new Error(arrayError);
     }
 
+    /** @type {string[]} */
     const items = [];
+    /** @type {Set<string>} */
     const seen = new Set();
     for (const raw of value) {
         const item = String(raw ?? '').trim();
@@ -238,6 +314,7 @@ function normalizeUniqueStringList(value, { arrayError, emptyError, validate, em
     return items.length ? items : emptyResult;
 }
 
+/** @param {unknown} value */
 function normalizeRunStatuses(value) {
     if (value == null) {
         return undefined;
@@ -254,6 +331,7 @@ function normalizeRunStatuses(value) {
     });
 }
 
+/** @param {unknown} value */
 function normalizeRunListBefore(value) {
     if (value == null) {
         return undefined;
@@ -270,6 +348,7 @@ function normalizeRunListBefore(value) {
     return { createdAt, runId };
 }
 
+/** @param {unknown} value */
 function normalizeRunListCursorTimestamp(value) {
     if (value instanceof Date) {
         if (Number.isNaN(value.getTime())) {
@@ -288,6 +367,7 @@ function normalizeRunListCursorTimestamp(value) {
     return parsed.toISOString();
 }
 
+/** @param {unknown} value */
 function normalizeRunListLimit(value) {
     if (value == null) {
         return undefined;
@@ -299,14 +379,16 @@ function normalizeRunListLimit(value) {
     return limit;
 }
 
+/** @param {unknown} value */
 function normalizeStateIdList(value) {
     return normalizeUniqueStringList(value, {
         arrayError: 'candidateStateIds must be an array',
         emptyError: 'candidateStateIds contains an empty state id',
-        emptyResult: [],
+        emptyResult: /** @type {string[]} */ ([]),
     });
 }
 
+/** @param {unknown} value */
 function normalizePollInterval(value) {
     const intervalMs = Number(value || DEFAULT_EVENT_POLL_MS);
     if (!Number.isFinite(intervalMs) || intervalMs < 100) {

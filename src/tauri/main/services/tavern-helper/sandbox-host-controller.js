@@ -13,8 +13,9 @@ import {
 } from './mirror-validation.js';
 import {
     DEFAULT_MIN_HEIGHT_PX, applyBoundScriptIdentity, captureBoundScriptIdentity,
-    consumeGranularPendingScopes, createSandboxIframe, isContextBoundWriteRpc,
-    isForeignScriptScope, renderViolationBanner, restampQueuedSyncEntry, selectHandshakeFlushQueue,
+    consumeGranularPendingScopes, createRetryableTeardown, createSandboxIframe, createSandboxRpcScheduler,
+    getSafeHostPortFacade, isContextBoundWriteRpc, isForeignScriptScope, renderViolationBanner,
+    restampQueuedSyncEntry, safeInvokeHostCallback, safePostMessage, safeReportSandboxError, selectHandshakeFlushQueue,
 } from './sandbox-host-helpers.js';
 import { buildTavernHelperSrcdoc } from './sandbox-prelude.js';
 import { createSandboxRpcDispatcher } from './sandbox-rpc-dispatch.js';
@@ -63,7 +64,8 @@ export { sanitizeToastRequest };
  * @property {(heightPx: number) => void} [onHeightChange]
  * @property {(violation: { code: string; message: string; operation: string }) => void} [onViolation]
  * @property {(req: TavernHelperPopupRequest) => Promise<unknown>} [onPopup]
- * @property {(req: TavernHelperToastRequest) => void} [onToast]
+ * @property {(req: TavernHelperToastRequest) => unknown} [onToast]
+ * @property {(context: string, error: unknown) => void} [reportError]
  * @property {(req: TavernHelperOverlaySlotRequest) => unknown} [onOverlayRequest]
  * @property {() => unknown} [onOverlayClose]
  * @property {(req: TavernHelperOverlaySlotRequest) => unknown} [onOverlaySlotChange]
@@ -136,10 +138,17 @@ export function mountTavernHelperSandbox(options) {
     let pendingMirrorSync = null;
     /** @type {{ mirror: Record<string, unknown>; contextEpoch: number; chatKey: string; presetName: string; characterId: string; queuedSeq: number } | null} */
     let pendingScriptMetaSync = null;
-    /** Strict FIFO execution queue for ordered state mutations arriving over MessagePort. */
-    let hostWriteQueue = Promise.resolve();
     /** @type {HTMLElement | null} */
     let bannerEl = null;
+
+    /** @param {string} ctx @param {unknown} error */
+    const reportError = (ctx, error) => {
+        try { (options.reportError ?? safeReportSandboxError)(ctx, error); } catch { /* ignore */ }
+    };
+    const teardown = createRetryableTeardown('TauriTavern: TavernHelper sandbox teardown failed', reportError);
+
+    /** @param {Record<string, unknown>} payload */
+    const postToSandbox = (payload) => safePostMessage(hostPort, payload, { isDisposed: () => disposed, reportError });
 
     /** @returns {TauriTavernHelperChatContext} */
     function resolveLiveContext() {
@@ -152,9 +161,13 @@ export function mountTavernHelperSandbox(options) {
     /** @param {{ code: string; message: string; operation: string }} violation */
     function surfaceViolation(violation) {
         if (disposed) return;
-        if (!headless) bannerEl = renderViolationBanner(container, bannerEl, violation);
-        onViolation?.(violation);
+        if (!headless) {
+            try { bannerEl = renderViolationBanner(container, bannerEl, violation); } catch (err) { reportError('renderViolationBanner', err); }
+        }
+        safeInvokeHostCallback('onViolation', () => onViolation?.(violation), reportError);
     }
+
+    const rpcScheduler = createSandboxRpcScheduler({ postToSandbox, surfaceViolation, isDisposed: () => disposed, reportError });
 
     /** @param {{ reset?: boolean }} [snapshotOpts] */
     async function pushContextSnapshot(snapshotOpts = {}) {
@@ -181,7 +194,7 @@ export function mountTavernHelperSandbox(options) {
             if (isReset) { committedChatDataRevision = snapChatRev; chatSwitchResetArmed = false; }
             else if (snapChatRev > committedChatDataRevision) { committedChatDataRevision = snapChatRev; chatSwitchResetArmed = false; }
             consumeGranularPendingScopes(pendingScopeHydration, snapMatches);
-            hostPort.postMessage(envelope);
+            postToSandbox(envelope);
         } catch (error) {
             if (!disposed && transportSeq === snapshotTransportSeq && reqEpoch === controllerContextEpoch && transportSeq >= appliedSnapshotTransportSeq) {
                 const message = error instanceof Error ? error.message : String(error);
@@ -192,11 +205,11 @@ export function mountTavernHelperSandbox(options) {
 
     const dispatchRpc = createSandboxRpcDispatcher({
         container, getContext: resolveLiveContext, bridge, activeFloorGenerations, activeAudioClips,
-        getHostPort: () => hostPort, isDisposed: () => disposed,
+        getHostPort: () => getSafeHostPortFacade(() => hostPort, () => disposed, reportError), isDisposed: () => disposed,
         withSuppressedEcho: (fn) => { suppressEchoDepth += 1; try { fn(); } finally { suppressEchoDepth -= 1; } },
         pushContextSnapshot, onToast, onPopup, onOverlayRequest, onOverlayClose, onOverlaySlotChange,
         onAudio, onReplaceScriptButtons, onGetScriptTrees, onReplaceScriptTrees, allowScriptManagementScopes,
-        onSaveChat, onSaveMetadata,
+        onSaveChat, onSaveMetadata, reportError,
     });
 
     /** @param {MessageEvent} event */
@@ -210,12 +223,15 @@ export function mountTavernHelperSandbox(options) {
             if (Number.isFinite(nextHeight) && nextHeight > 0) {
                 const clamped = Math.max(minHeight, Math.ceil(nextHeight));
                 iframe.style.height = `${clamped}px`;
-                onHeightChange?.(clamped);
+                safeInvokeHostCallback('onHeightChange', () => onHeightChange?.(clamped), reportError);
             }
             return;
         }
 
-        if (msg.type === 'toast') { dispatchHostToast(msg, onToast); return; }
+        if (msg.type === 'toast') {
+            safeInvokeHostCallback('onToast', () => dispatchHostToast(msg, onToast), reportError);
+            return;
+        }
         if (msg.type === 'violation') {
             surfaceViolation({ code: String(msg.code ?? 'TAVERN_HELPER_SANDBOX_VIOLATION'), message: String(msg.message ?? 'Sandbox violation'), operation: String(msg.operation ?? '') });
             return;
@@ -229,41 +245,23 @@ export function mountTavernHelperSandbox(options) {
             const contextBound = isContextBoundWriteRpc(msg.method, reqParams);
             const queuedContext = contextBound ? { ...resolveLiveContext() } : null;
             const queuedScopeSig = queuedContext ? JSON.stringify(buildScopeContext(queuedContext)) : '';
-            const runRpc = async () => {
-                if (disposed) throw new Error('Sandbox disposed before queued RPC executed');
-                if (contextBound && (
-                    reqContextEpoch === undefined
-                    || !Number.isFinite(reqContextEpoch)
-                    || reqContextEpoch !== controllerContextEpoch
-                    || queuedScopeSig !== JSON.stringify(buildScopeContext(resolveLiveContext()))
-                )) {
-                    throw new Error('Stale or unversioned sandbox write rejected after context switch');
-                }
-                return dispatchRpc(msg.method, reqParams);
-            };
-            const execution = (msg.orderedWrite || contextBound)
-                ? (() => {
-                    const chained = hostWriteQueue.then(runRpc);
-                    hostWriteQueue = chained.then(() => {}, () => {});
-                    return chained;
-                })()
-                : runRpc();
-
-            void execution.then(
-                (result) => { if (!disposed && hostPort) hostPort.postMessage({ type: 'rpc_res', id: msg.id, ok: true, result }); },
-                (error) => {
-                    const errObj = error instanceof Error ? error : new Error(String(error));
-                    if (!disposed && errObj instanceof TavernHelperSandboxViolationError) {
-                        surfaceViolation({ code: errObj.code, message: errObj.message, operation: errObj.operation || msg.method });
+            rpcScheduler.schedule({
+                id: msg.id,
+                method: msg.method,
+                orderedWrite: Boolean(msg.orderedWrite || contextBound),
+                runRpc: async (deferPostWrite) => {
+                    if (disposed) throw new Error('Sandbox disposed before queued RPC executed');
+                    if (contextBound && (
+                        reqContextEpoch === undefined
+                        || !Number.isFinite(reqContextEpoch)
+                        || reqContextEpoch !== controllerContextEpoch
+                        || queuedScopeSig !== JSON.stringify(buildScopeContext(resolveLiveContext()))
+                    )) {
+                        throw new Error('Stale or unversioned sandbox write rejected after context switch');
                     }
-                    if (!disposed && hostPort) {
-                        hostPort.postMessage({
-                            type: 'rpc_res', id: msg.id, ok: false, error: errObj.message,
-                            errorName: errObj.name, errorCode: /** @type {any} */ (errObj).code ?? '',
-                        });
-                    }
+                    return dispatchRpc(msg.method, reqParams, { deferPostWrite });
                 },
-            );
+            });
         }
     }
 
@@ -281,7 +279,12 @@ export function mountTavernHelperSandbox(options) {
         hostPort = channel.port1;
         hostPort.onmessage = onPortMessage;
         hostPort.start();
-        iframe.contentWindow?.postMessage({ type: HANDSHAKE_PORT_TYPE, nonce: sessionNonce }, '*', [channel.port2]);
+        try {
+            iframe.contentWindow?.postMessage({ type: HANDSHAKE_PORT_TYPE, nonce: sessionNonce }, '*', [channel.port2]);
+        } catch (err) {
+            reportError('handshakePortTransfer', err);
+            return;
+        }
 
         const needIdentity = pendingIdentitySync || pendingChatSwitchReset, needChatReset = pendingChatSwitchReset;
         const idSyncEpoch = needIdentity ? pendingIdentityEpoch : controllerContextEpoch;
@@ -289,7 +292,7 @@ export function mountTavernHelperSandbox(options) {
         pendingIdentitySync = false; pendingChatSwitchReset = false; pendingMirrorSync = null; pendingScriptMetaSync = null;
         const liveScopeCtx = buildBoundScopeContext(resolveLiveContext());
         if (needIdentity) {
-            hostPort.postMessage({ type: 'context_identity_sync', replace: true, ...(needChatReset ? { reset: true } : {}), contextEpoch: idSyncEpoch, scopeContext: liveScopeCtx });
+            postToSandbox({ type: 'context_identity_sync', replace: true, ...(needChatReset ? { reset: true } : {}), contextEpoch: idSyncEpoch, scopeContext: liveScopeCtx });
         }
         const { validQueuedMirror, validQueuedMeta, flushList, snapshotNeedsReset } = selectHandshakeFlushQueue({
             queuedMirror, queuedScriptMeta, liveScopeCtx, needIdentity, needChatReset, idSyncEpoch, controllerContextEpoch,
@@ -301,16 +304,16 @@ export function mountTavernHelperSandbox(options) {
                 else if (validQueuedMirror.chatDataRevision > committedChatDataRevision) committedChatDataRevision = validQueuedMirror.chatDataRevision;
                 if (validQueuedMirror.chatDataRevision > 0 || sendReset) chatSwitchResetArmed = false;
                 consumeGranularPendingScopes(pendingScopeHydration, getPendingScopeMatches(validQueuedMirror.mirror, pendingScopeHydration, liveScopeCtx));
-                hostPort.postMessage({
+                postToSandbox({
                     type: 'mirror_sync', transportSeq: ++mirrorTransportSeq, contextEpoch: validQueuedMirror.contextEpoch, mirror: validQueuedMirror.mirror,
                     ...(sendReset ? { reset: true } : {}),
                     ...(typeof validQueuedMirror.dataRevision === 'number' ? { dataRevision: validQueuedMirror.dataRevision } : {}),
                 });
             } else if (item.kind === 'meta' && validQueuedMeta) {
-                hostPort.postMessage({ type: 'mirror_sync', transportSeq: ++mirrorTransportSeq, contextEpoch: validQueuedMeta.contextEpoch, mirror: validQueuedMeta.mirror });
+                postToSandbox({ type: 'mirror_sync', transportSeq: ++mirrorTransportSeq, contextEpoch: validQueuedMeta.contextEpoch, mirror: validQueuedMeta.mirror });
             }
         }
-        void pushContextSnapshot({ reset: snapshotNeedsReset });
+        void pushContextSnapshot({ reset: snapshotNeedsReset }).catch((err) => reportError('pushContextSnapshot', err));
     }
 
     window.addEventListener('message', onWindowMessage);
@@ -323,7 +326,7 @@ export function mountTavernHelperSandbox(options) {
                 const metaScopeKey = evt.args?.[2] && typeof evt.args[2] === 'object' ? /** @type {any} */ (evt.args[2]).scopeKey : undefined;
                 if (isForeignScriptScope(resolveLiveContext(), evt.args?.[1], metaScopeKey)) return;
             }
-            hostPort.postMessage({ type: 'event', eventType: evt.type, args: evt.args });
+            postToSandbox({ type: 'event', eventType: evt.type, args: evt.args });
         })
         : () => {};
 
@@ -341,7 +344,7 @@ export function mountTavernHelperSandbox(options) {
             }
             if (liveScope.presetName && payload.scopeKey === `preset:${liveScope.presetName}`) pendingScopeHydration.presetVars = false;
             if (liveScope.characterId && payload.scopeKey === `character:${liveScope.characterId}`) pendingScopeHydration.characterVars = false;
-            hostPort.postMessage({ type: 'mirrorSync', ...payload, contextEpoch: eventEpoch });
+            postToSandbox({ type: 'mirrorSync', ...payload, contextEpoch: eventEpoch });
         })
         : () => {};
 
@@ -387,13 +390,13 @@ export function mountTavernHelperSandbox(options) {
                 pendingMirrorSync = restampQueuedSyncEntry(pendingMirrorSync, controllerContextEpoch);
                 pendingScriptMetaSync = restampQueuedSyncEntry(pendingScriptMetaSync, controllerContextEpoch);
             }
-            if (hostPort) hostPort.postMessage({ type: 'context_identity_sync', replace: true, contextEpoch: controllerContextEpoch, scopeContext: nextScopeCtx });
+            if (hostPort) postToSandbox({ type: 'context_identity_sync', replace: true, contextEpoch: controllerContextEpoch, scopeContext: nextScopeCtx });
             else { pendingIdentitySync = true; pendingIdentityEpoch = controllerContextEpoch; if (realChatChanged) pendingChatSwitchReset = true; }
             return controllerContextEpoch;
         },
         /** @param {Record<string, string>} [nextVars] */
         updateThemeVars(nextVars = collectSmartThemeCssVars()) {
-            if (!disposed && hostPort) hostPort.postMessage({ type: 'theme', vars: nextVars });
+            postToSandbox({ type: 'theme', vars: nextVars });
         },
         /** @param {Record<string, unknown>} mirrorPatch @param {number | { reset?: boolean; dataRevision?: number; revision?: number; contextEpoch?: number; epoch?: number }} [optionsOrRevision] */
         syncMirror(mirrorPatch, optionsOrRevision) {
@@ -452,29 +455,44 @@ export function mountTavernHelperSandbox(options) {
                 else if (nextChatDataRev > committedChatDataRevision) { committedChatDataRevision = nextChatDataRev; chatSwitchResetArmed = false; }
                 consumeGranularPendingScopes(pendingScopeHydration, pendingMatches);
             }
-            hostPort.postMessage({
+            postToSandbox({
                 type: 'mirror_sync', transportSeq: ++mirrorTransportSeq, contextEpoch: controllerContextEpoch, mirror: safeMirror,
                 ...(authorizedReset ? { reset: true } : {}),
                 ...(!scriptMetaOnly && typeof dataRevision === 'number' ? { dataRevision } : {}),
             });
         },
         /** @param {string} eventType @param {unknown[]} args */
-        emitEvent(eventType, args = []) { if (!disposed && hostPort) hostPort.postMessage({ type: 'event', eventType, args }); },
+        emitEvent(eventType, args = []) { postToSandbox({ type: 'event', eventType, args }); },
         dispose() {
-            if (disposed) return;
-            disposed = true; controllerContextEpoch += 1; snapshotTransportSeq += 1; committedChatDataRevision = 0; chatSwitchResetArmed = false;
-            pendingScopeHydration.presetVars = false; pendingScopeHydration.characterVars = false; pendingScopeHydration.charBooks = false;
-            pendingIdentitySync = false; pendingChatSwitchReset = false; pendingMirrorSync = null; pendingScriptMetaSync = null;
-            window.removeEventListener('message', onWindowMessage); unsubscribeBridgeEvents(); unsubscribeMirrorSync();
-            for (const clip of activeAudioClips.values()) { try { clip.pause(); } catch { /* ignore */ } }
-            activeAudioClips.clear();
-            if (bridge && activeFloorGenerations.size > 0) {
-                for (const genId of activeFloorGenerations) void bridge.stopGenerationById(genId).catch(() => {});
-                activeFloorGenerations.clear();
+            if (teardown.isCompleted()) return;
+            if (!disposed) {
+                disposed = true; controllerContextEpoch += 1; snapshotTransportSeq += 1; committedChatDataRevision = 0; chatSwitchResetArmed = false;
+                pendingScopeHydration.presetVars = false; pendingScopeHydration.characterVars = false; pendingScopeHydration.charBooks = false;
+                pendingIdentitySync = false; pendingChatSwitchReset = false; pendingMirrorSync = null; pendingScriptMetaSync = null;
             }
-            if (hostPort) { hostPort.onmessage = null; hostPort.close(); hostPort = null; }
-            if (bannerEl) { bannerEl.remove(); bannerEl = null; }
-            iframe.srcdoc = ''; iframe.removeAttribute('srcdoc'); iframe.remove();
+            teardown.run((step, errors) => {
+                step('winMsg', () => window.removeEventListener('message', onWindowMessage), 'removeWindowMessageListener');
+                step('unsubBridge', () => unsubscribeBridgeEvents(), 'unsubscribeBridgeEvents');
+                step('unsubMirror', () => unsubscribeMirrorSync(), 'unsubscribeMirrorSync');
+                for (const [clipId, clip] of Array.from(activeAudioClips.entries())) {
+                    try { clip.pause(); activeAudioClips.delete(clipId); } catch (err) { reportError('pauseAudioClip', err); errors.push(err); }
+                }
+                if (!bridge) activeFloorGenerations.clear();
+                for (const genId of Array.from(activeFloorGenerations)) {
+                    try { void Promise.resolve(bridge?.stopGenerationById(genId)).catch((err) => reportError('stopGenerationById', err)); activeFloorGenerations.delete(genId); }
+                    catch (err) { reportError('stopGenerationById', err); errors.push(err); }
+                }
+                if (hostPort) {
+                    try { hostPort.onmessage = null; hostPort.close(); hostPort = null; }
+                    catch (err) { reportError('closePort', err); errors.push(err); }
+                }
+                if (bannerEl) {
+                    try { bannerEl.remove(); bannerEl = null; }
+                    catch (err) { reportError('removeBanner', err); errors.push(err); }
+                }
+                step('iframeClearSrcdoc', () => { iframe.srcdoc = ''; iframe.removeAttribute('srcdoc'); }, 'clearIframeSrcdoc');
+                step('iframeRemove', () => iframe.remove(), 'removeIframe');
+            });
         },
     };
 }

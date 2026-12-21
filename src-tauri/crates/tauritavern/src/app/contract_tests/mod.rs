@@ -29,7 +29,6 @@ use tt_adapter_storage_userdata::{
     SqliteCharacterRepository, SqliteWorldInfoRepository,
 };
 use tt_adapter_tokenization::MiktikTokenizerRepository;
-use tt_adapter_triviumdb::TriviumDatabaseBackend;
 use tt_adapter_vector::RedbVectorStore;
 use tt_adapter_workspace_shell::WorkspaceShellEngine;
 use tt_application::dto::agent_dto::{
@@ -59,7 +58,6 @@ use tt_application::services::character_service::CharacterService;
 use tt_application::services::chat_history_coordinator::ChatHistoryCoordinator;
 use tt_application::services::chat_state_service::ChatStateService;
 use tt_application::services::context_compiler_service::ContextCompilerService;
-use tt_application::services::database_service::DatabaseService;
 use tt_application::services::embedding_service::EmbeddingService;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
@@ -106,7 +104,6 @@ mod compat_runtime;
 mod data_archive;
 mod host_resources;
 mod native_engine;
-mod native_shell_commit;
 mod profile_migration;
 mod safe_mode;
 mod settings;
@@ -288,7 +285,6 @@ struct AgentRuntimeFixture {
         Arc<tt_application::services::prompt_template_service::PromptTemplateService>,
     regex_service: Arc<tt_application::services::regex_service::RegexService>,
     context_compiler: Arc<ContextCompilerService>,
-    database_service: Arc<DatabaseService>,
     profile_service: Arc<AgentProfileService>,
     preset_repository: Arc<TestPresetRepository>,
     model_gateway: Arc<MockAgentModelGateway>,
@@ -551,9 +547,6 @@ fn agent_runtime_fixture_with_shell(
         )
         .expect("ignored ios policy report"),
     ));
-    let database_service = Arc::new(DatabaseService::new(Arc::new(TriviumDatabaseBackend::new(
-        root.join("_tauritavern/databases"),
-    ))));
     let chat_state_service = Arc::new(ChatStateService::new(
         sqlite_agent_repository.clone() as Arc<dyn ChatStateRepository>,
         settings_repository.clone(),
@@ -638,7 +631,6 @@ fn agent_runtime_fixture_with_shell(
         prompt_template_service,
         regex_service,
         context_compiler,
-        database_service,
         profile_service,
         preset_repository,
         model_gateway,

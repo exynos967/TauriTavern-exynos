@@ -1,5 +1,7 @@
 // Core Tauri bridge for frontend modules.
 
+import { getInvalidatedCacheCommands } from './tauri/main/kernel/invokes/invoke-policies.js';
+
 function getTauri() {
     if (typeof window === 'undefined') {
         return null;
@@ -37,17 +39,46 @@ export function withTauriArgumentAliases(args) {
     return aliased || args;
 }
 
+function invalidateHostCachesForCommand(command, args) {
+    if (typeof window === 'undefined') {
+        return;
+    }
+
+    const targets = getInvalidatedCacheCommands(command, args);
+    if (targets.length === 0) {
+        return;
+    }
+
+    const hostInvoke = window.__TAURITAVERN__?.invoke;
+    if (typeof hostInvoke?.invalidateAll !== 'function') {
+        return;
+    }
+
+    for (const target of targets) {
+        hostInvoke.invalidateAll(target);
+    }
+}
+
 export const invoke = (...args) => {
     const fn = getTauri()?.core?.invoke;
     if (typeof fn !== 'function') {
         throw new Error('Tauri invoke is unavailable');
     }
 
-    if (args.length === 2 && isPlainObject(args[1])) {
-        return fn(args[0], withTauriArgumentAliases(args[1]));
+    const normalizedArgs = args.length === 2 && isPlainObject(args[1])
+        ? withTauriArgumentAliases(args[1])
+        : args[1];
+    const result = args.length === 2 && isPlainObject(args[1])
+        ? fn(args[0], normalizedArgs)
+        : fn(...args);
+
+    if (typeof args[0] === 'string' && getInvalidatedCacheCommands(args[0], normalizedArgs).length > 0) {
+        return Promise.resolve(result).finally(() => {
+            invalidateHostCachesForCommand(args[0], normalizedArgs);
+        });
     }
 
-    return fn(...args);
+    return result;
 };
 
 function getHostSafeInvoke() {

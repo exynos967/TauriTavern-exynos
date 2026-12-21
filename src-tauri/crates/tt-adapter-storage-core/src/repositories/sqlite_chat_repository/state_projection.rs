@@ -104,7 +104,16 @@ impl SqliteChatRepository {
                 );
             }
         }
-        Self::update_chat_metadata_in_tx(tx, kind, owner, stem, meta.to_string().as_bytes(), None)
+        Self::update_chat_metadata_in_tx(
+            tx,
+            kind,
+            owner,
+            stem,
+            meta.to_string().as_bytes(),
+            None,
+            None,
+        )?;
+        Ok(())
     }
 
     pub fn bind_chat_state(

@@ -2,6 +2,7 @@ use super::byte_reader_commands::ByteResource;
 use super::chat_api_commands::dispatch_chat_target;
 use std::sync::Arc;
 
+use serde::Serialize;
 use tauri::{AppHandle, Manager, ResourceId, Runtime, State, Webview};
 
 use crate::app::AppState;
@@ -23,20 +24,30 @@ use tt_ports::repositories::chat_repository::{
 const CHAT_BACKUP_DOWNLOAD_CHUNK_BYTES: usize = 512 * 1024;
 const CHAT_PAYLOAD_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenChatPayloadResult {
+    reader_id: ResourceId,
+    revision: i64,
+}
+
 #[tauri::command]
 pub async fn open_chat_payload_jsonl<R: Runtime>(
     target: ChatHistoryLocator,
     allow_not_found: bool,
     webview: Webview<R>,
     app_state: State<'_, Arc<AppState>>,
-) -> Result<Option<ResourceId>, CommandError> {
-    let reader = app_state
+) -> Result<Option<OpenChatPayloadResult>, CommandError> {
+    let opened = app_state
         .services
         .library
         .chat_commit_service
-        .open_payload_jsonl(target, allow_not_found)
+        .open_payload_jsonl_with_revision(target, allow_not_found)
         .await?;
-    Ok(reader.map(|reader| add_payload_reader(&webview, reader)))
+    Ok(opened.map(|(reader, revision)| OpenChatPayloadResult {
+        reader_id: add_payload_reader(&webview, reader),
+        revision,
+    }))
 }
 
 #[tauri::command]

@@ -41,11 +41,16 @@ import {
     CHAT_COMMIT_REASON,
     initializeColdSwipes,
     coldSwipesEnabled,
+    acceptActiveChatRevision,
+    captureActiveChatRevisionSession,
+    isActiveChatRevisionSession,
+    clearActiveChatRevision,
     acceptColdChatPayload,
     discardColdChatPayload,
     releaseCurrentSwipeSource,
     hydrateMessageSwipes,
     readColdSwipeRecord,
+    buildCharacterChatTarget,
     loadCharacterChatPayload,
     loadGroupChatPayload,
     normalizeChatFileName,
@@ -92,6 +97,10 @@ import {
 } from './scripts/tauri/agent-import-postprocess.js';
 import { StagedFile } from './tauri/main/services/files/staged-file.js';
 import { isRemoteSource } from './tauri/main/kernel/remote-source.js';
+import {
+    createVariableProjectionCommitContext,
+    reconcileCommittedVariableProjection,
+} from './tauri/main/kernel/variable-projection.js';
 import { buildThumbnailUrl } from './tauri/main/context/asset-path-helpers.js';
 import {
     advanceSettingsRevisionAfterNativeGlobalWrite,
@@ -223,13 +232,7 @@ import {
 import {
     horde_settings,
     loadHordeSettings,
-    generateHorde,
-    getStatusHorde,
-    getHordeModels,
-    adjustHordeGenerationParams,
     isHordeGenerationNotAllowed,
-    MIN_LENGTH,
-    initHorde,
 } from './scripts/horde.js';
 
 import {
@@ -600,10 +603,31 @@ let chatStateMutationEpoch = 0;
 let globalVariablesMutationEpoch = 0;
 let completedChatSaveSeq = 0;
 let nativeGenerationTurnSeq = 0;
+/** @type {import('./tauri/main/kernel/variable-projection.js').PendingBranchStateRealignment | null} */
+let pendingBranchStateRealignment = null;
 
 function bumpActiveChatSessionEpoch() {
     activeChatSessionEpoch += 1;
     chatStateMutationEpoch += 1;
+    pendingBranchStateRealignment = null;
+}
+
+function isPendingBranchStateRealignmentForActiveSession() {
+    return Boolean(
+        pendingBranchStateRealignment
+        && pendingBranchStateRealignment.sessionEpoch === activeChatSessionEpoch
+        && isSameChatRef(tryGetActiveChatRef(), pendingBranchStateRealignment.chatRef),
+    );
+}
+
+function clearPendingBranchStateRealignment() {
+    pendingBranchStateRealignment = null;
+}
+
+export function getPendingBranchStateRealignment() {
+    return isPendingBranchStateRealignmentForActiveSession()
+        ? { ...pendingBranchStateRealignment }
+        : null;
 }
 
 function bumpChatStateMutationEpoch() {
@@ -623,9 +647,15 @@ export function notifyGlobalVariablesMutated() {
 /**
  * Keeps the canonical array without expanding the history into function arguments.
  * @param {ChatMessage[]} messages
+ * @param {{ chatTarget?: object, preserveRevision?: boolean }} [options]
  */
-export function replaceChatContents(messages) {
+export function replaceChatContents(messages, { chatTarget = undefined, preserveRevision = false } = {}) {
     bumpActiveChatSessionEpoch();
+    if (chatTarget) {
+        acceptActiveChatRevision(chatTarget, messages);
+    } else if (!preserveRevision) {
+        clearActiveChatRevision();
+    }
     acceptColdChatPayload(messages);
     invalidateMessageDepths();
     for (let index = 0; index < messages.length; index++) {
@@ -682,18 +712,21 @@ function chatSaveFailureKey(chatRef, scope) {
     return `${serializeChatRefKey(chatRef)}::${scope === 'metadata' ? 'metadata' : 'full'}`;
 }
 
-export function enqueueChatSave(task, { trackFailure = true, scope = 'full', chatRef = undefined } = {}) {
+export function enqueueChatSave(task, { trackFailure = true, scope = 'full', chatRef = undefined, revisionSession = undefined } = {}) {
     pendingChatSaveTasks += 1;
     updateChatSaveBusyFlag();
     const resolvedScope = scope === 'metadata' ? 'metadata' : 'full';
     const resolvedChatRef = chatRef === undefined ? tryGetActiveChatRef() : chatRef;
+    const resolvedRevisionSession = revisionSession === undefined
+        ? captureActiveChatRevisionSession(resolvedChatRef)
+        : revisionSession;
     const failureKey = chatSaveFailureKey(resolvedChatRef, resolvedScope);
 
     const run = chatSaveQueue
         .catch(() => {})
         .then(async () => {
             try {
-                const result = await task();
+                const result = await task(resolvedRevisionSession);
                 if (trackFailure) {
                     if (resolvedScope === 'full') {
                         completedChatSaveSeq += 1;
@@ -1192,8 +1225,6 @@ let abortController = new AbortController();
 //css
 var css_send_form_display = $('<div id=send_form></div>').css('display');
 
-var kobold_horde_model = '';
-
 export let token;
 
 
@@ -1441,7 +1472,6 @@ async function firstLoadInit() {
         await initSlashCommandAutoComplete();
         initMacroAutoComplete();
         initWorldInfo();
-        initHorde();
         initRossMods();
         initStats();
         initCfg();
@@ -2489,6 +2519,7 @@ export async function clearChat({ clearData = false } = {}) {
     if (clearData) {
         chat.length = 0;
         releaseCurrentSwipeSource();
+        clearActiveChatRevision();
     }
 }
 
@@ -5584,16 +5615,11 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
         // Check if the generation was aborted during the event
         eventAbortController.signal.throwIfAborted();
 
+        if (api === 'koboldhorde') {
+            throw new Error(t`AI Horde is not available in TauriTavern.`);
+        }
+
         switch (api) {
-            case 'koboldhorde':
-                if (kai_settings.preset_settings === 'gui') {
-                    generateData = { prompt: prompt, type: 'quiet', gui_settings: true, max_length: amount_gen, max_context_length: max_context, api_server: kai_settings.api_server };
-                } else {
-                    const koboldSettings = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
-                    generateData = getKoboldGenerationData(prompt.toString(), koboldSettings, amount_gen, max_context, true, 'quiet');
-                }
-                TempResponseLength.restore(api);
-                break;
             case 'textgenerationwebui':
                 generateData = await getTextGenGenerationData(prompt, amount_gen, false, false, null, 'quiet');
                 TempResponseLength.restore(api);
@@ -5606,9 +5632,7 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
 
         let data = {};
 
-        if (api === 'koboldhorde') {
-            data = await generateHorde(prompt.toString(), generateData, abortController.signal, false);
-        } else if (api === 'openai') {
+        if (api === 'openai') {
             data = await sendOpenAIRequest('quiet', generateData, abortController.signal, { jsonSchema });
         } else {
             const generateUrl = getGenerateUrl(api);
@@ -6623,20 +6647,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     } else {
         const fullContextCoreChat = coreChat;
 
-        // Adjust token limit for Horde
-        let adjustedParams;
-        if (main_api == 'koboldhorde' && (horde_settings.auto_adjust_context_length || horde_settings.auto_adjust_response_length)) {
-            try {
-                adjustedParams = await adjustHordeGenerationParams(max_context, amount_gen);
-            } catch {
-                unblockGeneration(type);
-                return Promise.resolve();
-            }
-            if (horde_settings.auto_adjust_context_length) {
-                this_max_context = (adjustedParams.maxContextLength - adjustedParams.maxLength);
-            }
-        }
-
         // Fetches the combined prompt for both negative and positive prompts
         const cfgGuidanceScale = getGuidanceScale();
         const useCfgPrompt = cfgGuidanceScale && cfgGuidanceScale.value !== 1;
@@ -7289,26 +7299,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         let maxLength = Number(amount_gen); // how many tokens the AI will be requested to generate
 
         switch (main_api) {
-            case 'koboldhorde':
-                if (horde_settings.auto_adjust_response_length) {
-                    maxLength = Math.min(maxLength, adjustedParams.maxLength);
-                    maxLength = Math.max(maxLength, MIN_LENGTH); // prevent validation errors
-                }
-
-                generate_data = {
-                    prompt: finalPrompt,
-                    gui_settings: true,
-                    max_length: maxLength,
-                    max_context_length: max_context,
-                    api_server: kai_settings.api_server,
-                };
-
-                if (kai_settings.preset_settings != 'gui') {
-                    const presetSettings = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
-                    const maxContext = (adjustedParams && horde_settings.auto_adjust_context_length) ? adjustedParams.maxContextLength : max_context;
-                    generate_data = getKoboldGenerationData(finalPrompt, presetSettings, maxLength, maxContext, true, type);
-                }
-                break;
             case 'textgenerationwebui': {
                 const cfgValues = useCfgPrompt ? { guidanceScale: cfgGuidanceScale, negativePrompt: await getCombinedPrompt(true) } : null;
                 generate_data = await getTextGenGenerationData(finalPrompt, maxLength, isImpersonate, isContinue, cfgValues, type);
@@ -7596,7 +7586,6 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         const promptCache = getPromptCacheUsage({ ...data?.timings, ...data?.usage });
         const hasToolCalls = canPerformToolCalls && ToolManager.hasToolCalls(data);
         const providerReplay = requestContext ? { ...requestContext, text: getMessage } : null;
-        kobold_horde_model = title;
 
         const swipes = extractMultiSwipes(data, type);
 
@@ -8410,7 +8399,7 @@ export function sendMessageAsUserAtProviderBarrier(messageText, messageBias, ses
  * @returns {number} The maximum context token limit for the current API.
  */
 export function getMaxContextTokens() {
-    if (main_api == 'koboldhorde' || main_api == 'textgenerationwebui') {
+    if (main_api == 'textgenerationwebui') {
         return max_context;
     }
     if (main_api == 'openai') {
@@ -8424,7 +8413,7 @@ export function getMaxContextTokens() {
  * @returns {number} The maximum response token limit for the current API.
  */
 export function getMaxResponseTokens() {
-    if (main_api == 'koboldhorde' || main_api == 'textgenerationwebui') {
+    if (main_api == 'textgenerationwebui') {
         return amount_gen;
     }
     if (main_api == 'openai') {
@@ -8584,7 +8573,7 @@ export async function sendGenerationRequest(type, data, options = {}) {
     }
 
     if (main_api === 'koboldhorde') {
-        return await generateHorde(data.prompt, data, abortController.signal, true);
+        throw new Error(t`AI Horde is not available in TauriTavern.`);
     }
 
     const response = await fetch(getGenerateUrl(main_api), {
@@ -8633,7 +8622,7 @@ export async function sendStreamingRequest(type, data, options = {}) {
 export function getGenerateUrl(api) {
     switch (api) {
         case 'koboldhorde':
-            return '/api/backends/koboldhorde/generate';
+            throw new Error(t`AI Horde is not available in TauriTavern.`);
         case 'textgenerationwebui':
             return '/api/backends/text-completions/generate';
         default:
@@ -8641,11 +8630,7 @@ export function getGenerateUrl(api) {
     }
 }
 
-function extractTitleFromData(data) {
-    if (main_api == 'koboldhorde') {
-        return data.workerName;
-    }
-
+function extractTitleFromData() {
     return undefined;
 }
 
@@ -8733,12 +8718,10 @@ export function extractMessageFromData(data, activeApi = null) {
         }
 
         switch (activeApi ?? main_api) {
-            case 'koboldhorde':
-                return data.text;
             case 'textgenerationwebui':
                 return data.choices?.[0]?.text ?? data.choices?.[0]?.message?.content ?? data.content ?? data.response ?? data[0]?.content ?? '';
             case 'openai':
-                return data?.content?.filter(p => p.type === 'text')?.map(p => p.text)?.join('\n\n') ?? data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.text ?? data?.message?.content?.find(p => p.type === 'text')?.text ?? data?.message?.tool_plan ?? '';
+                return data?.content?.filter(p => p.type === 'text')?.map(p => p.text)?.join('\n\n') ?? data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.text ?? (Array.isArray(data?.message?.content) ? data.message.content.find(p => p?.type === 'text')?.text : (typeof data?.message?.content === 'string' ? data.message.content : undefined)) ?? data?.message?.tool_plan ?? '';
             default:
                 return '';
         }
@@ -9639,75 +9622,47 @@ if (typeof globalThis === 'object' && globalThis !== null) {
 }
 
 export function captureVariableProjectionCommitContext(messages = chat) {
-    const tailIndex = messages.length - 1;
-    const tailMessage = tailIndex >= 0 ? messages[tailIndex] : null;
-    return {
+    return createVariableProjectionCommitContext({
+        messages,
         sessionEpoch: activeChatSessionEpoch,
         stateMutationEpoch: chatStateMutationEpoch,
         chatRef: tryGetActiveChatRef(),
         chatArray: chat,
-        tailIndex,
-        tailMessage,
-        tailSwipeId: tailMessage ? Number(tailMessage.swipe_id ?? 0) : null,
         committedVariablesJson: safeSnapshotVariablesJson(),
-    };
+    });
 }
 
 /**
  * Applies a Rust `ChatVariableProjection` returned by `finish_chat_commit` back onto in-memory chat state.
  * Guarded by session epoch, state mutation epoch, live variables snapshot, active tail index/identity/swipe,
- * and `pointerWritten` so stale commits never overwrite newer edits/branches or fabricate pointers.
+ * and `pointerWritten` so stale commits never overwrite newer edits/branches or fabricate pointers, while
+ * safely backfilling committed `stateId` pointers (or marking backend realignment) during concurrent edits.
  */
 export function applyCommittedVariableProjection(projection, commitContext) {
-    if (!projection || typeof projection !== 'object' || typeof projection.stateId !== 'string' || !projection.stateId) {
-        return;
-    }
-    if (!commitContext
-        || activeChatSessionEpoch !== commitContext.sessionEpoch
-        || chat !== commitContext.chatArray
-        || chatStateMutationEpoch !== commitContext.stateMutationEpoch
-        || !commitContext.chatRef
-        || !isSameChatRef(tryGetActiveChatRef(), commitContext.chatRef)) {
-        return;
-    }
-    if (chat.length - 1 !== commitContext.tailIndex) {
-        return;
-    }
-    if (commitContext.committedVariablesJson !== null
-        && safeSnapshotVariablesJson() !== commitContext.committedVariablesJson) {
-        return;
-    }
-    if (commitContext.tailIndex >= 0) {
-        const liveTail = chat[commitContext.tailIndex];
-        if (liveTail !== commitContext.tailMessage
-            || Number(liveTail?.swipe_id ?? 0) !== commitContext.tailSwipeId) {
-            return;
-        }
+    const outcome = reconcileCommittedVariableProjection({
+        projection,
+        commitContext,
+        activeSessionEpoch: activeChatSessionEpoch,
+        currentStateMutationEpoch: chatStateMutationEpoch,
+        activeChatRef: tryGetActiveChatRef(),
+        liveChat: chat,
+        chatMetadata: chat_metadata,
+        liveVariablesJson: safeSnapshotVariablesJson(),
+        setProjectedChatStateId,
+        projectTimedWorldInfoToMetadata,
+    });
+
+    if (outcome.status === 'full') {
+        clearPendingBranchStateRealignment();
+    } else if (outcome.needsBackendRealignment && outcome.realignmentInfo) {
+        pendingBranchStateRealignment = outcome.realignmentInfo;
+        bumpChatStateMutationEpoch();
+        console.warn(
+            `Committed branch state "${outcome.realignmentInfo.committedStateId}" requires backend realignment (${outcome.realignmentInfo.reason})`,
+        );
     }
 
-    chat_metadata.variables = structuredClone(projection.variables ?? {});
-    setProjectedChatStateId(chat_metadata, projection.stateId);
-    projectTimedWorldInfoToMetadata(chat_metadata, projection.timedWorldInfo);
-
-    // Only write `stateId` onto the tail message when Rust actually bound a new pointer on it.
-    if (projection.pointerWritten === true && typeof projection.messageIndex === 'number') {
-        const targetMessage = chat[projection.messageIndex];
-        const swipeId = Number(projection.swipeId ?? 0);
-        if (targetMessage
-            && targetMessage === commitContext.tailMessage
-            && projection.messageIndex === commitContext.tailIndex
-            && Number(targetMessage.swipe_id ?? 0) === swipeId) {
-            targetMessage.extra ??= {};
-            targetMessage.extra.tauritavern = { ...targetMessage.extra.tauritavern, stateId: projection.stateId };
-            if (Array.isArray(targetMessage.swipe_info) && targetMessage.swipe_info[swipeId]) {
-                targetMessage.swipe_info[swipeId].extra ??= {};
-                targetMessage.swipe_info[swipeId].extra.tauritavern = {
-                    ...targetMessage.swipe_info[swipeId].extra.tauritavern,
-                    stateId: projection.stateId,
-                };
-            }
-        }
-    }
+    return outcome;
 }
 
 /** Matches Rust `tt_domain::models::chat_state::extract_state_id_from_extra`. */
@@ -9768,6 +9723,7 @@ async function syncBranchStateProjectionForActiveSwipe(swipedMesId = null, { thr
 
     const currentProjectedId = getProjectedChatStateId(chat_metadata);
     const targetStateId = resolveActiveBranchStateId(chat);
+    const needsBackendRealignment = isPendingBranchStateRealignmentForActiveSession();
     if (!targetStateId) {
         // Switching/deleting back to a branch with no committed state resets stale projected variables & timed effects.
         if (currentProjectedId) {
@@ -9777,9 +9733,10 @@ async function syncBranchStateProjectionForActiveSwipe(swipedMesId = null, { thr
             projectTimedWorldInfoToMetadata(chat_metadata, null);
             bumpChatStateMutationEpoch();
         }
+        clearPendingBranchStateRealignment();
         return;
     }
-    if (targetStateId === currentProjectedId) {
+    if (targetStateId === currentProjectedId && !needsBackendRealignment) {
         return;
     }
 
@@ -9809,6 +9766,7 @@ async function syncBranchStateProjectionForActiveSwipe(swipedMesId = null, { thr
         chat_metadata.variables = structuredClone(state.variables ?? {});
         setProjectedChatStateId(chat_metadata, state.stateId);
         projectTimedWorldInfoToMetadata(chat_metadata, state.sceneWorkingSet?.timedWorldInfo);
+        clearPendingBranchStateRealignment();
         bumpChatStateMutationEpoch();
     } catch (error) {
         if (throwOnError) {
@@ -10339,9 +10297,6 @@ export function getGeneratingModel(mes) {
         case 'textgenerationwebui':
             model = online_status;
             break;
-        case 'koboldhorde':
-            model = kobold_horde_model;
-            break;
     }
     return model;
 }
@@ -10728,6 +10683,15 @@ export function freezeChatMessagesSnapshot(messages) {
     });
 }
 
+function tryCaptureCharacterRevisionSession({ characterName, avatarUrl, fileName }) {
+    if (!fileName) return null;
+    try {
+        return captureActiveChatRevisionSession(buildCharacterChatTarget({ characterName, avatarUrl, fileName }));
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Saves the chat to the server.
  * @param {object} [options] - Additional options.
@@ -10775,6 +10739,11 @@ export async function saveChat(...args) {
             ? chat.slice(0, Number(options.mesId) + 1)
             : chat.slice();
     const pinnedCommitContext = captureVariableProjectionCommitContext(pinnedTrimmedChat);
+    const pinnedRevisionSession = tryCaptureCharacterRevisionSession({
+        characterName: activeCharacter?.name ?? null,
+        avatarUrl: activeCharacter?.avatar ?? null,
+        fileName: pinnedFileName,
+    });
     const pinnedPayload = [
         {
             chat_metadata: structuredClone(persistedChatMetadata(options.withMetadata)),
@@ -10791,11 +10760,12 @@ export async function saveChat(...args) {
         isTemporaryNeutral: !pinnedFileName && name2 === neutralCharacterName,
         payload: pinnedPayload,
         commitContext: pinnedCommitContext,
+        revisionSession: pinnedRevisionSession,
     };
 
     return enqueueChatSave(
         () => saveChatUnsafe({ ...options, pinned }),
-        { scope: 'full', chatRef: pinnedChatRef },
+        { scope: 'full', chatRef: pinnedChatRef, revisionSession: pinnedRevisionSession },
     );
 }
 
@@ -10818,21 +10788,93 @@ async function confirmChatIntegrityOverwrite() {
     return false;
 }
 
+/** Prompts the user to recover from a 409 chat revision conflict without silent overwrites. */
+async function confirmChatRevisionConflict({ canOverwrite }) {
+    const popupResult = await Popup.show.confirm(
+        t`Chat Modified Elsewhere`,
+        canOverwrite
+            ? t`<p>This chat was updated outside the current editor session, so saving was stopped to prevent silently overwriting external changes.</p>
+                  <p>Choose <b>Reload Latest Chat</b> to discard this conflicting write and reload the latest version, or <b>Overwrite Server Version</b> to force-save your local changes.</p>`
+            : t`<p>This chat was updated outside the current editor session, so saving was stopped to prevent silently overwriting external changes.</p>
+                  <p>Choose <b>Reload Latest Chat</b> to reload the latest saved version.</p>`,
+        {
+            okButton: t`Reload Latest Chat`,
+            cancelButton: t`Cancel`,
+            defaultResult: POPUP_RESULT.AFFIRMATIVE,
+            customButtons: canOverwrite
+                ? [{
+                    text: t`Overwrite Server Version`,
+                    result: POPUP_RESULT.CUSTOM1,
+                    classes: ['redWarningBG'],
+                }]
+                : null,
+        },
+    );
+
+    if (popupResult === POPUP_RESULT.AFFIRMATIVE) {
+        return 'reload';
+    }
+    if (canOverwrite && popupResult === POPUP_RESULT.CUSTOM1) {
+        return 'overwrite';
+    }
+    return 'cancel';
+}
+
 /**
- * Runs one chat write under the shared failure policy: an integrity conflict asks the user
- * before `recover` overwrites the file; every other failure is reported and rethrown.
- * @param {{ save: () => Promise<void>, recover?: () => Promise<void>, title: string }} options
+ * Runs one chat write under the shared failure policy: revision conflicts (409) offer reload
+ * or explicit force overwrite; integrity conflicts ask before `recover` overwrites the file;
+ * every other failure is reported and rethrown.
+ * @param {{ save: () => Promise<void>, recover?: () => Promise<void>, title: string, revisionSession?: object | null }} options
  */
-export async function runChatSave({ save, recover, title }) {
+export async function runChatSave({ save, recover, title, revisionSession = undefined }) {
     try {
         return await save();
     } catch (error) {
+        if (error?.code === 'conflict') {
+            console.warn('Chat save rejected due to revision conflict:', error);
+            if (revisionSession && !isActiveChatRevisionSession(revisionSession)) {
+                console.warn('Skipping conflict prompt for superseded chat session save.');
+                throw error;
+            }
+            const resolution = await confirmChatRevisionConflict({ canOverwrite: Boolean(recover) });
+            if (revisionSession && !isActiveChatRevisionSession(revisionSession)) {
+                console.warn('Aborting conflict recovery because active chat session changed while prompt was open.');
+                throw error;
+            }
+            if (resolution === 'overwrite' && recover) {
+                return await recover();
+            }
+            if (resolution === 'reload') {
+                cancelDebouncedChatSave();
+                cancelDebouncedMetadataSave();
+                queueMicrotask(() => {
+                    void reloadCurrentChat().catch((reloadError) => {
+                        console.error('Failed to reload chat after revision conflict:', reloadError);
+                        toastr.error(t`Chat could not be reloaded.`, title);
+                    });
+                });
+                return null;
+            }
+            toastr.warning(
+                t`The chat was modified elsewhere and your changes were not saved. Reload the chat or save again to resolve the conflict.`,
+                title,
+            );
+            throw error;
+        }
         if (error?.code !== 'integrity' || !recover) {
             console.error(error);
             toastr.error(t`Check the server connection and reload the page to prevent data loss.`, title);
             throw error;
         }
+        if (revisionSession && !isActiveChatRevisionSession(revisionSession)) {
+            console.warn('Skipping integrity overwrite prompt for superseded chat session save.');
+            throw error;
+        }
         if (await confirmChatIntegrityOverwrite()) {
+            if (revisionSession && !isActiveChatRevisionSession(revisionSession)) {
+                console.warn('Aborting integrity overwrite because active chat session changed while prompt was open.');
+                throw error;
+            }
             return await recover();
         }
         return null;
@@ -10890,8 +10932,12 @@ async function saveChatUnsafe({ chatName, withMetadata, mesId, force = false, ch
     const characterName = hasPinned ? pinned.characterName : activeCharacter?.name;
     const avatarUrl = hasPinned ? pinned.avatarUrl : activeCharacter?.avatar;
     const commitContext = hasPinned ? pinned.commitContext : captureVariableProjectionCommitContext(trimmedChat);
+    const revisionSession = hasPinned
+        ? pinned.revisionSession
+        : tryCaptureCharacterRevisionSession({ characterName, avatarUrl, fileName });
     const projection = await runChatSave({
         title: t`Chat could not be saved`,
+        revisionSession,
         save: () => saveCharacterChatPayload({
             characterName,
             avatarUrl,
@@ -10899,6 +10945,7 @@ async function saveChatUnsafe({ chatName, withMetadata, mesId, force = false, ch
             payload,
             force,
             commitReason,
+            revisionSession,
         }),
         // A forced save skips the integrity check, so nothing is left to recover.
         recover: force ? undefined : () => saveChatUnsafe({
@@ -10916,6 +10963,7 @@ async function saveChatUnsafe({ chatName, withMetadata, mesId, force = false, ch
                 isTemporaryNeutral: false,
                 payload,
                 commitContext,
+                revisionSession,
             },
         }),
     });
@@ -11128,7 +11176,12 @@ export async function getChat({ allowNewChat = false } = {}) {
         /** @type {ChatHeader} */
         const chatHeader = data.shift();
         chat_metadata = chatHeader?.chat_metadata ?? {};
-        replaceChatContents(data);
+        const chatTarget = buildCharacterChatTarget({
+            characterName: startedCharacter?.name,
+            avatarUrl: startedCharacter?.avatar,
+            fileName: startedChatFile,
+        });
+        replaceChatContents(data, { chatTarget });
         chat.forEach(ensureMessageMediaIsArray);
 
         if (!chat_metadata.integrity) {
@@ -11229,16 +11282,8 @@ export async function openCharacterChat(fileName, avatar = characters[this_chid]
 ////////// OPTIMZED MAIN API CHANGE FUNCTION ////////////
 
 function syncMainApiPanelsDom(selectedVal) {
+    $('#kobold_horde').css('display', 'none');
     const apiElements = {
-        'koboldhorde': {
-            apiStreaming: $('#NULL_SELECTOR'),
-            apiSettings: $('#kobold_api-settings'),
-            apiConnector: $('#kobold_horde'),
-            apiPresets: $('#kobold_api-presets'),
-            apiRanges: $('#range_block'),
-            maxContextElem: $('#max_context_block'),
-            amountGenElem: $('#amount_gen_block'),
-        },
         'textgenerationwebui': {
             apiStreaming: $('#streaming_textgenerationwebui_block'),
             apiSettings: $('#textgenerationwebui_api-settings'),
@@ -11301,17 +11346,17 @@ function syncMainApiPanelsDom(selectedVal) {
 }
 
 export function changeMainAPI(api = null) {
-    const selectedVal = api ?? $('#main_api').val() ?? main_api;
+    let selectedVal = api ?? $('#main_api').val() ?? main_api;
+    if (selectedVal === 'koboldhorde') {
+        selectedVal = 'openai';
+        $('#main_api').val(selectedVal);
+    }
     syncMainApiPanelsDom(selectedVal);
 
     main_api = selectedVal;
     document.body.dataset.mainApi = selectedVal;
     setOnlineStatus('no_connection');
 
-    if (main_api == 'koboldhorde') {
-        getStatusHorde();
-        getHordeModels(true);
-    }
     validateDisabledSamplers();
     setupChatCompletionPromptManager(oai_settings);
     forceCharacterEditorTokenize();
@@ -13220,6 +13265,11 @@ export async function saveMetadata() {
     const pinnedMetadata = structuredClone(persistedChatMetadata());
     const pinnedChatSnapshot = chat.slice();
     const commitContext = captureVariableProjectionCommitContext(pinnedChatSnapshot);
+    const revisionSession = tryCaptureCharacterRevisionSession({
+        characterName: pinnedCharacterName,
+        avatarUrl: pinnedAvatarUrl,
+        fileName: pinnedFileName,
+    });
     const fallbackPayload = [
         { chat_metadata: pinnedMetadata, user_name: 'unused', character_name: 'unused' },
         ...freezeChatMessagesSnapshot(pinnedChatSnapshot),
@@ -13227,11 +13277,13 @@ export async function saveMetadata() {
     return enqueueChatSave(async () => {
         const projection = await runChatSave({
             title: t`Chat could not be saved`,
+            revisionSession,
             save: () => saveCharacterChatMetadata({
                 characterName: pinnedCharacterName,
                 avatarUrl: pinnedAvatarUrl,
                 fileName: pinnedFileName,
                 chatMetadata: pinnedMetadata,
+                revisionSession,
             }),
             recover: () => saveChatUnsafe({
                 force: true,
@@ -13242,12 +13294,13 @@ export async function saveMetadata() {
                     fileName: pinnedFileName,
                     payload: fallbackPayload,
                     commitContext,
+                    revisionSession,
                 },
             }),
         });
         applyCommittedVariableProjection(projection, commitContext);
         return projection;
-    }, { scope: 'metadata', chatRef: commitContext.chatRef });
+    }, { scope: 'metadata', chatRef: commitContext.chatRef, revisionSession });
 }
 
 export async function saveChatConditional(commitReason = CHAT_COMMIT_REASON.MUTATION) {
@@ -13840,7 +13893,7 @@ export async function createOrEditCharacter(e) {
             if (shouldRegenerateMessage) {
                 let messageId;
                 await withChatSurfaceStructureMutation(async () => {
-                    replaceChatContents([message]);
+                    replaceChatContents([message], { preserveRevision: true });
                     messageId = (chat.length - 1);
                     await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'first_message');
                     await clearChat();

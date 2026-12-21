@@ -801,3 +801,103 @@ test('eventSource.emit yields after slow bursts, preserves once/autoFire semanti
     emitter.emitAndWait('lifecycle_sync', 'ok');
     expect(syncLifecycleOrder).toEqual(['sync_init_1', 'sync_init_2', 'shared:ok', 'shared:ok', 'sync_late:ok']);
 });
+
+test('Route 1 delegation dynamically toggles native ScopedScriptRuntime, code-render, and prompt-template EJS for JS-Slash-Runner and ST-Prompt-Template', async () => {
+    const { createMockTauriFixture } = await import('../helpers/mock-tauri-host/fixture.mjs');
+    const contentResp = await fetch('/__test/frontend-content.json');
+    const { settings, theme, extensions: baseExtensions } = await contentResp.json();
+    const delegatedSettings = structuredClone(settings);
+    delegatedSettings.extension_settings ??= {};
+    delegatedSettings.extension_settings.disabledExtensions = [
+        ...(delegatedSettings.extension_settings.disabledExtensions ?? []),
+        'third-party/JS-Slash-Runner',
+        'third-party/ST-Prompt-Template',
+    ];
+    const fixture = createMockTauriFixture(delegatedSettings, theme, [
+        ...baseExtensions,
+        { name: 'third-party/JS-Slash-Runner', type: 'local' },
+        { name: 'third-party/ST-Prompt-Template', type: 'local' },
+    ]);
+
+    const { window, load, startHost, close } = await createFrontend({ fixture });
+    onTestFinished(close);
+
+    // Serve minimal manifests (no js/css asset) so third-party discovery/activation succeeds without network 404s.
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+        const href = typeof input === 'string' ? input : (input instanceof window.Request ? input.url : String(input));
+        if (href.endsWith('/scripts/extensions/third-party/JS-Slash-Runner/manifest.json')) {
+            return window.Response.json({ display_name: 'JS-Slash-Runner' });
+        }
+        if (href.endsWith('/scripts/extensions/third-party/ST-Prompt-Template/manifest.json')) {
+            return window.Response.json({ display_name: 'ST-Prompt-Template' });
+        }
+        return originalFetch(input, init);
+    };
+
+    const { errors, failed } = captureBrowserErrors(window);
+    await startHost();
+    await load('script.js');
+
+    const { eventSource, event_types } = await load('scripts/events.js');
+    const extensions = await load('scripts/extensions.js');
+    const hostRuntimeGate = await load('tauri/main/services/tavern-helper/host-runtime-gate.js');
+    const { buildCompilePreviewDto } = await load('tauri/main/services/dev-logging/compile-preview-context.js');
+
+    const seenReady = new Promise(resolve => eventSource.once(event_types.APP_READY, resolve));
+    const seenChat = new Promise(resolve => eventSource.once(event_types.CHAT_CHANGED, resolve));
+    window.jQuery.holdReady(false);
+    await Promise.race([Promise.all([seenReady, seenChat]), failed]);
+    await hostRuntimeGate.awaitScopedScriptRuntimeReconcile({ resetRetries: true });
+
+    // 1. Both third-party extensions are disabled -> native runtime, code-render, and native EJS are active.
+    expect(extensions.isCodeRenderDelegatedToThirdPartyRenderer()).toBe(false);
+    expect(extensions.isPromptTemplateDelegatedToThirdParty()).toBe(false);
+    expect(window.SillyTavern.getContext().isPromptTemplateDelegatedToThirdParty()).toBe(false);
+    expect(await hostRuntimeGate.resolveScopedScriptRuntimeGateState()).toBe('native');
+    expect(window.__tauritavernScopedScriptRuntime).toBeTruthy();
+    expect(window.document.getElementById('tt-scoped-script-host')).not.toBeNull();
+    expect((await buildCompilePreviewDto({
+        chatRef: { kind: 'character', characterId: 'Review', fileName: 'review-chat.jsonl' },
+        stableChatId: 'review-integrity',
+    })).evaluateEjs).toBe(true);
+
+    // 2. Enable JS-Slash-Runner and ST-Prompt-Template -> native runtime tears down & delegation flips to true.
+    extensions.extension_settings.disabledExtensions = extensions.extension_settings.disabledExtensions.filter(
+        name => name !== 'third-party/JS-Slash-Runner' && name !== 'third-party/ST-Prompt-Template',
+    );
+    await eventSource.emit(event_types.SETTINGS_UPDATED);
+    await hostRuntimeGate.awaitScopedScriptRuntimeReconcile({ resetRetries: true });
+
+    expect(extensions.isCodeRenderDelegatedToThirdPartyRenderer()).toBe(true);
+    expect(extensions.isPromptTemplateDelegatedToThirdParty()).toBe(true);
+    expect(window.SillyTavern.getContext().isPromptTemplateDelegatedToThirdParty()).toBe(true);
+    expect(await hostRuntimeGate.resolveScopedScriptRuntimeGateState()).toBe('delegated');
+    expect(window.__tauritavernScopedScriptRuntime).toBeUndefined();
+    expect(window.__TAURITAVERN__.services.scopedScriptRuntime).toBeNull();
+    expect(window.document.getElementById('tt-scoped-script-host')).toBeNull();
+    expect((await buildCompilePreviewDto({
+        chatRef: { kind: 'character', characterId: 'Review', fileName: 'review-chat.jsonl' },
+        stableChatId: 'review-integrity',
+    })).evaluateEjs).toBe(false);
+
+    // 3. Per-extension inner switches disable delegation while the extension remains installed.
+    extensions.extension_settings.tavern_helper = { render: { enabled: false } };
+    extensions.extension_settings['ST-Prompt-Template'] = { enabled: false };
+    expect(extensions.isCodeRenderDelegatedToThirdPartyRenderer()).toBe(false);
+    expect(extensions.isPromptTemplateDelegatedToThirdParty()).toBe(false);
+    expect((await buildCompilePreviewDto({
+        chatRef: { kind: 'character', characterId: 'Review', fileName: 'review-chat.jsonl' },
+        stableChatId: 'review-integrity',
+    })).evaluateEjs).toBe(true);
+
+    // 4. Disabling JS-Slash-Runner again cleanly restores the native ScopedScriptRuntime.
+    extensions.extension_settings.disabledExtensions.push('third-party/JS-Slash-Runner');
+    await eventSource.emit(event_types.SETTINGS_UPDATED);
+    await hostRuntimeGate.awaitScopedScriptRuntimeReconcile({ resetRetries: true });
+
+    expect(await hostRuntimeGate.resolveScopedScriptRuntimeGateState()).toBe('native');
+    expect(window.__tauritavernScopedScriptRuntime).toBeTruthy();
+    expect(window.document.getElementById('tt-scoped-script-host')).not.toBeNull();
+    expect(errors).toEqual([]);
+});

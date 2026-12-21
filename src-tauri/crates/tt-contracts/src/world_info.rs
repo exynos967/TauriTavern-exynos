@@ -9,6 +9,8 @@ pub struct WorldInfoListItem {
     pub file_id: String,
     pub name: String,
     pub extensions: Box<RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

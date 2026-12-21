@@ -983,6 +983,7 @@ mod tests {
 
         for (model, thinking) in [
             ("MiniMax-M3", Some("disabled")),
+            ("MiniMax-M3.1", None),
             ("MiniMax-M3.1-Flash", None),
             ("MiniMax-M4", None),
             ("MiniMax-M4-Highspeed", None),
@@ -1009,6 +1010,108 @@ mod tests {
             assert_eq!(upstream["max_completion_tokens"], 4096, "{model}");
             assert!(upstream.get("max_tokens").is_none(), "{model}");
         }
+    }
+
+    #[test]
+    fn minimax_always_thinking_models_omit_thinking_toggle_and_validate_reasoning_effort() {
+        for model in ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1"] {
+            for include_reasoning in [Some(true), Some(false), None] {
+                let mut payload = as_object(json!({
+                    "chat_completion_source": "minimax",
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hello"}],
+                }));
+                if let Some(flag) = include_reasoning {
+                    payload.insert("include_reasoning".to_string(), Value::Bool(flag));
+                }
+                let (_, upstream) = build_source(ChatCompletionSource::MiniMax, payload).unwrap();
+                assert!(
+                    upstream.get("thinking").is_none(),
+                    "{model} include_reasoning={include_reasoning:?} should omit thinking"
+                );
+                assert_eq!(upstream["reasoning_split"], true, "{model}");
+            }
+        }
+
+        // Non-always-thinking MiniMax-M3 omits thinking when include_reasoning is true or omitted,
+        // and disables it only when include_reasoning is explicitly false.
+        for (include_reasoning, expected) in [
+            (Some(true), None),
+            (None, None),
+            (Some(false), Some("disabled")),
+        ] {
+            let mut payload = as_object(json!({
+                "chat_completion_source": "minimax",
+                "model": "MiniMax-M3",
+                "messages": [{"role": "user", "content": "hello"}],
+            }));
+            if let Some(flag) = include_reasoning {
+                payload.insert("include_reasoning".to_string(), Value::Bool(flag));
+            }
+            let (_, upstream) = build_source(ChatCompletionSource::MiniMax, payload).unwrap();
+            assert_eq!(
+                upstream.pointer("/thinking/type").and_then(Value::as_str),
+                expected,
+                "MiniMax-M3 include_reasoning={include_reasoning:?}"
+            );
+        }
+
+        for (requested, expected) in [
+            ("", None),
+            ("auto", None),
+            ("min", Some("low")),
+            ("minimal", Some("low")),
+            ("low", Some("low")),
+            ("medium", Some("medium")),
+            ("high", Some("high")),
+            ("xhigh", Some("xhigh")),
+            ("max", Some("max")),
+        ] {
+            assert_eq!(
+                super::map_minimax_reasoning_effort(requested).expect("valid minimax effort"),
+                expected,
+                "map_minimax_reasoning_effort({requested:?})"
+            );
+            let (_, upstream) = build_source(
+                ChatCompletionSource::MiniMax,
+                as_object(json!({
+                    "chat_completion_source": "minimax",
+                    "model": "MiniMax-M4",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "reasoning_effort": requested,
+                })),
+            )
+            .unwrap();
+            assert_eq!(
+                upstream.get("reasoning_effort").and_then(Value::as_str),
+                expected,
+                "MiniMax-M4 reasoning_effort={requested:?}"
+            );
+        }
+
+        let direct_err = super::map_minimax_reasoning_effort("none")
+            .expect_err("MiniMax must reject none reasoning_effort");
+        assert!(
+            direct_err
+                .to_string()
+                .contains("Unsupported MiniMax reasoning_effort: none")
+        );
+
+        let build_err = build_source(
+            ChatCompletionSource::MiniMax,
+            as_object(json!({
+                "chat_completion_source": "minimax",
+                "model": "MiniMax-M4",
+                "messages": [{"role": "user", "content": "hello"}],
+                "reasoning_effort": "none",
+            })),
+        )
+        .expect_err("MiniMax build must reject none reasoning_effort");
+        assert!(
+            build_err
+                .to_string()
+                .contains("Unsupported MiniMax reasoning_effort: none")
+        );
     }
 
     #[test]

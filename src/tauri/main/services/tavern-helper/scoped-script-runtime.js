@@ -27,6 +27,7 @@ import {
     sanitizeEventArg,
 } from './scoped-script-utils.js';
 import { mountTavernHelperSandbox } from './sandbox-host-controller.js';
+import { createRetryableTeardown, throwTeardownErrors } from './sandbox-host-helpers.js';
 
 export {
     buildHeadlessScriptHtml,
@@ -72,6 +73,7 @@ export function createScopedScriptRuntime(options) {
     /** @type {Map<string, number>} */ const inFlightRevokes = new Map();
     /** @type {Set<(snapshot: ScopedScriptRuntimeSnapshot) => void>} */ const stateListeners = new Set();
     let syncSeq = 0, lastAppliedEpoch = 0, committedChatDataRevision = 0, disposed = false;
+    const teardown = createRetryableTeardown('TauriTavern: ScopedScriptRuntime teardown failed');
     const pendingScopeHydration = { presetVars: false, characterVars: false, charBooks: false };
     /** @param {{ presetVars?: boolean; characterVars?: boolean; charBooks?: boolean }} m */
     const consumePending = (m) => { if (m.presetVars) pendingScopeHydration.presetVars = false; if (m.characterVars) pendingScopeHydration.characterVars = false; if (m.charBooks) pendingScopeHydration.charBooks = false; };
@@ -134,8 +136,13 @@ export function createScopedScriptRuntime(options) {
         return { activeScripts, pendingApprovals, visibleButtons, violations: violations.slice() };
     }
     function notifyState() { if (disposed) return; const snap = getSnapshot(); onStateChange?.(snap); for (const fn of Array.from(stateListeners)) fn(snap); }
-    /** @param {TauriTavernScriptScopeKind} scope */
-    function disposeScope(scope) { const b = mountedByScope[scope]; for (const e of b.values()) e.handle.dispose(); b.clear(); recordsByScope[scope] = []; }
+    /** @param {TauriTavernScriptScopeKind} scope @param {unknown[]} [collectErrors] */
+    function disposeScope(scope, collectErrors) {
+        const b = mountedByScope[scope], errors = collectErrors ?? [];
+        for (const [key, entry] of Array.from(b.entries())) { try { entry.handle.dispose(); b.delete(key); } catch (err) { errors.push(err); } }
+        recordsByScope[scope] = b.size === 0 ? [] : recordsByScope[scope].filter((r) => b.has(makeScriptKey(r.scopeKind, r.ownerId, r.id)));
+        if (!collectErrors) throwTeardownErrors(errors, `TauriTavern: Failed to dispose script scope "${scope}"`);
+    }
 
     /** @param {TauriTavernScriptRecord} rec @param {Record<string, Array<{ name: string; visible: boolean }>>} allEnabledButtons @returns {Record<string, unknown>} */
     function projectMirrorForScript(rec, allEnabledButtons) {
@@ -205,6 +212,7 @@ export function createScopedScriptRuntime(options) {
                 sandboxAttr: TAVERN_SCRIPT_SANDBOX_ATTR, iframeName: `tt-script-${compositeKey}`, headless: true,
                 ...(onToast ? { onToast } : {}),
                 onViolation: (v) => {
+                    if (disposed) return;
                     const live = findAuthoritativeRecord(targetScope, targetOwnerId, targetId) ?? rec;
                     const item = { scriptKey: compositeKey, scopeKind: targetScope, ownerId: targetOwnerId, scriptId: targetId, scriptName: live.name || targetId, code: v.code, message: v.message, operation: v.operation };
                     violations = [...violations.slice(-19), item]; onViolation?.(item); notifyState();
@@ -429,7 +437,7 @@ export function createScopedScriptRuntime(options) {
         /** @param {Record<string, unknown>} mirrorPatch @param {number | { epoch?: number; contextEpoch?: number; reset?: boolean; revision?: number; dataRevision?: number }} [syncOpts] */
         syncMirror(mirrorPatch, syncOpts) { applyMirrorPatch(mirrorPatch, syncOpts); },
         /** @param {(snapshot: ScopedScriptRuntimeSnapshot) => void} listener */
-        subscribe(listener) { stateListeners.add(listener); return () => { stateListeners.delete(listener); }; },
+        subscribe(listener) { if (disposed) return () => {}; stateListeners.add(listener); return () => { stateListeners.delete(listener); }; },
         /** @param {(TauriTavernScriptKey & { expectedSha256: string }) | string} target @param {string} [legacySha] */
         async approveScript(target, legacySha) {
             if (disposed || typeof bridge.approveScript !== 'function') return getSnapshot();
@@ -474,13 +482,17 @@ export function createScopedScriptRuntime(options) {
             if (typeof entry.handle.sendEvent === 'function') entry.handle.sendEvent(eventName, [buttonName]); else entry.handle.emitEvent(eventName, [buttonName]);
             return true;
         },
-        clearViolations() { violations = []; notifyState(); },
+        clearViolations() { if (disposed) return; violations = []; notifyState(); },
         dispose() {
-            if (disposed) return;
-            disposed = true; committedChatDataRevision = 0;
-            pendingScopeHydration.presetVars = false; pendingScopeHydration.characterVars = false; pendingScopeHydration.charBooks = false;
-            unsubscribeScopeChanged(); stateListeners.clear(); violations = [];
-            for (const s of ['character', 'preset', 'global']) disposeScope(/** @type {TauriTavernScriptScopeKind} */ (s));
+            if (teardown.isCompleted()) return;
+            if (!disposed) {
+                disposed = true; committedChatDataRevision = 0; stateListeners.clear(); violations = [];
+                pendingScopeHydration.presetVars = false; pendingScopeHydration.characterVars = false; pendingScopeHydration.charBooks = false;
+            }
+            teardown.run((step, errors) => {
+                step('unsubScope', () => unsubscribeScopeChanged());
+                for (const s of ['character', 'preset', 'global']) disposeScope(/** @type {TauriTavernScriptScopeKind} */ (s), errors);
+            });
         },
     };
 }

@@ -2,7 +2,7 @@
 // Shared with hosts implementing the byte-read and byte-commit wire formats.
 export const BYTE_HEADERS = Object.freeze({ sessionId: 'session-id', offset: 'offset', encoding: 'chunk-encoding' });
 
-// Native Tauri delivers a byte response as an ArrayBuffer; the Web Host delivers a Uint8Array.
+// Native Tauri delivers a byte response as an ArrayBuffer; in-process test hosts deliver a Uint8Array.
 /** @param {unknown} data */
 export function readByteResponse(data) {
     if (data instanceof Uint8Array) return data;

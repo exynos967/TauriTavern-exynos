@@ -4,18 +4,31 @@ const RUNTIME_SENTINEL = '__TAURITAVERN_DIALOG_POLYFILL_COVERAGE_RUNTIME__';
 const BRIDGE_SENTINEL = '__TAURITAVERN_DIALOG_POLYFILL_COVERAGE_BRIDGE__';
 
 /**
+ * @typedef {{ new (...args: never[]): unknown; prototype?: { showModal?: unknown } }} DialogElementConstructorLike
+ * @typedef {typeof globalThis & {
+ *   __TAURITAVERN_DIALOG_POLYFILL_COVERAGE_RUNTIME__?: boolean;
+ *   HTMLDialogElement?: DialogElementConstructorLike;
+ * }} DialogPolyfillRuntimeGlobal
+ * @typedef {Window & {
+ *   __TAURITAVERN_DIALOG_POLYFILL_COVERAGE_BRIDGE__?: boolean;
+ *   HTMLDialogElement?: DialogElementConstructorLike;
+ * }} DialogPolyfillTargetWindow
+ */
+
+/**
  * Installs dialog-polyfill coverage in the current window (runtime realm).
  *
  * This is intentionally a no-op when the platform already supports
  * `HTMLDialogElement.prototype.showModal`.
  */
 export async function installDialogPolyfillCoverageRuntime() {
-    if (globalThis[RUNTIME_SENTINEL]) {
+    const runtimeGlobal = /** @type {DialogPolyfillRuntimeGlobal} */ (globalThis);
+    if (runtimeGlobal[RUNTIME_SENTINEL]) {
         return;
     }
-    globalThis[RUNTIME_SENTINEL] = true;
+    runtimeGlobal[RUNTIME_SENTINEL] = true;
 
-    if (!needsDialogPolyfill(/** @type {Window} */ (globalThis))) {
+    if (!needsDialogPolyfill(runtimeGlobal)) {
         return;
     }
 
@@ -89,7 +102,8 @@ export function installDialogPolyfillCoverage(targetWindow = window) {
         return;
     }
 
-    if (!needsDialogPolyfill(targetWindow)) {
+    const compatWindow = /** @type {DialogPolyfillTargetWindow} */ (targetWindow);
+    if (!needsDialogPolyfill(compatWindow)) {
         return;
     }
 
@@ -101,10 +115,10 @@ export function installDialogPolyfillCoverage(targetWindow = window) {
     }
 
     try {
-        if (targetWindow[BRIDGE_SENTINEL]) {
+        if (compatWindow[BRIDGE_SENTINEL]) {
             return;
         }
-        targetWindow[BRIDGE_SENTINEL] = true;
+        compatWindow[BRIDGE_SENTINEL] = true;
     } catch {
         // If we can't store a sentinel, don't attempt to inject.
         return;
@@ -134,7 +148,7 @@ export function installDialogPolyfillCoverage(targetWindow = window) {
 }
 
 /**
- * @param {Window} targetWindow
+ * @param {DialogPolyfillTargetWindow | DialogPolyfillRuntimeGlobal} targetWindow
  */
 function needsDialogPolyfill(targetWindow) {
     try {

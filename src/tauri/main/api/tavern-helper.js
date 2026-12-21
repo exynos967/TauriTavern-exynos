@@ -47,26 +47,26 @@ function extractDeltaTextFromSseLine(sseChunk) {
  * directly backed by Rust `prompt_template_handle` and `tavern_helper_handle` commands.
  *
  * @param {TauriTavernHostApi} api
- * @param {import('../context/types.js').TauriMainContext} context
+ * @param {Pick<import('../context/types.js').TauriMainContext, 'safeInvoke'> & { loadScript?: () => Promise<{ saveChatConditional: () => Promise<unknown>; saveMetadata: () => Promise<unknown> }> }} context
  */
 export function installTavernHelperApi(api, { safeInvoke, loadScript = () => import('../../../script.js') }) {
     /** @type {Map<string, Set<(evt: { type: TauriTavernHelperEventType; args: unknown[] }) => void>>} */
     const subscribers = new Map();
     /** @type {Set<(payload: Record<string, unknown>) => void>} */
     const mirrorSyncListeners = new Set();
-    /** @type {((transition: unknown, nextGlobals: Record<string, unknown> | null) => void) | null} */
+    /** @type {TauriTavernSettingsRevisionSyncHandler | null} */
     let settingsRevisionSyncHandler = null;
 
-    /** @param {((transition: unknown, nextGlobals: Record<string, unknown> | null) => void) | null | undefined} fn */
+    /** @param {TauriTavernSettingsRevisionSyncHandler | null | undefined} fn */
     function setSettingsRevisionSyncHandler(fn) {
         settingsRevisionSyncHandler = typeof fn === 'function' ? fn : null;
     }
 
     /** @param {unknown} transition @param {Record<string, unknown> | null} [nextGlobals] */
     function notifySettingsRevisionTransition(transition, nextGlobals = null) {
-        if (!transition || typeof settingsRevisionSyncHandler !== 'function') return;
+        if (!transition || typeof transition !== 'object' || typeof settingsRevisionSyncHandler !== 'function') return;
         try {
-            settingsRevisionSyncHandler(transition, nextGlobals);
+            settingsRevisionSyncHandler(/** @type {TauriTavernSettingsRevisionTransition} */ (transition), nextGlobals);
         } catch (err) {
             console.error('[TavernHelperApi] settingsRevisionSyncHandler error:', err);
         }
@@ -138,8 +138,10 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
         const scopeKey = typeof result.scopeKey === 'string' && result.scopeKey
             ? result.scopeKey
             : resolveCanonicalScopeKey(chatContext, option, result);
-        const hasRevision = typeof result.revision === 'number' && Number.isFinite(result.revision) && result.revision >= 0;
-        const revision = hasRevision ? result.revision : undefined;
+        const revision = typeof result.revision === 'number' && Number.isFinite(result.revision) && result.revision >= 0
+            ? result.revision
+            : undefined;
+        /** @type {Record<string, unknown>} */
         const variables = result.variables && typeof result.variables === 'object' ? result.variables : {};
         syncSettingsRevision(result, scope === 'global' ? variables : extractNextGlobalsFromResponse(result));
         if (scopeKey && !(scope === 'chat' && scopeKey === 'chat:')) {
@@ -147,7 +149,7 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
             const syncPayload = {
                 scopeKey,
                 scope,
-                ...(hasRevision ? { revision } : {}),
+                ...(revision !== undefined ? { revision } : {}),
                 variables,
                 ...(typeof result.resolvedMessageId === 'number' ? { resolvedMessageId: result.resolvedMessageId } : {}),
                 ...(typeof result.resolvedSwipeId === 'number' ? { resolvedSwipeId: result.resolvedSwipeId } : {}),
@@ -155,10 +157,10 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
             emitMirrorSync(syncPayload);
             emitEvent(TAVERN_HELPER_EVENTS.VARIABLES_UPDATED, variables, scope, {
                 scopeKey,
-                ...(hasRevision ? { revision } : {}),
+                ...(revision !== undefined ? { revision } : {}),
             });
         }
-        return { ...result, scopeKey, ...(hasRevision ? { revision } : {}) };
+        return { ...result, scope, scopeKey, variables, ...(revision !== undefined ? { revision } : {}) };
     }
 
     /** @param {unknown} committedScopes @returns {boolean} */
@@ -334,12 +336,12 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
         if (!currentRef) {
             throw new Error(`tavern_helper.${operation}_no_active_chat: no active chat is open to persist`);
         }
-        const expected = chatContext?.chatRef;
+        const expected = /** @type {TauriTavernChatRef | undefined} */ (chatContext?.chatRef);
         if (expected) {
-            const matches = expected.kind === currentRef.kind
-                && (expected.kind === 'group'
-                    ? expected.chatId === currentRef.chatId
-                    : expected.characterId === currentRef.characterId && expected.fileName === currentRef.fileName);
+            const matches = expected.kind === 'group' && currentRef.kind === 'group'
+                ? expected.chatId === currentRef.chatId
+                : expected.kind === 'character' && currentRef.kind === 'character'
+                    && expected.characterId === currentRef.characterId && expected.fileName === currentRef.fileName;
             if (!matches) {
                 throw new Error(`tavern_helper.${operation}_chat_mismatch: sandbox chatRef does not match the active chat`);
             }
@@ -362,7 +364,9 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
         },
     });
 
-    api.tavernHelper = Object.freeze({
+    const worldbookAndScriptApi = createTavernHelperWorldbookAndScriptApi({ safeInvoke, emitEvent, notifySettingsRevisionTransition });
+    /** @type {TauriTavernHelperApi} */
+    const tavernHelper = {
         async getVariables(chatContext, option = {}) {
             const opt = normalizeVariableOptionForIpc(option);
             return safeInvoke('tavern_helper_handle', {
@@ -397,7 +401,10 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
             });
             return notifyVariableMutation(chatContext, opt, res);
         },
-        ...createTavernHelperWorldbookAndScriptApi({ safeInvoke, emitEvent, notifySettingsRevisionTransition }),
+        ...worldbookAndScriptApi,
+        createOrReplaceWorldbook: (book, entries) => worldbookAndScriptApi.createOrReplaceWorldbook(book, /** @type {Record<string, unknown>[]} */ (entries)),
+        replaceWorldbook: (book, entries) => worldbookAndScriptApi.replaceWorldbook(book, /** @type {Record<string, unknown>[]} */ (entries)),
+        replaceScriptTrees: (target, trees, options) => worldbookAndScriptApi.replaceScriptTrees(target, /** @type {TauriTavernScriptRecord[] | undefined} */ (trees), options),
         async getChatMessages(chatContext, range = 'all', options = {}) {
             return safeInvoke('tavern_helper_handle', {
                 request: { action: 'get_chat_messages', context: chatContext ?? {}, range: String(range), options },
@@ -475,5 +482,6 @@ export function installTavernHelperApi(api, { safeInvoke, loadScript = () => imp
         emitEvent,
         onMirrorSync,
         emitMirrorSync,
-    });
+    };
+    api.tavernHelper = Object.freeze(tavernHelper);
 }

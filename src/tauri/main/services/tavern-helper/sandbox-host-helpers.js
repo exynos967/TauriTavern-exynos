@@ -1,6 +1,6 @@
 // @ts-check
 
-import { encodeScriptInstanceKey, validateMirrorIdentityAndEpoch } from './protocol.js';
+import { TavernHelperSandboxViolationError, encodeScriptInstanceKey, validateMirrorIdentityAndEpoch } from './protocol.js';
 import { stampMirrorEpoch } from './mirror-validation.js';
 
 export const DEFAULT_MIN_HEIGHT_PX = 120;
@@ -163,4 +163,250 @@ export function selectHandshakeFlushQueue({ queuedMirror, queuedScriptMeta, live
     ]).sort((a, b) => a.queuedSeq - b.queuedSeq);
     const snapshotNeedsReset = (needChatReset || Boolean(queuedMirror && queuedMirror.chatKey !== curChatKey)) && !validQueuedMirror;
     return { validQueuedMirror, validQueuedMeta, flushList, snapshotNeedsReset };
+}
+
+/**
+ * Best-effort diagnostic logger that never throws even if console is overridden.
+ * @param {string} context
+ * @param {unknown} error
+ */
+export function safeReportSandboxError(context, error) {
+    try {
+        console.warn(`TauriTavern: TavernHelper sandbox host error (${context}):`, error);
+    } catch {
+        // Ignore logger failures so callers never raise secondary rejections.
+    }
+}
+
+/**
+ * Safely invokes a host callback (sync or async) without allowing thrown errors
+ * or returned Promise rejections to escape as unhandled rejections.
+ *
+ * @param {string} label
+ * @param {(() => unknown) | undefined} fn
+ * @param {(context: string, error: unknown) => void} [reportError]
+ */
+export function safeInvokeHostCallback(label, fn, reportError = safeReportSandboxError) {
+    if (typeof fn !== 'function') return;
+    try {
+        const result = fn();
+        if (result && typeof (/** @type {{ then?: unknown }} */ (result)).then === 'function') {
+            void Promise.resolve(result).catch((err) => {
+                try { reportError(label, err); } catch { /* ignore */ }
+            });
+        }
+    } catch (error) {
+        try { reportError(label, error); } catch { /* ignore */ }
+    }
+}
+
+/**
+ * Posts a message to a sandbox `MessagePort` with full exception containment.
+ * When posting an `ok: true` `rpc_res` fails (e.g. non-cloneable payload), falls
+ * back to sending a guaranteed-cloneable error `rpc_res` so the caller never hangs.
+ *
+ * @param {MessagePort | null | undefined} port
+ * @param {Record<string, unknown>} payload
+ * @param {{ isDisposed?: () => boolean; reportError?: (context: string, error: unknown) => void }} [options]
+ * @returns {boolean}
+ */
+export function safePostMessage(port, payload, { isDisposed, reportError = safeReportSandboxError } = {}) {
+    if (!port || isDisposed?.()) return false;
+    try {
+        port.postMessage(payload);
+        return true;
+    } catch (error) {
+        try { reportError('postMessage', error); } catch { /* ignore */ }
+        if (payload && payload.type === 'rpc_res' && payload.ok === true && typeof payload.id === 'number') {
+            const errObj = error instanceof Error ? error : new Error(String(error));
+            const rawCode = /** @type {{ code?: unknown }} */ (errObj).code;
+            const fallbackPayload = {
+                type: 'rpc_res',
+                id: payload.id,
+                ok: false,
+                error: `Failed to serialize RPC response: ${errObj.message}`,
+                errorName: typeof errObj.name === 'string' && errObj.name ? errObj.name : 'Error',
+                errorCode: typeof rawCode === 'string' && rawCode ? rawCode : 'TAVERN_HELPER_POST_MESSAGE_FAILED',
+            };
+            try {
+                if (!isDisposed?.()) {
+                    port.postMessage(fallbackPayload);
+                }
+            } catch (fallbackError) {
+                try { reportError('postMessage:fallback', fallbackError); } catch { /* ignore */ }
+            }
+        }
+        return false;
+    }
+}
+
+/**
+ * Wraps dynamic port lookup behind `safePostMessage` so downstream RPC helpers
+ * (e.g. stream token forwarding) inherit identical clone/port error containment.
+ *
+ * @param {() => MessagePort | null} getPort
+ * @param {() => boolean} isDisposed
+ * @param {(context: string, error: unknown) => void} [reportError]
+ * @returns {MessagePort | null}
+ */
+export function getSafeHostPortFacade(getPort, isDisposed, reportError = safeReportSandboxError) {
+    const port = getPort();
+    if (!port || isDisposed()) return null;
+    return /** @type {MessagePort} */ (/** @type {unknown} */ ({
+        postMessage(/** @type {Record<string, unknown>} */ payload) {
+            safePostMessage(getPort(), payload, { isDisposed, reportError });
+        },
+    }));
+}
+
+/**
+ * Coordinates strict FIFO execution (`hostWriteQueue`) and independent FIFO
+ * response delivery (`hostWriteResponseQueue`) for ordered sandbox write RPCs,
+ * ensuring post-write context snapshots never block subsequent writes while
+ * guaranteeing FIFO `rpc_res` delivery and zero unhandled rejections.
+ *
+ * @param {{
+ *   postToSandbox: (payload: Record<string, unknown>) => boolean;
+ *   surfaceViolation: (violation: { code: string; message: string; operation: string }) => void;
+ *   isDisposed: () => boolean;
+ *   reportError?: (context: string, error: unknown) => void;
+ * }} deps
+ */
+export function createSandboxRpcScheduler({
+    postToSandbox,
+    surfaceViolation,
+    isDisposed,
+    reportError = safeReportSandboxError,
+}) {
+    /** Strict FIFO execution queue for ordered state mutations. */
+    let hostWriteQueue = Promise.resolve();
+    /** Independent FIFO response-delivery queue (never blocks hostWriteQueue). */
+    let hostWriteResponseQueue = Promise.resolve();
+    /** @param {string} ctx @param {unknown} err */
+    const safeReport = (ctx, err) => {
+        try { reportError(ctx, err); } catch { /* ignore */ }
+    };
+
+    /**
+     * @param {{
+     *   id: number;
+     *   method: string;
+     *   orderedWrite: boolean;
+     *   runRpc: (deferPostWrite: (task: Promise<unknown>) => void) => Promise<unknown>;
+     * }} req
+     */
+    function schedule({ id, method, orderedWrite, runRpc }) {
+        /** @type {Promise<unknown>[]} */
+        const postWriteTasks = [];
+        /** @param {Promise<unknown>} task */
+        const deferPostWrite = (task) => {
+            postWriteTasks.push(Promise.resolve(task).catch((err) => {
+                safeReport('postWriteTask', err);
+            }));
+        };
+        const execute = () => runRpc(deferPostWrite);
+
+        /** @param {{ ok: true; result: unknown } | { ok: false; error: unknown }} outcome */
+        const deliverOutcome = (outcome) => {
+            try {
+                if (outcome.ok) {
+                    postToSandbox({ type: 'rpc_res', id, ok: true, result: outcome.result });
+                    return;
+                }
+                const errObj = outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error));
+                if (!isDisposed() && errObj instanceof TavernHelperSandboxViolationError) {
+                    surfaceViolation({ code: errObj.code, message: errObj.message, operation: errObj.operation || method });
+                }
+                postToSandbox({
+                    type: 'rpc_res',
+                    id,
+                    ok: false,
+                    error: errObj.message,
+                    errorName: errObj.name,
+                    errorCode: /** @type {any} */ (errObj).code ?? '',
+                });
+            } catch (err) {
+                safeReport('deliverRpcOutcome', err);
+            }
+        };
+
+        /** @param {Promise<unknown>} executionPromise */
+        const settleWithPostWrite = (executionPromise) => executionPromise.then(
+            async (result) => {
+                if (postWriteTasks.length > 0) await Promise.allSettled(postWriteTasks);
+                return /** @type {{ ok: true; result: unknown }} */ ({ ok: true, result });
+            },
+            async (error) => {
+                if (postWriteTasks.length > 0) await Promise.allSettled(postWriteTasks);
+                return /** @type {{ ok: false; error: unknown }} */ ({ ok: false, error });
+            },
+        );
+
+        if (orderedWrite) {
+            const prevWrite = hostWriteQueue;
+            const prevResponse = hostWriteResponseQueue;
+            const execution = prevWrite.then(execute);
+            hostWriteQueue = execution.then(() => {}, () => {});
+            const settledOutcome = settleWithPostWrite(execution);
+            hostWriteResponseQueue = Promise.all([prevResponse, settledOutcome])
+                .then(([, outcome]) => { deliverOutcome(outcome); })
+                .catch((err) => { safeReport('hostWriteResponseQueue', err); });
+            return;
+        }
+
+        void settleWithPostWrite(Promise.resolve().then(execute))
+            .then((outcome) => { deliverOutcome(outcome); })
+            .catch((err) => { safeReport('rpc', err); });
+    }
+
+    return { schedule };
+}
+
+/**
+ * Rethrows one teardown error verbatim or wraps multiple teardown errors in an `AggregateError`.
+ *
+ * @param {unknown[]} errors
+ * @param {string} aggregateMessage
+ */
+export function throwTeardownErrors(errors, aggregateMessage) {
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, aggregateMessage);
+}
+
+/**
+ * Tracks completed teardown step keys so partial failures can be retried
+ * without duplicating already-succeeded cleanup work or reporting false success.
+ *
+ * @param {string} aggregateMessage
+ * @param {(context: string, error: unknown) => void} [reportError]
+ */
+export function createRetryableTeardown(aggregateMessage, reportError) {
+    /** @type {Set<string>} */
+    const doneSteps = new Set();
+    let completed = false;
+    return {
+        isCompleted: () => completed,
+        /** @param {(runStep: (key: string, fn: () => void, errorContext?: string) => void, errors: unknown[]) => void} execute */
+        run(execute) {
+            if (completed) return;
+            /** @type {unknown[]} */
+            const errors = [];
+            /** @param {string} key @param {() => void} fn @param {string} [errorContext] */
+            const runStep = (key, fn, errorContext) => {
+                if (doneSteps.has(key)) return;
+                try {
+                    fn();
+                    doneSteps.add(key);
+                } catch (err) {
+                    if (errorContext && reportError) {
+                        try { reportError(errorContext, err); } catch { /* ignore */ }
+                    }
+                    errors.push(err);
+                }
+            };
+            execute(runStep, errors);
+            throwTeardownErrors(errors, aggregateMessage);
+            completed = true;
+        },
+    };
 }

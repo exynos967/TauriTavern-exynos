@@ -12,7 +12,7 @@ use crate::presentation::errors::CommandError;
 use tt_application::dto::text_completion_dto::{
     TextCompletionEncodeRequestDto, TextCompletionGenerateRequestDto,
     TextCompletionOllamaDownloadRequestDto, TextCompletionPropsRequestDto, TextCompletionStatusDto,
-    TextCompletionStatusRequestDto, TextCompletionTabbyDownloadRequestDto, TextCompletionTokensDto,
+    TextCompletionStatusRequestDto, TextCompletionTokensDto,
 };
 
 async fn authorize_endpoint(
@@ -150,23 +150,4 @@ pub async fn download_ollama_model(
         .download(prepared)
         .await
         .map_err(map_command_error("Failed to download the Ollama model"))
-}
-
-#[tauri::command]
-pub async fn download_tabby_model(
-    dto: TextCompletionTabbyDownloadRequestDto,
-    locale: String,
-    window: WebviewWindow,
-    app_state: State<'_, Arc<AppState>>,
-) -> Result<(), CommandError> {
-    log_command("download_tabby_model");
-
-    let service = &app_state.services.providers.text_completion_service;
-    let prepared = service.prepare_tabby_download(dto)?;
-    authorize_endpoint(prepared.user_endpoint(), &locale, &window, &app_state).await?;
-
-    service
-        .download(prepared)
-        .await
-        .map_err(map_command_error("Failed to download the TabbyAPI model"))
 }

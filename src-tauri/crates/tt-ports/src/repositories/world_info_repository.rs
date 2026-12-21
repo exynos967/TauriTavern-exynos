@@ -33,6 +33,25 @@ pub trait WorldInfoRepository: Send + Sync {
     /// Return the losslessly reconstructed document bytes from `world_books` + `world_entries`.
     async fn read_world_info_json(&self, name: &str) -> Result<Option<Vec<u8>>, DomainError>;
 
+    /// Return the losslessly reconstructed document bytes together with its SQLite revision
+    /// from a single read snapshot.
+    async fn read_world_info_json_with_revision(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Vec<u8>, i64)>, DomainError> {
+        match self.read_world_info_json(name).await? {
+            Some(bytes) => {
+                let rev = self
+                    .get_world_book_meta(name)
+                    .await?
+                    .map(|meta| meta.revision)
+                    .unwrap_or(0);
+                Ok(Some((bytes, rev)))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Used by Rust use cases that need to interpret or transform the document.
     async fn get_world_info(&self, name: &str) -> Result<Option<Value>, DomainError> {
         match self.read_world_info_json(name).await? {
@@ -45,6 +64,20 @@ pub trait WorldInfoRepository: Send + Sync {
 
     async fn write_world_info_json(&self, name: &str, json: Vec<u8>) -> Result<(), DomainError>;
 
+    /// Atomically persist a world info JSON document with optional optimistic locking
+    /// (`expected_revision`). When `Some(expected)` is supplied, validates
+    /// `current_revision == expected` (`0` for a brand-new book) inside the SQLite write
+    /// transaction and returns `DomainError::Conflict` on mismatch. Returns the new revision.
+    async fn write_world_info_json_with_revision(
+        &self,
+        name: &str,
+        json: Vec<u8>,
+        _expected_revision: Option<i64>,
+    ) -> Result<i64, DomainError> {
+        self.write_world_info_json(name, json).await?;
+        Ok(0)
+    }
+
     async fn save_world_info(&self, name: &str, data: &Value) -> Result<(), DomainError> {
         let json = serde_json::to_vec(data).map_err(|error| {
             DomainError::InvalidData(format!("Failed to encode world info {name}: {error}"))
@@ -55,6 +88,15 @@ pub trait WorldInfoRepository: Send + Sync {
     /// Receive the complete upstream edit request (`{ name, data }`), not a document.
     /// Its target is resolved at finish so all writers use the same byte path.
     async fn begin_commit(&self) -> Result<CommitBegin, DomainError>;
+
+    /// Begin a staged world info commit carrying an optional optimistic-locking revision check.
+    async fn begin_commit_with_expected_revision(
+        &self,
+        _expected_revision: Option<i64>,
+    ) -> Result<CommitBegin, DomainError> {
+        self.begin_commit().await
+    }
+
     async fn append_commit(
         &self,
         session_id: &str,
@@ -63,8 +105,29 @@ pub trait WorldInfoRepository: Send + Sync {
     ) -> Result<u64, DomainError>;
     /// Consume the received replacement request and publish its document atomically.
     async fn finish_commit(&self, session_id: &str, expected_size: u64) -> Result<(), DomainError>;
+
+    /// Consume the received replacement request, publish atomically, and return the new revision.
+    async fn finish_commit_with_revision(
+        &self,
+        session_id: &str,
+        expected_size: u64,
+    ) -> Result<i64, DomainError> {
+        self.finish_commit(session_id, expected_size).await?;
+        Ok(0)
+    }
     async fn abort_commit(&self, session_id: &str) -> Result<(), DomainError>;
     async fn delete_world_info(&self, name: &str) -> Result<(), DomainError>;
+
+    /// Atomically deletes a world info book and its associated entries/edges inside a single
+    /// write transaction, optionally validating `expected_revision` before mutating any rows.
+    /// Returns `DomainError::Conflict` on mismatch without removing any data.
+    async fn delete_world_info_with_revision(
+        &self,
+        name: &str,
+        _expected_revision: Option<i64>,
+    ) -> Result<(), DomainError> {
+        self.delete_world_info(name).await
+    }
     async fn import_world_info(
         &self,
         file_path: &Path,
@@ -98,11 +161,29 @@ pub trait WorldInfoRepository: Send + Sync {
         entry: WorldEntry,
     ) -> Result<WorldEntry, DomainError>;
 
+    async fn upsert_entry_with_revision(
+        &self,
+        book_name: &str,
+        entry: WorldEntry,
+        _expected_revision: Option<i64>,
+    ) -> Result<(WorldEntry, i64), DomainError> {
+        Ok((self.upsert_entry(book_name, entry).await?, 0))
+    }
+
     async fn upsert_entries_batch(
         &self,
         book_name: &str,
         entries: Vec<WorldEntry>,
     ) -> Result<Vec<WorldEntry>, DomainError>;
+
+    async fn upsert_entries_batch_with_revision(
+        &self,
+        book_name: &str,
+        entries: Vec<WorldEntry>,
+        _expected_revision: Option<i64>,
+    ) -> Result<(Vec<WorldEntry>, i64), DomainError> {
+        Ok((self.upsert_entries_batch(book_name, entries).await?, 0))
+    }
 
     /// Atomically replaces every entry in `book_name` inside a single SQLite write transaction
     /// honoring `mode` (`CreateOnly`, `ReplaceOnly`, or `Upsert`) inside the same transaction.
@@ -114,7 +195,29 @@ pub trait WorldInfoRepository: Send + Sync {
         mode: WorldBookReplaceMode,
     ) -> Result<Vec<WorldEntry>, DomainError>;
 
+    async fn replace_book_entries_with_revision(
+        &self,
+        book_name: &str,
+        entries: Vec<WorldEntry>,
+        mode: WorldBookReplaceMode,
+        _expected_revision: Option<i64>,
+    ) -> Result<(Vec<WorldEntry>, i64), DomainError> {
+        Ok((
+            self.replace_book_entries(book_name, entries, mode).await?,
+            0,
+        ))
+    }
+
     async fn delete_entries(&self, book_name: &str, uids: &[i64]) -> Result<usize, DomainError>;
+
+    async fn delete_entries_with_revision(
+        &self,
+        book_name: &str,
+        uids: &[i64],
+        _expected_revision: Option<i64>,
+    ) -> Result<(usize, i64), DomainError> {
+        Ok((self.delete_entries(book_name, uids).await?, 0))
+    }
 
     async fn update_entry_l1(
         &self,

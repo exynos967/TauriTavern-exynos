@@ -101,7 +101,7 @@ import { FILTER_TYPES, FilterHelper } from './filters.js';
 import { isExternalMediaAllowed } from './chats.js';
 import { POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { t } from './i18n.js';
-import { CHAT_COMMIT_REASON, coldSwipesEnabled, discardColdChatPayload, loadGroupChatPayload, saveGroupChatMetadata, saveGroupChatPayload } from './chat-payload-transport.js';
+import { CHAT_COMMIT_REASON, buildGroupChatTarget, captureActiveChatRevisionSession, coldSwipesEnabled, discardColdChatPayload, loadGroupChatPayload, saveGroupChatMetadata, saveGroupChatPayload } from './chat-payload-transport.js';
 
 export {
     selected_group,
@@ -324,8 +324,9 @@ export async function getGroupChat(groupId, reload = false, { allowNewChat = fal
         }
 
         updateChatMetadata(metadata, true);
+        const chatTarget = String(chat_id || '').trim() ? buildGroupChatTarget(chat_id) : undefined;
         if (group && Array.isArray(group.members) && freshChat) {
-            replaceChatContents(data);
+            replaceChatContents(data, { chatTarget });
             resetChatSurfaceView();
             // Greeting hooks may save metadata; establish the chat and its identity first.
             await saveGroupChat(groupId, false, false, CHAT_COMMIT_REASON.MAINTENANCE);
@@ -361,7 +362,7 @@ export async function getGroupChat(groupId, reload = false, { allowNewChat = fal
             if (!isStillActive()) {
                 return;
             }
-            replaceChatContents(data);
+            replaceChatContents(data, { chatTarget });
             chat.forEach(ensureMessageMediaIsArray);
             resetChatSurfaceView();
             await printMessages();
@@ -703,6 +704,15 @@ function resetSelectedGroup() {
     is_group_generating = false;
 }
 
+function tryCaptureGroupRevisionSession(chatId) {
+    if (!chatId) return null;
+    try {
+        return captureActiveChatRevisionSession(buildGroupChatTarget(chatId));
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Saves a group chat to the server.
  * @param {string} groupId Group ID
@@ -716,12 +726,18 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false, commitReas
     const chatId = group?.chat_id ?? null;
     const chatRef = chatId ? { kind: 'group', chatId } : null;
     const commitContext = captureVariableProjectionCommitContext(chat);
+    const revisionSession = tryCaptureGroupRevisionSession(chatId);
     const snapshotPayload = chatId
         ? [{ chat_metadata: structuredClone(persistedChatMetadata()), user_name: 'unused', character_name: 'unused' }, ...freezeChatMessagesSnapshot(chat)]
         : null;
     return enqueueChatSave(
-        () => saveGroupChatUnsafe(groupId, shouldSaveGroup, force, commitReason, { chatId, payload: snapshotPayload, commitContext }),
-        { scope: 'full', chatRef },
+        () => saveGroupChatUnsafe(groupId, shouldSaveGroup, force, commitReason, {
+            chatId,
+            payload: snapshotPayload,
+            commitContext,
+            revisionSession,
+        }),
+        { scope: 'full', chatRef, revisionSession },
     );
 }
 
@@ -730,6 +746,7 @@ export function saveGroupMetadata(groupId) {
     const group = groups.find(x => x.id == groupId);
     const chatId = group?.chat_id ?? null;
     const chatRef = chatId ? { kind: 'group', chatId } : commitContext.chatRef;
+    const revisionSession = tryCaptureGroupRevisionSession(chatId);
     const metadataSnapshot = structuredClone(persistedChatMetadata());
     const fallbackPayload = chatId
         ? [{ chat_metadata: metadataSnapshot, user_name: 'unused', character_name: 'unused' }, ...freezeChatMessagesSnapshot(chat)]
@@ -741,19 +758,22 @@ export function saveGroupMetadata(groupId) {
         }
         const projection = await runChatSave({
             title: t`Group Chat could not be saved`,
+            revisionSession,
             save: () => saveGroupChatMetadata({
                 id: chatId,
                 chatMetadata: metadataSnapshot,
+                revisionSession,
             }),
             recover: () => saveGroupChatUnsafe(groupId, true, true, CHAT_COMMIT_REASON.MUTATION, {
                 chatId,
                 payload: fallbackPayload,
                 commitContext,
+                revisionSession,
             }),
         });
         applyCommittedVariableProjection(projection, commitContext);
         return projection;
-    }, { scope: 'metadata', chatRef });
+    }, { scope: 'metadata', chatRef, revisionSession });
 }
 
 async function saveGroupChatUnsafe(groupId, shouldSaveGroup, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION, pinned = null) {
@@ -768,6 +788,9 @@ async function saveGroupChatUnsafe(groupId, shouldSaveGroup, force = false, comm
         group.date_last_chat = Date.now();
     }
     const commitContext = hasPinned ? pinned.commitContext : captureVariableProjectionCommitContext(chat);
+    const revisionSession = hasPinned
+        ? pinned.revisionSession
+        : tryCaptureGroupRevisionSession(chatId);
     const payload = hasPinned ? pinned.payload : [
         {
             chat_metadata: structuredClone(persistedChatMetadata()),
@@ -778,15 +801,21 @@ async function saveGroupChatUnsafe(groupId, shouldSaveGroup, force = false, comm
     ];
     const projection = await runChatSave({
         title: t`Group Chat could not be saved`,
+        revisionSession,
         save: async () => {
-            const committed = await saveGroupChatPayload({ id: chatId, payload, force, commitReason });
+            const committed = await saveGroupChatPayload({ id: chatId, payload, force, commitReason, revisionSession });
             if (shouldSaveGroup && group) {
                 await editGroup(groupId, false, false);
             }
             return committed;
         },
         // A forced save skips the integrity check, so nothing is left to recover.
-        recover: force ? undefined : () => saveGroupChatUnsafe(groupId, shouldSaveGroup, true, commitReason, { chatId, payload, commitContext }),
+        recover: force ? undefined : () => saveGroupChatUnsafe(groupId, shouldSaveGroup, true, commitReason, {
+            chatId,
+            payload,
+            commitContext,
+            revisionSession,
+        }),
     });
     applyCommittedVariableProjection(projection, commitContext);
     return projection;

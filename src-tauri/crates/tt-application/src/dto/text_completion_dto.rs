@@ -59,9 +59,3 @@ pub struct TextCompletionOllamaDownloadRequestDto {
     #[serde(default)]
     pub name: String,
 }
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct TextCompletionTabbyDownloadRequestDto {
-    #[serde(flatten)]
-    pub payload: Map<String, Value>,
-}

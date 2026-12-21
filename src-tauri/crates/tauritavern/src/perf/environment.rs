@@ -66,6 +66,7 @@ pub(super) fn mock_app(
             c::agent_commands::agent_run_handle,
             c::agent_session_commands::agent_session_handle,
             c::world_info_commands::get_world_info,
+            c::world_info_commands::open_world_info_json,
             c::tokenizer_commands::count_openai_tokens_batch,
             c::avatar_commands::get_personas,
             c::quick_reply_commands::save_quick_reply_set,
