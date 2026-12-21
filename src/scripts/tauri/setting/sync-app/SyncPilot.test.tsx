@@ -130,6 +130,20 @@ test('sync progress renders the initial state and applies partial updates', () =
     act(() => handle.update({ title: 'LAN Sync progress' }));
     expect(container.querySelector('b')?.textContent).toBe('LAN Sync progress');
     expect(view().getByText('Phase: Verifying')).toBeTruthy();
+    expect(container.querySelector('.tt-sync-progress-hint')).toBeNull();
+
+    // Reaching 100% during Uploading or Downloading shows a finalizing hint while commit/reconcile runs.
+    act(() => handle.update({
+        payload: { direction: 'Push', phase: 'Uploading', files_done: 40, files_total: 40 },
+    }));
+    expect(container.querySelector('.tt-sync-progress-hint')?.textContent)
+        .toBe('Transfer buffered; waiting for the server to write and commit...');
+
+    act(() => handle.update({
+        payload: { direction: 'Pull', phase: 'Downloading', files_done: 40, files_total: 40 },
+    }));
+    expect(container.querySelector('.tt-sync-progress-hint')?.textContent)
+        .toBe('Transfer finished; applying changes to local database...');
 });
 
 test('sync progress renders defaults for an empty snapshot', () => {

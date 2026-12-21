@@ -226,15 +226,28 @@ pub(super) async fn build(
                     .await
             }
         }
+
+        async fn prepare_sync_maintenance(
+            &self,
+            _receiving: bool,
+        ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, DomainError> {
+            // Selective Sync reads/mutates SQLite via `SqliteSyncProjection` and never
+            // reads or replaces `library.db` on disk, so closing connections and running
+            // an upfront WAL truncate is unnecessary overhead.
+            self.library.try_acquire_maintenance_lock()
+        }
     }
-    let database_service = Arc::new(DatabaseService::with_primary_storage(
-        Arc::new(TriviumDatabaseBackend::new(
-            data_directory.root().join("_tauritavern").join("databases"),
-        )),
-        Arc::new(SqlitePrimaryStorageMaintenance {
-            library: Arc::clone(&repositories.sqlite_library),
-        }),
-    ));
+    let database_service = Arc::new(
+        DatabaseService::with_primary_storage(
+            Arc::new(TriviumDatabaseBackend::new(
+                data_directory.root().join("_tauritavern").join("databases"),
+            )),
+            Arc::new(SqlitePrimaryStorageMaintenance {
+                library: Arc::clone(&repositories.sqlite_library),
+            }),
+        )
+        .with_maintenance_hook(repositories.vector_store.clone()),
+    );
     let chat_state_service = Arc::new(ChatStateService::new(
         repositories.chat_state_repository.clone(),
         repositories.settings_repository.clone(),

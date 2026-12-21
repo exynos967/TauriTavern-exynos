@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_domain::errors::DomainError;
-use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation};
+use tt_ports::sync::{
+    SyncPrimaryStorageProjection, SyncProjectedEntry, SyncProjectedFile, SyncProjectedMutation,
+};
 
 /// Projects dataset-selected records out of `SqliteLibrary` as canonical sync files
 /// and atomically applies incoming dataset-scoped mutations back into SQLite.
@@ -45,6 +47,28 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
             .with_read(|conn| project::project_selected_conn(conn, include_path))
     }
 
+    fn scan_selected_metadata(
+        &self,
+        include_path: &(dyn Fn(&str) -> bool + Sync),
+        holds_exclusive_lease: bool,
+    ) -> Result<Vec<SyncProjectedEntry>, DomainError> {
+        let _read_lease =
+            (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
+        self.library
+            .with_read(|conn| project::scan_selected_metadata_conn(conn, include_path))
+    }
+
+    fn read_projected_file(
+        &self,
+        relative_path: &str,
+        holds_exclusive_lease: bool,
+    ) -> Result<Option<SyncProjectedFile>, DomainError> {
+        let _read_lease =
+            (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
+        self.library
+            .with_read(|conn| project::read_projected_file_conn(conn, relative_path))
+    }
+
     fn apply_mutations(
         &self,
         mutations: &[SyncProjectedMutation],
@@ -57,9 +81,8 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
             (!holds_exclusive_lease).then(|| self.library.acquire_read_lease_blocking());
 
         let ordered_indices = targets::coalesce_sync_mutations(mutations);
-
-        self.library.with_tx(|tx| {
-            for idx in ordered_indices {
+        let apply_all = |tx: &tt_adapter_storage_core::sqlite::rusqlite::Transaction<'_>| {
+            for &idx in &ordered_indices {
                 match &mutations[idx] {
                     SyncProjectedMutation::Upsert {
                         relative_path,
@@ -72,10 +95,18 @@ impl SyncPrimaryStorageProjection for SqliteSyncProjection {
                 }
             }
             Ok(())
-        })?;
+        };
 
-        if let Err(error) = self.library.checkpoint_truncate(false) {
-            tracing::warn!("Failed to checkpoint SQLite WAL after selective sync commit: {error}");
+        if ordered_indices.len() >= 4 {
+            self.library.with_bulk_tx(apply_all)?;
+        } else {
+            self.library.with_tx(apply_all)?;
+        }
+
+        if let Err(error) = self.library.checkpoint_passive() {
+            tracing::warn!(
+                "Failed to passively checkpoint SQLite WAL after selective sync commit: {error}"
+            );
         }
         Ok(())
     }

@@ -25,6 +25,16 @@ pub trait ChatBackupRuntime: Send + Sync {
         settings: ChatBackupSettings,
     ) -> Result<(), DomainError>;
 
+    /// Updates the in-memory backup retention policy without synchronously running
+    /// a full backup prune. Callers that immediately schedule background reconciliation
+    /// (e.g. post-sync `SettingsService::reload`) use this to avoid blocking twice.
+    async fn set_chat_backup_settings(
+        &self,
+        settings: ChatBackupSettings,
+    ) -> Result<(), DomainError> {
+        self.apply_chat_backup_settings(settings).await
+    }
+
     async fn reconcile_chat_backups(&self) -> Result<(), DomainError>;
 
     async fn get_chat_backup_storage_stats(

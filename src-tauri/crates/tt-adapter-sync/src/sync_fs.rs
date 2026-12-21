@@ -67,11 +67,8 @@ pub(crate) async fn write_file_atomic(
             ))
         })?;
         let file = writer.into_inner();
-        set_file_modified_ms(&tmp_path, modified_ms)?;
-        file.sync_all().await.map_err(|error| {
-            SyncError::Io(format!("Sync staged file {}: {error}", tmp_path.display()))
-        })?;
         drop(file);
+        set_file_modified_ms(&tmp_path, modified_ms)?;
         tokio::fs::rename(&tmp_path, path).await.map_err(|error| {
             SyncError::Io(format!("Replace sync file {}: {error}", path.display()))
         })

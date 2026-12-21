@@ -1148,3 +1148,204 @@ fn preset_sync_rejects_conflicting_body_name_and_non_object_payloads_without_mut
     }
     assert_eq!(count_presets(), 1);
 }
+
+#[test]
+fn scan_selected_metadata_and_on_demand_read_match_full_projection_byte_for_byte() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let lib = SqliteLibrary::open(temp.path()).expect("open sqlite");
+    let projection = SqliteSyncProjection::new(Arc::clone(&lib));
+
+    let chat_bytes = r#"{"chat_metadata":{"integrity":"c1"}}
+{"name":"Alice","mes":"hello 中文 🚀"}
+{"name":"User","mes":"reply"}
+"#
+    .as_bytes();
+    let world_bytes = br#"{"entries":{"0":{"uid":0,"key":["dragon"],"content":"ancient lore"}}}"#;
+    let l1_bytes = br#"{"entries":{"0":{"l1Card":"Dragon lore","l1Source":"manual","l1ContentSha256":"abc"}}}"#;
+    let backup_bytes = br#"{"chat_metadata":{}}
+{"name":"Alice","mes":"backup line"}
+"#;
+    let mcp_reg = br#"{"id":"srv1","name":"MCP 1"}"#;
+    let mcp_cat = br#"{"tools":["t1"]}"#;
+
+    // Seed diverse SQLite-backed domains, including MCP catalog BEFORE registration
+    // (verifying coalesce orders McpRegistration before McpCatalog!).
+    projection
+        .apply_mutations(
+            &[
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/settings.json".to_string(),
+                    bytes: br#"{"power_user":{"theme":"Dark Lite"}}"#.to_vec(),
+                    modified_ms: 1_000,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/themes/Dark Lite.json".to_string(),
+                    bytes: br#"{"name":"Dark Lite"}"#.to_vec(),
+                    modified_ms: 1_100,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/chats/Alice/story.jsonl".to_string(),
+                    bytes: chat_bytes.to_vec(),
+                    modified_ms: 1_200,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/chats/Alice/.tauritavern/c1/ns/k.json".to_string(),
+                    bytes: br#"{"v":1}"#.to_vec(),
+                    modified_ms: 1_300,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/worlds/Eldoria.json".to_string(),
+                    bytes: world_bytes.to_vec(),
+                    modified_ms: 1_400,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/worlds/.tauritavern/Eldoria.l1.json".to_string(),
+                    bytes: l1_bytes.to_vec(),
+                    modified_ms: 1_500,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "default-user/backups/chat_Alice_2026.jsonl".to_string(),
+                    bytes: backup_bytes.to_vec(),
+                    modified_ms: 1_600,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "_tauritavern/extension-store/myext/kv/tbl/key1.json"
+                        .to_string(),
+                    bytes: br#"{"ok":true}"#.to_vec(),
+                    modified_ms: 1_700,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "_tauritavern/mcp/catalogs/srv1.json".to_string(),
+                    bytes: mcp_cat.to_vec(),
+                    modified_ms: 1_800,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: "_tauritavern/mcp/registrations/srv1.json".to_string(),
+                    bytes: mcp_reg.to_vec(),
+                    modified_ms: 1_800,
+                },
+            ],
+            true,
+        )
+        .expect("seed diverse sync records");
+
+    // Seed: (a) terminal vs active agent_runs, (b) legacy API-ID preset, (c) preset with conflicting embedded name.
+    lib.with_tx(|tx| {
+        tx.execute(
+            "INSERT INTO agent_runs (run_id, scope_kind, scope_id, status, created_at_ms, updated_at_ms, raw_json)
+             VALUES ('run-done', 'chat', 'ws1', 'completed', 100, 2000, '{\"id\":\"run-done\",\"status\":\"completed\"}'),
+                    ('run-live', 'chat', 'ws1', 'running', 100, 2100, '{\"id\":\"run-live\",\"status\":\"running\"}')",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed agent_runs", e))?;
+        tx.execute(
+            "INSERT INTO agent_run_events (run_id, seq, raw_json)
+             VALUES ('run-done', 1, '{\"seq\":1,\"msg\":\"ok\"}'),
+                    ('run-live', 1, '{\"seq\":1,\"msg\":\"busy\"}')",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed events", e))?;
+        tx.execute(
+            "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+             VALUES ('openai', 'LegacyApi', '{\"name\":\"LegacyApi\",\"temperature\":0.7}', 'h1', 1, 2200),
+                    ('OpenAI Settings', 'Renamed', '{\"name\":\"OldName\",\"temperature\":0.8}', 'h2', 1, 2300)",
+            [],
+        )
+        .map_err(|e| tt_adapter_storage_core::sqlite::map_sqlite_error("seed presets", e))?;
+        Ok(())
+    })
+    .expect("seed edge-case rows");
+
+    let full = projection.project_selected(&|_| true, true).unwrap();
+    let scanned = projection.scan_selected_metadata(&|_| true, true).unwrap();
+
+    let full_map: BTreeMap<String, (u64, u64, Vec<u8>)> = full
+        .into_iter()
+        .map(|f| {
+            (
+                f.relative_path,
+                (f.bytes.len() as u64, f.modified_ms, f.bytes),
+            )
+        })
+        .collect();
+    let scanned_map: BTreeMap<String, (u64, u64)> = scanned
+        .into_iter()
+        .map(|e| (e.relative_path, (e.size_bytes, e.modified_ms)))
+        .collect();
+
+    // 1. Metadata scan must match full projection paths, exact byte lengths, and modified_ms 1:1.
+    assert_eq!(scanned_map.len(), full_map.len());
+    for (path, (expected_len, expected_mtime, expected_bytes)) in &full_map {
+        let actual_meta = scanned_map
+            .get(path)
+            .unwrap_or_else(|| panic!("missing scanned entry for {path}"));
+        assert_eq!(
+            actual_meta,
+            &(*expected_len, *expected_mtime),
+            "metadata mismatch for {path}"
+        );
+        let on_demand = projection
+            .read_projected_file(path, true)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing on-demand file for {path}"));
+        assert_eq!(on_demand.relative_path, *path);
+        assert_eq!(on_demand.modified_ms, *expected_mtime);
+        assert_eq!(
+            on_demand.bytes, *expected_bytes,
+            "on-demand bytes mismatch for {path}"
+        );
+    }
+
+    // 2. Active `running` agent run is excluded; terminal `completed` run is included.
+    assert!(
+        full_map.contains_key("_tauritavern/agent-workspaces/chats/ws1/runs/run-done/run.json")
+    );
+    assert!(
+        full_map.contains_key("_tauritavern/agent-workspaces/chats/ws1/runs/run-done/events.jsonl")
+    );
+    assert!(
+        !full_map.contains_key("_tauritavern/agent-workspaces/chats/ws1/runs/run-live/run.json")
+    );
+    assert!(
+        !full_map
+            .contains_key("_tauritavern/agent-workspaces/chats/ws1/runs/run-live/events.jsonl")
+    );
+
+    // 3. MCP catalog was preserved despite arriving before registration.
+    assert_eq!(
+        full_map
+            .get("_tauritavern/mcp/catalogs/srv1.json")
+            .map(|x| x.2.as_slice()),
+        Some(mcp_cat.as_slice())
+    );
+
+    // 4. Legacy API-ID preset and conflicting-name preset both project cleanly and apply on receiver.
+    let legacy_path = "default-user/OpenAI Settings/LegacyApi.json";
+    let renamed_path = "default-user/OpenAI Settings/Renamed.json";
+    assert!(full_map.contains_key(legacy_path));
+    let renamed_bytes = &full_map.get(renamed_path).expect("renamed preset").2;
+    let renamed_json: serde_json::Value = serde_json::from_slice(renamed_bytes).unwrap();
+    assert_eq!(renamed_json["name"], "Renamed");
+
+    // Apply normalized preset into a fresh receiver DB — must succeed without rolling back.
+    let recv_temp = tempfile::tempdir().unwrap();
+    let recv_lib = SqliteLibrary::open(recv_temp.path()).unwrap();
+    let recv_proj = SqliteSyncProjection::new(recv_lib);
+    recv_proj
+        .apply_mutations(
+            &[
+                SyncProjectedMutation::Upsert {
+                    relative_path: legacy_path.to_string(),
+                    bytes: full_map[legacy_path].2.clone(),
+                    modified_ms: 2_200,
+                },
+                SyncProjectedMutation::Upsert {
+                    relative_path: renamed_path.to_string(),
+                    bytes: renamed_bytes.clone(),
+                    modified_ms: 2_300,
+                },
+            ],
+            true,
+        )
+        .expect("normalized presets apply cleanly on receiving peer");
+}

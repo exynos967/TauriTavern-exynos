@@ -6,9 +6,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use sha2::{Digest, Sha256};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex as AsyncMutex, OwnedRwLockWriteGuard, RwLock};
 
 use tt_domain::errors::DomainError;
+use tt_ports::database::PrimaryStorageMaintenance;
 use tt_ports::repositories::vector_repository::{
     VectorMatch, VectorMetadata, VectorRecord, VectorRepository, VectorScope,
 };
@@ -32,7 +33,8 @@ const LEGACY_MIGRATION_CACHE_BYTES: usize = 4 * 1024 * 1024;
 pub struct RedbVectorStore {
     database_path: PathBuf,
     cache_size_bytes: usize,
-    database: OnceCell<Arc<Database>>,
+    maintenance: Arc<RwLock<()>>,
+    database: AsyncMutex<Option<Arc<Database>>>,
 }
 
 impl RedbVectorStore {
@@ -44,8 +46,43 @@ impl RedbVectorStore {
         Self {
             database_path,
             cache_size_bytes,
-            database: OnceCell::new(),
+            maintenance: Arc::new(RwLock::new(())),
+            database: AsyncMutex::new(None),
         }
+    }
+
+    /// Acquires the exclusive maintenance lock (waiting for or failing fast on
+    /// active vector reads/writes) and drops any live `redb::Database` handle so
+    /// Sync or Archive operations can safely read or replace `vectors-v2.redb`
+    /// without file-lock failures on Windows or stale unlinked inodes on Unix.
+    ///
+    /// Subsequent vector operations transparently reopen the database after the
+    /// returned guard is dropped.
+    pub async fn prepare_maintenance_async(
+        &self,
+        non_blocking: bool,
+    ) -> Result<OwnedRwLockWriteGuard<()>, DomainError> {
+        let guard = if non_blocking {
+            self.maintenance.clone().try_write_owned().map_err(|_| {
+                DomainError::InvalidData(
+                    "Vector database is busy; try again after active operations finish".to_string(),
+                )
+            })?
+        } else {
+            self.maintenance.clone().write_owned().await
+        };
+
+        let previous = self.database.lock().await.take();
+        if let Some(database) = previous {
+            tokio::task::spawn_blocking(move || drop(database))
+                .await
+                .map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Vector database close task failed: {error}"
+                    ))
+                })?;
+        }
+        Ok(guard)
     }
 
     pub fn database_path(&self) -> &Path {
@@ -87,9 +124,11 @@ impl RedbVectorStore {
             .to_owned();
         let marker_key = format!("legacy_file_migrated:{namespace}:{file_name}");
         let suppressed_key = legacy_migration_suppressed_key(&namespace);
+        let maint_guard = self.maintenance.clone().read_owned().await;
         let database = self.database().await?;
 
         tokio::task::spawn_blocking(move || {
+            let _maint_guard = maint_guard;
             {
                 let read_tx = database
                     .begin_read()
@@ -138,80 +177,80 @@ impl RedbVectorStore {
     }
 
     async fn database(&self) -> Result<Arc<Database>, DomainError> {
+        let mut slot = self.database.lock().await;
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
         let database_path = self.database_path.clone();
         let cache_size_bytes = self.cache_size_bytes;
-        self.database
-            .get_or_try_init(|| async move {
-                tokio::task::spawn_blocking(move || {
-                    if let Some(parent) = database_path.parent() {
-                        std::fs::create_dir_all(parent).map_err(|error| {
-                            storage_error("create vector storage directory", error)
-                        })?;
-                    }
+        let opened = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = database_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| storage_error("create vector storage directory", error))?;
+            }
 
-                    let database = Database::builder()
-                        .set_cache_size(cache_size_bytes)
-                        .create(&database_path)
-                        .map_err(|error| storage_error("open vector database", error))?;
+            let database = Database::builder()
+                .set_cache_size(cache_size_bytes)
+                .create(&database_path)
+                .map_err(|error| storage_error("open vector database", error))?;
 
-                    let needs_in_place_migration = {
-                        let write_tx = database
-                            .begin_write()
-                            .map_err(|error| storage_error("initialize vector database", error))?;
-                        let migrated = {
-                            write_tx.open_table(METADATA_V2).map_err(|error| {
-                                storage_error("initialize metadata_v2 table", error)
-                            })?;
-                            write_tx.open_table(VECTORS_V2).map_err(|error| {
-                                storage_error("initialize vectors_v2 table", error)
-                            })?;
-                            let meta = write_tx.open_table(META_V2).map_err(|error| {
-                                storage_error("initialize meta_v2 table", error)
-                            })?;
-                            meta.get(IN_PLACE_V1_MIGRATED_KEY)
-                                .map_err(|error| storage_error("read vector schema meta", error))?
-                                .is_some()
-                        };
-                        write_tx.commit().map_err(|error| {
-                            storage_error("commit vector database schema", error)
-                        })?;
-                        !migrated
-                    };
+            let needs_in_place_migration = {
+                let write_tx = database
+                    .begin_write()
+                    .map_err(|error| storage_error("initialize vector database", error))?;
+                let migrated = {
+                    write_tx
+                        .open_table(METADATA_V2)
+                        .map_err(|error| storage_error("initialize metadata_v2 table", error))?;
+                    write_tx
+                        .open_table(VECTORS_V2)
+                        .map_err(|error| storage_error("initialize vectors_v2 table", error))?;
+                    let meta = write_tx
+                        .open_table(META_V2)
+                        .map_err(|error| storage_error("initialize meta_v2 table", error))?;
+                    meta.get(IN_PLACE_V1_MIGRATED_KEY)
+                        .map_err(|error| storage_error("read vector schema meta", error))?
+                        .is_some()
+                };
+                write_tx
+                    .commit()
+                    .map_err(|error| storage_error("commit vector database schema", error))?;
+                !migrated
+            };
 
-                    if needs_in_place_migration {
-                        let legacy_entries =
-                            read_legacy_v1_entries_from_db(&database, DEFAULT_VECTOR_NAMESPACE)?;
-                        if !legacy_entries.is_empty() {
-                            insert_v2_entries_if_absent(&database, legacy_entries)?;
-                        }
-                        let write_tx = database.begin_write().map_err(|error| {
-                            storage_error("record in-place vector migration marker", error)
+            if needs_in_place_migration {
+                let legacy_entries =
+                    read_legacy_v1_entries_from_db(&database, DEFAULT_VECTOR_NAMESPACE)?;
+                if !legacy_entries.is_empty() {
+                    insert_v2_entries_if_absent(&database, legacy_entries)?;
+                }
+                let write_tx = database.begin_write().map_err(|error| {
+                    storage_error("record in-place vector migration marker", error)
+                })?;
+                {
+                    let mut meta = write_tx
+                        .open_table(META_V2)
+                        .map_err(|error| storage_error("open meta_v2 table", error))?;
+                    meta.insert(IN_PLACE_V1_MIGRATED_KEY, b"1".as_slice())
+                        .map_err(|error| {
+                            storage_error("store in-place vector migration marker", error)
                         })?;
-                        {
-                            let mut meta = write_tx
-                                .open_table(META_V2)
-                                .map_err(|error| storage_error("open meta_v2 table", error))?;
-                            meta.insert(IN_PLACE_V1_MIGRATED_KEY, b"1".as_slice())
-                                .map_err(|error| {
-                                    storage_error("store in-place vector migration marker", error)
-                                })?;
-                        }
-                        write_tx.commit().map_err(|error| {
-                            storage_error("commit in-place vector migration marker", error)
-                        })?;
-                    }
+                }
+                write_tx.commit().map_err(|error| {
+                    storage_error("commit in-place vector migration marker", error)
+                })?;
+            }
 
-                    Ok(Arc::new(database))
-                })
-                .await
-                .map_err(|error| {
-                    DomainError::InternalError(format!(
-                        "Vector database initialization task failed: {error}"
-                    ))
-                })?
-            })
-            .await
-            .cloned()
+            Ok::<Arc<Database>, DomainError>(Arc::new(database))
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!(
+                "Vector database initialization task failed: {error}"
+            ))
+        })??;
+        *slot = Some(Arc::clone(&opened));
+        Ok(opened)
     }
 
     async fn run_blocking<T, F>(&self, operation: F) -> Result<T, DomainError>
@@ -219,12 +258,34 @@ impl RedbVectorStore {
         T: Send + 'static,
         F: FnOnce(Arc<Database>) -> Result<T, DomainError> + Send + 'static,
     {
+        let maint_guard = self.maintenance.clone().read_owned().await;
         let database = self.database().await?;
-        tokio::task::spawn_blocking(move || operation(database))
-            .await
-            .map_err(|error| {
-                DomainError::InternalError(format!("Vector storage task failed: {error}"))
-            })?
+        tokio::task::spawn_blocking(move || {
+            let _maint_guard = maint_guard;
+            operation(database)
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Vector storage task failed: {error}"))
+        })?
+    }
+}
+
+#[async_trait]
+impl PrimaryStorageMaintenance for RedbVectorStore {
+    async fn prepare_maintenance(
+        &self,
+        _close_connections: bool,
+        non_blocking: bool,
+    ) -> Result<OwnedRwLockWriteGuard<()>, DomainError> {
+        self.prepare_maintenance_async(non_blocking).await
+    }
+
+    async fn prepare_sync_maintenance(
+        &self,
+        _receiving: bool,
+    ) -> Result<OwnedRwLockWriteGuard<()>, DomainError> {
+        self.prepare_maintenance_async(true).await
     }
 }
 
@@ -1501,5 +1562,51 @@ mod tests {
                 .unwrap(),
             vec![31]
         );
+    }
+
+    #[tokio::test]
+    async fn maintenance_releases_live_handle_so_replaced_redb_file_is_visible_immediately() {
+        let temp = tempfile::tempdir().unwrap();
+        let live_path = temp.path().join("vectors-v2.redb");
+        let incoming_path = temp.path().join("incoming-vectors-v2.redb");
+
+        let scope = VectorScope {
+            collection_id: "collection-sync".to_string(),
+            source: "local".to_string(),
+            profile: "bge-small".to_string(),
+        };
+        let emb_old = vec![1.0, 0.0, 0.0];
+        let emb_new = vec![0.0, 1.0, 0.0];
+
+        // 1. Seed live store with old vector and keep live handle open.
+        let live_store = Arc::new(RedbVectorStore::new(live_path.clone()));
+        let live_repo = live_store.namespaced("st_vectors");
+        live_repo
+            .upsert(&scope, vec![record(100, "old-vector", emb_old)])
+            .await
+            .unwrap();
+        assert_eq!(live_repo.list_hashes(&scope).await.unwrap(), vec![100]);
+
+        // 2. Prepare a separate incoming redb file (simulating TT-Sync Pull).
+        {
+            let incoming_store = Arc::new(RedbVectorStore::new(incoming_path.clone()));
+            let incoming_repo = incoming_store.namespaced("st_vectors");
+            incoming_repo
+                .upsert(&scope, vec![record(200, "pulled-vector", emb_new)])
+                .await
+                .unwrap();
+        }
+
+        // 3. Acquire sync maintenance guard: closes live redb handle cleanly.
+        let guard = live_store.prepare_sync_maintenance(true).await.unwrap();
+        // Conflicting non-blocking maintenance fails fast while held.
+        assert!(live_store.prepare_sync_maintenance(true).await.is_err());
+
+        // Atomic file replacement (as performed by sync_fs::write_file_atomic).
+        std::fs::rename(&incoming_path, &live_path).unwrap();
+        drop(guard);
+
+        // 4. Subsequent query transparently reopens the replaced file and sees pulled vectors.
+        assert_eq!(live_repo.list_hashes(&scope).await.unwrap(), vec![200]);
     }
 }

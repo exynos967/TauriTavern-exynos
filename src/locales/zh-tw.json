@@ -2989,6 +2989,8 @@
     "Sync": "同步",
     "LAN Sync": "LAN 同步",
     "LAN Sync progress": "LAN 同步進度",
+    "Transfer buffered; waiting for the server to write and commit...": "傳輸已送出，正在等待伺服器寫入並提交…",
+    "Transfer finished; applying changes to local database...": "下載已完成，正在寫入本機資料庫並重新整理快取…",
     "LAN Sync completed.": "LAN 同步完成。",
     "The app will now reload to refresh data.": "應用程式將重新載入以更新資料。",
     "Status": "狀態",

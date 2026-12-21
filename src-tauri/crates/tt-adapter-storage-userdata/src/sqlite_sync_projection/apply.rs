@@ -194,7 +194,7 @@ pub(super) fn apply_upsert_in_tx(
             )
             .map_err(|e| map_sqlite_error("Apply sync extension_kv", e))?;
         }
-        SyncTarget::AgentRunIndex => {
+        SyncTarget::AgentRunIndex { .. } => {
             // `index/runs/{run_id}.json` is a projected copy of `run.json` (not `summary_json`).
             // Keep `run.json` as the single authoritative record in SQLite so incoming index
             // files never overwrite the derived `summary_json` cache.
@@ -355,7 +355,7 @@ pub(super) fn apply_delete_in_tx(
             )
             .map_err(|e| map_sqlite_error("Delete sync extension_kv", e))?;
         }
-        SyncTarget::AgentRunIndex => {}
+        SyncTarget::AgentRunIndex { .. } => {}
         SyncTarget::AgentRunFile { run_id, kind, .. } => {
             apply_agent_run_delete_in_tx(tx, run_id, kind)?;
         }

@@ -46,6 +46,14 @@ pub trait TtPairingClient: Send + Sync {
     ) -> Result<PairCompleteResponse, DomainError>;
 }
 
+/// Lightweight manifest metadata for one SQLite-backed sync path without holding payload bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncProjectedEntry {
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
 /// One canonical file materialized from SQLite primary storage for selective dataset sync.
 #[derive(Clone, Debug)]
 pub struct SyncProjectedFile {
@@ -86,6 +94,40 @@ pub trait SyncPrimaryStorageProjection: Send + Sync {
         include_path: &(dyn Fn(&str) -> bool + Sync),
         holds_exclusive_lease: bool,
     ) -> Result<Vec<SyncProjectedFile>, DomainError>;
+
+    /// Scans lightweight `(relative_path, size_bytes, modified_ms)` entries for manifest
+    /// diffing without retaining full payload bytes in memory.
+    fn scan_selected_metadata(
+        &self,
+        include_path: &(dyn Fn(&str) -> bool + Sync),
+        holds_exclusive_lease: bool,
+    ) -> Result<Vec<SyncProjectedEntry>, DomainError> {
+        self.project_selected(include_path, holds_exclusive_lease)
+            .map(|files| {
+                files
+                    .into_iter()
+                    .map(|file| SyncProjectedEntry {
+                        relative_path: file.relative_path,
+                        size_bytes: file.bytes.len() as u64,
+                        modified_ms: file.modified_ms,
+                    })
+                    .collect()
+            })
+    }
+
+    /// Reads the canonical payload bytes for a single SQLite-owned sync path on demand
+    /// (used during Push for files selected by `SyncPlan`).
+    fn read_projected_file(
+        &self,
+        relative_path: &str,
+        holds_exclusive_lease: bool,
+    ) -> Result<Option<SyncProjectedFile>, DomainError> {
+        let mut matches =
+            self.project_selected(&|rel| rel == relative_path, holds_exclusive_lease)?;
+        Ok(matches
+            .drain(..)
+            .find(|file| file.relative_path == relative_path))
+    }
 
     /// Applies incoming SQLite-backed upserts and deletes inside a single atomic transaction,
     /// leaving all unselected SQLite tables and rows untouched.

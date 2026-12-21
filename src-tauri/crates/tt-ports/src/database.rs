@@ -24,7 +24,8 @@ impl DatabaseMaintenanceGuard {
 }
 
 /// Lifecycle hook executed under `DatabaseService` maintenance coordination so
-/// primary SQLite storage checkpoints or closes atomically alongside TriviumDB.
+/// primary SQLite storage (and sibling stores such as `RedbVectorStore`) checkpoint
+/// or release file handles atomically alongside TriviumDB.
 #[async_trait]
 pub trait PrimaryStorageMaintenance: Send + Sync {
     async fn prepare_maintenance(
@@ -32,6 +33,19 @@ pub trait PrimaryStorageMaintenance: Send + Sync {
         close_connections: bool,
         non_blocking: bool,
     ) -> Result<OwnedRwLockWriteGuard<()>, DomainError>;
+
+    /// Acquires maintenance coordination for Sync transfers.
+    ///
+    /// Defaults to `prepare_maintenance(receiving, true)` for stores whose files are
+    /// read or replaced directly on disk. Stores accessed strictly through SQLite
+    /// selective projection can override this to acquire the exclusive maintenance lock
+    /// without tearing down connections or forcing an upfront WAL truncate.
+    async fn prepare_sync_maintenance(
+        &self,
+        receiving: bool,
+    ) -> Result<OwnedRwLockWriteGuard<()>, DomainError> {
+        self.prepare_maintenance(receiving, true).await
+    }
 }
 
 /// Fixed sibling filenames inside `<data_root>/_tauritavern/` forming the

@@ -1108,6 +1108,22 @@ impl SqliteLibrary {
         self.with_write(|conn| set_meta_in_tx(conn, key, value, "Failed to write schema_meta"))
     }
 
+    /// Flushes completed WAL frames into `library.db` opportunistically without
+    /// blocking active readers or truncating the WAL file. Used after selective
+    /// sync commits where `library.db` stays open for normal operation.
+    pub fn checkpoint_passive(&self) -> Result<(), DomainError> {
+        self.with_write(|conn| {
+            let (_busy, _log, _checkpointed): (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|error| {
+                    map_sqlite_error("Failed to run passive SQLite WAL checkpoint", error)
+                })?;
+            Ok(())
+        })
+    }
+
     /// Flushes all WAL frames back into `library.db` and truncates the WAL file.
     /// Optionally preserves the file's previous modification time (required for
     /// `PreferNewer` sync policies).
@@ -1302,6 +1318,20 @@ impl SqliteLibrary {
         .map_err(|error| {
             DomainError::InternalError(format!("SQLite maintenance task failed: {}", error))
         })?
+    }
+
+    /// Non-blocking exclusive maintenance lock acquisition for selective Sync.
+    ///
+    /// Selective Sync reads and mutates SQLite through `SqliteSyncProjection` rather
+    /// than reading or replacing `library.db` on disk, so it only needs mutual exclusion
+    /// with Archive imports without tearing down live connections or truncating WAL.
+    pub fn try_acquire_maintenance_lock(&self) -> Result<OwnedRwLockWriteGuard<()>, DomainError> {
+        self.ensure_not_quarantined()?;
+        self.maintenance.clone().try_write_owned().map_err(|_| {
+            DomainError::InvalidData(
+                "Library database is busy; try again after active operations finish".to_string(),
+            )
+        })
     }
 
     /// Non-blocking maintenance lock acquisition for Sync (fail-fast if busy).

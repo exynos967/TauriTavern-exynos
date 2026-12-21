@@ -3,13 +3,13 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use tt_adapter_storage_core::sqlite::rusqlite::{Connection, Transaction, params};
 use tt_adapter_storage_core::sqlite::world_info_sql::{
-    list_world_books_meta_conn, read_world_entries_for_book,
+    list_world_books_meta_conn, read_world_book_meta, read_world_entries_for_book,
 };
 use tt_adapter_storage_core::sqlite::{exec, map_sqlite_error, query_optional};
 use tt_domain::errors::DomainError;
 use tt_domain::models::world_info::codec::serialize_world_book_json;
 use tt_domain::models::world_info::distill::build_l1_card;
-use tt_ports::sync::SyncProjectedFile;
+use tt_ports::sync::{SyncProjectedEntry, SyncProjectedFile};
 
 use crate::sqlite_migration::upsert_world_info_in_tx;
 
@@ -62,6 +62,47 @@ pub(super) fn project_world_books(
         });
     }
     Ok(())
+}
+
+pub(super) fn scan_world_books_metadata(
+    conn: &Connection,
+    include_path: &(dyn Fn(&str) -> bool + Sync),
+    entries_out: &mut Vec<SyncProjectedEntry>,
+) -> Result<(), DomainError> {
+    if !include_path(&format!("{WORLD_INFO_SYNC_DIR}/_probe.json")) {
+        return Ok(());
+    }
+    let books = list_world_books_meta_conn(conn)?;
+    for meta in books {
+        let rel_path = format!("{WORLD_INFO_SYNC_DIR}/{}.json", meta.name);
+        if !include_path(&rel_path) {
+            continue;
+        }
+        let entries = read_world_entries_for_book(conn, &meta.name)?;
+        let bytes = serialize_world_book_json(&meta, &entries)?;
+        entries_out.push(SyncProjectedEntry {
+            relative_path: rel_path,
+            size_bytes: bytes.len() as u64,
+            modified_ms: meta.updated_at_ms.max(0) as u64,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn read_world_book_file(
+    conn: &Connection,
+    name: &str,
+) -> Result<Option<SyncProjectedFile>, DomainError> {
+    let Some(meta) = read_world_book_meta(conn, name)? else {
+        return Ok(None);
+    };
+    let entries = read_world_entries_for_book(conn, &meta.name)?;
+    let bytes = serialize_world_book_json(&meta, &entries)?;
+    Ok(Some(SyncProjectedFile {
+        relative_path: format!("{WORLD_INFO_SYNC_DIR}/{}.json", meta.name),
+        bytes,
+        modified_ms: meta.updated_at_ms.max(0) as u64,
+    }))
 }
 
 pub(super) fn project_world_info_l1_overlays(
@@ -131,6 +172,75 @@ pub(super) fn project_world_info_l1_overlays(
         });
     }
     Ok(())
+}
+
+pub(super) fn scan_world_info_l1_overlays_metadata(
+    conn: &Connection,
+    include_path: &(dyn Fn(&str) -> bool + Sync),
+    entries_out: &mut Vec<SyncProjectedEntry>,
+) -> Result<(), DomainError> {
+    let mut files = Vec::new();
+    project_world_info_l1_overlays(conn, include_path, &mut files)?;
+    entries_out.extend(files.into_iter().map(|file| SyncProjectedEntry {
+        relative_path: file.relative_path,
+        size_bytes: file.bytes.len() as u64,
+        modified_ms: file.modified_ms,
+    }));
+    Ok(())
+}
+
+pub(super) fn read_world_info_l1_overlay_file(
+    conn: &Connection,
+    book_name: &str,
+) -> Result<Option<SyncProjectedFile>, DomainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT entry_key, l1_card, l1_source, l1_content_sha256, updated_at_ms
+             FROM world_entries
+             WHERE book_name = ?1 AND l1_source IN ('manual', 'llm')
+             ORDER BY entry_key ASC",
+        )
+        .map_err(|e| map_sqlite_error("Prepare read world_entries L1 overlay", e))?;
+    let rows = stmt
+        .query_map([book_name], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(|e| map_sqlite_error("Query read world_entries L1 overlay", e))?;
+
+    let mut doc = WorldInfoL1OverlayDoc {
+        entries: BTreeMap::new(),
+    };
+    let mut modified_ms = 0i64;
+    for row in rows {
+        let (entry_key, l1_card, l1_source, l1_content_sha256, updated_at_ms) =
+            row.map_err(|e| map_sqlite_error("Read world_entries L1 overlay row", e))?;
+        doc.entries.insert(
+            entry_key,
+            WorldInfoL1OverlayEntry {
+                l1_card,
+                l1_source,
+                l1_content_sha256,
+            },
+        );
+        modified_ms = modified_ms.max(updated_at_ms);
+    }
+    if doc.entries.is_empty() {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(&doc).map_err(|e| {
+        DomainError::InternalError(format!("Serialize world info L1 overlay {book_name}: {e}"))
+    })?;
+    Ok(Some(SyncProjectedFile {
+        relative_path: format!("{WORLD_INFO_L1_OVERLAY_DIR}/{book_name}.l1.json"),
+        bytes,
+        modified_ms: non_negative_ms(modified_ms),
+    }))
 }
 
 pub(super) fn apply_world_info_upsert_in_tx(

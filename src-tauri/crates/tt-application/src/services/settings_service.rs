@@ -72,7 +72,7 @@ impl SettingsService {
         self.generation_runtime
             .set_notifications_enabled(settings.generation_notifications_enabled);
         self.chat_backup_runtime
-            .apply_chat_backup_settings(settings.chat_backups)
+            .set_chat_backup_settings(settings.chat_backups)
             .await?;
         self.schedule_chat_backup_reconciliation();
         Ok(())

@@ -106,7 +106,9 @@ pub(super) enum SyncTarget<'a> {
         table_name: &'a str,
         entry_key: &'a str,
     },
-    AgentRunIndex,
+    AgentRunIndex {
+        run_id: &'a str,
+    },
     AgentRunFile {
         workspace_key: &'a str,
         run_id: &'a str,
@@ -308,8 +310,10 @@ pub(super) fn parse_sync_target(relative_path: &str) -> Option<SyncTarget<'_>> {
         return None;
     }
 
-    if json_stem_under(relative_path, "_tauritavern/agent-workspaces/index/runs/").is_some() {
-        return Some(SyncTarget::AgentRunIndex);
+    if let Some(run_id) =
+        json_stem_under(relative_path, "_tauritavern/agent-workspaces/index/runs/")
+    {
+        return Some(SyncTarget::AgentRunIndex { run_id });
     }
 
     if let Some(rest) = relative_path.strip_prefix("_tauritavern/agent-workspaces/chats/") {
@@ -433,7 +437,8 @@ pub(super) fn coalesce_sync_mutations(mutations: &[SyncProjectedMutation]) -> Ve
         }
     }
 
-    // Apply parent rows (`agent_runs/run.json`, `world_books`) before child/overlay rows, then deletes.
+    // Apply parent rows (`agent_runs/run.json`, `world_books`, `mcp_servers` registrations)
+    // before child/overlay rows, then deletes.
     selected.sort_by_key(|&idx| {
         let priority = match &mutations[idx] {
             SyncProjectedMutation::Upsert { relative_path, .. } => {
@@ -443,7 +448,8 @@ pub(super) fn coalesce_sync_mutations(mutations: &[SyncProjectedMutation]) -> Ve
                             kind: AgentRunFileKind::RunJson,
                             ..
                         }
-                        | SyncTarget::WorldInfo { .. },
+                        | SyncTarget::WorldInfo { .. }
+                        | SyncTarget::McpRegistration { .. },
                     ) => 0u8,
                     _ => 1u8,
                 }
