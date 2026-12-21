@@ -342,11 +342,19 @@ impl ChatBackupRuntime for SqliteChatRepository {
         &self,
         settings: ChatBackupSettings,
     ) -> Result<(), DomainError> {
+        self.set_chat_backup_settings(settings).await?;
+        self.reconcile_chat_backups().await
+    }
+
+    async fn set_chat_backup_settings(
+        &self,
+        settings: ChatBackupSettings,
+    ) -> Result<(), DomainError> {
         settings
             .validate()
             .map_err(|e| DomainError::InvalidData(e.message()))?;
         *self.backup_policy.write().await = settings;
-        self.reconcile_chat_backups().await
+        Ok(())
     }
 
     async fn reconcile_chat_backups(&self) -> Result<(), DomainError> {

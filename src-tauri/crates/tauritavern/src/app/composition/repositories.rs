@@ -9,7 +9,6 @@ use crate::infrastructure::logging::llm_api_logs::{
     LoggingChatCompletionRepository, LoggingTextCompletionRepository,
 };
 use crate::infrastructure::repositories::file_content_repository::FileContentRepository;
-use crate::infrastructure::repositories::file_preset_repository::FilePresetRepository;
 use tt_adapter_extension::FileExtensionRepository;
 use tt_adapter_media::{
     FileAvatarRepository, FileBackgroundRepository, FileImageMetadataRepository,
@@ -17,16 +16,16 @@ use tt_adapter_media::{
 };
 use tt_adapter_provider_http::{
     HttpChatCompletionRepository, HttpCorsProxyRepository, HttpEmbeddingRepository,
-    HttpHordeRepository, HttpProviderMetadataRepository, HttpSearxngSearchRepository,
-    HttpStableDiffusionRepository, HttpTextCompletionRepository, HttpTranslateRepository,
-    HttpTtsRepository,
+    HttpProviderMetadataRepository, HttpSearxngSearchRepository, HttpTextCompletionRepository,
+    HttpTranslateRepository, HttpTtsRepository,
 };
 use tt_adapter_storage_core::sqlite::SqliteLibrary;
 use tt_adapter_storage_core::{
     DataDirectory, FileAssetRepository, FileGrantRepository, SqliteChatRepository,
     SqliteExtensionStoreRepository, SqliteGroupRepository, SqliteLlmConnectionRepository,
-    SqliteMcpServerRepository, SqlitePromptCacheRepository, SqliteQuickReplyRepository,
-    SqliteSecretRepository, SqliteSettingsRepository, SqliteThemeRepository,
+    SqliteMcpServerRepository, SqlitePresetRepository, SqlitePromptCacheRepository,
+    SqliteQuickReplyRepository, SqliteScriptRepository, SqliteSecretRepository,
+    SqliteSettingsRepository, SqliteThemeRepository,
 };
 use tt_adapter_storage_userdata::sqlite_migration::run_full_flat_migration_if_needed_with_progress;
 use tt_adapter_storage_userdata::{
@@ -34,7 +33,7 @@ use tt_adapter_storage_userdata::{
     SqliteCharacterRepository, SqliteWorldInfoRepository,
 };
 use tt_adapter_tokenization::MiktikTokenizerRepository;
-use tt_adapter_vector::{CandleLocalEmbeddingRepository, RedbVectorRepository};
+use tt_adapter_vector::{CandleLocalEmbeddingRepository, RedbVectorStore};
 use tt_domain::errors::DomainError;
 use tt_domain::models::settings::{ChatBackupSettings, TauriTavernSettings};
 use tt_ports::repositories::agent_profile_repository::AgentProfileRepository;
@@ -56,7 +55,6 @@ use tt_ports::repositories::extension_store_repository::ExtensionStoreRepository
 use tt_ports::repositories::grant_repository::GrantRepository;
 use tt_ports::repositories::group_chat_repository::GroupChatRepository;
 use tt_ports::repositories::group_repository::GroupRepository;
-use tt_ports::repositories::horde_repository::HordeRepository;
 use tt_ports::repositories::image_metadata_repository::ImageMetadataRepository;
 use tt_ports::repositories::llm_connection_repository::LlmConnectionRepository;
 use tt_ports::repositories::mcp_server_repository::McpServerRepository;
@@ -64,12 +62,12 @@ use tt_ports::repositories::preset_repository::PresetRepository;
 use tt_ports::repositories::prompt_cache_repository::PromptCacheRepository;
 use tt_ports::repositories::provider_metadata_repository::ProviderMetadataRepository;
 use tt_ports::repositories::quick_reply_repository::QuickReplyRepository;
+use tt_ports::repositories::script_repository::ScriptRepository;
 use tt_ports::repositories::searxng_search_repository::SearxngSearchRepository;
 use tt_ports::repositories::secret_repository::SecretRepository;
 use tt_ports::repositories::settings_repository::SettingsRepository;
 use tt_ports::repositories::skill_repository::SkillRepository;
 use tt_ports::repositories::sprite_repository::SpriteRepository;
-use tt_ports::repositories::stable_diffusion_repository::StableDiffusionRepository;
 use tt_ports::repositories::text_completion_repository::TextCompletionRepository;
 use tt_ports::repositories::theme_repository::ThemeRepository;
 use tt_ports::repositories::tokenizer_repository::TokenizerRepository;
@@ -108,6 +106,7 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) theme_repository: Arc<dyn ThemeRepository>,
     pub(in crate::app::composition) preset_repository: Arc<dyn PresetRepository>,
     pub(in crate::app::composition) quick_reply_repository: Arc<dyn QuickReplyRepository>,
+    pub(in crate::app::composition) script_repository: Arc<dyn ScriptRepository>,
     pub(in crate::app::composition) agent_profile_repository: Arc<dyn AgentProfileRepository>,
     pub(in crate::app::composition) agent_run_repository: Arc<dyn AgentRunRepository>,
     pub(in crate::app::composition) agent_session_repository: Arc<dyn AgentSessionRepository>,
@@ -121,17 +120,16 @@ pub(in crate::app::composition) struct AppRepositories {
     pub(in crate::app::composition) workspace_repository: Arc<dyn WorkspaceRepository>,
     pub(in crate::app::composition) chat_completion_repository: Arc<dyn ChatCompletionRepository>,
     pub(in crate::app::composition) text_completion_repository: Arc<dyn TextCompletionRepository>,
-    pub(in crate::app::composition) horde_repository: Arc<dyn HordeRepository>,
     pub(in crate::app::composition) provider_metadata_repository:
         Arc<dyn ProviderMetadataRepository>,
     pub(in crate::app::composition) searxng_search_repository: Arc<dyn SearxngSearchRepository>,
     pub(in crate::app::composition) cors_proxy_repository: Arc<dyn CorsProxyRepository>,
     pub(in crate::app::composition) tokenizer_repository: Arc<dyn TokenizerRepository>,
-    pub(in crate::app::composition) stable_diffusion_repository: Arc<dyn StableDiffusionRepository>,
     pub(in crate::app::composition) translate_repository: Arc<dyn TranslateRepository>,
     pub(in crate::app::composition) tts_repository: Arc<dyn TtsRepository>,
     pub(in crate::app::composition) world_info_repository: Arc<dyn WorldInfoRepository>,
     pub(in crate::app::composition) update_repository: Arc<dyn UpdateRepository>,
+    pub(in crate::app::composition) vector_store: Arc<RedbVectorStore>,
     pub(in crate::app::composition) vector_repository: Arc<dyn VectorRepository>,
     pub(in crate::app::composition) worldinfo_vector_repository: Arc<dyn VectorRepository>,
     pub(in crate::app::composition) remote_embedding_repository: Arc<dyn RemoteEmbeddingRepository>,
@@ -305,11 +303,14 @@ pub(super) async fn build(
         data_directory.characters().to_path_buf(),
     ));
 
-    let content_repository: Arc<dyn ContentRepository> = Arc::new(FileContentRepository::new(
-        environment.bundled_resources.clone(),
-        data_root.clone(),
-        default_user_dir.clone(),
-    ));
+    let content_repository: Arc<dyn ContentRepository> = Arc::new(
+        FileContentRepository::new(
+            environment.bundled_resources.clone(),
+            data_root.clone(),
+            default_user_dir.clone(),
+        )
+        .with_sqlite_presets(Arc::clone(&sqlite_library)),
+    );
 
     let asset_repository: Arc<dyn AssetRepository> = Arc::new(FileAssetRepository::new(
         default_user_dir.clone(),
@@ -349,13 +350,28 @@ pub(super) async fn build(
     let theme_repository: Arc<dyn ThemeRepository> =
         Arc::new(SqliteThemeRepository::new(Arc::clone(&sqlite_library)));
 
-    let preset_repository: Arc<dyn PresetRepository> = Arc::new(FilePresetRepository::new(
-        environment.bundled_resources.clone(),
-        default_user_dir.clone(),
+    let default_preset_resources = environment.bundled_resources.clone();
+    let sqlite_preset_repository = Arc::new(SqlitePresetRepository::with_defaults(
+        Arc::clone(&sqlite_library),
         content_repository.clone(),
+        Arc::new(move |rel_path: &str| {
+            read_resource_document(default_preset_resources.as_ref(), rel_path)
+        }),
     ));
+    let migrated_presets = sqlite_preset_repository
+        .migrate_legacy_preset_files(&default_user_dir)
+        .await?;
+    if migrated_presets > 0 {
+        tracing::info!(
+            migrated_presets,
+            "Migrated legacy flat preset files into SQLite v8 presets table"
+        );
+    }
+    let preset_repository: Arc<dyn PresetRepository> = sqlite_preset_repository;
     let quick_reply_repository: Arc<dyn QuickReplyRepository> =
         Arc::new(SqliteQuickReplyRepository::new(Arc::clone(&sqlite_library)));
+    let script_repository: Arc<dyn ScriptRepository> =
+        Arc::new(SqliteScriptRepository::new(Arc::clone(&sqlite_library)));
 
     let agent_profile_repository: Arc<dyn AgentProfileRepository> = Arc::new(
         SqliteAgentProfileRepository::new(Arc::clone(&sqlite_library)),
@@ -394,10 +410,6 @@ pub(super) async fn build(
             Arc::new(HttpTextCompletionRepository::new(http_client_pool.clone())),
             environment.llm_api_log_store.clone(),
         ));
-    let horde_repository: Arc<dyn HordeRepository> = Arc::new(HttpHordeRepository::new(
-        http_client_pool.clone(),
-        crate::product::HORDE_CLIENT_AGENT,
-    ));
     let provider_metadata_repository: Arc<dyn ProviderMetadataRepository> = Arc::new(
         HttpProviderMetadataRepository::new(http_client_pool.clone()),
     );
@@ -410,12 +422,6 @@ pub(super) async fn build(
     let tokenizer_repository: Arc<dyn TokenizerRepository> = Arc::new(
         MiktikTokenizerRepository::new(tokenizer_cache_dir, http_client_pool.clone()),
     );
-
-    let stable_diffusion_repository: Arc<dyn StableDiffusionRepository> =
-        Arc::new(HttpStableDiffusionRepository::new(
-            http_client_pool.clone(),
-            default_user_dir.join("user").join("workflows"),
-        ));
 
     let translate_repository: Arc<dyn TranslateRepository> =
         Arc::new(HttpTranslateRepository::new(http_client_pool.clone()));
@@ -439,16 +445,37 @@ pub(super) async fn build(
     const REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
     #[cfg(mobile)]
     const REDB_CACHE_BYTES: usize = 16 * 1024 * 1024;
+    let vector_store = Arc::new(RedbVectorStore::with_cache_size(
+        vector_root.join("vectors-v2.redb"),
+        REDB_CACHE_BYTES,
+    ));
+    for (legacy_file, namespace) in [
+        ("tauritavern-v1.redb", "st_vectors"),
+        ("worldinfo-v1.redb", "worldinfo"),
+    ] {
+        let legacy_path = vector_root.join(legacy_file);
+        match vector_store
+            .migrate_legacy_redb_file(&legacy_path, namespace)
+            .await
+        {
+            Ok(0) => {}
+            Ok(migrated) => tracing::info!(
+                legacy_file,
+                namespace,
+                migrated,
+                "Migrated legacy redb vectors into unified vectors-v2.redb"
+            ),
+            Err(error) => tracing::warn!(
+                legacy_file,
+                namespace,
+                "Failed to migrate legacy redb vectors: {error}"
+            ),
+        }
+    }
     let vector_repository: Arc<dyn VectorRepository> =
-        Arc::new(RedbVectorRepository::with_cache_size(
-            vector_root.join("tauritavern-v1.redb"),
-            REDB_CACHE_BYTES,
-        ));
+        Arc::new(vector_store.namespaced("st_vectors"));
     let worldinfo_vector_repository: Arc<dyn VectorRepository> =
-        Arc::new(RedbVectorRepository::with_cache_size(
-            vector_root.join("worldinfo-v1.redb"),
-            REDB_CACHE_BYTES,
-        ));
+        Arc::new(vector_store.namespaced("worldinfo"));
     let remote_embedding_repository: Arc<dyn RemoteEmbeddingRepository> =
         Arc::new(HttpEmbeddingRepository::new(http_client_pool.clone()));
     #[cfg(desktop)]
@@ -486,6 +513,7 @@ pub(super) async fn build(
         theme_repository,
         preset_repository,
         quick_reply_repository,
+        script_repository,
         agent_profile_repository,
         agent_run_repository,
         agent_session_repository,
@@ -498,16 +526,15 @@ pub(super) async fn build(
         workspace_repository,
         chat_completion_repository,
         text_completion_repository,
-        horde_repository,
         provider_metadata_repository,
         searxng_search_repository,
         cors_proxy_repository,
         tokenizer_repository,
-        stable_diffusion_repository,
         translate_repository,
         tts_repository,
         world_info_repository,
         update_repository,
+        vector_store,
         vector_repository,
         worldinfo_vector_repository,
         remote_embedding_repository,

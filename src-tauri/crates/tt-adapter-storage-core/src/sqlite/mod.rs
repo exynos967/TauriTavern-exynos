@@ -20,6 +20,14 @@ use tt_ports::database::{
 };
 
 pub const LIBRARY_DB_RELATIVE_PATH: &str = "_tauritavern/library.db";
+/// Durable `schema_meta` quarantine key prefix written BEFORE disk PNG replacement so a crash
+/// or double failure between disk write and SQLite commit can NEVER activate stale script
+/// approvals on a replaced character card (P1-R7-10).
+pub const CHARACTER_REPLACE_QUARANTINE_PREFIX: &str = "character_replace_in_progress:";
+
+pub fn character_replace_quarantine_key(stem: &str) -> String {
+    format!("{CHARACTER_REPLACE_QUARANTINE_PREFIX}{}", stem.trim())
+}
 const MAX_READ_POOL: usize = 8;
 const BUSY_TIMEOUT_MS: i64 = 5_000;
 const DEFAULT_CACHE_SIZE_KIB: i64 = -4_096;
@@ -1100,6 +1108,22 @@ impl SqliteLibrary {
         self.with_write(|conn| set_meta_in_tx(conn, key, value, "Failed to write schema_meta"))
     }
 
+    /// Flushes completed WAL frames into `library.db` opportunistically without
+    /// blocking active readers or truncating the WAL file. Used after selective
+    /// sync commits where `library.db` stays open for normal operation.
+    pub fn checkpoint_passive(&self) -> Result<(), DomainError> {
+        self.with_write(|conn| {
+            let (_busy, _log, _checkpointed): (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|error| {
+                    map_sqlite_error("Failed to run passive SQLite WAL checkpoint", error)
+                })?;
+            Ok(())
+        })
+    }
+
     /// Flushes all WAL frames back into `library.db` and truncates the WAL file.
     /// Optionally preserves the file's previous modification time (required for
     /// `PreferNewer` sync policies).
@@ -1294,6 +1318,20 @@ impl SqliteLibrary {
         .map_err(|error| {
             DomainError::InternalError(format!("SQLite maintenance task failed: {}", error))
         })?
+    }
+
+    /// Non-blocking exclusive maintenance lock acquisition for selective Sync.
+    ///
+    /// Selective Sync reads and mutates SQLite through `SqliteSyncProjection` rather
+    /// than reading or replacing `library.db` on disk, so it only needs mutual exclusion
+    /// with Archive imports without tearing down live connections or truncating WAL.
+    pub fn try_acquire_maintenance_lock(&self) -> Result<OwnedRwLockWriteGuard<()>, DomainError> {
+        self.ensure_not_quarantined()?;
+        self.maintenance.clone().try_write_owned().map_err(|_| {
+            DomainError::InvalidData(
+                "Library database is busy; try again after active operations finish".to_string(),
+            )
+        })
     }
 
     /// Non-blocking maintenance lock acquisition for Sync (fail-fast if busy).

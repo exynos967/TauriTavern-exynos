@@ -4,7 +4,9 @@ use tauri::{State, WebviewWindow};
 
 use crate::app::AppState;
 use crate::app::dev_observability::DevObservabilityHub;
-use crate::presentation::commands::chunk_body::{chunk_bytes_from_request, commit_headers};
+use crate::presentation::commands::chunked_commit::{
+    abort_commit, append_commit_chunk, finish_commit,
+};
 use crate::presentation::commands::helpers::{
     ensure_ios_policy_allows, log_command, map_command_error,
 };
@@ -27,6 +29,7 @@ pub async fn get_tauritavern_settings(
 
     app_state
         .services
+        .library
         .settings_service
         .get_tauritavern_settings()
         .await
@@ -41,6 +44,7 @@ pub async fn get_chat_backup_storage_stats(
 
     app_state
         .services
+        .library
         .settings_service
         .get_chat_backup_storage_stats()
         .await
@@ -60,6 +64,7 @@ async fn apply_tauritavern_settings_update(
 
     let settings = app_state
         .services
+        .library
         .settings_service
         .update_tauritavern_settings(dto)
         .await
@@ -74,6 +79,7 @@ async fn apply_tauritavern_settings_update(
     if agent_retention_settings_updated {
         app_state
             .services
+            .runtime
             .agent_run_retention_automation_service
             .notify_settings_changed();
     }
@@ -126,6 +132,7 @@ pub async fn set_keys_exposure(
     }
     app_state
         .services
+        .library
         .settings_service
         .set_keys_exposure(allowed)
         .await
@@ -157,6 +164,7 @@ pub async fn set_request_proxy(
     }
     app_state
         .services
+        .library
         .settings_service
         .set_request_proxy(proxy)
         .await
@@ -170,6 +178,7 @@ pub async fn begin_settings_commit(
 ) -> Result<CommitBegin, CommandError> {
     app_state
         .services
+        .library
         .settings_service
         .begin_commit(expected_revision)
         .await
@@ -181,14 +190,7 @@ pub async fn append_settings_commit_chunk(
     request: tauri::ipc::Request<'_>,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<u64, CommandError> {
-    let (session_id, offset) = commit_headers(&request)?;
-    let bytes = chunk_bytes_from_request(&request)?;
-    app_state
-        .services
-        .settings_service
-        .append_commit(session_id, offset, &bytes)
-        .await
-        .map_err(Into::into)
+    append_commit_chunk(&*app_state.services.library.settings_service, request).await
 }
 
 #[tauri::command]
@@ -197,12 +199,13 @@ pub async fn finish_settings_commit(
     expected_size: u64,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<UserSettingsSaveResultDto, CommandError> {
-    app_state
-        .services
-        .settings_service
-        .finish_commit(&session_id, expected_size)
-        .await
-        .map_err(Into::into)
+    finish_commit(
+        &*app_state.services.library.settings_service,
+        &session_id,
+        expected_size,
+        (),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -210,12 +213,7 @@ pub async fn abort_settings_commit(
     session_id: String,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<(), CommandError> {
-    app_state
-        .services
-        .settings_service
-        .abort_commit(&session_id)
-        .await
-        .map_err(Into::into)
+    abort_commit(&*app_state.services.library.settings_service, &session_id).await
 }
 
 #[tauri::command]
@@ -224,6 +222,7 @@ pub async fn get_sillytavern_settings(
 ) -> Result<tauri::ipc::Response, CommandError> {
     let result = app_state
         .services
+        .library
         .settings_service
         .get_sillytavern_settings()
         .await
@@ -239,6 +238,7 @@ pub async fn create_settings_snapshot(
 
     app_state
         .services
+        .library
         .settings_service
         .create_snapshot()
         .await
@@ -253,6 +253,7 @@ pub async fn get_settings_snapshots(
 
     app_state
         .services
+        .library
         .settings_service
         .get_snapshots()
         .await
@@ -268,6 +269,7 @@ pub async fn load_settings_snapshot(
 
     app_state
         .services
+        .library
         .settings_service
         .load_snapshot(&name)
         .await
@@ -284,6 +286,7 @@ pub async fn restore_settings_snapshot(
 
     app_state
         .services
+        .library
         .settings_service
         .restore_snapshot(&name)
         .await

@@ -60,7 +60,7 @@ pub async fn send_cors_proxy_request(
         body: chunk_bytes_from_request(&request)?.into_owned(),
     };
 
-    let service = &app_state.services.cors_proxy_service;
+    let service = &app_state.services.providers.cors_proxy_service;
     let proxy_request = service
         .prepare_request(dto)
         .map_err(map_command_error("CORS proxy request is invalid"))?;
@@ -68,7 +68,7 @@ pub async fn send_cors_proxy_request(
         Some(&proxy_request.url),
         &metadata.locale,
         &window,
-        &app_state.services.user_endpoint_access_service,
+        &app_state.services.platform.user_endpoint_access_service,
     )
     .await?;
     let response = service

@@ -22,9 +22,7 @@ mod google;
 mod grok;
 mod mimo;
 mod minimax;
-mod novelai;
 mod openai;
-mod pollinations;
 mod volcengine;
 
 const RETRIES: usize = 2;
@@ -52,13 +50,15 @@ impl TtsRepository for HttpTtsRepository {
 
         match request {
             TtsRequest::Azure(request) => azure::handle(client, request).await,
-            TtsRequest::GoogleTranslate(request) => google::handle_translate(client, request).await,
+            TtsRequest::GoogleTranslate(_) => Err(DomainError::InvalidData(
+                "Google Translate scraper TTS backend has been retired; use official TTS APIs (OpenAI, Gemini, ElevenLabs, Azure, MiniMax, Volcengine, Grok)."
+                    .to_string(),
+            )),
             TtsRequest::GoogleGemini(request) => google::handle_gemini(client, request).await,
-            TtsRequest::NovelAiGenerate {
-                api_key,
-                text,
-                voice,
-            } => novelai::generate(client, api_key, text, voice).await,
+            TtsRequest::NovelAiGenerate { .. } => Err(DomainError::InvalidData(
+                "NovelAI TTS backend has been retired; use official TTS APIs (OpenAI, Gemini, ElevenLabs, Azure, MiniMax, Volcengine, Grok)."
+                    .to_string(),
+            )),
             TtsRequest::OpenAi(request) => openai::handle_openai(client, request).await,
             TtsRequest::ElectronHub(request) => openai::handle_electronhub(client, request).await,
             TtsRequest::ChutesGenerate {
@@ -68,7 +68,10 @@ impl TtsRepository for HttpTtsRepository {
                 speed,
             } => openai::generate_chutes(client, api_key, input, voice, speed).await,
             TtsRequest::ElevenLabs(request) => elevenlabs::handle(client, request).await,
-            TtsRequest::Pollinations(request) => pollinations::handle(client, request).await,
+            TtsRequest::Pollinations(_) => Err(DomainError::InvalidData(
+                "Pollinations TTS backend has been retired; use official TTS APIs (OpenAI, Gemini, ElevenLabs, Azure, MiniMax, Volcengine, Grok)."
+                    .to_string(),
+            )),
             TtsRequest::Volcengine(request) => volcengine::generate(client, request).await,
             TtsRequest::GrokVoices { api_key } => grok::voices(client, api_key).await,
             TtsRequest::GrokGenerate {
@@ -313,6 +316,29 @@ mod tests {
                         .contains(content_type)
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn scraper_and_obsolete_tts_backends_are_retired() {
+        use tt_ports::repositories::tts_repository::{
+            GoogleTranslateTtsRequest, PollinationsTtsRequest,
+        };
+
+        let repository = HttpTtsRepository::new(Arc::new(HttpClientPool::new("TauriTavern/test")));
+        for request in [
+            TtsRequest::GoogleTranslate(GoogleTranslateTtsRequest::ListVoices),
+            TtsRequest::NovelAiGenerate {
+                api_key: "key".into(),
+                text: "hi".into(),
+                voice: "seed".into(),
+            },
+            TtsRequest::Pollinations(PollinationsTtsRequest::Voices {
+                model: "openai-audio".into(),
+            }),
+        ] {
+            let err = repository.handle(request).await.unwrap_err();
+            assert!(err.to_string().contains("has been retired"), "{err}");
         }
     }
 

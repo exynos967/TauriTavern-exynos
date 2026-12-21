@@ -2,20 +2,13 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
-use super::{parse_upstream_error_message, send_with_retry, upstream_error_response};
+use super::{parse_upstream_error_message, send_with_retry};
 use crate::endpoint_url::append_google_api_path;
 use tt_adapter_http::upstream;
 use tt_domain::errors::DomainError;
-use tt_ports::repositories::tts_repository::{
-    GoogleGeminiTtsRequest, GoogleTranslateTtsRequest, TtsRouteResponse,
-};
+use tt_ports::repositories::tts_repository::{GoogleGeminiTtsRequest, TtsRouteResponse};
 
-const GOOGLE_TRANSLATE_TTS_URL: &str =
-    "https://translate.google.com/_/TranslateWebserverUi/data/batchexecute";
-// Keep this catalog aligned with the google-translate-api-x version bundled by SillyTavern.
-const GOOGLE_TRANSLATE_LANGUAGES: &[u8] = include_bytes!("google_translate_languages.json");
 const GOOGLE_NATIVE_VOICES: &[(&str, &str)] = &[
     ("Zephyr", "Bright"),
     ("Puck", "Upbeat"),
@@ -48,145 +41,6 @@ const GOOGLE_NATIVE_VOICES: &[(&str, &str)] = &[
     ("Sadaltager", "Knowledgeable"),
     ("Sulafat", "Warm"),
 ];
-
-pub(super) async fn handle_translate(
-    client: reqwest::Client,
-    request: GoogleTranslateTtsRequest,
-) -> Result<TtsRouteResponse, DomainError> {
-    match request {
-        GoogleTranslateTtsRequest::ListVoices => Ok(TtsRouteResponse::bytes(
-            200,
-            "application/json; charset=utf-8",
-            GOOGLE_TRANSLATE_LANGUAGES.to_vec(),
-        )),
-        GoogleTranslateTtsRequest::Generate { text, voice } => {
-            generate_translate(client, text, voice).await
-        }
-    }
-}
-
-async fn generate_translate(
-    client: reqwest::Client,
-    text: Vec<String>,
-    voice: String,
-) -> Result<TtsRouteResponse, DomainError> {
-    let calls = text
-        .iter()
-        .enumerate()
-        .map(|(index, text)| {
-            json!([
-                "jQ1olc",
-                json!([text, voice, true]).to_string(),
-                Value::Null,
-                radix36(index),
-            ])
-        })
-        .collect::<Vec<_>>();
-    let form_request = json!([calls]).to_string();
-    let form_body = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("f.req", &form_request)
-        .finish();
-    let request_id = 1000 + (Uuid::new_v4().as_u128() % 9000);
-    let response = send_with_retry(|| {
-        client
-            .post(GOOGLE_TRANSLATE_TTS_URL)
-            .query(&[
-                ("rpcids", "jQ1olc".to_string()),
-                ("source-path", "/".to_string()),
-                ("f.sid", String::new()),
-                ("bl", String::new()),
-                ("hl", "en-US".to_string()),
-                ("soc-app", "1".to_string()),
-                ("soc-platform", "1".to_string()),
-                ("soc-device", "1".to_string()),
-                ("_reqid", request_id.to_string()),
-                ("rt", "c".to_string()),
-            ])
-            .header(ACCEPT, "*/*")
-            .header(
-                CONTENT_TYPE,
-                "application/x-www-form-urlencoded;charset=UTF-8",
-            )
-            .body(form_body.clone())
-    })
-    .await?;
-    if !response.status().is_success() {
-        return upstream_error_response(response, "Google Translate TTS request failed").await;
-    }
-    let body = String::from_utf8_lossy(&upstream::read_body(response).await?).into_owned();
-    let encoded = parse_translate_audio(&body, text.len())?;
-    let mut audio = Vec::new();
-    for encoded in encoded {
-        audio.extend(BASE64_STANDARD.decode(encoded).map_err(|error| {
-            DomainError::InternalError(format!(
-                "Google Translate TTS audio is not valid base64: {error}"
-            ))
-        })?);
-    }
-    Ok(TtsRouteResponse::bytes(200, "audio/mpeg", audio))
-}
-
-fn parse_translate_audio(body: &str, count: usize) -> Result<Vec<String>, DomainError> {
-    let mut results = vec![None; count];
-    for line in body.lines().filter(|line| line.starts_with('[')) {
-        let Ok(chunks) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let Some(chunks) = chunks.as_array() else {
-            continue;
-        };
-        for translation in chunks.iter().filter_map(Value::as_array) {
-            if translation.first().and_then(Value::as_str) != Some("wrb.fr") {
-                continue;
-            }
-            let Some(index) = translation
-                .last()
-                .and_then(Value::as_str)
-                .and_then(|value| usize::from_str_radix(value, 36).ok())
-            else {
-                continue;
-            };
-            let Some(encoded) = translation
-                .get(2)
-                .and_then(Value::as_str)
-                .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
-                .and_then(|payload| payload.get(0).and_then(Value::as_str).map(str::to_string))
-            else {
-                continue;
-            };
-            if let Some(result) = results.get_mut(index) {
-                *result = Some(encoded);
-            }
-        }
-    }
-
-    results
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| {
-            DomainError::InternalError(
-                "Google Translate TTS response did not include every audio segment".to_string(),
-            )
-        })
-}
-
-fn radix36(mut value: usize) -> String {
-    if value == 0 {
-        return "0".to_string();
-    }
-    let mut digits = Vec::new();
-    while value > 0 {
-        let digit = (value % 36) as u8;
-        digits.push(if digit < 10 {
-            b'0' + digit
-        } else {
-            b'a' + digit - 10
-        });
-        value /= 36;
-    }
-    digits.reverse();
-    String::from_utf8(digits).expect("base36 digits are ASCII")
-}
 
 pub(super) async fn handle_gemini(
     client: reqwest::Client,
@@ -356,37 +210,7 @@ fn wav_from_pcm(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
-    use super::{parse_translate_audio, radix36, wav_from_pcm};
-
-    #[test]
-    fn parses_google_translate_batch_audio_in_input_order() {
-        let line = json!([
-            [
-                "wrb.fr",
-                "jQ1olc",
-                json!(["Ag=="]).to_string(),
-                null,
-                null,
-                null,
-                "1"
-            ],
-            [
-                "wrb.fr",
-                "jQ1olc",
-                json!(["AQ=="]).to_string(),
-                null,
-                null,
-                null,
-                "0"
-            ],
-        ]);
-        let body = format!(")]}}'\n\n{line}\n");
-        assert_eq!(parse_translate_audio(&body, 2).unwrap(), ["AQ==", "Ag=="]);
-        assert_eq!(radix36(35), "z");
-        assert_eq!(radix36(36), "10");
-    }
+    use super::wav_from_pcm;
 
     #[test]
     fn wraps_google_l16_pcm_in_a_wav_header() {

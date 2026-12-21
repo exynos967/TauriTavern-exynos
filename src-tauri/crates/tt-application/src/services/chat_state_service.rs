@@ -7,11 +7,14 @@ use uuid::Uuid;
 use crate::errors::ApplicationError;
 use tt_domain::models::chat_state::{
     ChatStateVersion, SceneWorkingSet, collect_reachable_state_ids, compute_chat_state_digest,
-    project_state_to_chat_metadata, resolve_effective_state_id, seed_state_from_chat_metadata,
+    count_effective_timed_scan_messages, extract_projected_state_id_from_metadata,
+    project_state_to_chat_metadata, resolve_effective_state_id_for_swipe,
+    seed_state_from_chat_metadata_with_chat_len,
 };
+use tt_domain::models::settings::revision::{GlobalVariablesUpdate, SettingsRevisionTransition};
 use tt_ports::repositories::chat_state_repository::{
     AtomicOutputSideEffectCommit, AtomicOutputSideEffectOutcome, ChatStateBinding,
-    ChatStateRepository,
+    ChatStateCommitOutcome, ChatStateRepository, OutputSideEffectRecord,
 };
 use tt_ports::repositories::settings_repository::SettingsRepository;
 
@@ -63,7 +66,29 @@ impl ChatStateService {
         up_to_index: Option<usize>,
         fallback_chat_metadata: Option<&Value>,
     ) -> Result<ChatStateVersion, ApplicationError> {
-        if let Some(state_id) = resolve_effective_state_id(messages, up_to_index)
+        self.resolve_effective_state_for_swipe(
+            workspace_key,
+            messages,
+            up_to_index,
+            None,
+            fallback_chat_metadata,
+        )
+        .await
+    }
+
+    /// Resolves the effective branch state for `messages[..=up_to_index]` honoring an optional
+    /// explicit `target_swipe` on `messages[up_to_index]` (never leaking the active swipe's state
+    /// into a non-active sibling swipe).
+    pub async fn resolve_effective_state_for_swipe(
+        &self,
+        workspace_key: &str,
+        messages: &[Value],
+        up_to_index: Option<usize>,
+        target_swipe: Option<usize>,
+        fallback_chat_metadata: Option<&Value>,
+    ) -> Result<ChatStateVersion, ApplicationError> {
+        if let Some(state_id) =
+            resolve_effective_state_id_for_swipe(messages, up_to_index, target_swipe)
             && let Some(found) = self
                 .state_repository
                 .get_state(workspace_key, &state_id)
@@ -74,8 +99,16 @@ impl ChatStateService {
 
         let now = chrono::Utc::now().timestamp_millis();
         let mut root = ChatStateVersion::empty_root(workspace_key, now);
-        if let Some(meta) = fallback_chat_metadata {
-            let (vars, scene) = seed_state_from_chat_metadata(meta);
+        // Only seed an uncommitted root state from `chat_metadata` when the metadata is a legacy
+        // unprojected ST header. If `projectedStateId` is set, the metadata mirrors a committed
+        // branch (e.g. a sibling excluded by `up_to_index` during REGENERATE) and must NOT leak
+        // into an uncommitted root prefix.
+        if let Some(meta) = fallback_chat_metadata
+            && extract_projected_state_id_from_metadata(meta).is_none()
+        {
+            let effective_len = count_effective_timed_scan_messages(messages, up_to_index);
+            let (vars, scene) =
+                seed_state_from_chat_metadata_with_chat_len(meta, Some(effective_len));
             let vars_json = serde_json::to_string(&vars).unwrap_or_else(|_| "{}".into());
             let scene_json = serde_json::to_string(&scene).unwrap_or_else(|_| "{}".into());
             root.variables = vars;
@@ -174,13 +207,22 @@ impl ChatStateService {
         effective_state: &ChatStateVersion,
         next_variables: Map<String, Value>,
         next_scene_working_set: SceneWorkingSet,
-        next_global_variables: Option<Map<String, Value>>,
-    ) -> Result<Option<ChatStateVersion>, ApplicationError> {
+        next_global_variables: Option<GlobalVariablesUpdate>,
+    ) -> Result<ChatStateCommitOutcome, ApplicationError> {
         let branch_changed = next_variables != effective_state.variables
             || next_scene_working_set != effective_state.scene_working_set;
-        if !branch_changed && next_global_variables.is_none() {
-            return Ok(None);
+        let has_global_update = match &next_global_variables {
+            Some(GlobalVariablesUpdate::Patch(ops)) => !ops.is_empty(),
+            Some(GlobalVariablesUpdate::ReplaceAll(_)) => true,
+            None => false,
+        };
+        let has_message_binding = binding
+            .as_ref()
+            .is_some_and(|b| b.message_variables.is_some());
+        if !branch_changed && !has_global_update && !has_message_binding {
+            return Ok(ChatStateCommitOutcome::default());
         }
+        let global_update = has_global_update.then_some(next_global_variables).flatten();
 
         let version = if branch_changed {
             let parent_id =
@@ -202,8 +244,19 @@ impl ChatStateService {
 
         Ok(self
             .state_repository
-            .commit_state_and_globals(version, binding, next_global_variables)
+            .commit_state_and_globals(version, binding, global_update)
             .await?)
+    }
+
+    /// Atomically updates only a single message swipe's `variables` slot inside one SQLite write tx.
+    pub async fn commit_message_variables_only(
+        &self,
+        binding: ChatStateBinding,
+    ) -> Result<(), ApplicationError> {
+        self.state_repository
+            .commit_state_and_globals(None, Some(binding), None)
+            .await?;
+        Ok(())
     }
 
     pub async fn get_output_side_effect_state(
@@ -214,6 +267,38 @@ impl ChatStateService {
         Ok(self
             .state_repository
             .get_output_side_effect_state(workspace_key, idempotency_key)
+            .await?)
+    }
+
+    pub async fn get_output_side_effect_record(
+        &self,
+        workspace_key: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<OutputSideEffectRecord>, ApplicationError> {
+        Ok(self
+            .state_repository
+            .get_output_side_effect_record(workspace_key, idempotency_key)
+            .await?)
+    }
+
+    pub async fn update_output_side_effect_pending_aux(
+        &self,
+        workspace_key: &str,
+        idempotency_key: &str,
+        pending_aux_json: Option<String>,
+    ) -> Result<(), ApplicationError> {
+        Ok(self
+            .state_repository
+            .update_output_side_effect_pending_aux(workspace_key, idempotency_key, pending_aux_json)
+            .await?)
+    }
+
+    pub async fn list_pending_output_side_effect_keys(
+        &self,
+    ) -> Result<BTreeSet<String>, ApplicationError> {
+        Ok(self
+            .state_repository
+            .list_pending_output_side_effect_keys()
             .await?)
     }
 
@@ -230,8 +315,9 @@ impl ChatStateService {
         variables: Map<String, Value>,
         scene_working_set: SceneWorkingSet,
         persist_manifest_json: Option<String>,
-        global_variables_update: Option<Map<String, Value>>,
+        global_variables_update: Option<GlobalVariablesUpdate>,
         binding: ChatStateBinding,
+        pending_aux_json: Option<String>,
     ) -> Result<AtomicOutputSideEffectOutcome, ApplicationError> {
         let version = self
             .build_next_state_version(
@@ -252,6 +338,7 @@ impl ChatStateService {
                 version,
                 global_variables_update,
                 binding: Some(binding),
+                pending_aux_json,
             })
             .await?)
     }
@@ -298,25 +385,53 @@ impl ChatStateService {
             .await?)
     }
 
+    pub async fn prune_persisted_chat_states(
+        &self,
+        chat_ref: &tt_domain::models::agent::AgentChatRef,
+        stable_chat_id: &str,
+    ) -> Result<Vec<String>, ApplicationError> {
+        Ok(self
+            .state_repository
+            .prune_unreachable_states_for_chat(chat_ref, stable_chat_id)
+            .await?)
+    }
+
     pub async fn get_global_variables(&self) -> Result<Map<String, Value>, ApplicationError> {
+        let (vars, _) = self.get_global_variables_and_revision().await?;
+        Ok(vars)
+    }
+
+    /// Reads both the authoritative global variable map AND the matching `UserSettingsRevision`
+    /// from one single `StoredUserSettings` snapshot (fail-fast, P1-R6-07).
+    pub async fn get_global_variables_and_revision(
+        &self,
+    ) -> Result<
+        (
+            Map<String, Value>,
+            tt_domain::models::settings::revision::UserSettingsRevision,
+        ),
+        ApplicationError,
+    > {
         let stored = self.settings_repository.load_user_settings().await?;
-        Ok(stored
+        let vars = stored
             .settings
             .get(&["extension_settings", "variables", "global"])
             .map_err(|e| {
                 ApplicationError::ValidationError(format!("Invalid global variables: {e}"))
             })?
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok((vars, stored.revision))
     }
 
     pub async fn set_global_variables(
         &self,
         vars: Map<String, Value>,
-    ) -> Result<(), ApplicationError> {
-        self.state_repository
-            .commit_state_and_globals(None, None, Some(vars))
+    ) -> Result<Option<SettingsRevisionTransition>, ApplicationError> {
+        let outcome = self
+            .state_repository
+            .commit_state_and_globals(None, None, Some(GlobalVariablesUpdate::ReplaceAll(vars)))
             .await?;
-        Ok(())
+        Ok(outcome.settings_revision_transition)
     }
 
     /// Projects the effective branch state into an ST `.jsonl` header's `chat_metadata` for export.

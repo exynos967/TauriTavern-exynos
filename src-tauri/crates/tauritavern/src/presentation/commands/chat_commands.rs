@@ -32,6 +32,7 @@ pub async fn open_chat_payload_jsonl<R: Runtime>(
 ) -> Result<Option<ResourceId>, CommandError> {
     let reader = app_state
         .services
+        .library
         .chat_commit_service
         .open_payload_jsonl(target, allow_not_found)
         .await?;
@@ -47,6 +48,7 @@ pub async fn open_chat_payload_json<R: Runtime>(
 ) -> Result<Option<ResourceId>, CommandError> {
     let reader = app_state
         .services
+        .library
         .chat_commit_service
         .open_payload_json(target, allow_not_found)
         .await?;
@@ -66,6 +68,7 @@ pub async fn chat_history_generation_started(
 ) -> Result<(), CommandError> {
     app_state
         .services
+        .library
         .chat_history_coordinator
         .generation_started(locator)
         .await
@@ -79,6 +82,7 @@ pub async fn chat_history_generation_finished(
 ) -> Result<(), CommandError> {
     app_state
         .services
+        .library
         .chat_history_coordinator
         .generation_finished(locator)
         .await
@@ -97,6 +101,7 @@ pub async fn rename_chat(
 
     app_state
         .services
+        .library
         .chat_service
         .rename_chat(dto)
         .await
@@ -113,6 +118,7 @@ pub async fn delete_chat(
 
     app_state
         .services
+        .library
         .chat_service
         .delete_chat(&character_name, &file_name)
         .await
@@ -132,6 +138,7 @@ pub async fn search_chats(
 
     app_state
         .services
+        .library
         .chat_service
         .search_chats(&query, character_filter.as_deref())
         .await
@@ -148,6 +155,7 @@ pub async fn list_chat_summaries(
 
     app_state
         .services
+        .library
         .chat_service
         .list_chat_summaries(
             character_filter.as_deref(),
@@ -170,6 +178,7 @@ pub async fn list_recent_chat_summaries(
 
     app_state
         .services
+        .library
         .chat_service
         .list_recent_chat_summaries(
             character_filter.as_deref(),
@@ -189,6 +198,7 @@ pub async fn list_chat_backups(
 
     app_state
         .services
+        .library
         .chat_service
         .list_chat_backups()
         .await
@@ -203,6 +213,7 @@ pub async fn list_chat_backup_catalog(
 
     app_state
         .services
+        .library
         .chat_service
         .list_chat_backup_catalog()
         .await
@@ -219,6 +230,7 @@ pub async fn open_chat_backup_download(
 
     let reader = app_state
         .services
+        .library
         .chat_service
         .open_chat_backup_download(&name)
         .await
@@ -241,6 +253,7 @@ pub async fn restore_character_chat_backup(
 
     app_state
         .services
+        .library
         .chat_service
         .restore_character_chat_backup(dto)
         .await
@@ -256,6 +269,7 @@ pub async fn delete_chat_backup(
 
     app_state
         .services
+        .library
         .chat_service
         .delete_chat_backup(&name)
         .await
@@ -354,6 +368,7 @@ pub async fn import_character_chats(
 
     app_state
         .services
+        .library
         .chat_service
         .import_character_chats(dto)
         .await

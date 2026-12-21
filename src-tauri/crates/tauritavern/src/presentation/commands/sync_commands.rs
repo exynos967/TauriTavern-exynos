@@ -192,7 +192,7 @@ pub async fn sync_handle(
                 &app_state,
                 "sync_handle:lan_get_status",
                 "Failed to get LAN sync status",
-                services.lan_sync_service.get_status(),
+                services.sync.lan_sync_service.get_status(),
             )
             .await
         }
@@ -201,7 +201,7 @@ pub async fn sync_handle(
                 &app_state,
                 "sync_handle:lan_start_server",
                 "Failed to start LAN sync server",
-                services.lan_sync_service.start_server(),
+                services.sync.lan_sync_service.start_server(),
             )
             .await
         }
@@ -210,7 +210,7 @@ pub async fn sync_handle(
                 &app_state,
                 "sync_handle:lan_stop_server",
                 "Failed to stop LAN sync server",
-                services.lan_sync_service.stop_server(),
+                services.sync.lan_sync_service.stop_server(),
             )
             .await
         }
@@ -218,6 +218,7 @@ pub async fn sync_handle(
             log_command("sync_handle:lan_get_pairing_info");
             ensure_lan_sync_allowed(&app_state)?;
             let info = services
+                .sync
                 .lan_sync_service
                 .get_pairing_info()
                 .await
@@ -237,7 +238,7 @@ pub async fn sync_handle(
                 &app_state,
                 "sync_handle:lan_discover_devices",
                 "Failed to discover LAN sync devices",
-                services.lan_sync_service.discover_devices(),
+                services.sync.lan_sync_service.discover_devices(),
             )
             .await
         }
@@ -246,7 +247,7 @@ pub async fn sync_handle(
                 &app_state,
                 "sync_handle:lan_set_device_name",
                 "Failed to rename this device",
-                services.lan_sync_service.set_device_name(&name),
+                services.sync.lan_sync_service.set_device_name(&name),
             )
             .await
         }
@@ -254,6 +255,7 @@ pub async fn sync_handle(
             log_command("sync_handle:lan_list_devices");
             ensure_lan_sync_allowed(&app_state)?;
             let devices: Vec<LanSyncPairedDeviceDto> = services
+                .sync
                 .lan_sync_service
                 .list_paired_devices()
                 .await
@@ -271,7 +273,10 @@ pub async fn sync_handle(
                 &app_state,
                 "sync_handle:lan_remove_device",
                 "Failed to remove LAN sync device",
-                services.lan_sync_service.remove_paired_device(&device_id),
+                services
+                    .sync
+                    .lan_sync_service
+                    .remove_paired_device(&device_id),
             )
             .await
         }
@@ -281,6 +286,7 @@ pub async fn sync_handle(
                 "sync_handle:lan_sync_from_device",
                 "Failed to run LAN sync pull",
                 services
+                    .sync
                     .lan_sync_service
                     .sync_from_device(&device_id, options),
             )
@@ -292,6 +298,7 @@ pub async fn sync_handle(
                 "sync_handle:lan_push_to_device",
                 "Failed to request LAN sync push",
                 services
+                    .sync
                     .lan_sync_service
                     .push_to_device(&device_id, options),
             )
@@ -302,14 +309,18 @@ pub async fn sync_handle(
                 &app_state,
                 "sync_handle:lan_set_sync_mode",
                 "Failed to set LAN sync mode",
-                services.lan_sync_service.set_sync_mode(mode, persist),
+                services.sync.lan_sync_service.set_sync_mode(mode, persist),
             )
             .await
         }
         SyncRequest::LanClearSyncModeOverride => {
             log_command("sync_handle:lan_clear_sync_mode_override");
             ensure_lan_sync_allowed(&app_state)?;
-            services.lan_sync_service.clear_sync_mode_override().await;
+            services
+                .sync
+                .lan_sync_service
+                .clear_sync_mode_override()
+                .await;
             Ok(Value::Null)
         }
         SyncRequest::LanSetOverwritePolicy { overwrite_policy } => {
@@ -318,6 +329,7 @@ pub async fn sync_handle(
                 "sync_handle:lan_set_overwrite_policy",
                 "Failed to set sync overwrite policy",
                 services
+                    .sync
                     .lan_sync_service
                     .set_overwrite_policy(overwrite_policy),
             )
@@ -327,7 +339,7 @@ pub async fn sync_handle(
             run_json_command(
                 "sync_handle:automation_get_config",
                 "Failed to get sync automation config",
-                services.sync_automation_service.get_config(),
+                services.sync.sync_automation_service.get_config(),
             )
             .await
         }
@@ -335,19 +347,19 @@ pub async fn sync_handle(
             run_json_command(
                 "sync_handle:automation_update_config",
                 "Failed to update sync automation config",
-                services.sync_automation_service.update_config(config),
+                services.sync.sync_automation_service.update_config(config),
             )
             .await
         }
         SyncRequest::AutomationGetStatus => {
             log_command("sync_handle:automation_get_status");
-            to_json_value(services.sync_automation_service.get_status().await)
+            to_json_value(services.sync.sync_automation_service.get_status().await)
         }
         SyncRequest::TtListServers => {
             run_json_command(
                 "sync_handle:tt_list_servers",
                 "Failed to list TT-Sync servers",
-                services.tt_sync_service.list_servers(),
+                services.sync.tt_sync_service.list_servers(),
             )
             .await
         }
@@ -355,7 +367,10 @@ pub async fn sync_handle(
             run_json_command(
                 "sync_handle:tt_remove_server",
                 "Failed to remove TT-Sync server",
-                services.tt_sync_service.remove_server(&server_device_id),
+                services
+                    .sync
+                    .tt_sync_service
+                    .remove_server(&server_device_id),
             )
             .await
         }
@@ -368,6 +383,7 @@ pub async fn sync_handle(
                 "sync_handle:tt_pull",
                 "Failed to run TT-Sync pull",
                 services
+                    .sync
                     .tt_sync_service
                     .pull(&server_device_id, mode, options),
             )
@@ -382,6 +398,7 @@ pub async fn sync_handle(
                 "sync_handle:tt_push",
                 "Failed to run TT-Sync push",
                 services
+                    .sync
                     .tt_sync_service
                     .push(&server_device_id, mode, options),
             )
@@ -402,6 +419,7 @@ pub async fn sync_pairing_handle(
             ensure_lan_sync_allowed(&app_state)?;
             let target = app_state
                 .services
+                .sync
                 .lan_sync_service
                 .link_pair_target(&pair_uri)
                 .await
@@ -421,6 +439,7 @@ pub async fn sync_pairing_handle(
             ensure_lan_sync_allowed(&app_state)?;
             let Some(target) = app_state
                 .services
+                .sync
                 .lan_sync_service
                 .connect_address(&address)
                 .await
@@ -443,6 +462,7 @@ pub async fn sync_pairing_handle(
             ensure_lan_sync_allowed(&app_state)?;
             let target = app_state
                 .services
+                .sync
                 .lan_sync_service
                 .nearby_pair_target(&device_id)
                 .await
@@ -460,7 +480,7 @@ pub async fn sync_pairing_handle(
         SyncPairingRequest::LanReviewPairing { request_id, locale } => {
             log_command("sync_pairing_handle:lan_review_pairing");
             ensure_lan_sync_allowed(&app_state)?;
-            let service = &app_state.services.lan_sync_service;
+            let service = &app_state.services.sync.lan_sync_service;
             let req = service
                 .claim_pairing_request(&request_id)
                 .await
@@ -482,7 +502,7 @@ pub async fn sync_pairing_handle(
         }
         SyncPairingRequest::TtPair { pair_uri, locale } => {
             log_command("sync_pairing_handle:tt_pair");
-            let service = &app_state.services.tt_sync_service;
+            let service = &app_state.services.sync.tt_sync_service;
             let target = service
                 .resolve_pairing(&pair_uri)
                 .map_err(map_command_error("Failed to pair TT-Sync server"))?;
@@ -521,6 +541,7 @@ async fn pair_confirmed(
     .await?;
     app_state
         .services
+        .sync
         .lan_sync_service
         .pair(target)
         .await

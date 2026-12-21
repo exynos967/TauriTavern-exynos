@@ -2547,6 +2547,8 @@
     "Sync": "同步",
     "LAN Sync": "LAN 同步",
     "LAN Sync progress": "LAN 同步进度",
+    "Transfer buffered; waiting for the server to write and commit...": "传输已送出，正在等待服务端落盘并提交…",
+    "Transfer finished; applying changes to local database...": "下载已完成，正在写入本地数据库并刷新缓存…",
     "LAN Sync completed.": "LAN 同步完成。",
     "The app will now reload to refresh data.": "应用将重新加载以刷新数据。",
     "Status": "状态",

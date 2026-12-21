@@ -58,6 +58,27 @@ impl AgentRunStatus {
             Self::Completed | Self::PartialSuccess | Self::Cancelled | Self::Failed
         )
     }
+
+    /// Parses the canonical `snake_case` status string persisted in SQLite `agent_runs.status`.
+    pub fn parse_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "created" => Some(Self::Created),
+            "initializing_workspace" => Some(Self::InitializingWorkspace),
+            "assembling_context" => Some(Self::AssemblingContext),
+            "calling_model" => Some(Self::CallingModel),
+            "compacting_context" => Some(Self::CompactingContext),
+            "dispatching_tool" => Some(Self::DispatchingTool),
+            "applying_workspace_patch" => Some(Self::ApplyingWorkspacePatch),
+            "awaiting_host_commit" => Some(Self::AwaitingHostCommit),
+            "finishing" => Some(Self::Finishing),
+            "completed" => Some(Self::Completed),
+            "partial_success" => Some(Self::PartialSuccess),
+            "cancelling" => Some(Self::Cancelling),
+            "cancelled" => Some(Self::Cancelled),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -667,7 +688,7 @@ impl WorkspacePersistentChange {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentChatRef, WorkspacePath};
+    use super::{AgentChatRef, AgentRunStatus, WorkspacePath};
     use serde_json::json;
 
     #[test]
@@ -742,5 +763,36 @@ mod tests {
         assert!(WorkspacePath::parse("/tmp/file").is_err());
         assert!(WorkspacePath::parse("C:\\Users\\me\\file").is_err());
         assert!(WorkspacePath::parse("scratch/\0bad").is_err());
+    }
+
+    #[test]
+    fn agent_run_status_db_str_matches_serde_and_terminal_semantics() {
+        let all = [
+            AgentRunStatus::Created,
+            AgentRunStatus::InitializingWorkspace,
+            AgentRunStatus::AssemblingContext,
+            AgentRunStatus::CallingModel,
+            AgentRunStatus::CompactingContext,
+            AgentRunStatus::DispatchingTool,
+            AgentRunStatus::ApplyingWorkspacePatch,
+            AgentRunStatus::AwaitingHostCommit,
+            AgentRunStatus::Finishing,
+            AgentRunStatus::Completed,
+            AgentRunStatus::PartialSuccess,
+            AgentRunStatus::Cancelling,
+            AgentRunStatus::Cancelled,
+            AgentRunStatus::Failed,
+        ];
+        for status in all {
+            let encoded = serde_json::to_value(status).expect("serialize status");
+            let raw = encoded.as_str().expect("string status");
+            assert_eq!(AgentRunStatus::parse_db_str(raw), Some(status));
+        }
+        assert!(
+            AgentRunStatus::parse_db_str("partial_success")
+                .unwrap()
+                .is_terminal()
+        );
+        assert!(AgentRunStatus::parse_db_str("unknown_status").is_none());
     }
 }

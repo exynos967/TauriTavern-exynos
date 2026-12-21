@@ -1,134 +1,103 @@
+//! Retired application service stub for legacy built-in Stable Diffusion routes.
+//!
+//! Kept minimal so `tauritavern` compiles cleanly until Stage 2.2 removes the dead
+//! Tauri commands and service wiring.
+
 use std::sync::Arc;
 
 use serde_json::Value;
 use url::Url;
 
-use crate::dto::stable_diffusion_dto::{SdRouteResponseDto, SdRouteResponseKindDto};
+use crate::dto::stable_diffusion_dto::SdRouteResponseDto;
 use crate::errors::ApplicationError;
-use crate::services::request_cancellation::CancellationRegistry;
-use tt_domain::models::secret::SecretKeys;
 use tt_ports::repositories::secret_repository::SecretRepository;
-use tt_ports::repositories::stable_diffusion_repository::{
-    SdRouteCredentials, SdRouteRequest, SdRouteResponseKind, StableDiffusionRepository,
-};
+use tt_ports::repositories::stable_diffusion_repository::StableDiffusionRepository;
 
-const COMFY_WORKFLOW_ROUTES: [&str; 5] = [
-    "comfy/workflows",
-    "comfy/workflow",
-    "comfy/save-workflow",
-    "comfy/delete-workflow",
-    "comfy/rename-workflow",
-];
+const STABLE_DIFFUSION_RETIRED_MESSAGE: &str = "Built-in Stable Diffusion backend has been retired; connect ComfyUI or image generation externally via MCP servers or UserEndpointAccess scripts.";
 
-pub struct StableDiffusionService {
-    repository: Arc<dyn StableDiffusionRepository>,
-    secret_repository: Arc<dyn SecretRepository>,
-    active_requests: CancellationRegistry,
-}
+pub struct StableDiffusionService;
 
 impl StableDiffusionService {
     pub fn new(
-        repository: Arc<dyn StableDiffusionRepository>,
-        secret_repository: Arc<dyn SecretRepository>,
+        _repository: Arc<dyn StableDiffusionRepository>,
+        _secret_repository: Arc<dyn SecretRepository>,
     ) -> Self {
-        Self {
-            repository,
-            secret_repository,
-            active_requests: CancellationRegistry::default(),
-        }
+        Self
     }
 
     pub fn resolve_user_endpoint(
         &self,
-        path: &str,
-        body: &Value,
+        _path: &str,
+        _body: &Value,
     ) -> Result<Option<Url>, ApplicationError> {
-        let path = normalize_path(path);
-        if is_workers_ai_route(&path) || COMFY_WORKFLOW_ROUTES.contains(&path.as_str()) {
-            return Ok(None);
-        }
-        let Some(url) = body
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-        else {
-            return Ok(None);
-        };
-        Url::parse(url).map(Some).map_err(|error| {
-            ApplicationError::ValidationError(format!("Invalid server URL {url:?}: {error}"))
-        })
+        Ok(None)
     }
 
     pub async fn handle_request(
         &self,
-        request_id: &str,
-        path: String,
-        body: Value,
+        _request_id: &str,
+        _path: String,
+        _body: Value,
     ) -> Result<SdRouteResponseDto, ApplicationError> {
-        let path = normalize_path(&path);
-        let credentials = if is_workers_ai_route(&path) {
-            let Some(api_key) = self
-                .secret_repository
-                .read_secret(SecretKeys::WORKERS_AI, None)
-                .await?
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-            else {
-                return Ok(text_response(
-                    400,
-                    "Cloudflare Workers AI API key is required",
-                ));
-            };
-            SdRouteCredentials::WorkersAi { api_key }
-        } else {
-            SdRouteCredentials::None
-        };
-
-        let request = self.active_requests.register(request_id)?;
-        let result = self
-            .repository
-            .handle(
-                SdRouteRequest {
-                    path,
-                    body,
-                    credentials,
-                },
-                request.receiver(),
-            )
-            .await;
-        drop(request);
-
-        let response = result.map_err(ApplicationError::from)?;
-
-        Ok(SdRouteResponseDto {
-            status: response.status,
-            kind: match response.kind {
-                SdRouteResponseKind::Json => SdRouteResponseKindDto::Json,
-                SdRouteResponseKind::Text => SdRouteResponseKindDto::Text,
-                SdRouteResponseKind::Empty => SdRouteResponseKindDto::Empty,
-            },
-            body: response.body,
-        })
+        Err(ApplicationError::ValidationError(
+            STABLE_DIFFUSION_RETIRED_MESSAGE.to_string(),
+        ))
     }
 
-    pub fn cancel_request(&self, request_id: &str) -> bool {
-        self.active_requests.cancel(request_id)
+    pub fn cancel_request(&self, _request_id: &str) -> bool {
+        false
     }
 }
 
-fn normalize_path(path: &str) -> String {
-    path.trim().trim_matches('/').to_ascii_lowercase()
-}
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
 
-fn is_workers_ai_route(path: &str) -> bool {
-    matches!(path, "workersai/models" | "workersai/generate")
-}
+    use async_trait::async_trait;
+    use serde_json::json;
+    use tokio::sync::watch;
 
-fn text_response(status: u16, message: impl Into<String>) -> SdRouteResponseDto {
-    SdRouteResponseDto {
-        status,
-        kind: SdRouteResponseKindDto::Text,
-        body: Value::String(message.into()),
+    use super::{STABLE_DIFFUSION_RETIRED_MESSAGE, StableDiffusionService};
+    use crate::errors::ApplicationError;
+    use tt_domain::errors::DomainError;
+    use tt_ports::repositories::stable_diffusion_repository::{
+        SdRouteRequest, SdRouteResponse, StableDiffusionRepository,
+    };
+
+    struct UnusedSdRepository;
+
+    #[async_trait]
+    impl StableDiffusionRepository for UnusedSdRepository {
+        async fn handle(
+            &self,
+            _request: SdRouteRequest,
+            _cancel: watch::Receiver<bool>,
+        ) -> Result<SdRouteResponse, DomainError> {
+            unreachable!("retired service must reject before touching repository")
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_request_returns_retired_validation_error() {
+        let service = StableDiffusionService::new(
+            Arc::new(UnusedSdRepository),
+            Arc::new(crate::test_support::TestSecretRepository::empty()),
+        );
+        assert_eq!(
+            service
+                .resolve_user_endpoint("comfy/generate", &json!({}))
+                .unwrap(),
+            None
+        );
+        assert!(!service.cancel_request("req-1"));
+
+        let err = service
+            .handle_request("req-1", "generate".to_string(), json!({}))
+            .await
+            .expect_err("retired SD service must fail");
+        assert!(matches!(
+            err,
+            ApplicationError::ValidationError(msg) if msg == STABLE_DIFFUSION_RETIRED_MESSAGE
+        ));
     }
 }

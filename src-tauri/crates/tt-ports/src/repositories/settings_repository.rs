@@ -4,7 +4,7 @@ use tt_contracts::byte_commit::CommitBegin;
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::persona::Personas;
-use tt_domain::models::settings::revision::UserSettingsRevision;
+use tt_domain::models::settings::revision::{SettingsRevisionTransition, UserSettingsRevision};
 use tt_domain::models::settings::{ChatBackupSettings, SettingsSnapshot, TauriTavernSettings};
 
 pub struct SettingsCommitResult {
@@ -96,4 +96,12 @@ pub trait SettingsRepository: Send + Sync {
     async fn save_native_json(&self, _key: &str, _raw_json: &str) -> Result<(), DomainError> {
         Ok(())
     }
+
+    /// Atomically updates `world_info_settings.world_info.globalSelect` inside a single settings
+    /// transaction without overwriting unrelated concurrent settings updates, returning the updated
+    /// list together with the authoritative settings revision transition.
+    async fn update_global_worldbooks(
+        &self,
+        names: Vec<String>,
+    ) -> Result<(Vec<String>, SettingsRevisionTransition), DomainError>;
 }

@@ -824,7 +824,59 @@ class WorldInfoTimedEffects {
     }
 
     /**
-     * Verify correct structure of chat metadata.
+     * Parses a canonical `timed_world_info` key (`World#uid`) or legacy key (`World.uid`)
+     * into `{ world, uid }`, matching Rust `normalize_timed_world_info_key` by requiring a
+     * numeric UID suffix so world names containing `#` (e.g. `Book#Part.12`) parse accurately.
+     * @param {string} rawKey
+     * @returns {{ world: string; uid: string } | null}
+     */
+    #parseCanonicalTimedKey(rawKey) {
+        if (typeof rawKey !== 'string' || !rawKey) return null;
+        const hashIdx = rawKey.lastIndexOf('#');
+        if (hashIdx > 0 && hashIdx < rawKey.length - 1) {
+            const uid = rawKey.slice(hashIdx + 1);
+            if (/^-?\d+$/.test(uid)) {
+                return { world: rawKey.slice(0, hashIdx), uid };
+            }
+        }
+        const dotIdx = rawKey.lastIndexOf('.');
+        if (dotIdx > 0 && dotIdx < rawKey.length - 1) {
+            const uid = rawKey.slice(dotIdx + 1);
+            if (/^-?\d+$/.test(uid)) {
+                return { world: rawKey.slice(0, dotIdx), uid };
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Converts a legacy `World.uid` key to canonical `World#uid` and removes any matching entry
+     * from `chat_metadata.timed_world_info` so expired legacy effects are not resurrected.
+     * @param {TimedEffectType} type
+     * @param {string} legacyKey
+     */
+    #removeCanonicalTimedEffect(type, legacyKey) {
+        const canonical = chat_metadata.timed_world_info;
+        if (!canonical || typeof canonical !== 'object') return;
+        const bucket = canonical[type];
+        if (!bucket || typeof bucket !== 'object') return;
+        const parsed = this.#parseCanonicalTimedKey(legacyKey);
+        if (parsed) {
+            delete bucket[`${parsed.world}#${parsed.uid}`];
+        }
+        delete bucket[legacyKey];
+        const hasSticky = canonical.sticky && typeof canonical.sticky === 'object' && Object.keys(canonical.sticky).length > 0;
+        const hasCooldown = canonical.cooldown && typeof canonical.cooldown === 'object' && Object.keys(canonical.cooldown).length > 0;
+        if (!hasSticky && !hasCooldown) {
+            delete chat_metadata.timed_world_info;
+        }
+    }
+
+    /**
+     * Verify correct structure of chat metadata and hydrate legacy `timedWorldInfo`
+     * from Rust canonical `timed_world_info` (`{ sticky: { "Book#uid": turns }, cooldown: ... }`)
+     * when legacy camelCase entries are absent after a native branch projection, upgrading
+     * placeholder hashes whenever fuller entry lists become available.
      */
     #ensureChatMetadata() {
         if (!chat_metadata.timedWorldInfo) {
@@ -837,13 +889,54 @@ class WorldInfoTimedEffects {
                 chat_metadata.timedWorldInfo[type] = {};
             }
 
-            // Clean up invalid entries
+            // Clean up invalid entries and upgrade unresolved placeholder hashes from earlier partial scans.
             Object.entries(chat_metadata.timedWorldInfo[type]).forEach(([key, value]) => {
                 if (!value || typeof value !== 'object') {
                     delete chat_metadata.timedWorldInfo[type][key];
+                    return;
+                }
+                if (value.__ttUnresolvedHash) {
+                    const parsed = this.#parseCanonicalTimedKey(key);
+                    const matchedEntry = parsed
+                        ? this.#entries.find(x => String(x.world) === parsed.world && String(x.uid) === parsed.uid)
+                        : null;
+                    if (matchedEntry) {
+                        value.hash = this.#getEntryHash(matchedEntry);
+                        delete value.__ttUnresolvedHash;
+                    }
                 }
             });
         });
+
+        const hasLegacyEntries = Object.keys(chat_metadata.timedWorldInfo.sticky).length > 0
+            || Object.keys(chat_metadata.timedWorldInfo.cooldown).length > 0;
+        const canonical = chat_metadata.timed_world_info;
+        if (!hasLegacyEntries && canonical && typeof canonical === 'object') {
+            for (const type of ['sticky', 'cooldown']) {
+                const bucket = canonical[type];
+                if (!bucket || typeof bucket !== 'object') continue;
+                for (const [canonicalKey, rawTurns] of Object.entries(bucket)) {
+                    const remaining = Number(rawTurns);
+                    if (!Number.isFinite(remaining) || remaining <= 0) continue;
+                    const parsed = this.#parseCanonicalTimedKey(canonicalKey);
+                    if (!parsed) continue;
+                    const matchedEntry = this.#entries.find(
+                        x => String(x.world) === parsed.world && String(x.uid) === parsed.uid,
+                    );
+                    const legacyKey = `${parsed.world}.${parsed.uid}`;
+                    const hydrated = {
+                        hash: matchedEntry ? this.#getEntryHash(matchedEntry) : canonicalKey,
+                        start: Math.max(0, this.#chat.length - 1),
+                        end: this.#chat.length + Math.trunc(remaining),
+                        protected: true,
+                    };
+                    if (!matchedEntry) {
+                        hydrated.__ttUnresolvedHash = true;
+                    }
+                    chat_metadata.timedWorldInfo[type][legacyKey] = hydrated;
+                }
+            }
+        }
     }
 
     /**
@@ -896,6 +989,7 @@ class WorldInfoTimedEffects {
             if (this.#chat.length <= Number(value.start) && !value.protected) {
                 console.log(`[WI] Removing ${type} entry ${key} from timedWorldInfo: chat not advanced`, value);
                 delete chat_metadata.timedWorldInfo[type][key];
+                this.#removeCanonicalTimedEffect(type, key);
                 continue;
             }
 
@@ -904,6 +998,7 @@ class WorldInfoTimedEffects {
                 if (this.#chat.length >= Number(value.end)) {
                     console.log(`[WI] Removing ${type} entry from timedWorldInfo: entry not found and interval passed`, entry);
                     delete chat_metadata.timedWorldInfo[type][key];
+                    this.#removeCanonicalTimedEffect(type, key);
                 }
                 continue;
             }
@@ -912,12 +1007,14 @@ class WorldInfoTimedEffects {
             if (!entry[type]) {
                 console.log(`[WI] Removing ${type} entry from timedWorldInfo: entry not ${type}`, entry);
                 delete chat_metadata.timedWorldInfo[type][key];
+                this.#removeCanonicalTimedEffect(type, key);
                 continue;
             }
 
             if (this.#chat.length >= Number(value.end)) {
                 console.log(`[WI] Removing ${type} entry from timedWorldInfo: ${type} interval passed`, entry);
                 delete chat_metadata.timedWorldInfo[type][key];
+                this.#removeCanonicalTimedEffect(type, key);
                 if (typeof onEnded === 'function') {
                     onEnded(entry);
                 }
@@ -1022,6 +1119,7 @@ class WorldInfoTimedEffects {
 
         const key = this.#getEntryKey(entry);
         delete chat_metadata.timedWorldInfo[type][key];
+        this.#removeCanonicalTimedEffect(type, key);
 
         if (newState) {
             const effect = this.#getEntryTimedEffect(type, entry, false);

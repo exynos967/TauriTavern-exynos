@@ -21,6 +21,7 @@ pub async fn count_openai_tokens_batch(
 
     app_state
         .services
+        .runtime
         .tokenization_service
         .count_openai_tokens_batch(dto)
         .await
@@ -36,6 +37,7 @@ pub async fn count_openai_token_prefixes(
 
     app_state
         .services
+        .runtime
         .tokenization_service
         .count_openai_token_prefixes(dto)
         .await
@@ -51,6 +53,7 @@ pub async fn count_text_tokens(
 
     app_state
         .services
+        .runtime
         .tokenization_service
         .count_text_tokens(dto)
         .await
@@ -66,6 +69,7 @@ pub async fn encode_tokens(
 
     app_state
         .services
+        .runtime
         .tokenization_service
         .encode_tokens(dto)
         .await
@@ -81,6 +85,7 @@ pub async fn decode_tokens(
 
     app_state
         .services
+        .runtime
         .tokenization_service
         .decode_tokens(dto)
         .await
@@ -96,6 +101,7 @@ pub async fn build_openai_logit_bias(
 
     app_state
         .services
+        .runtime
         .tokenization_service
         .build_openai_logit_bias(dto)
         .await

@@ -15,9 +15,10 @@ use crate::services::agent_workspace_lifecycle_service::{
     AgentChatWorkspaceTarget, AgentWorkspaceLifecycleService,
 };
 use crate::services::chat_history_coordinator::ChatHistoryCoordinator;
+use crate::services::script_service::ScriptService;
 use chrono::{SecondsFormat, Utc};
 use serde::de::IgnoredAny;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::Arc;
 use tt_contracts::client_asset_paths::validate_path_segment;
@@ -25,6 +26,7 @@ use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::character::Character;
 use tt_domain::models::chat::humanized_date;
+use tt_domain::models::script::{ScriptScopeKind, apply_exported_scripts_to_extensions};
 use tt_ports::avatar_images::ImageCrop;
 use tt_ports::repositories::character_repository::{CharacterCreateResult, CharacterRepository};
 use tt_ports::repositories::chat_repository::ChatRepository;
@@ -39,6 +41,7 @@ pub struct CharacterService {
     world_info_repository: Arc<dyn WorldInfoRepository>,
     agent_workspace_lifecycle_service: Arc<AgentWorkspaceLifecycleService>,
     chat_history_coordinator: Arc<ChatHistoryCoordinator>,
+    script_service: Option<Arc<ScriptService>>,
 }
 
 impl CharacterService {
@@ -56,7 +59,13 @@ impl CharacterService {
             world_info_repository,
             agent_workspace_lifecycle_service,
             chat_history_coordinator,
+            script_service: None,
         }
+    }
+
+    pub fn with_script_service(mut self, script_service: Arc<ScriptService>) -> Self {
+        self.script_service = Some(script_service);
+        self
     }
 
     /// Get all characters
@@ -296,10 +305,45 @@ impl CharacterService {
             .chat_history_coordinator
             .lock_snapshot_execution()
             .await;
+        // Resolve canonical owner stem, acquire `2_character:{stem}` lifecycle lock, and advance
+        // host revision UNCONDITIONALLY (independent of optional `script_service`, P2-R7-02).
+        // `SqliteCharacterRepository::delete` deletes `characters`, `scripts`, and
+        // `script_scope_seed_state` in ONE atomic SQLite tx with staged PNG rollback (P1-R7-11).
+        let canonical_stem =
+            crate::services::prompt_template_service::resolve_registered_character_stem(
+                self.repository.as_ref(),
+                &dto.name,
+            )
+            .await?
+            .unwrap_or_else(|| {
+                dto.name
+                    .trim()
+                    .strip_suffix(".png")
+                    .or_else(|| dto.name.trim().strip_suffix(".PNG"))
+                    .unwrap_or(dto.name.trim())
+                    .to_string()
+            });
+        let _char_scope_guard = if !canonical_stem.is_empty() {
+            Some(
+                crate::services::prompt_template_service::lock_host_variable_scope(
+                    &crate::services::prompt_template_service::character_scope_lock_key(
+                        &canonical_stem,
+                    ),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
         self.chat_history_coordinator
             .invalidate_character(&dto.name)
             .await;
         self.repository.delete(&dto.name, dto.delete_chats).await?;
+        if !canonical_stem.is_empty() {
+            crate::services::prompt_template_service::advance_host_scope_revision(&format!(
+                "character:{canonical_stem}"
+            ));
+        }
         self.chat_history_coordinator
             .invalidate_character(&dto.name)
             .await;
@@ -352,18 +396,160 @@ impl CharacterService {
             .chat_history_coordinator
             .lock_snapshot_execution()
             .await;
+        // Resolve canonical old/new owner stems and acquire `2_character:*` lifecycle locks
+        // UNCONDITIONALLY (independent of optional `script_service`, P2-R7-02).
+        let frozen_old_stem =
+            crate::services::prompt_template_service::resolve_registered_character_stem(
+                self.repository.as_ref(),
+                &dto.old_name,
+            )
+            .await?
+            .unwrap_or_else(|| {
+                dto.old_name
+                    .trim()
+                    .strip_suffix(".png")
+                    .or_else(|| dto.old_name.trim().strip_suffix(".PNG"))
+                    .unwrap_or(dto.old_name.trim())
+                    .to_string()
+            });
+        // Resolve and freeze the ACTUAL storage target stem (including collision auto-suffixes
+        // such as `Bob1`), then acquire canonical locks in sorted order for BOTH `frozen_old_stem`
+        // and the exact resolved target stem before checking target scripts and committing via
+        // `rename_to_exact_stem` (P2-R8-01).
+        const MAX_TARGET_STEM_RETRIES: usize = 4;
+        let mut attempt = 0usize;
+        let (character, target_stem) = loop {
+            attempt += 1;
+            let resolved_target_stem = self
+                .repository
+                .resolve_rename_target_stem(&dto.new_name)
+                .await?;
+            let mut rename_lock_keys = Vec::new();
+            if !frozen_old_stem.is_empty() {
+                rename_lock_keys.push(
+                    crate::services::prompt_template_service::character_scope_lock_key(
+                        &frozen_old_stem,
+                    ),
+                );
+            }
+            if !resolved_target_stem.is_empty() {
+                rename_lock_keys.push(
+                    crate::services::prompt_template_service::character_scope_lock_key(
+                        &resolved_target_stem,
+                    ),
+                );
+            }
+            let _char_rename_guards =
+                crate::services::prompt_template_service::lock_host_variable_scopes(
+                    &rename_lock_keys,
+                )
+                .await;
+            let verified_target_stem = self
+                .repository
+                .resolve_rename_target_stem(&dto.new_name)
+                .await?;
+            if verified_target_stem != resolved_target_stem {
+                if attempt < MAX_TARGET_STEM_RETRIES {
+                    continue;
+                }
+                return Err(ApplicationError::Conflict(format!(
+                    "Character rename target stem for `{}` changed concurrently from `{resolved_target_stem}` to `{verified_target_stem}`",
+                    dto.new_name
+                )));
+            }
+            if let Some(script_service) = &self.script_service
+                && frozen_old_stem != resolved_target_stem
+                && script_service
+                    .has_scope_scripts_unlocked(ScriptScopeKind::Character, &resolved_target_stem)
+                    .await?
+            {
+                return Err(ApplicationError::Conflict(format!(
+                    "Cannot rename character `{frozen_old_stem}` to `{resolved_target_stem}`: target owner already has registered scripts"
+                )));
+            }
+            self.chat_history_coordinator
+                .invalidate_character(&dto.old_name)
+                .await;
+            self.chat_history_coordinator
+                .invalidate_character(&dto.new_name)
+                .await;
+            self.chat_history_coordinator
+                .invalidate_character(&resolved_target_stem)
+                .await;
+            let character = match self
+                .repository
+                .rename_to_exact_stem(&dto.old_name, &dto.new_name, &resolved_target_stem)
+                .await
+            {
+                Ok(ch) => ch,
+                Err(tt_domain::errors::DomainError::Conflict(_))
+                    if attempt < MAX_TARGET_STEM_RETRIES
+                        && self
+                            .repository
+                            .resolve_rename_target_stem(&dto.new_name)
+                            .await?
+                            != resolved_target_stem =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let new_stem = character
+                .avatar
+                .strip_suffix(".png")
+                .or_else(|| character.avatar.strip_suffix(".PNG"))
+                .unwrap_or(&resolved_target_stem);
+            if let Some(script_service) = &self.script_service
+                && let Err(script_err) = script_service
+                    .rename_scope_owner_exact_unlocked(
+                        ScriptScopeKind::Character,
+                        &frozen_old_stem,
+                        new_stem,
+                    )
+                    .await
+            {
+                // Compensate character rename if script owner migration fails so assets and
+                // script ownership never diverge (P1-R4-10).
+                if let Err(rollback_err) = self
+                    .repository
+                    .rename_to_exact_stem(new_stem, &frozen_old_stem, &frozen_old_stem)
+                    .await
+                {
+                    return Err(ApplicationError::InternalError(format!(
+                        "Script owner migration failed after character rename ({script_err}); compensating character rollback also failed: {rollback_err}"
+                    )));
+                }
+                self.chat_history_coordinator
+                    .invalidate_character(&dto.old_name)
+                    .await;
+                self.chat_history_coordinator
+                    .invalidate_character(&dto.new_name)
+                    .await;
+                self.chat_history_coordinator
+                    .invalidate_character(&resolved_target_stem)
+                    .await;
+                return Err(script_err);
+            }
+            if !frozen_old_stem.is_empty() {
+                crate::services::prompt_template_service::advance_host_scope_revision(&format!(
+                    "character:{frozen_old_stem}"
+                ));
+            }
+            if !new_stem.is_empty() {
+                crate::services::prompt_template_service::advance_host_scope_revision(&format!(
+                    "character:{new_stem}"
+                ));
+            }
+            break (character, resolved_target_stem);
+        };
         self.chat_history_coordinator
             .invalidate_character(&dto.old_name)
             .await;
         self.chat_history_coordinator
             .invalidate_character(&dto.new_name)
             .await;
-        let character = self.repository.rename(&dto.old_name, &dto.new_name).await?;
         self.chat_history_coordinator
-            .invalidate_character(&dto.old_name)
-            .await;
-        self.chat_history_coordinator
-            .invalidate_character(&dto.new_name)
+            .invalidate_character(&target_stem)
             .await;
         drop(execution_guard);
         Ok(CharacterDto::from(character))
@@ -385,6 +571,28 @@ impl CharacterService {
         dto: ImportCharacterDto,
     ) -> Result<ImportCharacterResultDto, ApplicationError> {
         tracing::debug!("Importing character from: {}", dto.file_path);
+        let _preserved_scope_guard = match dto.preserve_file_name.as_deref() {
+            Some(raw) => {
+                let stem = raw
+                    .trim()
+                    .strip_suffix(".png")
+                    .or_else(|| raw.trim().strip_suffix(".PNG"))
+                    .unwrap_or(raw.trim());
+                if !stem.is_empty() {
+                    Some(
+                        crate::services::prompt_template_service::lock_host_variable_scope(
+                            &crate::services::prompt_template_service::character_scope_lock_key(
+                                stem,
+                            ),
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let character = self
             .repository
             .import_character(Path::new(&dto.file_path), dto.preserve_file_name)
@@ -421,10 +629,47 @@ impl CharacterService {
                 String::new()
             }
         };
+        let frozen_stem =
+            crate::services::prompt_template_service::resolve_registered_character_stem(
+                self.repository.as_ref(),
+                &dto.name,
+            )
+            .await?
+            .unwrap_or_else(|| {
+                dto.name
+                    .trim()
+                    .strip_suffix(".png")
+                    .or_else(|| dto.name.trim().strip_suffix(".PNG"))
+                    .unwrap_or(dto.name.trim())
+                    .to_string()
+            });
+        // Hold canonical `2_character:{stem}` lifecycle lock across replacement + revision
+        // advance so concurrent script approvals/revocations/seeds and prepared generations
+        // observe atomic transition (P1-R6-06, P1-R6-09).
+        // `SqliteCharacterRepository::replace_character` validates the input file in memory,
+        // backs up the prior PNG for rollback, and wipes `scripts` + `script_scope_seed_state`
+        // atomically inside the SAME SQLite Immediate tx as the `characters` upsert.
+        let _char_scope_guard = if !frozen_stem.is_empty() {
+            Some(
+                crate::services::prompt_template_service::lock_host_variable_scope(
+                    &crate::services::prompt_template_service::character_scope_lock_key(
+                        &frozen_stem,
+                    ),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
         let character = self
             .repository
             .replace_character(Path::new(&dto.file_path), &dto.name, &primary_lorebook)
             .await?;
+        if !frozen_stem.is_empty() {
+            crate::services::prompt_template_service::advance_host_scope_revision(&format!(
+                "character:{frozen_stem}"
+            ));
+        }
 
         Ok(self
             .finish_character_import(character, &primary_lorebook)
@@ -615,8 +860,52 @@ impl CharacterService {
         }
         card_contract::unset_private_fields(&mut card)?;
         card_contract::sanitize_agent_profiles_for_export(&mut card)?;
+        self.materialize_privacy_filtered_scripts(name, &mut card)
+            .await?;
 
         Ok(card)
+    }
+
+    async fn materialize_privacy_filtered_scripts(
+        &self,
+        character_stem: &str,
+        card: &mut JsonDocument,
+    ) -> Result<(), DomainError> {
+        let Some(script_service) = &self.script_service else {
+            return Ok(());
+        };
+        let exported = script_service
+            .export_scope_scripts(ScriptScopeKind::Character, character_stem)
+            .await
+            .map_err(|err| {
+                DomainError::InternalError(format!(
+                    "Failed to export privacy-filtered scripts for character `{character_stem}`: {err}"
+                ))
+            })?;
+        for path in [&["data", "extensions"][..], &["extensions"]] {
+            let existing_ext = card
+                .get::<Value>(path)
+                .map_err(card_contract::invalid_character_card_json)?;
+            let mut ext_map = match existing_ext {
+                Some(Value::Object(map)) => map,
+                None if path == ["data", "extensions"] => {
+                    if exported.as_array().is_none_or(Vec::is_empty) {
+                        continue;
+                    }
+                    Map::new()
+                }
+                _ => continue,
+            };
+            apply_exported_scripts_to_extensions(&mut ext_map, &exported);
+            if path.len() == 2 {
+                card.object_entry(&[path[0]])
+                    .map_err(card_contract::invalid_character_card_json)?
+                    .set(path[1], &Value::Object(ext_map));
+            } else {
+                card.set(path[0], &Value::Object(ext_map));
+            }
+        }
+        Ok(())
     }
 
     async fn materialize_primary_lorebook(

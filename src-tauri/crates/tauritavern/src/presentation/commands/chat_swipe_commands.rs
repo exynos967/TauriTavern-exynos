@@ -46,6 +46,7 @@ pub async fn open_cold_chat(
 ) -> Result<Option<OpenColdChatResult>, CommandError> {
     let Some(source) = app_state
         .services
+        .library
         .chat_commit_service
         .open_swipe_source(target, allow_not_found)
         .await?

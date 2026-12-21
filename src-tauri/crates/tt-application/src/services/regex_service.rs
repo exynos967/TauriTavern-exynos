@@ -37,6 +37,37 @@ impl RegexService {
         }
     }
 
+    /// Checks SillyTavern's authoritative `extension_settings.character_allowed_regex` allowlist
+    /// for a canonical character storage stem (matching both `<stem>.png` and `<stem>`).
+    pub async fn is_character_regexes_enabled(
+        &self,
+        character_stem: &str,
+    ) -> Result<bool, ApplicationError> {
+        let stem = character_stem
+            .trim()
+            .strip_suffix(".png")
+            .or_else(|| character_stem.trim().strip_suffix(".PNG"))
+            .unwrap_or(character_stem.trim());
+        if stem.is_empty() {
+            return Ok(false);
+        }
+        let stored = match self.settings_repository.load_user_settings().await {
+            Ok(stored) => stored,
+            Err(tt_domain::errors::DomainError::NotFound(_)) => return Ok(false),
+            Err(err) => return Err(ApplicationError::from(err)),
+        };
+        let allowed = stored
+            .settings
+            .get::<Vec<String>>(&["extension_settings", "character_allowed_regex"])
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let expected_png = format!("{stem}.png");
+        Ok(allowed
+            .iter()
+            .any(|entry| entry == &expected_png || entry == stem))
+    }
+
     pub async fn get_global_regexes(&self) -> Result<Vec<RegexScript>, ApplicationError> {
         if let Some(raw) = self
             .settings_repository

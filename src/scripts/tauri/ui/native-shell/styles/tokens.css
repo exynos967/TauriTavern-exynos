@@ -1,0 +1,115 @@
+/* TauriTavern Native React 19 Shell — Design Tokens, Reset & Boot Splash */
+
+:root,
+[data-tt-theme="dark"] {
+    --tt-ns-bg: #0e1014;
+    --tt-ns-bg-subtle: #14171d;
+    --tt-ns-surface: #191d25;
+    --tt-ns-surface-raised: #202530;
+    --tt-ns-surface-hover: #262c39;
+    --tt-ns-border: rgba(235, 240, 250, 0.09);
+    --tt-ns-border-strong: rgba(235, 240, 250, 0.16);
+    --tt-ns-ink: #edf1f7;
+    --tt-ns-ink-secondary: #b4bccb;
+    --tt-ns-ink-muted: #7c8597;
+    --tt-ns-accent: #d4943a;
+    --tt-ns-accent-hover: #e2a44c;
+    --tt-ns-accent-soft: rgba(212, 148, 58, 0.15);
+    --tt-ns-accent-ink: #14110b;
+    --tt-ns-success: #46a874;
+    --tt-ns-success-soft: rgba(70, 168, 116, 0.14);
+    --tt-ns-warning: #d4943a;
+    --tt-ns-warning-soft: rgba(212, 148, 58, 0.16);
+    --tt-ns-danger: #d45b58;
+    --tt-ns-danger-soft: rgba(212, 91, 88, 0.15);
+    --tt-ns-info: #4b91d8;
+    --tt-ns-info-soft: rgba(75, 145, 216, 0.15);
+    --tt-ns-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
+    --tt-ns-radius-sm: 6px;
+    --tt-ns-radius-md: 10px;
+    --tt-ns-radius-lg: 14px;
+    --tt-ns-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+    --tt-ns-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+[data-tt-theme="light"] {
+    --tt-ns-bg: #f6f3ee;
+    --tt-ns-bg-subtle: #efeae2;
+    --tt-ns-surface: #fcfaf7;
+    --tt-ns-surface-raised: #ffffff;
+    --tt-ns-surface-hover: #ede7dd;
+    --tt-ns-border: rgba(30, 26, 20, 0.1);
+    --tt-ns-border-strong: rgba(30, 26, 20, 0.18);
+    --tt-ns-ink: #1b1916;
+    --tt-ns-ink-secondary: #4e4941;
+    --tt-ns-ink-muted: #7a7368;
+    --tt-ns-accent: #b36b16;
+    --tt-ns-accent-hover: #99580e;
+    --tt-ns-accent-soft: rgba(179, 107, 22, 0.12);
+    --tt-ns-accent-ink: #ffffff;
+    --tt-ns-success: #2a7f52;
+    --tt-ns-success-soft: rgba(42, 127, 82, 0.12);
+    --tt-ns-warning: #b36b16;
+    --tt-ns-warning-soft: rgba(179, 107, 22, 0.12);
+    --tt-ns-danger: #bc3d3a;
+    --tt-ns-danger-soft: rgba(188, 61, 58, 0.11);
+    --tt-ns-info: #266bb3;
+    --tt-ns-info-soft: rgba(38, 107, 179, 0.12);
+    --tt-ns-shadow: 0 10px 28px rgba(27, 25, 22, 0.08);
+}
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+html,
+body.tt-ns-body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--tt-ns-bg);
+    color: var(--tt-ns-ink);
+    font-family: var(--tt-ns-font-sans);
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+}
+
+.tt-ns-root {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+}
+
+.tt-ns-boot-splash {
+    margin: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+}
+
+.tt-ns-boot-mark {
+    width: 48px;
+    height: 48px;
+    border-radius: var(--tt-ns-radius-md);
+    background: var(--tt-ns-accent-soft);
+    border: 1px solid var(--tt-ns-accent);
+    color: var(--tt-ns-accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+}
+
+.tt-ns-boot-label {
+    margin: 0;
+    color: var(--tt-ns-ink-muted);
+    font-size: 13px;
+}

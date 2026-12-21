@@ -1,209 +1,90 @@
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
-use tokio::sync::Notify;
+use serde_json::{Map, Value};
 
 use tt_domain::errors::DomainError;
 use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
 use tt_ports::repositories::horde_repository::HordeRepository;
 
-use super::{ANONYMOUS_API_KEY, HordeService, text};
+use super::{HORDE_RETIRED_MESSAGE, HordeService};
 use crate::dto::horde_dto::HordeTextGenerationRequestDto;
 use crate::errors::ApplicationError;
 use crate::services::generation_runtime::GenerationRuntime;
 
-#[derive(Default)]
-struct FakeHorde {
-    statuses: Mutex<VecDeque<Value>>,
-    submitted: Mutex<Vec<(Value, String)>>,
-    cancelled: Mutex<Vec<String>>,
-    status_read: Notify,
-    cancel_done: Notify,
-    models: Value,
-    reference: Option<Value>,
-}
-
-impl FakeHorde {
-    fn with_statuses(statuses: impl IntoIterator<Item = Value>) -> Self {
-        Self {
-            statuses: Mutex::new(statuses.into_iter().collect()),
-            ..Self::default()
-        }
-    }
-}
+struct UnusedHordeRepository;
 
 #[async_trait]
-impl HordeRepository for FakeHorde {
+impl HordeRepository for UnusedHordeRepository {
     async fn heartbeat(&self) -> Result<(), DomainError> {
-        unimplemented!()
+        unreachable!("retired HordeService must not touch repository")
     }
 
     async fn text_workers(&self) -> Result<Value, DomainError> {
-        unimplemented!()
+        unreachable!()
     }
 
     async fn text_models(&self) -> Result<Value, DomainError> {
-        Ok(self.models.clone())
+        unreachable!()
     }
 
     async fn text_model_reference(&self) -> Result<Value, DomainError> {
-        self.reference
-            .clone()
-            .ok_or_else(|| DomainError::InternalError("unreachable".to_string()))
+        unreachable!()
     }
 
     async fn find_user(&self, _api_key: &str) -> Result<Value, DomainError> {
-        unimplemented!()
+        unreachable!()
     }
 
     async fn shared_key(&self, _api_key: &str) -> Result<Option<Value>, DomainError> {
-        unimplemented!()
+        unreachable!()
     }
 
     async fn submit_text_generation(
         &self,
-        body: &Value,
-        api_key: &str,
+        _body: &Value,
+        _api_key: &str,
     ) -> Result<Value, DomainError> {
-        self.submitted
-            .lock()
-            .unwrap()
-            .push((body.clone(), api_key.to_string()));
-        Ok(json!({ "id": "task-1", "kudos": 10 }))
+        unreachable!()
     }
 
     async fn text_generation_status(&self, _task_id: &str) -> Result<Value, DomainError> {
-        let status = self.statuses.lock().unwrap().pop_front();
-        self.status_read.notify_one();
-        Ok(status.unwrap_or_else(|| json!({ "done": false, "queue_position": 3 })))
+        unreachable!()
     }
 
-    async fn cancel_text_generation(&self, task_id: &str) -> Result<(), DomainError> {
-        self.cancelled.lock().unwrap().push(task_id.to_string());
-        self.cancel_done.notify_one();
-        Ok(())
+    async fn cancel_text_generation(&self, _task_id: &str) -> Result<(), DomainError> {
+        unreachable!()
     }
 }
 
-fn service(horde: Arc<FakeHorde>, runtime: Arc<GenerationRuntime>) -> HordeService {
+#[tokio::test]
+async fn all_horde_service_operations_return_retired_validation_error() {
     let policy = resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
-    HordeService::new(
-        horde,
+    let service = HordeService::new(
+        Arc::new(UnusedHordeRepository),
         Arc::new(crate::test_support::TestSecretRepository::empty()),
-        runtime,
+        Arc::new(GenerationRuntime::new(None, false)),
         policy,
-    )
-}
+    );
 
-async fn follow(horde: &FakeHorde) -> (Result<(), ApplicationError>, Vec<String>) {
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let result = text::follow_task(horde, "task-1", &sender).await;
-    drop(sender);
-    let mut events = Vec::new();
-    while let Some(event) = receiver.recv().await {
-        events.push(event);
-    }
-    (result, events)
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_text_task_streams_each_status_and_ends_after_its_generation() {
-    let statuses = [
-        json!({ "done": false, "queue_position": 2 }),
-        json!({ "done": false, "queue_position": 0, "processing": 1 }),
-        json!({ "done": true, "generations": [{ "text": "Hello", "worker_name": "w", "model": "m" }] }),
-    ];
-    let horde = FakeHorde::with_statuses(statuses.clone());
-
-    let (result, events) = follow(&horde).await;
-
-    result.unwrap();
-    let mut expected: Vec<String> = statuses.iter().map(Value::to_string).collect();
-    expected.push("[DONE]".to_string());
-    assert_eq!(events, expected);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_text_task_fails_when_faulted_unservable_or_unfinished() {
-    for (statuses, expected) in [
-        (vec![json!({ "faulted": true })], "faulted"),
-        (vec![json!({ "is_possible": false })], "no Horde workers"),
-        (
-            vec![json!({ "done": true, "generations": [] })],
-            "without a result",
-        ),
-        (Vec::new(), "timed out"),
+    for err in [
+        service.check_status().await.unwrap_err(),
+        service.text_workers(false).await.unwrap_err(),
+        service.text_models(true).await.unwrap_err(),
+        service.user_info().await.unwrap_err(),
+        service
+            .start_text_stream(
+                "stream-1".to_string(),
+                HordeTextGenerationRequestDto {
+                    payload: Map::new(),
+                },
+            )
+            .await
+            .unwrap_err(),
     ] {
-        let horde = FakeHorde::with_statuses(statuses);
-
-        let (result, events) = follow(&horde).await;
-
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains(expected), "{error}");
-        assert!(!events.contains(&"[DONE]".to_string()));
+        assert!(matches!(
+            err,
+            ApplicationError::ValidationError(msg) if msg == HORDE_RETIRED_MESSAGE
+        ));
     }
-}
-
-#[tokio::test]
-async fn a_text_generation_sends_the_page_request_and_cancelling_deletes_its_task() {
-    let horde = Arc::new(FakeHorde::default());
-    let runtime = Arc::new(GenerationRuntime::new(None, true));
-    let service = service(horde.clone(), runtime.clone());
-    let request = json!({ "prompt": "Hi", "params": { "max_length": 80 }, "models": ["m"] });
-    let mut payload = request.as_object().unwrap().clone();
-    payload.insert("type".to_string(), json!("normal"));
-
-    service
-        .start_text_stream(
-            "stream-1".to_string(),
-            HordeTextGenerationRequestDto { payload },
-        )
-        .await
-        .unwrap();
-    horde.status_read.notified().await;
-    assert!(runtime.close_stream("stream-1").await);
-    horde.cancel_done.notified().await;
-
-    assert_eq!(
-        *horde.submitted.lock().unwrap(),
-        [(request, ANONYMOUS_API_KEY.to_string())]
-    );
-    assert_eq!(*horde.cancelled.lock().unwrap(), ["task-1"]);
-}
-
-#[tokio::test]
-async fn text_models_merge_their_reference_entry_and_list_without_a_reference() {
-    let models = json!([
-        { "name": "listed", "count": 2 },
-        { "name": "unlisted", "count": 1 },
-    ]);
-    let reference = json!({ "listed": { "display_name": "Listed", "tags": ["popular"] } });
-    let runtime = Arc::new(GenerationRuntime::new(None, true));
-
-    let with_reference = service(
-        Arc::new(FakeHorde {
-            models: models.clone(),
-            reference: Some(reference),
-            ..FakeHorde::default()
-        }),
-        runtime.clone(),
-    );
-    assert_eq!(
-        with_reference.text_models(false).await.unwrap(),
-        json!([
-            { "name": "listed", "count": 2, "display_name": "Listed", "tags": ["popular"], "is_whitelisted": true },
-            { "name": "unlisted", "count": 1, "is_whitelisted": false },
-        ])
-    );
-
-    let without_reference = service(
-        Arc::new(FakeHorde {
-            models: models.clone(),
-            ..FakeHorde::default()
-        }),
-        runtime,
-    );
-    assert_eq!(without_reference.text_models(false).await.unwrap(), models);
 }

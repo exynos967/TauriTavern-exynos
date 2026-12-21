@@ -1,4 +1,4 @@
-import { chat_metadata, saveSettingsDebounced } from '../../script.js';
+import { chat_metadata, notifyGlobalVariablesMutated, notifyLocalVariablesMutated, saveSettingsDebounced } from '../../script.js';
 import { extension_settings, saveMetadataDebounced } from '../extensions.js';
 import { convertValueType } from '../utils.js';
 import { normalizeVariableValue } from './values.js';
@@ -81,8 +81,14 @@ function createVariableScope(getValues, onChange, scopeName) {
 
 // Resolve the canonical stores when an operation runs, including after chat switches.
 export const liveVariables = {
-    local: createVariableScope(() => chat_metadata.variables ??= {}, saveMetadataDebounced, 'local'),
-    global: createVariableScope(() => extension_settings.variables.global, saveSettingsDebounced, 'global'),
+    local: createVariableScope(() => chat_metadata.variables ??= {}, () => {
+        notifyLocalVariablesMutated();
+        saveMetadataDebounced();
+    }, 'local'),
+    global: createVariableScope(() => extension_settings.variables.global, () => {
+        notifyGlobalVariablesMutated();
+        saveSettingsDebounced();
+    }, 'global'),
 };
 
 /** Bind an assembly's already-detached raw variable values without persisting them. */

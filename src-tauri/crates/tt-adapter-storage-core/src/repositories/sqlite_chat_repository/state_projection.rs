@@ -1,12 +1,15 @@
-use rusqlite::{Transaction, params};
+use std::collections::BTreeSet;
+
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 use tt_contracts::chat::{ChatTarget, ChatVariableProjection};
 use tt_domain::errors::DomainError;
 use tt_domain::models::agent::AgentChatRef;
 use tt_domain::models::chat_state::{
-    ChatStateVersion, chat_variables_edited, chat_workspace_key, extract_message_state_id,
-    project_chat_variables, seed_state_from_chat_metadata, set_message_state_id,
-    set_swipe_message_vars, set_swipe_state_id,
+    ChatStateVersion, chat_variables_edited, chat_workspace_key, collect_reachable_state_ids,
+    extract_message_state_id, extract_timed_world_info_from_chat_metadata, is_system_message,
+    project_chat_variables, seed_state_from_chat_metadata_with_chat_len, set_message_state_id,
+    try_set_swipe_message_vars, try_set_swipe_state_id, validate_message_swipe_index,
 };
 use tt_ports::repositories::chat_state_repository::ChatStateBinding;
 use uuid::Uuid;
@@ -23,23 +26,38 @@ fn parse(raw: &str) -> Result<Value, DomainError> {
         .map_err(|e| DomainError::InvalidData(format!("Invalid chat record: {e}")))
 }
 
+#[derive(Clone, Copy)]
+struct PointerTarget {
+    message_index: usize,
+    swipe_id: usize,
+    allow_append_next: bool,
+    bind_chat_state_pointer: bool,
+}
+
 fn write_pointer(
     tx: &Transaction<'_>,
     id: i64,
-    index: usize,
     raw: &str,
     message: &mut Value,
-    swipe: usize,
+    target: PointerTarget,
     state: &ChatStateVersion,
 ) -> Result<(), DomainError> {
-    if message["swipe_id"].as_u64().unwrap_or(0) as usize == swipe {
-        set_message_state_id(message, &state.state_id);
+    validate_message_swipe_index(message, target.swipe_id, target.allow_append_next)?;
+    if target.bind_chat_state_pointer {
+        if message["swipe_id"].as_u64().unwrap_or(0) as usize == target.swipe_id {
+            set_message_state_id(message, &state.state_id);
+        }
+        try_set_swipe_state_id(
+            message,
+            target.swipe_id,
+            &state.state_id,
+            target.allow_append_next,
+        )?;
     }
-    set_swipe_state_id(message, swipe, &state.state_id);
     let next = message.to_string();
     tx.execute(
         "UPDATE chat_messages SET raw_json = ?1 WHERE chat_id = ?2 AND msg_idx = ?3",
-        params![next, id, index as i64],
+        params![next, id, target.message_index as i64],
     )
     .map_err(|e| map_sqlite_error("Bind chat state", e))?;
     tx.execute(
@@ -70,6 +88,22 @@ impl SqliteChatRepository {
             ));
         }
         project_chat_variables(state, meta);
+        if let Some(obj) = meta.as_object_mut() {
+            obj.remove("timedWorldInfo");
+            if state.scene_working_set.timed_world_info.sticky.is_empty()
+                && state.scene_working_set.timed_world_info.cooldown.is_empty()
+            {
+                obj.remove("timed_world_info");
+            } else {
+                obj.insert(
+                    "timed_world_info".to_string(),
+                    serde_json::json!({
+                        "sticky": state.scene_working_set.timed_world_info.sticky,
+                        "cooldown": state.scene_working_set.timed_world_info.cooldown,
+                    }),
+                );
+            }
+        }
         Self::update_chat_metadata_in_tx(tx, kind, owner, stem, meta.to_string().as_bytes(), None)
     }
 
@@ -106,25 +140,176 @@ impl SqliteChatRepository {
             )
             .map_err(|e| map_sqlite_error("Load target message", e))?;
         let mut message = parse(&raw)?;
-        if let Some(vars) = binding.message_variables {
-            set_swipe_message_vars(&mut message, binding.swipe_id, vars);
+        validate_message_swipe_index(&message, binding.swipe_id, binding.allow_append_next_swipe)?;
+        if let Some(vars) = binding.message_variables.as_ref() {
+            try_set_swipe_message_vars(
+                &mut message,
+                binding.swipe_id,
+                vars.clone(),
+                binding.allow_append_next_swipe,
+            )?;
         }
         write_pointer(
             tx,
             id,
-            binding.message_index,
             &raw,
             &mut message,
-            binding.swipe_id,
+            PointerTarget {
+                message_index: binding.message_index,
+                swipe_id: binding.swipe_id,
+                allow_append_next: binding.allow_append_next_swipe,
+                bind_chat_state_pointer: binding.bind_chat_state_pointer,
+            },
             state,
         )?;
-        if binding.message_index + 1 == count as usize
+        if binding.bind_chat_state_pointer
+            && binding.message_index + 1 == count as usize
             && message["swipe_id"].as_u64().unwrap_or(0) as usize == binding.swipe_id
         {
             let mut meta = parse(metadata.as_deref().unwrap_or("{}"))?;
             Self::write_projection(tx, kind, &owner, &stem, &mut meta, state)?;
         }
         Ok(())
+    }
+
+    /// Atomically updates only a single message swipe's `variables` slot inside the caller's
+    /// SQLite write transaction without rewriting unrelated chat messages or forcing a full snapshot.
+    pub fn write_message_variables_only(
+        tx: &Transaction<'_>,
+        binding: ChatStateBinding,
+    ) -> Result<(), DomainError> {
+        let Some(vars) = binding.message_variables else {
+            return Ok(());
+        };
+        let target = match binding.chat_ref {
+            AgentChatRef::Character {
+                character_id,
+                file_name,
+            } => ChatTarget::Character {
+                character_id,
+                file_name,
+            },
+            AgentChatRef::Group { chat_id } => ChatTarget::Group { chat_id },
+        };
+        let (kind, owner, stem) = Self::target_keys(&target)?;
+        let id: i64 = require_chat_row(
+            tx,
+            kind,
+            &owner,
+            &stem,
+            "id",
+            |r| r.get(0),
+            "Load message variable target chat",
+        )?;
+        let raw: String = tx
+            .query_row(
+                "SELECT raw_json FROM chat_messages WHERE chat_id = ?1 AND msg_idx = ?2",
+                params![id, binding.message_index as i64],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_error("Load target message for variables", e))?;
+        let mut message = parse(&raw)?;
+        try_set_swipe_message_vars(
+            &mut message,
+            binding.swipe_id,
+            vars,
+            binding.allow_append_next_swipe,
+        )?;
+        let next = message.to_string();
+        tx.execute(
+            "UPDATE chat_messages SET raw_json = ?1 WHERE chat_id = ?2 AND msg_idx = ?3",
+            params![next, id, binding.message_index as i64],
+        )
+        .map_err(|e| map_sqlite_error("Update message variables", e))?;
+        tx.execute(
+            "UPDATE chats SET byte_size = byte_size + ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![next.len() as i64 - raw.len() as i64, now_epoch_ms(), id],
+        )
+        .map_err(|e| map_sqlite_error("Update chat size after message variables", e))?;
+        Ok(())
+    }
+
+    /// Loads the authoritative reachable `stateId` set directly from persisted SQLite messages
+    /// inside the caller's transaction, verifying `expected_stable_chat_id` so cross-chat GC is impossible.
+    /// Returns `Ok(None)` if the chat no longer exists or its stable identity does not match.
+    pub fn load_persisted_reachable_state_ids_in_tx(
+        tx: &Transaction<'_>,
+        chat_ref: &AgentChatRef,
+        expected_stable_chat_id: &str,
+    ) -> Result<Option<(String, BTreeSet<String>)>, DomainError> {
+        let expected = expected_stable_chat_id.trim();
+        if expected.is_empty() {
+            return Err(DomainError::InvalidData(
+                "stable_chat_id must not be empty".into(),
+            ));
+        }
+        let target = match chat_ref {
+            AgentChatRef::Character {
+                character_id,
+                file_name,
+            } => ChatTarget::Character {
+                character_id: character_id.clone(),
+                file_name: file_name.clone(),
+            },
+            AgentChatRef::Group { chat_id } => ChatTarget::Group {
+                chat_id: chat_id.clone(),
+            },
+        };
+        let (kind, owner, stem) = Self::target_keys(&target)?;
+        let row: Option<Option<String>> = tx
+            .query_row(
+                "SELECT integrity FROM chats WHERE kind = ?1 AND owner_key = ?2 AND file_name = ?3",
+                params![kind, &owner, &stem],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error("Load chat identity for state pruning", e))?;
+        let Some(integrity) = row else {
+            return Ok(None);
+        };
+        let actual_stable_id = if kind == "group" {
+            stem.as_str()
+        } else {
+            integrity.as_deref().unwrap_or("")
+        };
+        if actual_stable_id != expected {
+            return Ok(None);
+        }
+        let workspace_key = chat_workspace_key(kind, actual_stable_id);
+        // Multiple characters may legitimately share the same `integrity` (and therefore the
+        // same `workspace_key`). Scan persisted messages across EVERY chat sharing this workspace
+        // so pruning from one chat can never delete states still referenced by another chat.
+        let mut sibling_stmt = if kind == "group" {
+            tx.prepare_cached("SELECT id FROM chats WHERE kind = 'group' AND file_name = ?1")
+        } else {
+            tx.prepare_cached("SELECT id FROM chats WHERE kind = 'character' AND integrity = ?1")
+        }
+        .map_err(|e| map_sqlite_error("Prepare workspace chat lookup for pruning", e))?;
+        let chat_ids: Vec<i64> = sibling_stmt
+            .query_map([actual_stable_id], |row| row.get::<_, i64>(0))
+            .map_err(|e| map_sqlite_error("Query workspace chats for pruning", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| map_sqlite_error("Read workspace chat ids for pruning", e))?;
+
+        let mut msg_stmt = tx
+            .prepare_cached(
+                "SELECT raw_json FROM chat_messages WHERE chat_id = ?1 ORDER BY msg_idx ASC",
+            )
+            .map_err(|e| map_sqlite_error("Prepare persisted chat messages for pruning", e))?;
+        let mut retained = BTreeSet::new();
+        for cid in chat_ids {
+            let rows = msg_stmt
+                .query_map([cid], |row| row.get::<_, String>(0))
+                .map_err(|e| map_sqlite_error("Query persisted chat messages for pruning", e))?;
+            let mut messages = Vec::new();
+            for row in rows {
+                let raw = row
+                    .map_err(|e| map_sqlite_error("Read persisted chat message for pruning", e))?;
+                messages.push(parse(&raw)?);
+            }
+            retained.extend(collect_reachable_state_ids(&messages));
+        }
+        Ok(Some((workspace_key, retained)))
     }
 
     pub(super) fn reconcile_chat_variables(
@@ -183,15 +368,19 @@ impl SqliteChatRepository {
         let mut last = parse(&raw)?;
         let swipe = last["swipe_id"].as_u64().unwrap_or(0) as usize;
         let mut pointer = extract_message_state_id(&last);
-        if pointer.is_none() {
-            for row in rows {
-                let (_, record) = row.map_err(|e| map_sqlite_error("Read chat branch", e))?;
-                if record.contains("stateId")
-                    && let Some(sid) = extract_message_state_id(&parse(&record)?)
-                {
-                    pointer = Some(sid);
-                    break;
-                }
+        // Count non-system messages to match ST `WorldInfoTimedEffects` `coreChat.length`.
+        let mut scan_message_count: usize = usize::from(!is_system_message(&last));
+        for row in rows {
+            let (_, record) = row.map_err(|e| map_sqlite_error("Read chat branch", e))?;
+            let parsed = parse(&record)?;
+            if !is_system_message(&parsed) {
+                scan_message_count += 1;
+            }
+            if pointer.is_none()
+                && record.contains("stateId")
+                && let Some(sid) = extract_message_state_id(&parsed)
+            {
+                pointer = Some(sid);
             }
         }
         let effective = pointer.as_deref().map(load).transpose()?.flatten();
@@ -201,34 +390,88 @@ impl SqliteChatRepository {
             .transpose()?
             .flatten();
         let vars = meta.get("variables").and_then(Value::as_object);
-        let edited = chat_variables_edited(vars, projected.as_ref(), effective.as_ref());
-        let state = if edited {
+        let vars_edited = chat_variables_edited(vars, projected.as_ref(), effective.as_ref());
+        let scan_len = Some(scan_message_count);
+        let incoming_timed = extract_timed_world_info_from_chat_metadata(&meta, scan_len);
+        let timed_edited = incoming_timed.as_ref().is_some_and(|timed| {
+            let base = projected.as_ref().or(effective.as_ref());
+            match base {
+                Some(state) => {
+                    *timed != state.scene_working_set.timed_world_info
+                        && effective
+                            .as_ref()
+                            .is_none_or(|eff| *timed != eff.scene_working_set.timed_world_info)
+                }
+                None => !timed.sticky.is_empty() || !timed.cooldown.is_empty(),
+            }
+        });
+        let pointer_written = vars_edited || timed_edited;
+        let state = if pointer_written {
             let mut next = effective.unwrap_or_else(|| {
                 let mut root = ChatStateVersion::empty_root(&workspace, now_epoch_ms());
-                root.scene_working_set = seed_state_from_chat_metadata(&meta).1;
+                root.scene_working_set =
+                    seed_state_from_chat_metadata_with_chat_len(&meta, scan_len).1;
                 root
             });
             next.parent_state_id = (!next.state_id.is_empty()).then_some(next.state_id);
             next.state_id = Uuid::new_v4().to_string();
             next.run_id = None;
             next.created_at_ms = now_epoch_ms();
-            next.variables = vars.cloned().unwrap_or_default();
+            if vars_edited {
+                next.variables = vars.cloned().unwrap_or_default();
+            }
+            if let Some(timed) = incoming_timed
+                && timed_edited
+            {
+                next.scene_working_set.timed_world_info = timed;
+            }
             let committed = commit_version_in_tx(tx, prepare_version_for_commit(next)?, true)?;
-            write_pointer(tx, id, index, &raw, &mut last, swipe, &committed)?;
+            write_pointer(
+                tx,
+                id,
+                &raw,
+                &mut last,
+                PointerTarget {
+                    message_index: index,
+                    swipe_id: swipe,
+                    allow_append_next: false,
+                    bind_chat_state_pointer: true,
+                },
+                &committed,
+            )?;
             committed
         } else if let Some(state) = effective {
             state
         } else {
             return Ok(None);
         };
-        if watermark != Some(&state.state_id) || vars != Some(&state.variables) {
+        let has_stale_camel_timed = meta.get("timedWorldInfo").is_some();
+        let projected_timed =
+            extract_timed_world_info_from_chat_metadata(&meta, scan_len).unwrap_or_default();
+        if watermark != Some(&state.state_id)
+            || vars != Some(&state.variables)
+            || has_stale_camel_timed
+            || projected_timed != state.scene_working_set.timed_world_info
+        {
             Self::write_projection(tx, kind, owner, stem, &mut meta, &state)?;
         }
+        let timed_projection = if state.scene_working_set.timed_world_info.sticky.is_empty()
+            && state.scene_working_set.timed_world_info.cooldown.is_empty()
+        {
+            None
+        } else {
+            Some(serde_json::json!({
+                "sticky": state.scene_working_set.timed_world_info.sticky,
+                "cooldown": state.scene_working_set.timed_world_info.cooldown,
+            }))
+        };
         Ok(Some(ChatVariableProjection {
             state_id: state.state_id,
             variables: state.variables,
+            timed_world_info: timed_projection,
             message_index: index,
             swipe_id: swipe,
+            pointer_written,
         }))
     }
 }

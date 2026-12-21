@@ -72,7 +72,7 @@ impl SettingsService {
         self.generation_runtime
             .set_notifications_enabled(settings.generation_notifications_enabled);
         self.chat_backup_runtime
-            .apply_chat_backup_settings(settings.chat_backups)
+            .set_chat_backup_settings(settings.chat_backups)
             .await?;
         self.schedule_chat_backup_reconciliation();
         Ok(())
@@ -1001,6 +1001,19 @@ mod tests {
         }
         async fn abort_commit(&self, _: &str) -> Result<(), DomainError> {
             unreachable!()
+        }
+
+        async fn update_global_worldbooks(
+            &self,
+            _: Vec<String>,
+        ) -> Result<
+            (
+                Vec<String>,
+                tt_domain::models::settings::revision::SettingsRevisionTransition,
+            ),
+            DomainError,
+        > {
+            unimplemented!("not used by these tests")
         }
 
         async fn create_snapshot(&self, _settings: JsonDocument) -> Result<String, DomainError> {

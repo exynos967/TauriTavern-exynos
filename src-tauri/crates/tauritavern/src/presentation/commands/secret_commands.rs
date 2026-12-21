@@ -29,7 +29,7 @@ pub async fn secret_handle(
     request: SecretRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let service = &app_state.services.secret_service;
+    let service = &app_state.services.library.secret_service;
     match request {
         SecretRequest::Write { dto } => {
             run_json_command(

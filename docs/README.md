@@ -9,6 +9,7 @@ TauriTavern 保留 SillyTavern 的前端体验与扩展生态，用 Tauri 和 Ru
 | 方向 | 文档 |
 | --- | --- |
 | 仓库技术栈与开发检查 | [技术栈](TechStack.md) |
+| 去酒馆化与原生三件套架构方案 | [去酒馆化架构方案](DeTavernArchitecture.md) |
 | Rust 服务与 crate 边界 | [后端结构](BackendStructure.md) |
 | 前端启动、路由与集成 | [前端指南](FrontendGuide.md) |
 | 前端和扩展可观察的宿主行为 | [宿主契约](FrontendHostContract.md) |

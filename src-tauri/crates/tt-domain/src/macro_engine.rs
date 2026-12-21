@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::errors::DomainError;
+use crate::models::settings::revision::{get_dot_path_value, parse_variable_path_segments};
 
 pub const MAX_EXPANDED_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -45,7 +46,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ),
     ("/character/firstMessage", &["greeting", "charfirstmessage"]),
     ("/system/model", &["model"]),
-    ("/chat/lastMessage", &["lastmessage"]),
+    ("/chat/lastMessage", &["lastmessage", "lastchatmessage"]),
     ("/chat/lastUserMessage", &["lastusermessage"]),
     ("/chat/lastCharMessage", &["lastcharmessage"]),
     ("/chat/lastMessageId", &["lastmessageid"]),
@@ -88,6 +89,9 @@ pub struct MacroCompileInputs {
     pub input: Option<String>,
     pub local_variables: Map<String, Value>,
     pub global_variables: Map<String, Value>,
+    pub preset_variables: Map<String, Value>,
+    pub character_variables: Map<String, Value>,
+    pub message_variables: Map<String, Value>,
     pub outlets: HashMap<String, String>,
     pub seed: u64,
     pub now: Option<DateTime<Utc>>,
@@ -104,6 +108,11 @@ pub struct MacroEngine {
     alternate_greetings: Option<Vec<Arc<str>>>,
     local_variables: Option<HashMap<String, Arc<str>>>,
     global_variables: Option<HashMap<String, Arc<str>>>,
+    local_variable_values: Option<Map<String, Value>>,
+    global_variable_values: Option<Map<String, Value>>,
+    preset_variable_values: Option<Map<String, Value>>,
+    character_variable_values: Option<Map<String, Value>>,
+    message_variable_values: Option<Map<String, Value>>,
     outlets: Option<HashMap<String, Arc<str>>>,
     seed: u64,
     now_utc: Option<DateTime<Utc>>,
@@ -165,7 +174,7 @@ impl MacroEngine {
             put(&["model"], v);
         }
         if let Some(v) = inputs.last_message.as_deref() {
-            put(&["lastmessage"], v);
+            put(&["lastmessage", "lastchatmessage"], v);
         }
         if let Some(v) = inputs.last_user_message.as_deref() {
             put(&["lastusermessage"], v);
@@ -185,13 +194,13 @@ impl MacroEngine {
 
         let local_variables = inputs
             .local_variables
-            .into_iter()
-            .map(|(k, v)| (k, Arc::from(json_value_to_macro_string(&v))))
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::from(json_value_to_macro_string(v))))
             .collect();
         let global_variables = inputs
             .global_variables
-            .into_iter()
-            .map(|(k, v)| (k, Arc::from(json_value_to_macro_string(&v))))
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::from(json_value_to_macro_string(v))))
             .collect();
         let outlets = inputs
             .outlets
@@ -210,6 +219,11 @@ impl MacroEngine {
             ),
             local_variables: Some(local_variables),
             global_variables: Some(global_variables),
+            local_variable_values: Some(inputs.local_variables),
+            global_variable_values: Some(inputs.global_variables),
+            preset_variable_values: Some(inputs.preset_variables),
+            character_variable_values: Some(inputs.character_variables),
+            message_variable_values: Some(inputs.message_variables),
             outlets: Some(outlets),
             seed: inputs.seed,
             now_utc: inputs.now,
@@ -313,17 +327,46 @@ impl MacroEngine {
                     .collect::<Result<_, _>>()
             })
             .transpose()?;
+        let local_variables = text_map(
+            context.pointer("/variableValues/local"),
+            "macroContext.variableValues.local",
+        )?;
+        let global_variables = text_map(
+            context.pointer("/variableValues/global"),
+            "macroContext.variableValues.global",
+        )?;
+        let local_variable_values = local_variables.as_ref().map(|map| {
+            map.iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.to_string())))
+                .collect()
+        });
+        let global_variable_values = global_variables.as_ref().map(|map| {
+            map.iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.to_string())))
+                .collect()
+        });
+        let preset_variable_values = json_object_map(
+            context.pointer("/variableValues/preset"),
+            "macroContext.variableValues.preset",
+        )?;
+        let character_variable_values = json_object_map(
+            context.pointer("/variableValues/character"),
+            "macroContext.variableValues.character",
+        )?;
+        let message_variable_values = json_object_map(
+            context.pointer("/variableValues/message"),
+            "macroContext.variableValues.message",
+        )?;
         Ok(Self {
             values,
             alternate_greetings,
-            local_variables: text_map(
-                context.pointer("/variableValues/local"),
-                "macroContext.variableValues.local",
-            )?,
-            global_variables: text_map(
-                context.pointer("/variableValues/global"),
-                "macroContext.variableValues.global",
-            )?,
+            local_variables,
+            global_variables,
+            local_variable_values,
+            global_variable_values,
+            preset_variable_values,
+            character_variable_values,
+            message_variable_values,
             outlets,
             seed: 0,
             now_utc: None,
@@ -338,19 +381,30 @@ impl MacroEngine {
     }
 
     pub fn set_local_variable(&mut self, key: impl Into<String>, value: Value) {
+        let key = key.into();
         self.local_variables
             .get_or_insert_with(HashMap::new)
-            .insert(key.into(), Arc::from(json_value_to_macro_string(&value)));
+            .insert(key.clone(), Arc::from(json_value_to_macro_string(&value)));
+        self.local_variable_values
+            .get_or_insert_with(Map::new)
+            .insert(key, value);
     }
 
     pub fn set_global_variable(&mut self, key: impl Into<String>, value: Value) {
+        let key = key.into();
         self.global_variables
             .get_or_insert_with(HashMap::new)
-            .insert(key.into(), Arc::from(json_value_to_macro_string(&value)));
+            .insert(key.clone(), Arc::from(json_value_to_macro_string(&value)));
+        self.global_variable_values
+            .get_or_insert_with(Map::new)
+            .insert(key, value);
     }
 
     pub fn remove_local_variable(&mut self, key: &str) {
         if let Some(vars) = self.local_variables.as_mut() {
+            vars.remove(key);
+        }
+        if let Some(vars) = self.local_variable_values.as_mut() {
             vars.remove(key);
         }
     }
@@ -358,6 +412,41 @@ impl MacroEngine {
     pub fn remove_global_variable(&mut self, key: &str) {
         if let Some(vars) = self.global_variables.as_mut() {
             vars.remove(key);
+        }
+        if let Some(vars) = self.global_variable_values.as_mut() {
+            vars.remove(key);
+        }
+    }
+
+    /// Replaces one structured variable scope snapshot in full, keeping string views for
+    /// legacy `{{getvar}}` / `{{getglobalvar}}` synchronized with structured TavernHelper macros.
+    pub fn replace_scope_variables(&mut self, scope: &str, vars: Map<String, Value>) {
+        match scope {
+            "global" => {
+                self.global_variables = Some(
+                    vars.iter()
+                        .map(|(k, v)| (k.clone(), Arc::from(json_value_to_macro_string(v))))
+                        .collect(),
+                );
+                self.global_variable_values = Some(vars);
+            }
+            "preset" => {
+                self.preset_variable_values = Some(vars);
+            }
+            "character" => {
+                self.character_variable_values = Some(vars);
+            }
+            "message" => {
+                self.message_variable_values = Some(vars);
+            }
+            _ => {
+                self.local_variables = Some(
+                    vars.iter()
+                        .map(|(k, v)| (k.clone(), Arc::from(json_value_to_macro_string(v))))
+                        .collect(),
+                );
+                self.local_variable_values = Some(vars);
+            }
         }
     }
 
@@ -426,6 +515,7 @@ impl MacroEngine {
         let mut chat = Map::new();
         for (key, field) in [
             ("lastMessage", "lastmessage"),
+            ("lastChatMessage", "lastchatmessage"),
             ("lastUserMessage", "lastusermessage"),
             ("lastCharMessage", "lastcharmessage"),
             ("lastMessageId", "lastmessageid"),
@@ -460,6 +550,21 @@ impl MacroEngine {
 
         let parts: Vec<&str> = expression.split("::").collect();
         let name = parts[0].trim().to_ascii_lowercase();
+
+        // TavernHelper scoped variable macros (`get_*_variable`, `format_*_variable`,
+        // `format_*_variable_quoted`) accept omitted path (`{{format_message_variable}}`),
+        // empty path (`{{format_message_variable::}}`), or nested dot/bracket paths
+        // (including keys containing literal `::`).
+        if let Some(var_value) = self.lookup_tavern_variable_macro(
+            &name,
+            if parts.len() > 1 {
+                Some(parts[1..].join("::"))
+            } else {
+                None
+            },
+        ) {
+            return Some(var_value);
+        }
 
         if parts.len() == 1 {
             if let Some(captured) = self.values.get(name.as_str()) {
@@ -550,6 +655,52 @@ impl MacroEngine {
         }
     }
 
+    fn lookup_tavern_variable_macro(
+        &self,
+        name: &str,
+        raw_path: Option<String>,
+    ) -> Option<Cow<'_, str>> {
+        let (scope_map, format) = match name {
+            "get_global_variable" => (&self.global_variable_values, VarMacroFormat::Get),
+            "get_preset_variable" => (&self.preset_variable_values, VarMacroFormat::Get),
+            "get_character_variable" => (&self.character_variable_values, VarMacroFormat::Get),
+            "get_chat_variable" => (&self.local_variable_values, VarMacroFormat::Get),
+            "get_message_variable" => (&self.message_variable_values, VarMacroFormat::Get),
+            "format_global_variable" => (&self.global_variable_values, VarMacroFormat::Yaml),
+            "format_preset_variable" => (&self.preset_variable_values, VarMacroFormat::Yaml),
+            "format_character_variable" => (&self.character_variable_values, VarMacroFormat::Yaml),
+            "format_chat_variable" => (&self.local_variable_values, VarMacroFormat::Yaml),
+            "format_message_variable" => (&self.message_variable_values, VarMacroFormat::Yaml),
+            "format_global_variable_quoted" => {
+                (&self.global_variable_values, VarMacroFormat::YamlQuoted)
+            }
+            "format_preset_variable_quoted" => {
+                (&self.preset_variable_values, VarMacroFormat::YamlQuoted)
+            }
+            "format_character_variable_quoted" => {
+                (&self.character_variable_values, VarMacroFormat::YamlQuoted)
+            }
+            "format_chat_variable_quoted" => {
+                (&self.local_variable_values, VarMacroFormat::YamlQuoted)
+            }
+            "format_message_variable_quoted" => {
+                (&self.message_variable_values, VarMacroFormat::YamlQuoted)
+            }
+            _ => return None,
+        };
+        let vars = scope_map.as_ref()?;
+        let path = raw_path.as_deref().unwrap_or("").trim();
+        let Some(cleaned) = resolve_scoped_variable_sanitized(vars, path) else {
+            return Some(Cow::Borrowed(""));
+        };
+        let rendered = match format {
+            VarMacroFormat::Get => format_macro_get_variable(&cleaned),
+            VarMacroFormat::Yaml => format_macro_yaml_variable(&cleaned, false),
+            VarMacroFormat::YamlQuoted => format_macro_yaml_variable(&cleaned, true),
+        };
+        Some(Cow::Owned(rendered))
+    }
+
     fn apply_mutating_macro(&mut self, expression: &str) -> Option<String> {
         let parts: Vec<&str> = expression.split("::").collect();
         let name = parts[0].trim().to_ascii_lowercase();
@@ -605,6 +756,12 @@ impl MacroEngine {
             self.local_variables.get_or_insert_with(HashMap::new)
         };
         let previous = map.insert(key.clone(), Arc::from(val.as_str()));
+        let structured_map = if global {
+            self.global_variable_values.get_or_insert_with(Map::new)
+        } else {
+            self.local_variable_values.get_or_insert_with(Map::new)
+        };
+        structured_map.insert(key.clone(), Value::String(val.clone()));
         self.mutations.push(MacroVariableMutation {
             scope: if global { "global" } else { "local" }.to_string(),
             key,
@@ -848,6 +1005,187 @@ fn eval_roll(spec: &str, seed: u64, call_index: usize) -> Option<String> {
     Some(total.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VarMacroFormat {
+    Get,
+    Yaml,
+    YamlQuoted,
+}
+
+/// Recursively strips all object keys beginning with `$` (such as MVU `$meta` / `$internal`).
+pub fn strip_dollar_metadata_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if k.starts_with('$') {
+                    continue;
+                }
+                out.insert(k.clone(), strip_dollar_metadata_keys(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_dollar_metadata_keys).collect()),
+        primitive => primitive.clone(),
+    }
+}
+
+fn resolve_scoped_variable_sanitized(root: &Map<String, Value>, path: &str) -> Option<Value> {
+    if path.is_empty() || path == "." {
+        return Some(strip_dollar_metadata_keys(&Value::Object(root.clone())));
+    }
+    if path.starts_with('$') {
+        return None;
+    }
+    if let Some(exact) = root.get(path) {
+        return Some(strip_dollar_metadata_keys(exact));
+    }
+    let segments = parse_variable_path_segments(path);
+    if segments.is_empty() || segments.iter().any(|seg| seg.starts_with('$')) {
+        return None;
+    }
+    get_dot_path_value(root, path).map(strip_dollar_metadata_keys)
+}
+
+fn format_macro_get_variable(value: &Value) -> String {
+    match value {
+        // Matches JS-Slash-Runner >= 3.3.1: bare string values are NOT wrapped in extra quotes.
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn format_macro_yaml_variable(value: &Value, quote_strings: bool) -> String {
+    if quote_strings {
+        let mut out = String::new();
+        emit_quoted_yaml(value, 0, &mut out);
+        out.trim_end().to_string()
+    } else {
+        yaml_serde::to_string(value)
+            .map(|s| s.trim_end().to_string())
+            .unwrap_or_default()
+    }
+}
+
+fn is_plain_yaml_key(key: &str) -> bool {
+    if key.is_empty()
+        || key.trim() != key
+        || matches!(
+            key.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+        )
+        || key.parse::<f64>().is_ok()
+    {
+        return false;
+    }
+    let first = key.chars().next().unwrap_or(' ');
+    if matches!(
+        first,
+        '-' | '?'
+            | ':'
+            | ','
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '#'
+            | '&'
+            | '*'
+            | '!'
+            | '|'
+            | '>'
+            | '\''
+            | '"'
+            | '%'
+            | '@'
+            | '`'
+    ) {
+        return false;
+    }
+    !key.chars().any(|c| c.is_control())
+        && !key.contains(": ")
+        && !key.contains(" #")
+        && !key.ends_with(':')
+}
+
+fn format_yaml_key(key: &str) -> String {
+    if is_plain_yaml_key(key) {
+        key.to_string()
+    } else {
+        serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""))
+    }
+}
+
+fn emit_quoted_yaml_inline(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => Some("null".to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))),
+        Value::Array(arr) if arr.is_empty() => Some("[]".to_string()),
+        Value::Object(map) if map.is_empty() => Some("{}".to_string()),
+        _ => None,
+    }
+}
+
+fn emit_quoted_yaml(value: &Value, indent: usize, out: &mut String) {
+    if let Some(inline) = emit_quoted_yaml_inline(value) {
+        out.push_str(&inline);
+        return;
+    }
+    let pad = " ".repeat(indent);
+    match value {
+        Value::Object(map) => {
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                    out.push_str(&pad);
+                }
+                let formatted_key = format_yaml_key(k);
+                if let Some(inline) = emit_quoted_yaml_inline(v) {
+                    out.push_str(&formatted_key);
+                    out.push_str(": ");
+                    out.push_str(&inline);
+                } else {
+                    out.push_str(&formatted_key);
+                    out.push_str(":\n");
+                    out.push_str(&" ".repeat(indent + 2));
+                    emit_quoted_yaml(v, indent + 2, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                    out.push_str(&pad);
+                }
+                out.push_str("- ");
+                if let Some(inline) = emit_quoted_yaml_inline(item) {
+                    out.push_str(&inline);
+                } else {
+                    emit_quoted_yaml(item, indent + 2, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn json_object_map(
+    value: Option<&Value>,
+    path: &str,
+) -> Result<Option<Map<String, Value>>, DomainError> {
+    value
+        .map(|value| {
+            value
+                .as_object()
+                .cloned()
+                .ok_or_else(|| DomainError::InvalidData(format!("{path} must be an object")))
+        })
+        .transpose()
+}
+
 fn text_value(value: &Value, path: &str) -> Result<Arc<str>, DomainError> {
     value
         .as_str()
@@ -950,5 +1288,108 @@ mod tests {
             again.render("{{roll:2d6+3}}", 64).unwrap(),
             again.render("{{roll:2d6+3}}", 64).unwrap()
         );
+    }
+
+    #[test]
+    fn expands_all_tavern_helper_variable_macros_with_dollar_stripping_and_yaml() {
+        let engine = MacroEngine::from_compile_inputs(MacroCompileInputs {
+            global_variables: serde_json::from_value(json!({
+                "神乐光": { "好感度": 50, "$meta": { "secret": true } }
+            }))
+            .unwrap(),
+            preset_variables: serde_json::from_value(json!({
+                "mode": "story",
+                "difficulty": "100/100"
+            }))
+            .unwrap(),
+            character_variables: serde_json::from_value(json!({
+                "title": "Knight",
+                "$internal": "hidden"
+            }))
+            .unwrap(),
+            local_variables: serde_json::from_value(json!({
+                "商品": [{ "内容": "剑" }, { "内容": "药水" }]
+            }))
+            .unwrap(),
+            message_variables: serde_json::from_value(json!({
+                "stat_data": {
+                    "$meta": { "extensible": true },
+                    "络络": {
+                        "$meta": { "strictTemplate": true },
+                        "熟络度": [42, "朋友"],
+                        "体力值": "100/100"
+                    },
+                    "世界": { "时间阶段": "早上" }
+                }
+            }))
+            .unwrap(),
+            ..Default::default()
+        });
+
+        // Unquoted bare string scalar (`get_*_variable` >= JS-Slash-Runner 3.3.1)
+        assert_eq!(
+            engine
+                .render("{{get_message_variable::stat_data.世界.时间阶段}}", 1024)
+                .unwrap(),
+            "早上"
+        );
+        // Dot & bracket array indexing across scopes
+        assert_eq!(
+            engine
+                .render(
+                    "{{get_global_variable::神乐光.好感度}}|{{get_preset_variable::mode}}|{{get_character_variable::title}}|{{get_chat_variable::商品.1.内容}}|{{get_message_variable::stat_data.络络.熟络度[0]}}",
+                    1024
+                )
+                .unwrap(),
+            "50|story|Knight|药水|42"
+        );
+        // Recursive `$` key stripping on JSON output
+        let get_obj = engine
+            .render("{{get_message_variable::stat_data.络络}}", 1024)
+            .unwrap();
+        assert!(!get_obj.contains("$meta"));
+        assert!(get_obj.contains("\"体力值\":\"100/100\""));
+        // Direct `$` path query is hidden (returns empty)
+        assert_eq!(
+            engine
+                .render("{{get_message_variable::stat_data.$meta}}", 1024)
+                .unwrap(),
+            ""
+        );
+        // Missing variable path expands to empty string rather than leaking macro syntax
+        assert_eq!(
+            engine
+                .render("{{format_message_variable::nonexistent.path}}", 1024)
+                .unwrap(),
+            ""
+        );
+        // YAML formatting strips `$` keys and trims trailing newline
+        let formatted_yaml = engine
+            .render("{{format_message_variable::stat_data.络络}}", 1024)
+            .unwrap();
+        assert!(!formatted_yaml.contains("$meta"));
+        assert!(!formatted_yaml.ends_with('\n'));
+        assert!(formatted_yaml.contains("体力值: 100/100"));
+        assert!(formatted_yaml.contains("- 42"));
+        assert!(formatted_yaml.contains("- 朋友"));
+
+        // Quoted YAML formatting double-quotes all string values (JS-Slash-Runner 4.11.3)
+        let formatted_quoted = engine
+            .render("{{format_message_variable_quoted::stat_data.络络}}", 1024)
+            .unwrap();
+        assert!(!formatted_quoted.contains("$meta"));
+        assert!(formatted_quoted.contains("体力值: \"100/100\""));
+        assert!(formatted_quoted.contains("- 42"));
+        assert!(formatted_quoted.contains("- \"朋友\""));
+
+        // All five scopes support format_* and format_*_quoted (including omitted path)
+        let all_char = engine
+            .render("{{format_character_variable_quoted}}", 1024)
+            .unwrap();
+        assert_eq!(all_char, "title: \"Knight\"");
+        let preset_quoted = engine
+            .render("{{format_preset_variable_quoted::difficulty}}", 1024)
+            .unwrap();
+        assert_eq!(preset_quoted, "\"100/100\"");
     }
 }

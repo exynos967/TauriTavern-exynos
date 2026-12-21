@@ -41,7 +41,7 @@ pub async fn image_metadata_handle(
     request: ImageMetadataRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let service = &app_state.services.image_metadata_service;
+    let service = &app_state.services.library.image_metadata_service;
     match request {
         ImageMetadataRequest::GetBackgroundFolders => {
             run_json_command(

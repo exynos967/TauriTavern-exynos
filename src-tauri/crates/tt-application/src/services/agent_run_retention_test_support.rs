@@ -93,6 +93,19 @@ impl SettingsRepository for TestSettingsRepository {
         unreachable!()
     }
 
+    async fn update_global_worldbooks(
+        &self,
+        _: Vec<String>,
+    ) -> Result<
+        (
+            Vec<String>,
+            tt_domain::models::settings::revision::SettingsRevisionTransition,
+        ),
+        DomainError,
+    > {
+        Err(unused_settings_method("update_global_worldbooks"))
+    }
+
     async fn create_snapshot(&self, _settings: JsonDocument) -> Result<String, DomainError> {
         Err(unused_settings_method("create_snapshot"))
     }

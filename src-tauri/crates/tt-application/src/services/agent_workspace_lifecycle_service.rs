@@ -144,6 +144,20 @@ impl AgentWorkspaceLifecycleService {
         Ok(deletions)
     }
 
+    pub async fn with_inactive_chat_workspace<T, F, Fut>(
+        &self,
+        target: &AgentChatWorkspaceTarget,
+        action: F,
+    ) -> Result<T, ApplicationError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, ApplicationError>>,
+    {
+        let _guard = self.lock_run_lifecycle().await;
+        self.ensure_chat_workspace_inactive(target).await?;
+        action().await
+    }
+
     pub async fn prune_persistent_states(
         &self,
         target: &AgentChatWorkspaceTarget,

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tt_ports::database::{DatabaseFileAccess, DatabaseMaintenanceGuard};
-use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedFile, SyncProjectedMutation};
+use tt_ports::sync::{SyncPrimaryStorageProjection, SyncProjectedEntry, SyncProjectedMutation};
 use ttsync_core::database::namespace_directory;
 use ttsync_fs::databases::DatabaseTransfer;
 
@@ -21,7 +21,7 @@ use crate::{sync_fs, sync_transfer};
 
 struct PreparedProjectionState {
     policy: ResolvedDatasetPolicy,
-    snapshot: BTreeMap<String, SyncProjectedFile>,
+    snapshot: BTreeMap<String, SyncProjectedEntry>,
     staged_mutations: Mutex<Vec<SyncProjectedMutation>>,
     committed: AtomicBool,
 }
@@ -77,38 +77,47 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
             .dataset_ids
             .iter()
             .any(|id| id == ttsync_core::database::DATASET_ID);
+        let includes_vectors = policy
+            .selection()
+            .dataset_ids
+            .iter()
+            .any(|id| id == "vectors");
         // Hold the exclusive maintenance lock when mutating local storage (`receiving`) or
-        // reading raw TriviumDB files (`includes_trivium`). Read-only SQLite projections
-        // acquire a shared maintenance read lease inside `project_selected` so they stay
-        // mutually exclusive with Archive database swaps while still allowing concurrent pulls.
-        let guard: Option<Arc<DatabaseMaintenanceGuard>> = if receiving || includes_trivium {
-            Some(Arc::new(
-                self.database
-                    .prepare_sync(receiving)
-                    .await
-                    .map_err(domain_error_to_sync)?,
-            ))
-        } else {
-            None
-        };
+        // reading raw TriviumDB / Redb vector files (`includes_trivium || includes_vectors`).
+        // Read-only SQLite projections acquire a shared maintenance read lease inside
+        // `scan_selected_metadata` / `read_projected_file` so they stay mutually exclusive
+        // with Archive database swaps while still allowing concurrent pulls.
+        let guard: Option<Arc<DatabaseMaintenanceGuard>> =
+            if receiving || includes_trivium || includes_vectors {
+                Some(Arc::new(
+                    self.database
+                        .prepare_sync(receiving)
+                        .await
+                        .map_err(domain_error_to_sync)?,
+                ))
+            } else {
+                None
+            };
 
         let prepared_projection = if let Some(projection) = self.projection.clone() {
             let scan_policy = policy.clone();
             let holds_exclusive_lease = guard.is_some();
             let blocking_guard = guard.clone();
-            let projected_files = tokio::task::spawn_blocking(move || {
+            let projected_entries = tokio::task::spawn_blocking(move || {
                 // Keep the exclusive guard alive inside the blocking task even if `prepare` is cancelled.
                 let _guard = blocking_guard;
-                projection
-                    .project_selected(&|rel| scan_policy.contains_path(rel), holds_exclusive_lease)
+                projection.scan_selected_metadata(
+                    &|rel| scan_policy.contains_path(rel),
+                    holds_exclusive_lease,
+                )
             })
             .await
             .map_err(|error| SyncError::Internal(error.to_string()))?
             .map_err(domain_error_to_sync)?;
 
             let mut snapshot = BTreeMap::new();
-            for file in projected_files {
-                snapshot.insert(file.relative_path.clone(), file);
+            for entry in projected_entries {
+                snapshot.insert(entry.relative_path.clone(), entry);
             }
             Some(PreparedProjectionState {
                 policy,
@@ -257,7 +266,7 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                 .entries
                 .retain(|entry| !self.is_sqlite_owned(entry.path.as_str()));
 
-            for (relative_path, file) in &prepared.snapshot {
+            for (relative_path, entry) in &prepared.snapshot {
                 if !policy.contains_path(relative_path) {
                     continue;
                 }
@@ -265,8 +274,8 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                     .map_err(|error| SyncError::InvalidData(error.to_string()))?;
                 manifest.entries.push(ManifestEntryV2 {
                     path,
-                    size_bytes: file.bytes.len() as u64,
-                    modified_ms: file.modified_ms,
+                    size_bytes: entry.size_bytes,
+                    modified_ms: entry.modified_ms,
                     content_hash: None,
                 });
             }
@@ -288,12 +297,32 @@ impl ClientWorkspace for TauriTavernSyncWorkspace {
                     "SQLite sync workspace was not prepared before read_file".to_string(),
                 ));
             };
-            let Some(file) = prepared.snapshot.get(path.as_str()) else {
+            if !prepared.snapshot.contains_key(path.as_str()) {
                 return Err(SyncError::Io(format!(
                     "Projected sync path not present in selected dataset snapshot: {path}"
                 )));
+            }
+            let Some(projection) = self.projection.clone() else {
+                return Err(SyncError::Internal(
+                    "SQLite sync projection missing during read_file".to_string(),
+                ));
             };
-            return Ok(Box::new(Cursor::new(file.bytes.clone())));
+            let relative_path = path.as_str().to_owned();
+            let blocking_guard = self._guard.clone();
+            let holds_exclusive_lease = blocking_guard.is_some();
+            let file = tokio::task::spawn_blocking(move || {
+                let _guard = blocking_guard;
+                projection.read_projected_file(&relative_path, holds_exclusive_lease)
+            })
+            .await
+            .map_err(|error| SyncError::Internal(error.to_string()))?
+            .map_err(domain_error_to_sync)?
+            .ok_or_else(|| {
+                SyncError::Io(format!(
+                    "Projected sync path disappeared before read_file: {path}"
+                ))
+            })?;
+            return Ok(Box::new(Cursor::new(file.bytes)));
         }
 
         let file = tokio::fs::File::open(self.resolve(path))

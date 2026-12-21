@@ -13,7 +13,7 @@
       "cwd": "../../.."
     },
     "devUrl": "http://localhost:1430",
-    "frontendDist": "../../../src",
+    "frontendDist": "../../../dist-frontend",
     "removeUnusedCommands": true
   },
   "app": {

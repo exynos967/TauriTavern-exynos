@@ -10,7 +10,19 @@ use tt_contracts::settings::{CORE_FILE, USER_SETTINGS_FILES};
 use tt_domain::errors::DomainError;
 use tt_domain::json_document::JsonDocument;
 use tt_domain::models::persona::{Personas, insert_personas};
+use tt_domain::models::preset::PresetType;
 use tt_domain::models::settings::repair::repair_prompt_manager_settings;
+
+const SQLITE_OWNED_PRESET_TYPES: [PresetType; 8] = [
+    PresetType::Kobold,
+    PresetType::Novel,
+    PresetType::OpenAI,
+    PresetType::TextGen,
+    PresetType::Instruct,
+    PresetType::Context,
+    PresetType::SysPrompt,
+    PresetType::Reasoning,
+];
 
 type ReadPersonas = fn(&Path) -> Result<Personas, DomainError>;
 
@@ -49,11 +61,14 @@ pub(crate) fn run_export_user_backup_archive(
     is_cancelled: &dyn Fn() -> bool,
     read_personas: ReadPersonas,
 ) -> Result<DataArchiveExportResult, DomainError> {
+    let sqlite_authoritative = structured_files.is_some();
     run_export_archive(
         user_root,
         output_path,
         "",
-        &|relative_path| should_include_user_backup_entry(relative_path, include_secrets),
+        &|relative_path| {
+            should_include_user_backup_entry(relative_path, include_secrets, sqlite_authoritative)
+        },
         structured_files,
         report_progress,
         is_cancelled,
@@ -386,8 +401,16 @@ fn archive_entry_path(archive_root_prefix: &str, archive_relative_path: &str) ->
     format!("{}/{}", archive_root_prefix, archive_relative_path)
 }
 
-fn should_include_user_backup_entry(relative_path: &Path, include_secrets: bool) -> bool {
+fn should_include_user_backup_entry(
+    relative_path: &Path,
+    include_secrets: bool,
+    sqlite_authoritative: bool,
+) -> bool {
     if is_transient_entry(relative_path) {
+        return false;
+    }
+
+    if sqlite_authoritative && is_sqlite_owned_preset_json_entry(relative_path) {
         return false;
     }
 
@@ -402,6 +425,19 @@ fn should_include_user_backup_entry(relative_path: &Path, include_secrets: bool)
             !(file_name.starts_with("secrets_migration_") && file_name.ends_with(".json"))
         }
         _ => true,
+    }
+}
+
+fn is_sqlite_owned_preset_json_entry(relative_path: &Path) -> bool {
+    let components = path_components(relative_path);
+    match components.as_slice() {
+        [directory, file_name] => SQLITE_OWNED_PRESET_TYPES.iter().any(|preset_type| {
+            preset_type.directory_name() == directory.as_str()
+                && file_name
+                    .to_ascii_lowercase()
+                    .ends_with(preset_type.extension())
+        }),
+        _ => false,
     }
 }
 
@@ -660,5 +696,107 @@ mod tests {
 
         assert!(reports.iter().any(|percent| (3.8..4.1).contains(percent)));
         assert_eq!(reports.last().copied(), Some(96.0));
+    }
+
+    #[test]
+    fn user_backup_with_structured_files_excludes_deleted_legacy_presets_but_keeps_other_files() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let user_root = temp.path().join("default-user");
+        fs::create_dir_all(user_root.join("OpenAI Settings")).unwrap();
+        fs::create_dir_all(user_root.join("instruct")).unwrap();
+        fs::create_dir_all(user_root.join("movingUI")).unwrap();
+
+        fs::write(
+            user_root.join("OpenAI Settings/Deleted.json"),
+            br#"{"name":"Deleted","temperature":0.2}"#,
+        )
+        .unwrap();
+        fs::write(
+            user_root.join("OpenAI Settings/Kept.json"),
+            br#"{"name":"Kept","temperature":0.1}"#,
+        )
+        .unwrap();
+        fs::write(
+            user_root.join("OpenAI Settings/notes.txt"),
+            b"keep non-json asset",
+        )
+        .unwrap();
+        fs::write(
+            user_root.join("instruct/DeletedInstruct.json"),
+            br#"{"name":"DeletedInstruct"}"#,
+        )
+        .unwrap();
+        fs::write(
+            user_root.join("movingUI/Layout.json"),
+            br#"{"panel":"left"}"#,
+        )
+        .unwrap();
+
+        let sqlite_kept = br#"{"name":"Kept","temperature":0.9}"#.to_vec();
+        let structured_output = temp.path().join("sqlite-user-backup.zip");
+        run_export_user_backup_archive(
+            &user_root,
+            &structured_output,
+            false,
+            Some(vec![(
+                "OpenAI Settings/Kept.json".to_string(),
+                sqlite_kept.clone(),
+            )]),
+            &mut |_, _, _| {},
+            &|| false,
+            |_| Ok(Personas::new()),
+        )
+        .expect("export sqlite-authoritative user backup");
+
+        let mut structured_archive =
+            zip::ZipArchive::new(File::open(&structured_output).unwrap()).unwrap();
+        let structured_names: Vec<String> = structured_archive
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        assert!(
+            !structured_names.contains(&"OpenAI Settings/Deleted.json".to_string()),
+            "deleted physical OpenAI preset must not leak into SQLite user backup: {structured_names:?}"
+        );
+        assert!(
+            !structured_names.contains(&"instruct/DeletedInstruct.json".to_string()),
+            "deleted physical instruct preset must not leak into SQLite user backup: {structured_names:?}"
+        );
+        assert!(structured_names.contains(&"OpenAI Settings/Kept.json".to_string()));
+        assert!(structured_names.contains(&"OpenAI Settings/notes.txt".to_string()));
+        assert!(structured_names.contains(&"movingUI/Layout.json".to_string()));
+
+        let mut kept_bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut structured_archive
+                .by_name("OpenAI Settings/Kept.json")
+                .unwrap(),
+            &mut kept_bytes,
+        )
+        .unwrap();
+        assert_eq!(kept_bytes, sqlite_kept);
+
+        // Legacy mode (structured_files == None) continues exporting physical preset files from disk.
+        let legacy_output = temp.path().join("legacy-user-backup.zip");
+        run_export_user_backup_archive(
+            &user_root,
+            &legacy_output,
+            false,
+            None,
+            &mut |_, _, _| {},
+            &|| false,
+            |_| Ok(Personas::new()),
+        )
+        .expect("export legacy user backup");
+
+        let legacy_archive = zip::ZipArchive::new(File::open(&legacy_output).unwrap()).unwrap();
+        let legacy_names: Vec<String> = legacy_archive
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        assert!(legacy_names.contains(&"OpenAI Settings/Deleted.json".to_string()));
+        assert!(legacy_names.contains(&"OpenAI Settings/Kept.json".to_string()));
+        assert!(legacy_names.contains(&"instruct/DeletedInstruct.json".to_string()));
+        assert!(legacy_names.contains(&"movingUI/Layout.json".to_string()));
     }
 }

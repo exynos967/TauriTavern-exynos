@@ -12,7 +12,7 @@ use crate::chat_directory_identity::resolve_legacy_chat_dir_owner_map;
 use super::world_info_sql::upsert_world_book_from_json_in_tx;
 use super::{map_sqlite_error, now_epoch_ms};
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 8;
 
 pub const WORLD_ENTRIES_FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_world_entries_ai AFTER INSERT ON world_entries BEGIN
@@ -138,11 +138,74 @@ CREATE TABLE IF NOT EXISTS chat_output_side_effects (
     idempotency_key  TEXT NOT NULL,
     state_id         TEXT NOT NULL,
     created_at_ms    INTEGER NOT NULL,
+    pending_aux_json TEXT,
     PRIMARY KEY (workspace_key, idempotency_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_output_side_effects_state
     ON chat_output_side_effects(workspace_key, state_id);
+"#;
+
+const SCRIPTS_V7_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS scripts (
+    scope_kind        TEXT NOT NULL CHECK(scope_kind IN ('global', 'preset', 'character')),
+    owner_id          TEXT NOT NULL DEFAULT '',
+    id                TEXT NOT NULL,
+    parent_id         TEXT,
+    is_folder         INTEGER NOT NULL DEFAULT 0,
+    name              TEXT NOT NULL DEFAULT '',
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    content           TEXT NOT NULL DEFAULT '',
+    content_sha256    TEXT NOT NULL DEFAULT '',
+    approved_sha256   TEXT,
+    info              TEXT NOT NULL DEFAULT '',
+    button_enabled    INTEGER NOT NULL DEFAULT 1,
+    buttons_json      TEXT NOT NULL DEFAULT '[]',
+    data_json         TEXT NOT NULL DEFAULT '{}',
+    export_with_json  TEXT NOT NULL DEFAULT '{"data":true,"button":true}',
+    display_order     INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms     INTEGER NOT NULL,
+    PRIMARY KEY (scope_kind, owner_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_scripts_scope_owner
+    ON scripts(scope_kind, owner_id, display_order ASC);
+
+CREATE TABLE IF NOT EXISTS script_scope_seed_state (
+    scope_kind        TEXT NOT NULL CHECK(scope_kind IN ('global', 'preset', 'character')),
+    owner_id          TEXT NOT NULL DEFAULT '',
+    seeded_at_ms      INTEGER NOT NULL,
+    PRIMARY KEY (scope_kind, owner_id)
+);
+"#;
+
+const PRESETS_AND_WORLD_EDGES_V8_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS presets (
+    preset_type   TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    raw_json      TEXT NOT NULL,
+    sha256        TEXT NOT NULL,
+    revision      INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (preset_type, name)
+);
+CREATE INDEX IF NOT EXISTS idx_presets_type_updated
+    ON presets(preset_type, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS world_edges (
+    source_book   TEXT NOT NULL REFERENCES world_books(name) ON DELETE CASCADE,
+    source_uid    INTEGER NOT NULL,
+    target_book   TEXT NOT NULL REFERENCES world_books(name) ON DELETE CASCADE,
+    target_uid    INTEGER NOT NULL,
+    edge_kind     TEXT NOT NULL DEFAULT 'related',
+    weight        REAL NOT NULL DEFAULT 1.0,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (source_book, source_uid, target_book, target_uid, edge_kind)
+);
+CREATE INDEX IF NOT EXISTS idx_world_edges_source
+    ON world_edges(source_book, source_uid);
+CREATE INDEX IF NOT EXISTS idx_world_edges_target
+    ON world_edges(target_book, target_uid);
 "#;
 
 pub const CHAT_MESSAGES_FTS_TRIGGERS_SQL: &str = r#"
@@ -471,6 +534,7 @@ pub(super) fn apply_migrations(
     }
 
     if current_version == SCHEMA_VERSION {
+        ensure_v7_scripts_composite_pk(conn)?;
         return Ok(false);
     }
 
@@ -501,6 +565,12 @@ pub(super) fn apply_migrations(
         tx.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
             .map_err(|error| {
                 map_sqlite_error("Failed to apply v6 chat_output_side_effects schema", error)
+            })?;
+        tx.execute_batch(SCRIPTS_V7_DDL)
+            .map_err(|error| map_sqlite_error("Failed to apply v7 scripts schema", error))?;
+        tx.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
+            .map_err(|error| {
+                map_sqlite_error("Failed to apply v8 presets/world_edges schema", error)
             })?;
         tx.execute_batch(CHAT_MESSAGES_FTS_TRIGGERS_SQL)
             .map_err(|error| {
@@ -575,6 +645,20 @@ pub(super) fn apply_migrations(
             })?;
     }
 
+    if (1..7).contains(&current_version) {
+        tx.execute_batch(SCRIPTS_V7_DDL)
+            .map_err(|error| map_sqlite_error("Failed to apply v7 scripts migration", error))?;
+    } else if current_version == 7 {
+        ensure_v7_scripts_composite_pk_in_tx(&tx)?;
+    }
+
+    if (1..8).contains(&current_version) {
+        tx.execute_batch(PRESETS_AND_WORLD_EDGES_V8_DDL)
+            .map_err(|error| {
+                map_sqlite_error("Failed to apply v8 presets/world_edges migration", error)
+            })?;
+    }
+
     tx.execute(
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
         [SCHEMA_VERSION.to_string()],
@@ -597,6 +681,167 @@ pub(super) fn apply_migrations(
     }
 
     Ok(dropped_legacy_tables)
+}
+
+/// Self-heals early development v7 databases created before `scripts` was upgraded to
+/// composite `PRIMARY KEY (scope_kind, owner_id, id)` and `script_scope_seed_state`.
+fn ensure_v7_scripts_composite_pk(conn: &mut Connection) -> Result<(), DomainError> {
+    if v7_scripts_schema_healthy(conn)? {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| map_sqlite_error("Begin v7 scripts composite PK self-heal tx", e))?;
+    ensure_v7_scripts_composite_pk_in_tx(&tx)?;
+    tx.commit()
+        .map_err(|e| map_sqlite_error("Commit v7 scripts composite PK self-heal tx", e))?;
+    Ok(())
+}
+
+fn v7_scripts_schema_healthy(conn: &Connection) -> Result<bool, DomainError> {
+    let pk_cols: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('scripts') WHERE pk > 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| map_sqlite_error("Inspect scripts primary key columns", e))?;
+    let has_seed_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'script_scope_seed_state' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Inspect script_scope_seed_state table", e))?
+        .unwrap_or(false);
+    let has_side_effects_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_output_side_effects' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Inspect chat_output_side_effects table", e))?
+        .unwrap_or(false);
+    let has_pending_aux_col: bool = if has_side_effects_table {
+        conn.query_row(
+            "SELECT 1 FROM pragma_table_info('chat_output_side_effects') WHERE name = 'pending_aux_json' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Inspect chat_output_side_effects pending_aux_json column", e))?
+        .unwrap_or(false)
+    } else {
+        true
+    };
+    Ok(pk_cols >= 3 && has_seed_table && has_pending_aux_col)
+}
+
+fn ensure_v7_scripts_composite_pk_in_tx(tx: &Transaction<'_>) -> Result<(), DomainError> {
+    let pk_cols: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('scripts') WHERE pk > 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| map_sqlite_error("Inspect scripts primary key columns", e))?;
+    let has_seed_table: bool = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'script_scope_seed_state' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Inspect script_scope_seed_state table", e))?
+        .unwrap_or(false);
+    let has_side_effects_table: bool = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_output_side_effects' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Inspect chat_output_side_effects table", e))?
+        .unwrap_or(false);
+    let has_pending_aux_col: bool = if has_side_effects_table {
+        tx.query_row(
+            "SELECT 1 FROM pragma_table_info('chat_output_side_effects') WHERE name = 'pending_aux_json' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Inspect chat_output_side_effects pending_aux_json column", e))?
+        .unwrap_or(false)
+    } else {
+        true
+    };
+    if pk_cols >= 3 && has_seed_table && has_pending_aux_col {
+        return Ok(());
+    }
+    if pk_cols > 0 && pk_cols < 3 {
+        tx.execute_batch(
+            "CREATE TABLE scripts_v7_composite (
+                scope_kind        TEXT NOT NULL CHECK(scope_kind IN ('global', 'preset', 'character')),
+                owner_id          TEXT NOT NULL DEFAULT '',
+                id                TEXT NOT NULL,
+                parent_id         TEXT,
+                is_folder         INTEGER NOT NULL DEFAULT 0,
+                name              TEXT NOT NULL DEFAULT '',
+                enabled           INTEGER NOT NULL DEFAULT 1,
+                content           TEXT NOT NULL DEFAULT '',
+                content_sha256    TEXT NOT NULL DEFAULT '',
+                approved_sha256   TEXT,
+                info              TEXT NOT NULL DEFAULT '',
+                button_enabled    INTEGER NOT NULL DEFAULT 1,
+                buttons_json      TEXT NOT NULL DEFAULT '[]',
+                data_json         TEXT NOT NULL DEFAULT '{}',
+                export_with_json  TEXT NOT NULL DEFAULT '{\"data\":true,\"button\":true}',
+                display_order     INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms     INTEGER NOT NULL,
+                PRIMARY KEY (scope_kind, owner_id, id)
+             );
+             INSERT OR REPLACE INTO scripts_v7_composite (
+                scope_kind, owner_id, id, parent_id, is_folder, name, enabled,
+                content, content_sha256, approved_sha256, info, button_enabled,
+                buttons_json, data_json, export_with_json, display_order, updated_at_ms
+             )
+             SELECT scope_kind, owner_id, id, parent_id, is_folder, name, enabled,
+                content, content_sha256, approved_sha256, info, button_enabled,
+                buttons_json, data_json, export_with_json, display_order, updated_at_ms
+             FROM scripts;
+             DROP TABLE scripts;
+             ALTER TABLE scripts_v7_composite RENAME TO scripts;
+             CREATE INDEX IF NOT EXISTS idx_scripts_scope_owner
+                ON scripts(scope_kind, owner_id, display_order ASC);",
+        )
+        .map_err(|e| map_sqlite_error("Rebuild scripts table with composite primary key", e))?;
+    } else if pk_cols == 0 {
+        tx.execute_batch(SCRIPTS_V7_DDL)
+            .map_err(|e| map_sqlite_error("Create missing v7 scripts schema", e))?;
+    }
+    if !has_seed_table {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS script_scope_seed_state (
+                scope_kind        TEXT NOT NULL CHECK(scope_kind IN ('global', 'preset', 'character')),
+                owner_id          TEXT NOT NULL DEFAULT '',
+                seeded_at_ms      INTEGER NOT NULL,
+                PRIMARY KEY (scope_kind, owner_id)
+            );",
+        )
+        .map_err(|e| map_sqlite_error("Create script_scope_seed_state table", e))?;
+    }
+    if has_side_effects_table && !has_pending_aux_col {
+        tx.execute(
+            "ALTER TABLE chat_output_side_effects ADD COLUMN pending_aux_json TEXT",
+            [],
+        )
+        .map_err(|e| {
+            map_sqlite_error("Add pending_aux_json column to chat_output_side_effects", e)
+        })?;
+    }
+    Ok(())
 }
 
 /// Upgrades a v4 (or earlier) database to v5 atomically inside a single transaction:
@@ -1244,4 +1489,143 @@ fn load_backup_character_store_index(backup_root: &Path) -> Result<BackupKvIndex
         }
     }
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite::{SqliteLibrary, library_db_path};
+
+    #[test]
+    fn fresh_v8_schema_creates_presets_and_world_edges_with_cascade() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open v8 library");
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read user_version", e))?;
+                assert_eq!(version, SCHEMA_VERSION);
+                assert_eq!(SCHEMA_VERSION, 8);
+
+                for (kind, name) in [
+                    ("table", "presets"),
+                    ("index", "idx_presets_type_updated"),
+                    ("table", "world_edges"),
+                    ("index", "idx_world_edges_source"),
+                    ("index", "idx_world_edges_target"),
+                ] {
+                    let exists: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2",
+                            params![kind, name],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| map_sqlite_error("inspect sqlite_master", e))?;
+                    assert!(exists.is_some(), "missing {kind} `{name}`");
+                }
+
+                // Verify world_edges foreign keys cascade on world_books deletion.
+                let now = now_epoch_ms();
+                for book in ["BookA", "BookB"] {
+                    tx.execute(
+                        "INSERT INTO world_books (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
+                         VALUES (?1, ?1, '{}', '[]', 0, 1, ?2)",
+                        params![book, now],
+                    )
+                    .map_err(|e| map_sqlite_error("insert world_book", e))?;
+                }
+                tx.execute(
+                    "INSERT INTO world_edges (source_book, source_uid, target_book, target_uid, edge_kind, weight, updated_at_ms)
+                     VALUES ('BookA', 1, 'BookB', 2, 'mentions', 1.0, ?1)",
+                    [now],
+                )
+                .map_err(|e| map_sqlite_error("insert world_edge", e))?;
+
+                tx.execute("DELETE FROM world_books WHERE name = 'BookB'", [])
+                    .map_err(|e| map_sqlite_error("delete target world_book", e))?;
+
+                let remaining_edges: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM world_edges", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("count world_edges", e))?;
+                assert_eq!(remaining_edges, 0);
+                Ok(())
+            })
+            .expect("verify fresh v8 schema");
+    }
+
+    #[test]
+    fn upgrades_v7_database_to_v8_preserving_data_and_adding_presets_and_world_edges() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = library_db_path(temp.path());
+        fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
+
+        {
+            let conn = Connection::open(&db_path).expect("open v7 seed db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1");
+            conn.execute_batch(WORLD_INFO_AND_CHAT_STATE_V5_DDL)
+                .expect("apply v5");
+            conn.execute_batch(CHAT_OUTPUT_SIDE_EFFECTS_V6_DDL)
+                .expect("apply v6");
+            conn.execute_batch(SCRIPTS_V7_DDL).expect("apply v7");
+            conn.execute_batch(
+                "INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7');
+                 INSERT INTO world_books (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
+                 VALUES ('LegacyBook', 'LegacyBook', '{}', '[]', 0, 1, 100);
+                 PRAGMA user_version = 7;",
+            )
+            .expect("seed v7 state");
+        }
+
+        let library = SqliteLibrary::open(temp.path()).expect("upgrade v7 to v8");
+        assert_eq!(
+            library.get_meta("schema_version").expect("schema_version"),
+            Some("8".to_string())
+        );
+
+        library
+            .with_tx(|tx| {
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("read upgraded user_version", e))?;
+                assert_eq!(version, 8);
+
+                // Pre-existing v7 book survived intact.
+                let book_exists: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_books WHERE name = 'LegacyBook'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("check existing book", e))?;
+                assert_eq!(book_exists, 1);
+
+                // New v8 tables accept writes and enforce constraints.
+                tx.execute(
+                    "INSERT INTO presets (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+                     VALUES ('OpenAI Settings', 'Default', '{\"name\":\"Default\"}', 'abc', 1, 200)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert preset post-upgrade", e))?;
+                tx.execute(
+                    "INSERT INTO world_edges (source_book, source_uid, target_book, target_uid, edge_kind, weight, updated_at_ms)
+                     VALUES ('LegacyBook', 1, 'LegacyBook', 2, 'related', 0.8, 200)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("insert world_edge post-upgrade", e))?;
+
+                let preset_count: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM presets", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("count presets", e))?;
+                let edge_count: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM world_edges", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_error("count world_edges", e))?;
+                assert_eq!(preset_count, 1);
+                assert_eq!(edge_count, 1);
+                Ok(())
+            })
+            .expect("verify upgraded v8 schema");
+    }
 }

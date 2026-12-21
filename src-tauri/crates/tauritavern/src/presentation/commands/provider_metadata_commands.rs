@@ -20,6 +20,7 @@ pub async fn get_openrouter_providers(
 
     app_state
         .services
+        .providers
         .provider_metadata_service
         .openrouter_providers()
         .await
@@ -35,6 +36,7 @@ pub async fn get_openrouter_model_providers(
 
     app_state
         .services
+        .providers
         .provider_metadata_service
         .openrouter_model_providers(dto)
         .await
@@ -51,6 +53,7 @@ pub async fn get_openrouter_credits(
 
     app_state
         .services
+        .providers
         .provider_metadata_service
         .openrouter_credits()
         .await
@@ -66,6 +69,7 @@ pub async fn exchange_openrouter_code(
 
     app_state
         .services
+        .providers
         .provider_metadata_service
         .exchange_openrouter_code(dto)
         .await
@@ -81,6 +85,7 @@ pub async fn get_nanogpt_model_providers(
 
     app_state
         .services
+        .providers
         .provider_metadata_service
         .nanogpt_model_providers(dto)
         .await
@@ -95,6 +100,7 @@ pub async fn get_nanogpt_credits(
 
     app_state
         .services
+        .providers
         .provider_metadata_service
         .nanogpt_credits()
         .await

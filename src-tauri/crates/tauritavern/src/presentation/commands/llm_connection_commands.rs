@@ -26,7 +26,7 @@ pub async fn llm_connection_handle(
     request: LlmConnectionRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let service = &app_state.services.llm_connection_service;
+    let service = &app_state.services.providers.llm_connection_service;
     match request {
         LlmConnectionRequest::List => {
             let connections = run_command(
@@ -50,7 +50,12 @@ pub async fn llm_connection_handle(
             run_json_command(
                 "llm_connection_handle:save",
                 "Failed to save LLM connection",
-                service.save_connection(dto.connection),
+                async {
+                    service
+                        .save_connection_with_secret(dto.connection, dto.create_only, dto.secret)
+                        .await
+                        .map(|_| ())
+                },
             )
             .await
         }

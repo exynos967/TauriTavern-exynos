@@ -5,6 +5,7 @@ use tt_contracts::extension_tools::{
     ExtensionToolDefinition, ExtensionToolEvent, ResolveExtensionToolCallDto,
     SetExtensionToolEnabledDto,
 };
+use tt_domain::models::tool::ToolId;
 
 use crate::infrastructure::agent_extension_tools::AgentExtensionTools;
 use crate::presentation::errors::CommandError;
@@ -37,4 +38,14 @@ pub(crate) fn resolve_agent_extension_tool_call(
     tools: State<'_, Arc<AgentExtensionTools>>,
 ) -> bool {
     tools.resolve(webview.label(), &dto.request_id, dto.result)
+}
+
+#[tauri::command]
+pub(crate) fn unregister_agent_extension_tool(
+    tool_id: String,
+    webview: Webview,
+    tools: State<'_, Arc<AgentExtensionTools>>,
+) -> Result<bool, CommandError> {
+    let parsed = ToolId::parse(tool_id)?;
+    Ok(tools.unregister(webview.label(), &parsed)?)
 }

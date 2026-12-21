@@ -19,6 +19,7 @@ pub async fn search_searxng(
 
     let request = app_state
         .services
+        .providers
         .searxng_search_service
         .prepare_request(dto)
         .map_err(map_command_error("SearXNG search request is invalid"))?;
@@ -26,12 +27,13 @@ pub async fn search_searxng(
         Some(&request.base_url),
         &locale,
         &window,
-        &app_state.services.user_endpoint_access_service,
+        &app_state.services.platform.user_endpoint_access_service,
     )
     .await?;
 
     app_state
         .services
+        .providers
         .searxng_search_service
         .search(request)
         .await

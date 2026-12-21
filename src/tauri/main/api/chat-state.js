@@ -24,6 +24,7 @@ export function createChatStateApi(context) {
         getState: (workspaceKey, stateId) => request('get_state', { workspaceKey, stateId }),
         commitState: (options) => request('commit_state', options),
         pruneUnreachableStates: (options) => request('prune_unreachable_states', options),
+        prunePersistedChatStates: (options) => request('prune_persisted_chat_states', options),
         getGlobalVariables: () => request('get_global_variables'),
         setGlobalVariables: (variables) => request('set_global_variables', { variables }),
         resolveWorkspaceKey,

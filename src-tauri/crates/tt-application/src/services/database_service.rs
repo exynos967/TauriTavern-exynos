@@ -7,7 +7,7 @@ use tt_ports::database::{DatabaseBackend, DatabaseMaintenanceGuard, PrimaryStora
 
 pub struct DatabaseService {
     backend: Arc<dyn DatabaseBackend>,
-    primary_storage: Option<Arc<dyn PrimaryStorageMaintenance>>,
+    primary_storages: Vec<Arc<dyn PrimaryStorageMaintenance>>,
     maintenance: Arc<RwLock<()>>,
 }
 
@@ -15,7 +15,7 @@ impl DatabaseService {
     pub fn new(backend: Arc<dyn DatabaseBackend>) -> Self {
         Self {
             backend,
-            primary_storage: None,
+            primary_storages: Vec::new(),
             maintenance: Arc::new(RwLock::new(())),
         }
     }
@@ -26,9 +26,14 @@ impl DatabaseService {
     ) -> Self {
         Self {
             backend,
-            primary_storage: Some(primary_storage),
+            primary_storages: vec![primary_storage],
             maintenance: Arc::new(RwLock::new(())),
         }
+    }
+
+    pub fn with_maintenance_hook(mut self, hook: Arc<dyn PrimaryStorageMaintenance>) -> Self {
+        self.primary_storages.push(hook);
+        self
     }
 
     pub async fn execute(&self, request: DatabaseRequest) -> Result<DatabaseResponse, DomainError> {
@@ -49,7 +54,7 @@ impl DatabaseService {
         &self,
         importing: bool,
     ) -> Result<DatabaseMaintenanceGuard, DomainError> {
-        let mut guards = Vec::with_capacity(2);
+        let mut guards = Vec::with_capacity(1 + self.primary_storages.len());
         guards.push(self.maintenance.clone().write_owned().await);
         let request = if importing {
             DatabaseRequest::CloseAll
@@ -57,7 +62,7 @@ impl DatabaseService {
             DatabaseRequest::FlushAll
         };
         self.backend.execute(request).await?;
-        if let Some(primary) = &self.primary_storage {
+        for primary in &self.primary_storages {
             guards.push(primary.prepare_maintenance(importing, false).await?);
         }
         Ok(DatabaseMaintenanceGuard::new(guards))
@@ -68,7 +73,7 @@ impl DatabaseService {
 impl tt_ports::database::DatabaseFileAccess for DatabaseService {
     async fn prepare_sync(&self, receiving: bool) -> Result<DatabaseMaintenanceGuard, DomainError> {
         // Concurrent transfers in opposite directions must not wait on each other's lock.
-        let mut guards = Vec::with_capacity(2);
+        let mut guards = Vec::with_capacity(1 + self.primary_storages.len());
         let guard = self.maintenance.clone().try_write_owned().map_err(|_| {
             DomainError::InvalidData(
                 "Database is busy; retry synchronization when the current operation finishes"
@@ -83,8 +88,8 @@ impl tt_ports::database::DatabaseFileAccess for DatabaseService {
                 DatabaseRequest::FlushAll
             })
             .await?;
-        if let Some(primary) = &self.primary_storage {
-            guards.push(primary.prepare_maintenance(receiving, true).await?);
+        for primary in &self.primary_storages {
+            guards.push(primary.prepare_sync_maintenance(receiving).await?);
         }
         Ok(DatabaseMaintenanceGuard::new(guards))
     }

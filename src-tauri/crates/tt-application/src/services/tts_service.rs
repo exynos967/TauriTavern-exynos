@@ -11,9 +11,8 @@ use tt_domain::models::secret::SecretKeys;
 use tt_ports::repositories::secret_repository::SecretRepository;
 use tt_ports::repositories::tts_repository::{
     AzureTtsRequest, ElectronHubTtsRequest, ElevenLabsTtsRequest, ElevenLabsVoiceFile,
-    GoogleGeminiTtsRequest, GoogleTranslateTtsRequest, GrokOutputFormat, MinimaxGenerateRequest,
-    OpenAiTtsRequest, PollinationsTtsRequest, TtsRepository, TtsRequest, TtsRouteResponse,
-    VolcengineTtsRequest,
+    GoogleGeminiTtsRequest, GrokOutputFormat, MinimaxGenerateRequest, OpenAiTtsRequest,
+    TtsRepository, TtsRequest, TtsRouteResponse, VolcengineTtsRequest,
 };
 use url::Url;
 
@@ -142,14 +141,12 @@ impl TtsService {
                     "No Azure TTS voice provided",
                 )?,
             }),
-            "google/list-voices" => {
-                TtsRequest::GoogleTranslate(GoogleTranslateTtsRequest::ListVoices)
-            }
-            "google/generate-voice" => {
-                TtsRequest::GoogleTranslate(GoogleTranslateTtsRequest::Generate {
-                    text: require_text(string_list(&body, "text"), 400, "No text provided")?,
-                    voice: string_or_default(&body, "voice", "en"),
-                })
+            "google/list-voices" | "google/generate-voice" => {
+                return Err(ApplicationError::ValidationError(
+                    "Google Translate scraper TTS backend has been retired; use official TTS APIs (OpenAI, Gemini, ElevenLabs, Azure, MiniMax, Volcengine, Grok)."
+                        .to_string(),
+                )
+                .into());
             }
             "google/list-native-voices" => {
                 TtsRequest::GoogleGemini(GoogleGeminiTtsRequest::ListVoices)
@@ -192,17 +189,13 @@ impl TtsService {
                     api_key,
                 })
             }
-            "novelai/generate-voice" => TtsRequest::NovelAiGenerate {
-                api_key: self
-                    .require_secret(SecretKeys::NOVEL, 400, "NovelAI access token is required")
-                    .await?,
-                text: require_text(optional_content(&body, "text"), 400, "No text provided")?,
-                voice: require_text(
-                    optional_string(&body, "voice"),
-                    400,
-                    "No NovelAI voice provided",
-                )?,
-            },
+            "novelai/generate-voice" => {
+                return Err(ApplicationError::ValidationError(
+                    "NovelAI TTS backend has been retired; use official TTS APIs (OpenAI, Gemini, ElevenLabs, Azure, MiniMax, Volcengine, Grok)."
+                        .to_string(),
+                )
+                .into());
+            }
             "openai/generate-voice" => TtsRequest::OpenAi(OpenAiTtsRequest::Generate {
                 api_key: self
                     .require_secret(SecretKeys::OPENAI, 400, "OpenAI API key is required")
@@ -259,24 +252,12 @@ impl TtsService {
                 voice: string_or_default(&body, "voice", "af_heart"),
                 speed: finite_f64_or_default(&body, "speed", 1.0).unwrap_or(1.0),
             },
-            "speech/pollinations/voices" => {
-                TtsRequest::Pollinations(PollinationsTtsRequest::Voices {
-                    model: string_or_default(&body, "model", "openai-audio"),
-                })
-            }
-            "speech/pollinations/generate" => {
-                TtsRequest::Pollinations(PollinationsTtsRequest::Generate {
-                    api_key: self
-                        .require_secret(
-                            SecretKeys::POLLINATIONS,
-                            400,
-                            "Pollinations API key is required",
-                        )
-                        .await?,
-                    text: optional_content(&body, "text").unwrap_or_default(),
-                    model: string_or_default(&body, "model", "openai-audio"),
-                    voice: string_or_default(&body, "voice", "alloy"),
-                })
+            "speech/pollinations/voices" | "speech/pollinations/generate" => {
+                return Err(ApplicationError::ValidationError(
+                    "Pollinations TTS backend has been retired; use official TTS APIs (OpenAI, Gemini, ElevenLabs, Azure, MiniMax, Volcengine, Grok)."
+                        .to_string(),
+                )
+                .into());
             }
             "volcengine/generate-voice" => {
                 let app_id = self
@@ -525,24 +506,6 @@ fn integer_or_default(body: &Value, key: &str, default: i64) -> i64 {
                 .map(|number| number.trunc() as i64)
         })
         .unwrap_or(default)
-}
-
-fn string_list(body: &Value, key: &str) -> Option<Vec<String>> {
-    let value = body.as_object()?.get(key)?;
-    let values = match value {
-        Value::String(value) if !value.is_empty() => vec![value.clone()],
-        Value::Array(values) => values
-            .iter()
-            .map(Value::as_str)
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => return None,
-    };
-
-    (!values.is_empty()).then_some(values)
 }
 
 fn elevenlabs_voice_files(body: &Value) -> Result<Vec<ElevenLabsVoiceFile>, TtsRouteResponse> {

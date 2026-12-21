@@ -1130,3 +1130,222 @@ async fn sync_job_coordinator_reconcile_preserves_retained_legacy_unverified_fil
     check_b(&restarted_b);
     drop(server_handle);
 }
+
+#[tokio::test]
+async fn tt_sync_zero_fork_extensions_store_syncs_tavern_helper_scripts_and_mcp_servers() {
+    use tt_domain::models::script::compute_script_sha256;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let server_root = temp.path().join("tt-server");
+    let device_a_root = temp.path().join("device-a");
+    let device_b_root = temp.path().join("device-b");
+    std::fs::create_dir_all(server_root.join("default-user")).unwrap();
+    std::fs::create_dir_all(device_a_root.join("default-user")).unwrap();
+    std::fs::create_dir_all(device_b_root.join("default-user")).unwrap();
+
+    let events: Arc<dyn SyncHostEvents> = Arc::new(NoopSyncHostEvents);
+    let lib_a = SqliteLibrary::open(&device_a_root).expect("open A");
+    let lib_b = SqliteLibrary::open(&device_b_root).expect("open B");
+
+    let script_code = "eventOn('message_sent', () => {});";
+    let script_sha = compute_script_sha256(script_code);
+    lib_a
+        .with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO scripts (
+                    scope_kind, owner_id, id, parent_id, is_folder, name, enabled,
+                    content, content_sha256, approved_sha256, info, button_enabled,
+                    buttons_json, data_json, export_with_json, display_order, updated_at_ms
+                 ) VALUES
+                    ('global', '', 'th-global', NULL, 0, 'Global Helper', 1, ?1, ?2, ?2, 'desc', 1, '[]', '{\"flag\":true}', '{\"data\":true,\"button\":true}', 0, 5000),
+                    ('character', 'Seraphina', 'th-char', NULL, 0, 'Char Helper', 1, ?1, ?2, ?2, '', 1, '[{\"name\":\"Act\",\"visible\":true}]', '{}', '{\"data\":true,\"button\":true}', 0, 5100)",
+                params![script_code, script_sha],
+            )
+            .map_err(|e| map_sqlite_error("seed scripts on A", e))?;
+            tx.execute(
+                "INSERT INTO mcp_servers (id, raw_json, catalog_json, updated_at_ms)
+                 VALUES ('mcp-prod', '{\"id\":\"mcp-prod\",\"name\":\"Prod MCP\"}', '{\"tools\":[\"fetch\"]}', 5200)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed mcp on A", e))?;
+            tx.execute(
+                "INSERT INTO extension_kv (namespace, table_name, entry_key, raw_json, updated_at_ms)
+                 VALUES ('demo_ext', 'state', 'k1', '{\"hello\":\"world\"}', 5300)",
+                [],
+            )
+            .map_err(|e| map_sqlite_error("seed ext_kv on A", e))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let (exec_a, _, tt_a) = make_executor(&device_a_root, Arc::clone(&lib_a), events.clone());
+    let (exec_b, _, tt_b) = make_executor(&device_b_root, Arc::clone(&lib_b), events.clone());
+    let id_a = tt_a.store.load_or_create_identity().await.expect("id A");
+    let id_b = tt_b.store.load_or_create_identity().await.expect("id B");
+
+    let server_store = LanPeerStore::new(server_root.join("default-user"), HostPlatform::Windows);
+    let server_id = server_store
+        .load_or_create_identity()
+        .await
+        .expect("server id");
+    for (dev_id, seed, name) in [
+        (&id_a.device_id, &id_a.ed25519_seed, "Device A"),
+        (&id_b.device_id, &id_b.ed25519_seed, "Device B"),
+    ] {
+        let pubkey = URL_SAFE_NO_PAD
+            .decode(ttsync_core::crypto::device_pubkey_b64url(seed).unwrap())
+            .unwrap();
+        server_store
+            .upsert_paired_device(LanSyncPairedDevice {
+                platform: None,
+                grant: PeerGrant {
+                    device_id: dev_id.clone(),
+                    device_name: name.to_string(),
+                    public_key: pubkey,
+                    permissions: Permissions {
+                        read: true,
+                        write: true,
+                        mirror_delete: true,
+                    },
+                    paired_at_ms: 1,
+                    last_sync_ms: None,
+                },
+                base_url: "https://127.0.0.1:1".to_string(),
+                spki_sha256: "client".to_string(),
+            })
+            .await
+            .unwrap();
+    }
+
+    // Unmodified disk-backed TT-Sync v2.6.0 server (no projection, upstream dataset policy).
+    let server_handle = spawn_lan_sync_server_with_projection(
+        "127.0.0.1:0".parse().unwrap(),
+        server_root.clone(),
+        server_store,
+        Arc::new(NoopLanInbound),
+        events,
+        Arc::new(SqliteTestDatabaseAccess { library: None }),
+        None,
+    )
+    .await
+    .expect("spawn unmodified TT-Sync server");
+
+    let paired_server = TtSyncPairedServer {
+        server_device_id: server_id.device_id.clone(),
+        server_device_name: "Upstream TT-Sync 2.6.0".to_string(),
+        base_url: format!("https://127.0.0.1:{}", server_handle.addr.port()),
+        spki_sha256: server_handle.spki_sha256.clone(),
+        permissions: Permissions {
+            read: true,
+            write: true,
+            mirror_delete: true,
+        },
+        paired_at_ms: 1,
+        last_sync_ms: None,
+    };
+    tt_a.upsert_paired_server(paired_server.clone())
+        .await
+        .unwrap();
+    tt_b.upsert_paired_server(paired_server).await.unwrap();
+
+    // Standard upstream `extensions.store` dataset (enabled in `tauritavern.default`).
+    let selection =
+        DatasetSelection::new(DATASET_POLICY_VERSION, vec!["extensions.store".to_string()]);
+    exec_a
+        .execute(SyncJob {
+            id: "push-ext-store".to_string(),
+            endpoint: SyncEndpointRef::RemoteServer {
+                server_device_id: server_id.device_id.clone(),
+            },
+            intent: SyncIntent::ReplicateLocalToRemote,
+            execution: SyncExecutionKind::DirectPush,
+            origin: SyncOrigin::Manual,
+            policy: ResolvedSyncPolicy::Transfer {
+                mode: SyncMode::Incremental,
+                options: SyncOperationOptions {
+                    selection: selection.clone(),
+                    overwrite_policy: OverwritePolicy::Exact,
+                    require_bundle_zstd: true,
+                },
+            },
+        })
+        .await
+        .expect("push extensions.store from A to unmodified TT-Sync server");
+
+    exec_b
+        .execute(SyncJob {
+            id: "pull-ext-store".to_string(),
+            endpoint: SyncEndpointRef::RemoteServer {
+                server_device_id: server_id.device_id,
+            },
+            intent: SyncIntent::PullToLocal,
+            execution: SyncExecutionKind::Pull,
+            origin: SyncOrigin::Manual,
+            policy: ResolvedSyncPolicy::Transfer {
+                mode: SyncMode::Incremental,
+                options: SyncOperationOptions {
+                    selection,
+                    overwrite_policy: OverwritePolicy::Exact,
+                    require_bundle_zstd: true,
+                },
+            },
+        })
+        .await
+        .expect("pull extensions.store from unmodified TT-Sync server to B");
+
+    // Verify scripts (with device-local approved_sha256 stripped), MCP server+catalog, and extension_kv all arrived on B.
+    lib_b
+        .with_read(|conn| {
+            let scripts: Vec<(String, String, String, Option<String>)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT scope_kind, owner_id, id, approved_sha256
+                         FROM scripts ORDER BY scope_kind ASC, owner_id ASC, id ASC",
+                    )
+                    .map_err(|e| map_sqlite_error("prepare B scripts", e))?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map_err(|e| map_sqlite_error("query B scripts", e))?
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| map_sqlite_error("collect B scripts", e))?
+            };
+            assert_eq!(
+                scripts,
+                vec![
+                    (
+                        "character".to_string(),
+                        "Seraphina".to_string(),
+                        "th-char".to_string(),
+                        None,
+                    ),
+                    (
+                        "global".to_string(),
+                        "".to_string(),
+                        "th-global".to_string(),
+                        None,
+                    ),
+                ]
+            );
+            let mcp: (String, Option<String>) = conn
+                .query_row(
+                    "SELECT raw_json, catalog_json FROM mcp_servers WHERE id = 'mcp-prod'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| map_sqlite_error("read B mcp", e))?;
+            assert!(mcp.0.contains("Prod MCP"));
+            assert_eq!(mcp.1.as_deref(), Some(r#"{"tools":["fetch"]}"#));
+
+            let ext_kv: String = conn
+                .query_row(
+                    "SELECT raw_json FROM extension_kv WHERE namespace = 'demo_ext' AND table_name = 'state' AND entry_key = 'k1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_error("read B ext_kv", e))?;
+            assert_eq!(ext_kv, r#"{"hello":"world"}"#);
+            Ok(())
+        })
+        .unwrap();
+
+    drop(server_handle);
+}

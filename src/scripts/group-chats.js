@@ -70,6 +70,9 @@ import {
     enqueueChatSave,
     runChatSave,
     persistedChatMetadata,
+    freezeChatMessagesSnapshot,
+    captureVariableProjectionCommitContext,
+    applyCommittedVariableProjection,
     deactivateSendButtons,
     activateSendButtons,
     eventSource,
@@ -709,45 +712,84 @@ function resetSelectedGroup() {
  * @returns {Promise<void>} A promise that resolves when the group chat has been saved.
  */
 async function saveGroupChat(groupId, shouldSaveGroup, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION) {
-    return enqueueChatSave(() => saveGroupChatUnsafe(groupId, shouldSaveGroup, force, commitReason));
+    const group = groups.find(x => x.id == groupId);
+    const chatId = group?.chat_id ?? null;
+    const chatRef = chatId ? { kind: 'group', chatId } : null;
+    const commitContext = captureVariableProjectionCommitContext(chat);
+    const snapshotPayload = chatId
+        ? [{ chat_metadata: structuredClone(persistedChatMetadata()), user_name: 'unused', character_name: 'unused' }, ...freezeChatMessagesSnapshot(chat)]
+        : null;
+    return enqueueChatSave(
+        () => saveGroupChatUnsafe(groupId, shouldSaveGroup, force, commitReason, { chatId, payload: snapshotPayload, commitContext }),
+        { scope: 'full', chatRef },
+    );
 }
 
 export function saveGroupMetadata(groupId) {
-    return enqueueChatSave(() => runChatSave({
-        title: t`Group Chat could not be saved`,
-        save: () => saveGroupChatMetadata({
-            id: groups.find(x => x.id == groupId).chat_id,
-            chatMetadata: persistedChatMetadata(),
-        }),
-        recover: () => saveGroupChatUnsafe(groupId, true, true),
-    }));
+    const commitContext = captureVariableProjectionCommitContext(chat);
+    const group = groups.find(x => x.id == groupId);
+    const chatId = group?.chat_id ?? null;
+    const chatRef = chatId ? { kind: 'group', chatId } : commitContext.chatRef;
+    const metadataSnapshot = structuredClone(persistedChatMetadata());
+    const fallbackPayload = chatId
+        ? [{ chat_metadata: metadataSnapshot, user_name: 'unused', character_name: 'unused' }, ...freezeChatMessagesSnapshot(chat)]
+        : null;
+    return enqueueChatSave(async () => {
+        if (!chatId) {
+            console.warn('Group not found for metadata save', groupId);
+            return;
+        }
+        const projection = await runChatSave({
+            title: t`Group Chat could not be saved`,
+            save: () => saveGroupChatMetadata({
+                id: chatId,
+                chatMetadata: metadataSnapshot,
+            }),
+            recover: () => saveGroupChatUnsafe(groupId, true, true, CHAT_COMMIT_REASON.MUTATION, {
+                chatId,
+                payload: fallbackPayload,
+                commitContext,
+            }),
+        });
+        applyCommittedVariableProjection(projection, commitContext);
+        return projection;
+    }, { scope: 'metadata', chatRef });
 }
 
-async function saveGroupChatUnsafe(groupId, shouldSaveGroup, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION) {
+async function saveGroupChatUnsafe(groupId, shouldSaveGroup, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION, pinned = null) {
+    const hasPinned = pinned !== null && pinned !== undefined;
     const group = groups.find(x => x.id == groupId);
-    if (!group) {
+    const chatId = hasPinned ? pinned.chatId : group?.chat_id;
+    if (!chatId) {
         console.warn('Group not found', groupId);
         return;
     }
-    const chatId = group.chat_id;
-    group.date_last_chat = Date.now();
-    /** @type {ChatHeader} */
-    const chatHeader = {
-        chat_metadata: persistedChatMetadata(),
-        user_name: 'unused',
-        character_name: 'unused',
-    };
-    await runChatSave({
+    if (group) {
+        group.date_last_chat = Date.now();
+    }
+    const commitContext = hasPinned ? pinned.commitContext : captureVariableProjectionCommitContext(chat);
+    const payload = hasPinned ? pinned.payload : [
+        {
+            chat_metadata: structuredClone(persistedChatMetadata()),
+            user_name: 'unused',
+            character_name: 'unused',
+        },
+        ...freezeChatMessagesSnapshot(chat),
+    ];
+    const projection = await runChatSave({
         title: t`Group Chat could not be saved`,
         save: async () => {
-            await saveGroupChatPayload({ id: chatId, payload: [chatHeader, ...chat], force, commitReason });
-            if (shouldSaveGroup) {
+            const committed = await saveGroupChatPayload({ id: chatId, payload, force, commitReason });
+            if (shouldSaveGroup && group) {
                 await editGroup(groupId, false, false);
             }
+            return committed;
         },
         // A forced save skips the integrity check, so nothing is left to recover.
-        recover: force ? undefined : () => saveGroupChatUnsafe(groupId, shouldSaveGroup, true, commitReason),
+        recover: force ? undefined : () => saveGroupChatUnsafe(groupId, shouldSaveGroup, true, commitReason, { chatId, payload, commitContext }),
     });
+    applyCommittedVariableProjection(projection, commitContext);
+    return projection;
 }
 
 /**
@@ -1151,7 +1193,15 @@ async function generateGroupWrapper(byAutoMode, type = null, params = {}) {
 
             if (messageChunk) {
                 while (shouldAutoContinue(messageChunk, type === 'impersonate')) {
-                    textResult = await Generate('continue', { automatic_trigger: byAutoMode, ...(params || {}) });
+                    const continueTarget = textResult?.targetMessage ?? null;
+                    if (type !== 'impersonate' && (!continueTarget || chat.indexOf(continueTarget) !== chat.length - 1)) {
+                        break;
+                    }
+                    textResult = await Generate('continue', {
+                        automatic_trigger: byAutoMode,
+                        ...(params || {}),
+                        targetMessage: continueTarget ?? undefined,
+                    });
                     messageChunk = textResult?.messageChunk;
                 }
             }
@@ -2186,12 +2236,39 @@ function filterGroupMemberList() {
     groupMembersFilter.setFilterData(FILTER_TYPES.SEARCH, searchValue);
 }
 
+function parseGroupEnumNumber(value, allowedValues, fallback) {
+    if (value === undefined || value === null || String(value).trim() === '') {
+        return fallback;
+    }
+    const parsed = Number(value);
+    return Number.isInteger(parsed) && allowedValues.includes(parsed) ? parsed : fallback;
+}
+
+function parseGroupDelaySeconds(value, fallback) {
+    if (value === undefined || value === null || String(value).trim() === '') {
+        return fallback;
+    }
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 999) {
+        return fallback;
+    }
+    return parsed;
+}
+
 async function createGroup() {
-    let name = $('#rm_group_chat_name').val().toString();
+    let name = String($('#rm_group_chat_name').val() ?? '');
     let allowSelfResponses = !!$('#rm_group_allow_self_responses').prop('checked');
-    let activationStrategy = Number($('#rm_group_activation_strategy').find(':selected').val()) ?? group_activation_strategy.NATURAL;
-    let generationMode = Number($('#rm_group_generation_mode').find(':selected').val()) ?? group_generation_mode.SWAP;
-    let autoModeDelay = Number($('#rm_group_automode_delay').val()) ?? DEFAULT_AUTO_MODE_DELAY;
+    let activationStrategy = parseGroupEnumNumber(
+        $('#rm_group_activation_strategy').find(':selected').val(),
+        Object.values(group_activation_strategy),
+        group_activation_strategy.NATURAL,
+    );
+    let generationMode = parseGroupEnumNumber(
+        $('#rm_group_generation_mode').find(':selected').val(),
+        Object.values(group_generation_mode),
+        group_generation_mode.SWAP,
+    );
+    let autoModeDelay = parseGroupDelaySeconds($('#rm_group_automode_delay').val(), DEFAULT_AUTO_MODE_DELAY);
     const members = newGroupMembers;
     const memberNames = characters.filter(x => members.includes(x.avatar)).map(x => x.name).join(', ');
 

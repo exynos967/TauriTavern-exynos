@@ -62,11 +62,11 @@ export async function loadCharacterChatPayload({ characterName, avatarUrl, fileN
 }
 
 export async function saveCharacterChatPayload({ characterName, avatarUrl, fileName, payload, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION }) {
-    await commitChatPayload({ target: characterTarget({ characterName, avatarUrl, fileName }), payload, force, commitReason });
+    return await commitChatPayload({ target: characterTarget({ characterName, avatarUrl, fileName }), payload, force, commitReason });
 }
 
 export async function saveCharacterChatMetadata({ characterName, avatarUrl, fileName, chatMetadata }) {
-    await commitChatMetadata({ target: characterTarget({ characterName, avatarUrl, fileName }), chatMetadata });
+    return await commitChatMetadata({ target: characterTarget({ characterName, avatarUrl, fileName }), chatMetadata });
 }
 
 export async function loadGroupChatPayload({ id, allowNotFound = false, coldSwipes = false }) {
@@ -75,9 +75,9 @@ export async function loadGroupChatPayload({ id, allowNotFound = false, coldSwip
 }
 
 export async function saveGroupChatPayload({ id, payload, force = false, commitReason = CHAT_COMMIT_REASON.MUTATION }) {
-    await commitChatPayload({ target: groupTarget(id), payload, force, commitReason });
+    return await commitChatPayload({ target: groupTarget(id), payload, force, commitReason });
 }
 
 export async function saveGroupChatMetadata({ id, chatMetadata }) {
-    await commitChatMetadata({ target: groupTarget(id), chatMetadata });
+    return await commitChatMetadata({ target: groupTarget(id), chatMetadata });
 }

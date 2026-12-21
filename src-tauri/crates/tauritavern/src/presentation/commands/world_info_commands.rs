@@ -7,7 +7,9 @@ use tauri::{AppHandle, State};
 
 use crate::app::AppState;
 use crate::infrastructure::staging::validate_staged_path;
-use crate::presentation::commands::chunk_body::{chunk_bytes_from_request, commit_headers};
+use crate::presentation::commands::chunked_commit::{
+    abort_commit, append_commit_chunk, finish_commit,
+};
 use crate::presentation::commands::helpers::{
     log_command, map_command_error, run_json_command, to_json_value,
 };
@@ -28,6 +30,7 @@ pub async fn list_world_info(
 ) -> Result<tauri::ipc::Response, CommandError> {
     let result = app_state
         .services
+        .library
         .world_info_service
         .list_world_info()
         .await
@@ -44,6 +47,7 @@ pub async fn get_world_info(
 
     let result = app_state
         .services
+        .library
         .world_info_service
         .get_world_info(&dto.name)
         .await
@@ -63,6 +67,7 @@ pub async fn normalize_world_info_name(
 
     let name = app_state
         .services
+        .library
         .world_info_service
         .normalize_world_info_name(&dto.name, dto.import_filename)
         .map_err(map_command_error("Failed to normalize world info name"))?;
@@ -76,6 +81,7 @@ pub async fn begin_world_info_commit(
 ) -> Result<CommitBegin, CommandError> {
     app_state
         .services
+        .library
         .world_info_service
         .begin_commit()
         .await
@@ -87,14 +93,7 @@ pub async fn append_world_info_commit_chunk(
     request: tauri::ipc::Request<'_>,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<u64, CommandError> {
-    let (session_id, offset) = commit_headers(&request)?;
-    let bytes = chunk_bytes_from_request(&request)?;
-    app_state
-        .services
-        .world_info_service
-        .append_commit(session_id, offset, &bytes)
-        .await
-        .map_err(Into::into)
+    append_commit_chunk(&*app_state.services.library.world_info_service, request).await
 }
 
 #[tauri::command]
@@ -103,12 +102,13 @@ pub async fn finish_world_info_commit(
     expected_size: u64,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<(), CommandError> {
-    app_state
-        .services
-        .world_info_service
-        .finish_commit(&session_id, expected_size)
-        .await
-        .map_err(Into::into)
+    finish_commit(
+        &*app_state.services.library.world_info_service,
+        &session_id,
+        expected_size,
+        (),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -116,12 +116,7 @@ pub async fn abort_world_info_commit(
     session_id: String,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<(), CommandError> {
-    app_state
-        .services
-        .world_info_service
-        .abort_commit(&session_id)
-        .await
-        .map_err(Into::into)
+    abort_commit(&*app_state.services.library.world_info_service, &session_id).await
 }
 
 #[tauri::command]
@@ -133,6 +128,7 @@ pub async fn delete_world_info(
 
     app_state
         .services
+        .library
         .world_info_service
         .delete_world_info(&dto.name)
         .await
@@ -155,6 +151,7 @@ pub async fn import_world_info(
 
     let name = app_state
         .services
+        .library
         .world_info_service
         .import_world_info(&dto.file_path, &dto.original_filename, dto.converted_data)
         .await
@@ -250,7 +247,7 @@ pub async fn world_info_engine_handle(
     request: WorldInfoEngineRequest,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Value, CommandError> {
-    let engine = &app_state.services.world_info_engine_service;
+    let engine = &app_state.services.runtime.world_info_engine_service;
     match request {
         WorldInfoEngineRequest::ListBooks => {
             log_command("world_info_engine_handle:list_books");
@@ -407,6 +404,7 @@ pub async fn export_world_info_png(
     log_command(format!("export_world_info_png, name: {name}"));
     let bytes = app_state
         .services
+        .runtime
         .world_info_engine_service
         .export_world_info_png(&name, None)
         .await

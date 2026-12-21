@@ -21,10 +21,7 @@ import { commandErrorResponse } from '../../scripts/util/command-error-utils.js'
 import { isAbortError } from './kernel/abort-error.js';
 import { installMainApiOptionParking } from './adapters/st/host-availability.js';
 import { confirmImageDownload } from './adapters/st/image-download-popup.js';
-import {
-    installDesktopFullscreenShortcut,
-    leaveDesktopFullscreenForShutdown,
-} from './adapters/window/desktop-fullscreen-shortcut.js';
+import { installDesktopFullscreenShortcut, leaveDesktopFullscreenForShutdown } from './adapters/window/desktop-fullscreen-shortcut.js';
 import { installChatApi } from './api/chat.js';
 import { installChatSurfaceApi } from './api/chat-surface.js';
 import { installCharacterCardsApi } from './api/character-cards.js';
@@ -39,23 +36,15 @@ import { installSkillApi } from './api/skill.js';
 import { installTavernHelperApi } from './api/tavern-helper.js';
 import { installWorldInfoApi } from './api/world-info.js';
 import { initializeTauriIntegration } from './bootstrap/initialize-tauri-integration.js';
-import {
-    getMethod,
-    getMethodHint,
-    jsonResponse,
-    ownedJsonResponse,
-    readRequestBody,
-    textResponse,
-    toUrl,
-} from './http-utils.js';
+import { getMethod, getMethodHint, jsonResponse, ownedJsonResponse, readRequestBody, textResponse, toUrl } from './http-utils.js';
 import { registerRoutes } from './routes/index.js';
-import {
-    installFrontendLogCapture,
-    observeFrontendLogIframe,
-    setFrontendLogBackendForwardingEnabled,
-} from './services/dev-logging/frontend-log-capture.js';
+import { installFrontendLogCapture, observeFrontendLogIframe, setFrontendLogBackendForwardingEnabled } from './services/dev-logging/frontend-log-capture.js';
 import { registerLifecycleFlushHandler } from './services/lifecycle/lifecycle-flush-service.js';
 import { subscribeDocumentObserver } from './services/dom-observer/document-observer-hub.js';
+import { advanceSettingsRevisionAfterNativeGlobalWrite } from '../../scripts/tauri/setting/settings-persistence.js';
+import { createScopedScriptRuntime, sanitizeEventArg } from './services/tavern-helper/scoped-script-runtime.js';
+import { buildScopedRuntimeContextAndFallback } from './services/tavern-helper/scoped-script-utils.js';
+import { refreshScopedRuntimeWithSnapshot, syncScopedRuntimeWithSnapshot } from './services/tavern-helper/mirror-validation.js';
 import { runScheduledWebStorageCleanup } from './services/web-storage/web-storage.js';
 let bootstrapped = false;
 const HOST_ABI_VERSION = 2;
@@ -268,10 +257,13 @@ export function bootstrapTauriMain() {
     installNativeShareBridge();
 
     const context = createTauriMainContext({ invoke });
-    const { api } = installHostAbi(context);
+    const hostAbi = installHostAbi(context);
+    const { api } = hostAbi;
     installLayoutApi(api, context); installChatApi(api, context); installChatSurfaceApi(api); installCharacterCardsApi(api, context);
     installAgentApi(api, context);
     installLlmConnectionsApi(api, context); installMcpApi(api, context); installSkillApi(api, context); installDevApi(api, context); installExtensionStoreApi(api, context); installDbApi(api, context); installWorldInfoApi(api, context); installTavernHelperApi(api, context);
+    window.__tauritavernTavernHelper = api.tavernHelper;
+    installTavernHelperHostRuntime(hostAbi, api);
     installMainApiOptionParking();
     if (perfEnabled) {
         perfReadyPromise = import('./perf/perf-hud.js')
@@ -421,4 +413,65 @@ export function bootstrapTauriMain() {
             })
             .catch(() => {});
     }
+}
+
+const FORWARDED_TAVERN_EVENTS = [
+    event_types.MESSAGE_RECEIVED, event_types.MESSAGE_SENT, event_types.MESSAGE_EDITED, event_types.MESSAGE_DELETED,
+    event_types.MESSAGE_SWIPED, event_types.MESSAGE_UPDATED, event_types.CHAT_CHANGED, event_types.GENERATION_STARTED,
+    event_types.GENERATION_AFTER_COMMANDS, event_types.GENERATION_STOPPED, event_types.GENERATION_ENDED,
+    event_types.CHARACTER_EDITED, event_types.CHARACTER_DELETED, event_types.OAI_PRESET_CHANGED_AFTER,
+    event_types.WORLDINFO_UPDATED, event_types.WORLDINFO_SETTINGS_UPDATED,
+];
+
+function installTavernHelperHostRuntime(hostAbi, api) {
+    const bridge = api.tavernHelper;
+    if (!bridge) return;
+    bridge.setSettingsRevisionSyncHandler?.((transition, reconciledGlobals = null) => {
+        const p = window.__tauritavernSettingsPersistence;
+        if (typeof p?.reconcileNativeSettingsWrite === 'function') return p.reconcileNativeSettingsWrite(transition, reconciledGlobals);
+        return (p?.advanceSettingsRevisionAfterNativeGlobalWrite ?? advanceSettingsRevisionAfterNativeGlobalWrite)(transition, reconciledGlobals);
+    });
+    for (const evt of FORWARDED_TAVERN_EVENTS) eventSource.on(evt, (...args) => window.__tauritavernTavernHelper?.emitEvent(evt, ...args.map((a) => sanitizeEventArg(a))));
+    eventSource.once(event_types.APP_READY, () => {
+        const scriptHost = Object.assign(document.createElement('div'), { id: 'tt-scoped-script-host' });
+        scriptHost.setAttribute('aria-hidden', 'true');
+        scriptHost.style.cssText = 'position:fixed;width:0;height:0;overflow:hidden;pointer-events:none;';
+        document.body.append(scriptHost);
+        let disposed = false, actionBar = null, activeContextEpoch = 0, activeMirrorSeq = 0;
+        const runtime = createScopedScriptRuntime({ container: scriptHost, bridge, subscribeScopeChanges: false });
+        window.__tauritavernScopedScriptRuntime = runtime;
+        hostAbi.services = { ...(hostAbi.services || {}), scopedScriptRuntime: runtime };
+        const formSheld = document.getElementById('form_sheld');
+        if (formSheld) {
+            const barRoot = document.getElementById('tt-script-action-bar-root') || Object.assign(document.createElement('div'), { id: 'tt-script-action-bar-root' });
+            if (!barRoot.parentElement) formSheld.insertBefore(barRoot, document.getElementById('send_form') || formSheld.firstChild);
+            void import('../../scripts/tauri/setting/dist/script-action-bar.bundle.js')
+                .then((mod) => { if (!disposed) actionBar = mod.mountScriptActionBar(barRoot, runtime); })
+                .catch((err) => console.warn('TauriTavern: Failed to mount ScriptActionBar:', err));
+        }
+        const buildContextAndFallback = (epoch) => {
+            const st = window.SillyTavern?.getContext?.();
+            let chatRef; try { chatRef = api.chat?.current?.ref?.(); } catch { chatRef = undefined; }
+            return buildScopedRuntimeContextAndFallback({ st, chatRef, epoch });
+        };
+        const syncRuntime = async () => {
+            const epoch = ++activeContextEpoch, { ctx, fallback } = buildContextAndFallback(epoch);
+            await syncScopedRuntimeWithSnapshot({ bridge, runtime, ctx, fallback, epoch, isStale: () => disposed || epoch !== activeContextEpoch });
+        };
+        const refreshMirror = async () => {
+            const epoch = activeContextEpoch, seq = ++activeMirrorSeq, { ctx, fallback } = buildContextAndFallback(epoch);
+            await refreshScopedRuntimeWithSnapshot({ bridge, runtime, ctx, fallback, epoch, isStale: () => disposed || epoch !== activeContextEpoch || seq !== activeMirrorSeq });
+        };
+        for (const evt of [event_types.CHAT_CHANGED, event_types.CHARACTER_EDITED, event_types.OAI_PRESET_CHANGED_AFTER, event_types.SETTINGS_LOADED_AFTER]) {
+            eventSource.on(evt, () => { void syncRuntime().catch((e) => console.warn('TauriTavern: scopedScriptRuntime sync failed:', e)); });
+        }
+        for (const evt of [event_types.MESSAGE_RECEIVED, event_types.MESSAGE_SENT, event_types.MESSAGE_EDITED, event_types.MESSAGE_DELETED, event_types.MESSAGE_SWIPED, event_types.MESSAGE_UPDATED]) {
+            eventSource.on(evt, () => { void refreshMirror().catch((e) => console.warn('TauriTavern: scopedScriptRuntime mirror refresh failed:', e)); });
+        }
+        const unsubScopeChanged = bridge.onScriptScopeChanged?.(({ scope, ownerId }) => {
+            void runtime.reconcileScope?.(scope, ownerId).catch((e) => console.warn('TauriTavern: script scope reconcile failed:', e));
+        }) ?? (() => {});
+        void syncRuntime().catch((e) => console.warn('TauriTavern: initial scopedScriptRuntime sync failed:', e));
+        window.addEventListener('beforeunload', () => { disposed = true; unsubScopeChanged(); runtime.dispose(); actionBar?.unmount(); }, { once: true });
+    });
 }

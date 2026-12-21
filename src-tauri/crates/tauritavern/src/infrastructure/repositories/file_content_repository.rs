@@ -7,11 +7,27 @@ use tokio::fs;
 
 use crate::infrastructure::assets::{
     BundledResources, copy_resource_to_file, list_default_files_under, read_resource_json,
+    read_resource_text,
 };
+use tt_adapter_storage_core::sqlite::rusqlite::{OptionalExtension, params};
+use tt_adapter_storage_core::sqlite::{SqliteLibrary, map_sqlite_error};
+use tt_adapter_storage_core::{
+    SqlitePresetRepository, SqliteQuickReplyRepository, SqliteThemeRepository,
+};
+use tt_adapter_storage_userdata::SqliteWorldInfoRepository;
 use tt_domain::errors::DomainError;
+use tt_domain::models::preset::PresetType;
 use tt_ports::repositories::content_repository::{
     ContentItem, ContentRepository, ContentScope, ContentType,
 };
+
+const META_DEFAULT_SQLITE_ASSETS_BACKFILLED_V1: &str = "default_sqlite_assets_backfilled_v1";
+
+#[derive(Clone, Copy)]
+enum SqliteSeedSource {
+    Bundled,
+    ExistingFlatFileOnly,
+}
 
 /// Content index item from JSON
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +42,7 @@ pub struct FileContentRepository {
     resources: Arc<dyn BundledResources>,
     data_root: PathBuf,
     user_content_dir: PathBuf,
+    sqlite_library: Option<Arc<SqliteLibrary>>,
 }
 
 impl FileContentRepository {
@@ -46,6 +63,29 @@ impl FileContentRepository {
             resources,
             data_root,
             user_content_dir,
+            sqlite_library: None,
+        }
+    }
+
+    /// Seeds bundled SQLite-authoritative assets (`presets`, `themes`, `quick_replies`,
+    /// `world_books`) directly into the SQLite library instead of writing duplicate flat
+    /// JSON files under `default-user/`.
+    pub fn with_sqlite_presets(mut self, sqlite_library: Arc<SqliteLibrary>) -> Self {
+        self.sqlite_library = Some(sqlite_library);
+        self
+    }
+
+    fn preset_type_for_content(content_type: &ContentType) -> Option<PresetType> {
+        match content_type {
+            ContentType::KoboldPreset => Some(PresetType::Kobold),
+            ContentType::OpenAIPreset => Some(PresetType::OpenAI),
+            ContentType::NovelPreset => Some(PresetType::Novel),
+            ContentType::TextGenPreset => Some(PresetType::TextGen),
+            ContentType::Instruct => Some(PresetType::Instruct),
+            ContentType::Context => Some(PresetType::Context),
+            ContentType::SysPrompt => Some(PresetType::SysPrompt),
+            ContentType::Reasoning => Some(PresetType::Reasoning),
+            _ => None,
         }
     }
 
@@ -200,6 +240,168 @@ impl FileContentRepository {
         })
     }
 
+    async fn seed_sqlite_item(
+        &self,
+        sqlite_library: &Arc<SqliteLibrary>,
+        item: &ContentItem,
+        resource_entries: &[String],
+        user_dir: &Path,
+        source: SqliteSeedSource,
+    ) -> Result<bool, DomainError> {
+        let is_sqlite_backed = Self::preset_type_for_content(&item.content_type).is_some()
+            || matches!(
+                item.content_type,
+                ContentType::Theme | ContentType::QuickReplies | ContentType::World
+            );
+        if !is_sqlite_backed {
+            return Ok(false);
+        }
+
+        let target_dir = self.get_target_directory(&item.content_type, user_dir);
+        for resource_entry in resource_entries {
+            let path = Path::new(resource_entry);
+            if !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let raw_json = match source {
+                SqliteSeedSource::Bundled => {
+                    let resource_path = format!("default/content/{}", resource_entry);
+                    read_resource_text(self.resources.as_ref(), &resource_path)?
+                }
+                SqliteSeedSource::ExistingFlatFileOnly => {
+                    let flat_path =
+                        self.build_destination_path(item, resource_entry, &target_dir)?;
+                    match fs::read_to_string(&flat_path).await {
+                        Ok(text) => text,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            return Err(DomainError::InternalError(format!(
+                                "Failed to read orphaned default flat file {:?}: {}",
+                                flat_path, err
+                            )));
+                        }
+                    }
+                }
+            };
+
+            if let Some(preset_type) = Self::preset_type_for_content(&item.content_type) {
+                SqlitePresetRepository::seed_preset_if_absent_in_library(
+                    sqlite_library,
+                    &preset_type,
+                    stem,
+                    &raw_json,
+                )
+                .await?;
+            } else {
+                match item.content_type {
+                    ContentType::Theme => {
+                        SqliteThemeRepository::seed_theme_if_absent_in_library(
+                            sqlite_library,
+                            &raw_json,
+                        )
+                        .await?;
+                    }
+                    ContentType::QuickReplies => {
+                        SqliteQuickReplyRepository::seed_quick_reply_if_absent_in_library(
+                            sqlite_library,
+                            &raw_json,
+                        )
+                        .await?;
+                    }
+                    ContentType::World => {
+                        SqliteWorldInfoRepository::seed_world_if_absent_in_library(
+                            sqlite_library,
+                            stem,
+                            raw_json.as_bytes(),
+                        )
+                        .await?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    async fn backfill_missing_default_sqlite_assets_once(
+        &self,
+        sqlite_library: &Arc<SqliteLibrary>,
+        content_items: &[ContentItem],
+        user_dir: &Path,
+    ) -> Result<(), DomainError> {
+        let (already_done, themes_empty, qr_empty, worlds_empty) = sqlite_library
+            .read_async(|conn| {
+                let marker: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM schema_meta WHERE key = ?1",
+                        params![META_DEFAULT_SQLITE_ASSETS_BACKFILLED_V1],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        map_sqlite_error("Check default SQLite asset backfill marker", e)
+                    })?;
+                if marker.as_deref() == Some("1") {
+                    return Ok((true, false, false, false));
+                }
+                let count = |sql: &str| -> Result<i64, DomainError> {
+                    conn.query_row(sql, [], |row| row.get(0))
+                        .map_err(|e| map_sqlite_error("Count SQLite default assets", e))
+                };
+                Ok((
+                    false,
+                    count("SELECT COUNT(*) FROM themes")? == 0,
+                    count("SELECT COUNT(*) FROM quick_replies")? == 0,
+                    count("SELECT COUNT(*) FROM world_books")? == 0,
+                ))
+            })
+            .await?;
+
+        if already_done {
+            return Ok(());
+        }
+
+        for item in content_items {
+            let needs_backfill = match item.content_type {
+                ContentType::Theme => themes_empty,
+                ContentType::QuickReplies => qr_empty,
+                ContentType::World => worlds_empty,
+                _ => false,
+            };
+            if !needs_backfill {
+                continue;
+            }
+            let resource_entries = self.expand_resource_entries(&item.filename)?;
+            let _ = self
+                .seed_sqlite_item(
+                    sqlite_library,
+                    item,
+                    &resource_entries,
+                    user_dir,
+                    SqliteSeedSource::ExistingFlatFileOnly,
+                )
+                .await?;
+        }
+
+        sqlite_library
+            .tx_async(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, '1')",
+                    params![META_DEFAULT_SQLITE_ASSETS_BACKFILLED_V1],
+                )
+                .map_err(|e| map_sqlite_error("Record default SQLite asset backfill marker", e))?;
+                Ok(())
+            })
+            .await
+    }
+
     async fn seed_content_scope(
         &self,
         scope: ContentScope,
@@ -226,29 +428,49 @@ impl FileContentRepository {
                 continue;
             }
 
-            let target_dir = self.get_target_directory(&item.content_type, user_dir);
-            fs::create_dir_all(&target_dir).await.map_err(|error| {
-                tracing::error!(
-                    "Failed to create target directory {:?}: {}",
-                    target_dir,
-                    error
-                );
-                DomainError::InternalError(format!("Failed to create target directory: {}", error))
-            })?;
-
             let resource_entries = self.expand_resource_entries(&item.filename)?;
 
-            for resource_entry in resource_entries {
-                let resource_path = format!("default/content/{}", resource_entry);
-                let dest_path = self.build_destination_path(item, &resource_entry, &target_dir)?;
+            let seeded_sqlite = if let Some(sqlite_library) = self.sqlite_library.as_ref() {
+                self.seed_sqlite_item(
+                    sqlite_library,
+                    item,
+                    &resource_entries,
+                    user_dir,
+                    SqliteSeedSource::Bundled,
+                )
+                .await?
+            } else {
+                false
+            };
 
-                if dest_path.exists() {
-                    tracing::debug!("Skipping copy, file already exists: {:?}", dest_path);
-                    continue;
+            if !seeded_sqlite {
+                let target_dir = self.get_target_directory(&item.content_type, user_dir);
+                fs::create_dir_all(&target_dir).await.map_err(|error| {
+                    tracing::error!(
+                        "Failed to create target directory {:?}: {}",
+                        target_dir,
+                        error
+                    );
+                    DomainError::InternalError(format!(
+                        "Failed to create target directory: {}",
+                        error
+                    ))
+                })?;
+
+                for resource_entry in resource_entries {
+                    let resource_path = format!("default/content/{}", resource_entry);
+                    let dest_path =
+                        self.build_destination_path(item, &resource_entry, &target_dir)?;
+
+                    if dest_path.exists() {
+                        tracing::debug!("Skipping copy, file already exists: {:?}", dest_path);
+                        continue;
+                    }
+
+                    tracing::debug!("Copying {} to {:?}", resource_path, dest_path);
+                    copy_resource_to_file(self.resources.as_ref(), &resource_path, &dest_path)
+                        .await?;
                 }
-
-                tracing::debug!("Copying {} to {:?}", resource_path, dest_path);
-                copy_resource_to_file(self.resources.as_ref(), &resource_path, &dest_path).await?;
             }
 
             seen.insert(item.filename.clone());
@@ -282,6 +504,15 @@ impl ContentRepository for FileContentRepository {
         self.seed_content_scope(ContentScope::User, &content_items, &user_dir)
             .await?;
 
+        if let Some(sqlite_library) = self.sqlite_library.as_ref() {
+            self.backfill_missing_default_sqlite_assets_once(
+                sqlite_library,
+                &content_items,
+                &user_dir,
+            )
+            .await?;
+        }
+
         tracing::info!("Default content synchronized successfully");
         Ok(())
     }
@@ -300,5 +531,284 @@ impl ContentRepository for FileContentRepository {
         }
 
         Ok(content_items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use tempfile::TempDir;
+    use tt_adapter_storage_core::SqliteSettingsRepository;
+    use tt_adapter_storage_core::commit_stage::PageGeneration;
+    use tt_domain::json_document::JsonDocument;
+    use tt_domain::models::settings::TauriTavernSettings;
+    use tt_ports::repositories::quick_reply_repository::QuickReplyRepository;
+    use tt_ports::repositories::settings_repository::SettingsRepository;
+    use tt_ports::repositories::theme_repository::ThemeRepository;
+
+    struct RepoBundledResources {
+        repo_root: PathBuf,
+    }
+
+    impl RepoBundledResources {
+        fn new() -> Self {
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .canonicalize()
+                .expect("resolve repository root");
+            Self { repo_root }
+        }
+    }
+
+    impl BundledResources for RepoBundledResources {
+        fn read_bytes(&self, relative_path: &str) -> Result<Vec<u8>, DomainError> {
+            let path = self.repo_root.join(relative_path);
+            std::fs::read(&path).map_err(|err| {
+                DomainError::NotFound(format!("Resource not found {:?}: {}", path, err))
+            })
+        }
+    }
+
+    fn build_settings_repo(
+        library: Arc<SqliteLibrary>,
+        user_dir: PathBuf,
+    ) -> SqliteSettingsRepository {
+        SqliteSettingsRepository::new(
+            library,
+            user_dir,
+            JsonDocument::parse(b"{}").expect("valid empty settings"),
+            TauriTavernSettings::default(),
+            Arc::new(PageGeneration::default()),
+            1024 * 1024,
+        )
+    }
+
+    #[tokio::test]
+    async fn fresh_install_seeds_default_themes_quick_replies_and_worlds_into_sqlite() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let data_root = tmp.path().to_path_buf();
+        let user_dir = data_root.join("default-user");
+        let library = Arc::new(SqliteLibrary::open(&data_root).expect("open sqlite library"));
+        let resources: Arc<dyn BundledResources> = Arc::new(RepoBundledResources::new());
+        let repo = FileContentRepository::new(resources, data_root.clone(), user_dir.clone())
+            .with_sqlite_presets(Arc::clone(&library));
+
+        repo.copy_default_content_to_user("default-user")
+            .await
+            .expect("seed fresh install defaults");
+
+        let settings = build_settings_repo(Arc::clone(&library), user_dir.clone());
+        let themes = settings.get_themes().await.expect("list themes");
+        let theme_names: BTreeSet<String> = themes
+            .iter()
+            .filter_map(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw.get())
+                    .ok()
+                    .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned))
+            })
+            .collect();
+        for expected in [
+            "Azure",
+            "Cappuccino",
+            "Celestial Macaron",
+            "Dark Lite",
+            "Dark V 1.0",
+        ] {
+            assert!(
+                theme_names.contains(expected),
+                "expected bundled theme '{expected}' in SQLite, got {theme_names:?}"
+            );
+        }
+
+        let quick_replies = settings
+            .get_quick_reply_presets()
+            .await
+            .expect("list quick replies");
+        assert_eq!(quick_replies.len(), 1);
+        let qr_val: serde_json::Value =
+            serde_json::from_str(quick_replies[0].get()).expect("parse quick reply json");
+        assert_eq!(qr_val.get("name").and_then(|v| v.as_str()), Some("Default"));
+
+        let worlds = settings.get_world_names().await.expect("list worlds");
+        assert_eq!(worlds, vec!["Eldoria".to_string()]);
+        let entry_count: i64 = library
+            .read_async(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM world_entries WHERE book_name = 'Eldoria'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| map_sqlite_error("count Eldoria entries", e))
+            })
+            .await
+            .expect("count Eldoria entries");
+        assert!(entry_count > 0, "expected seeded Eldoria world entries");
+
+        assert!(
+            !user_dir.join("themes").exists(),
+            "fresh install should not create duplicate flat themes directory"
+        );
+        assert!(
+            !user_dir.join("QuickReplies").exists(),
+            "fresh install should not create duplicate flat QuickReplies directory"
+        );
+        assert!(
+            !user_dir.join("worlds").exists(),
+            "fresh install should not create duplicate flat worlds directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn backfills_orphaned_flat_defaults_once_and_preserves_custom_edits() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let data_root = tmp.path().to_path_buf();
+        let user_dir = data_root.join("default-user");
+        let library = Arc::new(SqliteLibrary::open(&data_root).expect("open sqlite library"));
+        let resources = Arc::new(RepoBundledResources::new());
+        let repo = FileContentRepository::new(
+            resources.clone() as Arc<dyn BundledResources>,
+            data_root.clone(),
+            user_dir.clone(),
+        )
+        .with_sqlite_presets(Arc::clone(&library));
+
+        // Simulate a prior broken fresh install: content.log already recorded the items,
+        // orphaned flat files sit under default-user/, and SQLite tables are empty.
+        let index_items = repo.get_content_index().await.expect("read index");
+        let user_log: Vec<String> = index_items
+            .iter()
+            .filter(|i| i.content_type.scope() == ContentScope::User)
+            .map(|i| i.filename.clone())
+            .collect();
+        std::fs::create_dir_all(user_dir.join("themes")).expect("mkdir themes");
+        std::fs::create_dir_all(user_dir.join("QuickReplies")).expect("mkdir QuickReplies");
+        std::fs::create_dir_all(user_dir.join("worlds")).expect("mkdir worlds");
+        std::fs::write(user_dir.join("content.log"), user_log.join("\n")).expect("write log");
+
+        let mut dark_lite: serde_json::Value = serde_json::from_slice(
+            &resources
+                .read_bytes("default/content/themes/Dark Lite.json")
+                .expect("read Dark Lite"),
+        )
+        .expect("parse Dark Lite");
+        dark_lite["blur_strength"] = serde_json::json!(42);
+        std::fs::write(
+            user_dir.join("themes/Dark Lite.json"),
+            serde_json::to_vec_pretty(&dark_lite).expect("serialize Dark Lite"),
+        )
+        .expect("write modified Dark Lite flat file");
+        std::fs::write(
+            user_dir.join("QuickReplies/Default.json"),
+            resources
+                .read_bytes("default/content/presets/quick-replies/Default.json")
+                .expect("read Default QR"),
+        )
+        .expect("write Default QR flat file");
+        std::fs::write(
+            user_dir.join("worlds/Eldoria.json"),
+            resources
+                .read_bytes("default/content/Eldoria.json")
+                .expect("read Eldoria"),
+        )
+        .expect("write Eldoria flat file");
+
+        repo.copy_default_content_to_user("default-user")
+            .await
+            .expect("run backfill");
+
+        let settings = build_settings_repo(Arc::clone(&library), user_dir.clone());
+        let themes = settings.get_themes().await.expect("list themes");
+        assert_eq!(
+            themes.len(),
+            1,
+            "only orphaned flat themes present on disk should be backfilled"
+        );
+        let parsed_theme: serde_json::Value =
+            serde_json::from_str(themes[0].get()).expect("parse theme");
+        assert_eq!(parsed_theme["name"], "Dark Lite");
+        assert_eq!(parsed_theme["blur_strength"], 42);
+        assert_eq!(
+            settings
+                .get_quick_reply_presets()
+                .await
+                .expect("list qr")
+                .len(),
+            1
+        );
+        assert_eq!(
+            settings.get_world_names().await.expect("list worlds"),
+            vec!["Eldoria".to_string()]
+        );
+
+        // Delete backfilled assets and re-run: marker must prevent resurrection.
+        SqliteThemeRepository::new(Arc::clone(&library))
+            .delete_theme("Dark Lite")
+            .await
+            .expect("delete Dark Lite");
+        SqliteQuickReplyRepository::new(Arc::clone(&library))
+            .delete_quick_reply_set("Default")
+            .await
+            .expect("delete Default QR");
+
+        repo.copy_default_content_to_user("default-user")
+            .await
+            .expect("re-run after delete");
+
+        assert!(
+            settings.get_themes().await.expect("list themes").is_empty(),
+            "deleted theme must not be resurrected"
+        );
+        assert!(
+            settings
+                .get_quick_reply_presets()
+                .await
+                .expect("list qr")
+                .is_empty(),
+            "deleted quick reply must not be resurrected"
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrading_user_without_orphaned_flat_files_does_not_resurrect_deleted_assets() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let data_root = tmp.path().to_path_buf();
+        let user_dir = data_root.join("default-user");
+        let library = Arc::new(SqliteLibrary::open(&data_root).expect("open sqlite library"));
+        let resources: Arc<dyn BundledResources> = Arc::new(RepoBundledResources::new());
+        let repo = FileContentRepository::new(resources, data_root.clone(), user_dir.clone())
+            .with_sqlite_presets(Arc::clone(&library));
+
+        // Simulate an upgraded user whose flat files were already cleaned up by flat migration
+        // and who intentionally deleted all themes/quick replies/worlds.
+        let index_items = repo.get_content_index().await.expect("read index");
+        let user_log: Vec<String> = index_items
+            .iter()
+            .filter(|i| i.content_type.scope() == ContentScope::User)
+            .map(|i| i.filename.clone())
+            .collect();
+        std::fs::create_dir_all(&user_dir).expect("mkdir default-user");
+        std::fs::write(user_dir.join("content.log"), user_log.join("\n")).expect("write log");
+
+        repo.copy_default_content_to_user("default-user")
+            .await
+            .expect("sync defaults");
+
+        let settings = build_settings_repo(Arc::clone(&library), user_dir);
+        assert!(settings.get_themes().await.expect("list themes").is_empty());
+        assert!(
+            settings
+                .get_quick_reply_presets()
+                .await
+                .expect("list qr")
+                .is_empty()
+        );
+        assert!(
+            settings
+                .get_world_names()
+                .await
+                .expect("list worlds")
+                .is_empty()
+        );
     }
 }

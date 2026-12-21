@@ -21,6 +21,7 @@ pub async fn get_extensions(
 
     let mut extensions = app_state
         .services
+        .library
         .extension_service
         .get_extensions()
         .await
@@ -85,6 +86,7 @@ pub async fn install_extension(
     let sources = ImportSources::new(&window, &app_state, &locale);
     app_state
         .services
+        .library
         .extension_service
         .install_extension(&url, global, branch, &sources)
         .await
@@ -111,6 +113,7 @@ pub async fn update_extension(
 
     app_state
         .services
+        .library
         .extension_service
         .update_extension(&extension_name, global)
         .await
@@ -137,6 +140,7 @@ pub async fn delete_extension(
 
     app_state
         .services
+        .library
         .extension_service
         .delete_extension(&extension_name, global)
         .await
@@ -163,6 +167,7 @@ pub async fn get_extension_version(
 
     app_state
         .services
+        .library
         .extension_service
         .get_extension_version(&extension_name, global)
         .await
@@ -189,6 +194,7 @@ pub async fn get_extension_branches(
 
     app_state
         .services
+        .library
         .extension_service
         .get_extension_branches(&extension_name, global)
         .await
@@ -219,6 +225,7 @@ pub async fn switch_extension_branch(
 
     app_state
         .services
+        .library
         .extension_service
         .switch_extension_branch(&extension_name, &branch, global)
         .await
@@ -249,6 +256,7 @@ pub async fn move_extension(
 
     app_state
         .services
+        .library
         .extension_service
         .move_extension(&extension_name, &source, &destination)
         .await

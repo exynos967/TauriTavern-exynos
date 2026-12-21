@@ -397,6 +397,8 @@ impl AgentRuntimeService {
                         .apply_output_side_effects(
                             tt_contracts::prompt_template::OutputSideEffectRequestDto {
                                 character_name,
+                                active_character_id: None,
+                                active_character_name: None,
                                 chat_file,
                                 group_id,
                                 stable_chat_id: chat_target.stable_chat_id.clone(),
@@ -406,6 +408,11 @@ impl AgentRuntimeService {
                                 parent_state_id,
                                 run_id: Some(run.id.clone()),
                                 user_name: None,
+                                preset_name: chat_target
+                                    .skill_scope_refs
+                                    .preset
+                                    .as_ref()
+                                    .map(|p| p.name.clone()),
                                 active_world_books: Vec::new(),
                                 base_message_vars,
                             },

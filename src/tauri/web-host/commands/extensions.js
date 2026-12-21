@@ -28,6 +28,7 @@ export function createExtensionCommands({ json, send }, fetchResource, loadDefau
         list_skills: () => [],
         // Accept page-owned tool declarations; Agent execution remains unsupported.
         register_agent_extension_tool: () => undefined,
+        unregister_agent_extension_tool: () => true,
         list_sprites: ({ dto }) => json(`/api/sprites/get?name=${encodeURIComponent(dto.name)}`, undefined, 'GET'),
         // Like native, failed statuses are returned for the SD extension to handle.
         sd_handle: ({ path, body }) => {

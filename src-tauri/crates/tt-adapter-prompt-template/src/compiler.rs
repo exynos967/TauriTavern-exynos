@@ -87,10 +87,19 @@ pub fn contains_template_syntax(text: &str) -> bool {
 }
 
 /// Compiles EJS syntax (`<%`, `<%=`, `<%-`, `<%_`, `<%#`, `-%>`, `_%>`, `<%%`, `%%>`) into
-/// an executable JavaScript IIFE returning the rendered string.
+/// an executable async JavaScript function body returning the rendered string.
+/// Strict-mode safe (no `with`); callers wrap it with `AsyncFunction(...localNames, body)`
+/// so both top-level templates and `evalTemplate(tpl, extraData)` share the same cached body.
 pub fn compile_ejs_template(template: &str) -> Result<String, DomainError> {
     let mut js = String::with_capacity(template.len() + 256);
-    js.push_str("(function() {\nlet __tt_out = '';\n");
+    js.push_str(
+        "let __tt_out = '';\n\
+function print() {\n\
+  for (let __tt_i = 0; __tt_i < arguments.length; __tt_i++) {\n\
+    __tt_out += __tt_raw(arguments[__tt_i]);\n\
+  }\n\
+}\n",
+    );
 
     let mut pending_literal = String::new();
     let mut cursor = 0usize;
@@ -185,7 +194,7 @@ pub fn compile_ejs_template(template: &str) -> Result<String, DomainError> {
     }
 
     flush_literal(&mut js, &mut pending_literal);
-    js.push_str("return __tt_out;\n})()\n");
+    js.push_str("return __tt_out;\n");
     Ok(js)
 }
 

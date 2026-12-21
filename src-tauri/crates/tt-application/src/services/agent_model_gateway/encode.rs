@@ -32,7 +32,7 @@ pub(crate) fn encode_chat_completion_request(
         .into_iter()
         .peekable();
     let mut call_aliases = HashMap::new();
-    let mut messages = Vec::new();
+    let mut canonical_messages = Vec::new();
     let mut tool_images = Vec::new();
     for message in &request.messages {
         // Record omitted Responses calls too, but never use future calls to name results.
@@ -41,16 +41,21 @@ pub(crate) fn encode_chat_completion_request(
             continue;
         }
         if message.role != AgentModelRole::Tool && !tool_images.is_empty() {
-            messages.push(tool_image_message(std::mem::take(&mut tool_images)).into_openai_value());
+            canonical_messages.push(tool_image_message(std::mem::take(&mut tool_images)));
         }
         let (canonical, images) =
             encode_canonical_message(message, &request.tools, &call_aliases, adapter)?;
-        messages.push(canonical.into_openai_value());
+        canonical_messages.push(canonical);
         tool_images.extend(images);
     }
     if !tool_images.is_empty() {
-        messages.push(tool_image_message(tool_images).into_openai_value());
+        canonical_messages.push(tool_image_message(tool_images));
     }
+    let messages = canonical_messages
+        .iter()
+        .cloned()
+        .map(CanonicalMessage::into_openai_value)
+        .collect();
     payload.insert("messages".into(), Value::Array(messages));
 
     if request.tools.is_empty() {
@@ -82,7 +87,8 @@ pub(crate) fn encode_chat_completion_request(
     adapter.finalize_payload(&mut payload);
     payload.insert("stream".to_string(), Value::Bool(stream));
     payload.insert("n".to_string(), json!(1));
-    Ok(ChatCompletionGenerateRequestDto { payload })
+    Ok(ChatCompletionGenerateRequestDto::from_payload(payload)
+        .with_canonical_messages(canonical_messages))
 }
 
 fn tool_image_message(images: Vec<Value>) -> CanonicalMessage {
@@ -320,5 +326,63 @@ fn tool_result_message_content(result: &AgentToolResult) -> String {
         format!("## Tool error\n\n{}", result.content.trim())
     } else {
         result.content.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_chat_completion_request_populates_canonical_messages_ir() {
+        let request = AgentModelRequest {
+            payload: json!({
+                "chat_completion_source": "claude",
+                "model": "claude-sonnet-4-5"
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+            messages: vec![
+                AgentModelMessage {
+                    role: AgentModelRole::System,
+                    parts: vec![AgentModelContentPart::Text {
+                        text: "System prompt".to_string(),
+                    }],
+                    provider_metadata: Value::Null,
+                },
+                AgentModelMessage {
+                    role: AgentModelRole::User,
+                    parts: vec![AgentModelContentPart::Text {
+                        text: "Hello gateway".to_string(),
+                    }],
+                    provider_metadata: Value::Null,
+                },
+            ],
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            provider_state: json!({ "sessionId": "session-ir-1" }),
+        };
+
+        let dto = encode_chat_completion_request(&request, false).expect("encode succeeds");
+        let canonical = dto
+            .canonical_messages
+            .expect("canonical_messages IR must be populated");
+        assert_eq!(canonical.len(), 2);
+        assert_eq!(canonical[0].role, CanonicalRole::System);
+        assert_eq!(
+            canonical[0].parts,
+            vec![CanonicalContentPart::Text("System prompt".to_string())]
+        );
+        assert_eq!(canonical[1].role, CanonicalRole::User);
+        assert_eq!(
+            canonical[1].parts,
+            vec![CanonicalContentPart::Text("Hello gateway".to_string())]
+        );
+        let projected: Vec<Value> = canonical
+            .into_iter()
+            .map(CanonicalMessage::into_openai_value)
+            .collect();
+        assert_eq!(dto.payload["messages"], Value::Array(projected));
     }
 }

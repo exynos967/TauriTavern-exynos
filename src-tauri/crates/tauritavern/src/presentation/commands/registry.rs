@@ -46,6 +46,12 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::chat_commands::get_chat_payload_before,
         super::chat_commands::get_chat_payload_before_pages,
         super::chat_commands::import_character_chats,
+        // Native Shell authoritative chat window, branch fork, chat lifecycle, and generation commit commands
+        super::native_shell::chat_window::read_chat_tail_window,
+        super::native_shell::chat_lifecycle::fork_character_chat_branch,
+        super::native_shell::chat_lifecycle::create_character_chat,
+        super::native_shell::generation_commit::commit_native_generation_message,
+        super::native_shell::generation::start_compiled_chat_completion_stream,
         // Group chat commands
         super::group_chat_commands::search_group_chats,
         super::group_chat_commands::list_group_chat_summaries,
@@ -204,6 +210,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::agent_extension_tool_commands::register_agent_extension_tool,
         super::agent_extension_tool_commands::set_agent_extension_tool_enabled,
         super::agent_extension_tool_commands::resolve_agent_extension_tool_call,
+        super::agent_extension_tool_commands::unregister_agent_extension_tool,
         super::agent_session_commands::agent_session_handle,
         super::agent_commands::agent_profile_handle,
         super::agent_commands::agent_run_handle,

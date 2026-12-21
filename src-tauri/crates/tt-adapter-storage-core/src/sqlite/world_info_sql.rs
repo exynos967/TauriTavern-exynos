@@ -12,6 +12,7 @@ use tt_domain::models::world_info::codec::{
 use tt_domain::models::world_info::distill::refresh_entry_derived_fields;
 use tt_domain::models::world_info::{
     SelectiveLogic, WorldBookMeta, WorldEntry, WorldEntryCharacterFilter, WorldEntryL1Source,
+    build_book_graph_edges,
 };
 
 use super::{map_sqlite_error, query_optional, query_vec};
@@ -290,7 +291,126 @@ pub fn upsert_world_book_from_json_in_tx(
         }
     }
 
+    rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
+
     Ok(incoming_keys.len())
+}
+
+fn world_edges_table_exists(tx: &Transaction<'_>) -> Result<bool, DomainError> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'world_edges' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error("Check world_edges table", e))?
+        .unwrap_or(false))
+}
+
+/// Removes any `world_edges` rows incident to `book_name` whose endpoint entry UID no longer
+/// exists as an active (`disabled = 0`) row in `world_entries`, inside the caller's active
+/// write transaction.
+pub fn prune_orphan_world_edges_for_book_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+) -> Result<usize, DomainError> {
+    if !world_edges_table_exists(tx)? {
+        return Ok(0);
+    }
+    tx.execute(
+        "DELETE FROM world_edges
+         WHERE (source_book = ?1 AND NOT EXISTS (
+             SELECT 1 FROM world_entries e
+             WHERE e.book_name = world_edges.source_book
+               AND e.uid = world_edges.source_uid
+               AND e.disabled = 0
+         ))
+            OR (target_book = ?1 AND NOT EXISTS (
+             SELECT 1 FROM world_entries e
+             WHERE e.book_name = world_edges.target_book
+               AND e.uid = world_edges.target_uid
+               AND e.disabled = 0
+         ))",
+        [book_name],
+    )
+    .map_err(|e| map_sqlite_error("Prune orphan world_edges for world book", e))
+}
+
+/// Atomically rebuilds deterministic derived `world_edges` for `book_name` and prunes any
+/// incoming edges targeting deleted or disabled entries in `book_name` inside the caller's
+/// active SQLite write transaction.
+pub fn rebuild_book_world_edges_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    updated_at_ms: i64,
+) -> Result<usize, DomainError> {
+    if !world_edges_table_exists(tx)? {
+        return Ok(0);
+    }
+
+    // 1. Replace all outgoing derived edges owned by `book_name`.
+    tx.execute(
+        "DELETE FROM world_edges WHERE source_book = ?1",
+        [book_name],
+    )
+    .map_err(|e| map_sqlite_error("Clear outgoing world_edges for world book", e))?;
+
+    // 2. Prune incoming edges targeting deleted or disabled entries in `book_name`.
+    tx.execute(
+        "DELETE FROM world_edges
+         WHERE target_book = ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM world_entries e
+               WHERE e.book_name = world_edges.target_book
+                 AND e.uid = world_edges.target_uid
+                 AND e.disabled = 0
+           )",
+        [book_name],
+    )
+    .map_err(|e| map_sqlite_error("Prune stale incoming world_edges for world book", e))?;
+
+    // 3. Recompute deterministic edges from the exact same transaction snapshot.
+    let entries = read_world_entries_for_book(tx, book_name)?;
+    let edges = build_book_graph_edges(&entries);
+    if edges.is_empty() {
+        return Ok(0);
+    }
+
+    let mut insert_stmt = tx
+        .prepare_cached(
+            "INSERT INTO world_edges
+                (source_book, source_uid, target_book, target_uid, edge_kind, weight, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(source_book, source_uid, target_book, target_uid, edge_kind) DO UPDATE SET
+                weight = MAX(world_edges.weight, excluded.weight),
+                updated_at_ms = excluded.updated_at_ms",
+        )
+        .map_err(|e| map_sqlite_error("Prepare insert derived world_edge", e))?;
+
+    for edge in &edges {
+        insert_stmt
+            .execute(params![
+                edge.source_book,
+                edge.source_uid,
+                edge.target_book,
+                edge.target_uid,
+                edge.edge_kind,
+                f64::from(edge.weight),
+                updated_at_ms,
+            ])
+            .map_err(|e| map_sqlite_error("Insert derived world_edge", e))?;
+    }
+    drop(insert_stmt);
+
+    let stored: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM world_edges WHERE source_book = ?1",
+            [book_name],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_sqlite_error("Count rebuilt world_edges", e))?;
+    Ok(stored.max(0) as usize)
 }
 
 /// Inserts or updates a single `WorldEntry` row inside an active transaction.
@@ -505,5 +625,162 @@ pub fn upsert_single_entries_in_tx(
     )
     .map_err(|e| map_sqlite_error("Update world_books after entry upsert", e))?;
 
+    rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
+
     Ok(saved)
+}
+
+use tt_ports::repositories::world_info_repository::WorldBookReplaceMode;
+
+/// Atomically replaces all entries in `book_name` inside a single SQLite write transaction.
+/// Enforces `CreateOnly` / `ReplaceOnly` / `Upsert` INSIDE the same write transaction so
+/// concurrent creates or replacements can never race.
+pub fn replace_book_entries_in_tx(
+    tx: &Transaction<'_>,
+    book_name: &str,
+    entries: Vec<WorldEntry>,
+    mode: WorldBookReplaceMode,
+    updated_at_ms: i64,
+) -> Result<Vec<WorldEntry>, DomainError> {
+    let mut prepared = Vec::with_capacity(entries.len());
+    let mut key_order = Vec::with_capacity(entries.len());
+    let mut seen_uids = HashSet::with_capacity(entries.len());
+    let mut seen_keys = HashSet::with_capacity(entries.len());
+
+    for mut entry in entries {
+        entry.book_name = book_name.to_owned();
+        if entry.entry_key.trim().is_empty() {
+            entry.entry_key = entry.uid.to_string();
+        }
+        if !seen_uids.insert(entry.uid) {
+            return Err(DomainError::InvalidData(format!(
+                "Duplicate worldbook entry uid {} in book `{book_name}`",
+                entry.uid
+            )));
+        }
+        if !seen_keys.insert(entry.entry_key.clone()) {
+            return Err(DomainError::InvalidData(format!(
+                "Duplicate worldbook entry_key `{}` in book `{book_name}`",
+                entry.entry_key
+            )));
+        }
+        entry.updated_at_ms = updated_at_ms;
+        refresh_entry_derived_fields(&mut entry, true);
+        sync_entry_fields_into_extra_raw(&mut entry)?;
+        key_order.push(entry.entry_key.clone());
+        prepared.push(entry);
+    }
+
+    let existing_meta = read_world_book_meta(tx, book_name)?;
+    match (mode, existing_meta.is_some()) {
+        (WorldBookReplaceMode::CreateOnly, true) => {
+            return Err(DomainError::Conflict(format!(
+                "Worldbook `{book_name}` already exists"
+            )));
+        }
+        (WorldBookReplaceMode::ReplaceOnly, false) => {
+            return Err(DomainError::NotFound(format!(
+                "Worldbook `{book_name}` not found"
+            )));
+        }
+        (WorldBookReplaceMode::CreateOnly | WorldBookReplaceMode::Upsert, false) => {
+            tx.execute(
+                "INSERT INTO world_books
+                    (name, display_name, book_meta_raw, entry_key_order_json, entry_count, revision, updated_at_ms)
+                 VALUES (?1, ?2, '{}', '[]', 0, 1, ?3)",
+                params![book_name, book_name, updated_at_ms],
+            )
+            .map_err(|e| map_sqlite_error("Create world_books row for atomic replace", e))?;
+        }
+        (WorldBookReplaceMode::ReplaceOnly | WorldBookReplaceMode::Upsert, true) => {}
+    }
+
+    tx.execute(
+        "DELETE FROM world_entries WHERE book_name = ?1",
+        [book_name],
+    )
+    .map_err(|e| map_sqlite_error("Clear world_entries for atomic replace", e))?;
+
+    let mut saved = Vec::with_capacity(prepared.len());
+    for entry in prepared {
+        upsert_world_entry_row_in_tx(tx, &entry)?;
+        let reloaded = read_world_entry_by_uid(tx, book_name, entry.uid)?.unwrap_or(entry);
+        saved.push(reloaded);
+    }
+
+    rebuild_book_world_edges_in_tx(tx, book_name, updated_at_ms)?;
+
+    let order_json = serde_json::to_string(&key_order)
+        .map_err(|e| DomainError::InternalError(format!("Serialize entry_key_order_json: {e}")))?;
+    tx.execute(
+        "UPDATE world_books
+         SET entry_key_order_json = ?1, entry_count = ?2, revision = revision + 1, updated_at_ms = ?3
+         WHERE name = ?4",
+        params![order_json, saved.len() as i64, updated_at_ms, book_name],
+    )
+    .map_err(|e| map_sqlite_error("Update world_books after atomic replace", e))?;
+
+    Ok(saved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite::SqliteLibrary;
+
+    #[test]
+    fn prune_orphan_world_edges_removes_disabled_source_and_target_endpoints() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let library = SqliteLibrary::open(temp.path()).expect("open sqlite");
+
+        library
+            .with_tx(|tx| {
+                let mut a = WorldEntry::new_default("BookA", 1, 100);
+                a.keys = vec!["alpha".to_string()];
+                a.content = "Mentions beta_key.".to_string();
+                let mut b = WorldEntry::new_default("BookA", 2, 100);
+                b.keys = vec!["beta_key".to_string()];
+                b.content = "Mentions gamma_key.".to_string();
+                let mut c = WorldEntry::new_default("BookA", 3, 100);
+                c.keys = vec!["gamma_key".to_string()];
+                c.content = "End.".to_string();
+                upsert_single_entries_in_tx(tx, "BookA", vec![a, b, c], 100)?;
+
+                // Disable entry 2 directly via SQL without rebuilding, then verify prune removes
+                // BOTH incoming (1 -> 2) and outgoing (2 -> 3) edges touching disabled entry 2.
+                tx.execute(
+                    "UPDATE world_entries SET disabled = 1 WHERE book_name = 'BookA' AND uid = 2",
+                    [],
+                )
+                .map_err(|e| map_sqlite_error("disable entry 2", e))?;
+
+                let pruned = prune_orphan_world_edges_for_book_in_tx(tx, "BookA")?;
+                assert_eq!(pruned, 2);
+
+                let remaining: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM world_edges WHERE source_book = 'BookA'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("count world_edges", e))?;
+                assert_eq!(remaining, 0);
+                Ok(())
+            })
+            .expect("prune disabled endpoints");
+    }
+
+    #[test]
+    fn rebuild_book_world_edges_noops_when_world_edges_table_absent() {
+        let mut conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let tx = conn.transaction().expect("begin tx");
+        assert_eq!(
+            rebuild_book_world_edges_in_tx(&tx, "LegacyBook", 100).expect("noop pre-v8"),
+            0
+        );
+        assert_eq!(
+            prune_orphan_world_edges_for_book_in_tx(&tx, "LegacyBook").expect("noop pre-v8"),
+            0
+        );
+    }
 }

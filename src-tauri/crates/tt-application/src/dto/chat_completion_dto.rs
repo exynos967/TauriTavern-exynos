@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tt_contracts::llm_ir::CanonicalMessage;
 use tt_contracts::observability::RequestDescriptionDto;
 use tt_ports::repositories::chat_completion_repository::ChatCompletionSource;
 
@@ -43,9 +44,23 @@ pub struct ChatCompletionStatusRequestDto {
 pub struct ChatCompletionGenerateRequestDto {
     #[serde(flatten)]
     pub payload: Map<String, Value>,
+    #[serde(skip)]
+    pub canonical_messages: Option<Vec<CanonicalMessage>>,
 }
 
 impl ChatCompletionGenerateRequestDto {
+    pub fn from_payload(payload: Map<String, Value>) -> Self {
+        Self {
+            payload,
+            canonical_messages: None,
+        }
+    }
+
+    pub fn with_canonical_messages(mut self, canonical_messages: Vec<CanonicalMessage>) -> Self {
+        self.canonical_messages = Some(canonical_messages);
+        self
+    }
+
     pub fn get_string(&self, key: &str) -> Option<&str> {
         self.payload.get(key).and_then(Value::as_str)
     }

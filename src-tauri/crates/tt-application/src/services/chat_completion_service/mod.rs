@@ -18,10 +18,15 @@ use tt_domain::ios_policy::{IosPolicyActivationReport, IosPolicyScope};
 use tt_domain::models::claude_model::supports_one_hour_prompt_cache;
 use tt_domain::models::settings::{PromptCacheTtl, TauriTavernSettings};
 use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
+pub(crate) use tt_ports::repositories::chat_completion_repository::{
+    CACHE_HISTORY_END_FIELD, CACHE_SCOPE_FIELD, CACHE_STATIC_PREFIX_END_FIELD, FETCH_REWRITE_FIELD,
+    PROVENANCE_FIELD, STABLE_CHAT_ID_FIELD,
+};
 use tt_ports::repositories::chat_completion_repository::{
     CHAT_COMPLETION_PROVIDER_STATE_FIELD, ChatCompletionApiConfig,
     ChatCompletionNormalizationReport, ChatCompletionRepository, ChatCompletionSource,
-    ChatCompletionStreamDelta, GenerationCall,
+    ChatCompletionStreamDelta, ChatCompletionWireCodec, ChatCompletionWirePayloadRequest,
+    CustomApiFormat, GenerationCall,
 };
 use tt_ports::repositories::prompt_cache_repository::{
     PromptCacheKey, PromptCacheRepository, PromptDigestSnapshot,
@@ -31,12 +36,9 @@ use tt_ports::repositories::settings_repository::SettingsRepository;
 
 mod additional_parameters;
 mod config;
-mod custom_api_format;
 mod custom_parameters;
 pub(crate) mod exchange;
-mod model_capabilities;
 pub(super) mod opencode;
-mod payload;
 mod prompt_caching;
 mod prompt_caching_plan;
 
@@ -46,12 +48,6 @@ use self::exchange::{
 };
 
 const OPENAI_SOURCE: &str = ChatCompletionSource::OpenAi.key();
-pub(crate) const STABLE_CHAT_ID_FIELD: &str = "_tauritavern_stable_chat_id";
-pub(crate) const CACHE_SCOPE_FIELD: &str = "_tauritavern_cache_scope";
-pub(crate) const CACHE_STATIC_PREFIX_END_FIELD: &str = "_tauritavern_cache_static_prefix_end";
-pub(crate) const CACHE_HISTORY_END_FIELD: &str = "_tauritavern_cache_history_end";
-pub(crate) const PROVENANCE_FIELD: &str = "_tauritavern_provenance";
-const FETCH_REWRITE_FIELD: &str = "_tauritavern_fetch_rewrite";
 
 fn parse_fetch_rewrite(
     raw: Option<&Value>,
@@ -129,6 +125,7 @@ struct PreparedChatCompletionRequest {
 
 pub struct ChatCompletionService {
     chat_completion_repository: Arc<dyn ChatCompletionRepository>,
+    wire_codec: Arc<dyn ChatCompletionWireCodec>,
     secret_repository: Arc<dyn SecretRepository>,
     settings_repository: Arc<dyn SettingsRepository>,
     prompt_cache_repository: Arc<dyn PromptCacheRepository>,
@@ -139,6 +136,7 @@ pub struct ChatCompletionService {
 impl ChatCompletionService {
     pub fn new(
         chat_completion_repository: Arc<dyn ChatCompletionRepository>,
+        wire_codec: Arc<dyn ChatCompletionWireCodec>,
         secret_repository: Arc<dyn SecretRepository>,
         settings_repository: Arc<dyn SettingsRepository>,
         prompt_cache_repository: Arc<dyn PromptCacheRepository>,
@@ -147,6 +145,7 @@ impl ChatCompletionService {
     ) -> Self {
         Self {
             chat_completion_repository,
+            wire_codec,
             secret_repository,
             settings_repository,
             prompt_cache_repository,
@@ -560,7 +559,28 @@ impl ChatCompletionService {
         config.provenance = provenance;
         config.fetch_rewrite = parse_fetch_rewrite(dto.payload.get(FETCH_REWRITE_FIELD))?;
         apply_chat_session_header(source, &dto.payload, &mut config)?;
-        let (endpoint_path, mut upstream_payload) = payload::build_payload(source, dto.payload)?;
+        let mut wire_payload = dto.payload;
+        for internal_field in [
+            STABLE_CHAT_ID_FIELD,
+            CACHE_SCOPE_FIELD,
+            CACHE_STATIC_PREFIX_END_FIELD,
+            CACHE_HISTORY_END_FIELD,
+            PROVENANCE_FIELD,
+            FETCH_REWRITE_FIELD,
+        ] {
+            wire_payload.remove(internal_field);
+        }
+        let mut wire_request =
+            ChatCompletionWirePayloadRequest::from_payload(source, provider_format, wire_payload);
+        if let Some(canonical_messages) = dto.canonical_messages {
+            wire_request = wire_request.with_canonical_messages(canonical_messages);
+        }
+        let encoded = self
+            .wire_codec
+            .encode_request(wire_request)
+            .map_err(ApplicationError::from)?;
+        let endpoint_path = encoded.endpoint_path;
+        let mut upstream_payload = encoded.body;
         additional_parameters.apply_body_overrides(&mut upstream_payload)?;
         let mut prepared = PreparedChatCompletionRequest {
             source,
@@ -879,7 +899,9 @@ fn resolve_status_model_list_source(
         return Ok(source);
     }
 
-    Ok(custom_api_format::CustomApiFormat::parse(custom_api_format)?.model_list_source())
+    Ok(CustomApiFormat::parse(custom_api_format)
+        .map_err(ApplicationError::from)?
+        .model_list_source())
 }
 
 fn apply_nanogpt_claude_cache_control(payload: &mut Value, ttl: &str) -> bool {
@@ -1113,8 +1135,9 @@ mod tests {
         use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
         use tt_ports::repositories::chat_completion_repository::{
             ChatCompletionNormalizationReport, ChatCompletionRepository,
-            ChatCompletionRepositoryGenerateResponse, ChatCompletionStreamDelta, GenerationCall,
-            WireRequest,
+            ChatCompletionRepositoryGenerateResponse, ChatCompletionStreamDelta,
+            ChatCompletionWireCodec, ChatCompletionWirePayloadRequest, EncodedWirePayload,
+            GenerationCall, WireRequest,
         };
         use tt_ports::repositories::prompt_cache_repository::{
             PromptCacheRepository, PromptDigestSnapshot,
@@ -1245,6 +1268,46 @@ mod tests {
             }
         }
 
+        struct TestClaudeWireCodec;
+
+        impl ChatCompletionWireCodec for TestClaudeWireCodec {
+            fn encode_request(
+                &self,
+                request: ChatCompletionWirePayloadRequest,
+            ) -> Result<EncodedWirePayload, DomainError> {
+                let mut body = serde_json::Map::new();
+                for key in ["model", "stream", "top_k"] {
+                    if let Some(value) = request.payload.get(key) {
+                        body.insert(key.to_string(), value.clone());
+                    }
+                }
+                let messages = request
+                    .payload
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|msg| {
+                        let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+                        let text = msg
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        json!({
+                            "role": if role == "system" { "user" } else { role },
+                            "content": [{ "type": "text", "text": text }]
+                        })
+                    })
+                    .collect();
+                body.insert("messages".to_string(), Value::Array(messages));
+                Ok(EncodedWirePayload {
+                    endpoint_path: "/messages".to_string(),
+                    body: Value::Object(body),
+                })
+            }
+        }
+
         let chat_repo = Arc::new(RecordingChatRepo::default());
         let cache_repo = Arc::new(RecordingPromptCacheRepo::default());
         let settings_repo = TestSettingsRepository::new();
@@ -1257,6 +1320,7 @@ mod tests {
             resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap();
         let service = ChatCompletionService::new(
             chat_repo.clone(),
+            Arc::new(TestClaudeWireCodec),
             Arc::new(crate::test_support::TestSecretRepository::always(
                 "sk-ant-test",
             )),
@@ -1266,8 +1330,8 @@ mod tests {
             ios_policy,
         );
 
-        let dto_from = |value: Value| ChatCompletionGenerateRequestDto {
-            payload: value.as_object().unwrap().clone(),
+        let dto_from = |value: Value| {
+            ChatCompletionGenerateRequestDto::from_payload(value.as_object().unwrap().clone())
         };
 
         let turn1 = dto_from(json!({
@@ -1342,5 +1406,214 @@ mod tests {
             preview.http.url,
             format!("{}{}", sent.base_url, sent.endpoint_path)
         );
+    }
+
+    #[tokio::test]
+    async fn chat_completion_service_forwards_canonical_messages_ir_to_wire_codec() {
+        use std::borrow::Cow;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        use async_trait::async_trait;
+        use tt_contracts::llm_ir::{CanonicalContentPart, CanonicalMessage, CanonicalRole};
+        use tt_contracts::observability::{RequestDescriptionDto, RequestTransportDto};
+        use tt_domain::errors::DomainError;
+        use tt_domain::ios_policy::{IosPolicyScope, resolve_ios_policy_activation_report};
+        use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
+        use tt_ports::repositories::chat_completion_repository::{
+            ChatCompletionRepository, ChatCompletionRepositoryGenerateResponse,
+            ChatCompletionStreamDelta, ChatCompletionWireCodec, ChatCompletionWirePayloadRequest,
+            EncodedWirePayload, GenerationCall, WireRequest,
+        };
+        use tt_ports::repositories::prompt_cache_repository::{
+            PromptCacheRepository, PromptDigestSnapshot,
+        };
+
+        use crate::dto::chat_completion_dto::ChatCompletionGenerateRequestDto;
+        use crate::services::agent_run_retention_test_support::TestSettingsRepository;
+        use crate::services::generation_runtime::GenerationRuntime;
+
+        struct DummyChatRepo;
+
+        #[async_trait]
+        impl ChatCompletionRepository for DummyChatRepo {
+            async fn list_models(
+                &self,
+                _source: ChatCompletionSource,
+                _config: &ChatCompletionApiConfig,
+            ) -> Result<Value, DomainError> {
+                unreachable!()
+            }
+
+            async fn generate(
+                &self,
+                _source: ChatCompletionSource,
+                _config: &ChatCompletionApiConfig,
+                _endpoint_path: &str,
+                _payload: &Value,
+            ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+                unreachable!()
+            }
+
+            async fn generate_stream(
+                &self,
+                _source: ChatCompletionSource,
+                _config: &ChatCompletionApiConfig,
+                _endpoint_path: &str,
+                _payload: &Value,
+                _sender: GenerationStreamSender,
+                _cancel: GenerationCancelReceiver,
+            ) -> Result<(), DomainError> {
+                unreachable!()
+            }
+
+            async fn generate_with_deltas(
+                &self,
+                _source: ChatCompletionSource,
+                _config: &ChatCompletionApiConfig,
+                _endpoint_path: &str,
+                _payload: &Value,
+                _on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
+            ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
+                unreachable!()
+            }
+
+            async fn close_provider_session(&self, _session_id: &str) {}
+
+            fn describe_request<'a>(
+                &self,
+                _source: ChatCompletionSource,
+                config: &ChatCompletionApiConfig,
+                endpoint_path: &str,
+                payload: &'a Value,
+                _call: GenerationCall,
+            ) -> Result<WireRequest<'a>, DomainError> {
+                Ok(WireRequest {
+                    http: RequestDescriptionDto {
+                        transport: RequestTransportDto::Http,
+                        method: "POST".to_string(),
+                        url: format!("{}{endpoint_path}", config.base_url),
+                        headers: Vec::new(),
+                    },
+                    body: Cow::Borrowed(payload),
+                })
+            }
+        }
+
+        struct NoopPromptCacheRepo;
+
+        #[async_trait]
+        impl PromptCacheRepository for NoopPromptCacheRepo {
+            async fn load_prompt_digests(
+                &self,
+                _key: PromptCacheKey,
+            ) -> Result<Option<PromptDigestSnapshot>, DomainError> {
+                Ok(None)
+            }
+
+            async fn save_prompt_digests(
+                &self,
+                _key: PromptCacheKey,
+                _snapshot: PromptDigestSnapshot,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingWireCodec {
+            received_canonical: StdMutex<Vec<Option<Vec<CanonicalMessage>>>>,
+        }
+
+        impl ChatCompletionWireCodec for RecordingWireCodec {
+            fn encode_request(
+                &self,
+                request: ChatCompletionWirePayloadRequest,
+            ) -> Result<EncodedWirePayload, DomainError> {
+                self.received_canonical
+                    .lock()
+                    .unwrap()
+                    .push(request.canonical_messages.clone());
+                let messages = request
+                    .canonical_messages
+                    .map(|msgs| {
+                        msgs.into_iter()
+                            .map(CanonicalMessage::into_openai_value)
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        request
+                            .payload
+                            .get("messages")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default()
+                    });
+                Ok(EncodedWirePayload {
+                    endpoint_path: "/chat/completions".to_string(),
+                    body: json!({
+                        "model": request.payload.get("model").cloned().unwrap_or(Value::Null),
+                        "messages": messages,
+                    }),
+                })
+            }
+        }
+
+        let wire_codec = Arc::new(RecordingWireCodec::default());
+        let service = ChatCompletionService::new(
+            Arc::new(DummyChatRepo),
+            wire_codec.clone(),
+            Arc::new(crate::test_support::TestSecretRepository::always(
+                "sk-openai-test",
+            )),
+            TestSettingsRepository::new(),
+            Arc::new(NoopPromptCacheRepo),
+            Arc::new(GenerationRuntime::new(None, false)),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        );
+
+        let mut system = CanonicalMessage::new(CanonicalRole::System);
+        system
+            .parts
+            .push(CanonicalContentPart::Text("IR system prompt".to_string()));
+        let mut user = CanonicalMessage::new(CanonicalRole::User);
+        user.parts
+            .push(CanonicalContentPart::Text("IR user turn".to_string()));
+        let ir_messages = vec![system, user];
+
+        let ir_dto = ChatCompletionGenerateRequestDto::from_payload(
+            json!({
+                "chat_completion_source": "openai",
+                "model": "gpt-4o",
+                "messages": [{ "role": "user", "content": "stale fallback should be ignored" }]
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .with_canonical_messages(ir_messages.clone());
+
+        let preview = service.preview_request(ir_dto).await.unwrap();
+        assert_eq!(preview.body["messages"][0]["role"], "system");
+        assert_eq!(preview.body["messages"][0]["content"], "IR system prompt");
+        assert_eq!(preview.body["messages"][1]["content"], "IR user turn");
+
+        // Deserialized JSON IPC request keeps canonical_messages as None.
+        let ipc_dto: ChatCompletionGenerateRequestDto = serde_json::from_value(json!({
+            "chat_completion_source": "openai",
+            "model": "gpt-4o",
+            "messages": [{ "role": "user", "content": "IPC raw message" }]
+        }))
+        .unwrap();
+        assert!(ipc_dto.canonical_messages.is_none());
+        let ipc_preview = service.preview_request(ipc_dto).await.unwrap();
+        assert_eq!(
+            ipc_preview.body["messages"][0]["content"],
+            "IPC raw message"
+        );
+
+        let recorded = wire_codec.received_canonical.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], Some(ir_messages));
+        assert_eq!(recorded[1], None);
     }
 }

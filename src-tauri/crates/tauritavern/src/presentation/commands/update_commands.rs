@@ -24,6 +24,7 @@ pub async fn check_for_update(
 
     app_state
         .services
+        .platform
         .update_service
         .check_for_update(channel)
         .await

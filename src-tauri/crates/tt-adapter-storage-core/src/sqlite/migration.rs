@@ -1254,6 +1254,44 @@ pub fn migrate_core_flat_data_in_tx_with_options(
         &mut migrated_files,
     )?;
 
+    if mode == MigrationMode::ArchiveOverlayImport {
+        use crate::preset_file_naming::read_named_preset_file_blocking;
+        use crate::{ALL_PRESET_TYPES, preset_type_db_key, validate_preset_name};
+
+        for preset_type in &ALL_PRESET_TYPES {
+            let preset_dir = default_user.join(preset_type.directory_name());
+            if !existing_dir(&preset_dir)? {
+                continue;
+            }
+            let type_key = preset_type_db_key(preset_type);
+            for file_path in sorted_json_files(&preset_dir)? {
+                let parsed = read_named_preset_file_blocking(&file_path)?;
+                let name = validate_preset_name(&parsed.name)?;
+                let digest = sha256_hex(parsed.raw_content.as_bytes());
+                let mtime_ms = file_mtime_ms(&file_path);
+                exec(
+                    tx,
+                    "INSERT INTO presets
+                        (preset_type, name, raw_json, sha256, revision, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5)
+                     ON CONFLICT(preset_type, name) DO UPDATE SET
+                        raw_json = excluded.raw_json,
+                        sha256 = excluded.sha256,
+                        revision = presets.revision + 1,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![type_key, name, parsed.raw_content, digest, mtime_ms],
+                    "Failed to import preset during archive overlay",
+                )?;
+                record_migrated_file_bytes(
+                    &mut migrated_files,
+                    source_root,
+                    &file_path,
+                    parsed.raw_content.as_bytes(),
+                )?;
+            }
+        }
+    }
+
     let secrets_path = default_user.join("secrets.json");
     if existing_file(&secrets_path)? {
         let raw = read_utf8_json_file(&secrets_path)?;

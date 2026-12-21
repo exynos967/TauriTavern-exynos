@@ -9,6 +9,8 @@ mod http_stable_diffusion_repository;
 mod http_text_completion_repository;
 mod http_translate_repository;
 mod http_tts_repository;
+mod payload;
+pub mod provider_profile;
 mod provider_request;
 mod provider_response;
 mod workers_ai_models;
@@ -23,3 +25,9 @@ pub use http_stable_diffusion_repository::HttpStableDiffusionRepository;
 pub use http_text_completion_repository::HttpTextCompletionRepository;
 pub use http_translate_repository::HttpTranslateRepository;
 pub use http_tts_repository::HttpTtsRepository;
+pub use payload::ProviderWirePayloadBuilder;
+pub use provider_profile::{
+    AuthHeaderStyle, JsonSchemaWireStyle, ModelCatalogKind, OPENAI_COMPAT_PROVIDER_PROFILES,
+    OpenAiCompatProviderProfile, ReasoningEffortPolicy, WebSearchWireStyle,
+    openai_compat_provider_profile, openai_compat_provider_profile_by_key,
+};

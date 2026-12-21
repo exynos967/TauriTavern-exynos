@@ -4,7 +4,9 @@ use serde::Deserialize;
 use tauri::{ResourceId, Runtime, State, Webview};
 
 use crate::app::AppState;
-use crate::presentation::commands::chunk_body::{chunk_bytes_from_request, commit_headers};
+use crate::presentation::commands::chunked_commit::{
+    abort_commit, append_commit_chunk, finish_commit,
+};
 use crate::presentation::errors::CommandError;
 use tt_application::dto::chat_history_dto::{ChatHistoryLocator, CurrentCommitReason};
 use tt_contracts::byte_commit::CommitBegin;
@@ -48,6 +50,7 @@ pub async fn begin_chat_commit<R: Runtime>(
     };
     app_state
         .services
+        .library
         .chat_commit_service
         .begin(target, operation)
         .await
@@ -59,15 +62,7 @@ pub async fn append_chat_commit_chunk(
     request: tauri::ipc::Request<'_>,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<u64, CommandError> {
-    let (session_id, offset) = commit_headers(&request)?;
-    let bytes = chunk_bytes_from_request(&request)?;
-
-    app_state
-        .services
-        .chat_commit_service
-        .append(session_id, offset, &bytes)
-        .await
-        .map_err(Into::into)
+    append_commit_chunk(&*app_state.services.library.chat_commit_service, request).await
 }
 
 #[tauri::command]
@@ -77,12 +72,13 @@ pub async fn finish_chat_commit(
     commit_reason: CurrentCommitReason,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Option<tt_contracts::chat::ChatVariableProjection>, CommandError> {
-    app_state
-        .services
-        .chat_commit_service
-        .finish(&session_id, expected_size, commit_reason)
-        .await
-        .map_err(Into::into)
+    finish_commit(
+        &*app_state.services.library.chat_commit_service,
+        &session_id,
+        expected_size,
+        commit_reason,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -90,10 +86,9 @@ pub async fn abort_chat_commit(
     session_id: String,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<(), CommandError> {
-    app_state
-        .services
-        .chat_commit_service
-        .abort(&session_id)
-        .await
-        .map_err(Into::into)
+    abort_commit(
+        &*app_state.services.library.chat_commit_service,
+        &session_id,
+    )
+    .await
 }

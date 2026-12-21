@@ -16,6 +16,7 @@ pub async fn save_theme(
 
     app_state
         .services
+        .library
         .theme_service
         .save_theme(&json)
         .await
@@ -31,6 +32,7 @@ pub async fn delete_theme(
 
     app_state
         .services
+        .library
         .theme_service
         .delete_theme(&dto.name)
         .await

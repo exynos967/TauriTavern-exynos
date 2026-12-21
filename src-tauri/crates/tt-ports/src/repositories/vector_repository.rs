@@ -80,6 +80,16 @@ pub struct VectorMatch {
 pub trait VectorRepository: Send + Sync {
     async fn list_hashes(&self, scope: &VectorScope) -> Result<Vec<i64>, DomainError>;
 
+    /// Lists indexed item hashes for `scope` restricted to a specific embedding `dimension`.
+    /// Implementations that do not partition by dimension fall back to [`Self::list_hashes`].
+    async fn list_hashes_for_dimension(
+        &self,
+        scope: &VectorScope,
+        _dimension: usize,
+    ) -> Result<Vec<i64>, DomainError> {
+        self.list_hashes(scope).await
+    }
+
     async fn upsert(
         &self,
         scope: &VectorScope,

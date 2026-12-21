@@ -26,12 +26,18 @@ impl DataChangeReconciler for ServiceCacheReconciler {
             "Refreshing SQLite state and runtime caches after external data change"
         );
 
-        let library = Arc::clone(&self.sqlite_library);
-        tokio::task::spawn_blocking(move || library.reopen_and_verify())
-            .await
-            .map_err(|error| {
-                DomainError::InternalError(format!("SQLite reconcile task failed: {error}"))
-            })??;
+        // Selective sync (`tt_sync_pull` / `lan_sync`) mutates SQLite strictly through
+        // transactional `SqliteSyncProjection::apply_mutations` and never swaps `library.db`
+        // on disk, so a full-database `PRAGMA quick_check` scan is unnecessary overhead.
+        // Archive imports and other file-level replacements still run `reopen_and_verify`.
+        if !matches!(reason, "tt_sync_pull" | "lan_sync") {
+            let library = Arc::clone(&self.sqlite_library);
+            tokio::task::spawn_blocking(move || library.reopen_and_verify())
+                .await
+                .map_err(|error| {
+                    DomainError::InternalError(format!("SQLite reconcile task failed: {error}"))
+                })??;
+        }
 
         self.chat_history_coordinator.invalidate_all_pending().await;
         self.mcp_service.clear_catalog_memory();

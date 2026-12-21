@@ -14,6 +14,7 @@ pub async fn save_quick_reply_set(
 
     app_state
         .services
+        .library
         .quick_reply_service
         .save_quick_reply_set(&json)
         .await
@@ -29,6 +30,7 @@ pub async fn delete_quick_reply_set(
 
     app_state
         .services
+        .library
         .quick_reply_service
         .delete_quick_reply_set(&name)
         .await

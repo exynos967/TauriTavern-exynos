@@ -101,7 +101,7 @@ async fn large_worldinfo_hybrid_4path_recall_budget_cap_and_closeall_recovery() 
         .await
         .expect("batch upsert 520 entries");
 
-    // Sync vectors into isolated `worldinfo-v1.redb` and graph into `tt_worldinfo_graph`.
+    // Sync vectors into unified `vectors-v2.redb` ("worldinfo" namespace) and graph into SQLite `world_edges`.
     let vec_count = fixture
         .world_info_engine
         .sync_book_vectors(book, LocalEmbeddingModel::default())
@@ -118,14 +118,12 @@ async fn large_worldinfo_hybrid_4path_recall_budget_cap_and_closeall_recovery() 
         "expected deterministic mentions/group edges"
     );
 
-    // Verify ST Vector store `tauritavern-v1.redb` purge_all cannot wipe `worldinfo-v1.redb`.
-    let st_vector_repo = RedbVectorRepository::with_cache_size(
-        root.join("default-user/vectors/tauritavern-v1.redb"),
-        4 * 1024 * 1024,
-    );
+    // Verify ST Vector namespace (`st_vectors`) purge_all on the SAME `vectors-v2.redb`
+    // store cannot wipe the `worldinfo` namespace!
+    let st_vector_repo = fixture.vector_store.namespaced("st_vectors");
     st_vector_repo.purge_all().await.expect("purge ST vectors");
 
-    // Simulate Archive/Sync closing every TriviumDB namespace; engine must transparently reopen.
+    // Simulate Archive/Sync closing every TriviumDB namespace; WorldInfo SQLite graph is unaffected.
     fixture
         .database_service
         .execute(DatabaseRequest::CloseAll)
@@ -545,6 +543,13 @@ async fn context_compiler_preserves_kv_cache_prefix_across_dynamic_turns_and_iso
         evaluate_ejs: true,
         extension_prompts: Vec::new(),
         include_world_info: true,
+        active_character_name: None,
+        group_member_names: Vec::new(),
+        quiet_prompt: None,
+        quiet_image: None,
+        impersonate_prompt: None,
+        continue_mode: false,
+        character_id: None,
     };
 
     let turn1 = fixture
@@ -912,4 +917,168 @@ fn external_database_command_rejects_and_hides_reserved_tt_namespaces() {
         DatabaseResponse::Namespaces(list) => assert_eq!(list, vec!["user_notes".to_string()]),
         _ => panic!("expected Namespaces response"),
     }
+}
+
+#[tokio::test]
+async fn worldinfo_sync_book_vectors_rebuilds_new_dimension_partition_on_same_scope() {
+    use tt_contracts::world_info::WorldInfoSearchMode;
+    use tt_ports::repositories::vector_repository::{
+        LocalEmbeddingRepository, LocalEmbeddingRequest, RemoteEmbeddingBatch,
+        RemoteEmbeddingCatalog, RemoteEmbeddingRepository, RemoteEmbeddingRequest,
+        VectorRepository,
+    };
+
+    struct SwitchableDimEmbeddingRepo {
+        dim: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RemoteEmbeddingRepository for SwitchableDimEmbeddingRepo {
+        async fn embed(
+            &self,
+            _request: RemoteEmbeddingRequest,
+        ) -> Result<RemoteEmbeddingBatch, DomainError> {
+            unreachable!()
+        }
+
+        async fn list_models(
+            &self,
+            _catalog: RemoteEmbeddingCatalog,
+        ) -> Result<Vec<Value>, DomainError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[async_trait]
+    impl LocalEmbeddingRepository for SwitchableDimEmbeddingRepo {
+        async fn embed(
+            &self,
+            request: LocalEmbeddingRequest,
+        ) -> Result<Vec<Vec<f32>>, DomainError> {
+            let dim = self.dim.load(Ordering::SeqCst);
+            Ok(request
+                .texts
+                .iter()
+                .map(|text| {
+                    let mut v = vec![0.0_f32; dim];
+                    for (i, b) in text.bytes().enumerate() {
+                        v[i % dim] += f32::from(b) / 255.0;
+                    }
+                    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    if norm > 0.0 {
+                        for x in &mut v {
+                            *x /= norm;
+                        }
+                    } else {
+                        v[0] = 1.0;
+                    }
+                    v
+                })
+                .collect())
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = agent_runtime_fixture(temp.path());
+    let book = "DimSwitchLore";
+    let dim = Arc::new(AtomicUsize::new(8));
+    let embed_repo = Arc::new(SwitchableDimEmbeddingRepo {
+        dim: Arc::clone(&dim),
+    });
+    let embed_svc = Arc::new(EmbeddingService::new(
+        embed_repo.clone(),
+        embed_repo,
+        Arc::new(SqliteSecretRepository::new(Arc::clone(
+            &fixture.sqlite_library,
+        ))),
+        tt_domain::ios_policy::resolve_ios_policy_activation_report(
+            tt_domain::ios_policy::IosPolicyScope::Ignored,
+            None,
+            None,
+        )
+        .expect("ios policy"),
+    ));
+    let tok_svc = Arc::new(TokenizationService::new(Arc::new(
+        MiktikTokenizerRepository::new(
+            temp.path().join("tokenizers_dim"),
+            Arc::new(HttpClientPool::new("test")),
+        ),
+    )));
+    let wi_vec_repo: Arc<dyn VectorRepository> =
+        Arc::new(fixture.vector_store.namespaced("worldinfo"));
+    let engine = WorldInfoEngineService::new(
+        fixture.world_info_repository.clone(),
+        wi_vec_repo,
+        embed_svc,
+        tok_svc,
+    );
+
+    engine
+        .upsert_entries_batch(
+            book,
+            vec![
+                make_entry(
+                    book,
+                    1,
+                    "Sun Spire",
+                    &["sunspire"],
+                    "Golden sun spire towering above the desert.",
+                    false,
+                    "",
+                ),
+                make_entry(
+                    book,
+                    2,
+                    "Moon Crypt",
+                    &["mooncrypt"],
+                    "Silver moon crypt beneath the frozen sea.",
+                    false,
+                    "",
+                ),
+            ],
+        )
+        .await
+        .expect("seed entries");
+
+    // 1. Initial sync indexes 2 entries under dim=8; immediate second sync is a 0-work no-op.
+    assert_eq!(
+        engine
+            .sync_book_vectors(book, LocalEmbeddingModel::default())
+            .await
+            .expect("initial dim=8 sync"),
+        2
+    );
+    assert_eq!(
+        engine
+            .sync_book_vectors(book, LocalEmbeddingModel::default())
+            .await
+            .expect("idempotent dim=8 sync"),
+        0
+    );
+
+    // 2. Switch embedding output dimension from 8 -> 16 under the EXACT SAME VectorScope.
+    // Dimension-scoped `list_hashes_for_dimension` must rebuild all 2 entries for dim=16!
+    dim.store(16, Ordering::SeqCst);
+    assert_eq!(
+        engine
+            .sync_book_vectors(book, LocalEmbeddingModel::default())
+            .await
+            .expect("dim=16 rebuild sync"),
+        2
+    );
+    let hits = engine
+        .search(
+            "Golden sun spire towering above the desert",
+            Some(&[book.to_string()]),
+            Some(&[WorldInfoSearchMode::Vector]),
+            5,
+            LocalEmbeddingModel::default(),
+        )
+        .await
+        .expect("dim=16 vector search succeeds");
+    assert!(
+        hits.hits.iter().any(|hit| hit.uid == 1),
+        "expected dim=16 vector search to recall uid=1, got: {:?}",
+        hits.hits
+    );
 }
