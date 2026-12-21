@@ -397,7 +397,7 @@ function buildTextGenFormsHtml() {
 // ---------------------------------------------------------------------------
 
 const OPENAI_STATIC_MODELS = [
-    { group: 'GPT-6', options: ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna'] },
+    { group: 'GPT-6', options: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna'] },
     { group: 'GPT-5.6', options: ['gpt-5.6', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'] },
     { group: 'GPT-5.5', options: ['gpt-5.5', 'gpt-5.5-2026-04-23'] },
     { group: 'GPT-5.4', options: ['gpt-5.4', 'gpt-5.4-2026-03-05', 'gpt-5.4-mini', 'gpt-5.4-mini-2026-03-17', 'gpt-5.4-nano', 'gpt-5.4-nano-2026-03-17'] },
@@ -445,7 +445,7 @@ const AI21_STATIC_MODELS = [
 ];
 
 const GEMINI_SHARED_GROUPS = [
-    { group: 'Gemini 4', options: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-hydrogen'] },
+    { group: 'Gemini 4', options: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-helium'] },
     { group: 'Gemini 3.8', options: ['gemini-3.8-flash'] },
     { group: 'Gemini 3.7', options: ['gemini-3.7-flash'] },
     { group: 'Gemini 3.6', options: ['gemini-3.6-flash'] },
@@ -548,7 +548,7 @@ const COHERE_STATIC_MODELS = [
             'c4ai-aya-vision-8b', 'c4ai-aya-vision-32b',
             'command-light', 'command', 'command-r', 'command-r-plus',
             'command-r-08-2024', 'command-r-plus-08-2024', 'command-r7b-12-2024',
-            'command-a-03-2025', 'command-a-vision-07-2025',
+            'command-a-03-2025', 'command-a-vision-07-2025', 'command-a-plus-05-2026',
         ],
     },
     { group: 'Nightly', options: ['command-light-nightly', 'command-nightly'] },
@@ -733,7 +733,7 @@ function buildChatCompletionFormsHtml() {
                 ['global', 'Global (minimax.io)'],
                 ['cn', 'China (minimaxi.com)'],
             ]),
-            modelSelect: { id: 'model_minimax_select', label: 'MiniMax Model', wrapDiv: false, options: ['MiniMax-M3.1-Flash', 'MiniMax-M3'] },
+            modelSelect: { id: 'model_minimax_select', label: 'MiniMax Model', wrapDiv: false, options: ['MiniMax-M4', 'MiniMax-M4-Highspeed', 'MiniMax-M3.1-Flash', 'MiniMax-M3'] },
         }),
         buildAwsBedrockFormHtml(),
         renderChatForm({

@@ -6879,7 +6879,7 @@ function getGeminiMaxContext(model, isUnlocked) {
         [/gemini-3\.1-flash-image/, max_128k],
         [/gemini-3-pro-image/, max_64k],
         [/gemini-(?:3[.\d]*|2\.(?:5|0))-(pro|flash)/, max_1mil],
-        [/gemini-4/, max_1mil],
+        [/gemini-(?:4|helium)/, max_1mil],
         [/(gemini-exp|learnlm-2\.0-flash|gemini-robotics)/, max_1mil],
         [/gemma-3-27b-it/, max_128k],
         [/gemma-3n-e4b-it/, max_8k],
@@ -7218,7 +7218,7 @@ function getSourceLimitSpec(source, value) {
             let maxContext = max_4k;
             if (unlocked) maxContext = unlocked_max;
             else if (['command-light-nightly', 'command-light', 'command'].includes(m)) maxContext = max_4k;
-            else if (m.includes('command-r') || ['c4ai-aya-23', 'c4ai-aya-expanse-32b', 'command-nightly', 'command-a-vision-07-2025'].includes(m)) maxContext = max_128k;
+            else if (m.includes('command-r') || ['c4ai-aya-23', 'c4ai-aya-expanse-32b', 'command-nightly', 'command-a-vision-07-2025', 'command-a-plus-05-2026'].includes(m)) maxContext = max_128k;
             else if (m === 'command-a-03-2025') maxContext = max_256k;
             else if (['c4ai-aya-23-8b', 'c4ai-aya-expanse-8b'].includes(m)) maxContext = max_8k;
             else if (['c4ai-aya-vision-8b', 'c4ai-aya-vision-32b'].includes(m)) maxContext = max_16k;
@@ -7627,11 +7627,13 @@ export function isImageInliningSupported(settings = oai_settings) {
         // Cohere
         'c4ai-aya-vision',
         'command-a-vision',
+        'command-a-plus',
         // Google AI Studio
         'gemini-2.0',
         'gemini-2.5',
         'gemini-3',
         'gemini-4',
+        'gemini-helium',
         'gemini-exp-1206',
         'learnlm',
         'gemini-robotics',
@@ -7660,6 +7662,7 @@ export function isImageInliningSupported(settings = oai_settings) {
         'glm-4.6v',
         'autoglm-phone',
         // MiniMax
+        'MiniMax-M4',
         'MiniMax-M3',
         // SiliconFlow
         'Qwen/Qwen3-VL-32B-Instruct',
@@ -7729,6 +7732,7 @@ export function isVideoInliningSupported(settings = oai_settings) {
         'gemini-exp-1206',
         'gemini-3',
         'gemini-4',
+        'gemini-helium',
         'gemma-4',
         // Z.AI (GLM)
         'glm-5.4',
@@ -7736,6 +7740,7 @@ export function isVideoInliningSupported(settings = oai_settings) {
         'glm-4.5v',
         'glm-4.6v',
         // MiniMax
+        'MiniMax-M4',
         'MiniMax-M3',
     ];
 
@@ -7775,6 +7780,7 @@ export function isAudioInliningSupported(settings = oai_settings) {
         'gemini-2.5',
         'gemini-3',
         'gemini-4',
+        'gemini-helium',
         'gemini-exp-1206',
         'gpt-4o-audio',
         'gpt-4o-realtime',
@@ -7782,6 +7788,7 @@ export function isAudioInliningSupported(settings = oai_settings) {
         'gpt-4o-mini-realtime',
         'gpt-audio',
         'gpt-realtime',
+        'gpt-6.3-astra',
     ];
 
     switch (settings.chat_completion_source) {

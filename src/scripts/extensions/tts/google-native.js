@@ -6,7 +6,7 @@ import { BaseTtsProvider } from './tts-provider-base.js';
 export class GoogleNativeTtsProvider extends BaseTtsProvider {
     defaultSettings = {
         voiceMap: {},
-        model: 'gemini-3.1-flash-tts-preview',
+        model: 'gemini-3.8-flash-lite-tts',
         apiType: 'makersuite',
     };
 
@@ -33,6 +33,8 @@ export class GoogleNativeTtsProvider extends BaseTtsProvider {
                         key: 'model',
                         label: 'Model:',
                         options: [
+                            ['gemini-3.8-flash-lite-tts', 'Gemini 3.8 Flash-Lite TTS'],
+                            ['gemini-3.8-flash-tts', 'Gemini 3.8 Flash TTS'],
                             ['gemini-2.5-flash-preview-tts', 'Gemini 2.5 Flash Preview TTS'],
                             ['gemini-2.5-pro-preview-tts', 'Gemini 2.5 Pro Preview TTS'],
                             ['gemini-3.1-flash-tts-preview', 'Gemini 3.1 Flash TTS Preview'],

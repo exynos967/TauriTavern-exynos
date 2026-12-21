@@ -512,7 +512,7 @@ fn build_minimax(mut payload: Map<String, Value>) -> Result<(String, Value), Dom
         .get("model")
         .and_then(Value::as_str)
         .and_then(|model| VersionedModel::parse(model, "minimax-m"))
-        .is_some_and(|minimax| minimax.version == (3, 1) && minimax.is("flash"));
+        .is_some_and(|minimax| minimax.version >= (3, 1));
     if !always_thinks && payload.get("include_reasoning").and_then(Value::as_bool) == Some(false) {
         request.insert("thinking".to_string(), json!({ "type": "disabled" }));
     }
@@ -984,6 +984,8 @@ mod tests {
         for (model, thinking) in [
             ("MiniMax-M3", Some("disabled")),
             ("MiniMax-M3.1-Flash", None),
+            ("MiniMax-M4", None),
+            ("MiniMax-M4-Highspeed", None),
         ] {
             let (_, upstream) = build_source(
                 ChatCompletionSource::MiniMax,

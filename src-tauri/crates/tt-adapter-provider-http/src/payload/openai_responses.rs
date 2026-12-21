@@ -252,7 +252,7 @@ enum ResponsesInputContentPart {
 
 fn responses_input_message_content(
     content: Option<&Value>,
-    allow_images: bool,
+    allow_media: bool,
 ) -> Result<Value, DomainError> {
     let parts = parse_openai_chat_content(content)?;
 
@@ -261,7 +261,7 @@ fn responses_input_message_content(
     let mut has_blocks = false;
 
     for part in &parts {
-        match responses_input_content_part(part, allow_images)? {
+        match responses_input_content_part(part, allow_media)? {
             ResponsesInputContentPart::Text(fragment) => {
                 text.push_str(&fragment);
                 if !fragment.is_empty() {
@@ -287,24 +287,30 @@ fn responses_input_message_content(
 
 fn responses_input_content_part(
     part: &InputPart,
-    allow_images: bool,
+    allow_media: bool,
 ) -> Result<ResponsesInputContentPart, DomainError> {
-    match part {
-        InputPart::Text(fragment) => Ok(ResponsesInputContentPart::Text(fragment.clone())),
-        InputPart::Image(media) => Ok(ResponsesInputContentPart::Block(responses_input_image(
-            media,
-            allow_images,
-        )?)),
-        InputPart::Audio(_) | InputPart::Video(_) => Err(DomainError::InvalidData(
-            "OpenAI Responses translator does not support audio or video content parts".to_string(),
-        )),
-        InputPart::Unknown { ty, value } => responses_unknown_input_content_part(ty, value),
+    let block = match part {
+        InputPart::Text(fragment) => return Ok(ResponsesInputContentPart::Text(fragment.clone())),
+        InputPart::Unknown { ty, value } => return responses_unknown_input_content_part(ty, value),
+        InputPart::Image(media) => responses_input_image(media),
+        InputPart::Audio(media) => responses_input_audio(media)?,
+        InputPart::Video(_) => {
+            return Err(DomainError::InvalidData(
+                "OpenAI Responses translator does not support video content parts".to_string(),
+            ));
+        }
+    };
+    if !allow_media {
+        return Err(DomainError::InvalidData(
+            "OpenAI Responses media content is only supported on user and tool messages"
+                .to_string(),
+        ));
     }
+
+    Ok(ResponsesInputContentPart::Block(block))
 }
 
-fn responses_input_image(media: &MediaPart, allow_images: bool) -> Result<Value, DomainError> {
-    ensure_user_image_content_allowed(allow_images)?;
-
+fn responses_input_image(media: &MediaPart) -> Value {
     let mut block = Map::new();
     block.insert("type".to_string(), Value::String("input_image".to_string()));
     match &media.source {
@@ -325,6 +331,26 @@ fn responses_input_image(media: &MediaPart, allow_images: bool) -> Result<Value,
         block.insert("detail".to_string(), Value::String(detail.clone()));
     }
 
+    Value::Object(block)
+}
+
+fn responses_input_audio(media: &MediaPart) -> Result<Value, DomainError> {
+    let (field, value) = match &media.source {
+        MediaSource::DataUrl { mime_type, data } => {
+            ("audio_url", format!("data:{mime_type};base64,{data}"))
+        }
+        MediaSource::FileId(file_id) => ("file_id", file_id.clone()),
+        MediaSource::Url(_) => {
+            return Err(DomainError::InvalidData(
+                "OpenAI Responses audio must be a data URL or file id, not a remote URL"
+                    .to_string(),
+            ));
+        }
+    };
+
+    let mut block = Map::new();
+    block.insert("type".to_string(), Value::String("input_audio".to_string()));
+    block.insert(field.to_string(), Value::String(value));
     Ok(Value::Object(block))
 }
 
@@ -346,16 +372,6 @@ fn responses_unknown_input_content_part(
                 None => "OpenAI Responses content part is unsupported".to_string(),
             })
         })
-}
-
-fn ensure_user_image_content_allowed(allow_images: bool) -> Result<(), DomainError> {
-    if allow_images {
-        return Ok(());
-    }
-
-    Err(DomainError::InvalidData(
-        "OpenAI Responses image content is only supported on user messages".to_string(),
-    ))
 }
 
 fn unknown_text(value: &Value) -> Option<&str> {
@@ -810,30 +826,39 @@ mod tests {
     }
 
     #[test]
-    fn openai_responses_payload_rejects_audio_video_content_parts() {
+    fn openai_responses_payload_sends_audio_as_input_audio_and_rejects_video() {
         let audio_payload = json!({
             "chat_completion_source": "custom",
             "custom_api_format": "openai_responses",
-            "model": "gpt-5.5",
+            "model": "gpt-6.3-astra",
             "messages": [{
                 "role": "user",
-                "content": [{
-                    "type": "audio_url",
-                    "audio_url": { "url": "data:audio/mpeg;base64,AAAA" }
-                }]
+                "content": [
+                    { "type": "text", "text": "listen" },
+                    {
+                        "type": "audio_url",
+                        "audio_url": { "url": "data:audio/mpeg;base64,AAAA" }
+                    }
+                ]
             }]
         })
         .as_object()
         .cloned()
         .expect("payload must be object");
 
-        let audio_error = build(audio_payload).expect_err("audio should fail");
-        assert!(audio_error.to_string().contains("audio or video"));
+        let (_endpoint, upstream) = build(audio_payload).expect("audio should build");
+        assert_eq!(
+            upstream.pointer("/input/0/content/1"),
+            Some(&json!({
+                "type": "input_audio",
+                "audio_url": "data:audio/mpeg;base64,AAAA"
+            }))
+        );
 
         let video_payload = json!({
             "chat_completion_source": "custom",
             "custom_api_format": "openai_responses",
-            "model": "gpt-5.5",
+            "model": "gpt-6.3-astra",
             "messages": [{
                 "role": "user",
                 "content": [{
@@ -847,11 +872,11 @@ mod tests {
         .expect("payload must be object");
 
         let video_error = build(video_payload).expect_err("video should fail");
-        assert!(video_error.to_string().contains("audio or video"));
+        assert!(video_error.to_string().contains("video content parts"));
     }
 
     #[test]
-    fn openai_responses_payload_rejects_image_content_outside_user_messages() {
+    fn openai_responses_payload_rejects_media_content_outside_user_and_tool_messages() {
         let payload = json!({
             "chat_completion_source": "custom",
             "custom_api_format": "openai_responses",
@@ -872,7 +897,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("only supported on user messages")
+                .contains("only supported on user and tool messages")
         );
     }
 
