@@ -77,6 +77,34 @@ impl SqliteWorldInfoRepository {
         self.commit_sessions.cleanup_orphans().await;
     }
 
+    /// Inserts a bundled default worldbook into SQLite `world_books`/`world_entries`
+    /// only if no book with the same normalized name already exists.
+    pub async fn seed_world_if_absent_in_library(
+        library: &Arc<SqliteLibrary>,
+        name: &str,
+        raw_bytes: &[u8],
+    ) -> Result<bool, DomainError> {
+        let normalized_name = Self::normalize_world_db_name(name)?;
+        let raw_bytes = raw_bytes.to_vec();
+        let now = now_epoch_ms();
+        library
+            .tx_async(move |tx| {
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM world_books WHERE name = ?1)",
+                        params![&normalized_name],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| map_sqlite_error("Check existing default worldbook", e))?;
+                if exists {
+                    return Ok(false);
+                }
+                upsert_world_info_in_tx(tx, &normalized_name, &raw_bytes, now)?;
+                Ok(true)
+            })
+            .await
+    }
+
     fn normalize_world_db_name(name: &str) -> Result<String, DomainError> {
         let file_name = sanitize_world_info_file_name(name);
         if file_name.is_empty()

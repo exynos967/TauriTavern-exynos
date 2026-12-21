@@ -70,6 +70,30 @@ impl SqliteThemeRepository {
     pub fn new(library: Arc<SqliteLibrary>) -> Self {
         Self { library }
     }
+
+    /// Inserts a bundled default theme row into SQLite `themes` if no row with
+    /// the same normalized name already exists (`INSERT OR IGNORE`), preserving
+    /// any existing user edits.
+    pub async fn seed_theme_if_absent_in_library(
+        library: &Arc<SqliteLibrary>,
+        raw_json: &str,
+    ) -> Result<bool, DomainError> {
+        let theme = Theme::parse(raw_json)?;
+        let key = normalize_named_json_key(&theme.name, "Theme name is invalid for storage")?;
+        let serialized = String::from_utf8(theme.data.to_pretty_vec())
+            .map_err(|e| DomainError::InvalidData(format!("Theme JSON is not valid UTF-8: {e}")))?;
+        let now = now_epoch_ms();
+        let affected = library
+            .tx_async(move |tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO themes (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                    params![key, serialized, now],
+                )
+                .map_err(|e| map_sqlite_error("Seed default theme into SQLite", e))
+            })
+            .await?;
+        Ok(affected > 0)
+    }
 }
 
 #[async_trait]
@@ -112,6 +136,30 @@ pub struct SqliteQuickReplyRepository {
 impl SqliteQuickReplyRepository {
     pub fn new(library: Arc<SqliteLibrary>) -> Self {
         Self { library }
+    }
+
+    /// Inserts a bundled default Quick Reply set into SQLite `quick_replies` if
+    /// no row with the same normalized name already exists (`INSERT OR IGNORE`).
+    pub async fn seed_quick_reply_if_absent_in_library(
+        library: &Arc<SqliteLibrary>,
+        raw_json: &str,
+    ) -> Result<bool, DomainError> {
+        let set = QuickReplySet::parse(raw_json)?;
+        let key = normalize_named_json_key(&set.name, "Quick Reply set name is invalid")?;
+        let serialized = String::from_utf8(set.data.to_pretty_vec()).map_err(|e| {
+            DomainError::InvalidData(format!("Quick reply JSON is not valid UTF-8: {e}"))
+        })?;
+        let now = now_epoch_ms();
+        let affected = library
+            .tx_async(move |tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO quick_replies (name, raw_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+                    params![key, serialized, now],
+                )
+                .map_err(|e| map_sqlite_error("Seed default quick reply into SQLite", e))
+            })
+            .await?;
+        Ok(affected > 0)
     }
 }
 
